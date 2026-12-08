@@ -1,0 +1,126 @@
+# CLAUDE.md
+
+Guidance for coding agents and people working on this repository. The format
+itself is explained in [README.md](README.md); read sections 2 (concepts) and 3
+(operations, error codes, check order) before changing behaviour.
+
+## What this repository is
+
+Amqhora is a file format: one SQLite database holding a tree of folders and
+versioned files. The repository holds the format's definition and two
+implementations that must behave identically:
+
+| Path | Role | Edit by hand? |
+|---|---|---|
+| `schema/amqhora-1.sql` | The canonical schema | Yes, the only place to change the schema |
+| `spec/Amqhora/*.lean` | Executable Lean 4 model of every operation, invariants, proofs | Yes |
+| `spec/Vectors.lean` | Generator of the conformance tests | Yes |
+| `conformance/*.json` | Generated tests | **No**: `make conformance` |
+| `README.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql` | Copies of the schema | **No**: `make schema-sync` |
+| `impl/dart/` | Dart package (synchronous API on `package:sqlite3`) | Yes |
+| `impl/dart/example/` | Amqhora Browser: Flutter app, state with Riverpod | Yes |
+| `impl/dart/example/assets/example.amqhora` | The app's bundled container | **No**: `make example-container` |
+| `impl/go/` | Go module (`modernc.org/sqlite`, every call takes a `context.Context`) | Yes |
+| `TODO.md` | Agreed work not done yet | Yes |
+
+The Lean model is the source of truth for behaviour; the schema for what a
+valid file contains. When they and an implementation disagree, the
+implementation is wrong, unless the specification is, in which case all of them
+change together.
+
+## Commands
+
+Run from the repository root. The toolchains (Dart, Go and Flutter via
+asdf; Lean via elan) must be on `PATH`; `make setup` installs them and `make doctor` shows
+what is found.
+
+| Command | Use |
+|---|---|
+| `make check` | Everything CI checks. Run before you call any change done |
+| `make spec` | Build the Lean model and check all proofs (`cd spec && lake build`) |
+| `make spec-axioms` | Fails if a proof uses `sorry` |
+| `make conformance` | Regenerate `conformance/` after changing the model or the generator; prints case and error-code counts |
+| `make schema-sync` | Copy the schema into the README and both implementations |
+| `make dart-test`, `make go-test` | One implementation's tests, conformance included |
+| `make example-analyze`, `make example-test` | The Flutter example app; the tests also check that its bundled container is current |
+| `make example-container` | Rewrite the bundled container after changing `example/lib/src/example_content.dart` |
+| `make clean` | Remove build outputs and caches; the next build of the Lean model starts from scratch |
+
+## Changing behaviour: spec first
+
+Every change to what an operation does goes through the same steps, in order:
+
+```mermaid
+flowchart LR
+  l["Lean model<br/>spec/Amqhora"] --> p["Proofs build"] --> v["Vectors.lean<br/>scenarios"] --> c["make conformance"] --> d["Dart"] --> g["Go"] --> doc["README, TODO"] --> k["make check"]
+```
+
+Checklist for a new operation, error code or limit (each item has been missed
+before):
+
+1. **Lean.** `Basic.lean`: the `Error` case and its `code`, constants,
+   validity functions, new `State` fields. `Tree.lean` or `Content.lean`: the
+   operation, with its checks in the order rule of README 3.3. `Ops.lean`: the
+   `Op` case and `Op.apply`. `Invariants.lean`: extend `State.wellFormed`.
+2. **Proofs.** `Proofs.lean`: an `_ok` lemma for the new operation and a case
+   in `theorem outcome` (an existing `Outcome` constructor, or a new one plus a
+   case in every theorem that matches on it). New `simp only [...]` lists may
+   need the new helper names.
+3. **Generator.** `Vectors.lean`: `opJson` (the JSON name and fields),
+   `stateJson` if the dump changes, hand-written scenarios that hit every new
+   error and every boundary (limit and limit + 1), the check order against
+   neighbouring errors, and `treeCodes` or `contentCodes`. The generator fails
+   if a listed code is never produced or an invariant breaks after any step.
+4. **Implementations.** Both: the error code (`errors.dart`, `errors.go`), the
+   operation with the same check order, the dump, and the conformance runner
+   (`test/conformance_test.dart`, `conformance_test.go`). Add unit tests for
+   what the conformance tests cannot reach (opening damaged files, rollback).
+5. **Docs.** README: concepts (section 2), operation table (3.1), error table
+   (3.2), check order (3.3), limits (R13), the status counts in 8.6 (from the
+   output of `make conformance`). `conformance/README.md` for new op fields or
+   dump keys; `spec/README.md` for proof status; `TODO.md`.
+
+## Rules every implementation keeps
+
+- **A failed operation changes nothing**, and the runners check that after
+  every failing step. Do all checks before the first write in a transaction.
+- **The first failing check wins**, in the model's order. Do not reorder checks
+  for convenience.
+- **An operation that would change nothing succeeds and changes nothing**: no
+  timestamp, no `change_count`.
+- **Error codes are identical across languages**; messages are free.
+- **Names are bytes**: never normalise, trim or case-fold them.
+- **No hidden clocks or randomness**: time and IDs come only from the
+  replaceable clock and ID source; the triggers read neither.
+- **Triggers and CHECK constraints are the second line of defence.** The
+  libraries check first so that callers get an error code. `PRAGMA
+  quick_check` on open also reports broken CHECK constraints as `CORRUPT`.
+- **Opening untrusted files** follows rules R8–R10 of the README; the schema
+  comparison tolerates only `x_…` extension tables and their indexes (R12).
+
+## Conventions
+
+- **Lean:** core library only (no Mathlib), Lean version pinned in
+  `spec/lean-toolchain`. Unfold operations in proofs with the `op_cases` and
+  `modifies_from` macros in `Proofs.lean`.
+- **Dart:** `dart format` with page width 120 (`analysis_options.yaml`);
+  `dart analyze --fatal-infos` must be clean.
+- **Example app:** Flutter with Riverpod 3 (`Notifier`, `Provider`; no code
+  generation), widgets from `package:material_ui` (Flutter 3.50 deprecates
+  `package:flutter/material.dart`). The package's analysis excludes
+  `example/`, which `make example-analyze` covers. Widget tests override
+  `openerProvider` with an in-memory container. A change to the library's
+  public API usually needs a look at the app.
+- **Go:** `gofmt`, `go vet`; sentinel errors (`ErrNameTaken`) compared with
+  `errors.Is`.
+- **Conformance tests:** IDs in the model are natural numbers; the tests write
+  ID `n` as the UUID whose last bytes hold `n`, and `0` is the root. A step's
+  `value` is a boolean for `set_deletable` and `set_writable` but text for
+  `set_property`.
+- **Docs:** plain English, short sentences, British spelling (as in the
+  README). Describe the format as it is; mark planned parts as 📐 rather than
+  describing history. Mermaid diagrams must parse (GitHub renders a broken one
+  as an error box).
+- **Cross-references:** refer to reader and writer rules as R1–R13 and to
+  implementation requirements as I1–I6; these IDs are stable, section numbers
+  less so.

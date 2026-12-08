@@ -1,0 +1,12 @@
+name = "amqhora"
+version = "0.1.0"
+defaultTargets = ["Amqhora", "vectors"]
+
+# The model and its proofs. Depends on nothing but Lean's core library.
+[[lean_lib]]
+name = "Amqhora"
+
+# Generates the conformance tests from the model: `lake exe vectors <output directory>`.
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

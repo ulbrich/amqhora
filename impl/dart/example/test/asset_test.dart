@@ -1,0 +1,23 @@
+import 'package:amqhora/native.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'example_container.dart';
+
+void main() {
+  test('the bundled asset is what tool/build_example_container.dart writes', () {
+    final asset = openContainer('assets/example.amqhora');
+    final fresh = buildExampleInMemory();
+    try {
+      expect(
+        asset.dump(),
+        fresh.dump(),
+        reason: 'Run "dart run tool/build_example_container.dart" after changing example_content.dart',
+      );
+      expect(asset.info.containerId, fresh.info.containerId);
+      expect(asset.properties, fresh.properties);
+    } finally {
+      asset.close();
+      fresh.close();
+    }
+  });
+}

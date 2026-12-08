@@ -1,0 +1,14 @@
+# Lean
+.lake/
+
+# Dart
+.dart_tool/
+build/
+
+# Test containers
+*.amqhora-journal
+*.amqhora-wal
+*.amqhora-shm
+
+# macOS
+.DS_Store

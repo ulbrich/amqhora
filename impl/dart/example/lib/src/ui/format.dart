@@ -1,0 +1,64 @@
+import 'package:amqhora/amqhora.dart';
+import 'package:material_ui/material_ui.dart';
+
+/// `1.5 KB`, `3.2 MB`: decimal units, like file managers.
+String formatBytes(int bytes) {
+  const units = ['bytes', 'KB', 'MB', 'GB', 'TB'];
+  if (bytes < 1000) return bytes == 1 ? '1 byte' : '$bytes bytes';
+  var value = bytes.toDouble();
+  var unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit++;
+  }
+  return '${value.toStringAsFixed(value < 10 ? 1 : 0)} ${units[unit]}';
+}
+
+/// `4 MiB`, `64 KiB`: binary units, for sizes chosen as powers of two.
+String formatBinaryBytes(int bytes) {
+  const units = ['bytes', 'KiB', 'MiB', 'GiB'];
+  var value = bytes, unit = 0;
+  while (value >= 1024 && value % 1024 == 0 && unit < units.length - 1) {
+    value ~/= 1024;
+    unit++;
+  }
+  return unit == 0 ? formatBytes(bytes) : '$value ${units[unit]}';
+}
+
+/// `2026-12-01 09:05` in local time.
+String formatTime(DateTime time) {
+  final t = time.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${t.year}-${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)}';
+}
+
+/// What kind of preview a media type gets.
+enum ContentKind { image, text, binary }
+
+ContentKind contentKind(String mediaType) {
+  final type = mediaType.split(';').first.trim().toLowerCase();
+  if (const {'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp'}.contains(type)) {
+    return ContentKind.image;
+  }
+  if (type.startsWith('text/') ||
+      type.endsWith('+xml') ||
+      type.endsWith('+json') ||
+      const {'application/json', 'application/xml', 'application/javascript', 'application/yaml'}.contains(type)) {
+    return ContentKind.text;
+  }
+  return ContentKind.binary;
+}
+
+/// The icon of a node in the tree.
+IconData nodeIcon(AmqhoraNode node, {String? mediaType, bool expanded = false}) {
+  if (node.isRoot) return Icons.inventory_2_outlined;
+  if (node.isFolder) return expanded ? Icons.folder_open_outlined : Icons.folder_outlined;
+  if (mediaType == null) return Icons.insert_drive_file_outlined;
+  final type = mediaType.split(';').first.trim().toLowerCase();
+  if (type.startsWith('image/')) return Icons.image_outlined;
+  if (type == 'text/csv') return Icons.table_chart_outlined;
+  if (type == 'text/markdown') return Icons.article_outlined;
+  if (type == 'application/json') return Icons.data_object;
+  if (contentKind(mediaType) == ContentKind.text) return Icons.description_outlined;
+  return Icons.memory_outlined;
+}

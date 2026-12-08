@@ -1,0 +1,104 @@
+.PHONY: help setup doctor check schema-sync schema-check spec spec-axioms conformance conformance-check dart-get dart-analyze dart-test go-vet go-test example-get example-analyze example-test example-container clean
+
+default: help
+
+help:
+	@echo "Amqhora"
+	@perl -nle'print $& if m{^[a-zA-Z0-9_-]+:.*?## .*$$}' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
+
+setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-versions), Lean via elan (spec/lean-toolchain); checks for libsodium
+	@command -v asdf >/dev/null 2>&1 || { echo "asdf is missing: https://asdf-vm.com/guide/getting-started.html"; exit 1; }
+	asdf plugin add dart >/dev/null 2>&1 || true
+	asdf install dart
+	asdf plugin add golang >/dev/null 2>&1 || true
+	asdf install golang
+	asdf plugin add flutter >/dev/null 2>&1 || true
+	asdf install flutter
+	@if ! command -v elan >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then \
+	  echo "Installing elan (the Lean version manager) with Homebrew"; \
+	  brew install elan-init; \
+	fi
+	@command -v elan >/dev/null 2>&1 || { echo "\nelan (the Lean version manager) is missing. Install it from\n  https://github.com/leanprover/elan\nthen run 'make setup' again."; exit 1; }
+	elan toolchain install `cat spec/lean-toolchain`
+	@if pkg-config --exists libsodium 2>/dev/null || ls /opt/homebrew/lib/libsodium.* /usr/local/lib/libsodium.* /usr/lib/*/libsodium.* >/dev/null 2>&1; then \
+	  echo "libsodium found"; \
+	elif command -v brew >/dev/null 2>&1; then \
+	  echo "Installing libsodium with Homebrew"; \
+	  brew install libsodium; \
+	else \
+	  echo "\nlibsodium is missing (needed by the Dart tests for encryption). Install it with your package manager,\ne.g. 'apt install libsodium-dev', or from https://doc.libsodium.org/installation"; \
+	fi
+	@echo "\nSetup done. Check the versions with:\n\n> make doctor\n"
+
+doctor: ## Show the versions of all tools this repository uses
+	@printf "%-10s %s\n" asdf "`asdf --version 2>/dev/null || echo missing`"
+	@printf "%-10s %s\n" dart "`command -v dart >/dev/null 2>&1 && dart --version 2>&1 | head -1 || echo missing`"
+	@printf "%-10s %s\n" go "`command -v go >/dev/null 2>&1 && go version || echo missing`"
+	@printf "%-10s %s\n" flutter "`command -v flutter >/dev/null 2>&1 && flutter --version 2>/dev/null | head -1 || echo missing`"
+	@printf "%-10s %s\n" elan "`elan --version 2>/dev/null || echo missing`"
+	@printf "%-10s %s\n" lean "`cd spec && lean --version 2>/dev/null || echo missing`"
+	@printf "%-10s %s\n" libsodium "`pkg-config --modversion libsodium 2>/dev/null || echo 'not found by pkg-config'`"
+	@printf "%-10s %s (pinned: %s)\n" "lean pin" "`cat spec/lean-toolchain`" "spec/lean-toolchain"
+	@printf "%-10s %s (pinned: %s)\n" "dart pin" "`sed -n 's/^dart //p' .tool-versions`" ".tool-versions"
+	@printf "%-10s %s (pinned: %s)\n" "go pin" "`sed -n 's/^golang //p' .tool-versions`" ".tool-versions"
+	@printf "%-10s %s (pinned: %s)\n" "flutter pin" "`sed -n 's/^flutter //p' .tool-versions`" ".tool-versions"
+
+check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go and the example app
+
+schema-sync: ## Copy schema/amqhora-1.sql into README.md and the implementations
+	scripts/schema-sync.sh
+
+schema-check: ## Fail if a copy of the schema differs from schema/amqhora-1.sql
+	scripts/schema-sync.sh --check
+
+spec: ## Build the Lean specification and check all proofs
+	cd spec && lake build
+
+spec-axioms: spec ## Show the axioms the main theorems rely on (fails on 'sorry')
+	@cd spec && printf 'import Amqhora\n#print axioms Amqhora.tombstones_grow\n#print axioms Amqhora.hard_deleted_never_return\n#print axioms Amqhora.ids_stay_unique\n#print axioms Amqhora.non_deletable_survives\n#print axioms Amqhora.softDelete_needs_deletable_subtree\n#print axioms Amqhora.versions_kept\n#print axioms Amqhora.content_frozen\n#print axioms Amqhora.reachable_nodeIdsUnique\n#print axioms Amqhora.reachable_noTombstonedNodes\n#print axioms Amqhora.reachable_non_deletable_survives\n' > .lake/Axioms.lean && \
+	  out=`lake env lean .lake/Axioms.lean` && echo "$$out" && ! echo "$$out" | grep -q sorryAx
+
+conformance: spec ## Regenerate the conformance tests in conformance/ from the specification
+	cd spec && lake exe vectors ../conformance
+
+conformance-check: spec ## Fail if conformance/ is not what the specification generates
+	@tmp=`mktemp -d` && (cd spec && lake exe vectors $$tmp >/dev/null) && \
+	  for f in $$tmp/*.json; do cmp -s $$f conformance/`basename $$f` || { echo "conformance/`basename $$f` is outdated (run 'make conformance')"; rm -rf $$tmp; exit 1; }; done; \
+	  rm -rf $$tmp; echo "conformance/ matches the specification"
+
+dart-get: ## Fetch the Dart package's dependencies
+	cd impl/dart && dart pub get
+
+dart-analyze: dart-get ## Analyze the Dart package
+	cd impl/dart && dart analyze --fatal-infos
+
+dart-test: dart-get ## Run the Dart tests, including all conformance tests
+	cd impl/dart && dart test --reporter=failures-only
+
+go-vet: ## Check the Go module's formatting and run go vet
+	@cd impl/go && out=`gofmt -l .` && { [ -z "$$out" ] || { echo "not gofmt-formatted:\n$$out"; exit 1; }; }
+	cd impl/go && go vet ./...
+
+go-test: ## Run the Go tests, including all conformance tests
+	cd impl/go && go test ./...
+
+example-get: ## Fetch the example app's dependencies (needs Flutter)
+	cd impl/dart/example && flutter pub get
+
+example-analyze: example-get ## Analyze the Flutter example app (Amqhora Browser)
+	cd impl/dart/example && flutter analyze --fatal-infos
+
+example-test: example-get ## Run the example app's tests, including the check that its bundled container is current
+	cd impl/dart/example && flutter test
+
+example-container: example-get ## Rewrite the example app's bundled container after changing lib/src/example_content.dart
+	cd impl/dart/example && dart run tool/build_example_container.dart
+
+clean: ## Remove build outputs and caches: Lean's .lake, Dart's .dart_tool, the example app's build and generated Flutter files, stray test containers
+	rm -rf spec/.lake
+	rm -rf impl/dart/.dart_tool
+	rm -rf impl/dart/example/.dart_tool impl/dart/example/build impl/dart/example/.flutter-plugins-dependencies
+	rm -rf impl/dart/example/macos/Flutter/ephemeral impl/dart/example/ios/Flutter/ephemeral \
+	  impl/dart/example/linux/flutter/ephemeral impl/dart/example/windows/flutter/ephemeral
+	find . \( -name '*.amqhora-journal' -o -name '*.amqhora-wal' -o -name '*.amqhora-shm' \) -type f -delete
+	find impl/go -name '*.amqhora' -type f -delete

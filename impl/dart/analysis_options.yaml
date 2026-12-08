@@ -1,0 +1,11 @@
+include: package:lints/recommended.yaml
+
+analyzer:
+  exclude:
+    - example/** # a Flutter app with its own analysis (make example-analyze)
+  language:
+    strict-casts: true
+    strict-raw-types: true
+
+formatter:
+  page_width: 120

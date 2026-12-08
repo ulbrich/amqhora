@@ -1,0 +1,9 @@
+# The schema check compares SQL text; keep line endings the same everywhere.
+*.sql  text eol=lf
+*.dart text eol=lf
+*.go   text eol=lf
+*.lean text eol=lf
+*.json text eol=lf
+
+# Containers are SQLite databases: never convert line endings or show text diffs.
+*.amqhora binary
