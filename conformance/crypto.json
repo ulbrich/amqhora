@@ -1,0 +1,105 @@
+{"xchacha20poly1305":
+ [{"source": "draft-irtf-cfrg-xchacha-03, A.3.1",
+   "plaintext":
+   "4c616469657320616e642047656e746c656d656e206f662074686520636c617373206f66202739393a204966204920636f756c64206f6666657220796f75206f6e6c79206f6e652074697020666f7220746865206675747572652c2073756e73637265656e20776f756c642062652069742e",
+   "nonce": "404142434445464748494a4b4c4d4e4f5051525354555657",
+   "key": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+   "ciphertext":
+   "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52ec0875924c1c7987947deafd8780acf49",
+   "aad": "50515253c0c1c2c3c4c5c6c7"}],
+ "license": "CC0-1.0",
+ "hmac_sha256":
+ [{"source": "RFC 4231, 4.2, test case 1",
+   "message": "4869205468657265",
+   "mac": "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
+   "key": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"},
+  {"source": "RFC 4231, 4.3, test case 2",
+   "message": "7768617420646f2079612077616e7420666f72206e6f7468696e673f",
+   "mac": "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+   "key": "4a656665"}],
+ "hkdf_sha256":
+ [{"source": "RFC 5869, A.1, test case 1",
+   "salt": "000102030405060708090a0b0c",
+   "okm":
+   "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+   "length": 42,
+   "info": "f0f1f2f3f4f5f6f7f8f9",
+   "ikm": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"}],
+ "generated_by": "spec/Vectors.lean, Lean 4.36.0",
+ "format": "amqhora-crypto/1",
+ "ed25519":
+ [{"source": "RFC 8032, 7.1, TEST 1",
+   "signature":
+   "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+   "public_key":
+   "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+   "private_key":
+   "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+   "message": ""},
+  {"source": "RFC 8032, 7.1, TEST 2",
+   "signature":
+   "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+   "public_key":
+   "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+   "private_key":
+   "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+   "message": "72"},
+  {"source": "RFC 8032, 7.1, TEST 3",
+   "signature":
+   "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+   "public_key":
+   "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+   "private_key":
+   "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+   "message": "af82"}],
+ "argon2id":
+ [{"source": "golang.org/x/crypto/argon2, checked with libsodium",
+   "salt": "736f6d6573616c74736f6d6573616c74",
+   "password": "password",
+   "passes": 1,
+   "output": "05b6ca8f8038b683887ad4916533858b49cb52040126c134f4c6e9d8711b8c09",
+   "memory_kib": 8,
+   "lanes": 1},
+  {"source": "golang.org/x/crypto/argon2, checked with libsodium",
+   "salt": "736f6d6573616c74736f6d6573616c74",
+   "password": "password",
+   "passes": 3,
+   "output": "7664ad4ba1a3c999fcdd0991ffc2270f78302d2383233db5e7befc85d1bb1819",
+   "memory_kib": 65536,
+   "lanes": 1}],
+ "amqhora":
+ {"wrapped_key":
+  {"wrapped":
+   "01000000000000000000000000a1b2c3d4404142434445464748494a4b4c4d4e4f5051525354555657e84bf594320f811dbda1daf0541f9c0f09de304bff8023a13812ead41324ccfa95cd5a056f93ac371b84469b6ea3a729",
+   "salt": "101112131415161718191a1b1c1d1e1f",
+   "password": "pw",
+   "passes": 1,
+   "nonce": "404142434445464748494a4b4c4d4e4f5051525354555657",
+   "memory_kib": 8,
+   "kek": "6baca420aadef223f5f33c49ad52e44e678cfc854242e397e31b3700641bf9f4",
+   "id": "0000000000000000000000000000000a",
+   "context":
+   "656e6372797074696f6e5f6b6579732e777261707065645f6b6579000000000000000000000000000000000a"},
+  "source":
+  "README 2.11; sealed values computed with golang.org/x/crypto, checked with libsodium",
+  "sealed_name":
+  {"sealed":
+   "01000000000000000000000000a1b2c3d4404142434445464748494a4b4c4d4e4f505152535455565737da0d9c3536afda08bac1f0254272cc174850544ef8",
+   "nonce": "404142434445464748494a4b4c4d4e4f5051525354555657",
+   "node": "00000000000000000000000000000001",
+   "context": "6e6f6465732e6e616d650000000000000000000000000000000001"},
+  "seal_key":
+  "6138ac98544d8d9a1771c9268803df3c95bdcca55f005dbd66316ecf6a67ad4a",
+  "name_mac":
+  "603394567c5246c4a724bcac8c09522fadf6bb22fc29dcdebe46e5e268c4391d",
+  "name_key":
+  "d9c8b986ab6777fdb8292fb8d3f1f858d1012a41c987aca37e11de22eef30ba3",
+  "name": "Secret",
+  "key_id": "000000000000000000000000a1b2c3d4",
+  "data_key":
+  "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "content_mac":
+  "a37f3860123b08b4cfd5fb7b05172cbc06e411d010c070fcbbf4debaf8bf1381",
+  "content_key":
+  "a9f7af5268c2a84a433004dec80873611ddc0b7f5faffe90c265ccbab9ec9461",
+  "content": "secret"}}

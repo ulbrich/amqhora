@@ -1,0 +1,104 @@
+/-
+Amqhora specification: copying a file or folder.
+
+A copy is new: new IDs, no history. A file's copy has one version, "1", with
+the content and media type of the file's current version and no comment or
+author; a file without content stays without. Flags, `keepCopies`, sealed
+names and previews are copied; versions in the trash, soft-deleted nodes and
+signatures are not.
+
+The new IDs come in the order the copy is made: each node (a folder before
+what is inside it, children by ID), and after a file with content its new
+version's. How many there are depends on what is copied, so they are checked
+after the lookups.
+-/
+import Amqhora.Previews
+
+namespace Amqhora
+
+namespace State
+
+/-- The nodes a copy of `id` copies: the node and everything below it that is
+not soft-deleted, a folder before what is inside it, children by ID. -/
+def copyPlan (s : State) : Nat → Id → List Node
+  | 0, _ => []
+  | fuel + 1, id =>
+    match s.find? id with
+    | none => []
+    | some n =>
+      let children := (s.nodes.filter fun c => c.parent == some id && c.deletedAt.isNone).map (·.id)
+      n :: (children.mergeSort (· ≤ ·)).flatMap (s.copyPlan fuel)
+
+end State
+
+/-- Each copied node with its new ID and, for a file with content, its new
+version's ID, taken from `ids` in order. A missing ID is the root's, which is
+always taken. -/
+def assignIds : List Node → List Id → List (Node × Id × Option Id)
+  | [], _ => []
+  | n :: rest, ids =>
+    match n.head with
+    | some _ => (n, ids.headD rootId, some ((ids.drop 1).headD rootId)) :: assignIds rest (ids.drop 2)
+    | none => (n, ids.headD rootId, none) :: assignIds rest (ids.drop 1)
+
+/-- The IDs a copy uses: every node's, then, after a file with content, its version's. -/
+def freshIds (plan : List (Node × Id × Option Id)) : List Id :=
+  plan.flatMap fun (_, nid, vid) => nid :: vid.toList
+
+/-- The new IDs are free: unused, never hard-deleted, and all different. -/
+def checkFresh (s : State) (fresh : List Id) : Except Error Unit := do
+  if fresh.any s.idUsed || !decide fresh.Nodup then throw .idTaken
+  if fresh.any s.idBuried then throw .hardDeleted
+
+namespace State
+
+/-- The copied nodes: `id` itself goes into `parent` as `newName`. -/
+def copyNodes (id parent : Id) (newName : String) (plan : List (Node × Id × Option Id))
+    (now : Time) : List Node :=
+  plan.map fun (m, nid, vid) =>
+    { m with id := nid,
+             parent := if m.id == id then some parent
+                       else (plan.find? fun e => some e.1.id == m.parent).map (·.2.1),
+             name := if m.id == id then newName else m.name,
+             head := vid, changeCount := 0, createdAt := now, updatedAt := now, changedAt := now,
+             deletedAt := none }
+
+/-- The first version of each copied file with content. -/
+def copyVersions (s : State) (plan : List (Node × Id × Option Id)) (now : Time) : List Version :=
+  plan.filterMap fun (m, nid, vid) => do
+    let v ← vid
+    let h ← m.head.bind s.findVersion?
+    return { h with id := v, node := nid, parent := none, version := "1", comment := none,
+                    createdBy := none, createdAt := now, deletedAt := none }
+
+/-- The previews of the copied nodes. -/
+def copyPreviews (s : State) (plan : List (Node × Id × Option Id)) (now : Time) : List Preview :=
+  plan.flatMap fun (m, nid, _) => (s.previewsOf m.id).map fun q => { q with node := nid, createdAt := now }
+
+end State
+
+/-- Copy a file or folder into `parent`, under `name` or its own name. -/
+def copy (id parent : Id) (name : Option String) (ids : List Id) (now : Time) (s : State) :
+    Except Error State := do
+  let some n := s.find? id | throw .notFound
+  if n.kind == .root then throw .isRoot
+  let some p := s.find? parent | throw .notFound
+  if p.kind == .file then throw .notAFolder
+  let plan := assignIds (s.copyPlan (s.nodes.length + 1) id) ids
+  checkFresh s (freshIds plan)
+  let newName := name.getD n.name
+  unless validName newName do throw .invalidName
+  if s.inTrash id || s.inTrash parent then throw .inTrash
+  let top := (plan.head?.map (·.2.1)).getD rootId
+  if plan.any (fun (m, _, _) => m.nameSealed || (s.previewsOf m.id).any (·.sealed)) ||
+      s.mixedNames parent n.nameSealed top then
+    requireKey s
+  if s.nameTaken parent newName top then throw .nameTaken
+  -- only what is copied counts: soft-deleted nodes below stay behind
+  let height := (plan.map fun (m, _, _) => s.depth m.id).foldl max 0 - s.depth id
+  if s.depth parent + 1 + height > maxDepth then throw .nestedTooDeep
+  return { s with nodes := s.nodes ++ State.copyNodes id parent newName plan now,
+                  versions := s.versions ++ s.copyVersions plan now,
+                  previews := s.previews ++ s.copyPreviews plan now }
+
+end Amqhora

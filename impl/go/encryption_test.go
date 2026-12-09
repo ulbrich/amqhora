@@ -1,0 +1,174 @@
+package amqhora_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	amqhora "github.com/ulbrich/amqhora/impl/go"
+)
+
+func TestSealedRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "x.amqhora")
+	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path)) // the real Argon2id cost, once
+	if _, err := c.CreateFolder(ctx, amqhora.RootID, "Secret", amqhora.SealedName()); !errors.Is(err, amqhora.ErrNotEncrypted) {
+		t.Fatalf("got %v", err)
+	}
+	must[amqhora.ID](t)(c.AddPassword(ctx, "correct horse", "main"))
+	appKey := bytes.Repeat([]byte{7}, 32)
+	must[amqhora.ID](t)(c.AddKey(ctx, appKey, "keychain"))
+	folder := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "secret-folder", amqhora.SealedName()))
+	file := must[amqhora.ID](t)(c.CreateFile(ctx, folder, "plan.txt", amqhora.SealedName()))
+	check(t, c.SetPreview(ctx, file, png("thumb"), 64))
+	v := must[amqhora.ID](t)(c.Write(ctx, file, []byte("TOP SECRET CONTENT"), "text/plain",
+		amqhora.Sealed(), amqhora.WithComment("hush comment"), amqhora.WithAuthor("Agent Smith")))
+	if p := must[string](t)(c.PathOf(ctx, file)); p != "secret-folder/plan.txt" {
+		t.Fatalf("path %q", p)
+	}
+	if n := must[amqhora.Node](t)(c.NodeAt(ctx, "secret-folder/plan.txt")); n.ID != file {
+		t.Fatal("NodeAt")
+	}
+	check(t, c.Close())
+
+	raw, err := os.ReadFile(path)
+	check(t, err)
+	for _, secret := range []string{"TOP SECRET CONTENT", "secret-folder", "plan.txt", "hush comment", "Agent Smith", "thumb"} {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Errorf("the file contains %q in clear", secret)
+		}
+	}
+
+	c = must[*amqhora.Container](t)(amqhora.Open(ctx, path))
+	defer c.Close()
+	if c.IsUnlocked() {
+		t.Fatal("unlocked after opening")
+	}
+	n := must[amqhora.Node](t)(c.Node(ctx, file))
+	if n.Name != "" || !n.NameSealed {
+		t.Fatalf("locked node %+v", n)
+	}
+	if _, err := c.Read(ctx, file); !errors.Is(err, amqhora.ErrLocked) {
+		t.Fatalf("read: %v", err)
+	}
+	if _, err := c.PathOf(ctx, file); !errors.Is(err, amqhora.ErrLocked) {
+		t.Fatalf("path: %v", err)
+	}
+	if _, err := c.NodeAt(ctx, "secret-folder"); !errors.Is(err, amqhora.ErrLocked) {
+		t.Fatalf("node at: %v", err)
+	}
+	if _, err := c.Previews(ctx, file); !errors.Is(err, amqhora.ErrLocked) {
+		t.Fatalf("previews: %v", err)
+	}
+	if err := c.Unlock(ctx, "wrong"); !errors.Is(err, amqhora.ErrWrongKey) {
+		t.Fatalf("wrong password: %v", err)
+	}
+	check(t, c.UnlockWithKey(ctx, appKey))
+	c.Lock()
+	check(t, c.Unlock(ctx, "correct horse"))
+	if got := must[[]byte](t)(c.Read(ctx, file)); string(got) != "TOP SECRET CONTENT" {
+		t.Fatalf("read %q", got)
+	}
+	version := must[amqhora.Version](t)(c.Version(ctx, v))
+	if !version.Sealed || version.Comment != "hush comment" || version.CreatedBy != "Agent Smith" {
+		t.Fatalf("version %+v", version)
+	}
+	if ps := must[[]amqhora.Preview](t)(c.Previews(ctx, file)); len(ps) != 1 || !ps[0].Sealed || !bytes.Equal(ps[0].Image, png("thumb")) {
+		t.Fatalf("previews %+v", ps)
+	}
+	keys := must[[]amqhora.KeyInfo](t)(c.Keys(ctx))
+	if len(keys) != 2 || keys[0].KDF != "argon2id" || keys[1].KDF != "raw" || keys[0].KeyID != keys[1].KeyID {
+		t.Fatalf("keys %+v", keys)
+	}
+}
+
+// Sealed values are bound to their place: moved or changed, they do not open.
+func TestSealedValuesAreBound(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "x.amqhora")
+	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path, amqhora.WithArgon2(8, 1)))
+	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	a := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a", amqhora.SealedName()))
+	b := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "b", amqhora.SealedName()))
+	must[amqhora.ID](t)(c.Write(ctx, a, []byte("content"), "text/plain", amqhora.Sealed()))
+	check(t, c.Close())
+
+	open := func() *amqhora.Container {
+		c := must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
+		t.Cleanup(func() { c.Close() })
+		check(t, c.Unlock(ctx, "pw"))
+		return c
+	}
+	rawSQL(t, path, "UPDATE blob_chunks SET data = CAST(substr(data, 1, length(data) - 1) || x'00' AS BLOB)")
+	if _, err := open().Read(ctx, a); !errors.Is(err, amqhora.ErrCorrupt) {
+		t.Fatalf("changed chunk: %v", err)
+	}
+	rawSQL(t, path, "UPDATE nodes SET name = (SELECT name FROM nodes WHERE id = x'"+b.Hex()+"') WHERE id = x'"+a.Hex()+"'")
+	if _, err := open().Node(ctx, a); !errors.Is(err, amqhora.ErrCorrupt) {
+		t.Fatalf("copied name: %v", err)
+	}
+}
+
+func TestUntrustedKeyParameters(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "x.amqhora")
+	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path, amqhora.WithArgon2(8, 1)))
+	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	check(t, c.Close())
+	rawSQL(t, path, `UPDATE encryption_keys SET kdf_params = json_set(kdf_params, '$.memory_kib', 4194304)`)
+	c = must[*amqhora.Container](t)(amqhora.Open(ctx, path))
+	defer c.Close()
+	if err := c.Unlock(ctx, "pw"); !errors.Is(err, amqhora.ErrCorrupt) {
+		t.Fatalf("4 GiB of memory: %v", err)
+	}
+}
+
+// kdf_params is read strictly: the keys exactly as written (salt, memory_kib,
+// passes, lanes), the salt only hex digits, the numbers integers. Anything
+// else is damage (ErrCorrupt), not a wrong password.
+func TestStrictKeyParameters(t *testing.T) {
+	ctx := context.Background()
+	salt := `"00112233445566778899aabbccddeeff"`
+	for _, tc := range []struct {
+		name, params string
+		code         error
+	}{
+		{"as written", `{"salt":` + salt + `,"memory_kib":8,"passes":1,"lanes":1}`, nil},
+		{"upper-case hex", `{"salt":"00112233445566778899AABBCCDDEEFF","memory_kib":8,"passes":1,"lanes":1}`, nil},
+		{"SALT", `{"SALT":` + salt + `,"memory_kib":8,"passes":1,"lanes":1}`, amqhora.ErrCorrupt},
+		{"Memory_KiB", `{"salt":` + salt + `,"Memory_KiB":8,"passes":1,"lanes":1}`, amqhora.ErrCorrupt},
+		{"Passes", `{"salt":` + salt + `,"memory_kib":8,"Passes":1,"lanes":1}`, amqhora.ErrCorrupt},
+		{"LANES", `{"salt":` + salt + `,"memory_kib":8,"passes":1,"LANES":1}`, amqhora.ErrCorrupt},
+		{"a salt with a sign", `{"salt":"+0112233445566778899aabbccddeeff","memory_kib":8,"passes":1,"lanes":1}`, amqhora.ErrCorrupt},
+		{"a salt with a space", `{"salt":" 0112233445566778899aabbccddeeff","memory_kib":8,"passes":1,"lanes":1}`, amqhora.ErrCorrupt},
+		{"a short salt", `{"salt":"00112233445566778899aabbccddee","memory_kib":8,"passes":1,"lanes":1}`, amqhora.ErrCorrupt},
+		{"an odd salt", `{"salt":"00112233445566778899aabbccddeeff0","memory_kib":8,"passes":1,"lanes":1}`, amqhora.ErrCorrupt},
+		{"a salt as a number", `{"salt":1,"memory_kib":8,"passes":1,"lanes":1}`, amqhora.ErrCorrupt},
+		{"memory as text", `{"salt":` + salt + `,"memory_kib":"8","passes":1,"lanes":1}`, amqhora.ErrCorrupt},
+		{"memory as a fraction", `{"salt":` + salt + `,"memory_kib":8.0,"passes":1,"lanes":1}`, amqhora.ErrCorrupt},
+		{"no lanes", `{"salt":` + salt + `,"memory_kib":8,"passes":1}`, amqhora.ErrCorrupt},
+		{"not an object", `[1]`, amqhora.ErrCorrupt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "x.amqhora")
+			c := must[*amqhora.Container](t)(amqhora.Create(ctx, path, amqhora.WithArgon2(8, 1)))
+			must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+			check(t, c.Close())
+			rawSQL(t, path, "UPDATE encryption_keys SET kdf_params = '"+tc.params+"'")
+			c = must[*amqhora.Container](t)(amqhora.Open(ctx, path))
+			defer c.Close()
+			err := c.Unlock(ctx, "pw")
+			if tc.code == nil {
+				// readable parameters with another salt: the password unlocks nothing
+				if !errors.Is(err, amqhora.ErrWrongKey) {
+					t.Fatalf("got %v", err)
+				}
+			} else if !errors.Is(err, tc.code) {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+}
