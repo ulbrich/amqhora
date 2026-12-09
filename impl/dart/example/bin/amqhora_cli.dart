@@ -4,7 +4,7 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:amqhora/native.dart';
+import 'package:amqhora/amqhora.dart';
 
 void main() {
   final path = '${Directory.systemTemp.path}${Platform.pathSeparator}example.amqhora';

@@ -23,7 +23,8 @@ container.
 flutter run                 # from this folder: macOS, Windows, Linux, iOS or Android
 ```
 
-Web is not supported: the library needs `dart:io` and a native SQLite.
+The web is not supported: the library needs `dart:io`, a native SQLite and
+libsodium.
 
 ## How it is built
 

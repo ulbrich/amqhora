@@ -10,6 +10,7 @@ environment:
 
 dependencies:
   crypto: ^3.0.8
+  ffi: ^2.2.0
   sqlite3: ^3.9.3
 
 dev_dependencies:

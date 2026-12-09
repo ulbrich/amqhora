@@ -59,8 +59,9 @@ Checklist for a new operation, error code or limit (each item has been missed
 before):
 
 1. **Lean.** `Basic.lean`: the `Error` case and its `code`, constants,
-   validity functions, new `State` fields. `Tree.lean` or `Content.lean`: the
-   operation, with its checks in the order rule of README 3.3. `Ops.lean`: the
+   validity functions, new `State` fields. `Tree.lean`, `Content.lean` or
+   `Trash.lean`: the operation, with its checks in the order rule of README
+   3.3. `Ops.lean`: the
    `Op` case and `Op.apply`. `Invariants.lean`: extend `State.wellFormed`.
 2. **Proofs.** `Proofs.lean`: an `_ok` lemma for the new operation and a case
    in `theorem outcome` (an existing `Outcome` constructor, or a new one plus a
@@ -69,7 +70,7 @@ before):
 3. **Generator.** `Vectors.lean`: `opJson` (the JSON name and fields),
    `stateJson` if the dump changes, hand-written scenarios that hit every new
    error and every boundary (limit and limit + 1), the check order against
-   neighbouring errors, and `treeCodes` or `contentCodes`. The generator fails
+   neighbouring errors, and the slice's codes (`treeCodes`, `contentCodes`, …). The generator fails
    if a listed code is never produced or an invariant breaks after any step.
 4. **Implementations.** Both: the error code (`errors.dart`, `errors.go`), the
    operation with the same check order, the dump, and the conformance runner
@@ -115,8 +116,9 @@ before):
   `errors.Is`.
 - **Conformance tests:** IDs in the model are natural numbers; the tests write
   ID `n` as the UUID whose last bytes hold `n`, and `0` is the root. A step's
-  `value` is a boolean for `set_deletable` and `set_writable` but text for
-  `set_property`.
+  `value` is a boolean for `set_deletable` and `set_writable`, text for
+  `set_property`, and a number or `null` for `set_keep_copies`. Binary data
+  (preview images) is hex.
 - **Docs:** plain English, short sentences, British spelling (as in the
   README). Describe the format as it is; mark planned parts as 📐 rather than
   describing history. Mermaid diagrams must parse (GitHub renders a broken one

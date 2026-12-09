@@ -1,7 +1,9 @@
 package amqhora
 
 import (
+	"bytes"
 	"context"
+	"sort"
 	"strings"
 )
 
@@ -20,7 +22,8 @@ func (c *Container) Node(ctx context.Context, id ID) (Node, error) {
 }
 
 // Children returns the nodes directly inside parent that are not soft-deleted,
-// sorted by name (byte order). It returns ErrNotFound for an unknown parent.
+// sorted by name (byte order; sealed names read as empty while locked). It
+// returns ErrNotFound for an unknown parent.
 func (c *Container) Children(ctx context.Context, parent ID) ([]Node, error) {
 	return c.children(ctx, parent, " AND deleted_at IS NULL")
 }
@@ -32,13 +35,28 @@ func (c *Container) AllChildren(ctx context.Context, parent ID) ([]Node, error) 
 
 func (c *Container) children(ctx context.Context, parent ID, filter string) (found []Node, err error) {
 	err = c.view(ctx, func() error {
-		if _, err := c.existing(ctx, parent); err != nil {
-			return err
-		}
-		found, err = c.nodes(ctx, nodeSelect+" WHERE parent_id = ?"+filter+" ORDER BY name, id", parent[:])
+		found, err = c.sortedChildren(ctx, parent, filter)
 		return err
 	})
 	return found, err
+}
+
+// sortedChildren is children inside a transaction the caller runs.
+func (c *Container) sortedChildren(ctx context.Context, parent ID, filter string) ([]Node, error) {
+	if _, err := c.existing(ctx, parent); err != nil {
+		return nil, err
+	}
+	found, err := c.nodes(ctx, nodeSelect+" WHERE parent_id = ?"+filter, parent[:])
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].Name != found[j].Name {
+			return found[i].Name < found[j].Name
+		}
+		return bytes.Compare(found[i].ID[:], found[j].ID[:]) < 0
+	})
+	return found, nil
 }
 
 // IsInTrash reports whether a node is soft-deleted itself or inside a
@@ -56,7 +74,8 @@ func (c *Container) IsInTrash(ctx context.Context, id ID) (trash bool, err error
 
 // NodeAt returns the node at a "/"-separated path from the root, e.g.
 // "Docs/readme.md". Only nodes outside the trash are found; the empty path is
-// the root. It returns ErrNotFound if there is no such node.
+// the root. It returns ErrNotFound if there is no such node, and ErrLocked if
+// it could be one with a sealed name.
 //
 // Empty parts are skipped, so "/Docs//readme.md" is "Docs/readme.md".
 func (c *Container) NodeAt(ctx context.Context, path string) (Node, error) {
@@ -70,12 +89,20 @@ func (c *Container) NodeAt(ctx context.Context, path string) (Node, error) {
 			if name == "" {
 				continue
 			}
-			found, err := c.nodes(ctx, nodeSelect+" WHERE parent_id = ? AND name = ? AND deleted_at IS NULL", current.ID[:], name)
+			found, err := c.nodes(ctx, nodeSelect+" WHERE parent_id = ? AND deleted_at IS NULL AND "+
+				"((typeof(name) = 'text' AND name = ?) OR name_mac = ?)", current.ID[:], name, c.nameMac(name))
 			if err != nil {
 				return err
 			}
 			if len(found) == 0 {
-				return fail(CodeNotFound, "no node at %q", path)
+				if c.key == nil {
+					sealed, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL "+
+						"AND typeof(name) = 'blob')", current.ID[:])
+					if err != nil || sealed {
+						return or(err, fail(CodeLocked, "the container is locked"))
+					}
+				}
+				return fail(CodeNotFound, "no node of that name in %s", current.ID)
 			}
 			current = found[0]
 		}
@@ -89,30 +116,27 @@ func (c *Container) NodeAt(ctx context.Context, path string) (Node, error) {
 
 // PathOf returns the "/"-separated path of a node from the root, e.g.
 // "Docs/readme.md"; empty for the root. It returns ErrNotFound for an unknown
-// ID.
+// ID, and ErrLocked for a path with a sealed name while locked.
 func (c *Container) PathOf(ctx context.Context, id ID) (path string, err error) {
 	err = c.view(ctx, func() error {
-		if _, err := c.existing(ctx, id); err != nil {
-			return err
-		}
-		rows, err := c.conn.QueryContext(ctx, `WITH RECURSIVE up(id, parent_id, name, depth) AS (
-			  SELECT id, parent_id, name, 0 FROM nodes WHERE id = ?
-			  UNION ALL SELECT n.id, n.parent_id, n.name, up.depth + 1 FROM nodes n JOIN up ON n.id = up.parent_id
-			) SELECT name FROM up WHERE parent_id IS NOT NULL ORDER BY depth DESC`, id[:])
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
 		var names []string
-		for rows.Next() {
-			var name string
-			if err := rows.Scan(&name); err != nil {
+		for n, err := c.existing(ctx, id); ; n, err = c.existing(ctx, *n.Parent) {
+			if err != nil {
 				return err
 			}
-			names = append(names, name)
+			if n.IsRoot() || len(names) > maxDepth {
+				break
+			}
+			if n.NameSealed && c.key == nil {
+				return fail(CodeLocked, "the path has a sealed name")
+			}
+			names = append(names, n.Name)
+		}
+		for i, j := 0, len(names)-1; i < j; i, j = i+1, j-1 {
+			names[i], names[j] = names[j], names[i]
 		}
 		path = strings.Join(names, "/")
-		return rows.Err()
+		return nil
 	})
 	return path, err
 }
@@ -120,19 +144,38 @@ func (c *Container) PathOf(ctx context.Context, id ID) (path string, err error) 
 // ---------------------------------------------------------------------------
 // Changing the tree
 
+// NodeOption sets how a node is created.
+type NodeOption func(*nodeOptions)
+
+type nodeOptions struct{ sealed bool }
+
+// SealedName seals the new node's name, and every later one: it needs the
+// container unlocked (ErrNotEncrypted without any key, ErrLocked).
+func SealedName() NodeOption { return func(o *nodeOptions) { o.sealed = true } }
+
 // CreateFolder creates a folder in parent and returns its ID.
-func (c *Container) CreateFolder(ctx context.Context, parent ID, name string) (ID, error) {
-	return c.create(ctx, KindFolder, parent, name)
+func (c *Container) CreateFolder(ctx context.Context, parent ID, name string, opts ...NodeOption) (ID, error) {
+	return c.create(ctx, KindFolder, parent, name, opts)
 }
 
 // CreateFile creates a file without content in parent and returns its ID;
 // Write adds content.
-func (c *Container) CreateFile(ctx context.Context, parent ID, name string) (ID, error) {
-	return c.create(ctx, KindFile, parent, name)
+func (c *Container) CreateFile(ctx context.Context, parent ID, name string, opts ...NodeOption) (ID, error) {
+	return c.create(ctx, KindFile, parent, name, opts)
 }
 
-func (c *Container) create(ctx context.Context, kind Kind, parent ID, name string) (ID, error) {
-	return c.insertNew(ctx, func(id ID, now int64) error {
+func (c *Container) create(ctx context.Context, kind Kind, parent ID, name string, opts []NodeOption) (ID, error) {
+	var o nodeOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return c.insertNew(ctx, c.createBody(ctx, kind, parent, name, o.sealed))
+}
+
+// createBody is what create does with the new node's ID; the caller holds c.mu
+// and runs the transaction.
+func (c *Container) createBody(ctx context.Context, kind Kind, parent ID, name string, sealed bool) func(ID, int64) error {
+	return func(id ID, now int64) error {
 		if err := checkName(name); err != nil {
 			return err
 		}
@@ -141,22 +184,29 @@ func (c *Container) create(ctx context.Context, kind Kind, parent ID, name strin
 			return err
 		}
 		if p.IsFile() {
-			return fail(CodeNotAFolder, "%q is a file", p.Name)
+			return fail(CodeNotAFolder, "node %s is a file", parent)
 		}
 		if t, err := c.inTrash(ctx, parent); err != nil || t {
 			return or(err, fail(CodeInTrash, "the parent is in the trash"))
 		}
-		if t, err := c.nameTaken(ctx, parent, name, id); err != nil || t {
-			return or(err, fail(CodeNameTaken, "%q exists", name))
+		if err := c.keyForName(ctx, sealed, parent, sealed, id); err != nil {
+			return err
+		}
+		if t, err := c.nameTaken(ctx, parent, &name, c.nameMac(name), id); err != nil || t {
+			return or(err, fail(CodeNameTaken, "the name exists in %s", parent))
 		}
 		if d, err := c.depth(ctx, parent); err != nil || d+1 > maxDepth {
 			return or(err, fail(CodeNestedTooDeep, "more than %d levels deep", maxDepth))
 		}
+		value, nameMac, err := c.storedName(id, name, sealed)
+		if err != nil {
+			return err
+		}
 		_, err = c.conn.ExecContext(ctx,
-			"INSERT INTO nodes (id, parent_id, type, name, created_at, updated_at, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-			id[:], parent[:], string(kind), name, now, now, now)
+			"INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+			id[:], parent[:], string(kind), value, nameMac, now, now, now)
 		return err
-	})
+	}
 }
 
 // Rename renames a node. A soft-deleted node may take a name that is in use.
@@ -172,15 +222,25 @@ func (c *Container) Rename(ctx context.Context, id ID, name string) error {
 		if err := checkName(name); err != nil {
 			return err
 		}
+		// a sealed name is sealed again
+		if n.NameSealed || !n.IsDeleted() {
+			if err := c.keyForName(ctx, n.NameSealed, *n.Parent, n.NameSealed, id); err != nil {
+				return err
+			}
+		}
 		if !n.IsDeleted() {
-			if t, err := c.nameTaken(ctx, *n.Parent, name, id); err != nil || t {
-				return or(err, fail(CodeNameTaken, "%q exists", name))
+			if t, err := c.nameTaken(ctx, *n.Parent, &name, c.nameMac(name), id); err != nil || t {
+				return or(err, fail(CodeNameTaken, "the name exists in %s", *n.Parent))
 			}
 		}
 		if n.Name == name {
 			return nil
 		}
-		return c.modify(ctx, id, "name = ?, changed_at = ?", name, now)
+		value, nameMac, err := c.storedName(id, name, n.NameSealed)
+		if err != nil {
+			return err
+		}
+		return c.modify(ctx, id, "name = ?, name_mac = ?, changed_at = ?", value, nameMac, now)
 	})
 }
 
@@ -199,7 +259,7 @@ func (c *Container) Move(ctx context.Context, id, into ID) error {
 			return err
 		}
 		if p.IsFile() {
-			return fail(CodeNotAFolder, "%q is a file", p.Name)
+			return fail(CodeNotAFolder, "node %s is a file", into)
 		}
 		if t, err := c.isAncestorOrSelf(ctx, id, into); err != nil || t {
 			return or(err, fail(CodeCycle, "a folder cannot move into itself"))
@@ -208,8 +268,12 @@ func (c *Container) Move(ctx context.Context, id, into ID) error {
 			return or(err, fail(CodeInTrash, "the target folder is in the trash"))
 		}
 		if !n.IsDeleted() {
-			if t, err := c.nameTaken(ctx, into, n.Name, id); err != nil || t {
-				return or(err, fail(CodeNameTaken, "%q exists in the target folder", n.Name))
+			if err := c.keyForName(ctx, false, into, n.NameSealed, id); err != nil {
+				return err
+			}
+			plain, mac := c.ownName(n)
+			if t, err := c.nameTaken(ctx, into, plain, mac, id); err != nil || t {
+				return or(err, fail(CodeNameTaken, "the name of %s exists in %s", id, into))
 			}
 		}
 		d, err := c.depth(ctx, into)
@@ -268,17 +332,31 @@ func (c *Container) restore(ctx context.Context, id ID, newName *string) error {
 		if !n.IsDeleted() {
 			return fail(CodeNotInTrash, "not soft-deleted")
 		}
-		name := n.Name
+		// the stored name is valid; a sealed one reads as empty while locked
 		if newName != nil {
-			name = *newName
+			if err := checkName(*newName); err != nil {
+				return err
+			}
 		}
-		if err := checkName(name); err != nil {
+		// a new name of a sealed node is sealed
+		if err := c.keyForName(ctx, newName != nil && n.NameSealed, *n.Parent, n.NameSealed, id); err != nil {
 			return err
 		}
-		if t, err := c.nameTaken(ctx, *n.Parent, name, id); err != nil || t {
-			return or(err, fail(CodeNameTaken, "%q exists", name))
+		plain, mac := c.ownName(n)
+		if newName != nil {
+			plain, mac = newName, c.nameMac(*newName)
 		}
-		return c.modify(ctx, id, "name = ?, deleted_at = NULL, changed_at = ?", name, now)
+		if t, err := c.nameTaken(ctx, *n.Parent, plain, mac, id); err != nil || t {
+			return or(err, fail(CodeNameTaken, "the name exists in %s", *n.Parent))
+		}
+		if newName == nil {
+			return c.modify(ctx, id, "deleted_at = NULL, changed_at = ?", now)
+		}
+		value, nameMac, err := c.storedName(id, *newName, n.NameSealed)
+		if err != nil {
+			return err
+		}
+		return c.modify(ctx, id, "name = ?, name_mac = ?, deleted_at = NULL, changed_at = ?", value, nameMac, now)
 	})
 }
 
@@ -331,7 +409,7 @@ func (c *Container) SetWritable(ctx context.Context, id ID, writable bool) error
 			return fail(CodeIsRoot, "the root has no flags")
 		}
 		if !n.IsFile() {
-			return fail(CodeNotAFile, "%q is not a file", n.Name)
+			return fail(CodeNotAFile, "node %s is not a file", n.ID)
 		}
 		if n.IsWritable == writable {
 			return nil
@@ -361,9 +439,50 @@ func (c *Container) existing(ctx context.Context, id ID) (Node, error) {
 	return found[0], nil
 }
 
-func (c *Container) nameTaken(ctx context.Context, parent ID, name string, except ID) (bool, error) {
-	return c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND name = ? AND deleted_at IS NULL AND id <> ?)",
-		parent[:], name, except[:])
+// nameTaken reports whether a node in parent that is not soft-deleted, other
+// than except, has the plain name or, sealed, the MAC. Either may be nil:
+// while locked only sealed names compare, by their MACs.
+func (c *Container) nameTaken(ctx context.Context, parent ID, plain *string, mac []byte, except ID) (bool, error) {
+	var name any
+	if plain != nil {
+		name = *plain
+	}
+	return c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND id <> ? "+
+		"AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?))", parent[:], except[:], name, mac)
+}
+
+// ownName is what nameTaken compares for a node's current name.
+func (c *Container) ownName(n Node) (*string, []byte) {
+	if !n.NameSealed {
+		return &n.Name, c.nameMac(n.Name)
+	}
+	if c.key == nil {
+		return nil, n.nameMac
+	}
+	return &n.Name, n.nameMac
+}
+
+// keyForName requires the key to seal a name (seal), or to compare a name
+// that is sealed (or not, sealed) with the names in parent: when one there,
+// other than except and not soft-deleted, is of the other kind.
+func (c *Container) keyForName(ctx context.Context, seal bool, parent ID, sealed bool, except ID) error {
+	if !seal {
+		mixed, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND id <> ? "+
+			"AND (typeof(name) = 'blob') <> ?)", parent[:], except[:], sealed)
+		if err != nil || !mixed {
+			return err
+		}
+	}
+	return c.requireKey(ctx)
+}
+
+// storedName is the name and name_mac columns of a node's name.
+func (c *Container) storedName(id ID, name string, sealed bool) (value, nameMac any, err error) {
+	if !sealed {
+		return name, nil, nil
+	}
+	value, err = c.seal(sealContext("nodes.name", id[:]), []byte(name))
+	return value, c.nameMac(name), err
 }
 
 // isAncestorOrSelf reports whether id is target or one of its ancestors.

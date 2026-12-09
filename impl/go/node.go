@@ -19,15 +19,19 @@ type Node struct {
 	ID          ID
 	Parent      *ID // nil only for the root
 	Kind        Kind
-	Name        string // empty only for the root
+	Name        string // empty only for the root, and for a sealed name while locked
+	NameSealed  bool   // whether the name is sealed (stored encrypted)
 	Head        *ID    // files only: the current version; nil while the file has no content
 	IsWritable  bool   // whether the content may change; renaming and moving are always allowed
 	IsDeletable bool
+	KeepCopies  int       // files only: previous versions kept per branch when pruning; KeepAll keeps every version
 	ChangeCount int64     // counts every change to this node
 	CreatedAt   time.Time // UTC, millisecond precision
 	UpdatedAt   time.Time // last content change
 	ChangedAt   time.Time // last change of name, parent, flags or trash state
 	DeletedAt   time.Time // zero unless the node itself is in the trash
+
+	nameMac []byte // sealed names only
 }
 
 // IsRoot reports whether n is the root folder.

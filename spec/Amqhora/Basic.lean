@@ -40,6 +40,9 @@ structure Node where
   /-- Files only (always `true` for folders): whether the content may change. -/
   isWritable : Bool
   isDeletable : Bool
+  /-- Files only (always `some 0` for folders): how many previous versions
+  pruning keeps per branch; `none` keeps every version. -/
+  keepCopies : Option Nat
   /-- Increases by one with every change to this row (`State.modify`). An
   operation that would change nothing leaves it as it is. -/
   changeCount : Nat
@@ -51,12 +54,14 @@ structure Node where
   /-- Set when this node itself is soft-deleted. A node below a soft-deleted
   folder keeps `none` but is in the trash too (`State.inTrash`). -/
   deletedAt : Option Time
+  /-- Whether the name is sealed (`nodes.name` a `BLOB`, with `name_mac`). -/
+  nameSealed : Bool := false
   deriving DecidableEq, Repr, Inhabited
 
 /-- A new node as the operations create it. -/
 def Node.new (kind : Kind) (id : Id) (parent : Option Id) (name : String) (now : Time) : Node :=
   { id, parent, kind, name, head := none, isWritable := true, isDeletable := true,
-    changeCount := 0, createdAt := now, updatedAt := now, changedAt := now, deletedAt := none }
+    keepCopies := some 0, changeCount := 0, createdAt := now, updatedAt := now, changedAt := now, deletedAt := none }
 
 /-- The error codes every implementation reports. Messages may differ between
 languages; codes may not. -/
@@ -79,6 +84,15 @@ inductive Error where
   | nestedTooDeep
   | versionTooLong
   | invalidProperty
+  | isHead
+  | invalidPreview
+  | notEncrypted
+  | locked
+  | wrongKey
+  | lastKey
+  | invalidKey
+  | signed
+  | otherContainer
   deriving DecidableEq, Repr
 
 def Error.code : Error → String
@@ -100,11 +114,23 @@ def Error.code : Error → String
   | .nestedTooDeep => "NESTED_TOO_DEEP"
   | .versionTooLong => "VERSION_TOO_LONG"
   | .invalidProperty => "INVALID_PROPERTY"
+  | .isHead => "IS_HEAD"
+  | .invalidPreview => "INVALID_PREVIEW"
+  | .notEncrypted => "NOT_ENCRYPTED"
+  | .locked => "LOCKED"
+  | .wrongKey => "WRONG_KEY"
+  | .lastKey => "LAST_KEY"
+  | .invalidKey => "INVALID_KEY"
+  | .signed => "SIGNED"
+  | .otherContainer => "OTHER_CONTAINER"
 
 /-- A SHA-256 hash as 64 lowercase hex digits. -/
 abbrev Hash := String
 
-/-- One row of the `versions` table. Versions never change once written. -/
+/-- One row of the `versions` table. Once written, a version's content and
+description never change: only `parent` (when an ancestor is hard-deleted),
+`deletedAt` (the version trash), and `blob` and `sealed` when the same content
+is sealed do. -/
 structure Version where
   id : Id
   node : Id
@@ -117,9 +143,23 @@ structure Version where
   comment : Option String
   createdBy : Option String
   createdAt : Time
-  /-- Reserved for the trash of versions (a later slice); always `none` here. -/
+  /-- Set while the version is in the trash (`softDeleteVersion`). -/
   deletedAt : Option Time
+  /-- Whether content, comment and author are sealed. -/
+  sealed : Bool := false
   deriving DecidableEq, Repr, Inhabited
+
+/-- A hard-deleted version: its ID, and its file and version string, so that
+the string is never given to another version of the file. -/
+structure VersionTombstone where
+  id : Id
+  node : Id
+  version : String
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The tombstone a hard-deleted version leaves. -/
+def Version.tombstone (v : Version) : VersionTombstone :=
+  { id := v.id, node := v.node, version := v.version }
 
 /-- One row of the `blobs` table with the sizes of its chunks (`blob_chunks`),
 in order. Content is stored once per hash. -/
@@ -127,6 +167,39 @@ structure Blob where
   hash : Hash
   size : Nat
   chunks : List Nat
+  /-- Sealed chunks; `hash` is then the keyed `contentMac`. -/
+  sealed : Bool := false
+  /-- The plain content. Not part of the dump: the model needs it to seal a
+  blob again, the implementations read their chunks. -/
+  content : String := ""
+  deriving DecidableEq, Repr, Inhabited
+
+/-- One row of the `previews` table: an image of a node, stored as the app
+gives it. -/
+structure Preview where
+  node : Id
+  /-- The longest side in pixels, as the app says: 16 to 4,096. -/
+  maxPx : Nat
+  /-- Found from the image's first bytes (`previewMediaType`). -/
+  mediaType : String
+  image : List UInt8
+  createdAt : Time
+  sealed : Bool := false
+  deriving DecidableEq, Repr, Inhabited
+
+/-- One row of the `signatures` table, without the signature bytes: the model
+fixes what is signed, the implementations sign it with Ed25519 (checked
+against the test vectors of RFC 8032). -/
+structure Signature where
+  id : Id
+  /-- `none` for a signature of the whole container. -/
+  version : Option Id
+  signer : Option String
+  /-- The Ed25519 public key as 64 hex digits. -/
+  publicKey : String
+  /-- The exact signed bytes: RFC 8785 canonical JSON. -/
+  payload : String
+  createdAt : Time
   deriving DecidableEq, Repr, Inhabited
 
 /-- The default for `meta.chunk_size`: 4 MiB. -/
@@ -148,19 +221,59 @@ def maxMediaTypeBytes : Nat := 255
 def maxCommentBytes : Nat := 65536
 def maxCreatedByBytes : Nat := 1024
 
+/-- What unlocks the data key: a password (`kdf = 'argon2id'`) or a 256-bit
+key from the app (`kdf = 'raw'`). The model compares secrets; the
+implementations unwrap the data key with them. -/
+inductive Secret where
+  | password (text : String)
+  | raw (key : List UInt8)
+  deriving DecidableEq, Repr, Inhabited
+
+def Secret.kdf : Secret → String
+  | .password _ => "argon2id"
+  | .raw _ => "raw"
+
+def maxPasswordBytes : Nat := 1024
+
+/-- A password of 1 to 1,024 bytes, or a key of 32 bytes. -/
+def Secret.valid : Secret → Bool
+  | .password text => 1 ≤ text.utf8ByteSize && text.utf8ByteSize ≤ maxPasswordBytes
+  | .raw key => key.length == 32
+
+/-- One row of `encryption_keys`: the data key, wrapped once for one secret. -/
+structure KeyWrap where
+  id : Id
+  secret : Secret
+  label : Option String
+  createdAt : Time
+  deriving DecidableEq, Repr
+
 /-- A container: its nodes, versions and blobs, and the IDs of hard-deleted
 nodes and versions. -/
 structure State where
   nodes : List Node
   tombstones : List Id
   versions : List Version := []
-  versionTombstones : List Id := []
+  versionTombstones : List VersionTombstone := []
   blobs : List Blob := []
   /-- `meta.chunk_size`: the size of the chunks new content is split into. -/
   chunkSize : Nat := defaultChunkSize
   /-- The app's own container metadata (`container_properties`): key and
   value, each key once. -/
   properties : List (String × String) := []
+  /-- Images of nodes; the root's stand for the container. -/
+  previews : List Preview := []
+  signatures : List Signature := []
+  /-- `meta.container_id`; the tests use the UUID with all bits set. -/
+  containerId : Id := 2 ^ 128 - 1
+  /-- The wrappings of the data key; none while nothing can be sealed. -/
+  keys : List KeyWrap := []
+  /-- The data key, 32 random bytes, and its `key_id`, 16 random bytes. -/
+  dataKey : List UInt8 := []
+  keyId : Id := 0
+  /-- Whether this connection holds the data key. Not stored in the file:
+  opening a container leaves it locked. -/
+  unlocked : Bool := false
   deriving Repr
 
 /-- A new container: just the root, created at `now`. -/
@@ -221,6 +334,20 @@ def validVersionString (v : String) : Bool :=
 
 /-- An app property's key: 1 to 255 bytes. -/
 def validPropertyKey (k : String) : Bool := 1 ≤ k.utf8ByteSize && k.utf8ByteSize ≤ maxPropertyKeyBytes
+
+def minPreviewPx : Nat := 16
+def maxPreviewPx : Nat := 4096
+
+def validPreviewPx (n : Nat) : Bool := minPreviewPx ≤ n && n ≤ maxPreviewPx
+
+/-- The media type of an image, from its magic number: PNG, JPEG or WebP. The
+library never decodes an image; anything else is not a preview. -/
+def previewMediaType (image : List UInt8) : Option String :=
+  if image.take 8 == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] then some "image/png"
+  else if image.take 3 == [0xFF, 0xD8, 0xFF] then some "image/jpeg"
+  else if image.take 4 == [0x52, 0x49, 0x46, 0x46] && (image.drop 8).take 4 == [0x57, 0x45, 0x42, 0x50]
+    then some "image/webp"
+  else none
 
 /-- An app property's value: at most 64 KiB. -/
 def validPropertyValue (v : String) : Bool := v.utf8ByteSize ≤ maxPropertyValueBytes

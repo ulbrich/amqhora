@@ -3,7 +3,13 @@ package amqhora
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -105,5 +111,61 @@ func TestCompareVersions(t *testing.T) {
 		if got := compareVersions(tc.a, tc.b); (got > 0) != (tc.sign > 0) || (got < 0) != (tc.sign < 0) {
 			t.Errorf("compareVersions(%q, %q) = %d", tc.a, tc.b, got)
 		}
+	}
+}
+
+// An import entry larger than a chunk that changes between the pass that
+// hashes it and the pass that stores it fails, and nothing is stored under
+// the first pass's hash.
+func TestImportedContentThatChangesFails(t *testing.T) {
+	ctx := context.Background()
+	c, err := Create(ctx, Memory, WithChunkSize(4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	f, err := c.CreateFile(ctx, RootID, "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := c.Dump(ctx)
+	opened := 0
+	item := importItem{path: "f", size: 10, open: func() (io.ReadCloser, error) {
+		opened++
+		if opened == 1 {
+			return io.NopCloser(strings.NewReader("0123456789")), nil
+		}
+		return io.NopCloser(strings.NewReader("abcdefghij")), nil
+	}}
+	err = c.change(ctx, func(int64) error { return c.writeItem(ctx, f, item, "text/plain", false) })
+	if !errors.Is(err, ErrDamagedArchive) {
+		t.Fatalf("got %v", err)
+	}
+	if after, _ := c.Dump(ctx); !reflect.DeepEqual(after, before) {
+		t.Fatal("the failed import left changes")
+	}
+}
+
+// An export that would need ZIP64 fails before anything is written.
+func TestExportTooLargeForZIP(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.zip")
+	many := make([]exportItem, 0xffff)
+	for i := range many {
+		many[i] = exportItem{path: fmt.Sprint(i)}
+	}
+	unread := func() ([]byte, error) { t.Fatal("content read"); return nil, nil }
+	for what, items := range map[string][]exportItem{
+		"65535 entries": many,
+		"4 GiB entry":   {{path: "a", size: 0xffffffff, content: unread}},
+	} {
+		if err := exportZIP(path, items); !errors.Is(err, ErrTooLargeForZIP) {
+			t.Errorf("%s: got %v", what, err)
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s: the file was written", what)
+		}
+	}
+	if err := exportZIP(path, many[:0xfffe]); err != nil {
+		t.Fatalf("65534 entries: %v", err)
 	}
 }

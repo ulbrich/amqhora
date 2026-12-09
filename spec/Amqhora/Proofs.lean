@@ -12,8 +12,9 @@ at the end for every container that operations can produce from a new one:
 * `non_deletable_survives`: a node that is not deletable is never removed.
 * `softDelete_needs_deletable_subtree`: a soft delete succeeds only if
   everything it hides is deletable.
-* `versions_kept`: a version never disappears without a tombstone; together
-  with the operations never changing a version's fields, versions are immutable.
+* `versions_kept`: a version never disappears without a tombstone, and its
+  description never changes. That its blob keeps the same plain content when
+  it is sealed is not proven yet.
 * `content_frozen`: `write`, `setHead` and `revert` fail on a file that is not
   writable. (A deletable read-only file can still be purged as a whole.)
 * `setProperty_ok`, `removeProperty_ok`: the app-property operations change
@@ -45,27 +46,103 @@ macro "op_cases" h:ident : tactic => `(tactic| (
   repeat' split at $h:ident
   all_goals simp_all))
 
+/-! ### Versions keep their content -/
+
+/-- What never changes about a version: everything but its parent (pruning
+moves it up), `deletedAt` (the version trash), and its blob's hash and
+`sealed`, which change when the same content is sealed (`sealNode`, `rekey`). -/
+def Version.content (v : Version) :=
+  (v.id, v.node, v.version, v.mediaType, v.comment, v.createdBy, v.createdAt)
+
+/-- Every version is still there with the same content, or has left a
+tombstone; version tombstones only grow. -/
+def VersionsKept (s s' : State) : Prop :=
+  (∀ v ∈ s.versions,
+    (∃ v' ∈ s'.versions, v'.content = v.content) ∨ v.id ∈ s'.versionTombstones.map (·.id)) ∧
+  ∀ t ∈ s.versionTombstones, t ∈ s'.versionTombstones
+
+theorem VersionsKept.refl (s : State) : VersionsKept s s :=
+  ⟨fun v hv => .inl ⟨v, hv, rfl⟩, fun _ ht => ht⟩
+
+theorem VersionsKept.trans {s s1 s' : State} (h1 : VersionsKept s s1) (h2 : VersionsKept s1 s') :
+    VersionsKept s s' := by
+  refine ⟨fun v hv => ?_, fun t ht => h2.2 t (h1.2 t ht)⟩
+  rcases h1.1 v hv with ⟨v1, hv1, hc⟩ | ht
+  · rcases h2.1 v1 hv1 with ⟨v', hv', hc'⟩ | ht'
+    · exact .inl ⟨v', hv', hc'.trans hc⟩
+    · have : v1.id = v.id := congrArg Prod.fst hc
+      exact .inr (this ▸ ht')
+  · obtain ⟨t, ht, heq⟩ := List.mem_map.1 ht
+    exact .inr (List.mem_map.2 ⟨t, h2.2 t ht, heq⟩)
+
+/-- Keeping every version as it is, and every tombstone, keeps the versions. -/
+theorem VersionsKept.of_subset {s s' : State} (hv : ∀ v ∈ s.versions, v ∈ s'.versions)
+    (ht : s'.versionTombstones = s.versionTombstones) : VersionsKept s s' :=
+  ⟨fun v h => .inl ⟨v, hv v h, rfl⟩, fun _ h => ht ▸ h⟩
+
+/-- Changing versions only in what `content` leaves out keeps them. -/
+theorem VersionsKept.of_map {s s' : State} (f : Version → Version) (hf : ∀ v, (f v).content = v.content)
+    (hv : s'.versions = s.versions.map f) (ht : s'.versionTombstones = s.versionTombstones) :
+    VersionsKept s s' :=
+  ⟨fun v h => .inl ⟨f v, hv ▸ List.mem_map_of_mem h, hf v⟩, fun _ h => ht ▸ h⟩
+
+theorem removeVersions_kept (s : State) (ids : List Id) : VersionsKept s (s.removeVersions ids) := by
+  refine ⟨fun v hv => ?_, fun t ht => List.mem_append_left _ ht⟩
+  cases hc : ids.contains v.id
+  · refine .inl ⟨{ v with parent := s.survivingParent ids s.versions.length v.parent }, ?_, rfl⟩
+    exact List.mem_map.2 ⟨v, List.mem_filter.2 ⟨hv, by simpa using hc⟩, rfl⟩
+  · refine .inr (List.mem_map.2 ⟨v.tombstone, List.mem_append_right _ ?_, rfl⟩)
+    exact List.mem_map.2 ⟨v, List.mem_filter.2 ⟨hv, hc⟩, rfl⟩
+
+theorem removeNodes_kept (s : State) (ids : List Id) : VersionsKept s (s.removeNodes ids) := by
+  refine ⟨fun v hv => ?_, fun t ht => List.mem_append_left _ ht⟩
+  cases hc : ids.contains v.node
+  · exact .inl ⟨v, List.mem_filter.2 ⟨hv, by simpa using hc⟩, rfl⟩
+  · refine .inr (List.mem_map.2 ⟨v.tombstone, List.mem_append_right _ ?_, rfl⟩)
+    exact List.mem_map.2 ⟨v, List.mem_filter.2 ⟨hv, hc⟩, rfl⟩
+
+theorem setVersionDeleted_kept (s : State) (version : Id) (d : Option Time) :
+    VersionsKept s (s.setVersionDeleted version d) := by
+  refine ⟨fun v hv => .inl ?_, fun _ ht => ht⟩
+  by_cases h : v.id = version
+  · exact ⟨{ v with deletedAt := d }, List.mem_map.2 ⟨v, hv, by simp [h]⟩, rfl⟩
+  · exact ⟨v, List.mem_map.2 ⟨v, hv, by simp [h]⟩, rfl⟩
+
 /-- Close `Modifies s s'` from a hypothesis `h : … = s'` whose nodes are
 `s.modify id f`. -/
 macro "modifies_from" h:ident : tactic => `(tactic| (
   subst $h:ident
   refine ⟨_, _, ?_, rfl, rfl, ?_⟩
   · intro _; rfl
-  · intro v hv; simp [State.modify, addVersion, hv]))
+  · exact VersionsKept.of_subset (by intro v hv; simp [State.modify, addVersion, hv]) rfl))
 
 /-! ### What each successful operation does -/
 
 /-- Shorthand for the shape of a successful operation that changes one node
-and keeps every version (it may add some). -/
+and keeps the content of every version (it may add some and prune some). -/
 def Modifies (s s' : State) : Prop :=
   ∃ id f, (∀ m, (f m).id = m.id) ∧ s'.nodes = (s.modify id f).nodes ∧
-    s'.tombstones = s.tombstones ∧ ∀ v ∈ s.versions, v ∈ s'.versions
+    s'.tombstones = s.tombstones ∧ VersionsKept s s'
 
-theorem createNode_ok {kind id parent name now s s'}
-    (h : createNode kind id parent name now s = .ok s') :
+/-- Pruning after changing one node still changes just that node. -/
+theorem Modifies.removeVersions {s s1 : State} {ids : List Id} (h : Modifies s s1) :
+    Modifies s (s1.removeVersions ids) := by
+  obtain ⟨id, f, hf, hn, ht, hv⟩ := h
+  exact ⟨id, f, hf, hn, ht, hv.trans (removeVersions_kept s1 ids)⟩
+
+/-- `modifies_from` for an operation that prunes afterwards: `h : prune file … = s'`. -/
+macro "pruned_from" h:ident : tactic => `(tactic| (
+  subst $h:ident
+  refine Modifies.removeVersions (ids := State.pruned _ _) ?_
+  refine ⟨_, _, ?_, rfl, rfl, ?_⟩
+  · intro _; rfl
+  · exact VersionsKept.of_subset (by intro v hv; simp [State.modify, addVersion, hv]) rfl))
+
+theorem createNode_ok {kind id parent name sealed now s s'}
+    (h : createNode kind id parent name sealed now s = .ok s') :
     s.find? id = none ∧ s.tombstones.contains id = false ∧
-    s' = { s with nodes := s.nodes ++ [Node.new kind id (some parent) name now] } := by
-  simp only [createNode, State.idUsed, State.idBuried] at h
+    s' = { s with nodes := s.nodes ++ [{ Node.new kind id (some parent) name now with nameSealed := sealed }] } := by
+  simp only [createNode, State.idUsed, State.idBuried, requireKey] at h
   op_cases h
   all_goals (cases h2 : s.find? id <;> simp_all)
 
@@ -118,33 +195,132 @@ theorem purge_ok {id s s'} (h : purge id s = .ok s') :
   simp only [purge] at h
   op_cases h
 
-theorem write_ok {file vid content mediaType comment createdBy now s s'}
-    (h : write file vid content mediaType comment createdBy now s = .ok s') : Modifies s s' := by
-  simp only [write, fileNode, checkWritable, checkVersionLength] at h
+theorem writeAs_ok {sealed file vid content mediaType comment createdBy now s s'}
+    (h : writeAs sealed file vid content mediaType comment createdBy now s = .ok s') : Modifies s s' := by
+  simp only [writeAs, fileNode, checkWritable, checkVersionLength, requireKey] at h
   op_cases h
-  all_goals modifies_from h
+  all_goals pruned_from h
+
+theorem write_ok {file vid content mediaType comment createdBy now s s'}
+    (h : write file vid content mediaType comment createdBy now s = .ok s') : Modifies s s' :=
+  writeAs_ok h
 
 theorem revert_ok {file version vid comment createdBy now s s'}
     (h : revert file version vid comment createdBy now s = .ok s') : Modifies s s' := by
   simp only [revert, fileNode, versionOf, checkWritable, checkVersionLength] at h
   op_cases h
-  all_goals modifies_from h
+  all_goals pruned_from h
 
-/-- The property operations touch nothing but `properties`. -/
-def KeepsContent (s s' : State) : Prop :=
-  s'.nodes = s.nodes ∧ s'.tombstones = s.tombstones ∧ s'.versions = s.versions ∧
-    s'.versionTombstones = s.versionTombstones
+/-- Operations that leave the nodes alone: app properties, the version trash,
+removing unused content, previews. -/
+def KeepsNodes (s s' : State) : Prop :=
+  s'.nodes = s.nodes ∧ s'.tombstones = s.tombstones ∧ VersionsKept s s'
+
+theorem KeepsNodes.removeVersions (s : State) (ids : List Id) : KeepsNodes s (s.removeVersions ids) :=
+  ⟨rfl, rfl, removeVersions_kept s ids⟩
 
 theorem setProperty_ok {key value s s'} (h : setProperty key value s = .ok s') :
-    KeepsContent s s' := by
+    KeepsNodes s s' := by
   simp only [setProperty] at h
   op_cases h
-  all_goals (subst h; exact ⟨rfl, rfl, rfl, rfl⟩)
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
 
-theorem removeProperty_ok {key s s'} (h : removeProperty key s = .ok s') : KeepsContent s s' := by
+theorem removeProperty_ok {key s s'} (h : removeProperty key s = .ok s') : KeepsNodes s s' := by
   simp only [removeProperty] at h
   op_cases h
-  all_goals (subst h; exact ⟨rfl, rfl, rfl, rfl⟩)
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem softDeleteVersion_ok {file version now s s'} (h : softDeleteVersion file version now s = .ok s') :
+    KeepsNodes s s' := by
+  simp only [softDeleteVersion, fileNode, versionOf, checkWritable] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, setVersionDeleted_kept _ _ _⟩)
+
+theorem restoreVersion_ok {file version s s'} (h : restoreVersion file version s = .ok s') :
+    KeepsNodes s s' := by
+  simp only [restoreVersion, fileNode, versionOf, checkWritable] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, setVersionDeleted_kept _ _ _⟩)
+
+theorem gcBlobs_ok {s s'} (h : gcBlobs s = .ok s') : KeepsNodes s s' := by
+  simp only [gcBlobs, pure, Except.pure, Except.ok.injEq] at h
+  subst h
+  exact ⟨rfl, rfl, VersionsKept.refl _⟩
+
+theorem setPreview_ok {node image maxPx now s s'} (h : setPreview node image maxPx now s = .ok s') :
+    KeepsNodes s s' := by
+  simp only [setPreview] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem useAsContainerPreview_ok {node now s s'} (h : useAsContainerPreview node now s = .ok s') :
+    KeepsNodes s s' := by
+  simp only [useAsContainerPreview] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem removePreviews_ok {node s s'} (h : removePreviews node s = .ok s') : KeepsNodes s s' := by
+  simp only [removePreviews] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem signVersion_ok {file version sid signer publicKey now s s'}
+    (h : signVersion file version sid signer publicKey now s = .ok s') : KeepsNodes s s' := by
+  simp only [signVersion, fileNode, versionOf] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem signContainer_ok {sid signer publicKey now s s'}
+    (h : signContainer sid signer publicKey now s = .ok s') : KeepsNodes s s' := by
+  simp only [signContainer] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem verify_ok {sid s s'} (h : verify sid s = .ok s') : s' = s := by
+  simp only [verify] at h
+  op_cases h
+
+theorem addKey_ok {wid secret label dataKey keyId now s s'}
+    (h : addKey wid secret label dataKey keyId now s = .ok s') : KeepsNodes s s' := by
+  simp only [addKey] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem unlock_ok {secret s s'} (h : unlock secret s = .ok s') : KeepsNodes s s' := by
+  simp only [unlock] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem lock_ok {s s'} (h : lock s = .ok s') : KeepsNodes s s' := by
+  simp only [lock, pure, Except.pure] at h
+  cases h
+  exact ⟨rfl, rfl, VersionsKept.refl _⟩
+
+theorem removeKey_ok {wid s s'} (h : removeKey wid s = .ok s') : KeepsNodes s s' := by
+  simp only [removeKey] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem setKeepCopies_ok {file value now s s'} (h : setKeepCopies file value now s = .ok s') :
+    s' = s ∨ Modifies s s' := by
+  simp only [setKeepCopies, checkWritable] at h
+  op_cases h
+  all_goals first
+    | exact .inl h.symm
+    | exact .inr (by pruned_from h)
+
+/-- Emptying the trash removes deletable nodes only, then versions. -/
+theorem emptyTrash_ok {s s'} (h : emptyTrash s = .ok s') :
+    s.trashedNodes.all (·.isDeletable) ∧ (∀ m ∈ s.trashedNodes, m ∈ s.nodes) ∧
+    KeepsNodes (s.removeNodes (s.trashedNodes.map (·.id))) s' := by
+  simp only [emptyTrash, pure, Except.pure, Except.ok.injEq] at h
+  subst h
+  refine ⟨?_, fun m hm => (List.mem_filter.1 hm).1, KeepsNodes.removeVersions _ _⟩
+  apply List.all_eq_true.2
+  intro m hm
+  have := (List.mem_filter.1 hm).2
+  simp only [Bool.and_eq_true] at this
+  exact this.1
 
 theorem setHead_ok {file version now s s'} (h : setHead file version now s = .ok s') :
     s' = s ∨ Modifies s s' := by
@@ -153,6 +329,75 @@ theorem setHead_ok {file version now s s'} (h : setHead file version now s = .ok
   all_goals first
     | exact .inl h.symm
     | exact .inr (by modifies_from h)
+
+theorem map_sublist_freshIds (plan : List (Node × Id × Option Id)) :
+    (plan.map (·.2.1)).Sublist (freshIds plan) := by
+  induction plan with
+  | nil => simp [freshIds]
+  | cons e rest ih =>
+    simp only [freshIds, List.flatMap_cons, List.map_cons] at *
+    exact List.Sublist.cons_cons _ (ih.trans (List.sublist_append_right _ _))
+
+set_option linter.unusedSimpArgs false in
+theorem checkFresh_ok {s : State} {fresh : List Id} {u : Unit} (h : checkFresh s fresh = .ok u) :
+    (∀ i ∈ fresh, s.idUsed i = false ∧ s.idBuried i = false) ∧ fresh.Nodup := by
+  simp only [checkFresh] at h
+  by_cases h1 : (fresh.any s.idUsed || !decide fresh.Nodup) = true
+  · simp [h1, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+  · by_cases h2 : fresh.any s.idBuried = true
+    · simp [h1, h2, throw, throwThe, MonadExceptOf.throw] at h
+    · simp only [Bool.or_eq_true, List.any_eq_true, Bool.not_eq_true', decide_eq_false_iff_not, not_or,
+        not_exists, not_and, Decidable.not_not, Bool.not_eq_true] at h1 h2
+      exact ⟨fun i hi => ⟨h1.1 i hi, h2 i hi⟩, h1.2⟩
+
+theorem copyNodes_ids (id parent : Id) (newName : String) (plan : List (Node × Id × Option Id))
+    (now : Time) : (State.copyNodes id parent newName plan now).map (·.id) = plan.map (·.2.1) := by
+  simp [State.copyNodes, List.map_map]
+
+/-- A copy adds nodes with fresh, distinct IDs and keeps everything else. -/
+theorem copy_ok {id parent name ids now s s'} (h : copy id parent name ids now s = .ok s') :
+    ∃ ns : List Node, (∀ n ∈ ns, s.find? n.id = none ∧ n.id ∉ s.tombstones) ∧
+      (ns.map (·.id)).Nodup ∧ s'.nodes = s.nodes ++ ns ∧ s'.tombstones = s.tombstones ∧
+      VersionsKept s s' := by
+  simp only [copy, requireKey] at h
+  generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at h
+  op_cases h
+  all_goals (
+    subst h
+    obtain ⟨hf, hd⟩ := checkFresh_ok ‹checkFresh s (freshIds plan) = Except.ok _›
+    have hsub := map_sublist_freshIds plan
+    refine ⟨_, ?_, ?_, rfl, rfl, VersionsKept.of_subset (fun v hv => List.mem_append_left _ hv) rfl⟩
+    · intro n hn
+      have : n.id ∈ freshIds plan := by
+        apply hsub.subset
+        rw [← copyNodes_ids id parent _ plan now]
+        exact List.mem_map_of_mem hn
+      have := hf _ this
+      simp only [State.idUsed, State.idBuried, Bool.or_eq_false_iff] at this
+      refine ⟨Option.isSome_eq_false_iff.1 ?_ |> fun h => by simpa using h, ?_⟩
+      · exact this.1.1.1.1
+      · intro ht; simp [ht] at this
+    · rw [copyNodes_ids]; exact hd.sublist hsub)
+
+theorem sealNode_ok {id s s'} (h : sealNode id s = .ok s') :
+    ∃ f : Node → Node, (∀ m, (f m).id = m.id) ∧ s'.nodes = s.nodes.map f ∧
+      s'.tombstones = s.tombstones ∧ VersionsKept s s' := by
+  simp only [sealNode, requireKey] at h
+  op_cases h
+  all_goals (
+    subst h
+    refine ⟨_, ?_, rfl, rfl, VersionsKept.of_map _ ?_ rfl rfl⟩
+    · intro m; split <;> rfl
+    · intro v; split <;> rfl)
+
+theorem rekey_ok {wid secret label dataKey keyId now s s'}
+    (h : rekey wid secret label dataKey keyId now s = .ok s') : KeepsNodes s s' := by
+  simp only [rekey, requireKey] at h
+  op_cases h
+  all_goals (
+    subst h
+    refine ⟨rfl, rfl, VersionsKept.of_map _ ?_ rfl rfl⟩
+    intro v; rfl)
 
 /-! ### Changing one node keeps all IDs and tombstones -/
 
@@ -173,7 +418,7 @@ theorem Modifies.tombstones {s s' : State} (h : Modifies s s') : s'.tombstones =
   obtain ⟨_, _, _, _, ht, _⟩ := h
   exact ht
 
-theorem Modifies.versions {s s' : State} (h : Modifies s s') : ∀ v ∈ s.versions, v ∈ s'.versions := by
+theorem Modifies.versions {s s' : State} (h : Modifies s s') : VersionsKept s s' := by
   obtain ⟨_, _, _, _, _, hv⟩ := h
   exact hv
 
@@ -184,16 +429,22 @@ theorem Modifies.mem_id {s s' : State} (h : Modifies s s') {n : Node} (hn : n �
 
 /-! ### Every operation as one case analysis -/
 
-/-- What a successful operation can be: no change to the tree, a change to one
-node, a new node, a hard delete, or a change to the app properties alone. -/
+/-- What a successful operation can be: no change, a change to one node, a
+new node, a hard delete of deletable nodes (perhaps followed by a change that
+leaves the nodes alone), or a change that leaves the nodes alone. -/
 inductive Outcome (s s' : State) : Prop where
   | same : s' = s → Outcome s s'
   | modifies : Modifies s s' → Outcome s s'
   | creates (n : Node) : s.find? n.id = none → s.tombstones.contains n.id = false →
       s' = { s with nodes := s.nodes ++ [n] } → Outcome s s'
   | purges (sub : List Node) : sub.all (·.isDeletable) → (∀ m ∈ sub, m ∈ s.nodes) →
-      s' = s.removeNodes (sub.map (·.id)) → Outcome s s'
-  | keeps : KeepsContent s s' → Outcome s s'
+      KeepsNodes (s.removeNodes (sub.map (·.id))) s' → Outcome s s'
+  | keeps : KeepsNodes s s' → Outcome s s'
+  | adds (ns : List Node) : (∀ n ∈ ns, s.find? n.id = none ∧ n.id ∉ s.tombstones) →
+      (ns.map (·.id)).Nodup → s'.nodes = s.nodes ++ ns → s'.tombstones = s.tombstones →
+      VersionsKept s s' → Outcome s s'
+  | maps (f : Node → Node) : (∀ m, (f m).id = m.id) → s'.nodes = s.nodes.map f →
+      s'.tombstones = s.tombstones → VersionsKept s s' → Outcome s s'
 
 theorem subtree_sub (s : State) (id : Id) : ∀ m ∈ s.subtree id, m ∈ s.nodes := by
   intro m hm
@@ -219,7 +470,7 @@ theorem outcome {op : Op} {s s' : State} (h : op.apply s = .ok s') : Outcome s s
   | restore id newName now => exact .modifies (restore_ok h)
   | purge id =>
     obtain ⟨h1, rfl⟩ := purge_ok h
-    exact .purges _ h1 (subtree_sub s id) rfl
+    exact .purges _ h1 (subtree_sub s id) ⟨rfl, rfl, VersionsKept.refl _⟩
   | setDeletable id value now =>
     rcases setDeletable_ok h with h' | h'
     · exact .same h'
@@ -236,6 +487,37 @@ theorem outcome {op : Op} {s s' : State} (h : op.apply s = .ok s') : Outcome s s
   | revert file version vid comment createdBy now => exact .modifies (revert_ok h)
   | setProperty key value => exact .keeps (setProperty_ok h)
   | removeProperty key => exact .keeps (removeProperty_ok h)
+  | softDeleteVersion file version now => exact .keeps (softDeleteVersion_ok h)
+  | restoreVersion file version => exact .keeps (restoreVersion_ok h)
+  | setKeepCopies file value now =>
+    rcases setKeepCopies_ok h with h' | h'
+    · exact .same h'
+    · exact .modifies h'
+  | emptyTrash =>
+    obtain ⟨h1, h2, h3⟩ := emptyTrash_ok h
+    exact .purges _ h1 h2 h3
+  | gcBlobs => exact .keeps (gcBlobs_ok h)
+  | setPreview node image maxPx now => exact .keeps (setPreview_ok h)
+  | useAsContainerPreview node now => exact .keeps (useAsContainerPreview_ok h)
+  | removePreviews node => exact .keeps (removePreviews_ok h)
+  | signVersion file version sid signer publicKey now => exact .keeps (signVersion_ok h)
+  | signContainer sid signer publicKey now => exact .keeps (signContainer_ok h)
+  | verify sid => exact .same (verify_ok h)
+  | addKey wid secret label dataKey keyId now => exact .keeps (addKey_ok h)
+  | unlock secret => exact .keeps (unlock_ok h)
+  | lock => exact .keeps (lock_ok h)
+  | removeKey wid => exact .keeps (removeKey_ok h)
+  | createSealed kind id parent name now =>
+    obtain ⟨h1, h2, rfl⟩ := createNode_ok h
+    exact .creates _ h1 h2 rfl
+  | writeSealed file vid content mediaType comment createdBy now => exact .modifies (writeAs_ok h)
+  | copy id parent name ids now =>
+    obtain ⟨ns, h1, h2, h3, h4, h5⟩ := copy_ok h
+    exact .adds ns h1 h2 h3 h4 h5
+  | sealNode id =>
+    obtain ⟨f, h1, h2, h3, h4⟩ := sealNode_ok h
+    exact .maps f h1 h2 h3 h4
+  | rekey wid secret label dataKey keyId now => exact .keeps (rekey_ok h)
 
 /-! ### The theorems -/
 
@@ -252,8 +534,10 @@ theorem tombstones_grow {op : Op} {s s' : State} (h : op.apply s = .ok s') :
   | same h' => subst h'; exact ht
   | modifies hm => rw [hm.tombstones]; exact ht
   | creates n _ _ h' => subst h'; exact ht
-  | purges sub _ _ h' => subst h'; exact List.mem_append_left _ ht
+  | purges sub _ _ hk => rw [hk.2.1]; exact List.mem_append_left _ ht
   | keeps hk => rw [hk.2.1]; exact ht
+  | adds _ _ _ _ ht' _ => rw [ht']; exact ht
+  | maps _ _ _ ht' _ => rw [ht']; exact ht
 
 /-- No node ever carries the ID of a hard-deleted node. -/
 theorem hard_deleted_never_return {op : Op} {s s' : State}
@@ -273,14 +557,29 @@ theorem hard_deleted_never_return {op : Op} {s s' : State}
     rcases List.mem_append.1 hm with hm | hm
     · exact inv m hm
     · simp at hm; subst hm; simpa using hc
-  | purges sub _ _ h' =>
-    subst h'
+  | purges sub _ _ hk =>
     intro m hm
+    rw [hk.1] at hm
+    rw [hk.2.1]
     have ⟨hm1, hm2⟩ := List.mem_filter.1 hm
     simp only [State.removeNodes, List.mem_append, not_or]
     refine ⟨inv m hm1, ?_⟩
     simpa using hm2
   | keeps hk => intro n hn; rw [hk.2.1]; rw [hk.1] at hn; exact inv n hn
+  | adds ns hf _ hn ht _ =>
+    intro m hm
+    rw [ht]
+    rw [hn] at hm
+    rcases List.mem_append.1 hm with hm | hm
+    · exact inv m hm
+    · exact (hf m hm).2
+  | maps f hf hn ht _ =>
+    intro m hm
+    rw [ht]
+    rw [hn] at hm
+    obtain ⟨k, hk, rfl⟩ := List.mem_map.1 hm
+    rw [hf k]
+    exact inv k hk
 
 /-- Node IDs stay unique. -/
 theorem ids_stay_unique {op : Op} {s s' : State} (inv : NodeIdsUnique s) (h : op.apply s = .ok s') :
@@ -299,10 +598,23 @@ theorem ids_stay_unique {op : Op} {s s' : State} (inv : NodeIdsUnique s) (h : op
     subst hb
     obtain ⟨m, hm, rfl⟩ := List.mem_map.1 ha
     exact find?_none hf m hm
-  | purges sub _ _ h' =>
-    subst h'
+  | purges sub _ _ hk =>
+    rw [hk.1]
     exact inv.sublist ((List.filter_sublist).map _)
   | keeps hk => rw [hk.1]; exact inv
+  | adds ns hf hd hn _ _ =>
+    rw [hn, List.map_append]
+    apply List.nodup_append.2
+    refine ⟨inv, hd, ?_⟩
+    intro a ha b hb
+    obtain ⟨m, hm, rfl⟩ := List.mem_map.1 ha
+    obtain ⟨k, hk, rfl⟩ := List.mem_map.1 hb
+    exact find?_none (hf k hk).1 m hm
+  | maps f hf hn _ _ =>
+    rw [hn, List.map_map]
+    have : ((·.id) ∘ f) = (·.id : Node → Id) := funext hf
+    rw [this]
+    exact inv
 
 /-- Two nodes with the same ID are the same node, as long as IDs are unique. -/
 theorem eq_of_id_eq {l : List Node} (hl : (l.map (·.id)).Nodup) {a b : Node}
@@ -325,8 +637,8 @@ theorem non_deletable_survives {op : Op} {s s' : State} (inv : NodeIdsUnique s) 
   | same h' => subst h'; exact ⟨n, hn, rfl⟩
   | modifies hm => exact hm.mem_id hn
   | creates m _ _ h' => subst h'; exact ⟨n, List.mem_append_left _ hn, rfl⟩
-  | purges sub hall hsub h' =>
-    subst h'
+  | purges sub hall hsub hk =>
+    rw [hk.1]
     refine ⟨n, List.mem_filter.2 ⟨hn, ?_⟩, rfl⟩
     cases hc : (sub.map (·.id)).contains n.id
     · rfl
@@ -338,6 +650,8 @@ theorem non_deletable_survives {op : Op} {s s' : State} (inv : NodeIdsUnique s) 
       have := List.all_eq_true.1 hall m hm
       simp_all
   | keeps hk => exact ⟨n, hk.1 ▸ hn, rfl⟩
+  | adds _ _ _ hn' _ _ => exact ⟨n, hn' ▸ List.mem_append_left _ hn, rfl⟩
+  | maps f hf hn' _ _ => exact ⟨f n, hn' ▸ List.mem_map_of_mem hn, hf n⟩
 
 /-- A soft delete succeeds only if everything it hides is deletable. -/
 theorem softDelete_needs_deletable_subtree {id : Id} {now : Time} {s s' : State}
@@ -345,21 +659,18 @@ theorem softDelete_needs_deletable_subtree {id : Id} {now : Time} {s s' : State}
   intro n hn
   exact List.all_eq_true.1 (softDelete_ok h).1 n hn
 
-/-- A version never disappears without leaving a tombstone. No operation changes
-a version's fields (each one keeps `v` itself), so versions are immutable. -/
-theorem versions_kept {op : Op} {s s' : State} (h : op.apply s = .ok s') :
-    ∀ v ∈ s.versions, v ∈ s'.versions ∨ v.id ∈ s'.versionTombstones := by
-  intro v hv
+/-- A version never disappears without leaving a tombstone, and its
+description never changes (only its parent, when pruning moves it up, its
+`deletedAt`, and its blob when it is sealed). Version tombstones only grow. -/
+theorem versions_kept {op : Op} {s s' : State} (h : op.apply s = .ok s') : VersionsKept s s' := by
   cases outcome h with
-  | same h' => subst h'; exact .inl hv
-  | modifies hm => exact .inl (hm.versions v hv)
-  | creates n _ _ h' => subst h'; exact .inl hv
-  | purges sub _ _ h' =>
-    subst h'
-    cases hc : (sub.map (·.id)).contains v.node
-    · exact .inl (List.mem_filter.2 ⟨hv, by simpa using hc⟩)
-    · exact .inr (List.mem_append_right _ (List.mem_map_of_mem (List.mem_filter.2 ⟨hv, hc⟩)))
-  | keeps hk => exact .inl (hk.2.2.1 ▸ hv)
+  | same h' => subst h'; exact VersionsKept.refl _
+  | modifies hm => exact hm.versions
+  | creates n _ _ h' => subst h'; exact VersionsKept.of_subset (fun _ hv => hv) rfl
+  | purges sub _ _ hk => exact (removeNodes_kept s _).trans hk.2.2
+  | keeps hk => exact hk.2.2
+  | adds _ _ _ _ _ hv => exact hv
+  | maps _ _ _ _ hv => exact hv
 
 /-- The checks shared by every content change refuse a file that is not writable. -/
 theorem checkWritable_refuses {s : State} {file : Id} {n : Node} (hn : s.find? file = some n)
@@ -371,17 +682,23 @@ theorem checkWritable_refuses {s : State} {file : Id} {n : Node} (hn : s.find? f
     pure, Except.pure]
   split at h2 <;> simp_all
 
-/-- `write`, `setHead` and `revert` fail on a file that is not writable. -/
+/-- Every operation that changes a file's versions fails on a file that is not
+writable: `write`, `setHead`, `revert`, `softDeleteVersion`, `restoreVersion`
+and `setKeepCopies` (which prunes). `emptyTrash` leaves the versions of such a
+file alone (`State.trashedVersions`). -/
 theorem content_frozen {s : State} {file : Id} {n : Node} (hn : s.find? file = some n)
     (hw : n.isWritable = false) :
-    (∀ vid content mediaType comment createdBy now s',
-      write file vid content mediaType comment createdBy now s ≠ .ok s') ∧
+    (∀ sealed vid content mediaType comment createdBy now s',
+      writeAs sealed file vid content mediaType comment createdBy now s ≠ .ok s') ∧
     (∀ version now s', setHead file version now s ≠ .ok s') ∧
     (∀ version vid comment createdBy now s',
-      revert file version vid comment createdBy now s ≠ .ok s') := by
-  refine ⟨?_, ?_, ?_⟩
-  · intro vid content mediaType comment createdBy now s' h
-    simp only [write] at h
+      revert file version vid comment createdBy now s ≠ .ok s') ∧
+    (∀ version now s', softDeleteVersion file version now s ≠ .ok s') ∧
+    (∀ version s', restoreVersion file version s ≠ .ok s') ∧
+    (∀ value now s', setKeepCopies file value now s ≠ .ok s') := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro sealed vid content mediaType comment createdBy now s' h
+    simp only [writeAs] at h
     op_cases h
     all_goals exact checkWritable_refuses hn hw ‹_› ‹_›
   · intro version now s' h
@@ -392,6 +709,18 @@ theorem content_frozen {s : State} {file : Id} {n : Node} (hn : s.find? file = s
     simp only [revert] at h
     op_cases h
     all_goals exact checkWritable_refuses hn hw ‹_› ‹_›
+  · intro version now s' h
+    simp only [softDeleteVersion] at h
+    op_cases h
+    all_goals exact checkWritable_refuses hn hw ‹_› ‹_›
+  · intro version s' h
+    simp only [restoreVersion] at h
+    op_cases h
+    all_goals exact checkWritable_refuses hn hw ‹_› ‹_›
+  · intro value now s' h
+    simp only [setKeepCopies, checkWritable, hn, hw] at h
+    op_cases h
+    all_goals (revert ‹(if _ then _ else _) = Except.ok _›; split <;> simp)
 
 
 /-! ### From "preserved" to "always"

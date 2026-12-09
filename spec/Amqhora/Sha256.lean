@@ -51,13 +51,19 @@ def hex8 (x : UInt32) : String :=
   let s := String.ofList (Nat.toDigits 16 x.toNat)
   String.ofList (List.replicate (8 - s.length) '0') ++ s
 
-/-- SHA-256 of `msg` as 64 lowercase hex digits. -/
-def hash (msg : ByteArray) : String := Id.run do
+def words (msg : ByteArray) : Array UInt32 := Id.run do
   let m := pad msg
   let mut h := init
   for i in [0:m.size / 64] do
     h := compress h m (64 * i)
-  return String.join (h.toList.map hex8)
+  return h
+
+/-- SHA-256 of `msg` as 64 lowercase hex digits. -/
+def hash (msg : ByteArray) : String := String.join ((words msg).toList.map hex8)
+
+/-- SHA-256 of `msg` as 32 bytes. -/
+def digest (msg : ByteArray) : ByteArray :=
+  ⟨(words msg).foldl (fun a (w : UInt32) => a ++ #[(w >>> 24).toUInt8, (w >>> 16).toUInt8, (w >>> 8).toUInt8, w.toUInt8]) #[]⟩
 
 end Amqhora.Sha256
 

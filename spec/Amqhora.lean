@@ -2,6 +2,13 @@ import Amqhora.Basic
 import Amqhora.Sha256
 import Amqhora.Tree
 import Amqhora.Content
+import Amqhora.Trash
+import Amqhora.Previews
+import Amqhora.Signatures
+import Amqhora.Hmac
+import Amqhora.Encryption
+import Amqhora.Copy
+import Amqhora.Merge
 import Amqhora.Ops
 import Amqhora.Invariants
 import Amqhora.Proofs

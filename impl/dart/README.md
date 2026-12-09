@@ -10,7 +10,7 @@ stores a tree of versioned files in a single SQLite database.
 ```dart
 import 'dart:convert';
 
-import 'package:amqhora/native.dart';
+import 'package:amqhora/amqhora.dart';
 
 void main() {
   final container = createContainer('notes.amqhora');
@@ -35,15 +35,18 @@ void main() {
 }
 ```
 
-- `package:amqhora/amqhora.dart` works on any `CommonDatabase` of
-  `package:sqlite3` and avoids native-only APIs, so web support can follow.
-- `package:amqhora/native.dart` adds `createContainer` and `openContainer`
-  for mobile, desktop and the command line.
+- For mobile, desktop and the command line; the web is not supported.
+  `createContainer` and `openContainer` work on files by path,
+  `AmqhoraContainer.create` and `.open` on any database of `package:sqlite3`.
+- Signatures and field encryption use libsodium through `dart:ffi`
+  (`Sodium`), loaded the first time they are needed: install it with the
+  system's package manager (`brew install libsodium`, `apt install
+  libsodium23`) or bundle it with the app and load it with `Sodium.open`.
 - Failed operations change nothing. A broken rule of the format throws
   `AmqhoraException`; its `AmqhoraErrorCode` has a `value` such as
   `NAME_TAKEN` that is the same in every implementation. Errors of SQLite
   itself (a busy or full database) pass through as `SqliteException`.
-- Compressed or encrypted content, which this version cannot read yet, gives
+- Compressed content, which this version cannot read yet, gives
   `UNSUPPORTED_VERSION`.
 - Opening checks untrusted files: the schema must match the canonical one
   (unknown triggers and views are refused, extension tables are fine), and

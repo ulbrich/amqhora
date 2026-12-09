@@ -2,7 +2,8 @@
 Amqhora specification: every operation. `Vectors.opJson` gives the names the
 conformance tests use.
 -/
-import Amqhora.Content
+import Amqhora.Encryption
+import Amqhora.Copy
 
 namespace Amqhora
 
@@ -22,6 +23,29 @@ inductive Op where
   | revert (file version vid : Id) (comment createdBy : Option String) (now : Time)
   | setProperty (key value : String)
   | removeProperty (key : String)
+  | softDeleteVersion (file version : Id) (now : Time)
+  | restoreVersion (file version : Id)
+  | setKeepCopies (file : Id) (value : Option Nat) (now : Time)
+  | emptyTrash
+  | gcBlobs
+  | setPreview (node : Id) (image : List UInt8) (maxPx : Nat) (now : Time)
+  | useAsContainerPreview (node : Id) (now : Time)
+  | removePreviews (node : Id)
+  | signVersion (file version sid : Id) (signer : Option String) (publicKey : String) (now : Time)
+  | signContainer (sid : Id) (signer : Option String) (publicKey : String) (now : Time)
+  | verify (sid : Id)
+  | addKey (wid : Id) (secret : Secret) (label : Option String) (dataKey : List UInt8) (keyId : Id)
+      (now : Time)
+  | unlock (secret : Secret)
+  | lock
+  | removeKey (wid : Id)
+  | createSealed (kind : Kind) (id parent : Id) (name : String) (now : Time)
+  | writeSealed (file vid : Id) (content mediaType : String) (comment createdBy : Option String)
+      (now : Time)
+  | copy (id parent : Id) (name : Option String) (ids : List Id) (now : Time)
+  | sealNode (id : Id)
+  | rekey (wid : Id) (secret : Secret) (label : Option String) (dataKey : List UInt8) (keyId : Id)
+      (now : Time)
   deriving Repr
 
 def Op.apply : Op → State → Except Error State
@@ -41,5 +65,27 @@ def Op.apply : Op → State → Except Error State
     Amqhora.revert file version vid comment createdBy now
   | .setProperty key value => Amqhora.setProperty key value
   | .removeProperty key => Amqhora.removeProperty key
+  | .softDeleteVersion file version now => Amqhora.softDeleteVersion file version now
+  | .restoreVersion file version => Amqhora.restoreVersion file version
+  | .setKeepCopies file value now => Amqhora.setKeepCopies file value now
+  | .emptyTrash => Amqhora.emptyTrash
+  | .gcBlobs => Amqhora.gcBlobs
+  | .setPreview node image maxPx now => Amqhora.setPreview node image maxPx now
+  | .useAsContainerPreview node now => Amqhora.useAsContainerPreview node now
+  | .removePreviews node => Amqhora.removePreviews node
+  | .signVersion file version sid signer publicKey now =>
+    Amqhora.signVersion file version sid signer publicKey now
+  | .signContainer sid signer publicKey now => Amqhora.signContainer sid signer publicKey now
+  | .verify sid => Amqhora.verify sid
+  | .addKey wid secret label dataKey keyId now => Amqhora.addKey wid secret label dataKey keyId now
+  | .unlock secret => Amqhora.unlock secret
+  | .lock => Amqhora.lock
+  | .removeKey wid => Amqhora.removeKey wid
+  | .createSealed kind id parent name now => Amqhora.createSealed kind id parent name now
+  | .writeSealed file vid content mediaType comment createdBy now =>
+    Amqhora.writeSealed file vid content mediaType comment createdBy now
+  | .copy id parent name ids now => Amqhora.copy id parent name ids now
+  | .sealNode id => Amqhora.sealNode id
+  | .rekey wid secret label dataKey keyId now => Amqhora.rekey wid secret label dataKey keyId now
 
 end Amqhora

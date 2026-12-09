@@ -1,5 +1,10 @@
 package amqhora
 
+import (
+	"crypto/rand"
+	"io"
+)
+
 // CreateOption configures Create.
 type CreateOption interface{ applyCreate(*createOptions) }
 
@@ -13,8 +18,10 @@ type Option interface {
 }
 
 type openOptions struct {
-	clock Clock
-	ids   IDSource
+	clock                    Clock
+	ids                      IDSource
+	random                   io.Reader
+	argonMemory, argonPasses uint32
 }
 
 type createOptions struct {
@@ -69,7 +76,32 @@ func WithDocumentType(s string) CreateOption {
 	return createOnly(func(o *createOptions) { o.documentType = s })
 }
 
+// WithRandom sets the source of random bytes: data keys, salts and nonces
+// (default: crypto/rand). Replaceable so tests can expect exact results.
+func WithRandom(r io.Reader) Option {
+	return sharedOption(func(o *openOptions) {
+		if r != nil {
+			o.random = r
+		}
+	})
+}
+
+// WithArgon2 sets the cost of new passwords: memory in KiB (at least 8) and
+// passes (default DefaultArgon2MemoryKiB, DefaultArgon2Passes). Lower it only
+// for tests; the cost is stored with each password, so any reader can unlock.
+func WithArgon2(memoryKiB, passes uint32) Option {
+	return sharedOption(func(o *openOptions) {
+		o.argonMemory, o.argonPasses = max(memoryKiB, 8), max(passes, 1)
+	})
+}
+
 func (o *openOptions) defaults() {
+	if o.random == nil {
+		o.random = rand.Reader
+	}
+	if o.argonMemory == 0 {
+		o.argonMemory, o.argonPasses = DefaultArgon2MemoryKiB, DefaultArgon2Passes
+	}
 	if o.clock == nil {
 		o.clock = SystemClock{}
 	}

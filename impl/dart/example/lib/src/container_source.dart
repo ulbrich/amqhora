@@ -1,7 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:amqhora/native.dart';
+import 'package:amqhora/amqhora.dart';
 import 'package:flutter/services.dart' show rootBundle;
 
 /// Where the browser's container comes from.

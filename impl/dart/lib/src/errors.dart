@@ -73,7 +73,36 @@ enum AmqhoraErrorCode {
   notAContainer('NOT_A_CONTAINER'),
 
   /// The container needs a newer version of this library.
-  unsupportedVersion('UNSUPPORTED_VERSION');
+  unsupportedVersion('UNSUPPORTED_VERSION'),
+
+  /// The current version of a file cannot go to the trash.
+  isHead('IS_HEAD'),
+
+  /// A preview's size is outside 16 to 4,096 pixels, or the image is not PNG,
+  /// JPEG or WebP.
+  invalidPreview('INVALID_PREVIEW'),
+
+  /// Sealing needs a password or key first.
+  notEncrypted('NOT_ENCRYPTED'),
+
+  /// The data key is needed: unlock first.
+  locked('LOCKED'),
+
+  /// The password or key unlocks nothing.
+  wrongKey('WRONG_KEY'),
+
+  /// The last password or key cannot be removed.
+  lastKey('LAST_KEY'),
+
+  /// A password has 1 to 1,024 bytes, a key 32.
+  invalidKey('INVALID_KEY'),
+
+  /// A signed version cannot be sealed (again): its signature covers what is
+  /// stored.
+  signed('SIGNED'),
+
+  /// The copy to merge belongs to another container.
+  otherContainer('OTHER_CONTAINER');
 
   const AmqhoraErrorCode(this.value);
 

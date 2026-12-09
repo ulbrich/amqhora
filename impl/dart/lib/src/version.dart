@@ -3,7 +3,8 @@ import 'node_id.dart';
 /// The ID of a version: a UUID like node IDs, unique across nodes and versions.
 typedef VersionId = NodeId;
 
-/// One version of a file. Versions never change once written.
+/// One version of a file. Its content and description never change; only its
+/// [parent] (when pruning removes a version above it) and [deletedAt] can.
 final class AmqhoraVersion {
   const AmqhoraVersion({
     required this.id,
@@ -17,6 +18,8 @@ final class AmqhoraVersion {
     required this.createdBy,
     required this.createdAt,
     required this.deletedAt,
+    this.isSealed = false,
+    this.hasText = false,
   });
 
   final VersionId id;
@@ -49,6 +52,14 @@ final class AmqhoraVersion {
   /// When this version was moved to the trash. Versions cannot be moved to the
   /// trash yet, so this is always `null` for now.
   final DateTime? deletedAt;
+
+  /// Whether content, comment and author are sealed (stored encrypted). Then
+  /// [hash] is an HMAC, and [comment] and [createdBy] read as `null` while
+  /// the container is locked.
+  final bool isSealed;
+
+  /// Whether the version has a comment or author, also while they are sealed.
+  final bool hasText;
 
   bool get isDeleted => deletedAt != null;
 

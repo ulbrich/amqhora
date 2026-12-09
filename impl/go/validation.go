@@ -72,7 +72,7 @@ func isAlnum(b byte) bool {
 
 func checkName(name string) error {
 	if !ValidName(name) {
-		return fail(CodeInvalidName, "invalid name %q", name)
+		return fail(CodeInvalidName, "invalid name (%d UTF-8 bytes)", len(name))
 	}
 	return nil
 }

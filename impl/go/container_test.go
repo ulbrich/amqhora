@@ -214,7 +214,8 @@ func TestErrors(t *testing.T) {
 	if !errors.Is(err, amqhora.ErrNameTaken) || errors.Is(err, amqhora.ErrNotFound) || !errors.As(err, &e) {
 		t.Fatalf("got %v", err)
 	}
-	if e.Code != "NAME_TAKEN" || !strings.Contains(err.Error(), `"Docs"`) {
+	// nodes by ID, never by name: a name may be sealed
+	if e.Code != "NAME_TAKEN" || strings.Contains(err.Error(), "Docs") || !strings.Contains(err.Error(), amqhora.RootID.String()) {
 		t.Fatalf("got %q", err.Error())
 	}
 }

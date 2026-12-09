@@ -28,6 +28,15 @@ const (
 	CodeInvalidProperty    Code = "INVALID_PROPERTY"
 	CodeNotAContainer      Code = "NOT_A_CONTAINER"
 	CodeUnsupportedVersion Code = "UNSUPPORTED_VERSION"
+	CodeIsHead             Code = "IS_HEAD" // the current version cannot go to the trash
+	CodeInvalidPreview     Code = "INVALID_PREVIEW"
+	CodeNotEncrypted       Code = "NOT_ENCRYPTED"   // sealing needs a password or key first
+	CodeLocked             Code = "LOCKED"          // the data key is needed: Unlock first
+	CodeWrongKey           Code = "WRONG_KEY"       // the password or key unlocks nothing
+	CodeLastKey            Code = "LAST_KEY"        // the last password or key cannot be removed
+	CodeInvalidKey         Code = "INVALID_KEY"     // a password of 1 to 1,024 bytes, a key of 32
+	CodeSigned             Code = "SIGNED"          // a signed version cannot be sealed (again): its signature covers what is stored
+	CodeOtherContainer     Code = "OTHER_CONTAINER" // a merge needs two copies of one container
 )
 
 // Error is a failed operation. The container is unchanged.
@@ -75,6 +84,15 @@ var (
 	ErrInvalidProperty    = &Error{Code: CodeInvalidProperty}
 	ErrNotAContainer      = &Error{Code: CodeNotAContainer}
 	ErrUnsupportedVersion = &Error{Code: CodeUnsupportedVersion}
+	ErrIsHead             = &Error{Code: CodeIsHead}
+	ErrInvalidPreview     = &Error{Code: CodeInvalidPreview}
+	ErrNotEncrypted       = &Error{Code: CodeNotEncrypted}
+	ErrLocked             = &Error{Code: CodeLocked}
+	ErrWrongKey           = &Error{Code: CodeWrongKey}
+	ErrLastKey            = &Error{Code: CodeLastKey}
+	ErrInvalidKey         = &Error{Code: CodeInvalidKey}
+	ErrSigned             = &Error{Code: CodeSigned}
+	ErrOtherContainer     = &Error{Code: CodeOtherContainer}
 )
 
 func fail(code Code, format string, args ...any) error {

@@ -74,22 +74,36 @@ def nameTaken (s : State) (parent : Id) (name : String) (except : Id) : Bool :=
   s.nodes.any fun n =>
     n.parent == some parent && n.name == name && n.deletedAt.isNone && n.id != except
 
-/-- Whether a node or a version already uses `id`. IDs are unique across both. -/
+/-- Whether comparing a name that is sealed (or not, `sealed`) with the
+names in `parent` needs the key: when a node there that is not soft-deleted
+has a name of the other kind. Sealed names compare by their MACs, plain names
+as they are; only a sealed name against a plain one needs the plain text. -/
+def mixedNames (s : State) (parent : Id) (sealed : Bool) (except : Id) : Bool :=
+  s.nodes.any fun n =>
+    n.parent == some parent && n.deletedAt.isNone && n.id != except && n.nameSealed != sealed
+
+/-- Whether a node, version, signature or key wrapping already uses `id`. IDs
+are unique across all four. -/
 def idUsed (s : State) (id : Id) : Bool :=
-  (s.find? id).isSome || s.versions.any (·.id == id)
+  (s.find? id).isSome || s.versions.any (·.id == id) || s.signatures.any (·.id == id) ||
+    s.keys.any (·.id == id)
 
 /-- Whether `id` belonged to a node or version that was hard-deleted. -/
 def idBuried (s : State) (id : Id) : Bool :=
-  s.tombstones.contains id || s.versionTombstones.contains id
+  s.tombstones.contains id || s.versionTombstones.any (·.id == id)
 
-/-- Remove nodes with all their versions, keeping their IDs as tombstones. -/
+/-- Remove nodes with all their versions and previews, keeping their IDs as
+tombstones. -/
 def removeNodes (s : State) (ids : List Id) : State :=
   { s with
     nodes := s.nodes.filter (fun m => !ids.contains m.id),
+    previews := s.previews.filter (fun p => !ids.contains p.node),
+    signatures := s.signatures.filter fun g =>
+      g.version.all fun v => !(s.versions.any fun w => w.id == v && ids.contains w.node),
     tombstones := s.tombstones ++ ids,
     versions := s.versions.filter (fun v => !ids.contains v.node),
     versionTombstones := s.versionTombstones ++
-      (s.versions.filter (fun v => ids.contains v.node)).map (·.id) }
+      (s.versions.filter (fun v => ids.contains v.node)).map Version.tombstone }
 
 /-- Change one node. Every change increases its `changeCount`. -/
 def modify (s : State) (id : Id) (f : Node → Node) : State :=
@@ -98,24 +112,33 @@ def modify (s : State) (id : Id) (f : Node → Node) : State :=
 
 end State
 
-/-- Create a folder or file. A new file has no content: `write` adds versions. -/
-def createNode (kind : Kind) (id parent : Id) (name : String) (now : Time) (s : State) :
-    Except Error State := do
+/-- Sealing, or comparing a sealed with a plain name, needs the data key:
+`NOT_ENCRYPTED` without any key, `LOCKED` while this connection does not hold
+it. A state check: it comes after the lookups and arguments. -/
+def requireKey (s : State) : Except Error Unit := do
+  if s.keys.isEmpty then throw .notEncrypted
+  unless s.unlocked do throw .locked
+
+/-- Create a folder or file, with a sealed name if `sealed`. A new file has no
+content: `write` adds versions. -/
+def createNode (kind : Kind) (id parent : Id) (name : String) (sealed : Bool) (now : Time)
+    (s : State) : Except Error State := do
   if s.idUsed id then throw .idTaken
   if s.idBuried id then throw .hardDeleted
   unless validName name do throw .invalidName
   let some p := s.find? parent | throw .notFound
   if p.kind == .file then throw .notAFolder
   if s.inTrash parent then throw .inTrash
+  if sealed || s.mixedNames parent sealed id then requireKey s
   if s.nameTaken parent name id then throw .nameTaken
   if s.depth parent + 1 > maxDepth then throw .nestedTooDeep
-  return { s with nodes := s.nodes ++ [Node.new kind id (some parent) name now] }
+  return { s with nodes := s.nodes ++ [{ Node.new kind id (some parent) name now with nameSealed := sealed }] }
 
 def createFolder (id parent : Id) (name : String) (now : Time) (s : State) : Except Error State :=
-  createNode .folder id parent name now s
+  createNode .folder id parent name false now s
 
 def createFile (id parent : Id) (name : String) (now : Time) (s : State) : Except Error State :=
-  createNode .file id parent name now s
+  createNode .file id parent name false now s
 
 /-- Rename a node. A soft-deleted node may take a name that is in use; a node
 below a soft-deleted folder may not (see `nameTaken`). -/
@@ -123,6 +146,9 @@ def rename (id : Id) (name : String) (now : Time) (s : State) : Except Error Sta
   let some n := s.find? id | throw .notFound
   if n.kind == .root then throw .isRoot
   unless validName name do throw .invalidName
+  -- a sealed name is sealed again
+  if n.nameSealed || (n.deletedAt.isNone && s.mixedNames (n.parent.getD rootId) n.nameSealed id) then
+    requireKey s
   -- `getD`: only the root has no parent, and it was refused above
   if n.deletedAt.isNone && s.nameTaken (n.parent.getD rootId) name id then throw .nameTaken
   if n.name == name then return s
@@ -139,6 +165,7 @@ def move (id parent : Id) (now : Time) (s : State) : Except Error State := do
   if p.kind == .file then throw .notAFolder
   if parent == id || (s.ancestors parent).contains id then throw .cycle
   if s.inTrash parent then throw .inTrash
+  if n.deletedAt.isNone && s.mixedNames parent n.nameSealed id then requireKey s
   if n.deletedAt.isNone && s.nameTaken parent n.name id then throw .nameTaken
   if s.depth parent + 1 + s.height id > maxDepth then throw .nestedTooDeep
   if n.parent == some parent then return s
@@ -166,6 +193,9 @@ def restore (id : Id) (newName : Option String) (now : Time) (s : State) : Excep
   if n.deletedAt.isNone then throw .notInTrash
   let name := newName.getD n.name
   unless validName name do throw .invalidName
+  -- a new name of a sealed node is sealed
+  if (newName.isSome && n.nameSealed) || s.mixedNames (n.parent.getD rootId) n.nameSealed id then
+    requireKey s
   -- `getD`: only the root has no parent, and it was refused above
   if s.nameTaken (n.parent.getD rootId) name id then throw .nameTaken
   return s.modify id fun n => { n with name, deletedAt := none, changedAt := now }

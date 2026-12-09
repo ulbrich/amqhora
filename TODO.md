@@ -1,36 +1,35 @@
 # TODO
 
 Work that is agreed but not done yet. Slices and open format decisions are in
-the README (sections 6, 7 and 8.6).
-
-## Streaming content
-
-- Dart: `Stream<List<int>> openRead(file, {version})` and
-  `Future<VersionId> write(file, Stream<List<int>> content, {mediaType, …})`,
-  like `File.openRead` in `dart:io`. Async: one chunk is read or written
-  between awaits, so the UI never blocks for long. This also settles the
-  sync-or-async question for content.
-- Go: `OpenReader(ctx, file) (io.ReadCloser, error)` and
-  `WriteFrom(ctx, file, r io.Reader, mediaType, …) (ID, error)`, one
-  transaction per write.
-- Both: hash while streaming (SHA-256 over the whole content), store chunk by
-  chunk, keep at most one chunk in memory. Reading part of a file
-  (`offset`, `length`) falls out of the chunk table.
-- Conformance: content larger than several chunks, read back in parts.
+the README (sections 7 and 8.6).
 
 ## Other
 
 - Atomic "create a file with content" in one call and one transaction
   (today: `createFile`, then `write`).
-- Version strings must never be reused once versions can be deleted
-  (trash and pruning slice): remember used strings, e.g. in the tombstone.
-- Blob garbage collection (`gc_blobs`): content of purged files stays until
-  then.
 - Proofs still missing: single root, valid parents, no cycles, unique and
   valid names, version invariants (see `spec/README.md`).
-- Merging (README 6.2) must respect the depth limit: concurrent moves can each be
-  valid and together nest a subtree deeper than 255 levels. Decide the fix
-  (like a cycle: the node moved later goes to the root).
+- CMS signatures (README 2.10): `verify` returns `UNSUPPORTED_VERSION` for
+  them today.
+- Lean: prove that `seal` and `rekey` keep each version's plain content
+  (`VersionsKept` compares the description only).
+- Streaming reads and writes are unit-tested only; the conformance runners
+  read content back through them but no generated case reads a byte range.
+- Merge tests: no generated case merges copies that were merged before, so
+  some tie-breaks (`deleted_at` and later in the node order, version strings
+  that differ between copies, chained head fallbacks) are never reached. Add
+  cases with three copies and merges in between.
+- Argon2id runs inside the write transaction of `add_password` and `rekey`
+  (both implementations); derive the key before taking the write lock.
+- SQLite Archive import reads each entry's data whole: modernc exposes no
+  incremental BLOB API (Dart's `package:sqlite3` does; Go needs a look).
+- Dart `seal` checks a blob once per version that uses it, not once per
+  blob; `children()` encodes names to UTF-8 in every sort comparison.
+- Merging again reports `branch` for every file whose other head is still a
+  tip, although nothing changes. Decide whether a repeated merge should
+  report only what it changed.
+- `TestWaitsForAnotherWriter` (Go) failed once with `SQLITE_BUSY` under heavy
+  load and passed 60 runs since; watch it.
 - Run the Go tests with the race detector (`CGO_ENABLED=1 go test -race`).
 
 ## Opening untrusted files

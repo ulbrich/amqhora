@@ -217,10 +217,6 @@ func TestOtherHeadersAndUnsupportedContent(t *testing.T) {
 	if err := open("PRAGMA user_version = 2"); !errors.Is(err, amqhora.ErrUnsupportedVersion) {
 		t.Errorf("newer schema: got %v", err)
 	}
-	if err := open("INSERT INTO encryption_keys (id, key_id, kdf, wrapped_key, created_at) " +
-		"VALUES (zeroblob(16), zeroblob(16), 'raw', x'00', 0)"); !errors.Is(err, amqhora.ErrUnsupportedVersion) {
-		t.Errorf("encrypted: got %v", err)
-	}
 
 	path := filepath.Join(t.TempDir(), "c.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
@@ -256,8 +252,8 @@ func TestForeignSchemaObjectsAreRefused(t *testing.T) {
 		"CREATE TABLE app_data (k TEXT)",
 		"DROP TRIGGER nodes_tombstone; CREATE TRIGGER nodes_tombstone AFTER DELETE ON nodes BEGIN SELECT 1; END",
 		// U+00A0 instead of a space: one unknown column name to SQLite, so blob_hash is no longer guarded
-		"PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = replace(sql, 'version, blob_hash', " +
-			"'version,' || char(160) || 'blob_hash') WHERE name = 'versions_immutable'",
+		"PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = replace(sql, 'node_id, blob_hash', " +
+			"'node_id,' || char(160) || 'blob_hash') WHERE name = 'versions_immutable'",
 	} {
 		path := filepath.Join(t.TempDir(), "s.amqhora")
 		check(t, must[*amqhora.Container](t)(amqhora.Create(ctx, path)).Close())

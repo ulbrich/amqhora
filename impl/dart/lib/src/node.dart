@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'node_id.dart';
 import 'version.dart';
 
@@ -27,11 +29,14 @@ final class AmqhoraNode {
     required this.head,
     required this.isWritable,
     required this.isDeletable,
+    required this.keepCopies,
     required this.changeCount,
     required this.createdAt,
     required this.updatedAt,
     required this.changedAt,
     required this.deletedAt,
+    this.isNameSealed = false,
+    this.nameMac,
   });
 
   final NodeId id;
@@ -52,6 +57,11 @@ final class AmqhoraNode {
   /// `false` if the user protected the node against deletion.
   final bool isDeletable;
 
+  /// Files only: how many previous versions per branch pruning keeps; `null`
+  /// keeps every version. A new file keeps 0, only the current version and
+  /// the tip of every branch. Always 0 for folders.
+  final int? keepCopies;
+
   /// Increases with every change to this node; compare it to detect changes
   /// made by someone else.
   final int changeCount;
@@ -68,6 +78,13 @@ final class AmqhoraNode {
   /// folder is in the trash too, but has no `deletedAt` of its own; use
   /// `AmqhoraContainer.isInTrash` for that.
   final DateTime? deletedAt;
+
+  /// Whether the name is sealed (stored encrypted). A sealed name reads as
+  /// empty while the container is locked.
+  final bool isNameSealed;
+
+  /// A sealed name's keyed hash, which keeps names unique without the key.
+  final Uint8List? nameMac;
 
   bool get isRoot => kind == NodeKind.root;
   bool get isFolder => kind == NodeKind.folder;

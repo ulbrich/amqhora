@@ -4,11 +4,15 @@ Amqhora specification: file content and versions.
 `write` adds a version as a child of the file's current version (its head);
 `setHead` goes back to an older version, so that the next write starts a new
 branch; `revert` copies an old version's content into a new version on top of
-the head. Versions never change. Content is stored once per SHA-256 hash and
-split into chunks of `meta.chunk_size` bytes.
+the head. A version's content and description never change (sealing stores the
+same content sealed). Content is stored
+once per SHA-256 hash and split into chunks of `meta.chunk_size` bytes.
+
+After every `write` and `revert`, pruning hard-deletes the versions that the
+file's `keepCopies` no longer keeps (`prune`).
 -/
 import Amqhora.Tree
-import Amqhora.Sha256
+import Amqhora.Hmac
 
 namespace Amqhora
 
@@ -20,7 +24,72 @@ def findVersion? (s : State) (id : Id) : Option Version :=
 def versionsOf (s : State) (file : Id) : List Version :=
   s.versions.filter (·.node == file)
 
+/-- Every version string `file` has used: its versions' and those of its
+hard-deleted versions. A string is never given out twice. -/
+def usedVersions (s : State) (file : Id) : List String :=
+  (s.versionsOf file).map (·.version) ++
+    (s.versionTombstones.filter (·.node == file)).map (·.version)
+
+/-- The nearest of `p` and its ancestors that is not in `ids`, following at
+most `fuel` parent links. -/
+def survivingParent (s : State) (ids : List Id) : Nat → Option Id → Option Id
+  | 0, p => p
+  | _, none => none
+  | fuel + 1, some p =>
+    if ids.contains p then s.survivingParent ids fuel ((s.findVersion? p).bind (·.parent))
+    else some p
+
+/-- Hard-delete versions: they leave tombstones, and their children move up to
+the nearest ancestor that stays. -/
+def removeVersions (s : State) (ids : List Id) : State :=
+  { s with
+    versions := (s.versions.filter (fun v => !ids.contains v.id)).map fun v =>
+      { v with parent := s.survivingParent ids s.versions.length v.parent },
+    versionTombstones := s.versionTombstones ++
+      (s.versions.filter (fun v => ids.contains v.id)).map Version.tombstone,
+    signatures := s.signatures.filter (·.version.all (!ids.contains ·)) }
+
+/-- Whether a signature covers the version. Signed versions are never pruned. -/
+def isSigned (s : State) (version : Id) : Bool :=
+  s.signatures.any (·.version == some version)
+
+/-- The versions above `p` that are not soft-deleted, nearest first, following
+at most `fuel` parent links. -/
+def liveAncestors (s : State) : Nat → Option Id → List Id
+  | 0, _ => []
+  | _, none => []
+  | fuel + 1, some p =>
+    match s.findVersion? p with
+    | none => []
+    | some v => (if v.deletedAt.isNone then [v.id] else []) ++ s.liveAncestors fuel v.parent
+
+/-- A branch tip: a version that is not soft-deleted and has no descendant
+that is not soft-deleted (the schema's view `version_tips`). -/
+def isTip (s : State) (v : Version) : Bool :=
+  v.deletedAt.isNone &&
+    !s.versions.any fun w => w.deletedAt.isNone && (s.liveAncestors s.versions.length w.parent).contains v.id
+
+/-- The versions of `file` that pruning removes. `keepCopies = none` keeps
+every version. Otherwise the head, every branch tip and every signed version
+stay, the head and the tips each with up to `keepCopies` versions above it that
+are not soft-deleted. Soft-deleted versions neither count nor go: they wait for
+`emptyTrash`. -/
+def pruned (s : State) (file : Id) : List Id :=
+  match s.find? file with
+  | none => []
+  | some n =>
+    match n.keepCopies with
+    | none => []
+    | some k =>
+      let live := (s.versionsOf file).filter (·.deletedAt.isNone)
+      let anchors := live.filter fun v => s.isTip v || n.head == some v.id
+      let kept := anchors.flatMap fun a => a.id :: (s.liveAncestors s.versions.length a.parent).take k
+      (live.filter fun v => !kept.contains v.id && !s.isSigned v.id).map (·.id)
+
 end State
+
+/-- Remove the versions of `file` that its `keepCopies` no longer keeps. -/
+def prune (file : Id) (s : State) : State := s.removeVersions (s.pruned file)
 
 /-- `3` → `4`, `2.1.1` → `2.1.2`. -/
 def incrementLast (v : String) : String :=
@@ -32,13 +101,12 @@ def incrementLast (v : String) : String :=
 
 * The first version is `1`.
 * A child of a version without children increases the last number.
-* Otherwise, or if that string is taken, the child starts branch `b` of its
-  parent: `p.b.1`, with the smallest `b` that no version of the file uses yet.
-  Such a `b` exists among the first `used.length + 1` numbers (pigeonhole), so
-  the `getD` never applies. "Taken" cannot happen while versions are never
-  deleted; it matters once they can be. -/
+* Otherwise, or if the file ever used that string (also a hard-deleted
+  version), the child starts branch `b` of its parent: `p.b.1`, with the
+  smallest `b` that no string of the file uses yet. Such a `b` exists among the
+  first `used.length + 1` numbers (pigeonhole), so the `getD` never applies. -/
 def nextVersion (s : State) (file : Id) (parent : Option Version) : String :=
-  let used := (s.versionsOf file).map (·.version)
+  let used := s.usedVersions file
   match parent with
   | none => "1"
   | some p =>
@@ -50,6 +118,11 @@ def nextVersion (s : State) (file : Id) (parent : Option Version) : String :=
     let b := ((List.range (used.length + 1)).map (· + 1)).find? free |>.getD (used.length + 1)
     p.version ++ "." ++ toString b ++ ".1"
 
+/-- Seal the previews of `node`: once some of its content is sealed, its
+previews are too. -/
+def State.sealPreviews (s : State) (node : Id) : State :=
+  { s with previews := s.previews.map fun p => if p.node == node then { p with sealed := true } else p }
+
 /-- Add a version on top of the file's head and make it the head. The checks
 are done by the callers. -/
 def addVersion (file vid : Id) (blob : Blob) (mediaType : String)
@@ -59,11 +132,12 @@ def addVersion (file vid : Id) (blob : Blob) (mediaType : String)
   let v : Version := {
     id := vid, node := file, parent := head, version := nextVersion s file parent,
     blob := blob.hash, mediaType, comment := nonEmpty comment, createdBy := nonEmpty createdBy,
-    createdAt := now, deletedAt := none }
+    createdAt := now, deletedAt := none, sealed := blob.sealed }
   let s' := s.modify file fun n => { n with head := some vid, updatedAt := now }
   { s' with
     versions := s.versions ++ [v],
-    blobs := if s.blobs.any (·.hash == blob.hash) then s.blobs else s.blobs ++ [blob] }
+    blobs := if s.blobs.any (·.hash == blob.hash) then s.blobs else s.blobs ++ [blob],
+    previews := if blob.sealed then (s.sealPreviews file).previews else s.previews }
 
 /-- First checks of every content operation: the file exists and is a file. -/
 def fileNode (file : Id) (s : State) : Except Error Node := do
@@ -89,8 +163,9 @@ def checkVersionLength (file : Id) (s : State) : Except Error Unit := do
   let parent := ((s.find? file).bind (·.head)).bind s.findVersion?
   if (nextVersion s file parent).utf8ByteSize > maxVersionBytes then throw .versionTooLong
 
-/-- Write new content: a new version on top of the head. -/
-def write (file vid : Id) (content : String) (mediaType : String)
+/-- Write new content: a new version on top of the head. If `sealed`, the
+content, comment and author are sealed, and so are the file's previews. -/
+def writeAs (sealed : Bool) (file vid : Id) (content : String) (mediaType : String)
     (comment createdBy : Option String) (now : Time) (s : State) : Except Error State := do
   if s.idUsed vid then throw .idTaken
   if s.idBuried vid then throw .hardDeleted
@@ -98,22 +173,31 @@ def write (file vid : Id) (content : String) (mediaType : String)
   unless (comment.all validComment) && (createdBy.all validCreatedBy) do throw .invalidText
   let n ← fileNode file s
   checkWritable file n s
+  if sealed then requireKey s
   checkVersionLength file s
   let size := content.utf8ByteSize
-  let blob : Blob := { hash := contentHash content, size, chunks := chunkSizes s.chunkSize size }
-  return addVersion file vid blob mediaType comment createdBy now s
+  let hash := if sealed then contentMac s.dataKey content else contentHash content
+  let blob : Blob := { hash, size, chunks := chunkSizes s.chunkSize size, sealed, content }
+  return prune file (addVersion file vid blob mediaType comment createdBy now s)
+
+def write (file vid : Id) (content : String) (mediaType : String)
+    (comment createdBy : Option String) (now : Time) (s : State) : Except Error State :=
+  writeAs false file vid content mediaType comment createdBy now s
 
 /-- Make an older version the current one. The next write starts a branch
-from it. Setting the version that already is the head changes nothing. -/
+from it. A version in the trash cannot become the head. Setting the version
+that already is the head changes nothing. -/
 def setHead (file version : Id) (now : Time) (s : State) : Except Error State := do
   let n ← fileNode file s
-  let _ ← versionOf file version s
+  let v ← versionOf file version s
   checkWritable file n s
+  if v.deletedAt.isSome then throw .inTrash
   if n.head == some version then return s
   return s.modify file fun n => { n with head := some version, updatedAt := now }
 
 /-- Copy an old version's content and media type into a new version on top of
-the head. -/
+the head. The old version may be in the trash. A sealed version's copy is
+sealed too, so it needs the key. -/
 def revert (file version vid : Id) (comment createdBy : Option String) (now : Time)
     (s : State) : Except Error State := do
   if s.idUsed vid then throw .idTaken
@@ -122,10 +206,11 @@ def revert (file version vid : Id) (comment createdBy : Option String) (now : Ti
   let n ← fileNode file s
   let v ← versionOf file version s
   checkWritable file n s
+  if v.sealed then requireKey s
   checkVersionLength file s
   -- cannot fail: every version's blob exists (`State.versionsValid`)
   let some blob := s.blobs.find? (·.hash == v.blob) | throw .notFound
-  return addVersion file vid blob v.mediaType comment createdBy now s
+  return prune file (addVersion file vid blob v.mediaType comment createdBy now s)
 
 /-! ### App properties
 

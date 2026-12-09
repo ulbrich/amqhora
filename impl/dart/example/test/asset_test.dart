@@ -1,4 +1,4 @@
-import 'package:amqhora/native.dart';
+import 'package:amqhora/amqhora.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'example_container.dart';

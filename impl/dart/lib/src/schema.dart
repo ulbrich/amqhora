@@ -156,10 +156,17 @@ CREATE TABLE signatures (
 CREATE INDEX signatures_version ON signatures(version_id);
 
 -- IDs of hard-deleted nodes and versions, so a merge cannot bring them back.
+-- A version's tombstone keeps its file and version string: strings are never reused.
 CREATE TABLE tombstones (
   id         BLOB    PRIMARY KEY CHECK (length(id) = 16),
-  kind       TEXT    NOT NULL CHECK (kind IN ('node', 'version'))
+  kind       TEXT    NOT NULL CHECK (kind IN ('node', 'version')),
+  node_id    BLOB,                                                      -- versions only: the file
+  version    TEXT,                                                      -- versions only: the version string
+  CHECK ((kind = 'version') = (node_id IS NOT NULL AND version IS NOT NULL)),
+  CHECK (kind = 'version' OR (node_id IS NULL AND version IS NULL))
 ) STRICT, WITHOUT ROWID;
+
+CREATE INDEX tombstones_node ON tombstones(node_id) WHERE node_id IS NOT NULL;
 
 -- Parents must be live folders (or the root). No cycles.
 CREATE TRIGGER nodes_parent_insert BEFORE INSERT ON nodes
@@ -224,8 +231,17 @@ BEGIN
   );
 END;
 
-CREATE TRIGGER versions_immutable BEFORE UPDATE OF id, node_id, version, blob_hash, media_type,
+-- Versions keep what they are. Changes allowed: deleted_at (the version trash), parent_id
+-- (pruning), version (a merge renumbers a duplicate), and sealing, which stores the same
+-- content keyed (blob_hash of a sealed blob) with comment and author sealed (BLOB).
+CREATE TRIGGER versions_immutable BEFORE UPDATE OF id, node_id, blob_hash, media_type,
                                                    comment, created_by, created_at ON versions
+WHEN NEW.id IS NOT OLD.id OR NEW.node_id IS NOT OLD.node_id
+  OR NEW.media_type IS NOT OLD.media_type OR NEW.created_at IS NOT OLD.created_at
+  OR (NEW.blob_hash IS NOT OLD.blob_hash
+      AND (SELECT encryption FROM blobs WHERE hash = NEW.blob_hash) IS NULL)
+  OR (NEW.comment IS NOT OLD.comment AND typeof(NEW.comment) <> 'blob')
+  OR (NEW.created_by IS NOT OLD.created_by AND typeof(NEW.created_by) <> 'blob')
 BEGIN
   SELECT RAISE(ABORT, 'versions are immutable');
 END;
@@ -272,12 +288,12 @@ END;
 
 CREATE TRIGGER nodes_tombstone AFTER DELETE ON nodes
 BEGIN
-  INSERT OR REPLACE INTO tombstones VALUES (OLD.id, 'node');
+  INSERT OR REPLACE INTO tombstones VALUES (OLD.id, 'node', NULL, NULL);
 END;
 
 CREATE TRIGGER versions_tombstone AFTER DELETE ON versions
 BEGIN
-  INSERT OR REPLACE INTO tombstones VALUES (OLD.id, 'version');
+  INSERT OR REPLACE INTO tombstones VALUES (OLD.id, 'version', OLD.node_id, OLD.version);
 END;
 
 -- Everything that is not deleted, directly or through a folder above it,
@@ -304,9 +320,14 @@ LEFT JOIN blobs b    ON b.hash = v.blob_hash;
 CREATE VIEW trash AS
 SELECT * FROM nodes WHERE deleted_at IS NOT NULL;
 
--- Branch tips: live versions without live children.
+-- Branch tips: live versions without live descendants (versions in the trash are looked through).
 CREATE VIEW version_tips AS
+WITH RECURSIVE below(id, top) AS (
+  SELECT id, parent_id FROM versions WHERE parent_id IS NOT NULL
+  UNION SELECT c.id, below.top FROM versions c JOIN below ON c.parent_id = below.id
+)
 SELECT v.* FROM versions v
 WHERE v.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM versions c WHERE c.parent_id = v.id AND c.deleted_at IS NULL);
+  AND NOT EXISTS (SELECT 1 FROM below JOIN versions d ON d.id = below.id
+                  WHERE below.top = v.id AND d.deleted_at IS NULL);
 ''';

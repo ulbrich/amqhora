@@ -8,7 +8,7 @@ library;
 
 import 'dart:io';
 
-import 'package:amqhora/native.dart';
+import 'package:amqhora/amqhora.dart';
 import 'package:amqhora_example/src/example_content.dart';
 
 void main() {

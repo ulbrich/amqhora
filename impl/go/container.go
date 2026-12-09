@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -49,6 +51,11 @@ type Container struct {
 	ids    IDSource
 	info   Info
 	closed bool
+
+	random                   io.Reader
+	argonMemory, argonPasses uint32
+	key                      *dataKey // nil while locked
+	serial                   uint64   // the order in which Merge locks two containers
 }
 
 // Info is what the format records about a container (the meta table). It
@@ -138,6 +145,9 @@ func fileURI(abs string) string {
 	return (&url.URL{Scheme: "file", Path: p, RawQuery: "mode=rw"}).String()
 }
 
+// containers counts the containers this process opened.
+var containers atomic.Uint64
+
 func connect(ctx context.Context, path string, o openOptions) (*Container, error) {
 	dsn := Memory
 	if path != Memory {
@@ -157,7 +167,8 @@ func connect(ctx context.Context, path string, o openOptions) (*Container, error
 		db.Close()
 		return nil, err
 	}
-	c := &Container{db: db, conn: conn, clock: o.clock, ids: o.ids}
+	c := &Container{db: db, conn: conn, clock: o.clock, ids: o.ids, random: o.random,
+		argonMemory: o.argonMemory, argonPasses: o.argonPasses, serial: containers.Add(1)}
 	// Settings every connection needs; SQLite does not store them in the file.
 	// busy_timeout: wait up to 5 s for another connection's write instead of
 	// failing at once.
@@ -273,20 +284,19 @@ func (c *Container) check(ctx context.Context) (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
-	encrypted, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM encryption_keys)")
-	if err != nil {
-		return Info{}, err
-	}
-	if encrypted {
-		return Info{}, fail(CodeUnsupportedVersion, "encrypted containers need a newer version of this package")
-	}
 	if compareVersions(info.MinReaderVersion, FormatVersion) > 0 {
 		return Info{}, fail(CodeUnsupportedVersion, "the container needs a reader for version %s", info.MinReaderVersion)
 	}
 	return info, nil
 }
 
-var versionPattern = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*$`)
+var (
+	versionPattern = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*$`)
+	decimalPattern = regexp.MustCompile(`^-?[0-9]+$`)
+)
+
+// maxTime is the largest time, in milliseconds, a container may record.
+const maxTime = 8_640_000_000_000_000
 
 // readInfo checks and parses the meta table; anything missing or malformed
 // means the database is not a container.
@@ -304,7 +314,7 @@ func readInfo(meta map[string]string) (Info, error) {
 	if !versionPattern.MatchString(info.FormatVersion) {
 		return Info{}, broken("format_version")
 	}
-	if info.MinReaderVersion == "" {
+	if _, ok := meta["min_reader_version"]; !ok {
 		info.MinReaderVersion = info.FormatVersion
 	}
 	if !versionPattern.MatchString(info.MinReaderVersion) {
@@ -314,11 +324,19 @@ func readInfo(meta map[string]string) (Info, error) {
 	if info.ContainerID, err = ParseID(meta["container_id"]); err != nil {
 		return Info{}, broken("container_id")
 	}
+	// plain decimal digits only, as in every implementation; the range is
+	// what Dart's DateTime covers (±8.64e15 ms)
+	if !decimalPattern.MatchString(meta["created_at"]) {
+		return Info{}, broken("created_at")
+	}
 	created, err := strconv.ParseInt(meta["created_at"], 10, 64)
-	if err != nil {
+	if err != nil || created > maxTime || created < -maxTime {
 		return Info{}, broken("created_at")
 	}
 	info.CreatedAt = millis(created)
+	if !decimalPattern.MatchString(meta["chunk_size"]) || strings.HasPrefix(meta["chunk_size"], "-") {
+		return Info{}, broken("chunk_size")
+	}
 	if info.ChunkSize, err = strconv.Atoi(meta["chunk_size"]); err != nil || info.ChunkSize < 1 || info.ChunkSize > MaxChunkSize {
 		return Info{}, broken("chunk_size")
 	}
@@ -435,6 +453,12 @@ func (c *Container) view(ctx context.Context, body func() error) error {
 func (c *Container) insertNew(ctx context.Context, body func(id ID, now int64) error) (ID, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.insertNewLocked(ctx, body)
+}
+
+// insertNewLocked is insertNew for a caller that holds c.mu already, e.g. to
+// change c.key after the commit without another caller seeing it before.
+func (c *Container) insertNewLocked(ctx context.Context, body func(id ID, now int64) error) (ID, error) {
 	id := c.ids.NextID()
 	now := c.now()
 	err := c.transaction(ctx, true, func() error {
@@ -444,6 +468,19 @@ func (c *Container) insertNew(ctx context.Context, body func(id ID, now int64) e
 		return body(id, now)
 	})
 	if err != nil {
+		return ID{}, err
+	}
+	return id, nil
+}
+
+// insertNewIn is insertNew inside a write transaction the caller runs.
+func (c *Container) insertNewIn(ctx context.Context, body func(id ID, now int64) error) (ID, error) {
+	id := c.ids.NextID()
+	now := c.now()
+	if err := c.checkNewID(ctx, id); err != nil {
+		return ID{}, err
+	}
+	if err := body(id, now); err != nil {
 		return ID{}, err
 	}
 	return id, nil
@@ -476,21 +513,26 @@ func (c *Container) transaction(ctx context.Context, write bool, body func() err
 }
 
 func (c *Container) checkNewID(ctx context.Context, id ID) error {
-	used, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1) OR EXISTS (SELECT 1 FROM versions WHERE id = ?1)", id[:])
-	if err != nil {
-		return err
+	used, err := c.idUsed(ctx, id)
+	if err != nil || used {
+		return or(err, fail(CodeIDTaken, "ID %s is in use", id))
 	}
-	if used {
-		return fail(CodeIDTaken, "ID %s is in use", id)
-	}
-	buried, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM tombstones WHERE id = ?)", id[:])
-	if err != nil {
-		return err
-	}
-	if buried {
-		return fail(CodeHardDeleted, "ID %s was hard-deleted", id)
+	buried, err := c.idBuried(ctx, id)
+	if err != nil || buried {
+		return or(err, fail(CodeHardDeleted, "ID %s was hard-deleted", id))
 	}
 	return nil
+}
+
+// idUsed reports whether a node, version, signature or key wrapping has the ID.
+func (c *Container) idUsed(ctx context.Context, id ID) (bool, error) {
+	return c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1) OR EXISTS (SELECT 1 FROM versions WHERE id = ?1) "+
+		"OR EXISTS (SELECT 1 FROM signatures WHERE id = ?1) OR EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?1)", id[:])
+}
+
+// idBuried reports whether the ID belonged to a purged node or version.
+func (c *Container) idBuried(ctx context.Context, id ID) (bool, error) {
+	return c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM tombstones WHERE id = ?)", id[:])
 }
 
 func (c *Container) flag(ctx context.Context, query string, args ...any) (bool, error) {

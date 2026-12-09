@@ -48,46 +48,52 @@ def depthValid (s : State) : Bool :=
   s.nodes.all fun n => s.depth n.id ≤ maxDepth
 
 def noTombstonedNodes (s : State) : Bool :=
-  s.nodes.all fun n => !s.tombstones.contains n.id && !s.versionTombstones.contains n.id
+  s.nodes.all fun n => !s.tombstones.contains n.id && !s.idBuried n.id
 
 def noTombstonedVersions (s : State) : Bool :=
-  s.versions.all fun v => !s.versionTombstones.contains v.id && !s.tombstones.contains v.id
+  s.versions.all fun v => !s.idBuried v.id
 
-/-- A version string follows from its parent's: `1` for the first version,
-else the parent's with the last number increased, or a branch `parent.b.1`. -/
-def followsFrom (parent : Option String) (v : String) : Bool :=
+/-- A version string descends from its parent's: the same numbers but for the
+last one of the parent, which is at least as large, then more numbers or a
+larger last one. Writing increases the last number or appends `.b.1`; pruning
+moves a version up to an older ancestor, whose string it still descends from.
+The first version of a file (no parent) is `1`, unless pruning removed it. -/
+def descendsFrom (parent : Option String) (v : String) : Bool :=
   match parent with
-  | none => v == "1"
+  | none => true
   | some p =>
-    v == incrementLast p ||
-      (v.startsWith (p ++ ".") && v.endsWith ".1" && (v.splitOn ".").length == (p.splitOn ".").length + 2)
+    let ps := p.splitOn "."
+    let vs := v.splitOn "."
+    let k := ps.length - 1
+    vs.take k == ps.take k && ps.length ≤ vs.length &&
+      (if ps.length == vs.length then ps[k]!.toNat! < vs[k]!.toNat!
+       else ps[k]!.toNat! ≤ vs[k]!.toNat!)
 
 /-- Every version belongs to an existing file; its parent is a version of the
-same file; version strings are unique per file, have the form `1`, `2.1.1`
-(an odd number of positive numbers, at most 255 bytes) and follow from their
-parent's. -/
+same file; version strings are unique per file, also among the strings of
+hard-deleted versions, have the form `1`, `2.1.1` (an odd number of positive
+numbers, at most 255 bytes) and descend from their parent's. -/
 def versionsValid (s : State) : Bool :=
   s.versions.all fun v =>
     (s.find? v.node).any (·.kind == .file) &&
     (match v.parent with
      | none => true
      | some p => (s.findVersion? p).any (·.node == v.node)) &&
-    ((s.versionsOf v.node).filter (·.version == v.version)).length == 1 &&
+    ((s.usedVersions v.node).filter (· == v.version)).length == 1 &&
     validVersionString v.version && v.version.utf8ByteSize ≤ maxVersionBytes &&
     (v.version.splitOn ".").length % 2 == 1 &&
-    followsFrom ((v.parent.bind s.findVersion?).map (·.version)) v.version &&
-    v.deletedAt.isNone &&
+    descendsFrom ((v.parent.bind s.findVersion?).map (·.version)) v.version &&
     v.comment.all (fun c => !c.isEmpty && validComment c) &&
     v.createdBy.all (fun c => !c.isEmpty && validCreatedBy c) &&
     (s.blobs.any (·.hash == v.blob)) && validMediaType v.mediaType
 
-/-- Only files have a head, and it is one of their versions. A file with
-versions has a head. -/
+/-- Only files have a head, and it is one of their versions, not in the
+trash. A file with versions has a head. -/
 def headsValid (s : State) : Bool :=
   s.nodes.all fun n =>
     match n.head with
     | none => n.kind != .file || (s.versionsOf n.id).isEmpty
-    | some h => n.kind == .file && (s.findVersion? h).any (·.node == n.id)
+    | some h => n.kind == .file && (s.findVersion? h).any fun v => v.node == n.id && v.deletedAt.isNone
 
 /-- Blobs are unique per hash and split into chunks of exactly the chunk
 size, the last one shorter. (Once `chunk_size` can change, older blobs keep
@@ -96,21 +102,63 @@ def blobsValid (s : State) : Bool :=
   (s.blobs.map (·.hash)).eraseDups.length == s.blobs.length &&
   s.blobs.all fun b => b.chunks == chunkSizes s.chunkSize b.size
 
-/-- Folders and the root are always writable: the flag is about content. -/
+/-- Folders and the root are always writable and keep `keepCopies = 0`: both
+are about content. -/
 def flagsValid (s : State) : Bool :=
-  s.nodes.all fun n => n.kind == .file || n.isWritable
+  s.nodes.all fun n => n.kind == .file || (n.isWritable && n.keepCopies == some 0)
 
 /-- App properties: each key once, keys and values within their limits. -/
 def propertiesValid (s : State) : Bool :=
   (s.properties.map (·.1)).eraseDups.length == s.properties.length &&
     s.properties.all fun (k, v) => validPropertyKey k && validPropertyValue v
 
+/-- Previews belong to existing nodes, at most one per node and size; sizes are
+16 to 4,096 pixels and the media type is the image's. -/
+def previewsValid (s : State) : Bool :=
+  s.previews.all (fun p =>
+    (s.find? p.node).isSome && validPreviewPx p.maxPx && previewMediaType p.image == some p.mediaType &&
+      (s.previews.filter fun q => q.node == p.node && q.maxPx == p.maxPx).length == 1)
+
+/-- Signatures have unique IDs, unlike any node or version; a version's
+signature belongs to an existing version and its payload is that version's. -/
+def signaturesValid (s : State) : Bool :=
+  let ids := s.signatures.map (·.id)
+  ids.eraseDups.length == ids.length &&
+  s.signatures.all fun g =>
+    (s.find? g.id).isNone && !s.versions.any (·.id == g.id) &&
+    g.signer.all (fun t => !t.isEmpty && validCreatedBy t) &&
+    match g.version with
+    | some v => (s.findVersion? v).any (s.versionPayload · == g.payload)
+    | none => true
+
+/-- Field encryption: wrappings have unique IDs, unlike any node, version or
+signature, valid secrets and labels; once there is a wrapping there is a
+32-byte data key. Anything sealed needs a key; the root's name is never
+sealed. A version is sealed exactly when its blob is, and a sealed blob is
+keyed by the MAC (so no plain blob shares its hash by accident). Every preview
+of a node with sealed content is sealed. Sealed and plain names never collide
+(`namesUnique` compares the plain names). -/
+def encryptionValid (s : State) : Bool :=
+  let ids := s.keys.map (·.id)
+  let sealedAny := s.nodes.any (·.nameSealed) || s.versions.any (·.sealed) ||
+    s.blobs.any (·.sealed) || s.previews.any (·.sealed)
+  ids.eraseDups.length == ids.length &&
+  s.keys.all (fun w =>
+    w.secret.valid && w.label.all (fun t => !t.isEmpty && validCreatedBy t) &&
+    (s.find? w.id).isNone && !s.versions.any (·.id == w.id) && !s.signatures.any (·.id == w.id)) &&
+  (s.keys.isEmpty || s.dataKey.length == 32) &&
+  (!sealedAny || !s.keys.isEmpty) &&
+  (!s.unlocked || !s.keys.isEmpty) &&
+  s.nodes.all (fun n => n.kind != .root || !n.nameSealed) &&
+  s.versions.all (fun v => (s.blobs.find? (·.hash == v.blob)).any (·.sealed == v.sealed)) &&
+  s.previews.all (fun p => p.sealed || !s.versions.any (fun v => v.node == p.node && v.sealed))
+
 /-- Every invariant of a valid container. -/
 def wellFormed (s : State) : Bool :=
   s.onlyRoot && s.idsUnique && s.parentsValid && s.acyclic && s.namesUnique &&
     s.namesValid && s.noTombstonedNodes && s.noTombstonedVersions && s.versionsValid &&
     s.headsValid && s.blobsValid && s.flagsValid && validChunkSize s.chunkSize &&
-    s.depthValid && s.propertiesValid
+    s.depthValid && s.propertiesValid && s.previewsValid && s.signaturesValid && s.encryptionValid
 
 end State
 

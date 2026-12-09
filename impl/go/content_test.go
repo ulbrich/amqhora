@@ -38,6 +38,7 @@ func TestVersions(t *testing.T) {
 	ctx := context.Background()
 	c := newContainer(t)
 	file := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
+	check(t, c.SetKeepCopies(ctx, file, amqhora.KeepAll))
 	v1 := must[amqhora.ID](t)(c.Write(ctx, file, []byte("one"), "text/plain", amqhora.WithAuthor("Jane")))
 	v2 := must[amqhora.ID](t)(c.Write(ctx, file, []byte("two"), "text/plain", amqhora.WithComment("")))
 	check(t, c.SetHead(ctx, file, v1))
@@ -65,6 +66,56 @@ func TestVersions(t *testing.T) {
 	}
 	if v := must[amqhora.Version](t)(c.Version(ctx, v4)); *v.Parent != v3 || v.Comment != "Back to two" {
 		t.Fatalf("got %+v", v)
+	}
+}
+
+func TestKeepCopies(t *testing.T) {
+	ctx := context.Background()
+	c := newContainer(t)
+	file := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
+	if n := must[amqhora.Node](t)(c.Node(ctx, file)); n.KeepCopies != 0 {
+		t.Fatalf("a new file keeps %d copies", n.KeepCopies)
+	}
+	v1 := must[amqhora.ID](t)(c.Write(ctx, file, []byte("one"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, file, []byte("two"), "text/plain"))
+	if _, err := c.Version(ctx, v1); !errors.Is(err, amqhora.ErrNotFound) {
+		t.Fatalf("the first version was not pruned: %v", err)
+	}
+	check(t, c.SetKeepCopies(ctx, file, amqhora.KeepAll))
+	if n := must[amqhora.Node](t)(c.Node(ctx, file)); n.KeepCopies != amqhora.KeepAll {
+		t.Fatalf("got %d", n.KeepCopies)
+	}
+	var e *amqhora.Error
+	if err := c.SetKeepCopies(ctx, file, -2); err == nil || errors.As(err, &e) {
+		t.Fatalf("a negative count is a plain error, got %v", err)
+	}
+}
+
+func TestVersionTrash(t *testing.T) {
+	ctx := context.Background()
+	c := newContainer(t)
+	file := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
+	check(t, c.SetKeepCopies(ctx, file, amqhora.KeepAll))
+	v1 := must[amqhora.ID](t)(c.Write(ctx, file, []byte("one"), "text/plain"))
+	v2 := must[amqhora.ID](t)(c.Write(ctx, file, []byte("two"), "text/plain"))
+	if err := c.SoftDeleteVersion(ctx, file, v2); !errors.Is(err, amqhora.ErrIsHead) {
+		t.Fatalf("got %v", err)
+	}
+	check(t, c.SoftDeleteVersion(ctx, file, v1))
+	if v := must[amqhora.Version](t)(c.Version(ctx, v1)); !v.IsDeleted() {
+		t.Fatal("not in the trash")
+	}
+	// a version in the trash can still be read
+	if got := must[[]byte](t)(c.ReadVersion(ctx, file, v1)); string(got) != "one" {
+		t.Fatalf("got %q", got)
+	}
+	check(t, c.EmptyTrash(ctx))
+	if v := must[amqhora.Version](t)(c.Version(ctx, v2)); v.Parent != nil {
+		t.Fatal("the child of a hard-deleted version keeps its parent")
+	}
+	check(t, c.GCBlobs(ctx))
+	if blobs := must[amqhora.Dump](t)(c.Dump(ctx)).Blobs; len(blobs) != 1 {
+		t.Fatalf("%d blobs left", len(blobs))
 	}
 }
 

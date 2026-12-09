@@ -12,9 +12,9 @@ packages" (Wikipedia)
 
 > **Status:** draft. Schema version 1 is not frozen yet; the name and the magic
 > number may still change. The folder tree, content, versions and app
-> properties are specified in Lean, proven in part, and implemented in Dart and
-> Go, which pass all conformance tests. Pruning, merging, previews, encryption
-> and signatures are designed (section 6) but not implemented. Section 8.6 has
+> properties, pruning, the trash, previews, field encryption, Ed25519
+> signatures, copies and merging are specified in Lean, proven in part, and
+> implemented in Dart and Go, which pass all conformance tests. Section 8.6 has
 > the details.
 
 ```mermaid
@@ -48,7 +48,7 @@ compares Amqhora with ZIP and other formats.
 3. [Operations and errors](#3-operations-and-errors)
 4. [Data model](#4-data-model)
 5. [Rules for readers and writers](#5-rules-for-readers-and-writers)
-6. [Designed, not yet implemented](#6-designed-not-yet-implemented)
+6. [Merging copies of a container](#6-merging-copies-of-a-container)
 7. [Open decisions](#7-open-decisions)
 8. [Specification and implementations](#8-specification-and-implementations)
 9. [Prior art and alternatives](#9-prior-art-and-alternatives)
@@ -65,7 +65,7 @@ compares Amqhora with ZIP and other formats.
 
 ```dart
 import 'dart:convert';
-import 'package:amqhora/native.dart';
+import 'package:amqhora/amqhora.dart';
 
 final container = createContainer('notes.amqhora');
 final docs = container.createFolder('Docs');                  // in the root
@@ -155,8 +155,10 @@ flowchart TD
 - Unique among the nodes of a folder that are not soft-deleted (`NAME_TAKEN`).
   A node inside a soft-deleted folder still holds its name.
 - Names Windows forbids (`<>:"\|?*`, `CON`, `NUL`, …) are allowed. Export to
-  a file system escapes them and renames case-only pairs on case-insensitive
-  file systems.
+  a folder of the file system refuses them, and names that differ only in
+  case, before it writes anything (2.13).
+- A leading U+FEFF (byte order mark) is part of the name like any other
+  character; readers must not drop it when they decode UTF-8.
 
 ### 2.3 Versions form a tree per file
 
@@ -202,12 +204,54 @@ RCS revision numbers. It is a display value: the tree is stored in
 | Child of a version that already has one (a branch) | Append `.b.1`, with the smallest branch number `b` from that version not used yet | first branch from `1`: `1.1.1`; second: `1.2.1`; from `1.1.1`: `1.1.1.1.1` |
 | The computed string already exists in the file | Treat it as a branch | |
 
-Strings are unique per file and never reused. They contain digits and dots
+Strings are unique per file and never reused, also not after a version was
+hard-deleted: its tombstone keeps the string (2.5). They contain digits and dots
 only (positive numbers without leading zeros, like `1.2.2.5`) and are at most
 255 bytes long; the schema's CHECK constraint enforces both. Only deeply nested
 branches reach the length limit, after about 63 rounds of "go back one
 version, then write". A `write` or `revert` whose new string would be longer
 fails with `VERSION_TOO_LONG`.
+
+#### Pruning and the version trash
+
+Most files need no history, so by default a file keeps only its newest
+versions: `nodes.keep_copies` says how many **previous versions are kept per
+branch**.
+
+| `keep_copies` | Kept |
+|---|---|
+| `0` (default) | The head and the tip of every branch |
+| `n` | The head and every tip, each with up to `n` versions above it |
+| `NULL` | Every version |
+
+- **Pruning** runs in the same transaction as every `write` and `revert`, and
+  when `set_keep_copies(file, n)` changes the value. It hard-deletes the
+  versions no longer kept: they leave tombstones, and their children move up
+  to the nearest version that stays (`parent_id` is the only column of a
+  version besides `deleted_at` that can change). A tip is a version not in the
+  trash without a descendant that is not in the trash (view `version_tips`).
+- **A single version can go to the trash** (`soft_delete_version`, only
+  `deleted_at` changes) and come back (`restore_version`). The head cannot
+  (`IS_HEAD`), and a version in the trash cannot become the head (`IN_TRASH`
+  from `set_head`); it can still be read and copied with `revert`.
+- Versions in the trash do not count as copies and are not pruned; they stay
+  until the trash is emptied (2.5).
+- All of this changes the file's content, so it needs a writable file outside
+  the trash (`NOT_WRITABLE`, `IN_TRASH`). `set_keep_copies` changes
+  `changed_at`, like a flag.
+
+```mermaid
+flowchart LR
+  subgraph before["keep_copies = NULL"]
+    a1["1"] --> a2["2"] --> a3["3"]
+    a1 --> a4["1.1.1"]
+  end
+  subgraph after["after set_keep_copies(0)"]
+    b3["3"]
+    b4["1.1.1 (head)"]
+  end
+  before -- "1 and 2 pruned, 3 and 1.1.1 move up" --> after
+```
 
 ### 2.4 Content is stored once, in chunks
 
@@ -230,11 +274,12 @@ flowchart LR
   SQLite's 1 GB limit, and a reader needs only one chunk in memory.
 - Because the hash covers the whole content, the same content has the same
   hash whatever the chunk size, which merging relies on.
-- A blob can be compressed (`deflate`) or sealed (6.4), each chunk on its
+- A blob can be compressed (`deflate`, 📐) or sealed (2.11), each chunk on its
   own. The libraries do not write either yet and refuse to read them
   (`UNSUPPORTED_VERSION`).
-- Blobs no longer used by any version are removed by garbage collection, not
-  by cascade (`gc_blobs`, not implemented yet).
+- Blobs no longer used by any version, also not by one in the trash, are
+  removed by `gc_blobs`, not by cascade: purging and pruning are quick, and the
+  content of a purged file can be collected later in one go.
 
 ### 2.5 Trash and hard delete
 
@@ -244,7 +289,7 @@ stateDiagram-v2
   Live --> SoftDeleted: soft_delete
   SoftDeleted --> Live: restore (optionally with a new name)
   Live --> Purged: purge
-  SoftDeleted --> Purged: purge
+  SoftDeleted --> Purged: purge or empty_trash
   Purged --> [*]: ID kept as a tombstone, never usable again
 ```
 
@@ -258,12 +303,18 @@ stateDiagram-v2
 - **Hard delete** (`purge`) removes the node, everything inside it and all
   their versions. Their IDs go to `tombstones`; using such an ID again fails
   with `HARD_DELETED`.
+- **`empty_trash`** hard-deletes everything in the trash that can be: every
+  soft-deleted node with everything inside it, then every version in the
+  trash (2.3). It never fails. It skips a soft-deleted folder if something
+  inside it was made non-deletable after it went to the trash, and the
+  versions in the trash of a read-only file, or of a file that stays in the
+  trash.
 
 #### Tombstones
 
 A tombstone is the ID of a hard-deleted node or version: a record that it
 existed and was deleted **on purpose**. Copies of a container are merged
-(6.2), and a merge is essentially a union: whatever one copy has and the other
+(section 6), and a merge is essentially a union: whatever one copy has and the other
 lacks is added. Without tombstones, a purge would not survive a merge, because
 a copy that lacks a row cannot tell "I never had it" from "I deleted it":
 
@@ -281,9 +332,10 @@ sequenceDiagram
 
 Tombstones also make IDs single-use: a purged ID can never name a new node
 or version (`HARD_DELETED`), so a later merge cannot mistake a new file for
-the old one. Tombstones only grow; each costs one 16-byte ID and its kind.
-`export_clean_copy` (planned, see 3.1) drops them, because a fresh copy that was
-never shared has nothing to merge with.
+the old one. A version's tombstone also keeps its file and version string, so
+that the string is never given to another version. Tombstones only grow; each costs one 16-byte ID and its kind.
+`export_clean_copy` (2.13) drops them, because a fresh copy that was never
+shared has nothing to merge with.
 
 ### 2.6 Flags: `is_writable` and `is_deletable`
 
@@ -332,38 +384,306 @@ as a typed object (`ContainerInfo` in Dart, `Info` in Go):
 | `document_type` | `application/vnd.example.project` | Optional: which kind of app document this is |
 | `chunk_size` | `4194304` | Chunk size for new content (2.4) |
 
+Numbers in `meta` are plain decimal digits (no sign for `chunk_size`, no
+spaces, no hex), and `created_at` lies within ±8.64 × 10^15 ms; anything else
+means the file is not a container (`NOT_A_CONTAINER`).
+
 Apps keep their own metadata in **`container_properties`**: keys of 1 to 255
 UTF-8 bytes, text values of at most 64 KiB (`INVALID_PROPERTY`, key checked
 first). Setting a key replaces its value; removing a key that is not set does
 nothing. Values are plain text: encode numbers and dates (e.g. ISO 8601), and
 never store secrets there (properties are not encrypted).
 
+### 2.9 Previews
+
+`previews` holds images that file managers and apps can show without opening
+the app. **The app decides what gets a preview**; the library only stores
+images and never renders or decodes them.
+
+- A preview belongs to a node; the root's previews stand for the container.
+- A node has one preview per size: `max_px` is the longest side, 16 to 4,096
+  pixels, as the app says. The image is PNG, JPEG or WebP, stored raw; the
+  library takes the media type from its magic number (`INVALID_PREVIEW` for
+  anything else or another size).
+- `set_preview(node, image, max_px)` replaces the preview of that size;
+  `set_container_preview(image, max_px)` is the same for the root.
+  `use_as_container_preview(node)` makes the root's previews copies of the
+  node's, for example of the main document. `remove_previews(node)` removes
+  all of a node's.
+- `get_preview(node, min_px)` returns the smallest preview at least `min_px`
+  large, else the largest; `list_previews(node)` returns them all.
+- Previews are not versioned and not part of the tree's state: a node in the
+  trash or a read-only file can get new ones, and they change neither
+  `changed_at` nor `change_count`. They go with their node when it is purged.
+- If a node's content is sealed, its previews MUST be sealed too (2.11).
+
+OS integrations (Quick Look, Windows thumbnail handlers, Linux thumbnailers)
+read the container preview with one query and recognise the format by the
+magic number at byte offset 68, whatever the file is called.
+
+### 2.10 Signatures
+
+Signatures are optional, can be added by several people, and do **not** make a
+file read-only.
+
+| Scheme | For | Trust | Status |
+|---|---|---|---|
+| `ed25519` (RFC 8032) | Integrity and authorship, simple and fast | The public key is stored with the signature; whose it is is settled outside the file, as with minisign or SSH signatures | ✅ |
+| `cms` (RFC 5652) | Legally binding signatures (eIDAS) | X.509 chain inside the signature, optionally an RFC 3161 timestamp; compatible with the CAdES profiles of eIDAS | 📐 (`verify` returns `UNSUPPORTED_VERSION`) |
+
+`payload` holds the exact signed bytes, JSON in RFC 8785 canonical form, so
+verifying never rebuilds them from scratch. Payloads contain only strings and
+integers; IDs are UUIDs in lowercase text form, hashes lowercase hex.
+
+- **Scope `version`:** `scope`, `node_id`, `version_id`, `blob_hash`, `size`,
+  `media_type`, `created_at`, and `comment` and `created_by` if the version
+  has them. A sealed version has `comment_mac` and `created_by_mac` instead:
+  HMAC-SHA-256 with the content key (2.11) in hex, so the payload reveals
+  nothing, and signing or verifying it needs the container unlocked. Not the
+  name or path (files can be renamed) and not the version string (merges
+  renumber it).
+- **Scope `container`:** `scope`, `container_id`, `signed_at`, and `files`:
+  every file outside the trash that has content, sorted by node ID, each with
+  `node_id`, `version_id` (the head) and `blob_hash`.
+- `sign_version(file, version, key, signer)` signs a version that is not in
+  the trash; `sign_container(key, signer)` the container as it is now.
+  `signer` is a display name, at most 1 KiB like an author. A signature's ID
+  is unique among nodes, versions, signatures and keys.
+- `verify(signature)` checks the signature and compares the payload with the
+  container as it is now: **valid**; **changed**, for a container signature
+  whose files changed since; or **invalid**, for a wrong signature or a
+  payload that no longer matches. The library verifies; whether a key is
+  trusted is the app's decision. `list_signatures` lists them.
+- **Signed versions are never pruned.** Deleting one on purpose
+  (`empty_trash`, `purge`) removes its signatures.
+
+```json
+{"blob_hash":"2cf24dba…","created_at":1700000003000,"media_type":"text/plain","node_id":"00000000-0000-0000-0000-000000000001","scope":"version","size":5,"version_id":"00000000-0000-0000-0000-000000000065"}
+```
+
+### 2.11 Encryption
+
+Two independent options, both optional.
+
+**Whole file:** [SQLCipher](https://www.zetetic.net/sqlcipher/) (or SQLite's
+commercial SEE) encrypts every page, hiding names, structure, sizes and times.
+The price: every reader needs that SQLite build, the format cannot be detected,
+there are no previews for file managers, and one key covers everything. The
+format defines nothing for it; apps use it on top.
+
+**Field encryption** seals single values, so structure and metadata stay
+readable:
+
+| Field | Sealed form |
+|---|---|
+| `nodes.name` | `BLOB` in `name`, plus `name_mac` for name uniqueness |
+| Content | `blobs.encryption = 'xchacha20poly1305'`, each chunk sealed on its own |
+| `versions.comment`, `versions.created_by` | `BLOB`, sealed with the content |
+| Previews of a file with sealed content | `previews.encryption` |
+
+The app chooses per node and per write what to seal: `create_folder` and
+`create_file` with a sealed name (every later rename seals the new name too),
+and `write` with sealed content. `revert` to a sealed version makes a sealed
+copy. Sealing a file's content seals its previews, now and later.
+
+```mermaid
+flowchart LR
+  pw["password"] -- Argon2id --> kek1["key-encryption key"]
+  appkey["app key (keychain, server)"] --> kek2["key-encryption key"]
+  kek1 -- unwraps --> dk["data key<br/>random, 256 bits"]
+  kek2 -- unwraps --> dk
+  dk -- HKDF --> k1["sealing key"]
+  dk -- HKDF --> k2["name MAC key"]
+  dk -- HKDF --> k3["content key"]
+```
+
+- **Keys.** A random 256-bit data key, with a random 16-byte `key_id`, seals
+  everything. `encryption_keys` stores it only wrapped, once per way of
+  unlocking: `argon2id` (a password of 1 to 1,024 bytes; RFC 9106, version
+  0x13, one lane, salt and cost in `kdf_params` as
+  `{"salt":"<hex>","memory_kib":65536,"passes":3,"lanes":1}`) or `raw` (a
+  256-bit key from the app). Several wrappings allow several passwords or a
+  recovery key, and changing a password re-encrypts no content.
+- **Derived keys.** HKDF-SHA-256 (RFC 5869) with an empty salt derives 32
+  bytes each with the info `amqhora/1 seal` (sealing), `amqhora/1 name` (name
+  MACs) and `amqhora/1 content` (content hashes, comment and author MACs in
+  signatures).
+- **Sealed value:** 1 byte format version (`0x01`), 16 bytes `key_id` of the
+  data key, 24 bytes random nonce, then the XChaCha20-Poly1305 ciphertext with
+  its 16-byte tag: 57 bytes overhead. Random nonces are safe with XChaCha20.
+  The wrapped data key is a sealed value too, with the key-encryption key.
+- **Bound to their place.** The associated data is the first 17 bytes of the
+  sealed value, then the column, a zero byte and the row: so a sealed value
+  copied to another row fails to open.
+
+  | Column | Row bytes |
+  |---|---|
+  | `nodes.name` | node ID |
+  | `versions.comment`, `versions.created_by` | version ID |
+  | `blob_chunks.data` | blob hash, then `seq` as 8 bytes big-endian |
+  | `previews.data` | node ID, then `max_px` as 4 bytes big-endian |
+  | `encryption_keys.wrapped_key` | the wrapping's ID |
+
+  A chunk's position is part of it, so chunks cannot be reordered or moved to
+  another blob, and only one chunk needs to be in memory.
+- **Hashes and uniqueness.** Plain SHA-256 of secret content would confirm a
+  guessed file, so a sealed blob's hash is HMAC-SHA-256 of the plain content
+  with the content key. `name_mac` is HMAC-SHA-256 of the plain name with the
+  name MAC key, so the unique index still rejects duplicate sealed names
+  without knowing them.
+- **Speed** is not the bottleneck: libsodium seals about 0.5 GB/s even from
+  Python, HMAC runs as fast as SHA-256, and unlocking with Argon2id (64 MiB,
+  3 passes) takes about 40 ms.
+
+Operations:
+
+- `add_password(password, label)` and `add_key(key, label)` add a way of
+  unlocking and return its ID, which is unique among nodes, versions,
+  signatures and keys. The first one creates the data key and leaves the
+  container unlocked; every later one needs it unlocked. `label` (at most
+  1 KiB) says what it is, e.g. "recovery key".
+- `unlock(password)` or `unlock(key)` finds the data key; `lock()` forgets
+  it. Whether a connection is unlocked is not stored: opening a container
+  leaves it locked.
+- `remove_key(id)` removes one wrapping; the last one cannot be removed.
+  Whoever had the data key keeps access to existing copies of the file, and
+  to this one if they kept the data key.
+- `rekey(password or key, label)` revokes that access: it makes a new data
+  key, wrapped only with the given secret, removes every other wrapping and
+  seals everything sealed again. A signed sealed version blocks it
+  (`SIGNED`): its signature covers the stored hash, which changes.
+- `list_keys` lists the wrappings without secrets.
+
+While locked, sealed names, comments and authors read as empty, and reading
+sealed content or previews fails with `LOCKED`. Anything that seals, or
+compares a name with a sealed one (2.2), needs the container unlocked: names
+in a folder compare as plain text, so a plain name and a sealed one can only
+be compared with the key. Two sealed names compare by their MACs, which needs
+no key. `path_of` and `node_at` need the key when the path has a sealed name.
+
+What field encryption does **not** hide, and what an app can do about it:
+
+| Visible without the key | Risk | Possible mitigation |
+|---|---|---|
+| `role` | Reveals meaning, e.g. `salary-sheet` | Neutral roles, or make `role` sealable (📐) |
+| `node_properties` values | Apps may put secrets there | Allow sealed `BLOB` values (📐) |
+| Sizes and lengths | A known document is recognisable by size; name length leaks | Pad names and comments to 32 bytes; optional content padding (📐) |
+| Timestamps, version counts, version strings | When and how often something was edited | Accept |
+| Tree structure, `media_type` | How many secret files there are, of which kind | Accept |
+| Equal content and equal names | Same `blob_hash`, same `name_mac` | Accept |
+| Signer name, public key, certificate | Who signed (a CMS certificate has name and email) | Accept; payloads contain only MACs of sealed values |
+| `meta`, `container_properties`, extension and `cache_` tables | Whatever the app writes there | Do not store secrets there |
+
+Further rules:
+
+- **Clear metadata is not tamper-proof**: someone without the key can point a
+  version to another sealed blob or change its `media_type`. Signatures
+  detect this.
+- **Sealed content is not compressed.** The ratio would say something about
+  the content.
+- **Sealing what is already stored**: `seal(node)` seals the names (never
+  the root's), all versions' content, comments and authors, and the
+  previews of a node and everything below it, the trash included. Sealing
+  the root seals the whole container; plain content that no version used
+  already before stays until `gc_blobs`. Plain content no version needs any
+  more after sealing is deleted at once; `secure_delete` overwrites it, and `compact`
+  gives the space back. A version that is signed while plain blocks it
+  (`SIGNED`). Changed nodes count a change; their times stay. `seal` and
+  `rekey` check content against its hash before they seal it again, so
+  damaged or shortened content fails with `CORRUPT` instead of becoming
+  valid sealed content.
+- The library never writes plain values of sealed fields to logs, temporary
+  files or `cache_` tables.
+
+### 2.12 Copies
+
+`copy(node, into, name)` copies a file, or a folder with what is inside it,
+into a folder, under `name` or its own name. A copy is new, not a second
+history:
+
+- Every copied node gets a new ID, and so does each new version. The library
+  draws them in a fixed order: the nodes top-down, a folder's children by
+  ID, each file with content followed by its new version.
+- A file's copy has one version, "1": the content and media type of the
+  current version, no comment or author, created now. A file without content
+  stays without.
+- Copied: the flags, `keep_copies`, `role`, the node's app properties,
+  sealed names (sealed again for the new ID) and previews.
+- Not copied: older versions, signatures, and anything soft-deleted below
+  the node. The node itself and the target folder must not be in the trash.
+- The content is not copied either: both versions point to the same blob
+  (2.4).
+
+### 2.13 Exchange
+
+A container trades content with the rest of the world in three formats: a
+folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
+`sqlite3 -A` reads and writes it).
+
+- `export(path, format, from)` writes the current content of a folder (the
+  root by default) and everything in it that is not in the trash. A file
+  without content becomes an empty file; a file's time is that of its current
+  version. Sealed names and content need the key. `path` must not exist, and
+  a failed export leaves nothing behind. A folder in the trash fails with
+  `IN_TRASH`. To a folder of the file system, names must be portable: none
+  of `\ : * ? " < > |`, no dot or space at the end, no name Windows reserves
+  (`CON`, `nul.txt`, …), and no two names in a folder that differ only in
+  case.
+- `import(path, format, into)` adds what the folder or archive holds to a
+  folder of the container, in one transaction: all of it or nothing. Folders
+  that exist are reused. Every file gets one version, with a media type the
+  app chooses (by default `application/octet-stream`). Names follow 2.2, so an
+  entry such as `../x` fails with `INVALID_NAME`; a file whose name is taken
+  fails with `NAME_TAKEN`. Symbolic links are skipped. With `sealed`, names
+  and content are sealed.
+- ZIP files are read and written with stored or deflated entries and UTF-8
+  names; ZIP64 and encrypted entries are not supported. A name without the
+  UTF-8 flag is read as UTF-8 if it is valid, else as Latin-1. Only one
+  layout is accepted, so that every reader sees the same entries: the first
+  entry starts the file (no data in front, as in self-extracting archives),
+  the directory ends where the end record starts, and the end record's
+  comment reaches the end of the file. Archives are
+  untrusted (R8): an entry that inflates beyond its declared size fails, and
+  an import holds one chunk at a time in memory.
+- `export_clean_copy(path, history)` writes a copy to share (R11): without
+  the trash, soft-deleted versions, tombstones, unused content and container
+  signatures, and, unless `history`, without every version but the current
+  one of each file. The copy gets a new container ID: it has nothing to
+  merge with (section 6). Deleted data is overwritten and the copy is vacuumed, so
+  its free pages hold nothing. Sealed values stay sealed with the same keys.
+
+Exchange is outside the Lean model; both implementations test it with unit
+tests.
+
 ## 3. Operations and errors
 
 ### 3.1 Operations
 
-✅ implemented in Dart and Go and covered by the conformance tests;
-📐 designed in this README, not implemented.
+✅ implemented in Dart and Go and covered by the conformance tests (or, where
+the row says so, by unit tests); 📐 designed in this README, not implemented.
 
 | Area | Operation | Status |
 |---|---|---|
 | Container | `create`, `open` (with the checks of rules R8–R10), `close`, `info` | ✅ |
-| Container | `check` (integrity, foreign keys, orphaned blobs), `repair`, `compact` (incremental vacuum) | 📐 |
+| Container | `check` (integrity, foreign keys, unreachable nodes, orphaned blobs, damaged content), `repair`, `compact` (incremental vacuum); unit-tested, not in the conformance tests | ✅ |
 | App properties | `set_property`, `remove_property`, `property`, `properties` | ✅ |
 | Reading the tree | `node`, `children`, `is_in_trash`, `node_at(path)`, `path_of` | ✅ |
 | Changing the tree | `create_folder`, `create_file`, `rename`, `move` | ✅ |
 | Trash | `soft_delete`, `restore`, `purge` | ✅ |
-| Trash | `empty_trash`, `gc_blobs` | 📐 |
+| Trash | `empty_trash`, `gc_blobs` | ✅ |
 | Flags | `set_writable`, `set_deletable` | ✅ |
 | Content | `write`, `read` (head or any version), `version`, `versions` | ✅ |
-| Content | Streaming reads and writes (`TODO.md`), `copy` | 📐 |
+| Content | Streaming reads (a byte range) and writes; unit-tested | ✅ |
+| Content | `copy` (a file, or a folder with what is inside) | ✅ |
 | Versions | `set_head`, `revert` | ✅ |
-| Versions | `soft_delete_version`, `restore_version`, `prune` (6.1) | 📐 |
-| Merge | `merge(other_copy)` with a conflict report (6.2) | 📐 |
-| Previews | `set_preview`, `get_preview`, … (6.3) | 📐 |
-| Encryption | `add_password`, `unlock`, `seal`, … (6.4) | 📐 |
-| Signatures | `sign_version`, `sign_container`, `verify` (6.5) | 📐 |
-| Exchange | `export_clean_copy`, `export` and `import` (folder, ZIP, `sqlar`) | 📐 |
+| Versions | `soft_delete_version`, `restore_version`, `set_keep_copies` (pruning) | ✅ |
+| Merge | `merge(other_copy)` with a conflict report (section 6) | ✅ |
+| Previews | `set_preview`, `set_container_preview`, `use_as_container_preview`, `get_preview`, `list_previews`, `remove_previews` | ✅ |
+| Encryption | `add_password`, `add_key`, `unlock`, `lock`, `remove_key`, `list_keys`; sealed names, content and previews (2.11) | ✅ |
+| Encryption | `seal` (what is already stored), `rekey` (a new data key) (2.11) | ✅ |
+| Signatures | `sign_version`, `sign_container`, `verify`, `list_signatures` (Ed25519) | ✅ |
+| Signatures | CMS signatures (2.10) | 📐 |
+| Exchange | `export_clean_copy`, `export` and `import` (folder, ZIP, `sqlar`) (2.13); unit-tested | ✅ |
 
 Every implementation also has a canonical **dump** of a container's state as
 JSON, which the conformance tests compare.
@@ -375,27 +695,36 @@ every language (messages may differ):
 
 | Code | Meaning | Returned by |
 |---|---|---|
-| `NOT_FOUND` | No node or version has this ID, or the version belongs to another file | Every operation on an ID |
-| `ID_TAKEN` | A node or version already has this ID | `create_*`, `write`, `revert` |
-| `HARD_DELETED` | The ID belonged to something purged; it can never be used again | `create_*`, `write`, `revert` |
-| `INVALID_NAME` | The name breaks the rules of 2.2 | `create_*`, `rename`, `restore` |
-| `NOT_A_FOLDER` | The parent or move target is a file | `create_*`, `move` |
-| `IS_ROOT` | Not allowed on the root | `rename`, `move`, `soft_delete`, `restore`, `purge`, `set_*` flags |
-| `NAME_TAKEN` | Another node in the folder has the name | `create_*`, `rename`, `move`, `restore` |
+| `NOT_FOUND` | No node, version, signature or key has this ID, or the version belongs to another file | Every operation on an ID |
+| `ID_TAKEN` | A node, version, signature or key already has this ID | `create_*`, `write`, `revert`, `sign_*`, `add_*`, `copy`, `rekey` |
+| `HARD_DELETED` | The ID belonged to something purged; it can never be used again | `create_*`, `write`, `revert`, `sign_*`, `add_*`, `copy`, `rekey` |
+| `INVALID_NAME` | The name breaks the rules of 2.2 | `create_*`, `rename`, `restore`, `copy` |
+| `NOT_A_FOLDER` | The parent, move target or copy target is a file | `create_*`, `move`, `copy` |
+| `IS_ROOT` | Not allowed on the root | `rename`, `move`, `copy`, `soft_delete`, `restore`, `purge`, `set_*` flags, `set_keep_copies`, `use_as_container_preview` |
+| `NAME_TAKEN` | Another node in the folder has the name | `create_*`, `rename`, `move`, `restore`, `copy` |
 | `CYCLE` | The move would put a folder inside itself | `move` |
-| `IN_TRASH` | The parent, target or file is in the trash, or the node to soft-delete already is | `create_*`, `move`, `soft_delete`, content operations |
-| `NOT_IN_TRASH` | The node to restore is not soft-deleted itself | `restore` |
+| `IN_TRASH` | The parent, target or file is in the trash, or the node or version to soft-delete already is, or the version to make the head or to sign | `create_*`, `move`, `soft_delete`, content and version operations, `sign_version`, `copy` |
+| `NOT_IN_TRASH` | The node or version to restore is not soft-deleted itself | `restore`, `restore_version` |
 | `NOT_DELETABLE` | The node or something inside it is protected | `soft_delete`, `purge` |
-| `NOT_A_FILE` | Content operations and `set_writable` need a file | `write`, `read`, `set_head`, `revert`, `set_writable` |
-| `NESTED_TOO_DEEP` | A node would be more than 255 levels below the root | `create_*`, `move` |
-| `NOT_WRITABLE` | The file is read-only | `write`, `set_head`, `revert` |
+| `NOT_A_FILE` | Content and version operations and `set_writable` need a file | `write`, `read`, `set_head`, `revert`, `*_version`, `set_keep_copies`, `set_writable` |
+| `NESTED_TOO_DEEP` | A node would be more than 255 levels below the root | `create_*`, `move`, `copy` |
+| `NOT_WRITABLE` | The file is read-only | `write`, `set_head`, `revert`, `*_version`, `set_keep_copies` |
+| `IS_HEAD` | The current version cannot go to the trash | `soft_delete_version` |
+| `INVALID_PREVIEW` | A size outside 16–4,096 pixels, or an image that is not PNG, JPEG or WebP | `set_preview`, `set_container_preview` |
 | `INVALID_MEDIA_TYPE` | Not a media type such as `text/plain; charset=utf-8` | `write` |
-| `INVALID_TEXT` | A comment over 64 KiB, an author over 1 KiB, or not valid Unicode | `write`, `revert` |
+| `INVALID_TEXT` | A comment over 64 KiB, an author, signer or key label over 1 KiB, or not valid Unicode | `write`, `revert`, `sign_*`, `add_*`, `rekey` |
 | `VERSION_TOO_LONG` | The new version string would exceed 255 bytes | `write`, `revert` |
 | `INVALID_PROPERTY` | A property key outside 1–255 bytes or a value over 64 KiB | `set_property` |
 | `NOT_A_CONTAINER` | Not an Amqhora container, or its schema was changed | `open` |
-| `CORRUPT` | Damaged: `PRAGMA quick_check` fails (including a broken CHECK constraint), or content does not match its hash | `open`, `read` |
-| `UNSUPPORTED_VERSION` | Needs a newer library: a newer schema, encryption, compressed content | `open`, `read` |
+| `NOT_ENCRYPTED` | Sealing, or unlocking, needs a password or key first | `create_*`, `write`, `seal`, `rekey`, `unlock` |
+| `LOCKED` | The data key is needed: to seal, to read something sealed, to compare a name with a sealed one, or to change the keys | `create_*`, `write`, `revert`, `rename`, `move`, `restore`, `copy`, `seal`, `rekey`, previews, `sign_version`, `verify`, `add_*`, `remove_key`, `read`, `path_of`, `node_at`, `merge` |
+| `WRONG_KEY` | The password or key unlocks nothing, or the copy to merge has another data key | `unlock`, `merge` |
+| `LAST_KEY` | The last password or key cannot be removed | `remove_key` |
+| `INVALID_KEY` | A password outside 1–1,024 bytes, or a key that is not 32 bytes | `add_*`, `rekey` |
+| `OTHER_CONTAINER` | The copy to merge belongs to another container | `merge` |
+| `SIGNED` | A signed version cannot be sealed, or sealed again: its signature covers what is stored | `seal`, `rekey` |
+| `CORRUPT` | Damaged: `PRAGMA quick_check` fails (including a broken CHECK constraint), content does not match its hash, a sealed value does not open, or a password's `kdf_params` are out of range (R10) | `open`, `read`, `unlock`, `seal`, `rekey` |
+| `UNSUPPORTED_VERSION` | Needs a newer library: a newer schema, compressed content, a CMS signature | `open`, `read`, `verify`, `seal`, `rekey` |
 
 Errors that are not about the format (a busy or full database, I/O, a
 cancelled context in Go) pass through as the platform's own errors.
@@ -406,27 +735,40 @@ When several errors apply, the first check wins, and the order is part of the
 specification. It follows one rule:
 
 1. An operation that creates something checks the **new ID** first
-   (`ID_TAKEN`, `HARD_DELETED`).
+   (`ID_TAKEN`, `HARD_DELETED`). `copy` is the exception: how many IDs it
+   needs depends on what it copies, so it looks up the node and the target
+   folder first.
 2. Then it looks up the **node** it works on and checks its kind (`NOT_FOUND`,
    `IS_ROOT`, `NOT_A_FILE`). An argument that refers to the node, such as a
    version of the file, counts as part of the lookup.
 3. Then the **arguments** (`INVALID_NAME`, `INVALID_MEDIA_TYPE`,
    `INVALID_TEXT`).
-4. Then the **state** of the tree (trash, flags, names).
+4. Then the **state** of the tree (trash, flags, the key, names).
 5. Last, the **limits** that only a large tree or a long history reaches
    (`NESTED_TOO_DEEP`, `VERSION_TOO_LONG`).
 
 `soft_delete` and `restore` are about the node's own trash state, so they
-check it right after the lookup. The exact order of every operation is in
+check it right after the lookup; so do `soft_delete_version` and
+`restore_version` for the version's. The exact order of every operation is in
 `spec/Amqhora/Tree.lean` and `Content.lean`, and the conformance tests check
-it. For example:
+it (`spec/Amqhora/Trash.lean`, `Previews.lean`, `Signatures.lean`,
+`Encryption.lean` and `Copy.lean` for the other slices). The key check (`NOT_ENCRYPTED`, then
+`LOCKED`) comes right before `NAME_TAKEN` in the tree operations and right
+before `VERSION_TOO_LONG` in `write` and `revert`. For example:
 
 | Operation | Checks, in order |
 |---|---|
-| `create_folder`, `create_file` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_NAME`, `NOT_FOUND` (parent), `NOT_A_FOLDER`, `IN_TRASH`, `NAME_TAKEN`, `NESTED_TOO_DEEP` |
+| `create_folder`, `create_file` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_NAME`, `NOT_FOUND` (parent), `NOT_A_FOLDER`, `IN_TRASH`, `NOT_ENCRYPTED`, `LOCKED`, `NAME_TAKEN`, `NESTED_TOO_DEEP` |
 | `move` | `NOT_FOUND`, `IS_ROOT`, `NOT_FOUND` (target), `NOT_A_FOLDER`, `CYCLE`, `IN_TRASH`, `NAME_TAKEN`, `NESTED_TOO_DEEP` |
-| `write` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_MEDIA_TYPE`, `INVALID_TEXT`, `NOT_FOUND`, `NOT_A_FILE`, `IN_TRASH`, `NOT_WRITABLE`, `VERSION_TOO_LONG` |
+| `write` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_MEDIA_TYPE`, `INVALID_TEXT`, `NOT_FOUND`, `NOT_A_FILE`, `IN_TRASH`, `NOT_WRITABLE`, `NOT_ENCRYPTED`, `LOCKED`, `VERSION_TOO_LONG` |
 | `revert` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_TEXT`, `NOT_FOUND`, `NOT_A_FILE`, `NOT_FOUND` (version), `IN_TRASH`, `NOT_WRITABLE`, `VERSION_TOO_LONG` |
+| `sign_version` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_TEXT`, `NOT_FOUND`, `NOT_A_FILE`, `NOT_FOUND` (version), `IN_TRASH` (version), `LOCKED` |
+| `add_password`, `add_key` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_KEY`, `INVALID_TEXT`, `LOCKED` |
+| `remove_key` | `NOT_FOUND`, `LOCKED`, `LAST_KEY` |
+| `copy` | `NOT_FOUND`, `IS_ROOT`, `NOT_FOUND` (target), `NOT_A_FOLDER`, `ID_TAKEN`, `HARD_DELETED`, `INVALID_NAME`, `IN_TRASH` (node or target), `NOT_ENCRYPTED`, `LOCKED`, `NAME_TAKEN`, `NESTED_TOO_DEEP` |
+| `seal` | `NOT_FOUND`, `NOT_ENCRYPTED`, `LOCKED`, `SIGNED` |
+| `rekey` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_KEY`, `INVALID_TEXT`, `NOT_ENCRYPTED`, `LOCKED`, `SIGNED` |
+| `merge` | `OTHER_CONTAINER`, `WRONG_KEY`, `LOCKED` |
 
 ## 4. Data model
 
@@ -449,6 +791,7 @@ erDiagram
     blob head_version_id FK "files only"
     int is_writable
     int is_deletable
+    int keep_copies "per branch, NULL = all"
     int deleted_at "soft delete"
   }
   versions {
@@ -458,6 +801,7 @@ erDiagram
     text version "1, 2, 2.1.1"
     blob blob_hash FK
     text media_type
+    int deleted_at "version trash"
   }
   blobs {
     blob hash PK "SHA-256"
@@ -483,11 +827,12 @@ keys, on purpose:
 - **`tombstones`** (2.5) remembers rows that no longer exist. A foreign key
   must point at an existing row, and a cascading one would delete the
   tombstone together with its row. One table also covers two kinds of rows,
-  nodes and versions (`kind`). Triggers keep the link instead: deleting a node
+  nodes and versions (`kind`); a version's tombstone keeps its file and
+  version string (2.5), again without a foreign key. Triggers keep the link instead: deleting a node
   or version adds its tombstone (`nodes_tombstone`, `versions_tombstone`), and
   inserting a row with a tombstoned ID is refused (`nodes_parent_insert`,
   `versions_insert_check`).
-- **`encryption_keys`** (6.4) is referenced from inside sealed values: each
+- **`encryption_keys`** (2.11) is referenced from inside sealed values: each
   sealed value starts with the `key_id` of its data key, so the link is in the
   bytes of a value, not in a column.
 
@@ -496,21 +841,23 @@ keys, on purpose:
 | `meta` | Format-owned container metadata (2.8) |
 | `container_properties` | The app's own container metadata (2.8) |
 | `nodes` | The tree (2.1), names (2.2), flags (2.6), the head of each file |
-| `versions` | The version tree of every file (2.3); immutable except `deleted_at` |
+| `versions` | The version tree of every file (2.3); immutable except `deleted_at` and, when pruning, `parent_id` |
 | `blobs`, `blob_chunks` | Content, once per hash, in chunks (2.4) |
-| `tombstones` | IDs of purged nodes and versions (2.5) |
+| `tombstones` | IDs of purged nodes and versions, with the file and string of each version (2.5) |
 | `node_properties` | Free-form key-value data per node, for app extensions |
-| `previews`, `encryption_keys`, `signatures` | Section 6 |
+| `previews` | Images of nodes; the root's stand for the container (2.9) |
+| `signatures` | Signatures of versions and of the container, with the signed payload (2.10) |
+| `encryption_keys` | Wrapped keys of sealed containers (2.11) |
 | View `live_nodes` | Everything not in the trash, with its path, depth and current version |
 | View `trash` | Nodes soft-deleted themselves (not their contents) |
-| View `version_tips` | Live versions without live children: the branch tips |
+| View `version_tips` | Versions not in the trash without such a descendant: the branch tips |
 
 Design choices worth knowing:
 
 - **All tables are `STRICT`**, so SQLite enforces column types. `json_valid`
   in a CHECK needs **SQLite 3.38 or later**.
 - `nodes.name`, `versions.comment` and `versions.created_by` have type `ANY` on
-  purpose: a `TEXT` value is plain, a `BLOB` value is sealed (6.4).
+  purpose: a `TEXT` value is plain, a `BLOB` value is sealed (2.11).
 - **Triggers** enforce the tree rules as a second line of defence: valid
   parents, no cycles, nothing new in the trash, frozen read-only files,
   protected nodes, immutable versions, tombstones on delete. The libraries
@@ -567,7 +914,10 @@ would run inside the reading app. Readers MUST therefore:
   version and refuse unknown triggers and views. Extension tables are allowed
   (R12).
 - **R10.** Open with `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF` and
-  sensible `sqlite3_limit()` values, and run `PRAGMA quick_check`.
+  sensible `sqlite3_limit()` values, and run `PRAGMA quick_check`. Before
+  deriving a key from a password, check its `kdf_params`: 8 KiB to 1 GiB of
+  memory, 1 to 16 passes, one lane and a 16-byte salt; anything else is
+  `CORRUPT`, so a file cannot make a reader spend unbounded memory or time.
 
 What `open` does in the libraries today (`SQLITE_DBCONFIG_DEFENSIVE` and
 `sqlite3_limit()` are still open, see `TODO.md`):
@@ -585,7 +935,7 @@ flowchart TD
   d -- fails --> cor[CORRUPT]
   d -- ok --> e{"meta valid?"}
   e -- no --> nac
-  e -- yes --> f{"encrypted, or min_reader_version<br/>newer than the library?"}
+  e -- yes --> f{"min_reader_version<br/>newer than the library?"}
   f -- yes --> unsup
   f -- no --> ok([open container])
 ```
@@ -617,9 +967,12 @@ flowchart TD
 | Path on export | | up to 1,024 bytes | Windows without long paths allows 260 characters |
 | Version string | 255 bytes (`VERSION_TOO_LONG`) | | Reached only by branches of branches of branches |
 | `comment` | 64 KiB (`INVALID_TEXT`) | a few lines | A comment, not a document |
-| `created_by` | 1 KiB (`INVALID_TEXT`) | a name and an address | |
+| `created_by`, signer, key label | 1 KiB (`INVALID_TEXT`) | a name and an address | |
+| Password | 1 to 1,024 UTF-8 bytes (`INVALID_KEY`) | | Argon2id cost is per byte; a pass phrase, not a document |
+| Argon2id cost in a file | 8 KiB to 1 GiB, 1 to 16 passes (`CORRUPT`, R10) | 64 MiB, 3 passes | A file must not exhaust a reader's memory |
 | `media_type` | 255 bytes (`INVALID_MEDIA_TYPE`) | | |
 | App property | key 255 UTF-8 bytes, value 64 KiB (`INVALID_PROPERTY`) | short values | Metadata, not content |
+| Preview | 16 to 4,096 pixels, PNG, JPEG or WebP (`INVALID_PREVIEW`) | up to 100 KB each | Thumbnails, not content |
 | One version of one file | none (chunks, 2.4) | up to 1 GB | Copying and hashing take time |
 | Chunk | 64 MiB | 4 MiB | Memory per chunk while reading or writing |
 | Nodes per container | none | up to 100,000 | About 0.8 KB of metadata per file with 3 versions |
@@ -629,213 +982,112 @@ Below about 100 KB per file, SQLite reads content faster than the file system
 does ([SQLite's measurement](https://sqlite.org/fasterthanfs.html)), so many
 small files are the format's best case.
 
-## 6. Designed, not yet implemented
-
-The schema already contains the tables for these features, so adding them
-needs no schema change. Each follows the same path as the implemented slices:
-Lean model, generated tests, then both implementations (8.5).
-
-### 6.1 Version trash and pruning
-
-- A single version can be soft-deleted (only `deleted_at` changes); the head
-  cannot be, and neither can a version of a read-only file.
-- `nodes.keep_copies` says how many **previous versions are kept per branch**:
-  `0` (default) keeps only each branch's tip, `n` keeps the tip plus `n`
-  previous versions, `NULL` keeps everything.
-- The head, every branch tip and every signed version are always kept.
-  Pruning runs in the same transaction as the save that makes it necessary,
-  and when `keep_copies` is lowered. A pruned version's children are
-  re-attached to its parent. Soft-deleted versions do not count as copies;
-  they stay until the trash is emptied.
-- Version strings must stay unique after versions are deleted (`TODO.md`).
-
-### 6.2 Merging copies of a container
+## 6. Merging copies of a container
 
 Two copies with the same `meta.container_id` can be merged, for example after
-a file went back and forth by email or was edited on two devices. Containers
-with different IDs are not merged; their files are imported.
+a file went back and forth by email or was edited on two devices:
+`merge(other_copy)` merges another copy into this one, in one transaction,
+and returns the conflicts it fixed. The other copy does not change.
+Containers with different IDs are not merged (`OTHER_CONTAINER`); import their
+files instead (2.13).
 
 Merging works because IDs are globally unique and versions never change: the
 result is essentially the union of both copies. **Merging is symmetric and
 idempotent**: A with B equals B with A, and merging again changes nothing, so
-every tie is broken by data, never by which copy came first.
+every tie is broken by data, never by which copy came first. The generator
+checks both for every merge case. The model is `spec/Amqhora/Merge.lean`.
 
 ```mermaid
 flowchart LR
   A[("copy A")] --> m{{"merge, one transaction"}}
   B[("copy B")] --> m
-  m --> s1["1 blobs: union"] --> s2["2 tombstones: union,<br/>hard-delete their rows"] --> s3["3 nodes: later changed_at wins"]
-  s3 --> s4["4 versions: union"] --> s5["5 version strings:<br/>renumber duplicates"] --> s6["6 heads"] --> s7["7 signatures, previews"] --> s8["8 prune"]
-  s8 --> R[("merged copy<br/>+ conflict report")]
+  m --> s1["1 checks"] --> s2["2 tombstones: union"] --> s3["3 nodes: later changed_at wins"]
+  s3 --> s4["4 fix the tree"] --> s5["5 versions: union"] --> s6["6 version strings"] --> s7["7 heads"]
+  s7 --> s8["8 prune"] --> s9["9 content, previews,<br/>signatures, properties, keys"]
+  s9 --> R[("merged copy<br/>+ conflict report")]
 ```
 
-1. **Blobs:** add the missing ones. Sealed blobs need the same data key in
-   both copies; otherwise the files are imported and re-encrypted.
-2. **Tombstones:** combine both copies' tombstones and hard-delete every row
-   that has one. **A hard delete is final**, also against a copy in which the
-   row was made non-deletable later (reported as a conflict). Triggers refuse
-   any ID with a tombstone.
-3. **Nodes:** add the missing ones. For nodes in both copies, the row with the
-   later `changed_at` wins name, parent, role, flags, `keep_copies` and
-   `deleted_at`; on equal times, the row whose values sort higher byte by byte.
-   Soft deletes are applied last, so new files can still be placed in folders
-   the other copy deleted.
-4. **Versions:** add the missing ones. Versions in both copies can differ only
-   in `parent_id` (pruning) and `deleted_at`: the closest parent that still
-   exists wins; a version deleted in either copy stays deleted.
-5. **Version strings:** if two versions of a file have the same string, the
-   one with the larger ID is renumbered by the branch rule (2.3). Signatures
-   therefore do not cover version strings.
-6. **Heads:** if one head is an ancestor of the other, the newer one wins.
-   Otherwise both copies changed the file: the head with the later
-   `created_at` (on equal times, the larger ID) wins and the other stays a
-   branch tip, so nothing is lost.
-7. **Signatures and previews:** add missing ones; for previews of the same
-   node and size, the newer one wins.
-8. **Pruning** runs again with each file's `keep_copies`.
+1. **Checks:** another container gives `OTHER_CONTAINER`; two different data
+   keys `WRONG_KEY`; keys in either copy, but neither unlocked, `LOCKED`.
+   Afterwards the merged copy is unlocked if either copy was.
+2. **Tombstones:** the union. **A hard delete is final**: nothing with a
+   tombstone comes back, also if the other copy made it non-deletable later.
+3. **Nodes:** the union. For a node in both copies, the row with the later
+   `changed_at` wins name, parent, role, flags, `keep_copies` and
+   `deleted_at`. On equal times the larger `change_count` wins, then the
+   larger name (by code point), `deleted_at`, parent ID, `is_deletable`,
+   `is_writable`, `keep_copies` and whether the name is sealed (`null` and
+   `false` first), then the larger `role` (outside the model).
+   `change_count` and `updated_at` are the larger of the two,
+   `created_at` the smaller. A name sealed in either copy stays sealed.
+4. **The tree:** every fix counts as a change of the node (`change_count`
+   plus one; times stay) and is reported:
+   - a node whose folder the other copy hard-deleted goes to the root
+     (`orphaned`);
+   - a cycle from concurrent moves: the node of the cycle changed last
+     (equal: larger ID) goes to the root (`cycle`);
+   - a node more than 255 levels deep: of it and the folders above it that
+     are not in the root, the one changed last goes to the root
+     (`too_deep`);
+   - two live nodes with the same name in one folder: the one changed later
+     (equal: larger ID) gets the first free suffix, `notes (2).md`,
+     `.profile (2)` (`renamed`). A name that would grow beyond 255 bytes
+     loses characters at the end of the part before the extension, or, if
+     that is not enough, at the end of the whole name.
+5. **Versions:** the union, without the versions of hard-deleted files
+   (they get tombstones). For a version in both copies: it is in the trash if
+   either copy deleted it; its parent is the closer one that still exists,
+   following parents through versions the other copy pruned; its version
+   string is the longer, then the larger; sealed content wins over plain
+   content unless only the plain content is signed.
+6. **Version strings:** parents first, then by `created_at` and ID: a version
+   whose string an earlier version of its file or a hard-deleted one uses, or
+   that no longer descends from its parent's (2.3), gets a new one by the
+   branch rule (`renumbered`). Signatures therefore do not cover version strings.
+7. **Heads:** the head of the copy whose file row has the later `updated_at`
+   (then the later version, then the larger ID). A head that is gone or in
+   the trash gives way to the other copy's head, then to the latest version
+   not in the trash; if every version is in the trash, the head is restored
+   from it (`restored`). Heads that do not descend from one another are a
+   `branch`: the other head stays a branch tip, so nothing is lost.
+8. **Pruning** runs again for every writable file, with its `keep_copies`.
+9. **Content, previews, signatures, app properties and keys:** the union. Of
+   two previews of a node and size, the newer wins, then the sealed one, then
+   the larger image; previews of sealed content are sealed. A signature whose
+   version is gone goes with it; one whose payload no longer matches is
+   removed (`unsigned`). Of two rows of one signature (possible only in a
+   damaged copy), the one whose payload matches wins, else the larger by
+   payload, signature, public key, signer and time. Of two values of an app property, of the container
+   or of a node (`node_properties`, outside the model), the larger wins, in
+   SQLite's order (`NULL`, numbers, text, `BLOB`; an integer before an equal
+   real); a node's properties go
+   with the node. A signature payload that is not UTF-8 matches nothing.
+   Only content that a version of the merged copy uses stays: plain content
+   that one copy sealed goes, as `seal` removes it, and so does any other
+   content no version uses, as `gc_blobs` would remove it. Passwords and keys
+   are the union too: **a password removed in one copy comes back** from a
+   copy made before. After `rekey` to a new data key, change the password on
+   other devices or replace their copies: older copies no longer merge
+   (`WRONG_KEY`). The same holds for two copies that each added a first
+   password on their own.
 
 | Conflict | Fix, reported to the app |
 |---|---|
-| Both copies changed the same file | The later save becomes the head, the other a branch tip |
-| Two live nodes with the same name in one folder | The one with the later `changed_at` (equal: larger ID) gets a suffix, e.g. `notes (2).md` |
-| Concurrent moves create a cycle | The node moved later (equal: larger ID) goes to the root |
-| Concurrent moves nest deeper than 255 levels | Open, see `TODO.md` |
-| A new file ended up in a folder the other copy deleted | It stays in the trash with its folder |
+| Both copies changed the same file | One head wins, the other stays a branch tip (`branch`) |
+| Two live nodes with the same name in one folder | The later one gets a suffix (`renamed`) |
+| Concurrent moves create a cycle | The node of the cycle changed last goes to the root (`cycle`) |
+| Concurrent moves nest deeper than 255 levels | The node on the path changed last goes to the root (`too_deep`) |
+| A new file in a folder the other copy hard-deleted | It goes to the root (`orphaned`) |
+| A new file in a folder the other copy soft-deleted | It stays in the trash with its folder |
 | Hard-deleted in one copy, made non-deletable in the other | The hard delete wins |
+| Two versions with the same string | The later one is renumbered (`renumbered`) |
+| Both heads in the trash | The latest version not in the trash becomes the head; if there is none, the winning head is restored (`restored`) |
+| A signature that no longer matches its version | It is removed (`unsigned`) |
 
 Winners are chosen by device clocks, so a device with a wrong clock can win
 where it should not; hybrid logical clocks would fix this without a format
 change. With `keep_copies = 0`, the common ancestor of two edits is usually
 gone, so both versions are kept and comparing their content is up to the app.
-
-### 6.3 Previews
-
-`previews` holds images that file managers and apps can show without opening
-the app. **The app decides what gets a preview**; the library only stores
-images and never renders anything.
-
-- A preview belongs to a node; the root's previews stand for the container.
-- Several sizes per node (`max_px` is the longest side, 16–4,096), as PNG,
-  JPEG or WebP, stored raw.
-- If a node's content is sealed, its previews MUST be sealed too.
-- Previews are not versioned and not part of the tree, the trash or
-  signatures.
-- Operations: `set_preview(node, image, max_px)`,
-  `set_container_preview(image, max_px)`, `use_as_container_preview(node)`,
-  `get_preview(node, min_px)`, `list_previews(node)`, `remove_previews(node)`.
-
-OS integrations (Quick Look, Windows thumbnail handlers, Linux thumbnailers)
-read the container preview with one query and recognise the format by the
-magic number at byte offset 68, whatever the file is called.
-
-### 6.4 Encryption
-
-Two independent options, both optional.
-
-**Whole file:** [SQLCipher](https://www.zetetic.net/sqlcipher/) (or SQLite's
-commercial SEE) encrypts every page, hiding names, structure, sizes and times.
-The price: every reader needs that SQLite build, the format cannot be detected,
-there are no previews for file managers, and one key covers everything. The
-format defines nothing for it; apps use it on top.
-
-**Field encryption** seals single values, so structure and metadata stay
-readable:
-
-| Field | Sealed form |
-|---|---|
-| `nodes.name` | `BLOB` in `name`, plus `name_mac` for name uniqueness |
-| Content | `blobs.encryption = 'xchacha20poly1305'`, each chunk compressed first, then sealed |
-| `versions.comment`, `versions.created_by` | `BLOB` |
-| Previews of sealed content | `previews.encryption` |
-
-The app chooses per node and per write what to seal.
-
-```mermaid
-flowchart LR
-  pw["password"] -- Argon2id --> kek1["key-encryption key"]
-  appkey["app key (keychain, server)"] --> kek2["key-encryption key"]
-  kek1 -- unwraps --> dk["data key<br/>random, 256 bits"]
-  kek2 -- unwraps --> dk
-  dk -- HKDF --> k1["sealing key"]
-  dk -- HKDF --> k2["name MAC key"]
-  dk -- HKDF --> k3["content hash key"]
-```
-
-- **Keys.** A random 256-bit data key encrypts everything. `encryption_keys`
-  stores it only wrapped, once per way of unlocking: `argon2id` (a password;
-  RFC 9106, salt and cost in `kdf_params`) or `raw` (a 256-bit key from the
-  app). Several wrappings allow several passwords or a recovery key, and
-  changing a password re-encrypts no content. HKDF-SHA-256 (RFC 5869) derives
-  separate keys for sealing, name MACs and content hashes.
-- **Sealed value:** 1 byte format version (`0x01`), 16 bytes `key_id` of the
-  data key, 24 bytes random nonce, then the XChaCha20-Poly1305 ciphertext with
-  its 16-byte tag: 57 bytes overhead. Random nonces are safe with XChaCha20.
-- **Bound to their place.** The associated data names table, column and row
-  (e.g. `nodes.name` and the node ID), so a sealed value copied to another row
-  fails to decrypt. A chunk's associated data includes its position, so chunks
-  cannot be reordered or moved to another blob; only one chunk needs to be in
-  memory.
-- **Hashes and uniqueness.** Plain SHA-256 of secret content would confirm a
-  guessed file, so sealed blobs are keyed by HMAC-SHA-256 of the plain content.
-  `name_mac` is an HMAC of the plain name, so the unique index still rejects
-  duplicate names without knowing them.
-- **Speed** is not the bottleneck: libsodium seals about 0.5 GB/s even from
-  Python, HMAC runs as fast as SHA-256, and unlocking with Argon2id (64 MiB,
-  3 passes) takes about 40 ms once per open.
-
-What field encryption does **not** hide, and what an app can do about it:
-
-| Visible without the key | Risk | Possible mitigation |
-|---|---|---|
-| `role` | Reveals meaning, e.g. `salary-sheet` | Neutral roles, or make `role` sealable |
-| `node_properties` values | Apps may put secrets there | Allow sealed `BLOB` values |
-| Sizes and lengths | A known document is recognisable by size; name length leaks | Pad names and comments to 32 bytes; optional content padding |
-| Compression before sealing | The ratio says something about the content | Do not compress sealed content by default |
-| Timestamps, version counts, version strings | When and how often something was edited | Accept |
-| Tree structure, `media_type` | How many secret files there are, of which kind | Accept |
-| Equal content and equal names | Same `blob_hash`, same `name_mac` | Accept |
-| Signer name, public key, certificate | Who signed (a CMS certificate has name and email) | Accept; payloads contain only sealed values |
-| `meta`, `container_properties`, extension and `cache_` tables | Whatever the app writes there | Do not store secrets there |
-
-Further rules:
-
-- **Clear metadata is not tamper-proof**: someone without the key can point a
-  version to another sealed blob or change its `media_type`. Signatures
-  detect this.
-- **Sealing an existing file** seals all its versions, comments and previews,
-  then removes the plain data from free pages (`secure_delete` plus
-  `VACUUM`).
-- **Removing a password** removes one wrapping; whoever had the data key keeps
-  access to existing copies. Revoking access needs a new data key and
-  re-sealing.
-- The library never writes plain values of sealed fields to logs, temporary
-  files or `cache_` tables.
-
-### 6.5 Signatures
-
-Signatures are optional, can be added by several people, and do **not** make a
-file read-only.
-
-| Scheme | For | Trust |
-|---|---|---|
-| `ed25519` (RFC 8032) | Integrity and authorship, simple and fast | The public key is stored with the signature; whose it is is settled outside the file, as with minisign or SSH signatures |
-| `cms` (RFC 5652) | Legally binding signatures (eIDAS) | X.509 chain inside the signature, optionally an RFC 3161 timestamp; compatible with the CAdES profiles of eIDAS |
-
-`payload` holds the exact signed bytes, JSON in RFC 8785 canonical form, so
-verification never rebuilds them.
-
-- **Scope `version`:** node ID, version ID, `blob_hash`, size, `media_type`,
-  `created_at`, `comment` and `created_by` as stored (sealed values as Base64
-  of the sealed bytes). Not the name or path (files can be renamed) and not the
-  version string (merges renumber it).
-- **Scope `container`:** container ID, time of signing, and the sorted list of
-  live files with node ID, version ID and `blob_hash`. Later changes do not
-  invalidate it; verification reports "valid, but changed since".
-- **Signed versions are never pruned automatically.** Deleting one explicitly
-  removes its signatures.
-- Operations: `sign_version`, `sign_container`, `verify`, `list_signatures`.
-  The library verifies the signature; whether a key is trusted is the app's
-  decision.
 
 ## 7. Open decisions
 
@@ -886,7 +1138,7 @@ flowchart LR
   schema["schema/amqhora-1.sql"] -- "make schema-sync" --> copies["README appendix<br/>impl/dart/lib/src/schema.dart<br/>impl/go/schema.sql"]
   lean["spec/Amqhora/*.lean<br/>model + invariants"] --> proofs["Proofs.lean<br/>(lake build)"]
   lean --> gen["spec/Vectors.lean<br/>checks wellFormed after every step"]
-  gen -- "make conformance" --> json["conformance/tree.json<br/>conformance/content.json"]
+  gen -- "make conformance" --> json["conformance/*.json"]
   json --> dart["Dart runner"]
   json --> go["Go runner"]
   copies --> dart
@@ -934,10 +1186,11 @@ vectors) and byte layouts (defined here).
 
 | Part | Status |
 |---|---|
-| Operation sequences: steps, expected codes, final dump, content read-back | ✅ `tree.json`, `content.json` |
+| Operation sequences: steps, expected codes, final dump, content read-back | ✅ `tree.json`, `content.json`, `history.json`, `previews.json`, `signatures.json`, `encryption.json` |
 | Sample files every implementation must accept or reject | 📐 (open checks are unit-tested in each implementation) |
-| Merge cases, checked in both directions | 📐 |
-| Crypto vectors: keys, nonces, sealed values, MACs, signatures | 📐 |
+| Merge cases, checked in both directions and merged twice | ✅ `merge.json` |
+| Crypto vectors: Ed25519 (RFC 8032) | ✅ `crypto.json` |
+| Crypto vectors: HMAC-SHA-256 (RFC 4231), HKDF (RFC 5869), XChaCha20-Poly1305, Argon2id, Amqhora's derived keys, MACs and sealed values | ✅ `crypto.json` |
 
 ### 8.5 How the specification changes
 
@@ -953,8 +1206,8 @@ The specification is versioned (`meta.format_version`, `PRAGMA user_version`);
 
 | Language | Notes |
 |---|---|
-| Dart | For Flutter on mobile and desktop and for the command line. Synchronous like `package:sqlite3`; the core avoids native-only APIs so web support can follow |
-| Go | The second independent implementation, which shows where the specification is vague. Uses `modernc.org/sqlite` (pure Go, no C compiler) |
+| Dart | For Flutter on mobile and desktop and for the command line, not the web. Synchronous like `package:sqlite3`. Signatures and encryption use libsodium (Ed25519, XChaCha20-Poly1305, Argon2id) through `dart:ffi`, loaded on first use; HMAC and HKDF come from `package:crypto` |
+| Go | The second independent implementation, which shows where the specification is vague. Uses `modernc.org/sqlite` (pure Go, no C compiler), the standard library's `crypto/ed25519`, `crypto/hkdf` and `crypto/hmac`, and `golang.org/x/crypto` for XChaCha20-Poly1305 and Argon2id |
 | Rust, Kotlin, TypeScript | After the specification is stable |
 
 Work proceeds in vertical slices, each complete in Lean, tests and both
@@ -963,16 +1216,16 @@ implementations before the next.
 | Slice | Lean model | Proofs | Conformance tests | Dart | Go |
 |---|---|---|---|---|---|
 | Folder tree and app properties | ✅ | Partly | 219 cases, 8,427 steps | ✅ | ✅ |
-| Versions and content | ✅ | Partly | 217 cases, 8,365 steps | ✅ | ✅ |
-| Version trash, pruning (6.1) | – | – | – | – | – |
-| Merging (6.2) | – | – | – | – | – |
-| Previews (6.3) | – | – | – | – | – |
-| Encryption (6.4) | – | – | – | – | – |
-| Signatures (6.5) | – | – | – | – | – |
+| Versions and content | ✅ | Partly | 217 cases, 8,374 steps | ✅ | ✅ |
+| Version trash, pruning, emptying the trash | ✅ | Partly | 212 cases, 8,188 steps | ✅ | ✅ |
+| Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 132 cases, 5,970 steps | ✅ | ✅ |
+| Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ |
+| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 109 cases, 4,201 steps | ✅ | ✅ |
+| Copies | ✅ | Partly | 105 cases, 4,330 steps | ✅ | ✅ |
+| Signatures (Ed25519) | ✅ | Partly | 106 cases, 4,090 steps | ✅ | ✅ |
 
-Web support is not planned for version 1. Encryption is not the obstacle
-(libsodium has a JavaScript build); a browser cannot edit a user's file in
-place, so a container would be imported and exported as a whole.
+The web is not supported: a browser cannot edit a user's file in place, and
+the Dart library relies on `dart:io` and native libraries.
 
 ## 9. Prior art and alternatives
 
@@ -999,7 +1252,7 @@ When another format is the better choice:
 | OCFL | Long-term archival with versioning on a file system |
 | HDF5 or Zarr | Large numeric arrays and scientific data |
 | age per blob | Whole files only: about 200 bytes per value is too much for names and comments |
-| SQLCipher | Everything must be hidden, including names, structure and sizes (usable on top, 6.4) |
+| SQLCipher | Everything must be hidden, including names, structure and sizes (usable on top, 2.11) |
 
 ## 10. Credits and kudos
 
@@ -1265,10 +1518,17 @@ CREATE TABLE signatures (
 CREATE INDEX signatures_version ON signatures(version_id);
 
 -- IDs of hard-deleted nodes and versions, so a merge cannot bring them back.
+-- A version's tombstone keeps its file and version string: strings are never reused.
 CREATE TABLE tombstones (
   id         BLOB    PRIMARY KEY CHECK (length(id) = 16),
-  kind       TEXT    NOT NULL CHECK (kind IN ('node', 'version'))
+  kind       TEXT    NOT NULL CHECK (kind IN ('node', 'version')),
+  node_id    BLOB,                                                      -- versions only: the file
+  version    TEXT,                                                      -- versions only: the version string
+  CHECK ((kind = 'version') = (node_id IS NOT NULL AND version IS NOT NULL)),
+  CHECK (kind = 'version' OR (node_id IS NULL AND version IS NULL))
 ) STRICT, WITHOUT ROWID;
+
+CREATE INDEX tombstones_node ON tombstones(node_id) WHERE node_id IS NOT NULL;
 
 -- Parents must be live folders (or the root). No cycles.
 CREATE TRIGGER nodes_parent_insert BEFORE INSERT ON nodes
@@ -1333,8 +1593,17 @@ BEGIN
   );
 END;
 
-CREATE TRIGGER versions_immutable BEFORE UPDATE OF id, node_id, version, blob_hash, media_type,
+-- Versions keep what they are. Changes allowed: deleted_at (the version trash), parent_id
+-- (pruning), version (a merge renumbers a duplicate), and sealing, which stores the same
+-- content keyed (blob_hash of a sealed blob) with comment and author sealed (BLOB).
+CREATE TRIGGER versions_immutable BEFORE UPDATE OF id, node_id, blob_hash, media_type,
                                                    comment, created_by, created_at ON versions
+WHEN NEW.id IS NOT OLD.id OR NEW.node_id IS NOT OLD.node_id
+  OR NEW.media_type IS NOT OLD.media_type OR NEW.created_at IS NOT OLD.created_at
+  OR (NEW.blob_hash IS NOT OLD.blob_hash
+      AND (SELECT encryption FROM blobs WHERE hash = NEW.blob_hash) IS NULL)
+  OR (NEW.comment IS NOT OLD.comment AND typeof(NEW.comment) <> 'blob')
+  OR (NEW.created_by IS NOT OLD.created_by AND typeof(NEW.created_by) <> 'blob')
 BEGIN
   SELECT RAISE(ABORT, 'versions are immutable');
 END;
@@ -1381,12 +1650,12 @@ END;
 
 CREATE TRIGGER nodes_tombstone AFTER DELETE ON nodes
 BEGIN
-  INSERT OR REPLACE INTO tombstones VALUES (OLD.id, 'node');
+  INSERT OR REPLACE INTO tombstones VALUES (OLD.id, 'node', NULL, NULL);
 END;
 
 CREATE TRIGGER versions_tombstone AFTER DELETE ON versions
 BEGIN
-  INSERT OR REPLACE INTO tombstones VALUES (OLD.id, 'version');
+  INSERT OR REPLACE INTO tombstones VALUES (OLD.id, 'version', OLD.node_id, OLD.version);
 END;
 
 -- Everything that is not deleted, directly or through a folder above it,
@@ -1413,10 +1682,15 @@ LEFT JOIN blobs b    ON b.hash = v.blob_hash;
 CREATE VIEW trash AS
 SELECT * FROM nodes WHERE deleted_at IS NOT NULL;
 
--- Branch tips: live versions without live children.
+-- Branch tips: live versions without live descendants (versions in the trash are looked through).
 CREATE VIEW version_tips AS
+WITH RECURSIVE below(id, top) AS (
+  SELECT id, parent_id FROM versions WHERE parent_id IS NOT NULL
+  UNION SELECT c.id, below.top FROM versions c JOIN below ON c.parent_id = below.id
+)
 SELECT v.* FROM versions v
 WHERE v.deleted_at IS NULL
-  AND NOT EXISTS (SELECT 1 FROM versions c WHERE c.parent_id = v.id AND c.deleted_at IS NULL);
+  AND NOT EXISTS (SELECT 1 FROM below JOIN versions d ON d.id = below.id
+                  WHERE below.top = v.id AND d.deleted_at IS NULL);
 ```
 <!-- schema:end -->

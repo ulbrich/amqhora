@@ -3,7 +3,9 @@ package amqhora
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +25,11 @@ type Version struct {
 	CreatedBy string // who wrote it, e.g. "Jane Doe <jane@example.com>"; empty if none
 	CreatedAt time.Time
 	DeletedAt time.Time // zero unless the version is in the trash
+	// Sealed: content, comment and author are encrypted. Hash is then an
+	// HMAC; Comment and CreatedBy read as empty while the container is locked.
+	Sealed bool
+
+	hasText bool // a comment or author, also while locked
 }
 
 // IsDeleted reports whether the version is in the trash.
@@ -31,7 +38,16 @@ func (v Version) IsDeleted() bool { return !v.DeletedAt.IsZero() }
 // VersionOption sets optional fields of a new version.
 type VersionOption func(*versionNote)
 
-type versionNote struct{ comment, createdBy string }
+type versionNote struct {
+	comment, createdBy string
+	sealed             bool
+}
+
+// Sealed seals a new version's content, comment and author, and the file's
+// previews (README 2.11). It needs the container unlocked: ErrNotEncrypted
+// without any key, ErrLocked. Only for Write: Revert copies whether the old
+// version is sealed.
+func Sealed() VersionOption { return func(n *versionNote) { n.sealed = true } }
 
 // WithComment sets a new version's Comment (at most 64 KiB; empty means
 // none).
@@ -62,44 +78,107 @@ func (n versionNote) check() error {
 func (c *Container) Write(ctx context.Context, file ID, content []byte, mediaType string, opts ...VersionOption) (ID, error) {
 	note := buildNote(opts)
 	sum := sha256.Sum256(content) // outside the lock: hashing takes time
-	return c.insertNew(ctx, func(vid ID, now int64) error {
-		if !ValidMediaType(mediaType) {
-			return fail(CodeInvalidMediaType, "invalid media type %q", mediaType)
+	hash, chunks := c.contentSource(content, sum, note)
+	return c.writeVersion(ctx, file, int64(len(content)), mediaType, note, hash, chunks)
+}
+
+// contentSource gives writeBody the hash and chunks of content whose SHA-256
+// is sum.
+func (c *Container) contentSource(content []byte, sum [32]byte, note versionNote) (func() ([]byte, error), func(emit func([]byte) error) error) {
+	return func() ([]byte, error) {
+			if note.sealed {
+				return mac(c.key.content, content), nil
+			}
+			return sum[:], nil
+		},
+		func(emit func([]byte) error) error {
+			size := c.info.ChunkSize
+			for off := 0; off < len(content); off += size {
+				if err := emit(content[off:min(off+size, len(content))]); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
-		if err := note.check(); err != nil {
-			return err
-		}
-		n, err := c.file(ctx, file)
+}
+
+// writeVersion makes the version of Write for content of size bytes: hash
+// gives the hash of the plain content (keyed if sealed), called after the
+// checks; chunks emits the content in chunks of the container's chunk size,
+// called only if the content is not stored yet.
+func (c *Container) writeVersion(ctx context.Context, file ID, size int64, mediaType string, note versionNote,
+	hash func() ([]byte, error), chunks func(emit func([]byte) error) error) (ID, error) {
+	return c.insertNew(ctx, c.writeBody(ctx, file, size, mediaType, note, hash, chunks))
+}
+
+// writeBody is what writeVersion does with the new version's ID; the caller
+// holds c.mu and runs the transaction.
+func (c *Container) writeBody(ctx context.Context, file ID, size int64, mediaType string, note versionNote,
+	hash func() ([]byte, error), chunks func(emit func([]byte) error) error) func(ID, int64) error {
+	return func(vid ID, now int64) error {
+		n, err := c.checkWrite(ctx, file, mediaType, note)
 		if err != nil {
-			return err
-		}
-		if err := c.checkWritable(ctx, n); err != nil {
 			return err
 		}
 		label, err := c.nextLabel(ctx, n)
 		if err != nil {
 			return err
 		}
-		if err := c.storeBlob(ctx, sum[:], content); err != nil {
+		h, err := hash()
+		if err != nil {
 			return err
 		}
-		return c.addVersion(ctx, n, vid, label, sum[:], mediaType, note, now)
-	})
+		if err := c.storeBlob(ctx, h, size, chunks, note.sealed); err != nil {
+			return err
+		}
+		if err := c.addVersion(ctx, n, vid, label, h, mediaType, note, now); err != nil {
+			return err
+		}
+		return c.prune(ctx, file)
+	}
+}
+
+// checkWrite runs the checks of Write after the new ID's and returns the file.
+func (c *Container) checkWrite(ctx context.Context, file ID, mediaType string, note versionNote) (Node, error) {
+	if !ValidMediaType(mediaType) {
+		return Node{}, fail(CodeInvalidMediaType, "invalid media type %q", mediaType)
+	}
+	if err := note.check(); err != nil {
+		return Node{}, err
+	}
+	n, err := c.file(ctx, file)
+	if err != nil {
+		return Node{}, err
+	}
+	if err := c.checkWritable(ctx, n); err != nil {
+		return Node{}, err
+	}
+	if note.sealed {
+		if err := c.requireKey(ctx); err != nil {
+			return Node{}, err
+		}
+	}
+	return n, nil
 }
 
 // SetHead makes an older version the current one; the next Write starts a
-// branch from it. Nothing changes if it already is the current one.
+// branch from it. A version in the trash cannot become the current one
+// (ErrInTrash). Nothing changes if it already is the current one.
 func (c *Container) SetHead(ctx context.Context, file, to ID) error {
 	return c.change(ctx, func(now int64) error {
 		n, err := c.file(ctx, file)
 		if err != nil {
 			return err
 		}
-		if _, err := c.versionOf(ctx, n, to); err != nil {
+		v, err := c.versionOf(ctx, n, to)
+		if err != nil {
 			return err
 		}
 		if err := c.checkWritable(ctx, n); err != nil {
 			return err
+		}
+		if v.IsDeleted() {
+			return fail(CodeInTrash, "version %s is in the trash", to)
 		}
 		if n.Head != nil && *n.Head == to {
 			return nil
@@ -109,7 +188,9 @@ func (c *Container) SetHead(ctx context.Context, file, to ID) error {
 }
 
 // Revert writes the content and media type of the old version to again, as a
-// new version on top of the current one, and returns the new version's ID.
+// new version on top of the current one, and returns the new version's ID. The
+// old version may be in the trash. The copy of a sealed version is sealed, which
+// needs the container unlocked.
 func (c *Container) Revert(ctx context.Context, file, to ID, opts ...VersionOption) (ID, error) {
 	note := buildNote(opts)
 	return c.insertNew(ctx, func(vid ID, now int64) error {
@@ -127,6 +208,11 @@ func (c *Container) Revert(ctx context.Context, file, to ID, opts ...VersionOpti
 		if err := c.checkWritable(ctx, n); err != nil {
 			return err
 		}
+		if note.sealed = old.Sealed; old.Sealed {
+			if err := c.requireKey(ctx); err != nil {
+				return err
+			}
+		}
 		label, err := c.nextLabel(ctx, n)
 		if err != nil {
 			return err
@@ -135,7 +221,10 @@ func (c *Container) Revert(ctx context.Context, file, to ID, opts ...VersionOpti
 		if err != nil {
 			return err
 		}
-		return c.addVersion(ctx, n, vid, label, hash, old.MediaType, note, now)
+		if err := c.addVersion(ctx, n, vid, label, hash, old.MediaType, note, now); err != nil {
+			return err
+		}
+		return c.prune(ctx, file)
 	})
 }
 
@@ -202,7 +291,7 @@ func (c *Container) Versions(ctx context.Context, file ID) (found []Version, err
 func (c *Container) file(ctx context.Context, id ID) (Node, error) {
 	n, err := c.existing(ctx, id)
 	if err == nil && !n.IsFile() {
-		err = fail(CodeNotAFile, "%q is not a file", n.Name)
+		err = fail(CodeNotAFile, "node %s is not a file", n.ID)
 	}
 	return n, err
 }
@@ -211,7 +300,7 @@ func (c *Container) file(ctx context.Context, id ID) (Node, error) {
 func (c *Container) versionOf(ctx context.Context, n Node, id ID) (Version, error) {
 	v, err := c.version(ctx, id)
 	if err == nil && v.File != n.ID {
-		err = fail(CodeNotFound, "no version %s of %q", id, n.Name)
+		err = fail(CodeNotFound, "no version %s of %s", id, n.ID)
 	}
 	return v, err
 }
@@ -223,7 +312,7 @@ func (c *Container) checkWritable(ctx context.Context, n Node) error {
 		return or(err, fail(CodeInTrash, "the file is in the trash"))
 	}
 	if !n.IsWritable {
-		return fail(CodeNotWritable, "%q is read-only", n.Name)
+		return fail(CodeNotWritable, "file %s is read-only", n.ID)
 	}
 	return nil
 }
@@ -239,13 +328,18 @@ func (c *Container) version(ctx context.Context, id ID) (Version, error) {
 	return found[0], nil
 }
 
-// storeBlob stores content once per hash, split into chunks of the
-// container's chunk size.
-func (c *Container) storeBlob(ctx context.Context, hash, content []byte) error {
+// storeBlob stores content of size bytes once per hash, from chunks of the
+// container's chunk size, each sealed on its own if sealed.
+func (c *Container) storeBlob(ctx context.Context, hash []byte, size int64, chunks func(emit func([]byte) error) error, sealed bool) error {
 	if exists, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)", hash); err != nil || exists {
 		return err
 	}
-	if _, err := c.conn.ExecContext(ctx, "INSERT INTO blobs (hash, size) VALUES (?, ?)", hash, len(content)); err != nil {
+	var encryption any
+	if sealed {
+		encryption = "xchacha20poly1305"
+	}
+	if _, err := c.conn.ExecContext(ctx, "INSERT INTO blobs (hash, size, encryption) VALUES (?, ?, ?)",
+		hash, size, encryption); err != nil {
 		return err
 	}
 	insert, err := c.conn.PrepareContext(ctx, "INSERT INTO blob_chunks (blob_hash, seq, size, data) VALUES (?, ?, ?, ?)")
@@ -253,54 +347,116 @@ func (c *Container) storeBlob(ctx context.Context, hash, content []byte) error {
 		return err
 	}
 	defer insert.Close()
-	size := c.info.ChunkSize
-	for seq, off := 0, 0; off < len(content); seq, off = seq+1, off+size {
-		chunk := content[off:min(off+size, len(content))]
-		if _, err := insert.ExecContext(ctx, hash, seq, len(chunk), chunk); err != nil {
-			return err
+	seq := 0
+	return chunks(func(chunk []byte) error {
+		data := chunk
+		if sealed {
+			var err error
+			if data, err = c.seal(sealContext("blob_chunks.data", hash, be64(int64(seq))), chunk); err != nil {
+				return err
+			}
 		}
+		_, err := insert.ExecContext(ctx, hash, seq, len(chunk), data)
+		seq++
+		return err
+	})
+}
+
+// blobOf runs the checks of every read of v's content and returns the hash
+// of its blob and whether it is sealed: a size that is not negative, content
+// this package can read (ErrUnsupportedVersion), and the key for sealed
+// content (ErrLocked).
+func (c *Container) blobOf(ctx context.Context, v Version) (hash []byte, sealed bool, err error) {
+	if v.Size < 0 {
+		return nil, false, fail(CodeCorrupt, "content %s has a negative size", v.Hash)
 	}
-	return nil
+	if hash, err = hex.DecodeString(v.Hash); err != nil {
+		return nil, false, err
+	}
+	var compressed bool
+	if err := c.conn.QueryRowContext(ctx, "SELECT compression IS NOT NULL, encryption IS NOT NULL FROM blobs WHERE hash = ?",
+		hash).Scan(&compressed, &sealed); err != nil {
+		return nil, false, err
+	}
+	if compressed {
+		return nil, false, fail(CodeUnsupportedVersion, "compressed content needs a newer version of this package")
+	}
+	if sealed && c.key == nil {
+		return nil, false, fail(CodeLocked, "the content is sealed and the container locked")
+	}
+	return hash, sealed, nil
+}
+
+// chunkData returns the stored data of chunk seq of the blob hash; found is
+// false if there is no such chunk.
+func (c *Container) chunkData(ctx context.Context, hash []byte, seq int64) (data []byte, found bool, err error) {
+	err = c.conn.QueryRowContext(ctx, "SELECT data FROM blob_chunks WHERE blob_hash = ? AND seq = ?", hash, seq).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	return data, err == nil, err
+}
+
+// openChunk returns the content of chunk seq of the blob hash from its stored
+// data: as it is for plain content (key nil), else opened with key; errSealed
+// if it does not open.
+func openChunk(key *dataKey, hash []byte, seq int64, data []byte) ([]byte, error) {
+	if key == nil {
+		return data, nil
+	}
+	return openWith(key.seal, key.id, sealContext("blob_chunks.data", hash, be64(seq)), data)
+}
+
+// openChunkOrCorrupt is openChunk with ErrCorrupt for a chunk that does not
+// open.
+func openChunkOrCorrupt(key *dataKey, hash []byte, seq int64, data []byte) ([]byte, error) {
+	plain, err := openChunk(key, hash, seq, data)
+	if errors.Is(err, errSealed) {
+		return nil, fail(CodeCorrupt, "chunk %d of %x does not open", seq, hash)
+	}
+	return plain, err
 }
 
 // readBlob reads the content of v and checks it against its size and hash.
 func (c *Container) readBlob(ctx context.Context, v Version) ([]byte, error) {
-	if v.Size < 0 {
-		return nil, fail(CodeCorrupt, "content %s has a negative size", v.Hash)
-	}
-	hash, err := hex.DecodeString(v.Hash)
+	hash, sealed, err := c.blobOf(ctx, v)
 	if err != nil {
 		return nil, err
 	}
-	plain, err := c.flag(ctx, "SELECT compression IS NULL AND encryption IS NULL FROM blobs WHERE hash = ?", hash)
-	if err != nil {
-		return nil, err
+	var key *dataKey
+	if sealed {
+		key = c.key
 	}
-	if !plain {
-		return nil, fail(CodeUnsupportedVersion, "compressed or sealed content needs a newer version of this package")
-	}
-	rows, err := c.conn.QueryContext(ctx, "SELECT seq, size, data FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", hash)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	// Reserve at most one maximal chunk up front: the stored size may be damaged.
 	out := make([]byte, 0, min(v.Size, MaxChunkSize))
-	for i := 0; rows.Next(); i++ {
-		var seq, size int
-		var data []byte
-		if err := rows.Scan(&seq, &size, &data); err != nil {
-			return nil, err
-		}
-		if seq != i || len(data) != size {
-			return nil, fail(CodeCorrupt, "chunk %d of %s is damaged", i, v.Hash)
-		}
-		out = append(out, data...)
-	}
-	if err := rows.Err(); err != nil {
+	i := int64(0)
+	err = c.eachRow(ctx, "SELECT seq, size, data FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", []any{hash},
+		func(rows *sql.Rows) error {
+			var seq, size int64
+			var data []byte
+			if err := rows.Scan(&seq, &size, &data); err != nil {
+				return err
+			}
+			data, err := openChunkOrCorrupt(key, hash, seq, data)
+			if err != nil {
+				return err
+			}
+			if seq != i || int64(len(data)) != size {
+				return fail(CodeCorrupt, "chunk %d of %s is damaged", i, v.Hash)
+			}
+			out = append(out, data...)
+			i++
+			return nil
+		})
+	if err != nil {
 		return nil, err
 	}
-	if sum := sha256.Sum256(out); int64(len(out)) != v.Size || hex.EncodeToString(sum[:]) != v.Hash {
+	sum := sha256.Sum256(out)
+	got := sum[:]
+	if sealed {
+		got = mac(c.key.content, out)
+	}
+	if int64(len(out)) != v.Size || hex.EncodeToString(got) != v.Hash {
 		return nil, fail(CodeCorrupt, "content %s does not match its hash", v.Hash)
 	}
 	return out, nil
@@ -312,12 +468,25 @@ func (c *Container) addVersion(ctx context.Context, file Node, vid ID, label str
 	if file.Head != nil {
 		parent = file.Head[:]
 	}
-	_, err := c.conn.ExecContext(ctx,
-		"INSERT INTO versions (id, node_id, parent_id, version, blob_hash, media_type, comment, created_by, created_at) "+
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		vid[:], file.ID[:], parent, label, hash, mediaType, nullIfEmpty(note.comment), nullIfEmpty(note.createdBy), now)
+	comment, err := c.sealText(note.sealed, sealContext("versions.comment", vid[:]), note.comment)
 	if err != nil {
 		return err
+	}
+	createdBy, err := c.sealText(note.sealed, sealContext("versions.created_by", vid[:]), note.createdBy)
+	if err != nil {
+		return err
+	}
+	_, err = c.conn.ExecContext(ctx,
+		"INSERT INTO versions (id, node_id, parent_id, version, blob_hash, media_type, comment, created_by, created_at) "+
+			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		vid[:], file.ID[:], parent, label, hash, mediaType, comment, createdBy, now)
+	if err != nil {
+		return err
+	}
+	if note.sealed {
+		if err := c.sealPreviews(ctx, file.ID); err != nil {
+			return err
+		}
 	}
 	return c.modify(ctx, file.ID, "head_version_id = ?, updated_at = ?", vid[:], now)
 }
@@ -333,8 +502,9 @@ func (c *Container) nextLabel(ctx context.Context, file Node) (string, error) {
 }
 
 // nextLabelOf returns the head's string with its last number incremented if
-// that is free and the head has no child yet, else a new branch "head.b.1"
-// with the smallest b no string starts with.
+// that was never used and the head has no child yet, else a new branch
+// "head.b.1" with the smallest b no string starts with, counting the strings
+// of hard-deleted versions too.
 func (c *Container) nextLabelOf(ctx context.Context, file Node) (string, error) {
 	if file.Head == nil {
 		return "1", nil
@@ -365,13 +535,24 @@ func (c *Container) nextLabelOf(ctx context.Context, file Node) (string, error) 
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
-	parts := strings.Split(parentLabel, ".")
-	last, err := strconv.Atoi(parts[len(parts)-1])
+	// strings of hard-deleted versions are never used again
+	buried, err := c.conn.QueryContext(ctx, "SELECT version FROM tombstones WHERE node_id = ?", file.ID[:])
 	if err != nil {
-		return "", fail(CodeCorrupt, "invalid version string %q", parentLabel)
+		return "", err
 	}
-	parts[len(parts)-1] = strconv.Itoa(last + 1)
-	if next := strings.Join(parts, "."); !hasChild && !used[next] {
+	defer buried.Close()
+	for buried.Next() {
+		var label string
+		if err := buried.Scan(&label); err != nil {
+			return "", err
+		}
+		used[label] = true
+	}
+	if err := buried.Err(); err != nil {
+		return "", err
+	}
+	// as digits: the schema allows numbers beyond int64
+	if next := incrementLabel(parentLabel); !hasChild && !used[next] {
 		return next, nil
 	}
 	for b := 1; ; b++ {

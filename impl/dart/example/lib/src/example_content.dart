@@ -48,6 +48,7 @@ void fillExampleContainer(AmqhoraContainer c) {
 
   // A README with a short history.
   final readme = c.createFile('README.md');
+  c.setKeepCopies(readme, copies: null); // keep every version, not only the branch tips
   c.write(readme, text('# Example container\n'), mediaType: markdown, comment: 'First draft', createdBy: jane);
   c.write(
     readme,
@@ -67,6 +68,7 @@ void fillExampleContainer(AmqhoraContainer c) {
   // Docs: a version tree with branches and a revert.
   final docs = c.createFolder('Docs');
   final design = c.createFile('Design notes.md', parent: docs);
+  c.setKeepCopies(design, copies: null); // keep every version, not only the branch tips
   final v1 = c.write(
     design,
     text('# Design notes\n\nOne table for files and folders.\n'),
@@ -124,6 +126,7 @@ void fillExampleContainer(AmqhoraContainer c) {
     createdBy: sam,
   );
   final config = c.createFile('config.json', parent: data);
+  c.setKeepCopies(config, copies: null); // keep every version, not only the branch tips
   c.write(config, text('{\n  "units": "metric",\n  "interval": 3600\n}\n'), mediaType: 'application/json');
   c.write(
     config,
@@ -142,6 +145,7 @@ void fillExampleContainer(AmqhoraContainer c) {
   // Images: a picture that went from an SVG drawing to a PNG.
   final images = c.createFolder('Images');
   final logo = c.createFile('logo', parent: images);
+  c.setKeepCopies(logo, copies: null); // keep every version, not only the branch tips
   c.write(
     logo,
     text(

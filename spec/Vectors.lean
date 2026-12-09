@@ -35,22 +35,29 @@ def optStr (s : Option String) : Json :=
   | some s => toJson s
   | none => Json.null
 
-def nodeJson (n : Node) : Json :=
+/-- Sealed text: as it is while unlocked, `null` while locked. -/
+def sealedStr (s : State) (sealed : Bool) (t : Option String) : Json :=
+  if sealed && !s.unlocked then Json.null else optStr t
+
+def nodeJson (s : State) (n : Node) : Json :=
   Json.mkObj [
     ("id", toJson (uuid n.id)),
     ("parent", optId n.parent),
     ("type", toJson n.kind.code),
-    ("name", toJson n.name),
+    ("name", sealedStr s n.nameSealed (some n.name)),
+    ("name_sealed", toJson n.nameSealed),
+    ("name_mac", if n.nameSealed then toJson (nameMac s.dataKey n.name) else Json.null),
     ("head", optId n.head),
     ("is_writable", toJson n.isWritable),
     ("is_deletable", toJson n.isDeletable),
+    ("keep_copies", match n.keepCopies with | some k => toJson k | none => Json.null),
     ("change_count", toJson n.changeCount),
     ("created_at", toJson n.createdAt),
     ("updated_at", toJson n.updatedAt),
     ("changed_at", toJson n.changedAt),
     ("deleted_at", jsonTime n.deletedAt)]
 
-def versionJson (v : Version) : Json :=
+def versionJson (s : State) (v : Version) : Json :=
   Json.mkObj [
     ("id", toJson (uuid v.id)),
     ("node", toJson (uuid v.node)),
@@ -58,31 +65,93 @@ def versionJson (v : Version) : Json :=
     ("version", toJson v.version),
     ("blob", toJson v.blob),
     ("media_type", toJson v.mediaType),
-    ("comment", optStr v.comment),
-    ("created_by", optStr v.createdBy),
+    ("comment", sealedStr s v.sealed v.comment),
+    ("created_by", sealedStr s v.sealed v.createdBy),
     ("created_at", toJson v.createdAt),
-    ("deleted_at", jsonTime v.deletedAt)]
+    ("deleted_at", jsonTime v.deletedAt),
+    ("sealed", toJson v.sealed)]
+
+/-- Bytes as lowercase hex digits. -/
+def hexBytes (bytes : List UInt8) : String :=
+  String.join (bytes.map fun b =>
+    let h := String.ofList (Nat.toDigits 16 b.toNat)
+    if h.length == 1 then "0" ++ h else h)
+
+def previewJson (s : State) (p : Preview) : Json :=
+  Json.mkObj [
+    ("node", toJson (uuid p.node)),
+    ("max_px", toJson p.maxPx),
+    ("media_type", toJson p.mediaType),
+    ("hash", if p.sealed && !s.unlocked then Json.null else toJson (Sha256.hash (ByteArray.mk p.image.toArray))),
+    ("size", toJson p.image.length),
+    ("created_at", toJson p.createdAt),
+    ("sealed", toJson p.sealed)]
+
+/-- Ed25519 keys of RFC 8032, section 7.1 (tests 1 to 3): the private key
+(seed) the implementations sign with, and its public key. -/
+def testKeys : List (String × String) := [
+  ("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+   "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+  ("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+   "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"),
+  ("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+   "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")]
+
+/-- The public key of test key `i`. -/
+def pk (i : Nat) : String := (testKeys[i]!).2
+
+def seedOf (publicKey : String) : String :=
+  ((testKeys.find? (·.2 == publicKey)).map (·.1)).getD ""
+
+def signatureJson (g : Signature) : Json :=
+  Json.mkObj [
+    ("id", toJson (uuid g.id)),
+    ("scope", toJson (if g.version.isSome then "version" else "container")),
+    ("version", optId g.version),
+    ("scheme", toJson "ed25519"),
+    ("signer", optStr g.signer),
+    ("public_key", toJson g.publicKey),
+    ("payload", toJson g.payload),
+    ("created_at", toJson g.createdAt)]
 
 def blobJson (b : Blob) : Json :=
-  Json.mkObj [("hash", toJson b.hash), ("size", toJson b.size), ("chunks", toJson b.chunks)]
+  Json.mkObj [("hash", toJson b.hash), ("size", toJson b.size), ("chunks", toJson b.chunks),
+              ("sealed", toJson b.sealed)]
+
+def keyJson (s : State) (k : KeyWrap) : Json :=
+  Json.mkObj [("id", toJson (uuid k.id)), ("key_id", toJson (uuid s.keyId)), ("kdf", toJson k.secret.kdf),
+              ("label", optStr k.label), ("created_at", toJson k.createdAt)]
 
 /-- The canonical dump: nodes, versions and tombstones sorted by ID, blobs by
-hash, app properties by key. -/
+hash, app properties by key, previews by node and size, signatures and key
+wrappings by ID; whether the connection holds the data key. -/
 def stateJson (s : State) : Json :=
   let nodes := s.nodes.toArray.qsort (fun a b => a.id < b.id)
   let versions := s.versions.toArray.qsort (fun a b => a.id < b.id)
   let blobs := s.blobs.toArray.qsort (fun a b => a.hash < b.hash)
   let props := s.properties.toArray.qsort (fun a b => a.1 < b.1)
-  let tombs := ((s.tombstones.map (·, "node")) ++ (s.versionTombstones.map (·, "version"))).toArray
+  let previews := s.previews.toArray.qsort fun a b => a.node < b.node || (a.node == b.node && a.maxPx < b.maxPx)
+  let tombs := ((s.tombstones.map fun t => (t, "node", Json.null, Json.null)) ++
+    (s.versionTombstones.map fun t => (t.id, "version", toJson (uuid t.node), toJson t.version))).toArray
     |>.qsort (fun a b => a.1 < b.1)
   Json.mkObj [
-    ("nodes", Json.arr (nodes.map nodeJson)),
-    ("versions", Json.arr (versions.map versionJson)),
+    ("nodes", Json.arr (nodes.map (nodeJson s))),
+    ("versions", Json.arr (versions.map (versionJson s))),
     ("blobs", Json.arr (blobs.map blobJson)),
-    ("tombstones", Json.arr (tombs.map fun (t, kind) =>
-      Json.mkObj [("id", toJson (uuid t)), ("kind", toJson kind)])),
+    ("tombstones", Json.arr (tombs.map fun (t, kind, node, version) =>
+      Json.mkObj [("id", toJson (uuid t)), ("kind", toJson kind), ("node", node),
+                  ("version", version)])),
     ("properties", Json.arr (props.map fun (k, v) =>
-      Json.mkObj [("key", toJson k), ("value", toJson v)]))]
+      Json.mkObj [("key", toJson k), ("value", toJson v)])),
+    ("previews", Json.arr (previews.map (previewJson s))),
+    ("signatures", Json.arr ((s.signatures.toArray.qsort (fun a b => a.id < b.id)).map signatureJson)),
+    ("keys", Json.arr ((s.keys.toArray.qsort (fun a b => a.id < b.id)).map (keyJson s))),
+    ("unlocked", toJson s.unlocked)]
+
+/-- `add_password` with `password`, or `add_key` with `raw_key` (hex). -/
+def secretJson (pre : String) : Secret → List (String × Json)
+  | .password text => [("op", toJson (pre ++ "password")), ("password", toJson text)]
+  | .raw key => [("op", toJson (pre ++ "key")), ("raw_key", toJson (hexBytes key))]
 
 def opJson : Op → List (String × Json)
   | .createFolder id parent name now =>
@@ -124,6 +193,62 @@ def opJson : Op → List (String × Json)
     [("op", toJson "set_property"), ("key", toJson key), ("value", toJson value)]
   | .removeProperty key =>
     [("op", toJson "remove_property"), ("key", toJson key)]
+  | .softDeleteVersion file version now =>
+    [("op", toJson "soft_delete_version"), ("id", toJson (uuid file)),
+     ("version_id", toJson (uuid version)), ("now", toJson now)]
+  | .restoreVersion file version =>
+    [("op", toJson "restore_version"), ("id", toJson (uuid file)),
+     ("version_id", toJson (uuid version))]
+  | .setKeepCopies file value now =>
+    [("op", toJson "set_keep_copies"), ("id", toJson (uuid file)),
+     ("value", match value with | some k => toJson k | none => Json.null), ("now", toJson now)]
+  | .emptyTrash => [("op", toJson "empty_trash")]
+  | .gcBlobs => [("op", toJson "gc_blobs")]
+  | .setPreview node image maxPx now =>
+    [("op", toJson "set_preview"), ("id", toJson (uuid node)), ("image", toJson (hexBytes image)),
+     ("max_px", toJson maxPx), ("now", toJson now)]
+  | .useAsContainerPreview node now =>
+    [("op", toJson "use_as_container_preview"), ("id", toJson (uuid node)), ("now", toJson now)]
+  | .removePreviews node => [("op", toJson "remove_previews"), ("id", toJson (uuid node))]
+  | .signVersion file version sid signer publicKey now =>
+    [("op", toJson "sign_version"), ("id", toJson (uuid file)), ("version_id", toJson (uuid version)),
+     ("new_signature_id", toJson (uuid sid)), ("private_key", toJson (seedOf publicKey)),
+     ("public_key", toJson publicKey), ("signer", optStr signer), ("now", toJson now)]
+  | .signContainer sid signer publicKey now =>
+    [("op", toJson "sign_container"), ("new_signature_id", toJson (uuid sid)),
+     ("private_key", toJson (seedOf publicKey)), ("public_key", toJson publicKey), ("signer", optStr signer),
+     ("now", toJson now)]
+  | .verify sid => [("op", toJson "verify"), ("id", toJson (uuid sid))]
+  | .addKey wid secret label dataKey keyId now =>
+    secretJson "add_" secret ++
+    [("id", toJson (uuid wid)), ("label", optStr label), ("data_key", toJson (hexBytes dataKey)),
+     ("key_id", toJson (uuid keyId)), ("now", toJson now)]
+  | .unlock secret => secretJson "" secret |>.map fun (k, v) => if k == "op" then (k, toJson "unlock") else (k, v)
+  | .lock => [("op", toJson "lock")]
+  | .removeKey wid => [("op", toJson "remove_key"), ("id", toJson (uuid wid))]
+  | .createSealed kind id parent name now =>
+    [("op", toJson (if kind == .file then "create_file" else "create_folder")), ("id", toJson (uuid id)),
+     ("parent", toJson (uuid parent)), ("name", toJson name), ("sealed", toJson true), ("now", toJson now)]
+  | .writeSealed file vid content mediaType comment createdBy now =>
+    [("op", toJson "write"), ("id", toJson (uuid file)), ("new_version_id", toJson (uuid vid)),
+     ("content", toJson content), ("media_type", toJson mediaType),
+     ("comment", optStr comment), ("created_by", optStr createdBy), ("sealed", toJson true),
+     ("now", toJson now)]
+  | .copy id parent name ids now =>
+    [("op", toJson "copy"), ("id", toJson (uuid id)), ("parent", toJson (uuid parent)),
+     ("name", optStr name), ("new_ids", Json.arr (ids.map (toJson ∘ uuid)).toArray), ("now", toJson now)]
+  | .sealNode id => [("op", toJson "seal"), ("id", toJson (uuid id))]
+  | .rekey wid secret label dataKey keyId now =>
+    [("op", toJson "rekey")] ++ (secretJson "" secret).filter (·.1 != "op") ++
+    [("id", toJson (uuid wid)), ("label", optStr label), ("data_key", toJson (hexBytes dataKey)),
+     ("key_id", toJson (uuid keyId)), ("now", toJson now)]
+
+/-- A step's fields. `data_key` and `key_id` only where the step would create
+the data key: the random source must then give exactly these bytes first. -/
+def stepJson (s : State) (op : Op) : List (String × Json) :=
+  match op with
+  | .addKey .. => if s.keys.isEmpty then opJson op else (opJson op).filter fun (k, _) => k != "data_key" && k != "key_id"
+  | _ => opJson op
 
 structure Run where
   steps : Array Json := #[]
@@ -136,10 +261,17 @@ def Run.step (r : Run) (caseName : String) (op : Op) : Except String Run := do
   | .ok s' =>
     unless s'.wellFormed do
       throw s!"invariant broken in case '{caseName}' after {repr op}"
-    return { r with steps := r.steps.push (Json.mkObj (opJson op ++ [("expect", toJson "ok")])),
+    -- a query also gives its result
+    let result := match op with
+      | .verify sid =>
+        match s'.signatures.find? (·.id == sid) with
+        | some g => [("result", toJson (s'.verifyResult g))]
+        | none => []
+      | _ => []
+    return { r with steps := r.steps.push (Json.mkObj (stepJson r.state op ++ [("expect", toJson "ok")] ++ result)),
                     state := s' }
   | .error e =>
-    return { r with steps := r.steps.push (Json.mkObj (opJson op ++ [("expect", toJson e.code)])),
+    return { r with steps := r.steps.push (Json.mkObj (stepJson r.state op ++ [("expect", toJson e.code)])),
                     errors := e.code :: r.errors }
 
 def created : Time := 1700000000000
@@ -254,6 +386,10 @@ def scenarios : List (String × List (Time → Op)) := [
 def txt : String := "text/plain"
 def md : String := "text/markdown; charset=utf-8"
 
+/-- Keep every version of a file (`keepCopies = none`); a new file keeps only
+its branch tips. -/
+def keepAll (file : Id) : Time → Op := .setKeepCopies file none
+
 /-- Writes with no comment and no author. -/
 def w (file vid : Id) (content : String) (mediaType := txt) : Time → Op :=
   .write file vid content mediaType none none
@@ -262,29 +398,29 @@ def w (file vid : Id) (content : String) (mediaType := txt) : Time → Op :=
 `1001 + 2k`. Level 63 is 253 bytes long; the branch to level 64 would be 257
 bytes and fails. -/
 def longVersionChain : List (Time → Op) :=
-  [.createFile 1 0 "a.txt", w 1 1000 "x"] ++
+  [.createFile 1 0 "a.txt", keepAll 1, w 1 1000 "x"] ++
   ((List.range 64).map fun k =>
     [w 1 (1001 + 2 * k) "sibling", .setHead 1 (1000 + 2 * k), w 1 (1002 + 2 * k) "deeper"]).flatten
 
 /-- Content scenarios and their chunk size. -/
 def contentScenarios : List (String × Nat × List (Time → Op)) := [
   ("write versions", defaultChunkSize, [
-    .createFile 1 0 "a.md", w 1 101 "# Hello" md, w 1 102 "# Hello, world" md,
+    .createFile 1 0 "a.md", keepAll 1, w 1 101 "# Hello" md, w 1 102 "# Hello, world" md,
     .write 1 103 "# Hello, world!" md (some "Punctuation") (some "Jane Doe <jane@example.com>")]),
   ("version strings branch", defaultChunkSize, [
-    .createFile 1 0 "a.txt", w 1 101 "one", w 1 102 "two", w 1 103 "three",
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "one", w 1 102 "two", w 1 103 "three",
     .setHead 1 101, w 1 104 "one, branch 1", w 1 105 "one, branch 1 again",
     .setHead 1 101, w 1 106 "one, branch 2", .setHead 1 102, w 1 107 "two, branch 1",
     .setHead 1 103, w 1 108 "four", .setHead 1 104, w 1 109 "branch of a branch",
     .setHead 1 108, .setHead 1 108]),
   ("identical content is stored once", defaultChunkSize, [
-    .createFile 1 0 "a.txt", .createFile 2 0 "b.txt", w 1 101 "same", w 2 102 "same",
+    .createFile 1 0 "a.txt", .createFile 2 0 "b.txt", keepAll 1, keepAll 2, w 1 101 "same", w 2 102 "same",
     w 1 103 "other", w 1 104 "same", w 2 105 ""]),
   ("content is split into chunks", 4, [
-    .createFile 1 0 "a.txt", w 1 101 "abcd", w 1 102 "abcdefghij", w 1 103 "",
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "abcd", w 1 102 "abcdefghij", w 1 103 "",
     w 1 104 "äöü", w 1 105 "x"]),
   ("revert copies an old version", defaultChunkSize, [
-    .createFile 1 0 "avatar", w 1 101 "jpeg bytes" "image/jpeg", w 1 102 "png bytes" "image/png",
+    .createFile 1 0 "avatar", keepAll 1, w 1 101 "jpeg bytes" "image/jpeg", w 1 102 "png bytes" "image/png",
     .revert 1 101 103 (some "Back to the JPEG") none, .revert 1 102 104 none none,
     .revert 1 999 105 none none]),
   ("only files have content", defaultChunkSize, [
@@ -294,11 +430,11 @@ def contentScenarios : List (String × Nat × List (Time → Op)) := [
     .createFile 1 0 "a.txt", .createFile 2 0 "b.txt", w 1 101 "a", w 2 102 "b",
     .setHead 1 102, .setHead 1 999, .revert 1 102 103 none none, .setHead 1 101]),
   ("read-only files keep their content", defaultChunkSize, [
-    .createFile 1 0 "a.txt", w 1 101 "one", w 1 102 "two", .setWritable 1 false,
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "one", w 1 102 "two", .setWritable 1 false,
     w 1 103 "three", .setHead 1 101, .revert 1 101 104 none none, .rename 1 "b.txt",
     .setWritable 1 true, .setHead 1 101]),
   ("no content changes in the trash", defaultChunkSize, [
-    .createFolder 1 0 "F", .createFile 2 1 "a.txt", w 2 101 "one", w 2 102 "two",
+    .createFolder 1 0 "F", .createFile 2 1 "a.txt", keepAll 2, w 2 101 "one", w 2 102 "two",
     .softDelete 1, w 2 103 "three", .setHead 2 101, .revert 2 101 104 none none,
     .restore 1 none, w 2 105 "three"]),
   ("version IDs are unique and never return", defaultChunkSize, [
@@ -370,7 +506,7 @@ def randomOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
   let ids := (s.nodes.map (·.id)).filter (· != rootId)
   let folders := (s.nodes.filter (·.kind != .file)).map (·.id)
   let maxId := (s.nodes.map (·.id) ++ s.versions.map (·.id) ++ s.tombstones ++
-    s.versionTombstones).foldl max 0
+    s.versionTombstones.map (·.id)).foldl max 0
   -- the node to act on: usually an existing one
   let (r, x1) := roll x; x := x1
   let target :=
@@ -422,7 +558,7 @@ def randomContentOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
   if kind < 250 then return randomOp s x
   let files := (s.nodes.filter (·.kind == .file)).map (·.id)
   let maxId := (s.nodes.map (·.id) ++ s.versions.map (·.id) ++ s.tombstones ++
-    s.versionTombstones).foldl max 0
+    s.versionTombstones.map (·.id)).foldl max 0
   let (r, x1) := roll x; x := x1
   let file :=
     if r < 60 || files.isEmpty then (if r < 30 then rootId else maxId + 7)
@@ -436,7 +572,7 @@ def randomContentOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
   let (r, x1) := roll x; x := x1
   let vid :=
     if r < 20 && !s.tombstones.isEmpty then pick s.tombstones x
-    else if r < 40 && !s.versionTombstones.isEmpty then pick s.versionTombstones x
+    else if r < 40 && !s.versionTombstones.isEmpty then pick (s.versionTombstones.map (·.id)) x
     else if r < 80 && !s.versions.isEmpty then pick (s.versions.map (·.id)) x
     else maxId + 1
   let (r, x1) := roll x; x := x1
@@ -478,6 +614,451 @@ def contentCodes : List String :=
   [.notFound, .idTaken, .hardDeleted, .notAFile, .inTrash, .notWritable, .invalidMediaType,
    .invalidText, .versionTooLong].map Error.code
 
+/-! ### The version trash, pruning, emptying the trash -/
+
+def emptyTrashAt : Time → Op := fun _ => .emptyTrash
+def gcBlobsAt : Time → Op := fun _ => .gcBlobs
+def restoreVersionAt (file version : Id) : Time → Op := fun _ => .restoreVersion file version
+
+def historyScenarios : List (String × List (Time → Op)) := [
+  ("versions go to the trash and back", [
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "one", w 1 102 "two", w 1 103 "three",
+    .softDeleteVersion 1 102, .softDeleteVersion 1 102, .softDeleteVersion 1 103, .setHead 1 102,
+    restoreVersionAt 1 103, restoreVersionAt 1 102, .setHead 1 102, .softDeleteVersion 1 103,
+    .softDeleteVersion 1 101, .revert 1 101 104 none none, restoreVersionAt 1 101]),
+  ("versions are found through their file", [
+    .createFolder 1 0 "F", .createFile 2 0 "a.txt", .createFile 3 0 "b.txt", w 2 101 "a",
+    w 3 102 "b", .softDeleteVersion 0 101, .softDeleteVersion 1 101, .softDeleteVersion 9 101,
+    .softDeleteVersion 2 102, .softDeleteVersion 2 999, restoreVersionAt 0 101,
+    restoreVersionAt 1 101, restoreVersionAt 9 101, restoreVersionAt 2 102, restoreVersionAt 2 999,
+    .setKeepCopies 0 none, .setKeepCopies 1 none, .setKeepCopies 9 none]),
+  ("the version trash needs a writable file outside the trash", [
+    .createFolder 1 0 "F", .createFile 2 1 "a.txt", keepAll 2, w 2 101 "one", w 2 102 "two",
+    w 2 103 "three", .softDeleteVersion 2 101, .setWritable 2 false, .softDeleteVersion 2 102,
+    .softDeleteVersion 2 103, restoreVersionAt 2 101, restoreVersionAt 2 102,
+    .setKeepCopies 2 (some 0), emptyTrashAt, .setWritable 2 true, .softDelete 1,
+    .softDeleteVersion 2 102, restoreVersionAt 2 101, .setKeepCopies 2 (some 0),
+    .setDeletable 2 false, emptyTrashAt, .setDeletable 2 true, .restore 1 none,
+    restoreVersionAt 2 101, .softDeleteVersion 2 101, emptyTrashAt, .softDeleteVersion 2 101,
+    .softDeleteVersion 2 103]),
+  ("emptying the trash hard-deletes versions", [
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "one", w 1 102 "two", w 1 103 "three",
+    .softDeleteVersion 1 102, emptyTrashAt, emptyTrashAt, .setHead 1 102, restoreVersionAt 1 102,
+    w 1 102 "again", w 1 104 "four"]),
+  ("version strings are never used twice", [
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "one", w 1 102 "two", .setHead 1 101,
+    w 1 103 "branch", .setHead 1 102, .softDeleteVersion 1 103, emptyTrashAt, .setHead 1 101,
+    w 1 104 "second branch", .setHead 1 101, .softDeleteVersion 1 102, .softDeleteVersion 1 104,
+    emptyTrashAt, w 1 105 "after the trash"]),
+  ("emptying the trash hard-deletes nodes", [
+    .createFolder 1 0 "A", .createFolder 2 1 "B", .createFile 3 2 "c.txt", .createFile 4 1 "d.txt",
+    .createFolder 5 0 "E", .createFile 6 5 "keep.txt", .createFile 7 0 "f.txt", w 3 101 "c",
+    w 6 102 "k", .softDelete 2, .softDelete 1, .softDelete 5, .setDeletable 6 false,
+    .softDelete 7, .setDeletable 7 false, emptyTrashAt, .createFile 1 0 "again",
+    .createFile 8 5 "x", emptyTrashAt,
+    .setDeletable 6 true, emptyTrashAt, restoreVersionAt 7 999]),
+  ("a new file keeps only its branch tips", [
+    .createFile 1 0 "a.txt", w 1 101 "one", w 1 102 "two", w 1 103 "three", .setHead 1 101,
+    .setHead 1 103, .revert 1 101 104 none none, w 1 105 "five"]),
+  ("keep copies per branch", [
+    .createFile 1 0 "a.txt", .setKeepCopies 1 (some 2), w 1 101 "1", w 1 102 "2", w 1 103 "3",
+    w 1 104 "4", .setHead 1 102, w 1 105 "2.1.1", w 1 106 "2.1.2", .setHead 1 103,
+    w 1 107 "3.1.1", .setKeepCopies 1 (some 2), .setKeepCopies 1 none, .setKeepCopies 1 (some 1),
+    .setKeepCopies 1 (some 0)]),
+  ("the head keeps copies too", [
+    .createFile 1 0 "a.txt", .setKeepCopies 1 (some 1), w 1 101 "1", w 1 102 "2", w 1 103 "3",
+    .setHead 1 102, .setKeepCopies 1 (some 0), .setHead 1 103, w 1 104 "4", .setHead 1 103]),
+  ("pruning skips versions in the trash", [
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "1", w 1 102 "2", w 1 103 "3", w 1 104 "4",
+    .softDeleteVersion 1 103, .setKeepCopies 1 (some 1), restoreVersionAt 1 103,
+    .softDeleteVersion 1 103, .softDeleteVersion 1 102,
+    .setKeepCopies 1 (some 0), emptyTrashAt, w 1 105 "5"]),
+  ("keep copies needs a writable file outside the trash", [
+    .createFolder 1 0 "F", .createFile 2 1 "a.txt", .setWritable 2 false, .setKeepCopies 2 none,
+    .setWritable 2 true, .softDelete 1, .setKeepCopies 2 none, .restore 1 none,
+    .setKeepCopies 2 (some 0), .setKeepCopies 2 none, .setKeepCopies 2 none]),
+  ("unused content is collected", [
+    .createFile 1 0 "a.txt", .createFile 2 0 "b.txt", keepAll 1, w 1 101 "shared",
+    w 2 102 "shared", w 1 103 "only a", w 1 104 "in the trash", w 1 105 "last",
+    .softDeleteVersion 1 104, gcBlobsAt, purgeAt 2, w 1 106 "only b", gcBlobsAt,
+    .setKeepCopies 1 (some 0), gcBlobsAt, emptyTrashAt, gcBlobsAt, gcBlobsAt])
+]
+
+/-- Random step of the version-trash slice: content and tree operations with
+the trash of versions, pruning, emptying the trash and collecting content in
+between. -/
+def randomHistoryOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
+  let mut x := x
+  let (kind, x1) := roll x; x := x1
+  if kind < 450 then return randomContentOp s x
+  let files := (s.nodes.filter (·.kind == .file)).map (·.id)
+  let maxId := (s.nodes.map (·.id) ++ s.versions.map (·.id) ++ s.tombstones ++
+    s.versionTombstones.map (·.id)).foldl max 0
+  let (r, x1) := roll x; x := x1
+  let file :=
+    if r < 50 || files.isEmpty then (if r < 25 then rootId else maxId + 7)
+    else pick files x
+  let own := (s.versionsOf file).map (·.id)
+  let (r, x1) := roll x; x := x1
+  let version :=
+    if r < 60 || own.isEmpty then
+      (if r < 30 && !s.versions.isEmpty then pick (s.versions.map (·.id)) x else maxId + 9)
+    else pick own x
+  let (r, x1) := roll x; x := x1
+  let keep : Option Nat := if r < 250 then none else some (r % 3)
+  let op : Time → Op :=
+    if kind < 650 then .softDeleteVersion file version
+    else if kind < 770 then restoreVersionAt file version
+    else if kind < 880 then .setKeepCopies file keep
+    else if kind < 940 then emptyTrashAt
+    else gcBlobsAt
+  return (op, x)
+
+def historyCodes : List String :=
+  [.notFound, .isRoot, .notAFile, .inTrash, .notInTrash, .notWritable, .isHead].map Error.code
+
+/-! ### Previews -/
+
+def bytesOf (s : String) : List UInt8 := s.toUTF8.toList
+
+/-- Small stand-ins for images: the right magic number, then a few bytes. The
+library never decodes them. -/
+def png (n : Nat) : List UInt8 := [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] ++ bytesOf s!"IHDR {n}"
+def jpeg (n : Nat) : List UInt8 := [0xFF, 0xD8, 0xFF, 0xE0] ++ bytesOf s!"JFIF {n}"
+def webp (n : Nat) : List UInt8 := bytesOf "RIFF" ++ [12, 0, 0, 0] ++ bytesOf s!"WEBPVP8 {n}"
+def gif : List UInt8 := bytesOf "GIF89a"
+def wav : List UInt8 := bytesOf "RIFF" ++ [12, 0, 0, 0] ++ bytesOf "WAVEfmt "
+
+def removePreviewsAt (node : Id) : Time → Op := fun _ => .removePreviews node
+
+def previewScenarios : List (String × List (Time → Op)) := [
+  ("previews of a node", [
+    .createFile 1 0 "a.txt", .setPreview 1 (png 1) 64, .setPreview 1 (jpeg 1) 256,
+    .setPreview 1 (png 2) 64, .setPreview 1 (png 2) 64, .setPreview 1 (webp 1) 1024,
+    .setPreview 9 (png 1) 64, .createFolder 2 0 "F", .setPreview 2 (png 3) 64]),
+  ("preview sizes and formats", [
+    .createFile 1 0 "a", .setPreview 1 (png 1) 15, .setPreview 1 (png 1) 16,
+    .setPreview 1 (png 1) 4096, .setPreview 1 (png 1) 4097, .setPreview 1 (png 1) 0,
+    .setPreview 1 gif 32, .setPreview 1 [] 32, .setPreview 1 wav 32,
+    .setPreview 1 ((png 1).take 7) 32, .setPreview 1 ((png 1).take 8) 32,
+    .setPreview 1 ((jpeg 1).take 3) 48, .setPreview 1 ((jpeg 1).take 2) 48,
+    .setPreview 1 ((webp 1).take 12) 64, .setPreview 1 ((webp 1).take 11) 64]),
+  ("the first failing check wins for previews", [
+    .createFile 1 0 "a", .setPreview 9 gif 1, .setPreview 1 gif 1, .setPreview 1 gif 16,
+    .useAsContainerPreview 9, .useAsContainerPreview 0, removePreviewsAt 9]),
+  ("the container preview", [
+    .setPreview 0 (png 1) 128, .createFile 1 0 "main.doc", .setPreview 1 (png 2) 128,
+    .setPreview 1 (jpeg 2) 512, .useAsContainerPreview 1, .useAsContainerPreview 1,
+    .setPreview 1 (png 3) 128, .useAsContainerPreview 1, .createFile 2 0 "empty",
+    .useAsContainerPreview 2, .useAsContainerPreview 2, .setPreview 0 (webp 1) 256]),
+  ("previews go with their node", [
+    .createFolder 1 0 "F", .createFile 2 1 "a.txt", .createFile 3 0 "b.txt",
+    .setPreview 1 (png 1) 64, .setPreview 2 (png 2) 64, .setPreview 3 (png 3) 64, .softDelete 1,
+    .setPreview 2 (jpeg 2) 256, .setWritable 3 false, .setPreview 3 (jpeg 3) 256, purgeAt 1,
+    .setPreview 2 (png 2) 64, .softDelete 3, .setDeletable 3 false, emptyTrashAt,
+    .setDeletable 3 true, emptyTrashAt, .createFile 4 0 "c.txt", .setPreview 4 (png 4) 32,
+    .setPreview 4 (png 4) 64, removePreviewsAt 4, removePreviewsAt 4, removePreviewsAt 0,
+    .setPreview 0 (png 5) 32, removePreviewsAt 0])
+]
+
+def images : List (List UInt8) := [png 1, png 2, jpeg 1, webp 1, gif, []]
+def previewSizes : List Nat := [15, 16, 64, 256, 4096, 4097]
+
+/-- Random step of the previews slice: preview operations with tree operations
+in between. -/
+def randomPreviewOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
+  let mut x := x
+  let (kind, x1) := roll x; x := x1
+  if kind < 400 then return randomOp s x
+  let ids := s.nodes.map (·.id)
+  let maxId := (ids ++ s.tombstones).foldl max 0
+  let (r, x1) := roll x; x := x1
+  let node := if r < 80 then maxId + 3 else pick ids x
+  let (_, x1) := roll x; x := x1
+  let image := pick images x
+  let (_, x1) := roll x; x := x1
+  let size := pick previewSizes x
+  let op : Time → Op :=
+    if kind < 800 then .setPreview node image size
+    else if kind < 900 then .useAsContainerPreview node
+    else removePreviewsAt node
+  return (op, x)
+
+def previewCodes : List String := [.notFound, .isRoot, .invalidPreview].map Error.code
+
+/-! ### Signatures -/
+
+def verifyAt (sid : Id) : Time → Op := fun _ => .verify sid
+
+/-- Text with every kind of character RFC 8785 treats differently. -/
+def awkward : String := "say \"hi\" \\ back\x08\t\n\x0C\r \x01\x1F\x7F / é ✓ 😀"
+
+def signatureScenarios : List (String × List (Time → Op)) := [
+  ("sign a version", [
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "hello", .write 1 102 "hello, world" md
+      (some "Second draft") (some "Jane Doe <jane@example.com>"),
+    .signVersion 1 101 201 (some "Jane") (pk 0), .signVersion 1 102 202 none (pk 1), verifyAt 201,
+    verifyAt 202, .signVersion 1 102 203 (some "") (pk 2), verifyAt 203, .rename 1 "b.txt",
+    w 1 103 "more", verifyAt 201, verifyAt 999]),
+  ("payloads are canonical JSON", [
+    .createFile 1 0 "a.txt", .write 1 101 awkward txt (some awkward) (some awkward),
+    .signVersion 1 101 201 (some awkward) (pk 0), .signContainer 202 (some awkward) (pk 1),
+    verifyAt 201, verifyAt 202]),
+  ("sign the container", [
+    .createFolder 1 0 "F", .createFile 2 1 "a.txt", .createFile 3 0 "b.txt", .createFile 4 0 "empty",
+    w 2 101 "a", w 3 102 "b", .signContainer 201 (some "Jane") (pk 0), verifyAt 201,
+    .rename 2 "renamed.txt", .move 3 1, verifyAt 201, w 3 103 "b again", verifyAt 201,
+    .signContainer 202 none (pk 0), verifyAt 202, .softDelete 1, verifyAt 202,
+    .signContainer 203 none (pk 2), .restore 1 none, verifyAt 203, verifyAt 202]),
+  ("signature IDs are like other IDs", [
+    .createFile 1 0 "a.txt", w 1 101 "a", .signVersion 1 101 1 none (pk 0),
+    .signVersion 1 101 101 none (pk 0), .signContainer 1 none (pk 0), .signVersion 1 101 201 none (pk 0),
+    .signVersion 1 101 201 none (pk 0), .signContainer 201 none (pk 0), .createFile 201 0 "b.txt",
+    w 1 201 "x", .createFile 2 0 "c.txt", purgeAt 2, .signContainer 2 none (pk 0)]),
+  ("the first failing check wins for signatures", [
+    .createFolder 1 0 "F", .createFile 2 0 "a.txt", .createFile 3 0 "b.txt", keepAll 2, w 2 101 "a",
+    w 2 102 "b", w 3 103 "c", .signVersion 9 999 2 (some tooLongAuthor) (pk 0),
+    .signVersion 9 999 201 (some tooLongAuthor) (pk 0), .signVersion 9 999 201 none (pk 0),
+    .signVersion 1 101 201 none (pk 0), .signVersion 2 103 201 none (pk 0),
+    .signVersion 2 999 201 none (pk 0), .softDeleteVersion 2 101, .signVersion 2 101 201 none (pk 0),
+    .signContainer 201 (some tooLongAuthor) (pk 0), .softDelete 2, .signVersion 2 102 201 none (pk 0),
+    .setWritable 3 false, .signVersion 3 103 202 none (pk 0)]),
+  ("signed versions are never pruned", [
+    .createFile 1 0 "a.txt", w 1 101 "one", .signVersion 1 101 201 none (pk 0), w 1 102 "two",
+    w 1 103 "three", verifyAt 201, .setKeepCopies 1 none, .setKeepCopies 1 (some 0),
+    .softDeleteVersion 1 101, verifyAt 201, emptyTrashAt, verifyAt 201, w 1 104 "four",
+    .signVersion 1 104 202 none (pk 0), purgeAt 1, verifyAt 202])
+]
+
+/-- Random step of the signatures slice: signing and verifying, with content
+and tree operations in between. -/
+def randomSignatureOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
+  let mut x := x
+  let (kind, x1) := roll x; x := x1
+  if kind < 500 then return randomHistoryOp s x
+  let files := (s.nodes.filter (·.kind == .file)).map (·.id)
+  let maxId := (s.nodes.map (·.id) ++ s.versions.map (·.id) ++ s.tombstones ++
+    s.versionTombstones.map (·.id) ++ s.signatures.map (·.id)).foldl max 0
+  let (r, x1) := roll x; x := x1
+  let file := if r < 60 || files.isEmpty then maxId + 7 else pick files x
+  let own := (s.versionsOf file).map (·.id)
+  let (r, x1) := roll x; x := x1
+  let version := if r < 60 || own.isEmpty then maxId + 9 else pick own x
+  let (r, x1) := roll x; x := x1
+  let sid :=
+    if r < 60 && !s.signatures.isEmpty then pick (s.signatures.map (·.id)) x
+    else if r < 100 && !own.isEmpty then pick own x
+    else maxId + 1
+  let (r, x1) := roll x; x := x1
+  let signer := if r < 50 then some tooLongAuthor else if r < 500 then none else some "Jane"
+  let (_, x1) := roll x; x := x1
+  let key := pick (testKeys.map (·.2)) x
+  let (r, x1) := roll x; x := x1
+  let toVerify := if r < 100 || s.signatures.isEmpty then maxId + 11 else pick (s.signatures.map (·.id)) x
+  let op : Time → Op :=
+    if kind < 750 then .signVersion file version sid signer key
+    else if kind < 850 then .signContainer sid signer key
+    else verifyAt toVerify
+  return (op, x)
+
+def signatureCodes : List String :=
+  [.notFound, .idTaken, .hardDeleted, .invalidText, .notAFile, .inTrash].map Error.code
+
+/-! ### Encryption -/
+
+/-- The data key and `key_id` the random source gives the tests. -/
+def testDataKey : List UInt8 := (List.range 32).map (·.toUInt8)
+def testKeyId : Id := 0xa1b2c3d4
+
+def pw (wid : Id) (text : String) (label : Option String := none) : Time → Op :=
+  .addKey wid (.password text) label testDataKey testKeyId
+def rawKey (n : Nat) : List UInt8 := (List.range 32).map fun i => (255 - i - n).toUInt8
+def raw (wid : Id) (key : List UInt8) : Time → Op := .addKey wid (.raw key) none testDataKey testKeyId
+def unlockPw (text : String) : Time → Op := fun _ => .unlock (.password text)
+def unlockRaw (key : List UInt8) : Time → Op := fun _ => .unlock (.raw key)
+def lockAt : Time → Op := fun _ => .lock
+def removeKeyAt (wid : Id) : Time → Op := fun _ => .removeKey wid
+def sealedFolder (id parent : Id) (name : String) : Time → Op := .createSealed .folder id parent name
+def sealedFile (id parent : Id) (name : String) : Time → Op := .createSealed .file id parent name
+def ws (file vid : Id) (content : String) (comment createdBy : Option String := none) : Time → Op :=
+  .writeSealed file vid content txt comment createdBy
+
+/-- The data key and `key_id` of a new data key (`rekey`). -/
+def newDataKey (wid : Id) : List UInt8 := (List.range 32).map fun i => (i + wid).toUInt8
+def newKeyId (wid : Id) : Id := 0xb2c3d4e5 + wid
+
+def sealAt (id : Id) : Time → Op := fun _ => .sealNode id
+def rekeyPw (wid : Id) (text : String) (label : Option String := none) : Time → Op :=
+  .rekey wid (.password text) label (newDataKey wid) (newKeyId wid)
+
+def encryptionScenarios : List (String × List (Time → Op)) := [
+  ("passwords and keys", [
+    unlockPw "pw", sealedFile 1 0 "s", pw 10 "", pw 10 (chars 1025 'p'),
+    raw 10 ((rawKey 0).take 31), pw 10 "pw" (some tooLongAuthor), pw 10 "pw" (some "main password"),
+    pw 10 "other", raw 11 (rawKey 0), pw 12 (chars 1024 'p') (some ""), lockAt, pw 13 "x", removeKeyAt 10,
+    unlockPw "wrong", unlockRaw (rawKey 1), unlockPw "pw", unlockPw "pw", removeKeyAt 99,
+    removeKeyAt 10, removeKeyAt 12, removeKeyAt 11, lockAt, unlockPw "pw", unlockRaw (rawKey 0),
+    .createFile 11 0 "x", .createFile 10 0 "x", lockAt, lockAt]),
+  ("sealed names", [
+    pw 10 "pw", sealedFolder 1 0 "Secret", .createFile 2 0 "Secret", sealedFile 2 0 "Secret",
+    sealedFile 3 1 "a.txt", .createFile 4 1 "b.txt", sealedFile 5 1 "b.txt", lockAt,
+    .createFile 5 1 "c.txt", .createFile 5 0 "c.txt", sealedFile 5 1 "d", .rename 3 "b",
+    .rename 4 "x", .softDelete 3, .restore 3 none, unlockPw "pw", .restore 3 none, .rename 3 "b.txt",
+    .rename 3 "e.txt", .rename 3 "e.txt", .move 4 0, sealedFolder 6 0 "Other", sealedFile 7 6 "e.txt",
+    lockAt, .move 3 6, .move 7 1, .softDelete 7, .rename 7 "z", .move 7 1, unlockPw "pw",
+    .rename 7 "z"]),
+  ("checks before the key", [
+    pw 10 "pw", .createFolder 1 0 "F", .softDelete 1, lockAt, sealedFile 2 0 "", sealedFile 2 9 "a",
+    sealedFile 2 1 "a", sealedFile 10 0 "a", sealedFile 2 0 "a", unlockPw "pw", sealedFile 2 0 "a",
+    .createFile 3 0 "a", lockAt, .createFile 3 0 "a"]),
+  ("sealing needs a key", [
+    .createFile 1 0 "a.txt", sealedFile 2 0 "b", ws 1 101 "x", .createFolder 3 0 "F", pw 10 "pw",
+    ws 1 101 "secret"]),
+  ("sealed content", [
+    pw 10 "pw", .createFile 1 0 "a.txt", keepAll 1, .setPreview 1 (png 1) 64,
+    ws 1 101 "secret" (some "A comment") (some "Jane"), w 1 102 "plain", .revert 1 101 103 none none,
+    .setPreview 1 (png 2) 128, .createFile 2 0 "b.txt", keepAll 2, ws 2 104 "secret", w 2 105 "secret",
+    lockAt, .revert 1 101 106 none none, ws 1 106 "more", w 1 106 "plain again",
+    .revert 1 102 107 none none, .setPreview 1 (png 3) 64, .setPreview 2 (png 3) 64,
+    .signVersion 1 101 201 none (pk 0), .signVersion 1 102 201 none (pk 0),
+    .signVersion 2 104 202 none (pk 0), verifyAt 202, unlockPw "pw", .signVersion 1 101 203 none (pk 0),
+    lockAt, verifyAt 203, verifyAt 201, .useAsContainerPreview 1, .useAsContainerPreview 2,
+    unlockPw "pw", .useAsContainerPreview 1, .useAsContainerPreview 1, verifyAt 203]),
+  ("the first failing check wins for sealed content", [
+    pw 10 "pw", .createFile 1 0 "a.txt", ws 1 101 "x", lockAt, ws 1 101 "y", ws 1 102 "y" none (some tooLongAuthor),
+    ws 9 102 "y", .setWritable 1 false, ws 1 102 "y", .revert 1 101 102 none none,
+    .setWritable 1 true, ws 1 102 "y", .softDelete 1, ws 1 102 "y"]),
+  ("removing a node keeps the key", [
+    pw 10 "pw", sealedFolder 1 0 "S", sealedFile 2 1 "f", ws 2 101 "x", purgeAt 1, gcBlobsAt,
+    lockAt, .createFile 3 0 "plain", unlockRaw (rawKey 0), unlockPw "pw", raw 11 (rawKey 0),
+    removeKeyAt 10, lockAt, unlockPw "pw", unlockRaw (rawKey 0)]),
+  ("sealing what is there", [
+    .createFolder 1 0 "F", .createFile 2 1 "a.txt", keepAll 2, .write 2 101 "x" txt (some "c") none,
+    w 2 102 "y", .setPreview 2 (png 1) 64, .setPreview 1 (png 2) 32, .createFile 3 0 "b", w 3 103 "x",
+    sealAt 1, pw 10 "pw", sealAt 9, sealAt 1, sealAt 1, lockAt, sealAt 1, sealAt 3, unlockPw "pw",
+    .signVersion 3 103 201 none (pk 0), sealAt 0, .createFile 4 1 "c", w 4 104 "y", sealAt 4,
+    .softDelete 4, .createFile 5 0 "d", w 5 105 "z", .signVersion 5 105 202 none (pk 0), sealAt 1,
+    w 2 106 "plain again", .setPreview 2 (png 3) 128, sealAt 2]),
+  ("a new data key", [
+    rekeyPw 20 "new", pw 10 "pw", raw 11 (rawKey 0), sealedFile 1 0 "s", ws 1 101 "secret" (some "c"),
+    .createFile 2 0 "p", w 2 102 "plain", .signVersion 2 102 201 none (pk 0), lockAt, rekeyPw 20 "new",
+    unlockPw "pw", rekeyPw 10 "new", rekeyPw 20 "", rekeyPw 20 "new" (some tooLongAuthor),
+      rekeyPw 20 "new" (some (chars 1024 'a')), lockAt, unlockPw "pw", unlockRaw (rawKey 0), unlockPw "new",
+    .signVersion 1 101 202 none (pk 0), rekeyPw 21 "newer", verifyAt 202, purgeAt 1, rekeyPw 1 "newer", rekeyPw 21 "newer",
+    unlockPw "newer", rekeyPw 21 "again", rekeyPw 22 "again"])
+]
+
+def passwords : List Secret := [.password "pw", .password "other", .password "", .raw (rawKey 0), .raw [1, 2]]
+
+/-- Random step of the encryption slice: keys, locking, sealed names and
+content, with every other operation in between. -/
+def randomEncryptionOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
+  let mut x := x
+  let (kind, x1) := roll x; x := x1
+  if kind < 450 then return randomSignatureOp s x
+  let maxId := (s.nodes.map (·.id) ++ s.versions.map (·.id) ++ s.tombstones ++
+    s.versionTombstones.map (·.id) ++ s.signatures.map (·.id) ++ s.keys.map (·.id)).foldl max 0
+  let (r, x1) := roll x; x := x1
+  let newId := if r < 50 && !s.keys.isEmpty then pick (s.keys.map (·.id)) x else maxId + 1
+  let (_, x1) := roll x; x := x1
+  let secret := pick passwords x
+  let folders := (s.nodes.filter (·.kind != .file)).map (·.id)
+  let files := (s.nodes.filter (·.kind == .file)).map (·.id)
+  let (_, x1) := roll x; x := x1
+  let parent := pick folders x
+  let (_, x1) := roll x; x := x1
+  let name := pick (validNames ++ ["", "a/b"]) x
+  let (r, x1) := roll x; x := x1
+  let file := if files.isEmpty || r < 50 then maxId + 5 else pick files x
+  let (_, x1) := roll x; x := x1
+  let content := pick contents x
+  let (_, x1) := roll x; x := x1
+  let note := pick notes x
+  let (r, x1) := roll x; x := x1
+  let toRemove := if s.keys.isEmpty || r < 100 then maxId + 9 else pick (s.keys.map (·.id)) x
+  let op : Time → Op :=
+    if kind < 520 then .addKey newId secret none testDataKey testKeyId
+    else if kind < 600 then fun _ => .unlock secret
+    else if kind < 660 then lockAt
+    else if kind < 700 then removeKeyAt toRemove
+    else if kind < 780 then .createSealed .folder newId parent name
+    else if kind < 860 then .createSealed .file newId parent name
+    else if kind < 940 then .writeSealed file newId content txt note note
+    else if kind < 990 then sealAt (pick (s.nodes.map (·.id)) x)
+    else rekeyPw newId (if r < 500 then "pw" else "other")
+  return (op, x)
+
+def encryptionCodes : List String :=
+  [.notEncrypted, .locked, .wrongKey, .lastKey, .invalidKey, .idTaken, .invalidText, .nameTaken, .notFound,
+   .inTrash, .notWritable, .invalidName, .signed, .hardDeleted].map Error.code
+
+/-! ### Copies -/
+
+def copyAt (id parent : Id) (name : Option String) (ids : List Id) : Time → Op := .copy id parent name ids
+
+def copyScenarios : List (String × List (Time → Op)) := [
+  ("copy a file", [
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "one", .write 1 102 "two" txt (some "c") (some "Jane"),
+    .setPreview 1 (png 1) 64, .setKeepCopies 1 (some 3), copyAt 1 0 (some "b.txt") [2, 103],
+    copyAt 1 0 none [3, 104], .createFolder 4 0 "F", copyAt 1 4 none [5, 105], .setWritable 1 false,
+    .setDeletable 1 false, copyAt 1 4 (some "c") [6, 106], w 6 107 "three", .createFile 7 0 "empty",
+    copyAt 7 4 none [8], .softDeleteVersion 2 103, copyAt 2 4 (some "d") [9, 108]]),
+  ("copy a folder", [
+    .createFolder 1 0 "F", .createFolder 2 1 "G", .createFile 3 1 "x", .createFile 4 2 "y",
+    .createFile 5 1 "gone", w 3 103 "x", w 4 104 "y", w 5 105 "z", .softDelete 5, .setPreview 2 (png 2) 32,
+    copyAt 1 0 (some "F2") [10, 11, 12, 112, 13, 113], copyAt 1 2 none [20, 21, 22, 122, 23, 123],
+    copyAt 2 2 none [30, 31, 131]]),
+  ("the first failing check wins for copies", [
+    .createFolder 1 0 "F", .createFile 2 1 "a", w 2 102 "a", .createFolder 3 0 "Gone", .softDelete 3,
+    .createFile 4 0 "purged", purgeAt 4, copyAt 9 1 none [10], copyAt 0 1 none [10], copyAt 2 9 none [10],
+    copyAt 1 2 none [10], copyAt 2 1 none [1, 110], copyAt 2 1 none [10, 10], copyAt 2 1 none [10],
+    copyAt 2 1 none [4, 110], copyAt 2 1 (some "a/b") [10, 110], copyAt 3 0 (some "x") [10],
+    copyAt 2 3 none [10, 110], copyAt 2 1 none [10, 110], copyAt 2 1 (some "b") [10, 110],
+    copyAt 3 1 none [11]]),
+  ("copies are not nested too deep", deepChain ++ [
+    .createFile 300 254 "f", copyAt 300 255 none [301], copyAt 300 254 (some "g") [302],
+    copyAt 254 253 (some "e") [303, 304, 305], copyAt 254 254 (some "e") ((List.range 10).map (· + 306)),
+    .softDelete 255, copyAt 254 254 (some "e") ((List.range 10).map (· + 316)),
+    -- only what is copied counts: what is in the trash stays behind
+    copyAt 253 253 (some "e") ((List.range 10).map (· + 326)), .softDelete 254,
+    copyAt 253 253 (some "e") ((List.range 10).map (· + 336))]),
+  ("copies of sealed names", [
+    pw 90 "pw", .createFolder 1 0 "F", sealedFile 2 1 "s", .createFile 3 0 "plain", w 3 103 "p",
+    ws 2 102 "secret", lockAt, copyAt 2 0 none [10, 110], copyAt 3 1 none [11, 111],
+    copyAt 3 0 (some "p2") [12, 112], unlockPw "pw", copyAt 2 0 none [13, 113],
+    copyAt 1 0 (some "G") [14, 15, 115]])
+]
+
+/-- A random copy: of an existing node, usually with exactly the IDs it needs. -/
+def randomCopyOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
+  let mut x := x
+  let (kind, x1) := roll x; x := x1
+  if kind < 600 then return randomContentOp s x
+  let maxId := (s.nodes.map (·.id) ++ s.versions.map (·.id) ++ s.tombstones ++
+    s.versionTombstones.map (·.id)).foldl max 0
+  let ids := s.nodes.map (·.id)
+  let folders := (s.nodes.filter (·.kind != .file)).map (·.id)
+  let (r, x1) := roll x; x := x1
+  let others := ids.filter (· != rootId)
+  let node := if r < 30 || others.isEmpty then rootId else pick others x
+  let (_, x1) := roll x; x := x1
+  let parent := pick folders x
+  let (r, x1) := roll x; x := x1
+  let name := if r < 300 then none else some (pick (validNames ++ [""]) x)
+  let plan := s.copyPlan (s.nodes.length + 1) node
+  let needed := plan.length + (plan.filter (·.head.isSome)).length
+  let (r, x1) := roll x; x := x1
+  let fresh := (List.range needed).map (· + maxId + 1)
+  let newIds :=
+    if r < 60 then fresh.take (needed - 1)
+    else if r < 100 then fresh.set 0 (pick ids x)
+    else fresh
+  return (copyAt node parent name newIds, x)
+
+def copyCodes : List String :=
+  [.notFound, .isRoot, .notAFolder, .idTaken, .hardDeleted, .invalidName, .inTrash, .nameTaken,
+   .nestedTooDeep, .locked].map Error.code
+
 /-- Run the cases, check that every expected error code occurs, write the file. -/
 def generate (dir slice : String) (codes : List String)
     (runs : List (Except String (Json × List String) × Nat)) : IO Bool := do
@@ -512,6 +1093,112 @@ def generate (dir slice : String) (codes : List String)
   IO.println s!"  errors: {", ".intercalate counts}"
   return true
 
+/-! ### Crypto vectors
+
+The cryptographic primitives are not modelled; every implementation checks its
+own against these published vectors. -/
+
+/-- RFC 8032, section 7.1, tests 1 to 3: private key (seed), public key,
+message, signature, all hex. -/
+def ed25519Vectors : List (String × String × String × String × String) := [
+  ("RFC 8032, 7.1, TEST 1", (testKeys[0]!).1, (testKeys[0]!).2, "",
+   "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"),
+  ("RFC 8032, 7.1, TEST 2", (testKeys[1]!).1, (testKeys[1]!).2, "72",
+   "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"),
+  ("RFC 8032, 7.1, TEST 3", (testKeys[2]!).1, (testKeys[2]!).2, "af82",
+   "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")]
+
+def unhex (h : String) : ByteArray :=
+  let digit (c : Char) : Nat := if c.isDigit then c.toNat - '0'.toNat else c.toNat - 'a'.toNat + 10
+  let cs := h.toList.toArray
+  ⟨(List.range (cs.size / 2)).toArray.map fun i => (16 * digit cs[2 * i]! + digit cs[2 * i + 1]!).toUInt8⟩
+
+/-- RFC 4231, test cases 1 and 2: key, message, HMAC-SHA-256 (hex). -/
+def hmacVectors : List (String × String × String × String) := [
+  ("RFC 4231, 4.2, test case 1", "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", hexOf "Hi There".toUTF8,
+   "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"),
+  ("RFC 4231, 4.3, test case 2", hexOf "Jefe".toUTF8, hexOf "what do ya want for nothing?".toUTF8,
+   "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")]
+
+/-- RFC 5869, A.1, test case 1: IKM, salt, info, length, OKM. -/
+def hkdfVector : String × String × String × String × Nat × String :=
+  ("RFC 5869, A.1, test case 1", "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b", "000102030405060708090a0b0c",
+   "f0f1f2f3f4f5f6f7f8f9", 42,
+   "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+
+def hmacOk : Bool :=
+  hmacVectors.all (fun (_, k, m, out) => hexOf (hmacSha256 (unhex k) (unhex m)) == out) &&
+  let (_, ikm, salt, info, len, okm) := hkdfVector
+  hexOf (hkdfSha256 (unhex salt) (unhex ikm) (unhex info) len) == okm
+
+/-- The XChaCha20-Poly1305 test vector of draft-irtf-cfrg-xchacha-03, A.3.1:
+key, nonce, associated data, plaintext, ciphertext with its tag. -/
+def xchachaVector : List (String × String) := [
+  ("source", "draft-irtf-cfrg-xchacha-03, A.3.1"),
+  ("key", "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"),
+  ("nonce", "404142434445464748494a4b4c4d4e4f5051525354555657"),
+  ("aad", "50515253c0c1c2c3c4c5c6c7"),
+  ("plaintext", hexOf "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.".toUTF8),
+  ("ciphertext", "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52e" ++
+    "c0875924c1c7987947deafd8780acf49")]
+
+/-- Argon2id (RFC 9106, version 0x13, one lane, 32 bytes), computed with
+golang.org/x/crypto/argon2 and checked with libsodium. -/
+def argon2Vectors : List (String × String × Nat × Nat × String) := [
+  ("password", "somesaltsomesalt", 8, 1, "05b6ca8f8038b683887ad4916533858b49cb52040126c134f4c6e9d8711b8c09"),
+  ("password", "somesaltsomesalt", 65536, 3, "7664ad4ba1a3c999fcdd0991ffc2270f78302d2383233db5e7befc85d1bb1819")]
+
+/-- Amqhora's own constructions with fixed random bytes: the keys HKDF
+derives (computed here), a sealed name and a wrapped data key (computed with
+golang.org/x/crypto, checked with libsodium). -/
+def amqhoraVectors : Json :=
+  let nonce := hexOf ⟨((List.range 24).map fun i => (0x40 + i).toUInt8).toArray⟩
+  Json.mkObj [
+    ("source", toJson "README 2.11; sealed values computed with golang.org/x/crypto, checked with libsodium"),
+    ("data_key", toJson (hexBytes testDataKey)),
+    ("key_id", toJson (uuid testKeyId)),
+    ("seal_key", toJson (hexOf (derivedKey testDataKey "seal"))),
+    ("name_key", toJson (hexOf (derivedKey testDataKey "name"))),
+    ("content_key", toJson (hexOf (derivedKey testDataKey "content"))),
+    ("name", toJson "Secret"),
+    ("name_mac", toJson (nameMac testDataKey "Secret")),
+    ("content", toJson "secret"),
+    ("content_mac", toJson (contentMac testDataKey "secret")),
+    ("sealed_name", Json.mkObj [
+      ("node", toJson (uuid 1)), ("nonce", toJson nonce),
+      ("context", toJson (hexOf ("nodes.name".toUTF8.push 0 ++ unhex (uuid 1)))),
+      ("sealed", toJson ("01000000000000000000000000a1b2c3d4" ++ nonce ++ "37da0d9c3536afda08bac1f0254272cc174850544ef8"))]),
+    ("wrapped_key", Json.mkObj [
+      ("id", toJson (uuid 10)), ("password", toJson "pw"),
+      ("salt", toJson "101112131415161718191a1b1c1d1e1f"), ("memory_kib", toJson 8), ("passes", toJson 1),
+      ("kek", toJson "6baca420aadef223f5f33c49ad52e44e678cfc854242e397e31b3700641bf9f4"),
+      ("nonce", toJson nonce),
+      ("context", toJson (hexOf ("encryption_keys.wrapped_key".toUTF8.push 0 ++ unhex (uuid 10)))),
+      ("wrapped", toJson ("01000000000000000000000000a1b2c3d4" ++ nonce ++
+        "e84bf594320f811dbda1daf0541f9c0f09de304bff8023a13812ead41324ccfa95cd5a056f93ac371b84469b6ea3a729"))])]
+
+def writeCrypto (dir : String) : IO Unit := do
+  let (hs, ikm, salt, info, len, okm) := hkdfVector
+  let doc := Json.mkObj [
+    ("format", toJson "amqhora-crypto/1"),
+    ("generated_by", toJson s!"spec/Vectors.lean, Lean {Lean.versionString}"),
+    ("license", toJson "CC0-1.0"),
+    ("ed25519", Json.arr (ed25519Vectors.toArray.map fun (source, seed, pub, msg, sig) =>
+      Json.mkObj [("source", toJson source), ("private_key", toJson seed), ("public_key", toJson pub),
+                  ("message", toJson msg), ("signature", toJson sig)])),
+    ("hmac_sha256", Json.arr (hmacVectors.toArray.map fun (source, k, m, out) =>
+      Json.mkObj [("source", toJson source), ("key", toJson k), ("message", toJson m), ("mac", toJson out)])),
+    ("hkdf_sha256", Json.arr #[Json.mkObj [("source", toJson hs), ("ikm", toJson ikm), ("salt", toJson salt),
+      ("info", toJson info), ("length", toJson len), ("okm", toJson okm)]]),
+    ("xchacha20poly1305", Json.arr #[Json.mkObj (xchachaVector.map fun (k, v) => (k, toJson v))]),
+    ("argon2id", Json.arr (argon2Vectors.toArray.map fun (pwd, salt, m, t, out) =>
+      Json.mkObj [("source", toJson "golang.org/x/crypto/argon2, checked with libsodium"),
+                  ("password", toJson pwd), ("salt", toJson (hexOf salt.toUTF8)), ("memory_kib", toJson m),
+                  ("passes", toJson t), ("lanes", toJson 1), ("output", toJson out)])),
+    ("amqhora", amqhoraVectors)]
+  IO.FS.writeFile (dir ++ "/crypto.json") (doc.pretty ++ "\n")
+  IO.println s!"crypto.json: {ed25519Vectors.length} Ed25519, {hmacVectors.length} HMAC, 1 HKDF, 1 XChaCha20-Poly1305, {argon2Vectors.length} Argon2id vectors; Amqhora's sealing"
+
 /-- Standard test vectors of SHA-256 (FIPS 180-4 examples). -/
 def sha256Ok : Bool :=
   contentHash "abc" == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
@@ -519,8 +1206,245 @@ def sha256Ok : Bool :=
   contentHash "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq" ==
     "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
 
+
+/-! ### Merging -/
+
+def conflictJson (c : Conflict) : Json :=
+  Json.mkObj [("kind", toJson c.kind), ("id", toJson (uuid c.id))]
+
+/-- The largest ID a state uses anywhere. -/
+def Amqhora.State.maxId (s : State) : Id :=
+  (s.nodes.map (·.id) ++ s.versions.map (·.id) ++ s.tombstones ++ s.versionTombstones.map (·.id) ++
+    s.signatures.map (·.id) ++ s.keys.map (·.id)).foldl max 0
+
+/-- Every ID an operation names, through `f`. -/
+def Op.mapIds (f : Id → Id) : Op → Op
+  | .createFolder id p n t => .createFolder (f id) (f p) n t
+  | .createFile id p n t => .createFile (f id) (f p) n t
+  | .rename id n t => .rename (f id) n t
+  | .move id p t => .move (f id) (f p) t
+  | .softDelete id t => .softDelete (f id) t
+  | .restore id n t => .restore (f id) n t
+  | .purge id => .purge (f id)
+  | .setDeletable id v t => .setDeletable (f id) v t
+  | .setWritable id v t => .setWritable (f id) v t
+  | .write fl v c m a b t => .write (f fl) (f v) c m a b t
+  | .setHead fl v t => .setHead (f fl) (f v) t
+  | .revert fl v nv a b t => .revert (f fl) (f v) (f nv) a b t
+  | .softDeleteVersion fl v t => .softDeleteVersion (f fl) (f v) t
+  | .restoreVersion fl v => .restoreVersion (f fl) (f v)
+  | .setKeepCopies fl v t => .setKeepCopies (f fl) v t
+  | .setPreview n i px t => .setPreview (f n) i px t
+  | .useAsContainerPreview n t => .useAsContainerPreview (f n) t
+  | .removePreviews n => .removePreviews (f n)
+  | .signVersion fl v sid g k t => .signVersion (f fl) (f v) (f sid) g k t
+  | .signContainer sid g k t => .signContainer (f sid) g k t
+  | .verify sid => .verify (f sid)
+  | .addKey wid sec l d k t => .addKey (f wid) sec l d k t
+  | .removeKey wid => .removeKey (f wid)
+  | .createSealed k id p n t => .createSealed k (f id) (f p) n t
+  | .writeSealed fl v c m a b t => .writeSealed (f fl) (f v) c m a b t
+  | .copy id p n ids t => .copy (f id) (f p) n (ids.map f) t
+  | .sealNode id => .sealNode (f id)
+  | .rekey wid sec l d k t => .rekey (f wid) sec l d k t
+  | op => op
+
+/-- IDs a copy creates are unique in practice (UUIDv7); in the tests, copy B
+adds `offset` to every ID above `top`, the largest ID of the base, so the
+copies never invent the same one. -/
+def shiftNew (top offset : Nat) (op : Op) : Op :=
+  -- data keys are random too: B's first or new data key differs from A's
+  let other (d : List UInt8) := d.map (· ^^^ 0x55)
+  match Op.mapIds (fun i => if i > top then i + offset else i) op with
+  | .addKey wid sec l d k t => .addKey wid sec l (other d) (k + offset) t
+  | .rekey wid sec l d k t => .rekey wid sec l (other d) (k + offset) t
+  | op => op
+
+/-- The other copy's ID offset in the tests. -/
+def copyOffset : Nat := 1000000
+
+/-- A merge case: `base` steps on a new container, then copy A takes `as`
+and copy B, a copy of the file opened anew (so locked), takes `bs`, a step
+every second, B half a second after A unless `tie`. Then A and B are
+merged both ways, and the result merged again with A, with B and with
+itself; all must agree. With `other`, B is a different container. -/
+def runMergeCase (name : String) (base as bs : List (Time → Op)) (chunkSize := defaultChunkSize)
+    (tie := false) (other := false) : Except String (Json × List String) := do
+  let mut r : Run := { state := State.empty created chunkSize }
+  let mut now := created
+  for op in base do
+    now := now + 1000
+    r ← r.step name (op now)
+  let top := r.state.maxId
+  let mut ra : Run := { state := r.state }
+  let mut t := now
+  for op in as do
+    t := t + 1000
+    ra ← ra.step name (op t)
+  let bStart : State :=
+    if other then { State.empty created chunkSize with containerId := 2 ^ 128 - 2 }
+    else { r.state with unlocked := false }
+  let mut rb : Run := { state := bStart }
+  t := now + (if tie then 0 else 500)
+  for op in bs do
+    t := t + 1000
+    rb ← rb.step name (shiftNew top copyOffset (op t))
+  let dumpOf (s : State) := (stateJson s).compress
+  let common := [("name", toJson name), ("created_at", toJson created), ("chunk_size", toJson chunkSize),
+    ("other_container", toJson other), ("base", Json.arr r.steps), ("a", Json.arr ra.steps),
+    ("b", Json.arr rb.steps)]
+  let errors := r.errors ++ ra.errors ++ rb.errors
+  match merge ra.state rb.state, merge rb.state ra.state with
+  | .ok (m, cs), .ok (m', cs') =>
+    unless m.wellFormed do throw s!"invariant broken by the merge in case '{name}'"
+    unless dumpOf m == dumpOf m' do throw s!"merge not symmetric in case '{name}'"
+    unless cs == cs' do throw s!"conflicts not symmetric in case '{name}'"
+    for (label, other) in [("A", ra.state), ("B", rb.state), ("itself", m)] do
+      match merge m other with
+      | .ok (m2, _) =>
+        unless dumpOf m2 == dumpOf m do throw s!"merging again with {label} changes the result in case '{name}'"
+      | .error e => throw s!"merging again with {label} fails with {e.code} in case '{name}'"
+    return (Json.mkObj (common ++ [("expect", toJson "ok"), ("merged", stateJson m),
+      ("conflicts", Json.arr (cs.map conflictJson).toArray)]), cs.map (s!"conflict {·.kind}") ++ errors)
+  | .error e, .error e' =>
+    unless e == e' do throw s!"merge errors differ in case '{name}'"
+    return (Json.mkObj (common ++ [("expect", toJson e.code)]), e.code :: errors)
+  | _, _ => throw s!"the merge fails in one direction only in case '{name}'"
+
+/-- `count` folders, each in the one before, from `first`, the top one in `parent`. -/
+def chainOf (first count parent : Nat) : List (Time → Op) :=
+  (List.range count).map fun i =>
+    .createFolder (first + i) (if i == 0 then parent else first + i - 1) (if i == 0 then s!"d{first}" else "d")
+
+def emptyTrashOp : Time → Op := fun _ => .emptyTrash
+
+def mergeScenarios : List (String × List (Time → Op) × List (Time → Op) × List (Time → Op) × Bool × Bool) := [
+  ("nothing changed", [.createFolder 1 0 "F", .createFile 2 1 "a", w 2 102 "x"], [], [], false, false),
+  ("new files on both sides", [.createFolder 1 0 "F"],
+    [.createFile 10 1 "a", w 10 110 "from A"], [.createFile 20 1 "b", w 20 120 "from B"], false, false),
+  ("both edit the same file", [.createFile 1 0 "a", keepAll 1, w 1 101 "base"],
+    [w 1 102 "A"], [w 1 103 "B", w 1 104 "B again"], false, false),
+  ("one edits, the other only reads", [.createFile 1 0 "a", w 1 101 "base"], [w 1 102 "A"], [], false, false),
+  ("the later rename wins", [.createFile 1 0 "a"], [.rename 1 "from A"], [.rename 1 "from B"], false, false),
+  ("equal times: the data decides", [.createFile 1 0 "a"], [.rename 1 "x"], [.rename 1 "y"], true, false),
+  ("two new files with the same name", [.createFolder 1 0 "F"],
+    [.createFile 10 1 "notes.md", .createFile 11 1 ".profile"],
+    [.createFile 20 1 "notes.md", .createFile 21 1 "notes (2).md", .createFile 22 1 ".profile"], false, false),
+  ("a name too long for a suffix", [],
+    [.createFile 10 0 (longName 127)], [.createFile 20 0 (longName 127)], false, false),
+  ("concurrent moves make a cycle", [.createFolder 1 0 "F", .createFolder 2 0 "G"],
+    [.move 1 2], [.move 2 1], false, false),
+  ("concurrent moves nest too deep", chainOf 1 100 0 ++ chainOf 201 100 0 ++ chainOf 401 100 0,
+    [.move 201 100], [.move 401 300], false, false),
+  ("a new file in a folder the other copy purged", [.createFolder 1 0 "F", .createFile 2 1 "x"],
+    [.softDelete 1, purgeAt 1], [.createFile 20 1 "new", w 20 120 "keep me", .setDeletable 2 false],
+    false, false),
+  ("a new file in a folder the other copy soft-deleted", [.createFolder 1 0 "F"],
+    [.softDelete 1], [.createFile 20 1 "new"], false, false),
+  ("a version string the other copy hard-deleted", [.createFile 1 0 "a", keepAll 1, w 1 101 "1", w 1 102 "2"],
+    [w 1 103 "A3", .setHead 1 102, .softDeleteVersion 1 103, emptyTrashOp], [w 1 104 "B3"], false, false),
+  ("pruning on one side", [.createFile 1 0 "a", keepAll 1, w 1 101 "1", w 1 102 "2", w 1 103 "3"],
+    [.setKeepCopies 1 (some 0)], [w 1 104 "4"], false, false),
+  ("both heads in the trash", [.createFile 1 0 "a", keepAll 1, w 1 101 "1", w 1 102 "2"],
+    [.setHead 1 101, .softDeleteVersion 1 102], [.softDeleteVersion 1 101], false, false),
+  ("read-only on one side, written on the other", [.createFile 1 0 "a", w 1 101 "1"],
+    [.setWritable 1 false], [w 1 102 "2"], false, false),
+  ("previews and app properties", [.createFile 1 0 "a", setPropertyAt "k" "base"],
+    [.setPreview 1 (png 1) 64, setPropertyAt "k" "from A", setPropertyAt "a" "1"],
+    [.setPreview 1 (png 2) 64, .setPreview 1 (png 3) 32, setPropertyAt "k" "from B"], false, false),
+  ("signatures from both sides", [.createFile 1 0 "a", w 1 101 "x"],
+    [.signVersion 1 101 201 none (pk 0)], [.signVersion 1 101 202 none (pk 1), .signContainer 203 none (pk 1)],
+    false, false),
+  ("sealed on one side, signed on the other", [pw 90 "pw", .createFile 1 0 "a", w 1 101 "x", .createFile 2 0 "b",
+      w 2 102 "y"],
+    [sealAt 0], [unlockPw "pw", .signVersion 1 101 201 none (pk 0)], false, false),
+  ("both sign, one sealed first", [pw 90 "pw", .createFile 1 0 "a", w 1 101 "x"],
+    [sealAt 1, .signVersion 1 101 201 none (pk 0)], [unlockPw "pw", .signVersion 1 101 202 none (pk 1)],
+    false, false),
+  ("sealed on one side, the plain content kept by a hard-deleted version on the other",
+    [pw 90 "pw", .createFile 1 0 "a", w 1 101 "x", .createFile 2 0 "b", keepAll 2, w 2 102 "x", w 2 103 "y"],
+    [sealAt 1], [unlockPw "pw", .softDeleteVersion 2 102, emptyTrashOp], false, false),
+  ("the winning head is in the trash: the other copy's head",
+    [.createFile 1 0 "a", keepAll 1, w 1 101 "1", w 1 102 "2"],
+    [.softDeleteVersion 1 101], [.setHead 1 101], false, false),
+  ("both heads in the trash: the latest live version",
+    [.createFile 1 0 "a", keepAll 1, w 1 101 "1", w 1 102 "2", w 1 103 "3"],
+    [.setHead 1 101, .softDeleteVersion 1 102], [.setHead 1 102, .softDeleteVersion 1 101], false, false),
+  ("both copies add a first password", [.createFile 1 0 "a"], [pw 90 "pw"], [pw 91 "pw"], false, false),
+  ("keys and sealed names", [pw 90 "pw", .createFolder 1 0 "F", .createFile 2 1 "n"],
+    [sealedFile 10 1 "s", ws 10 110 "secret", raw 91 (rawKey 0), sealAt 2],
+    [unlockPw "pw", sealedFile 20 1 "s", .setPreview 2 (png 4) 64, .setDeletable 2 false], false, false),
+  ("concurrent moves nest exactly 255 levels", chainOf 1 100 0 ++ chainOf 201 100 0 ++ chainOf 401 55 0,
+    [.move 201 100], [.move 401 300], false, false),
+  ("concurrent moves nest 256 levels", chainOf 1 100 0 ++ chainOf 201 100 0 ++ chainOf 401 56 0,
+    [.move 201 100], [.move 401 300], false, false),
+  ("an extension too long for a suffix", [],
+    [.createFile 10 0 ("a." ++ chars 252 'x')], [.createFile 20 0 ("a." ++ chars 252 'x')], false, false),
+  ("clocks that disagree", [.createFile 1 0 "a", keepAll 1, w 1 101 "1"],
+    [fun t => .write 1 102 "late" txt none none (t + 9000), fun t => .write 1 104 "early" txt none none (t - 1500)],
+    [w 1 103 "B"], false, false),
+  ("a locked merge", [pw 90 "pw", lockAt], [], [], false, false),
+  ("different data keys", [pw 90 "pw"], [rekeyPw 91 "new"], [], false, false),
+  ("another container", [.createFile 1 0 "a"], [], [], false, true)
+]
+
+/-- Random steps for one copy: tree, content, history, previews,
+signatures, copies, sealing and keys. -/
+def randomMergeOp (s : State) (x : Nat) : (Time → Op) × Nat :=
+  let (kind, x1) := roll x
+  if kind < 550 then randomHistoryOp s x1
+  else if kind < 700 then randomCopyOp s x1
+  else if kind < 800 then randomPreviewOp s x1
+  else if kind < 900 then randomSignatureOp s x1
+  else randomEncryptionOp s x1
+
+/-- `n` random steps from `s`, the `i`-th at `time i`, each chosen from the
+state the steps before leave. -/
+def randomSteps (n : Nat) (s : State) (x : Nat) (time : Nat → Time) : List (Time → Op) × State × Nat :=
+  Id.run do
+    let mut st := s
+    let mut xx := x
+    let mut ops : List (Time → Op) := []
+    for i in [0:n] do
+      let (op, x') := randomMergeOp st xx
+      xx := x'
+      ops := ops ++ [op]
+      if let .ok st' := (op (time i)).apply st then st := st'
+    return (ops, st, xx)
+
+/-- A base with folders, files with history and, every other case, a
+password and sealed content; then random steps on both copies. -/
+def runRandomMergeCase (name : String) (seed : Nat) (chunkSize : Nat) : Except String (Json × List String) := do
+  let keyed := seed % 2 == 0
+  let tie := seed % 5 == 0
+  let fixed : List (Time → Op) :=
+    [.createFolder 1 0 "F", .createFolder 2 1 "G", .createFile 3 0 "a.txt", keepAll 3, w 3 103 "one",
+     w 3 104 "two", .createFile 4 1 "b.txt", w 4 105 "x", .createFile 5 2 "c", w 5 106 "y"] ++
+    (if keyed then [pw 90 "pw", sealedFile 6 1 "s", ws 6 107 "secret"] else [])
+  let mut s := State.empty created chunkSize
+  for (op, i) in fixed.zipIdx do
+    if let .ok st := (op (created + 1000 * (i + 1))).apply s then s := st
+  let start := created + 1000 * fixed.length
+  let (more, base, x) := randomSteps 10 s (nextRand (seed + 1)) fun i => start + 1000 * (i + 1)
+  let split := start + 1000 * 10
+  let (as, _, x) := randomSteps 15 base x fun i => split + 1000 * (i + 1)
+  -- B opens the file anew: locked until it unlocks
+  let b0 := { base with unlocked := false }
+  let (bs, _, _) := randomSteps 15 (if keyed then { b0 with unlocked := true } else b0) x
+    fun i => split + (if tie then 0 else 500) + 1000 * (i + (if keyed then 2 else 1))
+  let bs := if keyed then unlockPw "pw" :: bs else bs
+  runMergeCase name (fixed ++ more) as bs chunkSize (tie := tie)
+
+def mergeCodes : List String :=
+  [Error.otherContainer, .wrongKey, .locked].map Error.code ++
+    ["branch", "renamed", "cycle", "too_deep", "orphaned", "renumbered", "restored", "unsigned"].map
+      (s!"conflict {·}")
+
 def main (args : List String) : IO UInt32 := do
   let dir := args.headD "../conformance"
+  unless hmacOk do
+    IO.eprintln "HMAC-SHA-256 or HKDF does not match its test vectors"
+    return 1
   unless sha256Ok do
     IO.eprintln "SHA-256 does not match its test vectors"
     return 1
@@ -534,5 +1458,39 @@ def main (args : List String) : IO UInt32 := do
       (runRandomCase s!"random {i + 1}" (1000 + i) randomSteps randomContentOp
         (if i % 2 == 0 then 4 else defaultChunkSize), randomSteps)
   unless ← generate dir "tree" treeCodes tree do return 1
+  let history :=
+    historyScenarios.map (fun (name, ops) => (runCase name ops, ops.length)) ++
+    (List.range 200).map fun i =>
+      (runRandomCase s!"random {i + 1}" (2000 + i) randomSteps randomHistoryOp
+        (if i % 2 == 0 then 4 else defaultChunkSize), randomSteps)
   unless ← generate dir "content" contentCodes content do return 1
+  let previews :=
+    previewScenarios.map (fun (name, ops) => (runCase name ops, ops.length)) ++
+    (List.range 100).map fun i =>
+      (runRandomCase s!"random {i + 1}" (3000 + i) randomSteps randomPreviewOp, randomSteps)
+  unless ← generate dir "history" historyCodes history do return 1
+  let signatures :=
+    signatureScenarios.map (fun (name, ops) => (runCase name ops, ops.length)) ++
+    (List.range 100).map fun i =>
+      (runRandomCase s!"random {i + 1}" (4000 + i) randomSteps randomSignatureOp, randomSteps)
+  unless ← generate dir "previews" previewCodes previews do return 1
+  unless ← generate dir "signatures" signatureCodes signatures do return 1
+  let encryption :=
+    encryptionScenarios.map (fun (name, ops) => (runCase name ops, ops.length)) ++
+    (List.range 100).map fun i =>
+      (runRandomCase s!"random {i + 1}" (5000 + i) randomSteps randomEncryptionOp, randomSteps)
+  unless ← generate dir "encryption" encryptionCodes encryption do return 1
+  let copies :=
+    copyScenarios.map (fun (name, ops) => (runCase name ops, ops.length)) ++
+    (List.range 100).map fun i =>
+      (runRandomCase s!"random {i + 1}" (6000 + i) randomSteps randomCopyOp
+        (if i % 2 == 0 then 4 else defaultChunkSize), randomSteps)
+  unless ← generate dir "copy" copyCodes copies do return 1
+  let merges :=
+    mergeScenarios.map (fun (name, base, as, bs, tie, other) =>
+      (runMergeCase name base as bs (tie := tie) (other := other), base.length + as.length + bs.length)) ++
+    (List.range 100).map fun i =>
+      (runRandomMergeCase s!"random {i + 1}" (7000 + i) (if i % 2 == 0 then 4 else defaultChunkSize), 50)
+  unless ← generate dir "merge" mergeCodes merges do return 1
+  writeCrypto dir
   return 0
