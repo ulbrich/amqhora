@@ -7,7 +7,7 @@ itself is explained in [README.md](README.md); read sections 2 (concepts) and 3
 ## What this repository is
 
 Amqhora is a file format: one SQLite database holding a tree of folders and
-versioned files. The repository holds the format's definition and two
+versioned files. The repository holds the format's definition and four
 implementations that must behave identically:
 
 | Path | Role | Edit by hand? |
@@ -16,11 +16,13 @@ implementations that must behave identically:
 | `spec/Amqhora/*.lean` | Executable Lean 4 model of every operation, invariants, proofs | Yes |
 | `spec/Vectors.lean` | Generator of the conformance tests | Yes |
 | `conformance/*.json` | Generated tests | **No**: `make conformance` |
-| `README.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql` | Copies of the schema | **No**: `make schema-sync` |
+| `README.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql`, `impl/rust/schema.sql`, `impl/kotlin/src/main/resources/io/github/ulbrich/amqhora/schema.sql` | Copies of the schema | **No**: `make schema-sync` |
 | `impl/dart/` | Dart package (synchronous API on `package:sqlite3`) | Yes |
 | `impl/dart/example/` | Amqhora Browser: Flutter app, state with Riverpod | Yes |
 | `impl/dart/example/assets/example.amqhora` | The app's bundled container | **No**: `make example-container` |
 | `impl/go/` | Go module (`modernc.org/sqlite`, every call takes a `context.Context`) | Yes |
+| `impl/rust/` | Rust crate (`rusqlite` with bundled SQLite, synchronous API) | Yes |
+| `impl/kotlin/` | Kotlin/JVM library (`sqlite-jdbc` with bundled SQLite, synchronous API) | Yes |
 | `TODO.md` | Agreed work not done yet | Yes |
 
 The Lean model is the source of truth for behaviour; the schema for what a
@@ -31,7 +33,7 @@ change together.
 ## Commands
 
 Run from the repository root. The toolchains (Dart, Go and Flutter via
-asdf; Lean via elan) must be on `PATH`; `make setup` installs them and `make doctor` shows
+asdf; Rust via rustup; a JDK 21 for Kotlin; Lean via elan) must be on `PATH`; `make setup` installs them and `make doctor` shows
 what is found.
 
 | Command | Use |
@@ -40,8 +42,9 @@ what is found.
 | `make spec` | Build the Lean model and check all proofs (`cd spec && lake build`) |
 | `make spec-axioms` | Fails if a proof uses `sorry` |
 | `make conformance` | Regenerate `conformance/` after changing the model or the generator; prints case and error-code counts |
-| `make schema-sync` | Copy the schema into the README and both implementations |
-| `make dart-test`, `make go-test` | One implementation's tests, conformance included |
+| `make schema-sync` | Copy the schema into the README and the implementations |
+| `make dart-test`, `make go-test`, `make rust-test`, `make kotlin-test` | One implementation's tests, conformance included |
+| `make dart-analyze`, `make go-vet`, `make rust-lint`, `make kotlin-lint` | Formatting and static checks (`rust-lint`: `cargo fmt --check` and clippy; `kotlin-lint`: ktlint) |
 | `make example-analyze`, `make example-test` | The Flutter example app; the tests also check that its bundled container is current |
 | `make example-container` | Rewrite the bundled container after changing `example/lib/src/example_content.dart` |
 | `make clean` | Remove build outputs and caches; the next build of the Lean model starts from scratch |
@@ -72,9 +75,10 @@ before):
    error and every boundary (limit and limit + 1), the check order against
    neighbouring errors, and the slice's codes (`treeCodes`, `contentCodes`, …). The generator fails
    if a listed code is never produced or an invariant breaks after any step.
-4. **Implementations.** Both: the error code (`errors.dart`, `errors.go`), the
-   operation with the same check order, the dump, and the conformance runner
-   (`test/conformance_test.dart`, `conformance_test.go`). Add unit tests for
+4. **Implementations.** All three: the error code (`errors.dart`, `errors.go`,
+   `error.rs`), the operation with the same check order, the dump, and the
+   conformance runner (`test/conformance_test.dart`, `conformance_test.go`,
+   `src/tests.rs`). Add unit tests for
    what the conformance tests cannot reach (opening damaged files, rollback).
 5. **Docs.** README: concepts (section 2), operation table (3.1), error table
    (3.2), check order (3.3), limits (R13), the status counts in 8.6 (from the
@@ -114,6 +118,12 @@ before):
   public API usually needs a look at the app.
 - **Go:** `gofmt`, `go vet`; sentinel errors (`ErrNameTaken`) compared with
   `errors.Is`.
+- **Rust:** `cargo fmt` (`rustfmt.toml`), `cargo clippy -D warnings`; a broken
+  rule of the format is `Error::Format`, whose `code()` is a `Code`.
+- **Kotlin:** ktlint (`ktlint_official`, 120 columns, `.editorconfig`); run
+  `./gradlew ktlintFormat` in `impl/kotlin`. Compiles with `allWarningsAsErrors`
+  and explicit API mode; JDK 21 toolchain, bytecode for Java 17. A broken rule
+  of the format is a `FormatException`, whose `code` is the code string.
 - **Conformance tests:** IDs in the model are natural numbers; the tests write
   ID `n` as the UUID whose last bytes hold `n`, and `0` is the root. A step's
   `value` is a boolean for `set_deletable` and `set_writable`, text for

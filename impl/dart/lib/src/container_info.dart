@@ -21,8 +21,8 @@ final class ContainerInfo {
   /// Oldest specification version a reader needs to open the container.
   final String minReaderVersion;
 
-  /// When the container was created (UTC).
-  final DateTime createdAt;
+  /// When the container was created, in Unix milliseconds (UTC), as stored.
+  final int createdAt;
 
   /// The app or library that created the container, e.g. `ExampleApp 2.3.0`.
   final String createdBy;

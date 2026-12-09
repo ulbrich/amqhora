@@ -44,3 +44,8 @@ const sqliteInternalTables = {
   'sqlite_stat1': 'CREATE TABLE sqlite_stat1(tbl,idx,stat)',
   'sqlite_stat4': 'CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)',
 };
+
+/// Indexes of the canonical schema that only make queries faster: a file
+/// written before they were added lacks them and is still a container (R9);
+/// `repair` creates them.
+const optimisationIndexes = {'nodes_parent', 'nodes_head'};

@@ -1,5 +1,11 @@
 part of 'container.dart';
 
+/// The nodes that cannot be reached from the root.
+const _unreachableSql =
+    'WITH RECURSIVE down(id) AS (SELECT id FROM nodes WHERE parent_id IS NULL '
+    '  UNION $_childrenStep) '
+    'SELECT id FROM nodes WHERE id NOT IN (SELECT id FROM down) ORDER BY id';
+
 /// What [AmqhoraMaintenance.check] finds wrong with a container file.
 enum AmqhoraProblemKind {
   /// `PRAGMA integrity_check` reports damage of the SQLite file itself.
@@ -17,7 +23,11 @@ enum AmqhoraProblemKind {
   orphanedBlob('orphaned_blob'),
 
   /// Chunks missing, of the wrong size, or not matching the content's hash.
-  damagedContent('damaged_content');
+  damagedContent('damaged_content'),
+
+  /// An index that only makes queries faster is missing (a file written
+  /// before it was added); [AmqhoraMaintenance.repair] creates it.
+  missingIndex('missing_index');
 
   const AmqhoraProblemKind(this.value);
 
@@ -54,23 +64,20 @@ extension AmqhoraMaintenance on AmqhoraContainer {
   /// is unlocked; locked, only its chunk sizes are.
   List<AmqhoraProblem> check({bool content = true}) => _transaction(write: false, () {
     final problems = <AmqhoraProblem>[
-      for (final row in _db.select('PRAGMA integrity_check'))
+      for (final row in _select('PRAGMA integrity_check'))
         if (row.values.first != 'ok') AmqhoraProblem(AmqhoraProblemKind.integrity, '${row.values.first}'),
-      for (final row in _db.select('PRAGMA foreign_key_check'))
+      for (final row in _select('PRAGMA foreign_key_check'))
         AmqhoraProblem(AmqhoraProblemKind.foreignKey, _brokenReference(row)),
-      for (final row in _db.select(
-        'WITH RECURSIVE down(id) AS (SELECT id FROM nodes WHERE parent_id IS NULL '
-        '  UNION SELECT n.id FROM nodes n JOIN down ON n.parent_id = down.id) '
-        'SELECT id FROM nodes WHERE id NOT IN (SELECT id FROM down) ORDER BY id',
-      ))
+      for (final row in _select(_unreachableSql))
         AmqhoraProblem(AmqhoraProblemKind.unreachableNode, 'node ${_id(row['id'])}'),
-      for (final row in _db.select(
+      for (final row in _select(
         'SELECT hash FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash) ORDER BY hash',
       ))
         AmqhoraProblem(AmqhoraProblemKind.orphanedBlob, 'blob ${_hex(row['hash'])}'),
+      for (final name in _missingIndexes()) AmqhoraProblem(AmqhoraProblemKind.missingIndex, 'index $name'),
     ];
     if (content) {
-      for (final row in _db.select('SELECT hash, size, compression, encryption FROM blobs ORDER BY hash')) {
+      for (final row in _select('SELECT hash, size, compression, encryption FROM blobs ORDER BY hash')) {
         final damage = _blobDamage(
           row['hash'] as Uint8List,
           row['size'] as int,
@@ -85,23 +92,40 @@ extension AmqhoraMaintenance on AmqhoraContainer {
     return problems;
   });
 
-  /// Fixes what can be fixed without losing anything a user made: rebuilds
-  /// the indexes, removes content no version uses and rows that belong to
-  /// nothing (chunks, properties, previews and signatures whose owner is
-  /// gone). Returns what [check] still finds afterwards: damaged content and
-  /// broken nodes or versions need a backup.
+  /// Fixes what can be fixed without losing anything a user made: creates
+  /// missing optimisation indexes, rebuilds the indexes, removes content no
+  /// version uses and rows that belong to nothing (chunks, properties,
+  /// previews and signatures whose owner is gone). Returns what [check]
+  /// still finds afterwards: damaged content and broken nodes or versions
+  /// need a backup.
   List<AmqhoraProblem> repair({bool content = true}) {
     _transaction(() {
+      final missing = _missingIndexes();
+      if (missing.isNotEmpty) {
+        _clearStatements(); // compiled without the indexes
+        for (final name in missing) {
+          _db.execute('${AmqhoraContainer._canonical[name]!.$2};');
+        }
+      }
       _db.execute('REINDEX');
-      _db.execute('DELETE FROM blob_chunks WHERE blob_hash NOT IN (SELECT hash FROM blobs)');
-      _db.execute('DELETE FROM node_properties WHERE node_id NOT IN (SELECT id FROM nodes)');
-      _db.execute('DELETE FROM previews WHERE node_id NOT IN (SELECT id FROM nodes)');
-      _db.execute(
-        'DELETE FROM signatures WHERE version_id IS NOT NULL AND version_id NOT IN (SELECT id FROM versions)',
-      );
-      _db.execute('DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)');
+      _run('DELETE FROM blob_chunks WHERE blob_hash NOT IN (SELECT hash FROM blobs)');
+      _run('DELETE FROM node_properties WHERE node_id NOT IN (SELECT id FROM nodes)');
+      _run('DELETE FROM previews WHERE node_id NOT IN (SELECT id FROM nodes)');
+      _run('DELETE FROM signatures WHERE version_id IS NOT NULL AND version_id NOT IN (SELECT id FROM versions)');
+      _run('DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)');
     });
     return check(content: content);
+  }
+
+  /// The optimisation indexes the file lacks, in the schema's order.
+  List<String> _missingIndexes() {
+    final present = {
+      for (final row in _select("SELECT name FROM sqlite_schema WHERE type = 'index'")) row['name'] as String,
+    };
+    return [
+      for (final name in AmqhoraContainer._canonical.keys)
+        if (optimisationIndexes.contains(name) && !present.contains(name)) name,
+    ];
   }
 
   /// Gives the space of deleted data back to the file system (incremental
@@ -110,8 +134,8 @@ extension AmqhoraMaintenance on AmqhoraContainer {
   /// not privacy. Changes nothing a reader sees.
   int compact() {
     if (!_db.autocommit) throw StateError('Compact outside a transaction');
-    int pages() => _db.select('PRAGMA page_count').first.values.first as int;
-    final pageSize = _db.select('PRAGMA page_size').first.values.first as int;
+    int pages() => _select('PRAGMA page_count').first.values.first as int;
+    final pageSize = _select('PRAGMA page_size').first.values.first as int;
     final before = pages();
     _db.execute('PRAGMA incremental_vacuum');
     return (before - pages()) * pageSize;
@@ -123,10 +147,7 @@ extension AmqhoraMaintenance on AmqhoraContainer {
     final table = row['table'] as String, parent = row['parent'] as String;
     if (row['rowid'] != null) return '$table row ${row['rowid']} refers to a missing $parent';
     final fk = [
-      for (final r in _db.select('SELECT "from", "to" FROM pragma_foreign_key_list(?) WHERE id = ?', [
-        table,
-        row['fkid'],
-      ]))
+      for (final r in _select('SELECT "from", "to" FROM pragma_foreign_key_list(?) WHERE id = ?', [table, row['fkid']]))
         (r['from'] as String, r['to'] as String),
     ];
     final columns = fk.map((c) => c.$1).join(', ');
@@ -138,10 +159,7 @@ extension AmqhoraMaintenance on AmqhoraContainer {
   String? _blobDamage(Uint8List hash, int size, {required bool sealed, required bool compressed}) {
     if (compressed) return null; // a newer format version; reading reports it
     final key = sealed ? _key : null;
-    final digest = _DigestSink();
-    final hashing = key == null
-        ? sha256.startChunkedConversion(digest)
-        : Hmac(sha256, key.content).startChunkedConversion(digest);
+    final hashing = key == null ? Sha256Hasher() : Sha256Hasher.hmac(key.content);
     var total = 0;
     for (final (i, chunk) in _storedChunks(hash).indexed) {
       var data = chunk.data;
@@ -155,19 +173,9 @@ extension AmqhoraMaintenance on AmqhoraContainer {
       hashing.add(data);
       total += chunk.size;
     }
-    hashing.close();
+    final digest = hashing.close();
     if (total != size) return 'the chunks hold $total bytes, not $size';
     if (sealed && key == null) return null;
-    return _sameBytes(Uint8List.fromList(digest.value!.bytes), hash) ? null : 'the content does not match its hash';
+    return _sameBytes(digest, hash) ? null : 'the content does not match its hash';
   }
-}
-
-final class _DigestSink implements Sink<Digest> {
-  Digest? value;
-
-  @override
-  void add(Digest data) => value = data;
-
-  @override
-  void close() {}
 }

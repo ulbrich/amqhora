@@ -4,10 +4,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -161,6 +165,70 @@ func TestMergeKeyErrors(t *testing.T) {
 	}
 	if b.IsUnlocked() {
 		t.Fatal("a failed merge left b unlocked")
+	}
+}
+
+// damage runs statements on c behind the library's back, with CHECK
+// constraints off and the trigger on moves dropped for the time.
+func damage(t *testing.T, ctx context.Context, c *Container, stmts ...string) {
+	t.Helper()
+	var trigger string
+	ok(t, c.conn.QueryRowContext(ctx, "SELECT sql FROM sqlite_schema WHERE name = 'nodes_parent_update'").Scan(&trigger))
+	all := append([]string{"PRAGMA foreign_keys = 0", "PRAGMA ignore_check_constraints = 1", "DROP TRIGGER nodes_parent_update"}, stmts...)
+	for _, q := range append(all, trigger, "PRAGMA ignore_check_constraints = 0", "PRAGMA foreign_keys = 1") {
+		get[sql.Result](t)(c.conn.ExecContext(ctx, q))
+	}
+}
+
+// A copy whose node with the root's ID is missing, has a tombstone, is not
+// the root or has a parent is CORRUPT for a merge, in either direction and
+// after OTHER_CONTAINER, before WRONG_KEY; nothing changes.
+func TestMergeRefusesADamagedRoot(t *testing.T) {
+	ctx, at := mergeFixture(t)
+	cases := map[string][]string{
+		"tombstone": {"INSERT INTO tombstones (id, kind) VALUES (zeroblob(16), 'node')"},
+		"missing":   {"UPDATE nodes SET id = x'01000000000000000000000000000099' WHERE id = zeroblob(16)"},
+		"not root":  {"UPDATE nodes SET type = 'folder', parent_id = x'01000000000000000000000000000001' WHERE id = zeroblob(16)"},
+		"parent":    {"UPDATE nodes SET parent_id = x'01000000000000000000000000000001' WHERE id = zeroblob(16)"},
+	}
+	n := 0
+	for name, stmts := range cases {
+		n++
+		c := get[*Container](t)(Create(ctx, Memory, WithArgon2(8, 1)))
+		defer c.Close()
+		f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
+		get[ID](t)(c.Write(ctx, f, []byte("x"), "text/plain"))
+		if name == "not root" || name == "parent" {
+			// a folder for the root to hang from
+			get[sql.Result](t)(c.conn.ExecContext(ctx, "INSERT INTO nodes (id, parent_id, type, name, created_at, "+
+				"updated_at, changed_at) VALUES (x'01000000000000000000000000000001', zeroblob(16), 'folder', 'up', 1, 1, 1)"))
+		}
+		a := copyOf(t, ctx, c, at(fmt.Sprintf("a%d.amqhora", n)))
+		b := copyOf(t, ctx, c, at(fmt.Sprintf("b%d.amqhora", n)))
+		damage(t, ctx, b, stmts...)
+		dumpA, dumpB := get[Dump](t)(a.Dump(ctx)), get[Dump](t)(b.Dump(ctx))
+		for _, pair := range [][2]*Container{{a, b}, {b, a}} {
+			if _, err := pair[0].Merge(ctx, pair[1]); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("%s: %v, want CORRUPT", name, err)
+			}
+		}
+		if !reflect.DeepEqual(get[Dump](t)(a.Dump(ctx)), dumpA) || !reflect.DeepEqual(get[Dump](t)(b.Dump(ctx)), dumpB) {
+			t.Fatalf("%s: a failed merge changed a copy", name)
+		}
+		// another container comes first
+		other := get[*Container](t)(Create(ctx, Memory))
+		defer other.Close()
+		if _, err := b.Merge(ctx, other); !errors.Is(err, ErrOtherContainer) {
+			t.Fatalf("%s, another container: %v", name, err)
+		}
+		// two data keys come after
+		get[ID](t)(a.AddPassword(ctx, "pw", ""))
+		get[ID](t)(b.AddPassword(ctx, "pw", ""))
+		for _, pair := range [][2]*Container{{a, b}, {b, a}} {
+			if _, err := pair[0].Merge(ctx, pair[1]); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("%s with two data keys: %v, want CORRUPT", name, err)
+			}
+		}
 	}
 }
 
@@ -354,6 +422,142 @@ func TestMergeSpeed(t *testing.T) {
 	}
 }
 
+// TestMergeDeepChain merges a copy holding a chain of 10,000 folders whose
+// IDs fall with depth: with equal times the node moved is always the top of
+// the path, one per pass.
+func TestMergeDeepChain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	ctx, at := mergeFixture(t)
+	const n = 10000
+	id := func(k int) ID {
+		var b ID
+		b[0] = 0x7f
+		binary.BigEndian.PutUint32(b[12:], uint32(k))
+		return b
+	}
+	a := get[*Container](t)(Create(ctx, at("a.amqhora")))
+	defer a.Close()
+	b := copyOf(t, ctx, a, at("b.amqhora"))
+	// bottom up, so that the triggers find no ancestors to walk
+	ok(t, b.transaction(ctx, true, func() error {
+		if _, err := b.conn.ExecContext(ctx, "PRAGMA defer_foreign_keys = ON"); err != nil {
+			return err
+		}
+		for k := 1; k <= n; k++ {
+			self, parent := id(k), RootID
+			if k < n {
+				parent = id(k + 1)
+			}
+			if _, err := b.conn.ExecContext(ctx, "INSERT INTO nodes (id, parent_id, type, name, created_at, "+
+				"updated_at, changed_at) VALUES (?, ?, 'folder', 'd', 0, 0, 0)", self[:], parent[:]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	start := time.Now()
+	conflicts := get[[]Conflict](t)(a.Merge(ctx, b))
+	took := time.Since(start)
+	t.Logf("a chain of %d folders: %d conflicts, merged in %v", n, len(conflicts), took)
+	// every move but the first leaves a folder named "d" in the root
+	kinds := map[ConflictKind]int{}
+	for _, c := range conflicts {
+		kinds[c.Kind]++
+	}
+	if want := (map[ConflictKind]int{ConflictTooDeep: n - maxDepth, ConflictRenamed: n - maxDepth}); !reflect.DeepEqual(kinds, want) {
+		t.Fatalf("conflicts %v, want %v", kinds, want)
+	}
+	if took > 10*time.Second {
+		t.Fatalf("merging took %v", took)
+	}
+	if problems := get[[]Problem](t)(a.Check(ctx, true)); len(problems) != 0 {
+		t.Fatalf("problems: %v", problems[:min(3, len(problems))])
+	}
+}
+
+// TestFixTreeAsByWalking checks that the cycle and depth fixes decide as
+// walking every node's ancestors on each pass does, on random trees with
+// cycles, orphans and chains deeper than maxDepth.
+func TestFixTreeAsByWalking(t *testing.T) {
+	rounds := 150
+	if testing.Short() {
+		rounds = 30
+	}
+	kinds := map[ConflictKind]int{}
+	for seed := range uint64(rounds) {
+		build := func() *mergeResult {
+			r := rand.New(rand.NewPCG(seed, 2))
+			m := &mergeResult{nodes: map[ID]*mNode{}}
+			size, order := 1+r.IntN(1200), r.IntN(3) // changed at random, as the chain goes, or against it
+			ids := []ID{RootID}
+			m.nodes[RootID] = &mNode{id: RootID, kind: string(KindRoot)}
+			for range size {
+				var id ID
+				id[0] = 1
+				binary.BigEndian.PutUint64(id[8:], r.Uint64())
+				if m.nodes[id] != nil {
+					continue
+				}
+				ids = append(ids, id)
+				at := []int64{int64(r.IntN(5)), int64(len(ids)), -int64(len(ids))}[order]
+				m.nodes[id] = &mNode{id: id, kind: "folder", name: []string{"a", "b", "a (2)"}[r.IntN(3)], changedAt: at}
+			}
+			// chains, with jumps back to a random node (cycles or branches)
+			// and parents that are not there (orphans)
+			prev, jumps := RootID, []int{1, 5, 30}[r.IntN(3)]
+			for _, id := range ids[1:] {
+				p := prev
+				switch x := r.IntN(1000); {
+				case x < jumps:
+					p = ids[r.IntN(len(ids))]
+				case x < jumps+3:
+					var gone ID
+					gone[0] = 2
+					p = gone
+				case x < jumps+6:
+					p = RootID
+				}
+				m.nodes[id].parent = &p
+				prev = id
+			}
+			m.nodeOrder = sortedIDs(m.nodes)
+			return m
+		}
+		fast, slow := build(), build()
+		fast.fixTree()
+		root := RootID
+		for _, id := range slow.nodeOrder {
+			n := slow.nodes[id]
+			if n.kind != string(KindRoot) && n.parent != nil && slow.nodes[*n.parent] == nil {
+				slow.modify(n).parent = &root
+				slow.conflict(ConflictOrphaned, id)
+			}
+		}
+		fixTreeByWalking(slow)
+		slow.fixNames()
+		if !reflect.DeepEqual(fast.conflicts, slow.conflicts) {
+			t.Fatalf("seed %d: conflicts %v, want %v", seed, fast.conflicts, slow.conflicts)
+		}
+		for _, c := range fast.conflicts {
+			kinds[c.Kind]++
+		}
+		for _, id := range fast.nodeOrder {
+			x, y := fast.nodes[id], slow.nodes[id]
+			if !sameID(x.parent, y.parent) || x.name != y.name || x.changeCount != y.changeCount {
+				t.Fatalf("seed %d: node %v differs", seed, id)
+			}
+		}
+	}
+	t.Logf("conflicts: %v", kinds)
+	for _, k := range []ConflictKind{ConflictOrphaned, ConflictCycle, ConflictTooDeep, ConflictRenamed} {
+		if kinds[k] == 0 {
+			t.Fatalf("no %v conflicts", k)
+		}
+	}
+}
+
 // A write after a version string beyond int64 continues it as digits, as in
 // Dart.
 func TestWriteAfterAHugeVersionString(t *testing.T) {
@@ -426,4 +630,207 @@ func TestMergeKeepsTheIntactRowOfASignatureInBothCopies(t *testing.T) {
 			}
 		})
 	}
+}
+
+// rawValue returns the SQLite type and hex bytes of the value a query selects.
+func rawValue(t *testing.T, ctx context.Context, c *Container, query string, args ...any) string {
+	t.Helper()
+	var kind, hex string
+	ok(t, c.conn.QueryRowContext(ctx, "SELECT typeof(v), hex(v) FROM ("+query+")", args...).Scan(&kind, &hex))
+	return kind + " " + hex
+}
+
+// The values a merge only compares and copies (a node's role, node property
+// values, a signature's signer, a key's label and kdf_params) need not be
+// UTF-8: they arrive byte for byte, in both directions (decision G1).
+func TestMergeCopiesOpaqueValuesByteForByte(t *testing.T) {
+	ctx, at := mergeFixture(t)
+	c := get[*Container](t)(Create(ctx, Memory, WithArgon2(8, 1)))
+	defer c.Close()
+	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
+	v := get[ID](t)(c.Write(ctx, f, []byte("abc"), "text/plain"))
+	get[ID](t)(c.AddPassword(ctx, "pw", ""))
+	bad := "CAST(x'61ff' AS TEXT)"
+	for i, tc := range []struct {
+		name   string
+		damage func(b *Container) error // on the copy merged in
+		query  string                   // selects the value as v
+	}{
+		{"role", func(b *Container) error {
+			_, err := b.conn.ExecContext(ctx, "UPDATE nodes SET role = "+bad+", changed_at = changed_at + 1000 WHERE id = ?", f[:])
+			return err
+		}, "SELECT role AS v FROM nodes WHERE id = x'" + f.Hex() + "'"},
+		{"node property value", func(b *Container) error {
+			_, err := b.conn.ExecContext(ctx, "INSERT INTO node_properties VALUES (?, 'k', "+bad+")", f[:])
+			return err
+		}, "SELECT value AS v FROM node_properties"},
+		{"signer", func(b *Container) error {
+			if _, err := b.SignVersion(ctx, f, v, ed25519.NewKeyFromSeed(make([]byte, 32)), "s"); err != nil {
+				return err
+			}
+			_, err := b.conn.ExecContext(ctx, "UPDATE signatures SET signer = "+bad)
+			return err
+		}, "SELECT signer AS v FROM signatures"},
+		{"label", func(b *Container) error {
+			_, err := b.conn.ExecContext(ctx, "UPDATE encryption_keys SET label = "+bad)
+			return err
+		}, "SELECT label AS v FROM encryption_keys"},
+		{"kdf_params", func(b *Container) error {
+			if _, err := b.AddPassword(ctx, "pw2", "second"); err != nil {
+				return err
+			}
+			_, err := b.conn.ExecContext(ctx, "UPDATE encryption_keys SET kdf_params = substr(kdf_params, 1, "+
+				"length(kdf_params) - 1) || ', \"x\": \"' || "+bad+" || '\"}' WHERE label = 'second'")
+			return err
+		}, "SELECT kdf_params AS v FROM encryption_keys WHERE label = 'second'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := copyOf(t, ctx, c, at(fmt.Sprintf("a%d.amqhora", i)), WithArgon2(8, 1))
+			b := copyOf(t, ctx, c, at(fmt.Sprintf("b%d.amqhora", i)), WithArgon2(8, 1))
+			ok(t, a.Unlock(ctx, "pw"))
+			ok(t, b.Unlock(ctx, "pw"))
+			ok(t, tc.damage(b))
+			want := rawValue(t, ctx, b, tc.query)
+			get[[]Conflict](t)(a.Merge(ctx, b))
+			if got := rawValue(t, ctx, a, tc.query); got != want {
+				t.Fatalf("merged in: %s, want %s", got, want)
+			}
+			// and the other way: the damaged copy takes the intact one in
+			r := copyOf(t, ctx, c, at(fmt.Sprintf("r%d.amqhora", i)), WithArgon2(8, 1))
+			ok(t, r.Unlock(ctx, "pw"))
+			get[[]Conflict](t)(b.Merge(ctx, r))
+			if got := rawValue(t, ctx, b, tc.query); got != want {
+				t.Fatalf("kept: %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// The same key row with different labels: the larger label by bytes wins in
+// both directions (no label is smallest), and merging again writes nothing.
+func TestMergeKeepsTheLargerKeyLabelInBothDirections(t *testing.T) {
+	ctx, at := mergeFixture(t)
+	c := get[*Container](t)(Create(ctx, Memory, WithArgon2(8, 1)))
+	defer c.Close()
+	get[ID](t)(c.AddPassword(ctx, "pw", ""))
+	for i, tc := range []struct{ x, y, want string }{
+		{"'a'", "'b'", "text 62"},
+		{"'b'", "'ab'", "text 62"},
+		{"NULL", "''", "text "},
+		{"CAST(x'ff' AS TEXT)", "'z'", "text FF"},
+	} {
+		for _, flip := range []bool{false, true} {
+			a := copyOf(t, ctx, c, at(fmt.Sprintf("a%d%v.amqhora", i, flip)), WithArgon2(8, 1))
+			b := copyOf(t, ctx, c, at(fmt.Sprintf("b%d%v.amqhora", i, flip)), WithArgon2(8, 1))
+			ok(t, a.Unlock(ctx, "pw"))
+			ok(t, b.Unlock(ctx, "pw"))
+			lx, ly := tc.x, tc.y
+			if flip {
+				lx, ly = ly, lx
+			}
+			_, err := a.conn.ExecContext(ctx, "UPDATE encryption_keys SET label = "+lx)
+			ok(t, err)
+			_, err = b.conn.ExecContext(ctx, "UPDATE encryption_keys SET label = "+ly)
+			ok(t, err)
+			get[[]Conflict](t)(a.Merge(ctx, b))
+			if got := strings.ToLower(rawValue(t, ctx, a, "SELECT label AS v FROM encryption_keys")); got != strings.ToLower(tc.want) {
+				t.Fatalf("%s %s flip %v: %s, want %s", tc.x, tc.y, flip, got, tc.want)
+			}
+			changes := totalChanges(t, ctx, a)
+			get[[]Conflict](t)(a.Merge(ctx, b))
+			if n := totalChanges(t, ctx, a); n != changes {
+				t.Fatalf("%s %s flip %v: merging again changed %d rows", tc.x, tc.y, flip, n-changes)
+			}
+		}
+	}
+}
+
+// A version tombstone whose node_id is not 16 bytes is damage wherever it is
+// read, merging in either direction included (decision G4).
+func TestTombstoneWithAShortNodeIDIsCorrupt(t *testing.T) {
+	ctx, at := mergeFixture(t)
+	c := get[*Container](t)(Create(ctx, Memory))
+	defer c.Close()
+	get[ID](t)(c.CreateFile(ctx, RootID, "f"))
+	a := copyOf(t, ctx, c, at("a.amqhora"))
+	b := copyOf(t, ctx, c, at("b.amqhora"))
+	_, err := b.conn.ExecContext(ctx, "INSERT INTO tombstones VALUES (x'0b000000000000000000000000000001', 'version', x'0102', '1')")
+	ok(t, err)
+	if _, err := a.Merge(ctx, b); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("merging it in: %v", err)
+	}
+	if _, err := b.Merge(ctx, a); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("merging into it: %v", err)
+	}
+	// the dump shows it as stored, as every implementation does
+	if d := get[Dump](t)(b.Dump(ctx)); *d.Tombstones[0].Node != "0102" {
+		t.Fatalf("dump: %v", *d.Tombstones[0].Node)
+	}
+}
+
+// fixTreeByWalking is the oracle for fixTree: it moves the nodes on cycles,
+// then those too deep, to the root, one per pass, walking every node's
+// ancestors on each pass, as the model does. It takes quadratic time or
+// worse.
+func fixTreeByWalking(m *mergeResult) {
+	root := RootID
+	for fuel := len(m.nodes) + 1; fuel > 0; fuel-- {
+		var found *ID
+		var up []ID
+		for _, id := range m.nodeOrder {
+			if a := ancestors(m, id); slices.Contains(a, id) {
+				found, up = &id, a
+				break
+			}
+		}
+		if found == nil {
+			break
+		}
+		cycle := []ID{*found}
+		for _, i := range up {
+			if i == *found {
+				break
+			}
+			cycle = append(cycle, i)
+		}
+		mover := m.changedLast(cycle)
+		m.modify(m.nodes[mover]).parent = &root
+		m.conflict(ConflictCycle, mover)
+	}
+	for fuel := len(m.nodes) + 1; fuel > 0; fuel-- {
+		var path []ID
+		found := false
+		for _, id := range m.nodeOrder {
+			if a := ancestors(m, id); len(a) > maxDepth {
+				found = true
+				for _, i := range append([]ID{id}, a...) {
+					if len(ancestors(m, i)) >= 2 {
+						path = append(path, i)
+					}
+				}
+				break
+			}
+		}
+		if !found || len(path) == 0 {
+			break
+		}
+		mover := m.changedLast(path)
+		m.modify(m.nodes[mover]).parent = &root
+		m.conflict(ConflictTooDeep, mover)
+	}
+}
+
+// ancestors returns every node above id.
+func ancestors(m *mergeResult, id ID) []ID {
+	var out []ID
+	p := m.nodes[id].parent
+	for fuel := len(m.nodes); fuel > 0 && p != nil; fuel-- {
+		out = append(out, *p)
+		n := m.nodes[*p]
+		if n == nil {
+			break
+		}
+		p = n.parent
+	}
+	return out
 }

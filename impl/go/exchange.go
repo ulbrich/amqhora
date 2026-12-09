@@ -3,6 +3,7 @@ package amqhora
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"compress/flate"
 	"compress/zlib"
 	"context"
@@ -22,8 +23,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -155,6 +158,7 @@ func (c *Container) ExportCleanCopy(ctx context.Context, path string, history bo
 	if err := cleanCopy.transaction(ctx, true, func() error { return cleanCopy.clean(ctx, history) }); err != nil {
 		return err
 	}
+	cleanCopy.conn.forget()
 	if _, err := cleanCopy.conn.ExecContext(ctx, "VACUUM"); err != nil {
 		return err
 	}
@@ -221,7 +225,9 @@ func (c *Container) clean(ctx context.Context, history bool) error {
 // for all) to path: a folder with files and subfolders, a ZIP file or an
 // SQLite Archive. A file without content becomes an empty file; times are
 // those of the current versions. Sealed names and content need the key
-// (ErrLocked). It returns the number of files written.
+// (ErrLocked). It returns the number of files written. A name that is not
+// valid (README 2.2) or a node more than 255 levels below the root, which only
+// a damaged file can hold, is ErrCorrupt, and nothing is written.
 //
 // from and what is exported must not be in the trash: ErrInTrash if from is,
 // and what is inside a folder in the trash is left out.
@@ -230,8 +236,11 @@ func (c *Container) clean(ctx context.Context, history bool) error {
 // returns one matching ErrUnportableName, before anything is written, if a
 // name is not a portable file name (one of \ : * ? " < > |, a dot or space at
 // the end, a name Windows reserves such as CON or nul.txt) or two names in
-// one folder differ only in case. For a ZIP file it returns one matching
-// ErrTooLargeForZIP if the export would need ZIP64. The folder is filled under
+// one folder differ only in case (compared after the Unicode simple lowercase
+// mapping of each code point). Every file and folder is created exclusively,
+// so a clash the file system sees and this rule misses fails too. For a ZIP
+// file it returns one matching ErrTooLargeForZIP if the export would need
+// ZIP64 or has a path longer than 65,535 bytes. The folder is filled under
 // a temporary name
 // next to path and renamed at the end; ZIP and SQLite Archive files are
 // created only if path does not exist. On failure nothing is left at path,
@@ -248,7 +257,7 @@ func (c *Container) Export(ctx context.Context, path string, format Archive, fro
 		if t, err := c.inTrash(ctx, folder.ID); err != nil || t {
 			return or(err, fail(CodeInTrash, "node %s is in the trash", folder.ID))
 		}
-		items, err := c.exportItems(ctx, folder.ID, "")
+		items, err := c.exportItems(ctx, folder.ID)
 		if err != nil {
 			return err
 		}
@@ -282,18 +291,51 @@ func (c *Container) Export(ctx context.Context, path string, format Archive, fro
 }
 
 // exportItems returns what Export writes of folder, a folder before what is
-// inside it, in the order of Children.
-func (c *Container) exportItems(ctx context.Context, folder ID, prefix string) ([]exportItem, error) {
+// inside it, in the order of Children. It walks with a stack of its own, not
+// by recursion. A node more than maxDepth levels below the root, which only a
+// damaged file can hold, is ErrCorrupt: that bounds every path, so a tree of
+// any depth costs neither the stack nor memory that grows with the square of
+// its depth.
+func (c *Container) exportItems(ctx context.Context, folder ID) ([]exportItem, error) {
+	top, err := c.depth(ctx, folder)
+	if err != nil {
+		return nil, err
+	}
+	if top > maxDepth {
+		return nil, fail(CodeCorrupt, "node %s is more than %d levels deep", folder, maxDepth)
+	}
 	children, err := c.sortedChildren(ctx, folder, " AND deleted_at IS NULL")
 	if err != nil {
 		return nil, err
 	}
+	if len(children) > 0 && top+1 > maxDepth {
+		return nil, fail(CodeCorrupt, "node %s is more than %d levels deep", children[0].ID, maxDepth)
+	}
+	// per folder on the way down: its path and the children still to go; the
+	// children of the last folder are len(stack) levels below folder
+	type level struct {
+		prefix   string
+		children []Node
+	}
+	stack := []level{{"", children}}
 	var items []exportItem
-	for _, n := range children {
+	for len(stack) > 0 {
+		last := &stack[len(stack)-1]
+		if len(last.children) == 0 {
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		n := last.children[0]
+		last.children = last.children[1:]
 		if n.NameSealed && c.key == nil {
 			return nil, fail(CodeLocked, "a name is sealed")
 		}
-		item := exportItem{id: n.ID, path: prefix + n.Name, modified: n.UpdatedAt}
+		// names are checked when they are read; this keeps an export inside
+		// its target even if one slipped through
+		if !ValidName(n.Name) {
+			return nil, fail(CodeCorrupt, "node %s has an invalid name", n.ID)
+		}
+		item := exportItem{id: n.ID, path: last.prefix + n.Name, modified: n.UpdatedAt}
 		if n.Head != nil {
 			v, err := c.version(ctx, *n.Head)
 			if err != nil {
@@ -306,14 +348,31 @@ func (c *Container) exportItems(ctx context.Context, folder ID, prefix string) (
 		}
 		items = append(items, item)
 		if !n.IsFile() {
-			below, err := c.exportItems(ctx, n.ID, prefix+n.Name+"/")
+			below, err := c.sortedChildren(ctx, n.ID, " AND deleted_at IS NULL")
 			if err != nil {
 				return nil, err
 			}
-			items = append(items, below...)
+			// n is top+len(stack) levels below the root
+			if len(below) > 0 && top+len(stack)+1 > maxDepth {
+				return nil, fail(CodeCorrupt, "node %s is more than %d levels deep", below[0].ID, maxDepth)
+			}
+			stack = append(stack, level{item.path + "/", below})
 		}
 	}
 	return items, nil
+}
+
+// simpleLower maps every code point of s to its simple lowercase mapping
+// (UnicodeData.txt field 13): no final sigma, no mapping to several code
+// points, U+0130 to U+0069. Folder export compares names with it; Go's
+// Unicode tables may be older than the newest standard.
+func simpleLower(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
 }
 
 var (
@@ -335,7 +394,7 @@ func exportFolder(path string, items []exportItem) (err error) {
 				Err: fmt.Errorf("%w: the name of node %s", ErrUnportableName, item.id)}
 		}
 		// the parent's path is checked already, so a clash is between siblings
-		lower := strings.ToLower(item.path)
+		lower := simpleLower(item.path)
 		if seen[lower] {
 			return &fs.PathError{Op: "export", Path: path,
 				Err: fmt.Errorf("%w: the name of node %s differs from another only in case", ErrUnportableName, item.id)}
@@ -354,7 +413,11 @@ func exportFolder(path string, items []exportItem) (err error) {
 		return err
 	}
 	for _, item := range items {
-		target := filepath.Join(out, filepath.FromSlash(item.path))
+		local := filepath.FromSlash(item.path)
+		if !filepath.IsLocal(local) {
+			return fail(CodeCorrupt, "node %s has an invalid name", item.id)
+		}
+		target := filepath.Join(out, local)
 		// a file system that folds case or normalises names otherwise
 		if _, err := os.Lstat(target); err == nil {
 			return &fs.PathError{Op: "export", Path: path,
@@ -392,7 +455,7 @@ func writeNewFile(target string, item exportItem) error {
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	return os.Chtimes(target, time.Time{}, item.modified)
+	return setModTime(target, item.modified)
 }
 
 // exportZIP writes a new ZIP file; on failure it removes it. It fails with
@@ -406,6 +469,10 @@ func exportZIP(path string, items []exportItem) (err error) {
 	for _, item := range items {
 		if item.size >= zipMaxSize {
 			return fmt.Errorf("%w: node %s has %d bytes", ErrTooLargeForZIP, item.id, item.size)
+		}
+		// a name field has 16 bits; a folder's name ends with "/"
+		if name := len(item.path); name > zipMaxNameBytes || item.content == nil && name+1 > zipMaxNameBytes {
+			return fmt.Errorf("%w: the path of node %s is longer than %d bytes", ErrTooLargeForZIP, item.id, zipMaxNameBytes)
 		}
 		directory += 46 + int64(len(item.path)) + 1 + int64(len(timestampExtra(item.modified)))
 	}
@@ -464,6 +531,9 @@ func addZIPEntry(w *zip.Writer, item exportItem) error {
 	// timestamp with the Unix time, as CreateHeader writes them
 	h := &zip.FileHeader{Name: item.path, Method: zip.Store, Extra: timestampExtra(item.modified)}
 	h.ModifiedDate, h.ModifiedTime = dosTime(item.modified)
+	if !isASCII(item.path) {
+		h.Flags |= zipUTF8Flag
+	}
 	var data []byte
 	if item.content == nil {
 		h.Name += "/"
@@ -503,12 +573,25 @@ func addZIPEntry(w *zip.Writer, item exportItem) error {
 	return err
 }
 
-// dosTime returns the MS-DOS date and time of t in UTC; MS-DOS cannot hold
-// times before 1980.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// dosTime returns the MS-DOS date and time of t in UTC. MS-DOS holds the
+// years 1980 to 2107 only, so earlier times are its first moment and later
+// ones its last.
 func dosTime(t time.Time) (date, clock uint16) {
 	u := t.UTC()
 	if u.Year() < 1980 {
 		return 1<<5 | 1, 0
+	}
+	if u.Year() > 2107 {
+		return 127<<9 | 12<<5 | 31, 23<<11 | 59<<5 | 29
 	}
 	return uint16((u.Year()-1980)<<9 | int(u.Month())<<5 | u.Day()),
 		uint16(u.Hour()<<11 | u.Minute()<<5 | u.Second()/2)
@@ -612,7 +695,9 @@ func WithMediaTypeOf(f func(path string) string) ImportOption {
 
 // Import imports a folder of the file system, a ZIP file or an SQLite Archive
 // into the folder into (RootID for the root), in one transaction: all of it or
-// nothing. Folders that exist already are reused; a file whose name is taken
+// nothing. The target is checked first (ErrNotFound, ErrNotAFolder), then
+// what the archive declares of its entries, then the entries are imported in
+// order. Folders that exist already are reused; a file whose name is taken
 // fails with ErrNameTaken, a name that breaks the rules (README 2.2) with
 // ErrInvalidName. Every file gets one version with its content. Symbolic links
 // are skipped. It returns the number of files.
@@ -629,11 +714,12 @@ func (c *Container) Import(ctx context.Context, path string, format Archive, int
 	}
 	var items []importItem
 	closeSource := func() error { return nil }
+	checkSource := func() error { return nil }
 	switch format {
 	case ArchiveFolder:
 		items, err = folderSource(path)
 	case ArchiveZIP:
-		items, closeSource, err = zipSource(path)
+		items, closeSource, checkSource, err = zipSource(path)
 	case ArchiveSQLar:
 		items, closeSource, err = sqlarSource(ctx, path)
 	default:
@@ -663,6 +749,10 @@ func (c *Container) Import(ctx context.Context, path string, format Archive, int
 		}
 		if top.IsFile() {
 			return fail(CodeNotAFolder, "node %s is a file", top.ID)
+		}
+		// damage the directory declares, before anything is written
+		if err := checkSource(); err != nil {
+			return err
 		}
 		folders := map[string]ID{"": top.ID}
 		var folderAt func(parts []string) (ID, error)
@@ -785,10 +875,13 @@ func eachPiece(item importItem, size int, f func([]byte) error) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, r.Close()) }()
-	buf := make([]byte, min(int64(size), item.size+1))
-	if len(buf) == 0 {
-		buf = make([]byte, 1)
+	// one byte more than declared shows content that is too long; the size
+	// is untrusted and may be near the largest int64
+	length := int64(size)
+	if item.size < length {
+		length = max(item.size, 0) + 1
 	}
+	buf := make([]byte, length)
 	var total int64
 	for eof := false; !eof; {
 		var n int
@@ -877,8 +970,10 @@ func folderSource(root string) ([]importItem, error) {
 // A field at its maximum means "see ZIP64".
 const (
 	zipMaxEntries = 0xffff
-	zipMaxSize    = 0xffffffff
-	zipUTF8Flag   = 0x800
+	// the longest name: its length has 16 bits
+	zipMaxNameBytes = 0xffff
+	zipMaxSize      = 0xffffffff
+	zipUTF8Flag     = 0x800
 )
 
 // usesZIP64 reports whether an entry needs ZIP64: a size field at its maximum
@@ -914,19 +1009,19 @@ func (d damaged) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// zipSource returns the entries of a ZIP file. Content is checked against its
-// size and CRC-32 while it is read.
 // checkZIPLayout allows one layout only, as Dart's reader does, so that every
 // reader sees the same entries: the end record (the last one in the file) has
 // a comment that reaches the end of the file, the directory ends where the end
 // record starts, and the first entry starts the file. archive/zip would
 // otherwise shift every offset when data is put in front of the archive.
-func checkZIPLayout(file io.ReaderAt, size int64) error {
-	damaged := func(what string) error { return fmt.Errorf("%w: %s", ErrDamagedArchive, what) }
+func checkZIPLayout(file io.ReaderAt, size int64) (directory int64, records []zipRecord, err error) {
+	damaged := func(what string) (int64, []zipRecord, error) {
+		return 0, nil, fmt.Errorf("%w: %s", ErrDamagedArchive, what)
+	}
 	tailLength := min(size, 22+0xffff)
 	tail := make([]byte, tailLength)
 	if _, err := file.ReadAt(tail, size-tailLength); err != nil && err != io.EOF {
-		return err
+		return 0, nil, err
 	}
 	end := -1
 	for i := len(tail) - 22; i >= 0; i-- {
@@ -957,59 +1052,129 @@ func checkZIPLayout(file io.ReaderAt, size int64) error {
 		if at+46 > len(dir) || binary.LittleEndian.Uint32(dir[at:]) != 0x02014b50 {
 			return damaged("damaged ZIP directory")
 		}
-		first = min(first, int64(binary.LittleEndian.Uint32(dir[at+42:])))
-		at += 46 + int(binary.LittleEndian.Uint16(dir[at+28:])) + int(binary.LittleEndian.Uint16(dir[at+30:])) +
+		nameLength := int(binary.LittleEndian.Uint16(dir[at+28:]))
+		next := at + 46 + nameLength + int(binary.LittleEndian.Uint16(dir[at+30:])) +
 			int(binary.LittleEndian.Uint16(dir[at+32:]))
-	}
-	if at > len(dir) {
-		return damaged("damaged ZIP directory")
+		if next > len(dir) {
+			return damaged("damaged ZIP directory")
+		}
+		r := zipRecord{
+			method:     binary.LittleEndian.Uint16(dir[at+10:]),
+			crc:        binary.LittleEndian.Uint32(dir[at+16:]),
+			compressed: int64(binary.LittleEndian.Uint32(dir[at+20:])),
+			size:       int64(binary.LittleEndian.Uint32(dir[at+24:])),
+			offset:     int64(binary.LittleEndian.Uint32(dir[at+42:])),
+		}
+		r.isDir = nameLength > 0 && dir[at+46+nameLength-1] == '/'
+		first = min(first, r.offset)
+		records = append(records, r)
+		at = next
 	}
 	if count > 0 && first != 0 {
 		return damaged("the ZIP file has data before its first entry")
 	}
+	return dirStart, records, nil
+}
+
+// zipRecord is what a central directory record declares of an entry.
+type zipRecord struct {
+	isDir                    bool
+	method                   uint16
+	crc                      uint32
+	compressed, size, offset int64
+}
+
+// checkZIPEntries checks what the directory declares of each entry, before an
+// import writes anything and after it checked its target: a stored entry as
+// long as its content, data inside the file and before the directory, a
+// CRC-32 of 0 only for empty content (no other CRC-32 is 0 so rarely), a
+// local header where the directory says, and no entry (its local header and
+// data) reaching into the next one, also not two entries with one local
+// header. Every error matches ErrDamagedArchive.
+func checkZIPEntries(file io.ReaderAt, directory int64, records []zipRecord) error {
+	damaged := func(what string) error { return fmt.Errorf("%w: %s", ErrDamagedArchive, what) }
+	for _, r := range records {
+		if r.isDir {
+			continue
+		}
+		if r.method == zip.Store && r.compressed != r.size {
+			return damaged("a stored ZIP entry is not as long as its content")
+		}
+		if r.offset+30+r.compressed > directory {
+			return damaged("a ZIP entry is out of range")
+		}
+		if r.crc == 0 && r.size > 0 {
+			return damaged("a ZIP entry has no CRC-32")
+		}
+	}
+	order := slices.Clone(records)
+	slices.SortStableFunc(order, func(a, b zipRecord) int { return cmp.Compare(a.offset, b.offset) })
+	for k, r := range order {
+		next := directory
+		if k+1 < len(order) {
+			next = order[k+1].offset
+		}
+		var header [30]byte
+		if _, err := file.ReadAt(header[:], r.offset); err != nil || binary.LittleEndian.Uint32(header[:]) != 0x04034b50 {
+			return damaged("the local header of a ZIP entry was not found")
+		}
+		end := r.offset + 30 + int64(binary.LittleEndian.Uint16(header[26:])) +
+			int64(binary.LittleEndian.Uint16(header[28:]))
+		if !r.isDir {
+			end += r.compressed
+		}
+		if end > next {
+			return damaged("a ZIP entry overlaps another")
+		}
+	}
 	return nil
 }
 
-func zipSource(path string) ([]importItem, func() error, error) {
+// zipSource returns the entries of a ZIP file and the check of what its
+// directory declares (checkZIPEntries), which Import runs after it checked
+// its target. Content is checked against its size and CRC-32 while it is
+// read.
+func zipSource(path string) ([]importItem, func() error, func() error, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	if err := checkZIPLayout(file, info.Size()); err != nil {
+	directory, records, err := checkZIPLayout(file, info.Size())
+	if err != nil {
 		file.Close()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	at := &readRecorder{ReaderAt: file}
 	r, err := zip.NewReader(at, info.Size())
 	// names like "../x" are refused when they are created, as INVALID_NAME
 	if err != nil && !(errors.Is(err, zip.ErrInsecurePath) && r != nil) {
 		file.Close()
-		return nil, nil, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
+		return nil, nil, nil, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
 	}
 	if len(r.File) > zipMaxEntries {
 		file.Close()
-		return nil, nil, fmt.Errorf("%w: ZIP64 is not supported", ErrDamagedArchive)
+		return nil, nil, nil, fmt.Errorf("%w: ZIP64 is not supported", ErrDamagedArchive)
 	}
 	var items []importItem
 	for _, f := range r.File {
 		if f.Flags&1 != 0 {
 			file.Close()
-			return nil, nil, fmt.Errorf("%w: encrypted ZIP entries are not supported", ErrDamagedArchive)
+			return nil, nil, nil, fmt.Errorf("%w: encrypted ZIP entries are not supported", ErrDamagedArchive)
 		}
 		if usesZIP64(f) {
 			file.Close()
-			return nil, nil, fmt.Errorf("%w: ZIP64 is not supported", ErrDamagedArchive)
+			return nil, nil, nil, fmt.Errorf("%w: ZIP64 is not supported", ErrDamagedArchive)
 		}
 		name := f.Name
 		if !utf8.ValidString(name) {
 			if f.Flags&zipUTF8Flag != 0 {
 				file.Close()
-				return nil, nil, fmt.Errorf("%w: a ZIP entry name is not valid UTF-8 despite its flag", ErrDamagedArchive)
+				return nil, nil, nil, fmt.Errorf("%w: a ZIP entry name is not valid UTF-8 despite its flag", ErrDamagedArchive)
 			}
 			// without the flag: UTF-8 if it is valid (many tools omit the
 			// flag), else Latin-1
@@ -1026,26 +1191,69 @@ func zipSource(path string) ([]importItem, func() error, error) {
 		// what the entry declares is checked before anything is read
 		if f.Method != zip.Store && f.Method != zip.Deflate {
 			file.Close()
-			return nil, nil, fmt.Errorf("%w: ZIP compression method %d is not supported", ErrDamagedArchive, f.Method)
+			return nil, nil, nil, fmt.Errorf("%w: ZIP compression method %d is not supported", ErrDamagedArchive, f.Method)
 		}
 		if f.UncompressedSize64 > 1<<62 {
 			file.Close()
-			return nil, nil, fmt.Errorf("%w: the ZIP entry %q is too large", ErrDamagedArchive, name)
+			return nil, nil, nil, fmt.Errorf("%w: the ZIP entry %q is too large", ErrDamagedArchive, name)
 		}
 		items = append(items, importItem{path: name, size: int64(f.UncompressedSize64),
-			open: func() (io.ReadCloser, error) {
-				if err := checkLocalHeader(at, f); err != nil {
-					return nil, err
-				}
-				rc, err := f.Open()
-				if err != nil {
-					return nil, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
-				}
-				return damaged{rc}, nil
-			}})
+			open: func() (io.ReadCloser, error) { return openZIPEntry(at, f, directory) }})
 	}
-	return items, file.Close, nil
+	return items, file.Close, func() error { return checkZIPEntries(file, directory, records) }, nil
 }
+
+// openZIPEntry reads an entry's content as its central directory record
+// declares it: its compressed size, size and CRC-32, also with the
+// data-descriptor flag (whose descriptor is not read) and a CRC-32 of 0. The
+// data must end before the directory.
+func openZIPEntry(at *readRecorder, f *zip.File, directory int64) (io.ReadCloser, error) {
+	data, err := checkLocalHeader(at, f)
+	if err != nil {
+		return nil, err
+	}
+	if int64(f.CompressedSize64) > directory-data {
+		return nil, fmt.Errorf("%w: the ZIP entry %q is out of range", ErrDamagedArchive, f.Name)
+	}
+	raw, err := f.OpenRaw()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
+	}
+	inner := io.NopCloser(raw)
+	if f.Method == zip.Deflate {
+		inner = flate.NewReader(raw)
+	}
+	return &checkedEntry{inner: inner, size: f.UncompressedSize64, crc: f.CRC32, sum: crc32.NewIEEE()}, nil
+}
+
+// checkedEntry checks content against its declared size and CRC-32 while it
+// is read; every error matches ErrDamagedArchive.
+type checkedEntry struct {
+	inner      io.ReadCloser
+	size, read uint64
+	crc        uint32
+	sum        gohash.Hash32
+}
+
+func (e *checkedEntry) Read(p []byte) (int, error) {
+	n, err := e.inner.Read(p)
+	e.read += uint64(n)
+	e.sum.Write(p[:n])
+	switch {
+	case e.read > e.size:
+		return n, fmt.Errorf("%w: a ZIP entry is longer than it declares", ErrDamagedArchive)
+	case errors.Is(err, io.EOF):
+		if e.read != e.size || e.sum.Sum32() != e.crc {
+			return n, fmt.Errorf("%w: a ZIP entry is damaged", ErrDamagedArchive)
+		}
+		return n, io.EOF
+	case err != nil:
+		return n, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
+	}
+	return n, nil
+}
+
+func (e *checkedEntry) Close() error { return e.inner.Close() }
 
 // readRecorder remembers the offset of the last read.
 type readRecorder struct {
@@ -1063,32 +1271,33 @@ func (r *readRecorder) ReadAt(p []byte, off int64) (int, error) {
 // it. archive/zip does not export where the local header is, but DataOffset
 // reads it there, in its last read. Import opens one entry at a time, so no
 // other read comes in between.
-func checkLocalHeader(at *readRecorder, f *zip.File) error {
+func checkLocalHeader(at *readRecorder, f *zip.File) (data int64, err error) {
+	missing := fmt.Errorf("%w: the local header of a ZIP entry was not found", ErrDamagedArchive)
 	at.last = -1
-	data, err := f.DataOffset()
+	data, err = f.DataOffset()
 	header := at.last
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrDamagedArchive, err)
+		return 0, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
 	}
 	var fixed [30]byte
 	if header < 0 {
-		return fmt.Errorf("%w: the local header of a ZIP entry was not found", ErrDamagedArchive)
+		return 0, missing
 	}
 	if _, err := at.ReaderAt.ReadAt(fixed[:], header); err != nil {
-		return fmt.Errorf("%w: %w", ErrDamagedArchive, err)
+		return 0, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
 	}
 	nameLength, extraLength := int64(binary.LittleEndian.Uint16(fixed[26:])), int64(binary.LittleEndian.Uint16(fixed[28:]))
 	if binary.LittleEndian.Uint32(fixed[:]) != 0x04034b50 || header+30+nameLength+extraLength != data {
-		return fmt.Errorf("%w: the local header of a ZIP entry was not found", ErrDamagedArchive)
+		return 0, missing
 	}
 	extra := make([]byte, extraLength)
 	if _, err := at.ReaderAt.ReadAt(extra, header+30+nameLength); err != nil {
-		return fmt.Errorf("%w: %w", ErrDamagedArchive, err)
+		return 0, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
 	}
 	if hasZIP64Extra(extra) {
-		return fmt.Errorf("%w: ZIP64 is not supported", ErrDamagedArchive)
+		return 0, fmt.Errorf("%w: ZIP64 is not supported", ErrDamagedArchive)
 	}
-	return nil
+	return data, nil
 }
 
 // sqlarSource returns the directories and regular files of an SQLite Archive,
@@ -1098,10 +1307,12 @@ func sqlarSource(ctx context.Context, path string) (items []importItem, closer f
 	if _, err := os.Stat(path); err != nil {
 		return nil, nil, err
 	}
-	db, conn, err := openSQLite(ctx, path, "ro")
+	db, raw, err := openSQLite(ctx, path, "ro")
 	if err != nil {
 		return nil, nil, err
 	}
+	// each file's content is one query: prepare it once
+	conn := newDBConn(raw)
 	closeArchive := func() error { return errors.Join(conn.Close(), db.Close()) }
 	defer func() {
 		if err != nil {
@@ -1119,18 +1330,26 @@ func sqlarSource(ctx context.Context, path string) (items []importItem, closer f
 		Scan(&kind); err != nil || kind != "table" {
 		return nil, nil, fmt.Errorf("%w: not an SQLite Archive: no table sqlar", ErrDamagedArchive)
 	}
-	rows, err := conn.QueryContext(ctx, "SELECT name, mode, mtime, sz, typeof(data) FROM sqlar ORDER BY name")
+	rowid, err := sqlarRowid(ctx, raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	key := rowid
+	if key == "" {
+		key = "NULL"
+	}
+	rows, err := conn.QueryContext(ctx, "SELECT name, mode, mtime, sz, typeof(data), "+key+" FROM sqlar ORDER BY name")
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var name, mode, mtime, size any
+		var name, mode, mtime, size, row any
 		var dataType string
-		if err := rows.Scan(&name, &mode, &mtime, &size, &dataType); err != nil {
+		if err := rows.Scan(&name, &mode, &mtime, &size, &dataType, &row); err != nil {
 			return nil, nil, err
 		}
-		item, ok, err := sqlarItem(ctx, conn, name, mode, mtime, size, dataType)
+		item, ok, err := sqlarItem(ctx, conn, name, mode, mtime, size, dataType, sqlarRow(rowid, row))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1144,9 +1363,101 @@ func sqlarSource(ctx context.Context, path string) (items []importItem, closer f
 	return items, closeArchive, nil
 }
 
+// sqlarRowid returns a name of the rowid of sqlar that no column of it takes,
+// or "" for a table without rowid or with columns of all three names.
+func sqlarRowid(ctx context.Context, conn *sql.Conn) (string, error) {
+	var withoutRowid bool
+	err := conn.QueryRowContext(ctx,
+		"SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = 'sqlar' COLLATE NOCASE").Scan(&withoutRowid)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if withoutRowid {
+		return "", nil
+	}
+	rows, err := conn.QueryContext(ctx, "SELECT name FROM pragma_table_xinfo('sqlar')")
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	taken := map[string]bool{}
+	for rows.Next() {
+		var name any
+		if err := rows.Scan(&name); err != nil {
+			return "", err
+		}
+		if s, ok := name.(string); ok {
+			taken[strings.ToLower(s)] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	for _, alias := range []string{"rowid", "_rowid_", "oid"} {
+		if !taken[alias] {
+			return alias, nil
+		}
+	}
+	return "", nil
+}
+
+// sqlarKey is how an item's row of sqlar is found again: by the rowid the
+// listing read (column is its name), so that a crafted name column that
+// compares without case (COLLATE NOCASE) cannot give one entry another's data;
+// or, with column "", by the exact bytes of its name, in a table without rowid.
+type sqlarKey struct {
+	column string
+	rowid  int64
+}
+
+// sqlarRow is the key of a row whose rowid column (if any) held value.
+func sqlarRow(column string, value any) sqlarKey {
+	if k, ok := value.(int64); ok && column != "" {
+		return sqlarKey{column: column, rowid: k}
+	}
+	return sqlarKey{}
+}
+
+// sqlarData reads the stored data of one row of sqlar: by rowid, or by the
+// exact name, where two rows with that name are a damaged archive.
+func sqlarData(ctx context.Context, conn *dbConn, name string, key sqlarKey) (any, error) {
+	if key.column != "" {
+		var data any
+		err := conn.QueryRowContext(ctx, "SELECT data FROM sqlar WHERE "+key.column+" = ?", key.rowid).Scan(&data)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
+		}
+		return data, nil
+	}
+	// the exact bytes, whatever collation the column has
+	rows, err := conn.QueryContext(ctx, "SELECT data FROM sqlar WHERE name = ? COLLATE BINARY", name)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
+	}
+	defer rows.Close()
+	var data any
+	found := 0
+	for rows.Next() {
+		if found++; found > 1 {
+			return nil, fmt.Errorf("%w: two archive entries are named %q", ErrDamagedArchive, name)
+		}
+		if err := rows.Scan(&data); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
+	}
+	if found == 0 {
+		return nil, fmt.Errorf("%w: the archive entry %q is not a BLOB", ErrDamagedArchive, name)
+	}
+	return data, nil
+}
+
 // sqlarItem is one row of sqlar as an item, not ok for a link; an error for a
 // value of the wrong type.
-func sqlarItem(ctx context.Context, conn *sql.Conn, rawName, rawMode, rawMtime, rawSize any, dataType string) (importItem, bool, error) {
+func sqlarItem(ctx context.Context, conn *dbConn, rawName, rawMode, rawMtime, rawSize any, dataType string,
+	key sqlarKey) (importItem, bool, error) {
 	name, okName := rawName.(string)
 	mode, okMode := rawMode.(int64)
 	mtime, okMtime := rawMtime.(int64)
@@ -1169,9 +1480,9 @@ func sqlarItem(ctx context.Context, conn *sql.Conn, rawName, rawMode, rawMtime, 
 		return importItem{}, false, nil
 	}
 	return importItem{path: name, size: size, open: func() (io.ReadCloser, error) {
-		var data any
-		if err := conn.QueryRowContext(ctx, "SELECT data FROM sqlar WHERE name = ?", name).Scan(&data); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrDamagedArchive, err)
+		data, err := sqlarData(ctx, conn, name, key)
+		if err != nil {
+			return nil, err
 		}
 		stored, ok := data.([]byte)
 		if !ok && data != nil {

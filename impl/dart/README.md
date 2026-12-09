@@ -42,6 +42,12 @@ void main() {
   (`Sodium`), loaded the first time they are needed: install it with the
   system's package manager (`brew install libsodium`, `apt install
   libsodium23`) or bundle it with the app and load it with `Sodium.open`.
+- SHA-256 and HMAC-SHA-256 (content hashes, sealed hashes, HKDF) come from
+  libsodium too when it can be loaded, about twice as fast as pure Dart;
+  without libsodium they fall back to `package:crypto`, so plain content needs
+  no native library besides SQLite.
+- Each container keeps its prepared statements (one per SQL text) until
+  `close`; call `close` also when the container does not own the database.
 - Failed operations change nothing. A broken rule of the format throws
   `AmqhoraException`; its `AmqhoraErrorCode` has a `value` such as
   `NAME_TAKEN` that is the same in every implementation. Errors of SQLite

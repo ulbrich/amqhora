@@ -36,7 +36,7 @@ void main() {
     /// A ZIP with one entry of [size] zero bytes whose declared size is [declared].
     String bomb(String name, int size, {required int declared}) {
       final path = at(name);
-      (ZipWriter(path)..add(ZipEntry('zeros', DateTime.utc(2024), Uint8List(size)))).close();
+      (ZipWriter(path)..add(ZipEntry('zeros', 1704067200000, Uint8List(size)))).close();
       final data = File(path).readAsBytesSync();
       final view = ByteData.sublistView(data);
       for (var i = 0; i + 4 <= data.length; i++) {
@@ -74,22 +74,24 @@ void main() {
 
     test('a ZIP entry whose data lies outside the file is refused before reading', () {
       final path = at('lie.zip');
-      (ZipWriter(path)..add(ZipEntry('a', DateTime.utc(2024), bytes('hello hello hello')))).close();
+      (ZipWriter(path)..add(ZipEntry('a', 1704067200000, bytes('hello hello hello')))).close();
       final data = File(path).readAsBytesSync();
       final view = ByteData.sublistView(data);
       for (var i = 0; i + 4 <= data.length; i++) {
         if (view.getUint32(i, Endian.little) == 0x02014b50) view.setUint32(i + 20, 0xf0000000, Endian.little);
       }
       File(path).writeAsBytesSync(data);
-      expect(() => ZipReader(path), throwsFormatException);
+      final zip = ZipReader(path);
+      addTearDown(zip.close);
+      expect(zip.check, throwsFormatException);
     });
 
     test('names without the UTF-8 flag are UTF-8 if valid, else Latin-1', () {
       // a ZIP with the names 'café.txt' (UTF-8) and a lone 0xe9 (Latin-1 é),
       // the flag cleared
       (ZipWriter(at('names.zip'))
-            ..add(ZipEntry('café.txt', DateTime.utc(2024), bytes('x')))
-            ..add(ZipEntry('Q', DateTime.utc(2024), bytes('y'))))
+            ..add(ZipEntry('café.txt', 1704067200000, bytes('x')))
+            ..add(ZipEntry('Q', 1704067200000, bytes('y'))))
           .close();
       final raw = File(at('names.zip')).readAsBytesSync();
       final data = ByteData.sublistView(raw);
@@ -114,7 +116,7 @@ void main() {
     test('a ZIP with data in front or a second end record is damaged', () {
       final c = create('layout.amqhora');
       addTearDown(c.close);
-      (ZipWriter(at('ok.zip'))..add(ZipEntry('a.txt', DateTime.utc(2024), bytes('x')))).close();
+      (ZipWriter(at('ok.zip'))..add(ZipEntry('a.txt', 1704067200000, bytes('x')))).close();
       final good = File(at('ok.zip')).readAsBytesSync();
       File(at('front.zip')).writeAsBytesSync([...List.filled(100, 0), ...good]);
       expect(() => c.importFrom(at('front.zip'), format: AmqhoraArchive.zip), throwsFormatException);
@@ -129,7 +131,7 @@ void main() {
       final c = create('c.amqhora', chunkSize: 1 << 16);
       addTearDown(c.close);
       final content = Uint8List.fromList(List.generate(300000, (i) => (i * 31) % 251));
-      (ZipWriter(at('big.zip'))..add(ZipEntry('d/big.bin', DateTime.utc(2024), content))).close();
+      (ZipWriter(at('big.zip'))..add(ZipEntry('d/big.bin', 1704067200000, content))).close();
       expect(c.importFrom(at('big.zip'), format: AmqhoraArchive.zip), 1);
       expect(c.read(c.nodeAt('d/big.bin')!.id), content);
       _writeFolder(at('src'), {'x/y.txt': 'from a folder'});
@@ -183,9 +185,115 @@ void main() {
       }
       expect(c.children(NodeId.root), isEmpty);
     });
+
+    // Each entry gets its own row's data, found by rowid, or by the exact name
+    // in a table without rowid. A column named rowid does not get in the way.
+    test('an sqlar whose names compare without case gives each entry its own data', () {
+      for (final (k, table) in [
+        'CREATE TABLE sqlar(name TEXT COLLATE NOCASE, mode INT, mtime INT, sz INT, data BLOB)',
+        'CREATE TABLE sqlar(name TEXT COLLATE NOCASE, mode INT, mtime INT, sz INT, data BLOB, rowid INT, oid INT)',
+        'CREATE TABLE sqlar(name TEXT COLLATE NOCASE, mode INT, mtime INT, sz INT, data BLOB, '
+            'rowid INT, oid INT, _rowid_ INT)',
+        'CREATE TABLE sqlar(name TEXT COLLATE NOCASE, mode INT, mtime INT, sz INT, data BLOB, '
+            'k INTEGER PRIMARY KEY) WITHOUT ROWID',
+      ].indexed) {
+        final c = create('c$k.amqhora');
+        addTearDown(c.close);
+        final db = sqlite3.open(at('nocase$k.sqlar'))..execute(table);
+        final without = table.contains('WITHOUT ROWID');
+        for (final (n, (name, data)) in [('a.txt', 'lower'), ('A.TXT', 'UPPER'), ('A.txt', 'mixed')].indexed) {
+          db.execute(
+            'INSERT INTO sqlar (name, mode, mtime, sz, data${without ? ', k' : ''}) '
+            'VALUES (?, 33188, 0, 5, ?${without ? ', ?' : ''})',
+            [name, bytes(data), if (without) n],
+          );
+        }
+        // columns named like the rowid hold what would mislead
+        try {
+          db.execute('UPDATE sqlar SET rowid = 1, oid = 1');
+        } on SqliteException {
+          // no such columns
+        }
+        db.close();
+        expect(c.importFrom(at('nocase$k.sqlar'), format: AmqhoraArchive.sqlar), 3, reason: table);
+        for (final (name, data) in [('a.txt', 'lower'), ('A.TXT', 'UPPER'), ('A.txt', 'mixed')]) {
+          expect(utf8.decode(c.read(c.nodeAt(name)!.id)!), data, reason: '$table: $name');
+        }
+      }
+      // two rows with one name in a table without rowid: a damaged archive
+      final c = create('twice.amqhora');
+      addTearDown(c.close);
+      sqlite3.open(at('twice.sqlar'))
+        ..execute(
+          'CREATE TABLE sqlar(name TEXT, mode INT, mtime INT, sz INT, data BLOB, k INTEGER PRIMARY KEY) WITHOUT ROWID',
+        )
+        ..execute("INSERT INTO sqlar VALUES ('a', 33188, 0, 1, x'41', 1), ('a', 33188, 0, 1, x'42', 2)")
+        ..close();
+      expect(() => c.importFrom(at('twice.sqlar'), format: AmqhoraArchive.sqlar), throwsFormatException);
+      expect(c.children(NodeId.root), isEmpty);
+    });
+  });
+
+  // Decision D9 (G5): thousands of levels give NESTED_TOO_DEEP, not a stack
+  // overflow
+  test('a path of 10,000 levels in a ZIP file or an SQLite Archive is NESTED_TOO_DEEP', () {
+    final c = create('deep.amqhora');
+    addTearDown(c.close);
+    final path = List.filled(10000, 'd').join('/');
+    (ZipWriter(at('deep.zip'))..add(ZipEntry('$path/f', 1704067200000, bytes('x')))).close();
+    (ZipWriter(at('dirs.zip'))..add(ZipEntry('$path/', 1704067200000))).close();
+    sqlite3.open(at('deep.sqlar'))
+      ..execute('CREATE TABLE sqlar(name TEXT PRIMARY KEY, mode INT, mtime INT, sz INT, data BLOB)')
+      ..execute('INSERT INTO sqlar VALUES (?, 33188, 0, 1, ?)', ['$path/f', bytes('x')])
+      ..close();
+    for (final (name, format) in [
+      ('deep.zip', AmqhoraArchive.zip),
+      ('dirs.zip', AmqhoraArchive.zip),
+      ('deep.sqlar', AmqhoraArchive.sqlar),
+    ]) {
+      expect(() => c.importFrom(at(name), format: format), throwsAmqhora(AmqhoraErrorCode.nestedTooDeep), reason: name);
+      expect(c.children(NodeId.root), isEmpty, reason: name);
+    }
   });
 
   group('the data key and transactions', () {
+    /// A closed container with a password whose kdf_params get the member
+    /// "x" with the value of the SQL expression [member].
+    String kdfContainer(String member) {
+      create('k.amqhora')
+        ..addPassword('pw')
+        ..close();
+      sqlite3.open(at('k.amqhora'))
+        ..execute(
+          "UPDATE encryption_keys SET kdf_params = substr(kdf_params, 1, length(kdf_params) - 1) || ', \"x\": ' || "
+          "$member || '}' WHERE kdf = 'argon2id'",
+        )
+        ..close();
+      return at('k.amqhora');
+    }
+
+    // Decision F6: as deep as SQLite's json_valid accepts
+    test('an ignored member of kdf_params nested 1,000 levels deep does not keep the password from unlocking', () {
+      for (final (open, close) in [('[', ']'), ('{"a":', '}')]) {
+        final path = kdfContainer("'${open * 999}1${close * 999}'");
+        final c = AmqhoraContainer.open(sqlite3.open(path), ownsDatabase: true, argon2MemoryKiB: 8, argon2Passes: 1);
+        c.unlock('pw');
+        c.close();
+        File(path).deleteSync();
+      }
+    });
+
+    test('kdf_params that are not UTF-8 anywhere, also in an ignored member, are CORRUPT', () {
+      final c = AmqhoraContainer.open(
+        sqlite3.open(kdfContainer("CAST(x'22ff22' AS TEXT)")),
+        ownsDatabase: true,
+        argon2MemoryKiB: 8,
+        argon2Passes: 1,
+      );
+      addTearDown(c.close);
+      expect(() => c.unlock('pw'), throwsAmqhora(AmqhoraErrorCode.corrupt));
+    });
+
     test('replacing or creating the data key inside a caller transaction is refused', () {
       create('k.amqhora').close();
       final (kdb, k) = openWithDb('k.amqhora');
@@ -784,6 +892,38 @@ void main() {
   });
 
   group('sealing stored content checks it first', () {
+    // Decision F7: CORRUPT, and nothing written
+    test('a plain comment or author that is not UTF-8: sealing fails with CORRUPT and changes nothing', () {
+      for (final column in ['comment', 'created_by']) {
+        final c = create('t.amqhora');
+        c.addPassword('pw');
+        final f = c.createFile('f');
+        c.write(f, bytes('hello world'), mediaType: 'text/plain', comment: 'c', createdBy: 'a');
+        c.close();
+        final (db, d) = openWithDb('t.amqhora');
+        final trigger = db.select("SELECT sql FROM sqlite_schema WHERE name = 'versions_immutable'").single['sql'];
+        db
+          ..execute('DROP TRIGGER versions_immutable')
+          ..execute("UPDATE versions SET $column = CAST(x'61ff' AS TEXT)")
+          ..execute(trigger as String);
+        d.unlock('pw');
+        // as bytes: the damaged text does not read as a String
+        String snapshot() => [
+          for (final query in [
+            'SELECT hex(id), hex(name), hex(name_mac) FROM nodes ORDER BY id',
+            'SELECT hex(id), hex(blob_hash), hex(comment), hex(created_by) FROM versions ORDER BY id',
+            'SELECT hex(hash), quote(encryption) FROM blobs ORDER BY hash',
+          ])
+            db.select(query).map((r) => r.values.join('|')).join('\n'),
+        ].join('\n');
+        final before = snapshot();
+        expect(() => d.seal(NodeId.root), throwsAmqhora(AmqhoraErrorCode.corrupt), reason: column);
+        expect(snapshot(), before, reason: column);
+        d.close();
+        File(at('t.amqhora')).deleteSync();
+      }
+    });
+
     /// A container with a password and a file [name] of 11 bytes in 3 chunks.
     (Database, AmqhoraContainer, NodeId) withContent({required bool sealed}) {
       final c = create('c.amqhora');
@@ -939,6 +1079,131 @@ void main() {
     });
   });
 
+  group('merge: opaque values (decision G1) and damaged tombstones (G4)', () {
+    /// A closed container "base.amqhora" with a password, a file with a
+    /// version, returned as (file, version).
+    (NodeId, VersionId) base() {
+      final c = create('base.amqhora');
+      final f = c.createFile('f');
+      final v = c.write(f, bytes('abc'), mediaType: 'text/plain');
+      c.addPassword('pw');
+      c.close();
+      return (f, v);
+    }
+
+    /// [name] as a copy of the base, unlocked.
+    (Database, AmqhoraContainer) copy(String name) {
+      File(at('base.amqhora')).copySync(at(name));
+      final (db, c) = openWithDb(name);
+      c.unlock('pw');
+      return (db, c);
+    }
+
+    String raw(Database db, String query) =>
+        db.select('SELECT typeof(v) AS t, hex(v) AS h FROM ($query)').map((r) => '${r['t']} ${r['h']}').join(',');
+
+    // role, node property values, signer, key label and kdf_params need not
+    // be UTF-8: they arrive byte for byte, and stay so the other way round
+    test('values a merge only compares and copies arrive byte for byte', () {
+      const bad = "CAST(x'61ff' AS TEXT)";
+      final (f, v) = base();
+      final hexF = f.bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+      for (final (name, damage, query) in <(String, void Function(Database, AmqhoraContainer), String)>[
+        (
+          'role',
+          (db, _) => db.execute('UPDATE nodes SET role = $bad, changed_at = changed_at + 1000 WHERE id = ?', [f.bytes]),
+          "SELECT role AS v FROM nodes WHERE id = x'$hexF'",
+        ),
+        (
+          'node property value',
+          (db, _) => db.execute("INSERT INTO node_properties VALUES (?, 'k', $bad)", [f.bytes]),
+          'SELECT value AS v FROM node_properties',
+        ),
+        (
+          'signer',
+          (db, c) {
+            c.signVersion(f, v, AmqhoraSigningKey(Uint8List(32)), signer: 's');
+            db.execute('UPDATE signatures SET signer = $bad');
+          },
+          'SELECT signer AS v FROM signatures',
+        ),
+        (
+          'label',
+          (db, _) => db.execute('UPDATE encryption_keys SET label = $bad'),
+          'SELECT label AS v FROM encryption_keys',
+        ),
+        (
+          'kdf_params',
+          (db, c) {
+            c.addPassword('pw2', label: 'second');
+            db.execute(
+              "UPDATE encryption_keys SET kdf_params = substr(kdf_params, 1, length(kdf_params) - 1) || "
+              "', \"x\": \"' || $bad || '\"}' WHERE label = 'second'",
+            );
+          },
+          "SELECT kdf_params AS v FROM encryption_keys WHERE label = 'second'",
+        ),
+      ]) {
+        final (bdb, b) = copy('b.amqhora');
+        damage(bdb, b);
+        final want = raw(bdb, query);
+        final (adb, a) = copy('a.amqhora');
+        a.merge(b);
+        expect(raw(adb, query), want, reason: '$name: merged in');
+        final (_, r) = copy('r.amqhora');
+        b.merge(r);
+        expect(raw(bdb, query), want, reason: '$name: kept');
+        for (final c in [a, b, r]) {
+          c.close();
+        }
+        for (final n in ['a', 'b', 'r']) {
+          File(at('$n.amqhora')).deleteSync();
+        }
+      }
+    });
+
+    test('of two labels of one key row the larger by bytes wins, in both directions', () {
+      base();
+      for (final (x, y, want) in [
+        ("'a'", "'b'", 'text 62'),
+        ("'b'", "'ab'", 'text 62'),
+        ('NULL', "''", 'text '),
+        ("CAST(x'ff' AS TEXT)", "'z'", 'text FF'),
+      ]) {
+        for (final flip in [false, true]) {
+          final (adb, a) = copy('a.amqhora');
+          final (bdb, b) = copy('b.amqhora');
+          adb.execute('UPDATE encryption_keys SET label = ${flip ? y : x}');
+          bdb.execute('UPDATE encryption_keys SET label = ${flip ? x : y}');
+          a.merge(b);
+          expect(raw(adb, 'SELECT label AS v FROM encryption_keys'), want, reason: '$x $y flip $flip');
+          int changes() => adb.select('SELECT total_changes()').first.values.first as int;
+          final before = changes();
+          a.merge(b);
+          expect(changes(), before, reason: '$x $y flip $flip: merging again wrote');
+          a.close();
+          b.close();
+          File(at('a.amqhora')).deleteSync();
+          File(at('b.amqhora')).deleteSync();
+        }
+      }
+    });
+
+    test('a version tombstone whose node_id is not 16 bytes is CORRUPT in a merge, either way', () {
+      base();
+      final (adb, a) = copy('a.amqhora');
+      final (bdb, b) = copy('b.amqhora');
+      addTearDown(a.close);
+      addTearDown(b.close);
+      bdb.execute("INSERT INTO tombstones VALUES (x'0b000000000000000000000000000001', 'version', x'0102', '1')");
+      expect(() => a.merge(b), throwsAmqhora(AmqhoraErrorCode.corrupt));
+      expect(() => b.merge(a), throwsAmqhora(AmqhoraErrorCode.corrupt));
+      // the dump shows it as stored, as every implementation does
+      expect((b.dump()['tombstones'] as List).single['node'], '0102');
+      expect(adb.select('SELECT count(*) AS n FROM tombstones').single['n'], 0);
+    });
+  });
+
   test('merge: node property numbers compare exactly, beyond 2^53', () {
     final c = create('base.amqhora');
     final f = c.createFile('f');
@@ -986,7 +1251,7 @@ void main() {
       final path = at(file);
       final w = ZipWriter(path);
       for (final n in names) {
-        w.add(ZipEntry(n, DateTime.utc(2024), bytes(n)));
+        w.add(ZipEntry(n, 1704067200000, bytes(n)));
       }
       w.close();
       final data = File(path).readAsBytesSync();

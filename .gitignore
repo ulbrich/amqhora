@@ -5,6 +5,20 @@
 .dart_tool/
 build/
 
+# Rust
+impl/rust/target
+
+# Kotlin
+impl/kotlin/build
+impl/kotlin/.gradle
+impl/kotlin/.kotlin
+bench/kotlin/.gradle
+bench/kotlin/.kotlin
+
+# Benchmark programs
+bench/*/out
+bench/rust/target
+
 # Test containers
 *.amqhora-journal
 *.amqhora-wal

@@ -7,7 +7,8 @@
    "ciphertext":
    "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52ec0875924c1c7987947deafd8780acf49",
    "aad": "50515253c0c1c2c3c4c5c6c7"}],
- "license": "CC0-1.0",
+ "license":
+ "CC0-1.0, except the ed25519_verify cases whose source starts with \"Taming the many EdDSAs\": Apache-2.0, from github.com/novifinancial/ed25519-speccheck",
  "hmac_sha256":
  [{"source": "RFC 4231, 4.2, test case 1",
    "message": "4869205468657265",
@@ -27,6 +28,246 @@
    "ikm": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"}],
  "generated_by": "spec/Vectors.lean, Lean 4.36.0",
  "format": "amqhora-crypto/1",
+ "ed25519_verify":
+ [{"valid": false,
+   "source": "Taming the many EdDSAs, case 0",
+   "signature":
+   "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a0000000000000000000000000000000000000000000000000000000000000000",
+   "public_key":
+   "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+   "message":
+   "8c93255d71dcab10e8f379c26200f3c7bd5f09d9bc3068d3ef4edeb4853022b6",
+   "case": "S = 0, A and R of small order"},
+  {"valid": false,
+   "source": "Taming the many EdDSAs, case 1",
+   "signature":
+   "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43a5bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04",
+   "public_key":
+   "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+   "message":
+   "9bd9f44f4dcc75bd531b56b2cd280b0bb38fc1cd6d1230e14861d861de092e79",
+   "case": "A of small order, R of mixed order"},
+  {"valid": false,
+   "source": "Taming the many EdDSAs, case 2",
+   "signature":
+   "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa8c4bd45aecaca5b24fb97bc10ac27ac8751a7dfe1baff8b953ec9f5833ca260e",
+   "public_key":
+   "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
+   "message":
+   "aebf3f2601a0c8c5d39cc7d8911642f740b78168218da8471772b35f9d35b9ab",
+   "case": "A of mixed order, R of small order"},
+  {"valid": true,
+   "source": "Taming the many EdDSAs, case 3",
+   "signature":
+   "9046a64750444938de19f227bb80485e92b83fdb4b6506c160484c016cc1852f87909e14428a7a1d62e9f22f3d3ad7802db02eb2e688b6c52fcd6648a98bd009",
+   "public_key":
+   "cdb267ce40c5cd45306fa5d2f29731459387dbf9eb933b7bd5aed9a765b88d4d",
+   "message":
+   "9bd9f44f4dcc75bd531b56b2cd280b0bb38fc1cd6d1230e14861d861de092e79",
+   "case": "A and R of mixed order; the cofactorless equation holds"},
+  {"valid": false,
+   "source": "Taming the many EdDSAs, case 4",
+   "signature":
+   "160a1cb0dc9c0258cd0a7d23e94d8fa878bcb1925f2c64246b2dee1796bed5125ec6bc982a269b723e0668e540911a9a6a58921d6925e434ab10aa7940551a09",
+   "public_key":
+   "cdb267ce40c5cd45306fa5d2f29731459387dbf9eb933b7bd5aed9a765b88d4d",
+   "message":
+   "e47d62c63f830dc7a6851a0b1f33ae4bb2f507fb6cffec4011eaccd55b53f56c",
+   "case": "A and R of mixed order; only the cofactored equation holds"},
+  {"valid": false,
+   "source": "Taming the many EdDSAs, case 5",
+   "signature":
+   "21122a84e0b5fca4052f5b1235c80a537878b38f3142356b2c2384ebad4668b7e40bc836dac0f71076f9abe3a53f9c03c1ceeeddb658d0030494ace586687405",
+   "public_key":
+   "cdb267ce40c5cd45306fa5d2f29731459387dbf9eb933b7bd5aed9a765b88d4d",
+   "message":
+   "e47d62c63f830dc7a6851a0b1f33ae4bb2f507fb6cffec4011eaccd55b53f56c",
+   "case":
+   "A of mixed order, R of order L; the cofactored equation holds only without pre-reducing k"},
+  {"valid": false,
+   "source": "Taming the many EdDSAs, case 6",
+   "signature":
+   "e96f66be976d82e60150baecff9906684aebb1ef181f67a7189ac78ea23b6c0e547f7690a0e2ddcd04d87dbc3490dc19b3b3052f7ff0538cb68afb369ba3a514",
+   "public_key":
+   "442aad9f089ad9e14647b1ef9099a1ff4798d78589e66f28eca69c11f582a623",
+   "message":
+   "85e241a07d148b41e47d62c63f830dc7a6851a0b1f33ae4bb2f507fb6cffec40",
+   "case": "S just above L"},
+  {"valid": false,
+   "source": "Taming the many EdDSAs, case 7",
+   "signature":
+   "8ce5b96c8f26d0ab6c47958c9e68b937104cd36e13c33566acd2fe8d38aa19427e71f98a473474f2f13f06f97c20d58cc3f54b8bd0d272f42b695dd7e89a8c22",
+   "public_key":
+   "442aad9f089ad9e14647b1ef9099a1ff4798d78589e66f28eca69c11f582a623",
+   "message":
+   "85e241a07d148b41e47d62c63f830dc7a6851a0b1f33ae4bb2f507fb6cffec40",
+   "case": "S far above L"},
+  {"valid": false,
+   "source": "Taming the many EdDSAs, case 8",
+   "signature":
+   "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff03be9678ac102edcd92b0210bb34d7428d12ffc5df5f37e359941266a4e35f0f",
+   "public_key":
+   "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
+   "message":
+   "9bedc267423725d473888631ebf45988bad3db83851ee85c85e241a07d148b41",
+   "case":
+   "R a non-canonical encoding of a point of small order, reduced for the hash"},
+  {"valid": false,
+   "source": "Taming the many EdDSAs, case 9",
+   "signature":
+   "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffca8c5b64cd208982aa38d4936621a4775aa233aa0505711d8fdcfdaa943d4908",
+   "public_key":
+   "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
+   "message":
+   "9bedc267423725d473888631ebf45988bad3db83851ee85c85e241a07d148b41",
+   "case":
+   "R a non-canonical encoding of a point of small order, not reduced for the hash"},
+  {"valid": false,
+   "source": "Taming the many EdDSAs, case 10",
+   "signature":
+   "a9d55260f765261eb9b84e106f665e00b867287a761990d7135963ee0a7d59dca5bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04",
+   "public_key":
+   "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "message":
+   "e96b7021eb39c1a163b6da4e3093dcd3f21387da4cc4572be588fafae23c155b",
+   "case":
+   "A a non-canonical encoding of a point of small order, reduced for the hash"},
+  {"valid": false,
+   "source": "Taming the many EdDSAs, case 11",
+   "signature":
+   "a9d55260f765261eb9b84e106f665e00b867287a761990d7135963ee0a7d59dca5bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04",
+   "public_key":
+   "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "message":
+   "39a591f5321bbe07fd5a23dc2f39d025d74526615746727ceefd6e82ae65c06f",
+   "case":
+   "A a non-canonical encoding of a point of small order, not reduced for the hash"},
+  {"valid": true,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "4faa93763d0702316ddef05a7921b30b30e81530b44cf9f35773ffee16f68638b23edbcf847f5e3ab9c3eb762be27deb8d924823d78f74af5f2d6dff6d6c7c04",
+   "public_key":
+   "c8f4cfd7ec9c81e16c77144a4d1ce0dca0339661df313cceb9203113468fb608",
+   "message": "68656c6c6f",
+   "case": "a plain valid signature"},
+  {"valid": false,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "4faa93763d0702316ddef05a7921b30b30e81530b44cf9f35773ffee16f686389f12d12c9fe270928f60e3190adc5c008e924823d78f74af5f2d6dff6d6c7c14",
+   "public_key":
+   "c8f4cfd7ec9c81e16c77144a4d1ce0dca0339661df313cceb9203113468fb608",
+   "message": "68656c6c6f",
+   "case": "the same signature with S + L"},
+  {"valid": false,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "4faa93763d0702316ddef05a7921b30b30e81530b44cf9f35773ffee16f68638b23edbcf847f5e3ab9c3eb762be27deb8d924823d78f74af5f2d6dff6d6c7ce4",
+   "public_key":
+   "c8f4cfd7ec9c81e16c77144a4d1ce0dca0339661df313cceb9203113468fb608",
+   "message": "68656c6c6f",
+   "case": "the same signature with the top three bits of S set"},
+  {"valid": false,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "public_key":
+   "0100000000000000000000000000000000000000000000000000000000000000",
+   "message": "68656c6c6f",
+   "case": "A and R the neutral element, S = 0"},
+  {"valid": false,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "4faa93763d0702316ddef05a7921b30b30e81530b44cf9f35773ffee16f686380909090909090909090909090909090909090909090909090909090909090909",
+   "public_key":
+   "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+   "message": "6d35",
+   "case": "A a point of order 8 with k A = 0; the equation holds"},
+  {"valid": false,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "010000000000000000000000000000000000000000000000000000000000000062bfe51fbfd2a436438105fa723c3e920a0cc5c4ba74b3851ada6d756c46b004",
+   "public_key":
+   "c8f4cfd7ec9c81e16c77144a4d1ce0dca0339661df313cceb9203113468fb608",
+   "message": "68656c6c6f",
+   "case": "R the neutral element; the equation holds"},
+  {"valid": true,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "4faa93763d0702316ddef05a7921b30b30e81530b44cf9f35773ffee16f686388b7a527a5ea30a6b9efcba3579188b9d4ef26d8a8202044cc62e582aec28c907",
+   "public_key":
+   "cbeae50270abfdffc2a0b63bf8efeb6555905c410c39f0927cbca3dee02484ec",
+   "message": "7834",
+   "case":
+   "A of mixed order with k a multiple of 8; the cofactorless equation holds"},
+  {"valid": false,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "4faa93763d0702316ddef05a7921b30b30e81530b44cf9f35773ffee16f6863872b474a85e70b18f17ea2d6c4adaafe55c492cafa17070849a564b294715ee09",
+   "public_key":
+   "cbeae50270abfdffc2a0b63bf8efeb6555905c410c39f0927cbca3dee02484ec",
+   "message": "7830",
+   "case":
+   "A of mixed order with k not a multiple of 8; only the cofactored equation holds"},
+  {"valid": false,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "public_key":
+   "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+   "message": "68656c6c6f",
+   "case":
+   "A the neutral element encoded as y = p + 1, R the neutral element, S = 0"},
+  {"valid": false,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "01000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+   "public_key":
+   "0100000000000000000000000000000000000000000000000000000000000080",
+   "message": "68656c6c6f",
+   "case":
+   "A the neutral element with the sign bit set, R the neutral element, S = 0"},
+  {"valid": false,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f2c068619f3c941653ca1954dd33386b7146cda4c6dd25a6522c54f481426750b",
+   "public_key":
+   "c8f4cfd7ec9c81e16c77144a4d1ce0dca0339661df313cceb9203113468fb608",
+   "message": "68656c6c6f",
+   "case":
+   "R the neutral element encoded as y = p + 1; the equation holds for those bytes"},
+  {"valid": false,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "4faa93763d0702316ddef05a7921b30b30e81530b44cf9f35773ffee16f68638b23edbcf847f5e3ab9c3eb762be27deb8d924823d78f74af5f2d6dff6d6c7c04",
+   "public_key":
+   "0200000000000000000000000000000000000000000000000000000000000000",
+   "message": "68656c6c6f",
+   "case": "A not on the curve (y = 2)"},
+  {"valid": false,
+   "source": "built with curve25519-dalek",
+   "signature":
+   "4faa93763d0702316ddef05a7921b30b30e81530b44cf9f35773ffee16f686380909090909090909090909090909090909090909090909090909090909090909",
+   "public_key":
+   "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+   "message": "7933",
+   "case":
+   "A encoded as y = p (the point y = 0, of order 4) with k A = 0; the equation holds"},
+  {"valid": true,
+   "source": "RFC 8032, 7.1, TEST 1",
+   "signature":
+   "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+   "public_key":
+   "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+   "message": "",
+   "case": "a valid signature of the empty message"},
+  {"valid": false,
+   "source": "RFC 8032, 7.1, TEST 2",
+   "signature":
+   "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+   "public_key":
+   "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+   "message": "73",
+   "case": "a valid signature with one bit of the message changed"}],
  "ed25519":
  [{"source": "RFC 8032, 7.1, TEST 1",
    "signature":

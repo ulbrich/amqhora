@@ -3,6 +3,7 @@ package amqhora_test
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -148,4 +149,90 @@ func TestSealedContentIsCheckedWhileUnlocked(t *testing.T) {
 	c.Lock()
 	problems, err = c.Check(ctx, true)
 	expectProblems(t, problems, err)
+}
+
+// schemaSQL returns the stored SQL of every object, by name.
+func schemaSQL(t *testing.T, path string) map[string]string {
+	t.Helper()
+	db := must[*sql.DB](t)(sql.Open("sqlite", path))
+	defer db.Close()
+	rows := must[*sql.Rows](t)(db.Query("SELECT name, coalesce(sql, '') FROM sqlite_schema"))
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var name, text string
+		check(t, rows.Scan(&name, &text))
+		out[name] = text
+	}
+	check(t, rows.Err())
+	return out
+}
+
+// A file written before the optimisation indexes nodes_parent and
+// nodes_head were added opens; Check reports each missing one, and Repair
+// creates it.
+func TestMissingOptimisationIndexesAreAcceptedAndRepaired(t *testing.T) {
+	ctx := context.Background()
+	for _, dropped := range [][]string{{"nodes_parent"}, {"nodes_head"}, {"nodes_parent", "nodes_head"}} {
+		c, path := newMaintenanceContainer(t)
+		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
+		must[amqhora.ID](t)(c.Write(ctx, f, []byte("hello"), "text/plain"))
+		check(t, c.Close())
+		fresh := schemaSQL(t, path)
+		for _, name := range dropped {
+			rawSQL(t, path, "DROP INDEX "+name)
+		}
+		c = must[*amqhora.Container](t)(amqhora.Open(ctx, path))
+		want := []string{}
+		for range dropped {
+			want = append(want, "missing_index")
+		}
+		problems, err := c.Check(ctx, true)
+		expectProblems(t, problems, err, want...)
+		for i, name := range dropped {
+			if problems[i].Detail != "index "+name {
+				t.Fatalf("detail %q", problems[i].Detail)
+			}
+		}
+		// the file works without them
+		must[amqhora.ID](t)(c.Write(ctx, f, []byte("again"), "text/plain"))
+		check(t, c.Purge(ctx, f))
+		problems, err = c.Repair(ctx, true)
+		expectProblems(t, problems, err)
+		check(t, c.Close())
+		repaired := schemaSQL(t, path)
+		for _, name := range []string{"nodes_parent", "nodes_head"} {
+			if strings.Join(strings.Fields(repaired[name]), " ") != strings.Join(strings.Fields(fresh[name]), " ") {
+				t.Fatalf("%s: %q, want %q", name, repaired[name], fresh[name])
+			}
+		}
+		c = must[*amqhora.Container](t)(amqhora.Open(ctx, path))
+		problems, err = c.Check(ctx, false)
+		expectProblems(t, problems, err)
+		check(t, c.Close())
+	}
+}
+
+// Only those two indexes may be missing, and only missing: any other
+// difference of the schema is still refused.
+func TestOtherSchemaDifferencesAreRefused(t *testing.T) {
+	ctx := context.Background()
+	for _, change := range []string{
+		"DROP INDEX nodes_trash",
+		"DROP INDEX nodes_parent; DROP INDEX nodes_trash",
+		"DROP INDEX nodes_parent; CREATE INDEX nodes_parent ON nodes(parent_id, type)",
+		"DROP INDEX nodes_head; CREATE INDEX nodes_head ON nodes(head_version_id) WHERE head_version_id IS NOT NULL",
+		"DROP INDEX nodes_parent; CREATE INDEX nodes_parent2 ON nodes(parent_id)",
+		"DROP INDEX nodes_head; CREATE INDEX nodes_head ON versions(node_id)",
+	} {
+		c, path := newMaintenanceContainer(t)
+		check(t, c.Close())
+		rawSQL(t, path, change)
+		if c, err := amqhora.Open(ctx, path); !errors.Is(err, amqhora.ErrNotAContainer) {
+			if err == nil {
+				c.Close()
+			}
+			t.Fatalf("%s: %v, want NOT_A_CONTAINER", change, err)
+		}
+	}
 }

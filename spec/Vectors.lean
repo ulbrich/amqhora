@@ -310,6 +310,13 @@ def removePropertyAt (key : String) : Time → Op := fun _ => .removeProperty ke
 def deepChain : List (Time → Op) :=
   (List.range maxDepth).map fun i => .createFolder (i + 1) i "d"
 
+/-- `count` folders, each in the one before, the top one in `parent`, with
+IDs falling from `top` as they go deeper and all created at `time` (tests of
+the fast paths of implementations that visit nodes in ID order). -/
+def fallingChain (top count parent : Nat) (time : Time) : List (Time → Op) :=
+  (List.range count).map fun i => fun _ =>
+    .createFolder (top - i) (if i == 0 then parent else top - i + 1) (if i == 0 then s!"x{top}" else "d") time
+
 def scenarios : List (String × List (Time → Op)) := [
   ("create folders and files", [
     .createFolder 1 0 "Docs", .createFolder 2 1 "Drafts", .createFile 3 2 "notes.md",
@@ -375,6 +382,10 @@ def scenarios : List (String × List (Time → Op)) := [
     .move 300 253, .move 300 254, .createFolder 302 0 "Z", .move 302 254, .move 301 302,
     .move 301 0, .move 300 254, .createFolder 303 0 "f", .createFolder 304 303 "g",
     .move 303 254, .softDelete 255, .createFolder 305 255 "d"]),
+  ("nesting is limited to 255 levels, IDs falling with depth", fallingChain 1255 255 0 created ++ [
+    .createFolder 2000 1001 "d", .createFile 2000 1002 "f", .createFolder 2001 0 "Y",
+    .createFolder 2002 2001 "Z", .move 2001 1003, .move 2001 1002, .move 2002 1001, .move 2002 0,
+    .move 2001 1001, .move 1100 0, .createFolder 2003 1001 "deeper"]),
   ("app properties", [
     setPropertyAt "app" "1", setPropertyAt "app" "2", setPropertyAt "" "x",
     setPropertyAt "ä" "", setPropertyAt (chars 255 'k') "x", setPropertyAt (chars 256 'k') "x",
@@ -620,6 +631,9 @@ def emptyTrashAt : Time → Op := fun _ => .emptyTrash
 def gcBlobsAt : Time → Op := fun _ => .gcBlobs
 def restoreVersionAt (file version : Id) : Time → Op := fun _ => .restoreVersion file version
 
+/-- The largest `keep_copies` a file can store: a signed 64-bit integer. -/
+def maxKeep : Nat := 2 ^ 63 - 1
+
 def historyScenarios : List (String × List (Time → Op)) := [
   ("versions go to the trash and back", [
     .createFile 1 0 "a.txt", keepAll 1, w 1 101 "one", w 1 102 "two", w 1 103 "three",
@@ -677,6 +691,20 @@ def historyScenarios : List (String × List (Time → Op)) := [
     .createFolder 1 0 "F", .createFile 2 1 "a.txt", .setWritable 2 false, .setKeepCopies 2 none,
     .setWritable 2 true, .softDelete 1, .setKeepCopies 2 none, .restore 1 none,
     .setKeepCopies 2 (some 0), .setKeepCopies 2 none, .setKeepCopies 2 none]),
+  ("keep copies beyond the version count", [
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "1", w 1 102 "2", w 1 103 "3",
+    .setKeepCopies 1 (some maxKeep), w 1 104 "4", .setHead 1 102, w 1 105 "2.1.1",
+    .setKeepCopies 1 (some maxKeep), .setKeepCopies 1 (some 4), .setKeepCopies 1 (some 1),
+    .setKeepCopies 1 (some maxKeep), w 1 106 "2.1.2", .setKeepCopies 1 (some 0)]),
+  ("tips share copies above a branch", [
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "1", w 1 102 "2", w 1 103 "3", w 1 104 "4",
+    .setHead 1 102, w 1 105 "2.1.1", .setHead 1 104, .setKeepCopies 1 (some 2),
+    .createFile 2 0 "b.txt", keepAll 2, w 2 201 "1", w 2 202 "2", .setHead 2 201, w 2 203 "1.1.1",
+    w 2 204 "1.1.2", w 2 205 "1.1.3", .setHead 2 202, .setKeepCopies 2 (some 2), .setKeepCopies 2 (some 1),
+    .createFile 3 0 "c.txt", keepAll 3, w 3 301 "1", w 3 302 "2", w 3 303 "3", w 3 304 "4",
+    w 3 305 "5", w 3 306 "6", .softDeleteVersion 3 302, .softDeleteVersion 3 304, .setHead 3 303,
+    w 3 307 "3.1.1", .setHead 3 306, .setKeepCopies 3 (some 1), restoreVersionAt 3 304,
+    .setKeepCopies 3 (some 0)]),
   ("unused content is collected", [
     .createFile 1 0 "a.txt", .createFile 2 0 "b.txt", keepAll 1, w 1 101 "shared",
     w 2 102 "shared", w 1 103 "only a", w 1 104 "in the trash", w 1 105 "last",
@@ -1108,6 +1136,105 @@ def ed25519Vectors : List (String × String × String × String × String) := [
   ("RFC 8032, 7.1, TEST 3", (testKeys[2]!).1, (testKeys[2]!).2, "af82",
    "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")]
 
+/-- Ed25519 verification edge cases (README 2.10): source, what the case
+tests, public key, message, signature (hex), and whether libsodium's
+`crypto_sign_verify_detached` accepts the signature. The first twelve are the
+cases of "Taming the many EdDSAs" (Chalkias, Garillot, Nikolaenko, 2020;
+github.com/novifinancial/ed25519-speccheck, cases.json); the others were built
+with curve25519-dalek. Every expected value was checked with libsodium 1.0.18. -/
+def ed25519VerifyVectors : List (String × String × String × String × String × Bool) :=
+  let taming (n : Nat) := s!"Taming the many EdDSAs, case {n}"
+  let dalek := "built with curve25519-dalek"
+  let a := "c8f4cfd7ec9c81e16c77144a4d1ce0dca0339661df313cceb9203113468fb608"
+  let r := "4faa93763d0702316ddef05a7921b30b30e81530b44cf9f35773ffee16f68638"
+  let ident := "0100000000000000000000000000000000000000000000000000000000000000"
+  let identP1 := "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+  let zero := "0000000000000000000000000000000000000000000000000000000000000000"
+  let hello := "68656c6c6f"
+  let mixedA := "cbeae50270abfdffc2a0b63bf8efeb6555905c410c39f0927cbca3dee02484ec"
+  [(taming 0, "S = 0, A and R of small order",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "8c93255d71dcab10e8f379c26200f3c7bd5f09d9bc3068d3ef4edeb4853022b6",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a0000000000000000000000000000000000000000000000000000000000000000", false),
+   (taming 1, "A of small order, R of mixed order",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+    "9bd9f44f4dcc75bd531b56b2cd280b0bb38fc1cd6d1230e14861d861de092e79",
+    "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43a5bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04", false),
+   (taming 2, "A of mixed order, R of small order",
+    "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
+    "aebf3f2601a0c8c5d39cc7d8911642f740b78168218da8471772b35f9d35b9ab",
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa8c4bd45aecaca5b24fb97bc10ac27ac8751a7dfe1baff8b953ec9f5833ca260e", false),
+   (taming 3, "A and R of mixed order; the cofactorless equation holds",
+    "cdb267ce40c5cd45306fa5d2f29731459387dbf9eb933b7bd5aed9a765b88d4d",
+    "9bd9f44f4dcc75bd531b56b2cd280b0bb38fc1cd6d1230e14861d861de092e79",
+    "9046a64750444938de19f227bb80485e92b83fdb4b6506c160484c016cc1852f87909e14428a7a1d62e9f22f3d3ad7802db02eb2e688b6c52fcd6648a98bd009", true),
+   (taming 4, "A and R of mixed order; only the cofactored equation holds",
+    "cdb267ce40c5cd45306fa5d2f29731459387dbf9eb933b7bd5aed9a765b88d4d",
+    "e47d62c63f830dc7a6851a0b1f33ae4bb2f507fb6cffec4011eaccd55b53f56c",
+    "160a1cb0dc9c0258cd0a7d23e94d8fa878bcb1925f2c64246b2dee1796bed5125ec6bc982a269b723e0668e540911a9a6a58921d6925e434ab10aa7940551a09", false),
+   (taming 5, "A of mixed order, R of order L; the cofactored equation holds only without pre-reducing k",
+    "cdb267ce40c5cd45306fa5d2f29731459387dbf9eb933b7bd5aed9a765b88d4d",
+    "e47d62c63f830dc7a6851a0b1f33ae4bb2f507fb6cffec4011eaccd55b53f56c",
+    "21122a84e0b5fca4052f5b1235c80a537878b38f3142356b2c2384ebad4668b7e40bc836dac0f71076f9abe3a53f9c03c1ceeeddb658d0030494ace586687405", false),
+   (taming 6, "S just above L",
+    "442aad9f089ad9e14647b1ef9099a1ff4798d78589e66f28eca69c11f582a623",
+    "85e241a07d148b41e47d62c63f830dc7a6851a0b1f33ae4bb2f507fb6cffec40",
+    "e96f66be976d82e60150baecff9906684aebb1ef181f67a7189ac78ea23b6c0e547f7690a0e2ddcd04d87dbc3490dc19b3b3052f7ff0538cb68afb369ba3a514", false),
+   (taming 7, "S far above L",
+    "442aad9f089ad9e14647b1ef9099a1ff4798d78589e66f28eca69c11f582a623",
+    "85e241a07d148b41e47d62c63f830dc7a6851a0b1f33ae4bb2f507fb6cffec40",
+    "8ce5b96c8f26d0ab6c47958c9e68b937104cd36e13c33566acd2fe8d38aa19427e71f98a473474f2f13f06f97c20d58cc3f54b8bd0d272f42b695dd7e89a8c22", false),
+   (taming 8, "R a non-canonical encoding of a point of small order, reduced for the hash",
+    "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
+    "9bedc267423725d473888631ebf45988bad3db83851ee85c85e241a07d148b41",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff03be9678ac102edcd92b0210bb34d7428d12ffc5df5f37e359941266a4e35f0f", false),
+   (taming 9, "R a non-canonical encoding of a point of small order, not reduced for the hash",
+    "f7badec5b8abeaf699583992219b7b223f1df3fbbea919844e3f7c554a43dd43",
+    "9bedc267423725d473888631ebf45988bad3db83851ee85c85e241a07d148b41",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffca8c5b64cd208982aa38d4936621a4775aa233aa0505711d8fdcfdaa943d4908", false),
+   (taming 10, "A a non-canonical encoding of a point of small order, reduced for the hash",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "e96b7021eb39c1a163b6da4e3093dcd3f21387da4cc4572be588fafae23c155b",
+    "a9d55260f765261eb9b84e106f665e00b867287a761990d7135963ee0a7d59dca5bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04", false),
+   (taming 11, "A a non-canonical encoding of a point of small order, not reduced for the hash",
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "39a591f5321bbe07fd5a23dc2f39d025d74526615746727ceefd6e82ae65c06f",
+    "a9d55260f765261eb9b84e106f665e00b867287a761990d7135963ee0a7d59dca5bb704786be79fc476f91d3f3f89b03984d8068dcf1bb7dfc6637b45450ac04", false),
+   (dalek, "a plain valid signature",
+    a, hello, r ++ "b23edbcf847f5e3ab9c3eb762be27deb8d924823d78f74af5f2d6dff6d6c7c04", true),
+   (dalek, "the same signature with S + L",
+    a, hello, r ++ "9f12d12c9fe270928f60e3190adc5c008e924823d78f74af5f2d6dff6d6c7c14", false),
+   (dalek, "the same signature with the top three bits of S set",
+    a, hello, r ++ "b23edbcf847f5e3ab9c3eb762be27deb8d924823d78f74af5f2d6dff6d6c7ce4", false),
+   (dalek, "A and R the neutral element, S = 0", ident, hello, ident ++ zero, false),
+   (dalek, "A a point of order 8 with k A = 0; the equation holds",
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", "6d35",
+    r ++ "0909090909090909090909090909090909090909090909090909090909090909", false),
+   (dalek, "R the neutral element; the equation holds",
+    a, hello, ident ++ "62bfe51fbfd2a436438105fa723c3e920a0cc5c4ba74b3851ada6d756c46b004", false),
+   (dalek, "A of mixed order with k a multiple of 8; the cofactorless equation holds",
+    mixedA, "7834", r ++ "8b7a527a5ea30a6b9efcba3579188b9d4ef26d8a8202044cc62e582aec28c907", true),
+   (dalek, "A of mixed order with k not a multiple of 8; only the cofactored equation holds",
+    mixedA, "7830", r ++ "72b474a85e70b18f17ea2d6c4adaafe55c492cafa17070849a564b294715ee09", false),
+   (dalek, "A the neutral element encoded as y = p + 1, R the neutral element, S = 0",
+    identP1, hello, ident ++ zero, false),
+   (dalek, "A the neutral element with the sign bit set, R the neutral element, S = 0",
+    "0100000000000000000000000000000000000000000000000000000000000080", hello, ident ++ zero, false),
+   (dalek, "R the neutral element encoded as y = p + 1; the equation holds for those bytes",
+    a, hello, identP1 ++ "2c068619f3c941653ca1954dd33386b7146cda4c6dd25a6522c54f481426750b", false),
+   (dalek, "A not on the curve (y = 2)",
+    "0200000000000000000000000000000000000000000000000000000000000000", hello,
+    r ++ "b23edbcf847f5e3ab9c3eb762be27deb8d924823d78f74af5f2d6dff6d6c7c04", false),
+   (dalek, "A encoded as y = p (the point y = 0, of order 4) with k A = 0; the equation holds",
+    "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "7933",
+    r ++ "0909090909090909090909090909090909090909090909090909090909090909", false),
+   ("RFC 8032, 7.1, TEST 1", "a valid signature of the empty message",
+    (testKeys[0]!).2, "",
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", true),
+   ("RFC 8032, 7.1, TEST 2", "a valid signature with one bit of the message changed",
+    (testKeys[1]!).2, "73",
+    "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00", false)]
+
 def unhex (h : String) : ByteArray :=
   let digit (c : Char) : Nat := if c.isDigit then c.toNat - '0'.toNat else c.toNat - 'a'.toNat + 10
   let cs := h.toList.toArray
@@ -1182,10 +1309,13 @@ def writeCrypto (dir : String) : IO Unit := do
   let doc := Json.mkObj [
     ("format", toJson "amqhora-crypto/1"),
     ("generated_by", toJson s!"spec/Vectors.lean, Lean {Lean.versionString}"),
-    ("license", toJson "CC0-1.0"),
+    ("license", toJson "CC0-1.0, except the ed25519_verify cases whose source starts with \"Taming the many EdDSAs\": Apache-2.0, from github.com/novifinancial/ed25519-speccheck"),
     ("ed25519", Json.arr (ed25519Vectors.toArray.map fun (source, seed, pub, msg, sig) =>
       Json.mkObj [("source", toJson source), ("private_key", toJson seed), ("public_key", toJson pub),
                   ("message", toJson msg), ("signature", toJson sig)])),
+    ("ed25519_verify", Json.arr (ed25519VerifyVectors.toArray.map fun (source, what, pub, msg, sig, valid) =>
+      Json.mkObj [("source", toJson source), ("case", toJson what), ("public_key", toJson pub),
+                  ("message", toJson msg), ("signature", toJson sig), ("valid", toJson valid)])),
     ("hmac_sha256", Json.arr (hmacVectors.toArray.map fun (source, k, m, out) =>
       Json.mkObj [("source", toJson source), ("key", toJson k), ("message", toJson m), ("mac", toJson out)])),
     ("hkdf_sha256", Json.arr #[Json.mkObj [("source", toJson hs), ("ikm", toJson ikm), ("salt", toJson salt),
@@ -1197,7 +1327,7 @@ def writeCrypto (dir : String) : IO Unit := do
                   ("passes", toJson t), ("lanes", toJson 1), ("output", toJson out)])),
     ("amqhora", amqhoraVectors)]
   IO.FS.writeFile (dir ++ "/crypto.json") (doc.pretty ++ "\n")
-  IO.println s!"crypto.json: {ed25519Vectors.length} Ed25519, {hmacVectors.length} HMAC, 1 HKDF, 1 XChaCha20-Poly1305, {argon2Vectors.length} Argon2id vectors; Amqhora's sealing"
+  IO.println s!"crypto.json: {ed25519Vectors.length} Ed25519, {ed25519VerifyVectors.length} Ed25519 verification, {hmacVectors.length} HMAC, 1 HKDF, 1 XChaCha20-Poly1305, {argon2Vectors.length} Argon2id vectors; Amqhora's sealing"
 
 /-- Standard test vectors of SHA-256 (FIPS 180-4 examples). -/
 def sha256Ok : Bool :=
@@ -1318,6 +1448,33 @@ def chainOf (first count parent : Nat) : List (Time → Op) :=
 
 def emptyTrashOp : Time → Op := fun _ => .emptyTrash
 
+/-- `count` writes on top of the head of `file`, with IDs from `first`. -/
+def writes (file first count : Nat) (tag : String) : List (Time → Op) :=
+  (List.range count).map fun i => w file (first + i) s!"{tag} {i}"
+
+/-- File 1 with a head whose version string is 255 bytes long and ends in 8,
+`"100" ++ ".1.1" * 63`, then `.2` to `.8` (IDs 7001 to 7007): its only
+possible child string is `….9`. The versions above it on its level use `.1`
+to `.8`, and `.10` would be 256 bytes; the version below that level,
+`"100" ++ ".1.1" * 62` (ID 1124, 251 bytes), has a child `….2` (ID 1125)
+and room for `….3`. -/
+def versionAt255 : List (Time → Op) :=
+  [.createFile 1 0 "a.txt", keepAll 1] ++ writes 1 801 99 "up to 99" ++ [w 1 1000 "100"] ++
+  ((List.range 63).map fun k =>
+    [w 1 (1001 + 2 * k) "sibling", .setHead 1 (1000 + 2 * k), w 1 (1002 + 2 * k) "deeper"]).flatten ++
+  writes 1 7001 7 "chain"
+
+/-- File 1 with a head whose version string is 251 bytes long,
+`"1" ++ ".1.1" * 62 ++ ".100"` (ID 5099), and `branches` branches from it
+besides its first child. A branch from it, `….b.1`, is 255 bytes for `b`
+up to 9 and 256 bytes from 10. -/
+def versionAt251 (branches : Nat) : List (Time → Op) :=
+  [.createFile 1 0 "a.txt", keepAll 1, w 1 1000 "x"] ++
+  ((List.range 62).map fun k =>
+    [w 1 (1001 + 2 * k) "sibling", .setHead 1 (1000 + 2 * k), w 1 (1002 + 2 * k) "deeper"]).flatten ++
+  writes 1 5001 99 "chain" ++ [w 1 5100 "first child"] ++
+  ((List.range branches).map fun b => [.setHead 1 5099, w 1 (5101 + b) "branch"]).flatten
+
 def mergeScenarios : List (String × List (Time → Op) × List (Time → Op) × List (Time → Op) × Bool × Bool) := [
   ("nothing changed", [.createFolder 1 0 "F", .createFile 2 1 "a", w 2 102 "x"], [], [], false, false),
   ("new files on both sides", [.createFolder 1 0 "F"],
@@ -1383,6 +1540,37 @@ def mergeScenarios : List (String × List (Time → Op) × List (Time → Op) ×
   ("clocks that disagree", [.createFile 1 0 "a", keepAll 1, w 1 101 "1"],
     [fun t => .write 1 102 "late" txt none none (t + 9000), fun t => .write 1 104 "early" txt none none (t - 1500)],
     [w 1 103 "B"], false, false),
+  ("long histories on both sides are renumbered", [.createFile 1 0 "a", keepAll 1, w 1 101 "1", w 1 102 "2"],
+    [w 1 150 "A3", .setHead 1 102, w 1 151 "A 2.1.1", .setHead 1 150, .softDeleteVersion 1 151, emptyTrashOp] ++
+      writes 1 200 30 "A",
+    writes 1 300 30 "B" ++ [.setHead 1 102, w 1 330 "B branch", w 1 331 "B branch 2"], false, false),
+  ("both copies write a file's first version", [.createFile 1 0 "a", keepAll 1, .createFile 2 0 "b"],
+    [w 1 101 "A", w 2 102 "A"], [w 1 103 "B", w 1 104 "B2", w 2 105 "B", .setHead 2 105], false, false),
+  ("a renumbered version string of 255 bytes", versionAt251 7,
+    [.setHead 1 5099, w 1 6001 "A"], [.setHead 1 5099, w 1 6002 "B"], false, false),
+  -- the branch `….10.1` would be 256 bytes: `….102` instead, with the same parent
+  ("a renumbered version string of 256 bytes", versionAt251 8,
+    [.setHead 1 5099, w 1 6001 "A"], [.setHead 1 5099, w 1 6002 "B"], false, false),
+  -- no string from the parent's level fits: `….3` one level up, which becomes the parent
+  ("a renumbered version string with no room at its parent's level", versionAt255,
+    [w 1 8001 "A"], [w 1 8002 "B"], false, false),
+  ("orphans with one name", [.createFile 50 0 "n.md"] ++ (List.range 6).map (fun i => .createFolder (i + 1) 0 s!"F{i}"),
+    (List.range 6).map (fun i => purgeAt (i + 1)),
+    (List.range 6).map (fun i => .createFile (60 + i) (i + 1) "n.md") ++
+      [.createFile 70 0 "n (3).md", .createFile 71 0 "n (2).md", .softDelete 71, .createFile 72 0 "n (6).md",
+       .createFile 73 1 "n (2).md"], false, false),
+  -- every node changed at the same time: each pass moves the node 2 deep, which has the largest ID
+  ("concurrent moves nest too deep, IDs falling with depth",
+    fallingChain 1300 100 0 created ++ fallingChain 1200 100 0 created ++ fallingChain 1100 100 0 created,
+    [fun _ => .move 1200 1201 created], [fun _ => .move 1100 1101 created], false, false),
+  ("a cycle, then a path too deep", chainOf 1 100 0 ++ chainOf 201 100 0 ++ chainOf 401 160 0,
+    [.move 1 300], [.move 201 100, .move 401 50], false, false),
+  ("pruning after the merge", [.createFile 1 0 "a", .setKeepCopies 1 (some 2), w 1 101 "1", w 1 102 "2",
+      w 1 103 "3", w 1 104 "4"],
+    [.setHead 1 102, w 1 110 "2.1.1", w 1 111 "2.1.2", w 1 112 "2.1.3", .softDeleteVersion 1 103, w 1 113 "2.1.4"],
+    [.signVersion 1 102 130 none (pk 0), w 1 120 "5", w 1 121 "6", .setKeepCopies 1 (some 1)], false, false),
+  ("keep copies beyond the version count", [.createFile 1 0 "a", keepAll 1, w 1 101 "1", w 1 102 "2"],
+    [.setKeepCopies 1 (some maxKeep), w 1 103 "A"], [w 1 104 "B", w 1 105 "B2", w 1 106 "B3"], false, false),
   ("a locked merge", [pw 90 "pw", lockAt], [], [], false, false),
   ("different data keys", [pw 90 "pw"], [rekeyPw 91 "new"], [], false, false),
   ("another container", [.createFile 1 0 "a"], [], [], false, true)
@@ -1435,9 +1623,56 @@ def runRandomMergeCase (name : String) (seed : Nat) (chunkSize : Nat) : Except S
   let bs := if keyed then unlockPw "pw" :: bs else bs
   runMergeCase name (fixed ++ more) as bs chunkSize (tie := tie)
 
+/-- Merges of copies that only a damaged file gives, which operations cannot
+make and `merge.json` therefore cannot carry: two rows of one key wrapping
+with different labels, and of one signature with different payloads (the
+result must not depend on the side: the larger label, none first; the larger
+payload); and a damaged root (`CORRUPT`, in its place in the check order). -/
+def mergeSelfCheck : Except String Unit := do
+  let wrap (label : Option String) : KeyWrap := { id := 90, secret := .password "pw", label, createdAt := 0 }
+  let sig (payload : String) (signer : Option String) : Signature :=
+    { id := 201, version := none, signer, publicKey := pk 0, payload, createdAt := 5 }
+  let base : State := { State.empty created with dataKey := testDataKey, keyId := testKeyId, unlocked := true }
+  let cases : List (String × State × State × (State → Bool)) := [
+    ("key labels", { base with keys := [wrap (some "a")] }, { base with keys := [wrap (some "b")] },
+      fun m => m.keys.map (·.label) == [some "b"]),
+    ("a key label and none", { base with keys := [wrap none] }, { base with keys := [wrap (some "")] },
+      fun m => m.keys.map (·.label) == [some ""]),
+    ("signature payloads", { base with keys := [wrap none], signatures := [sig "p1" (some "z")] },
+      { base with keys := [wrap none], signatures := [sig "p2" none] },
+      fun m => m.signatures.map (·.payload) == ["p2"]),
+    ("signers", { base with keys := [wrap none], signatures := [sig "p" (some "z")] },
+      { base with keys := [wrap none], signatures := [sig "p" none] },
+      fun m => m.signatures.map (·.signer) == [some "z"])]
+  for (name, a, b, ok) in cases do
+    match merge a b, merge b a with
+    | .ok (m, _), .ok (m', _) =>
+      unless (stateJson m).compress == (stateJson m').compress do throw s!"merge not symmetric: {name}"
+      unless ok m do throw s!"merge picks the wrong row: {name}"
+    | _, _ => throw s!"merge fails: {name}"
+  -- a damaged root is CORRUPT, after OTHER_CONTAINER and before the key checks
+  let good : State := State.empty created
+  let folderRoot : State := { good with nodes := [{ Node.new .folder rootId (some 5) "r" created with parent := some 5 },
+    Node.new .root 5 none "" created] }
+  let damaged : List (String × State) := [
+    ("no root", { good with nodes := [] }),
+    ("a tombstone of the root", { good with tombstones := [rootId] }),
+    ("the root's ID on a folder", folderRoot),
+    ("a root with a parent", { good with nodes := [{ Node.new .root rootId (some 7) "" created with parent := some 7 },
+      Node.new .folder 7 (some rootId) "f" created] })]
+  let locked : State := { good with keys := [wrap none], dataKey := testDataKey, keyId := testKeyId }
+  for (name, d0) in damaged do
+    -- the damaged copy is locked and has another data key: WRONG_KEY and LOCKED would apply too
+    let d := { d0 with keys := [wrap none], dataKey := testDataKey, keyId := testKeyId + 1 }
+    for (other, want) in [(good, Error.corrupt), (locked, .corrupt), ({ good with containerId := 1 }, .otherContainer)] do
+      match merge d other, merge other d with
+      | .error e, .error e' =>
+        unless e == want && e' == want do throw s!"merge with {name} gives {e.code}, {e'.code}, not {want.code}"
+      | _, _ => throw s!"merge with {name} does not fail"
+
 def mergeCodes : List String :=
   [Error.otherContainer, .wrongKey, .locked].map Error.code ++
-    ["branch", "renamed", "cycle", "too_deep", "orphaned", "renumbered", "restored", "unsigned"].map
+    ["branch", "renamed", "cycle", "too_deep", "orphaned", "renumbered", "too_long", "restored", "unsigned"].map
       (s!"conflict {·}")
 
 def main (args : List String) : IO UInt32 := do
@@ -1447,6 +1682,9 @@ def main (args : List String) : IO UInt32 := do
     return 1
   unless sha256Ok do
     IO.eprintln "SHA-256 does not match its test vectors"
+    return 1
+  if let .error msg := mergeSelfCheck then
+    IO.eprintln msg
     return 1
   let randomSteps := 40
   let tree :=

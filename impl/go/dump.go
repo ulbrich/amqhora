@@ -169,6 +169,11 @@ func (c *Container) dump(ctx context.Context) (Dump, error) {
 		if err := rows.Scan(&raw, &t.Kind, &node, &t.Version); err != nil {
 			return d, err
 		}
+		if t.Version != nil {
+			if err := storedText(*t.Version); err != nil {
+				return d, err
+			}
+		}
 		if t.Node = nil; node != nil {
 			h := hex.EncodeToString(node)
 			t.Node = &h
@@ -202,7 +207,7 @@ func (c *Container) dump(ctx context.Context) (Dump, error) {
 		}
 		d.Signatures = append(d.Signatures, DumpSignature{
 			ID: g.ID.Hex(), Scope: scope, Version: hexOrNil(g.Version), Scheme: g.Scheme, Signer: stringOrNil(g.Signer),
-			PublicKey: hexBytesOrNil(g.PublicKey), Payload: string(g.Payload), CreatedAt: g.CreatedAt.UnixMilli(),
+			PublicKey: hexBytesOrNil(g.PublicKey), Payload: lossyUTF8(g.Payload), CreatedAt: g.CreatedAt.UnixMilli(),
 		})
 	}
 	return d, err
@@ -221,6 +226,11 @@ func (c *Container) dumpKeys(ctx context.Context) ([]DumpKey, error) {
 		if err := rows.Scan(&id, &keyID, &k.KDF, &k.Label, &k.CreatedAt); err != nil {
 			return nil, err
 		}
+		if k.Label != nil {
+			if err := storedText(*k.Label); err != nil {
+				return nil, err
+			}
+		}
 		k.ID, k.KeyID = hex.EncodeToString(id), hex.EncodeToString(keyID)
 		keys = append(keys, k)
 	}
@@ -237,6 +247,9 @@ func (c *Container) dumpProperties(ctx context.Context) ([]DumpProperty, error) 
 	for rows.Next() {
 		var p DumpProperty
 		if err := rows.Scan(&p.Key, &p.Value); err != nil {
+			return nil, err
+		}
+		if err := storedText(p.Key, p.Value); err != nil {
 			return nil, err
 		}
 		props = append(props, p)

@@ -94,7 +94,7 @@ def sealNode (id : Id) (s : State) : Except Error State := do
   return { s with
     nodes := s.nodes.map fun n =>
       if changed.contains n.id then
-        { n with nameSealed := n.nameSealed || n.kind != .root, changeCount := n.changeCount + 1 }
+        { n with nameSealed := n.nameSealed || n.kind != .root, changeCount := bumpChangeCount n.changeCount }
       else n,
     versions, blobs,
     previews := s.previews.map fun p => if sub.contains p.node then { p with sealed := true } else p }

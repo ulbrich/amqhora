@@ -37,11 +37,12 @@ extension AmqhoraExchange on AmqhoraContainer {
     }
     final temporary = '$path.${_hex(SecureRandomSource().bytes(8))}.tmp';
     CommonDatabase? db;
+    AmqhoraContainer? copy;
     try {
       _db.execute('VACUUM INTO ?', [temporary]);
       db = sqlite3.open(temporary);
       AmqhoraContainer._configure(db);
-      final copy = AmqhoraContainer._(
+      final cleaner = copy = AmqhoraContainer._(
         db,
         _clock,
         _ids,
@@ -53,7 +54,7 @@ extension AmqhoraExchange on AmqhoraContainer {
         _argon2Passes,
       );
       final cleaned = db;
-      copy._transaction(() {
+      cleaner._transaction(() {
         // the trash goes as a whole, also what was protected inside it
         final protected = [
           for (final row in cleaned.select('SELECT id FROM nodes WHERE is_deletable = 0')) row['id'] as Uint8List,
@@ -66,7 +67,7 @@ extension AmqhoraExchange on AmqhoraContainer {
         for (final row in cleaned.select("SELECT id, head_version_id FROM nodes WHERE type = 'file'")) {
           final file = _id(row['id']);
           final head = row['head_version_id'] as Uint8List?;
-          copy._removeVersions(file, {
+          cleaner._removeVersions(file, {
             for (final v in cleaned.select(
               'SELECT id FROM versions WHERE node_id = ? AND (deleted_at IS NOT NULL OR (?2 AND id IS NOT ?3))',
               [file.bytes, history ? 0 : 1, head],
@@ -79,11 +80,13 @@ extension AmqhoraExchange on AmqhoraContainer {
         cleaned.execute('DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)');
         cleaned.execute("UPDATE meta SET value = ? WHERE key = 'container_id'", [_ids.next().toString()]);
       });
+      cleaner._clearStatements(); // before the connection closes
       cleaned.execute('VACUUM');
       db = null;
       cleaned.close();
       File(temporary).renameSync(path);
     } catch (_) {
+      copy?._clearStatements();
       db?.close();
       deleteDatabaseFiles(temporary);
       if (File(path).existsSync()) File(path).deleteSync();
@@ -112,7 +115,7 @@ extension AmqhoraExchange on AmqhoraContainer {
     final folder = _existing(from ?? NodeId.root);
     if (folder.isFile) _fail(AmqhoraErrorCode.notAFolder, 'Node ${folder.id} is a file');
     if (isInTrash(folder.id)) _fail(AmqhoraErrorCode.inTrash, 'Node ${folder.id} is in the trash');
-    final items = _exportItems(folder.id, '');
+    final items = _exportItems(folder.id);
     if (FileSystemEntity.typeSync(path, followLinks: false) != FileSystemEntityType.notFound) {
       throw FileSystemException('The path exists', path);
     }
@@ -137,6 +140,12 @@ extension AmqhoraExchange on AmqhoraContainer {
   /// the import starts, so it sees the container as it was before and may
   /// use it. With [sealed], names and content are sealed. Symbolic links are
   /// skipped. Returns the number of files.
+  ///
+  /// First the archive is opened and its directory read, then [into] is
+  /// checked, then the structure of the whole archive, then each entry in
+  /// archive order (a folder's entries by the bytes of their names): its
+  /// names, depth and content. A name that is not UTF-8 is `INVALID_NAME` at
+  /// its entry; [mediaTypeOf] sees such a name with a lone surrogate.
   ///
   /// Archives are untrusted: content is read, inflated and stored one piece
   /// at a time, so a large entry never has to fit in memory. A damaged
@@ -163,21 +172,33 @@ extension AmqhoraExchange on AmqhoraContainer {
       return _transaction(() {
         final top = _existing(into ?? NodeId.root);
         if (top.isFile) _fail(AmqhoraErrorCode.notAFolder, 'Node ${top.id} is a file');
-        final folders = <String, NodeId>{'': top.id};
+        // damage the archive declares, before anything is written
+        source.check();
+        // each folder by its parent and name; walked down from the top, not
+        // recursively: a path may have thousands of levels (D9)
+        final folders = <(NodeId, String), NodeId>{};
         NodeId folderAt(List<String> parts) {
-          final key = parts.join('/');
-          final known = folders[key];
-          if (known != null) return known;
-          final parent = folderAt(parts.sublist(0, parts.length - 1));
-          final name = parts.last;
-          final existing = _db.select(
-            "SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND type = 'folder' "
-            "AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?)",
-            [parent.bytes, name, _nameMac(name)],
-          );
-          return folders[key] = existing.isEmpty
-              ? createFolder(name, parent: parent, sealedName: sealed)
-              : _id(existing.first['id']);
+          var parent = top.id;
+          // a leading `/` names the target itself, as in the other
+          // implementations: `/a` is `a`, `/` is the target
+          for (final (k, name) in parts.indexed) {
+            if (k == 0 && name.isEmpty) continue;
+            parent = folders[(parent, name)] ??= () {
+              // a name that is not valid, such as one that is not UTF-8,
+              // names no folder: creating it fails with INVALID_NAME
+              final existing = !isValidName(name)
+                  ? const <Row>[]
+                  : _select(
+                      "SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND type = 'folder' "
+                      "AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?)",
+                      [parent.bytes, name, _nameMac(name)],
+                    );
+              return existing.isEmpty
+                  ? createFolder(name, parent: parent, sealedName: sealed)
+                  : _id(existing.first['id']);
+            }();
+          }
+          return parent;
         }
 
         var files = 0;
@@ -222,10 +243,7 @@ extension AmqhoraExchange on AmqhoraContainer {
     }
     // the hash of what passes through, checked against the declared size
     (Iterable<Uint8List>, Uint8List Function()) hashed() {
-      final digest = _DigestSink();
-      final hashing = sealed
-          ? Hmac(sha256, _key!.content).startChunkedConversion(digest)
-          : sha256.startChunkedConversion(digest);
+      final hashing = sealed ? Sha256Hasher.hmac(_key!.content) : Sha256Hasher();
       var total = 0;
       Iterable<Uint8List> pass() sync* {
         for (final piece in pieces()) {
@@ -239,9 +257,9 @@ extension AmqhoraExchange on AmqhoraContainer {
       return (
         pass(),
         () {
-          hashing.close();
+          final hash = hashing.close();
           if (total != size) changed();
-          return Uint8List.fromList(digest.value!.bytes);
+          return hash;
         },
       );
     }
@@ -281,28 +299,64 @@ extension AmqhoraExchange on AmqhoraContainer {
     );
   }
 
-  /// What [exportTo] writes, a folder before what is inside it.
-  List<_ExportItem> _exportItems(NodeId folder, String prefix) => [
-    for (final n in children(folder)) ...[
-      if (n.isNameSealed && _key == null) _fail(AmqhoraErrorCode.locked, 'A name is sealed'),
-      (
+  /// What [exportTo] writes of [folder], a folder before what is inside it.
+  /// It walks with a stack of its own, not by recursion. A node more than
+  /// [maxDepth] levels below the root, which only a damaged file can hold,
+  /// is `CORRUPT`: that bounds every path.
+  List<_ExportItem> _exportItems(NodeId folder) {
+    final top = _depth(folder);
+    Never tooDeep(NodeId id) => _fail(AmqhoraErrorCode.corrupt, 'Node $id is more than $maxDepth levels deep');
+    if (top > maxDepth) tooDeep(folder);
+    final items = <_ExportItem>[];
+    // per folder on the way down: its path and the children still to go;
+    // the children of the last folder are stack.length levels below [folder]
+    final first = children(folder);
+    if (first.isNotEmpty && top + 1 > maxDepth) tooDeep(first.first.id);
+    final stack = [('', first.iterator)];
+    while (stack.isNotEmpty) {
+      final (prefix, rest) = stack.last;
+      if (!rest.moveNext()) {
+        stack.removeLast();
+        continue;
+      }
+      final n = rest.current;
+      if (n.isNameSealed && _key == null) _fail(AmqhoraErrorCode.locked, 'A name is sealed');
+      // names are checked when they are read; this keeps an export inside its
+      // target even if one slipped through
+      if (!isValidName(n.name)) _fail(AmqhoraErrorCode.corrupt, 'Node ${n.id} has an invalid name');
+      final path = '$prefix${n.name}';
+      final head = n.head == null
+          ? null
+          : version(n.head!) ?? _fail(AmqhoraErrorCode.notFound, 'No version ${n.head} of ${n.id}');
+      items.add((
         id: n.id,
-        path: '$prefix${n.name}',
-        modified: n.head == null ? n.updatedAt : version(n.head!)!.createdAt,
-        content: n.isFile ? () => read(n.id) ?? Uint8List(0) : null,
-      ),
-      if (!n.isFile) ..._exportItems(n.id, '$prefix${n.name}/'),
-    ],
-  ];
+        path: path,
+        modified: head == null ? n.updatedAt : head.createdAt,
+        size: head?.size ?? 0,
+        // the version as found, not looked up again by the node's ID
+        content: n.isFile ? () => head == null ? Uint8List(0) : _readBlob(head) : null,
+      ));
+      if (!n.isFile) {
+        final below = children(n.id);
+        // n is top + stack.length levels below the root
+        if (below.isNotEmpty && top + stack.length + 1 > maxDepth) tooDeep(below.first.id);
+        stack.add(('$path/', below.iterator));
+      }
+    }
+    return items;
+  }
 }
 
-typedef _ExportItem = ({NodeId id, String path, DateTime modified, Uint8List Function()? content});
+/// [modified]: Unix milliseconds; [size]: the declared size of the content.
+typedef _ExportItem = ({NodeId id, String path, int modified, int size, Uint8List Function()? content});
 
 /// A file or folder to import: a folder has no [pieces]; a file has [size]
 /// bytes that [pieces] gives, each time it is called.
-typedef _ImportItem = ({String path, DateTime modified, int size, Iterable<Uint8List> Function()? pieces});
+typedef _ImportItem = ({String path, int size, Iterable<Uint8List> Function()? pieces});
 
-typedef _ImportSource = ({List<_ImportItem> items, void Function() close});
+/// [check] finds the damage the archive declares, before anything is
+/// written and after the target is checked.
+typedef _ImportSource = ({List<_ImportItem> items, void Function() check, void Function() close});
 
 /// The Unix modes `sqlite3 -A` writes for directories and files.
 const _sqlarDirectory = 0x41ed, _sqlarFile = 0x81a4;
@@ -321,7 +375,7 @@ void _exportFolder(String path, List<_ExportItem> items) {
       throw FileSystemException('The name of node ${item.id} is not a portable file name', path);
     }
     // the parent's path is checked already, so a clash is between siblings
-    if (!seen.add(item.path.toLowerCase())) {
+    if (!seen.add(_simpleLower(item.path))) {
       throw FileSystemException('The name of node ${item.id} differs from another only in case', path);
     }
   }
@@ -332,7 +386,11 @@ void _exportFolder(String path, List<_ExportItem> items) {
   try {
     out.createSync();
     for (final item in items) {
-      final target = [out.path, ...item.path.split('/')].join(Platform.pathSeparator);
+      final parts = item.path.split('/');
+      if (parts.any((p) => !isValidName(p))) {
+        _fail(AmqhoraErrorCode.corrupt, 'Node ${item.id} has an invalid name');
+      }
+      final target = [out.path, ...parts].join(Platform.pathSeparator);
       // a file system that folds case or normalises names otherwise
       if (FileSystemEntity.typeSync(target, followLinks: false) != FileSystemEntityType.notFound) {
         throw FileSystemException('The name of node ${item.id} clashes with another in the file system', path);
@@ -342,8 +400,8 @@ void _exportFolder(String path, List<_ExportItem> items) {
       } else {
         File(target)
           ..createSync(exclusive: true)
-          ..writeAsBytesSync(item.content!(), flush: true)
-          ..setLastModifiedSync(item.modified);
+          ..writeAsBytesSync(item.content!(), flush: true);
+        setModified(target, item.modified);
       }
     }
     if (FileSystemEntity.typeSync(path, followLinks: false) != FileSystemEntityType.notFound) {
@@ -356,6 +414,19 @@ void _exportFolder(String path, List<_ExportItem> items) {
 }
 
 void _exportZip(String path, List<_ExportItem> items) {
+  // what needs ZIP64 fails before anything is written or read
+  Never tooLarge(String what) =>
+      throw FileSystemException('The export is too large for a ZIP file without ZIP64: $what');
+  if (items.length >= 0xffff) tooLarge('${items.length} entries');
+  var directory = 0;
+  for (final item in items) {
+    if (item.size >= 0xffffffff) tooLarge('node ${item.id} has ${item.size} bytes');
+    // a folder's name ends with `/`
+    final name = utf8.encode(item.path).length + (item.content == null ? 1 : 0);
+    if (name > 0xffff) tooLarge('the path of node ${item.id} has $name bytes');
+    directory += 46 + name + 9; // the central record with its timestamp field
+  }
+  if (directory >= 0xffffffff) tooLarge('the directory is too large');
   final zip = ZipWriter(path); // fails if the file exists
   try {
     for (final item in items) {
@@ -388,7 +459,7 @@ void _exportSqlar(String path, List<_ExportItem> items) {
         insert.execute([
           item.path,
           content == null ? _sqlarDirectory : _sqlarFile,
-          (item.modified.millisecondsSinceEpoch / 1000).floor(), // also before 1970
+          floorDiv(item.modified, 1000), // also before 1970
           content?.length ?? 0,
           // stored as is when compressing does not make it smaller
           deflated != null && deflated.length < content!.length ? deflated : content,
@@ -405,25 +476,88 @@ void _exportSqlar(String path, List<_ExportItem> items) {
   }
 }
 
-/// The entries of a folder of the file system, without following links;
-/// files are read a chunk at a time.
+/// The entries of a folder of the file system, without following links,
+/// each folder before what is inside it and a folder's entries by the bytes
+/// of their names; files are read a chunk at a time.
+///
+/// `dart:io` decodes names that are not UTF-8 with U+FFFD and gives no way to
+/// their bytes. Such a name is recognised by the path it decodes to: nothing
+/// is there, or two entries of one folder share it. It becomes a name that
+/// is not valid, so the import fails with `INVALID_NAME` at its entry.
 _ImportSource _folderSource(String root) {
   if (!Directory(root).existsSync()) throw FileSystemException('No such folder', root);
   final items = <_ImportItem>[];
   final sep = Platform.pathSeparator;
-  final base = root.endsWith(sep) ? root : '$root$sep';
-  for (final e in Directory(base).listSync(recursive: true, followLinks: false)) {
-    final relative = e.path.substring(base.length).split(sep).join('/');
+  // per folder on the way down: its path in the archive and the entries
+  // still to go
+  final stack = [('', _sortedEntries(root))];
+  while (stack.isNotEmpty) {
+    final (prefix, rest) = stack.last;
+    if (!rest.moveNext()) {
+      stack.removeLast();
+      continue;
+    }
+    final (e, notUtf8) = rest.current;
+    final name = e.path.substring(e.path.lastIndexOf(sep) + 1);
+    final path = '$prefix${notUtf8 ? '$_notUtf8$name' : name}';
     switch (e) {
       case File():
-        final size = e.lengthSync();
-        items.add((path: relative, modified: e.lastModifiedSync(), size: size, pieces: () => _fileContent(e.path)));
+        items.add((path: path, size: notUtf8 ? 0 : e.lengthSync(), pieces: () => _fileContent(e.path)));
       case Directory():
-        items.add((path: relative, modified: e.statSync().modified, size: 0, pieces: null));
+        items.add((path: path, size: 0, pieces: null));
+        // what is inside cannot be listed, and the import fails at the folder
+        if (!notUtf8) stack.add(('$path/', _sortedEntries(e.path)));
       default: // links
     }
   }
-  return (items: items, close: () {});
+  return (items: items, check: () {}, close: () {});
+}
+
+/// The entries of the folder at [path] by the UTF-8 bytes of their names,
+/// each with whether its name is not UTF-8.
+Iterator<(FileSystemEntity, bool)> _sortedEntries(String path) {
+  final entries = Directory(path).listSync(followLinks: false);
+  final count = <String, int>{};
+  for (final e in entries) {
+    count[e.path] = (count[e.path] ?? 0) + 1;
+  }
+  final keys = {for (final e in entries) e: utf8.encode(e.path)};
+  return [
+    for (final e in entries..sort((a, b) => _compareBytes(keys[a]!, keys[b]!)))
+      (
+        e,
+        e.path.contains('\uFFFD') &&
+            (count[e.path]! > 1 ||
+                FileSystemEntity.typeSync(e.path, followLinks: false) == FileSystemEntityType.notFound),
+      ),
+  ].iterator;
+}
+
+/// Marks a name that is not UTF-8: a lone surrogate makes it not valid.
+const _notUtf8 = '\uD800';
+
+/// [raw] decoded as UTF-8; bytes that are not UTF-8 become a name that is
+/// not valid (it starts with a lone surrogate), so that creating it fails
+/// with `INVALID_NAME`.
+String _decodeName(List<int> raw) {
+  try {
+    return decodeUtf8(raw);
+  } on FormatException {
+    return '$_notUtf8${decodeUtf8(raw, allowMalformed: true)}';
+  }
+}
+
+/// A `/`-separated path of [raw] bytes, each name decoded by [_decodeName].
+String _decodePath(List<int> raw) {
+  final names = <String>[];
+  var start = 0;
+  for (var i = 0; i <= raw.length; i++) {
+    if (i == raw.length || raw[i] == 0x2F) {
+      names.add(_decodeName(raw.sublist(start, i)));
+      start = i + 1;
+    }
+  }
+  return names.join('/');
 }
 
 /// A file's content, 4 MiB at a time; the file is open only while a piece is
@@ -448,9 +582,9 @@ _ImportSource _zipSource(String path) {
   final zip = ZipReader(path);
   return (
     items: [
-      for (final e in zip.entries)
-        (path: e.name, modified: e.modified, size: e.size, pieces: e.isDirectory ? null : () => zip.read(e)),
+      for (final e in zip.entries) (path: e.name, size: e.size, pieces: e.isDirectory ? null : () => zip.read(e)),
     ],
+    check: zip.check,
     close: zip.close,
   );
 }
@@ -473,43 +607,85 @@ _ImportSource _sqlarSource(String path) {
       archive.execute('PRAGMA trusted_schema = OFF');
       final type = archive.select("SELECT type FROM sqlite_schema WHERE name = 'sqlar' COLLATE NOCASE").firstOrNull;
       if (type?['type'] != 'table') throw const FormatException('Not an SQLite Archive: no table sqlar');
+      final rowid = _sqlarRowid(archive);
       return [
-        for (final row in selectExact(
-          archive,
-          'SELECT ${exactColumn('name')}, mode, mtime, sz, typeof(data) AS data_type FROM sqlar ORDER BY name',
+        for (final row in archive.select(
+          "SELECT CASE typeof(name) WHEN 'text' THEN CAST(name AS BLOB) ELSE name END AS name, "
+          "typeof(name) = 'text' AS name_is_text, mode, mtime, sz, typeof(data) AS data_type, "
+          "${rowid ?? 'NULL'} AS row_key FROM sqlar ORDER BY name",
         ))
-          ?_sqlarItem(archive, row, guarded),
+          ?_sqlarItem(archive, row, rowid, guarded),
       ];
     });
-    return (items: items, close: archive.close);
+    return (items: items, check: () {}, close: archive.close);
   } catch (_) {
     archive.close();
     rethrow;
   }
 }
 
+/// A name of the rowid of `sqlar` that no column of it takes, or `null` for a
+/// table without rowid or with columns of all three names.
+String? _sqlarRowid(CommonDatabase archive) {
+  final withoutRowid = archive
+      .select("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = 'sqlar' COLLATE NOCASE")
+      .firstOrNull?['wr'];
+  if (withoutRowid == 1) return null;
+  final taken = {
+    for (final row in archive.select("SELECT name FROM pragma_table_xinfo('sqlar')"))
+      if (row['name'] case final String name) name.toLowerCase(),
+  };
+  return const ['rowid', '_rowid_', 'oid'].where((alias) => !taken.contains(alias)).firstOrNull;
+}
+
+/// The stored data of one row of `sqlar`: by the rowid the listing read, so
+/// that a crafted `name` column that compares without case (`COLLATE NOCASE`)
+/// cannot give one entry another's data; or, in a table without rowid, by the
+/// exact bytes of its name, where two rows with that name are a damaged
+/// archive.
+Object? _sqlarData(CommonDatabase archive, String name, String? rowid, Object? key) {
+  if (rowid != null && key is int) {
+    final found = archive.select('SELECT data FROM sqlar WHERE $rowid = ?', [key]);
+    if (found.isEmpty) throw FormatException('The archive entry "$name" is not a BLOB');
+    return found.first['data'];
+  }
+  // the exact bytes, whatever collation the column has
+  final found = archive.select('SELECT data FROM sqlar WHERE name = ? COLLATE BINARY', [name]);
+  if (found.isEmpty) throw FormatException('The archive entry "$name" is not a BLOB');
+  if (found.length > 1) throw FormatException('Two archive entries are named "$name"');
+  return found.first['data'];
+}
+
 /// One row of `sqlar` as an item, `null` for a link; a [FormatException] for
 /// a value of the wrong type.
-_ImportItem? _sqlarItem(CommonDatabase archive, Map<String, Object?> row, T Function<T>(T Function()) guarded) {
-  final (name, mode, mtime, size, dataType) = (row['name'], row['mode'], row['mtime'], row['sz'], row['data_type']);
-  if (name is! String || mode is! int || mtime is! int || size is! int || size < 0) {
+_ImportItem? _sqlarItem(
+  CommonDatabase archive,
+  Map<String, Object?> row,
+  String? rowid,
+  T Function<T>(T Function()) guarded,
+) {
+  final (raw, mode, mtime, size, dataType) = (row['name'], row['mode'], row['mtime'], row['sz'], row['data_type']);
+  final key = row['row_key'];
+  if (row['name_is_text'] != 1 || raw is! Uint8List || mode is! int || mtime is! int || size is! int || size < 0) {
     throw const FormatException('An SQLite Archive row has a value of the wrong type');
   }
+  // a name that is not UTF-8 fails at its entry
+  final name = _decodePath(raw);
   if (dataType != 'blob' && dataType != 'null') throw FormatException('The archive entry "$name" is not a BLOB');
-  // DateTime covers ±8.64e15 ms
-  if (mtime.abs() > 8640000000000) throw FormatException('The archive entry "$name" has an invalid time');
+  // ±8.64e15 ms, as every implementation reads it (abs() of the smallest
+  // integer is negative)
+  if (mtime > 8640000000000 || mtime < -8640000000000) {
+    throw FormatException('The archive entry "$name" has an invalid time');
+  }
   final kind = mode & 0xf000;
   if (kind != 0x4000 && kind != 0x8000) return null;
   return (
     path: name,
-    modified: DateTime.fromMillisecondsSinceEpoch(mtime * 1000, isUtc: true),
     size: kind == 0x4000 ? 0 : size,
     pieces: kind == 0x4000
         ? null
         : () sync* {
-            final data = guarded(
-              () => archive.select('SELECT data FROM sqlar WHERE name = ?', [name]).firstOrNull?['data'],
-            );
+            final data = guarded(() => _sqlarData(archive, name, rowid, key));
             if (data is! Uint8List?) throw FormatException('The archive entry "$name" is not a BLOB');
             final stored = data ?? Uint8List(0);
             // zlib-compressed unless it is as long as the file
@@ -525,3 +701,19 @@ _ImportItem? _sqlarItem(CommonDatabase archive, Map<String, Object?> row, T Func
           },
   );
 }
+
+/// Every code point of [s] by its simple lowercase mapping (UnicodeData.txt
+/// field 13): no final sigma, no mapping to several code points, U+0130 to
+/// U+0069. Folder export compares names with it; Dart's Unicode tables may be
+/// older than the newest standard.
+String _simpleLower(String s) => String.fromCharCodes([
+  for (final r in s.runes)
+    if (r == 0x130)
+      0x69
+    else
+      ...() {
+        final lower = String.fromCharCode(r).toLowerCase().runes;
+        // a mapping to several code points is not a simple one
+        return lower.length == 1 ? lower : [r];
+      }(),
+]);

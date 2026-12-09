@@ -67,7 +67,7 @@ func (id *ID) UnmarshalText(b []byte) error {
 func idFromBytes(b []byte) (ID, error) {
 	var id ID
 	if len(b) != len(id) {
-		return id, fmt.Errorf("amqhora: stored ID has %d bytes", len(b))
+		return id, fail(CodeCorrupt, "a stored ID has %d bytes", len(b))
 	}
 	copy(id[:], b)
 	return id, nil

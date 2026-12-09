@@ -36,8 +36,11 @@ String exactColumn(String column, [String? alias]) {
 /// value that is text in the database is a [String] here, and every other
 /// value is as `package:sqlite3` gives it. Throws a [FormatException] for
 /// text that is not UTF-8, as `package:sqlite3` does.
-List<Map<String, Object?>> selectExact(CommonDatabase db, String sql, [List<Object?> args = const []]) {
-  final result = db.select(sql, args);
+List<Map<String, Object?>> selectExact(CommonDatabase db, String sql, [List<Object?> args = const []]) =>
+    exactRows(db.select(sql, args));
+
+/// [selectExact] for rows already read.
+List<Map<String, Object?>> exactRows(ResultSet result) {
   final names = result.columnNames;
   final exact = <String>{
     for (final n in names)

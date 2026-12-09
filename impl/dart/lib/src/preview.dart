@@ -27,7 +27,9 @@ final class AmqhoraPreview {
   final String mediaType;
 
   final Uint8List image;
-  final DateTime createdAt;
+
+  /// Unix milliseconds (UTC), as stored.
+  final int createdAt;
 
   /// Stored encrypted, as every preview of a file with sealed content.
   final bool isSealed;

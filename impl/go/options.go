@@ -2,6 +2,7 @@ package amqhora
 
 import (
 	"crypto/rand"
+	"fmt"
 	"io"
 )
 
@@ -22,6 +23,7 @@ type openOptions struct {
 	ids                      IDSource
 	random                   io.Reader
 	argonMemory, argonPasses uint32
+	argonSet                 bool // by WithArgon2, checked by check
 }
 
 type createOptions struct {
@@ -86,20 +88,32 @@ func WithRandom(r io.Reader) Option {
 	})
 }
 
-// WithArgon2 sets the cost of new passwords: memory in KiB (at least 8) and
-// passes (default DefaultArgon2MemoryKiB, DefaultArgon2Passes). Lower it only
-// for tests; the cost is stored with each password, so any reader can unlock.
+// WithArgon2 sets the cost of new passwords: memory in KiB, 8 to 1,048,576
+// (1 GiB), and passes, 1 to 16 (default DefaultArgon2MemoryKiB,
+// DefaultArgon2Passes): what every reader accepts. Create and Open return a
+// plain error for values outside. Lower it only for tests; the cost is stored
+// with each password, so any reader can unlock.
 func WithArgon2(memoryKiB, passes uint32) Option {
 	return sharedOption(func(o *openOptions) {
-		o.argonMemory, o.argonPasses = max(memoryKiB, 8), max(passes, 1)
+		o.argonMemory, o.argonPasses, o.argonSet = memoryKiB, passes, true
 	})
+}
+
+// check returns a plain error for an option out of range.
+func (o *openOptions) check() error {
+	if o.argonSet && (o.argonMemory < 8 || o.argonMemory > maxArgon2MemoryKiB || o.argonPasses < 1 ||
+		o.argonPasses > maxArgon2Passes) {
+		return fmt.Errorf("amqhora: Argon2id cost %d KiB, %d passes is not between 8 and %d KiB, 1 and %d passes",
+			o.argonMemory, o.argonPasses, maxArgon2MemoryKiB, maxArgon2Passes)
+	}
+	return nil
 }
 
 func (o *openOptions) defaults() {
 	if o.random == nil {
 		o.random = rand.Reader
 	}
-	if o.argonMemory == 0 {
+	if !o.argonSet {
 		o.argonMemory, o.argonPasses = DefaultArgon2MemoryKiB, DefaultArgon2Passes
 	}
 	if o.clock == nil {

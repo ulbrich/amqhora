@@ -1,0 +1,2334 @@
+{
+ "meta": {
+  "date": "2026-12-09 15:00 UTC",
+  "scale": 1.0,
+  "runs": 5,
+  "machine": {
+   "cpu": "Apple",
+   "arch": "aarch64",
+   "cores": 14,
+   "memory_gib": 23.8,
+   "os": "Docker Hardened Images/Debian GNU/Linux 13 (trixie), kernel 7.0.14-sailor.8-arm64-16k",
+   "python": "3.14.10"
+  },
+  "toolchains": {
+   "dart": "Dart SDK version: 3.14.2 (stable) (Tue Dec 1 00:07:37 2026 -0800) on \"linux_arm64\"",
+   "go": "go version go1.27.4 linux/arm64",
+   "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+   "kotlin": "OpenJDK Runtime Environment Temurin-21.0.13.1+2, Kotlin 2.2.21",
+   "kotlin-warm": "OpenJDK Runtime Environment Temurin-21.0.13.1+2, Kotlin 2.2.21"
+  }
+ },
+ "results": [
+  {
+   "workload": "tree",
+   "phase": "create",
+   "lang": "dart",
+   "ops": 10000,
+   "bytes": 0,
+   "seconds": [
+    5.85079,
+    5.967874,
+    7.485251,
+    6.820143,
+    6.41231
+   ],
+   "median": 6.41231,
+   "min": 5.85079,
+   "max": 7.485251
+  },
+  {
+   "workload": "tree",
+   "phase": "create",
+   "lang": "go",
+   "ops": 10000,
+   "bytes": 0,
+   "seconds": [
+    6.297283711,
+    6.498951128,
+    10.477207838,
+    16.323303424,
+    9.361620421
+   ],
+   "median": 9.361620421,
+   "min": 6.297283711,
+   "max": 16.323303424
+  },
+  {
+   "workload": "tree",
+   "phase": "create",
+   "lang": "rust",
+   "ops": 10000,
+   "bytes": 0,
+   "seconds": [
+    4.85525671,
+    5.320959919,
+    12.581248297,
+    7.257586087,
+    10.980809838999999
+   ],
+   "median": 7.257586087,
+   "min": 4.85525671,
+   "max": 12.581248297
+  },
+  {
+   "workload": "tree",
+   "phase": "create",
+   "lang": "kotlin",
+   "ops": 10000,
+   "bytes": 0,
+   "seconds": [
+    5.383922669,
+    6.18805542,
+    7.76944367,
+    12.334353464,
+    10.978778047
+   ],
+   "median": 7.76944367,
+   "min": 5.383922669,
+   "max": 12.334353464
+  },
+  {
+   "workload": "tree",
+   "phase": "create",
+   "lang": "kotlin-warm",
+   "ops": 10000,
+   "bytes": 0,
+   "seconds": [
+    5.341870211,
+    5.571341128,
+    6.728711336,
+    7.891655254,
+    12.385461839
+   ],
+   "median": 6.728711336,
+   "min": 5.341870211,
+   "max": 12.385461839
+  },
+  {
+   "workload": "small-writes",
+   "phase": "write",
+   "lang": "dart",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    1.140161,
+    0.847128,
+    1.316833,
+    1.363329,
+    1.116993
+   ],
+   "median": 1.140161,
+   "min": 0.847128,
+   "max": 1.363329
+  },
+  {
+   "workload": "small-writes",
+   "phase": "write",
+   "lang": "go",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.919488708,
+    0.911578167,
+    1.335160459,
+    0.917069959,
+    1.352000959
+   ],
+   "median": 0.919488708,
+   "min": 0.911578167,
+   "max": 1.352000959
+  },
+  {
+   "workload": "small-writes",
+   "phase": "write",
+   "lang": "rust",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.871982709,
+    0.7592965,
+    0.944761084,
+    0.569173084,
+    2.251527376
+   ],
+   "median": 0.871982709,
+   "min": 0.569173084,
+   "max": 2.251527376
+  },
+  {
+   "workload": "small-writes",
+   "phase": "write",
+   "lang": "kotlin",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.967770834,
+    0.730166958,
+    0.685830417,
+    0.846231001,
+    0.608762084
+   ],
+   "median": 0.730166958,
+   "min": 0.608762084,
+   "max": 0.967770834
+  },
+  {
+   "workload": "small-writes",
+   "phase": "write",
+   "lang": "kotlin-warm",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.58560175,
+    0.7817625,
+    1.326796876,
+    0.732950334,
+    0.727847208
+   ],
+   "median": 0.732950334,
+   "min": 0.58560175,
+   "max": 1.326796876
+  },
+  {
+   "workload": "history",
+   "phase": "write",
+   "lang": "dart",
+   "ops": 500,
+   "bytes": 8192000,
+   "seconds": [
+    0.455776,
+    0.481663,
+    0.422758,
+    0.411204,
+    0.428914
+   ],
+   "median": 0.428914,
+   "min": 0.411204,
+   "max": 0.481663
+  },
+  {
+   "workload": "history",
+   "phase": "write",
+   "lang": "go",
+   "ops": 500,
+   "bytes": 8192000,
+   "seconds": [
+    0.411928083,
+    0.400336667,
+    0.397407375,
+    0.416536375,
+    0.39522525
+   ],
+   "median": 0.400336667,
+   "min": 0.39522525,
+   "max": 0.416536375
+  },
+  {
+   "workload": "history",
+   "phase": "write",
+   "lang": "rust",
+   "ops": 500,
+   "bytes": 8192000,
+   "seconds": [
+    0.291601917,
+    0.2946035,
+    0.294729458,
+    0.358874833,
+    0.274786333
+   ],
+   "median": 0.2946035,
+   "min": 0.274786333,
+   "max": 0.358874833
+  },
+  {
+   "workload": "history",
+   "phase": "write",
+   "lang": "kotlin",
+   "ops": 500,
+   "bytes": 8192000,
+   "seconds": [
+    0.422718875,
+    0.417476459,
+    0.451064542,
+    0.410850208,
+    0.426322833
+   ],
+   "median": 0.422718875,
+   "min": 0.410850208,
+   "max": 0.451064542
+  },
+  {
+   "workload": "history",
+   "phase": "write",
+   "lang": "kotlin-warm",
+   "ops": 500,
+   "bytes": 8192000,
+   "seconds": [
+    0.387492126,
+    0.339077625,
+    0.327869458,
+    0.327439792,
+    0.332869375
+   ],
+   "median": 0.332869375,
+   "min": 0.327439792,
+   "max": 0.387492126
+  },
+  {
+   "workload": "large",
+   "phase": "write",
+   "lang": "dart",
+   "ops": 1,
+   "bytes": 268435456,
+   "seconds": [
+    1.388926,
+    1.338904,
+    1.339587,
+    1.343641,
+    1.349833
+   ],
+   "median": 1.343641,
+   "min": 1.338904,
+   "max": 1.388926
+  },
+  {
+   "workload": "large",
+   "phase": "write",
+   "lang": "go",
+   "ops": 1,
+   "bytes": 268435456,
+   "seconds": [
+    0.476056167,
+    0.459461375,
+    0.465682125,
+    0.458254708,
+    0.461670167
+   ],
+   "median": 0.461670167,
+   "min": 0.458254708,
+   "max": 0.476056167
+  },
+  {
+   "workload": "large",
+   "phase": "write",
+   "lang": "rust",
+   "ops": 1,
+   "bytes": 268435456,
+   "seconds": [
+    0.403628251,
+    0.412529001,
+    0.401292417,
+    0.394185,
+    0.390721583
+   ],
+   "median": 0.401292417,
+   "min": 0.390721583,
+   "max": 0.412529001
+  },
+  {
+   "workload": "large",
+   "phase": "write",
+   "lang": "kotlin",
+   "ops": 1,
+   "bytes": 268435456,
+   "seconds": [
+    0.451993708,
+    0.449273625,
+    0.458619209,
+    0.448909584,
+    0.44776725
+   ],
+   "median": 0.449273625,
+   "min": 0.44776725,
+   "max": 0.458619209
+  },
+  {
+   "workload": "large",
+   "phase": "write",
+   "lang": "kotlin-warm",
+   "ops": 1,
+   "bytes": 268435456,
+   "seconds": [
+    0.348530042,
+    0.356857792,
+    0.357885292,
+    0.352808042,
+    0.359404042
+   ],
+   "median": 0.356857792,
+   "min": 0.348530042,
+   "max": 0.359404042
+  },
+  {
+   "workload": "large",
+   "phase": "read",
+   "lang": "dart",
+   "ops": 1,
+   "bytes": 268435456,
+   "seconds": [
+    1.150734,
+    1.15195,
+    1.152964,
+    1.153891,
+    1.151653
+   ],
+   "median": 1.15195,
+   "min": 1.150734,
+   "max": 1.153891
+  },
+  {
+   "workload": "large",
+   "phase": "read",
+   "lang": "go",
+   "ops": 1,
+   "bytes": 268435456,
+   "seconds": [
+    0.146945208,
+    0.142213333,
+    0.145015876,
+    0.1479465,
+    0.138790333
+   ],
+   "median": 0.145015876,
+   "min": 0.138790333,
+   "max": 0.1479465
+  },
+  {
+   "workload": "large",
+   "phase": "read",
+   "lang": "rust",
+   "ops": 1,
+   "bytes": 268435456,
+   "seconds": [
+    0.13165125,
+    0.132224417,
+    0.132291875,
+    0.132471959,
+    0.133074959
+   ],
+   "median": 0.132291875,
+   "min": 0.13165125,
+   "max": 0.133074959
+  },
+  {
+   "workload": "large",
+   "phase": "read",
+   "lang": "kotlin",
+   "ops": 1,
+   "bytes": 268435456,
+   "seconds": [
+    0.140285916,
+    0.140422333,
+    0.141635125,
+    0.140771959,
+    0.140363459
+   ],
+   "median": 0.140422333,
+   "min": 0.140285916,
+   "max": 0.141635125
+  },
+  {
+   "workload": "large",
+   "phase": "read",
+   "lang": "kotlin-warm",
+   "ops": 1,
+   "bytes": 268435456,
+   "seconds": [
+    0.138792084,
+    0.137203583,
+    0.138736167,
+    0.136411458,
+    0.138146208
+   ],
+   "median": 0.138146208,
+   "min": 0.136411458,
+   "max": 0.138792084
+  },
+  {
+   "workload": "reads",
+   "phase": "read",
+   "lang": "dart",
+   "ops": 3000,
+   "bytes": 12288000,
+   "seconds": [
+    0.198998,
+    0.204798,
+    0.197815,
+    0.199326,
+    0.200306
+   ],
+   "median": 0.199326,
+   "min": 0.197815,
+   "max": 0.204798
+  },
+  {
+   "workload": "reads",
+   "phase": "read",
+   "lang": "go",
+   "ops": 3000,
+   "bytes": 12288000,
+   "seconds": [
+    0.124861917,
+    0.124841292,
+    0.132258625,
+    0.132628417,
+    0.125781166
+   ],
+   "median": 0.125781166,
+   "min": 0.124841292,
+   "max": 0.132628417
+  },
+  {
+   "workload": "reads",
+   "phase": "read",
+   "lang": "rust",
+   "ops": 3000,
+   "bytes": 12288000,
+   "seconds": [
+    0.070895541,
+    0.070755708,
+    0.069593708,
+    0.071906667,
+    0.070850959
+   ],
+   "median": 0.070850959,
+   "min": 0.069593708,
+   "max": 0.071906667
+  },
+  {
+   "workload": "reads",
+   "phase": "read",
+   "lang": "kotlin",
+   "ops": 3000,
+   "bytes": 12288000,
+   "seconds": [
+    0.110961458,
+    0.111035291,
+    0.1119625,
+    0.111347,
+    0.112174708
+   ],
+   "median": 0.111347,
+   "min": 0.110961458,
+   "max": 0.112174708
+  },
+  {
+   "workload": "reads",
+   "phase": "read",
+   "lang": "kotlin-warm",
+   "ops": 3000,
+   "bytes": 12288000,
+   "seconds": [
+    0.0901915,
+    0.089415917,
+    0.090065542,
+    0.092261792,
+    0.090722583
+   ],
+   "median": 0.0901915,
+   "min": 0.089415917,
+   "max": 0.092261792
+  },
+  {
+   "workload": "encryption",
+   "phase": "write",
+   "lang": "dart",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    1.349151,
+    1.366244,
+    1.860239,
+    1.707371,
+    1.363229
+   ],
+   "median": 1.366244,
+   "min": 1.349151,
+   "max": 1.860239
+  },
+  {
+   "workload": "encryption",
+   "phase": "write",
+   "lang": "go",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    1.519493417,
+    1.497812001,
+    2.02343746,
+    1.939476376,
+    1.4995371259999999
+   ],
+   "median": 1.519493417,
+   "min": 1.497812001,
+   "max": 2.02343746
+  },
+  {
+   "workload": "encryption",
+   "phase": "write",
+   "lang": "rust",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    1.211023458,
+    1.218730543,
+    1.6419313340000001,
+    3.020135793,
+    1.292581501
+   ],
+   "median": 1.292581501,
+   "min": 1.211023458,
+   "max": 3.020135793
+  },
+  {
+   "workload": "encryption",
+   "phase": "write",
+   "lang": "kotlin",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    1.406076417,
+    1.425650167,
+    1.646146293,
+    1.414791834,
+    1.610881501
+   ],
+   "median": 1.425650167,
+   "min": 1.406076417,
+   "max": 1.646146293
+  },
+  {
+   "workload": "encryption",
+   "phase": "write",
+   "lang": "kotlin-warm",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    1.185599251,
+    1.544532876,
+    1.496018709,
+    1.255688584,
+    3.134633126
+   ],
+   "median": 1.496018709,
+   "min": 1.185599251,
+   "max": 3.134633126
+  },
+  {
+   "workload": "encryption",
+   "phase": "read",
+   "lang": "dart",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.079384,
+    0.079596,
+    0.08231,
+    0.085053,
+    0.082065
+   ],
+   "median": 0.082065,
+   "min": 0.079384,
+   "max": 0.085053
+  },
+  {
+   "workload": "encryption",
+   "phase": "read",
+   "lang": "go",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.050286959,
+    0.050590584,
+    0.050089625,
+    0.049687083,
+    0.049693333
+   ],
+   "median": 0.050089625,
+   "min": 0.049687083,
+   "max": 0.050590584
+  },
+  {
+   "workload": "encryption",
+   "phase": "read",
+   "lang": "rust",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.03049725,
+    0.030023667,
+    0.030853,
+    0.030849,
+    0.0305725
+   ],
+   "median": 0.0305725,
+   "min": 0.030023667,
+   "max": 0.030853
+  },
+  {
+   "workload": "encryption",
+   "phase": "read",
+   "lang": "kotlin",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.068864916,
+    0.0678535,
+    0.068384542,
+    0.066521458,
+    0.064754501
+   ],
+   "median": 0.0678535,
+   "min": 0.064754501,
+   "max": 0.068864916
+  },
+  {
+   "workload": "encryption",
+   "phase": "read",
+   "lang": "kotlin-warm",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.050630958,
+    0.050966459,
+    0.054391125,
+    0.053444041,
+    0.054755541
+   ],
+   "median": 0.053444041,
+   "min": 0.050630958,
+   "max": 0.054755541
+  },
+  {
+   "workload": "unlock",
+   "phase": "unlock",
+   "lang": "dart",
+   "ops": 1,
+   "bytes": 0,
+   "seconds": [
+    0.067784,
+    0.068709,
+    0.068308,
+    0.065461,
+    0.066953
+   ],
+   "median": 0.067784,
+   "min": 0.065461,
+   "max": 0.068709
+  },
+  {
+   "workload": "unlock",
+   "phase": "unlock",
+   "lang": "go",
+   "ops": 1,
+   "bytes": 0,
+   "seconds": [
+    0.107477208,
+    0.106798125,
+    0.103936709,
+    0.09774125,
+    0.103027625
+   ],
+   "median": 0.103936709,
+   "min": 0.09774125,
+   "max": 0.107477208
+  },
+  {
+   "workload": "unlock",
+   "phase": "unlock",
+   "lang": "rust",
+   "ops": 1,
+   "bytes": 0,
+   "seconds": [
+    0.067555125,
+    0.067993834,
+    0.069970376,
+    0.067913042,
+    0.067653209
+   ],
+   "median": 0.067913042,
+   "min": 0.067555125,
+   "max": 0.069970376
+  },
+  {
+   "workload": "unlock",
+   "phase": "unlock",
+   "lang": "kotlin",
+   "ops": 1,
+   "bytes": 0,
+   "seconds": [
+    0.107835959,
+    0.10599075,
+    0.105931333,
+    0.107302833,
+    0.109090292
+   ],
+   "median": 0.107302833,
+   "min": 0.105931333,
+   "max": 0.109090292
+  },
+  {
+   "workload": "unlock",
+   "phase": "unlock",
+   "lang": "kotlin-warm",
+   "ops": 1,
+   "bytes": 0,
+   "seconds": [
+    0.103593917,
+    0.101705167,
+    0.10390525,
+    0.104084792,
+    0.098971083
+   ],
+   "median": 0.103593917,
+   "min": 0.098971083,
+   "max": 0.104084792
+  },
+  {
+   "workload": "seal",
+   "phase": "seal",
+   "lang": "dart",
+   "ops": 1,
+   "bytes": 4096000,
+   "seconds": [
+    0.219588,
+    0.224818,
+    0.22988,
+    0.23222,
+    0.231423
+   ],
+   "median": 0.22988,
+   "min": 0.219588,
+   "max": 0.23222
+  },
+  {
+   "workload": "seal",
+   "phase": "seal",
+   "lang": "go",
+   "ops": 1,
+   "bytes": 4096000,
+   "seconds": [
+    0.185697708,
+    0.182376126,
+    0.183919875,
+    0.178754541,
+    0.199514417
+   ],
+   "median": 0.183919875,
+   "min": 0.178754541,
+   "max": 0.199514417
+  },
+  {
+   "workload": "seal",
+   "phase": "seal",
+   "lang": "rust",
+   "ops": 1,
+   "bytes": 4096000,
+   "seconds": [
+    0.0687285,
+    0.06831225,
+    0.06910825,
+    0.067990166,
+    0.067655042
+   ],
+   "median": 0.06831225,
+   "min": 0.067655042,
+   "max": 0.06910825
+  },
+  {
+   "workload": "seal",
+   "phase": "seal",
+   "lang": "kotlin",
+   "ops": 1,
+   "bytes": 4096000,
+   "seconds": [
+    0.161551625,
+    0.1641725,
+    0.159813791,
+    0.156944042,
+    0.161911
+   ],
+   "median": 0.161551625,
+   "min": 0.156944042,
+   "max": 0.1641725
+  },
+  {
+   "workload": "seal",
+   "phase": "seal",
+   "lang": "kotlin-warm",
+   "ops": 1,
+   "bytes": 4096000,
+   "seconds": [
+    0.103479,
+    0.103257209,
+    0.101269042,
+    0.102777542,
+    0.108895958
+   ],
+   "median": 0.103257209,
+   "min": 0.101269042,
+   "max": 0.108895958
+  },
+  {
+   "workload": "signatures",
+   "phase": "sign",
+   "lang": "dart",
+   "ops": 1000,
+   "bytes": 0,
+   "seconds": [
+    0.768985,
+    0.948676,
+    0.91638,
+    0.72851,
+    0.765307
+   ],
+   "median": 0.768985,
+   "min": 0.72851,
+   "max": 0.948676
+  },
+  {
+   "workload": "signatures",
+   "phase": "sign",
+   "lang": "go",
+   "ops": 1000,
+   "bytes": 0,
+   "seconds": [
+    0.605746126,
+    0.825321084,
+    0.782888,
+    0.808498583,
+    0.8699635
+   ],
+   "median": 0.808498583,
+   "min": 0.605746126,
+   "max": 0.8699635
+  },
+  {
+   "workload": "signatures",
+   "phase": "sign",
+   "lang": "rust",
+   "ops": 1000,
+   "bytes": 0,
+   "seconds": [
+    0.724397417,
+    1.439912125,
+    0.795034167,
+    0.744578125,
+    0.762739459
+   ],
+   "median": 0.762739459,
+   "min": 0.724397417,
+   "max": 1.439912125
+  },
+  {
+   "workload": "signatures",
+   "phase": "sign",
+   "lang": "kotlin",
+   "ops": 1000,
+   "bytes": 0,
+   "seconds": [
+    0.620574042,
+    1.128487834,
+    0.755895125,
+    0.794334917,
+    0.813942543
+   ],
+   "median": 0.794334917,
+   "min": 0.620574042,
+   "max": 1.128487834
+  },
+  {
+   "workload": "signatures",
+   "phase": "sign",
+   "lang": "kotlin-warm",
+   "ops": 1000,
+   "bytes": 0,
+   "seconds": [
+    0.673748958,
+    0.763715167,
+    0.761165042,
+    0.952824834,
+    0.727771292
+   ],
+   "median": 0.761165042,
+   "min": 0.673748958,
+   "max": 0.952824834
+  },
+  {
+   "workload": "signatures",
+   "phase": "verify",
+   "lang": "dart",
+   "ops": 1000,
+   "bytes": 0,
+   "seconds": [
+    0.066806,
+    0.067038,
+    0.067073,
+    0.06736,
+    0.067006
+   ],
+   "median": 0.067038,
+   "min": 0.066806,
+   "max": 0.06736
+  },
+  {
+   "workload": "signatures",
+   "phase": "verify",
+   "lang": "go",
+   "ops": 1000,
+   "bytes": 0,
+   "seconds": [
+    0.069436791,
+    0.068010625,
+    0.065983792,
+    0.065836792,
+    0.065900709
+   ],
+   "median": 0.065983792,
+   "min": 0.065836792,
+   "max": 0.069436791
+  },
+  {
+   "workload": "signatures",
+   "phase": "verify",
+   "lang": "rust",
+   "ops": 1000,
+   "bytes": 0,
+   "seconds": [
+    0.047919126,
+    0.047428667,
+    0.04739875,
+    0.048042834,
+    0.047820625
+   ],
+   "median": 0.047820625,
+   "min": 0.04739875,
+   "max": 0.048042834
+  },
+  {
+   "workload": "signatures",
+   "phase": "verify",
+   "lang": "kotlin",
+   "ops": 1000,
+   "bytes": 0,
+   "seconds": [
+    1.974344584,
+    1.982083418,
+    1.974570251,
+    1.968348376,
+    1.971213167
+   ],
+   "median": 1.974344584,
+   "min": 1.968348376,
+   "max": 1.982083418
+  },
+  {
+   "workload": "signatures",
+   "phase": "verify",
+   "lang": "kotlin-warm",
+   "ops": 1000,
+   "bytes": 0,
+   "seconds": [
+    1.927622584,
+    1.883414793,
+    1.872872542,
+    1.925235501,
+    1.871325335
+   ],
+   "median": 1.883414793,
+   "min": 1.871325335,
+   "max": 1.927622584
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-zip",
+   "lang": "dart",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.111611,
+    0.12122,
+    0.118802,
+    0.123268,
+    0.111135
+   ],
+   "median": 0.118802,
+   "min": 0.111135,
+   "max": 0.123268
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-zip",
+   "lang": "go",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.152046875,
+    0.156641209,
+    0.156689,
+    0.160643834,
+    0.160606417
+   ],
+   "median": 0.156689,
+   "min": 0.152046875,
+   "max": 0.160643834
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-zip",
+   "lang": "rust",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.073179417,
+    0.070089625,
+    0.068996209,
+    0.068723375,
+    0.074119041
+   ],
+   "median": 0.070089625,
+   "min": 0.068723375,
+   "max": 0.074119041
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-zip",
+   "lang": "kotlin",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.092549959,
+    0.09273575,
+    0.090685166,
+    0.092025583,
+    0.091654083
+   ],
+   "median": 0.092025583,
+   "min": 0.090685166,
+   "max": 0.09273575
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-zip",
+   "lang": "kotlin-warm",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.076207167,
+    0.076460666,
+    0.075746917,
+    0.076763542,
+    0.076291167
+   ],
+   "median": 0.076291167,
+   "min": 0.075746917,
+   "max": 0.076763542
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-zip",
+   "lang": "dart",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.230355,
+    0.23476,
+    0.226962,
+    0.228456,
+    0.216902
+   ],
+   "median": 0.228456,
+   "min": 0.216902,
+   "max": 0.23476
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-zip",
+   "lang": "go",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.264300876,
+    0.274304583,
+    0.263193334,
+    0.269036583,
+    0.259046917
+   ],
+   "median": 0.264300876,
+   "min": 0.259046917,
+   "max": 0.274304583
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-zip",
+   "lang": "rust",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.076835917,
+    0.07746825,
+    0.075104875,
+    0.073493708,
+    0.075694876
+   ],
+   "median": 0.075694876,
+   "min": 0.073493708,
+   "max": 0.07746825
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-zip",
+   "lang": "kotlin",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.1317255,
+    0.124603958,
+    0.125245625,
+    0.141098292,
+    0.126283625
+   ],
+   "median": 0.126283625,
+   "min": 0.124603958,
+   "max": 0.141098292
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-zip",
+   "lang": "kotlin-warm",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.086600542,
+    0.085558667,
+    0.086695083,
+    0.085099625,
+    0.085297958
+   ],
+   "median": 0.085558667,
+   "min": 0.085099625,
+   "max": 0.086695083
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-sqlar",
+   "lang": "dart",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.116209,
+    0.106468,
+    0.111626,
+    0.105591,
+    0.108459
+   ],
+   "median": 0.108459,
+   "min": 0.105591,
+   "max": 0.116209
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-sqlar",
+   "lang": "go",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.124489625,
+    0.15990025,
+    0.1527085,
+    0.15885025,
+    0.156024751
+   ],
+   "median": 0.156024751,
+   "min": 0.124489625,
+   "max": 0.15990025
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-sqlar",
+   "lang": "rust",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.059168209,
+    0.070914084,
+    0.070519792,
+    0.072900292,
+    0.068098209
+   ],
+   "median": 0.070519792,
+   "min": 0.059168209,
+   "max": 0.072900292
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-sqlar",
+   "lang": "kotlin",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.083310375,
+    0.084725125,
+    0.085995791,
+    0.0837445,
+    0.084821458
+   ],
+   "median": 0.084725125,
+   "min": 0.083310375,
+   "max": 0.085995791
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-sqlar",
+   "lang": "kotlin-warm",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.082737459,
+    0.078763584,
+    0.08239525,
+    0.078889417,
+    0.081029666
+   ],
+   "median": 0.081029666,
+   "min": 0.078763584,
+   "max": 0.082737459
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-sqlar",
+   "lang": "dart",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.209776,
+    0.211371,
+    0.209722,
+    0.210574,
+    0.213409
+   ],
+   "median": 0.210574,
+   "min": 0.209722,
+   "max": 0.213409
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-sqlar",
+   "lang": "go",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.281649,
+    0.282228,
+    0.274047334,
+    0.27207275,
+    0.269701042
+   ],
+   "median": 0.274047334,
+   "min": 0.269701042,
+   "max": 0.282228
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-sqlar",
+   "lang": "rust",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.067205583,
+    0.089880708,
+    0.084666208,
+    0.079820333,
+    0.081528333
+   ],
+   "median": 0.081528333,
+   "min": 0.067205583,
+   "max": 0.089880708
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-sqlar",
+   "lang": "kotlin",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.107340333,
+    0.103997667,
+    0.103706625,
+    0.102653417,
+    0.105600708
+   ],
+   "median": 0.103997667,
+   "min": 0.102653417,
+   "max": 0.107340333
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-sqlar",
+   "lang": "kotlin-warm",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.095279875,
+    0.093100041,
+    0.092358833,
+    0.092728416,
+    0.093709917
+   ],
+   "median": 0.093100041,
+   "min": 0.092358833,
+   "max": 0.095279875
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-folder",
+   "lang": "dart",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.235459,
+    0.233892,
+    0.217259,
+    0.224455,
+    0.232945
+   ],
+   "median": 0.232945,
+   "min": 0.217259,
+   "max": 0.235459
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-folder",
+   "lang": "go",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.196578958,
+    0.197322625,
+    0.207336042,
+    0.186474917,
+    0.189005083
+   ],
+   "median": 0.196578958,
+   "min": 0.186474917,
+   "max": 0.207336042
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-folder",
+   "lang": "rust",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.185013833,
+    0.174109375,
+    0.164620376,
+    0.181374292,
+    0.183547666
+   ],
+   "median": 0.181374292,
+   "min": 0.164620376,
+   "max": 0.185013833
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-folder",
+   "lang": "kotlin",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.239662,
+    0.198602334,
+    0.221272542,
+    0.204454583,
+    0.211873209
+   ],
+   "median": 0.211873209,
+   "min": 0.198602334,
+   "max": 0.239662
+  },
+  {
+   "workload": "exchange",
+   "phase": "export-folder",
+   "lang": "kotlin-warm",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.180900375,
+    0.179615458,
+    0.17709925,
+    0.196384208,
+    0.179378209
+   ],
+   "median": 0.179615458,
+   "min": 0.17709925,
+   "max": 0.196384208
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-folder",
+   "lang": "dart",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.357668,
+    0.504237,
+    0.507649,
+    0.485048,
+    0.492583
+   ],
+   "median": 0.492583,
+   "min": 0.357668,
+   "max": 0.507649
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-folder",
+   "lang": "go",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.271161625,
+    0.267279084,
+    0.279617791,
+    0.260118834,
+    0.266420584
+   ],
+   "median": 0.267279084,
+   "min": 0.260118834,
+   "max": 0.279617791
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-folder",
+   "lang": "rust",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.066085083,
+    0.076134917,
+    0.063152792,
+    0.074947834,
+    0.076627125
+   ],
+   "median": 0.074947834,
+   "min": 0.063152792,
+   "max": 0.076627125
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-folder",
+   "lang": "kotlin",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.107976416,
+    0.099324583,
+    0.098386458,
+    0.098936625,
+    0.099861125
+   ],
+   "median": 0.099324583,
+   "min": 0.098386458,
+   "max": 0.107976416
+  },
+  {
+   "workload": "exchange",
+   "phase": "import-folder",
+   "lang": "kotlin-warm",
+   "ops": 1000,
+   "bytes": 4096000,
+   "seconds": [
+    0.090256583,
+    0.091143916,
+    0.089564708,
+    0.089829167,
+    0.09110725
+   ],
+   "median": 0.090256583,
+   "min": 0.089564708,
+   "max": 0.091143916
+  },
+  {
+   "workload": "merge",
+   "phase": "merge",
+   "lang": "dart",
+   "ops": 1,
+   "bytes": 0,
+   "seconds": [
+    0.141938,
+    0.135474,
+    0.136518,
+    0.135248,
+    0.137045
+   ],
+   "median": 0.136518,
+   "min": 0.135248,
+   "max": 0.141938
+  },
+  {
+   "workload": "merge",
+   "phase": "merge",
+   "lang": "go",
+   "ops": 1,
+   "bytes": 0,
+   "seconds": [
+    0.158184792,
+    0.154613416,
+    0.154127917,
+    0.156749167,
+    0.152500167
+   ],
+   "median": 0.154613416,
+   "min": 0.152500167,
+   "max": 0.158184792
+  },
+  {
+   "workload": "merge",
+   "phase": "merge",
+   "lang": "rust",
+   "ops": 1,
+   "bytes": 0,
+   "seconds": [
+    0.08173675,
+    0.078930209,
+    0.078449625,
+    0.078725459,
+    0.083560459
+   ],
+   "median": 0.078930209,
+   "min": 0.078449625,
+   "max": 0.083560459
+  },
+  {
+   "workload": "merge",
+   "phase": "merge",
+   "lang": "kotlin",
+   "ops": 1,
+   "bytes": 0,
+   "seconds": [
+    0.160717001,
+    0.162370167,
+    0.160832125,
+    0.162293125,
+    0.16490075
+   ],
+   "median": 0.162293125,
+   "min": 0.160717001,
+   "max": 0.16490075
+  },
+  {
+   "workload": "merge",
+   "phase": "merge",
+   "lang": "kotlin-warm",
+   "ops": 1,
+   "bytes": 0,
+   "seconds": [
+    0.120188959,
+    0.119357375,
+    0.120885001,
+    0.12635925,
+    0.12193775
+   ],
+   "median": 0.120885001,
+   "min": 0.119357375,
+   "max": 0.12635925
+  },
+  {
+   "workload": "open",
+   "phase": "open",
+   "lang": "dart",
+   "ops": 20,
+   "bytes": 0,
+   "seconds": [
+    0.242447,
+    0.240152,
+    0.236392,
+    0.238204,
+    0.238345
+   ],
+   "median": 0.238345,
+   "min": 0.236392,
+   "max": 0.242447
+  },
+  {
+   "workload": "open",
+   "phase": "open",
+   "lang": "go",
+   "ops": 20,
+   "bytes": 0,
+   "seconds": [
+    0.465289333,
+    0.465939917,
+    0.47178275,
+    0.465151417,
+    0.467892542
+   ],
+   "median": 0.465939917,
+   "min": 0.465151417,
+   "max": 0.47178275
+  },
+  {
+   "workload": "open",
+   "phase": "open",
+   "lang": "rust",
+   "ops": 20,
+   "bytes": 0,
+   "seconds": [
+    0.267965708,
+    0.268451959,
+    0.27230625,
+    0.270217459,
+    0.272274458
+   ],
+   "median": 0.270217459,
+   "min": 0.267965708,
+   "max": 0.27230625
+  },
+  {
+   "workload": "open",
+   "phase": "open",
+   "lang": "kotlin",
+   "ops": 20,
+   "bytes": 0,
+   "seconds": [
+    0.405406083,
+    0.402712584,
+    0.415782417,
+    0.404984417,
+    0.407516792
+   ],
+   "median": 0.405406083,
+   "min": 0.402712584,
+   "max": 0.415782417
+  },
+  {
+   "workload": "open",
+   "phase": "open",
+   "lang": "kotlin-warm",
+   "ops": 20,
+   "bytes": 0,
+   "seconds": [
+    0.389335292,
+    0.389724959,
+    0.391069084,
+    0.396075,
+    0.391271709
+   ],
+   "median": 0.391069084,
+   "min": 0.389335292,
+   "max": 0.396075
+  },
+  {
+   "workload": "check",
+   "phase": "check",
+   "lang": "dart",
+   "ops": 1,
+   "bytes": 4096000,
+   "seconds": [
+    0.050795,
+    0.050809,
+    0.050484,
+    0.050613,
+    0.050256
+   ],
+   "median": 0.050613,
+   "min": 0.050256,
+   "max": 0.050809
+  },
+  {
+   "workload": "check",
+   "phase": "check",
+   "lang": "go",
+   "ops": 1,
+   "bytes": 4096000,
+   "seconds": [
+    0.06344975,
+    0.06377775,
+    0.064176333,
+    0.063812625,
+    0.063765375
+   ],
+   "median": 0.06377775,
+   "min": 0.06344975,
+   "max": 0.064176333
+  },
+  {
+   "workload": "check",
+   "phase": "check",
+   "lang": "rust",
+   "ops": 1,
+   "bytes": 4096000,
+   "seconds": [
+    0.03102825,
+    0.031514792,
+    0.031661459,
+    0.031837917,
+    0.03148325
+   ],
+   "median": 0.031514792,
+   "min": 0.03102825,
+   "max": 0.031837917
+  },
+  {
+   "workload": "check",
+   "phase": "check",
+   "lang": "kotlin",
+   "ops": 1,
+   "bytes": 4096000,
+   "seconds": [
+    0.045311041,
+    0.044812042,
+    0.043818416,
+    0.0448655,
+    0.045042375
+   ],
+   "median": 0.0448655,
+   "min": 0.043818416,
+   "max": 0.045311041
+  },
+  {
+   "workload": "check",
+   "phase": "check",
+   "lang": "kotlin-warm",
+   "ops": 1,
+   "bytes": 4096000,
+   "seconds": [
+    0.037899666,
+    0.037967333,
+    0.038256125,
+    0.037871042,
+    0.038264125
+   ],
+   "median": 0.037967333,
+   "min": 0.037871042,
+   "max": 0.038264125
+  }
+ ],
+ "sizes": [
+  {
+   "workload": "tree",
+   "name": "container",
+   "lang": "dart",
+   "bytes": 1748992
+  },
+  {
+   "workload": "tree",
+   "name": "container",
+   "lang": "go",
+   "bytes": 1748992
+  },
+  {
+   "workload": "tree",
+   "name": "container",
+   "lang": "rust",
+   "bytes": 1748992
+  },
+  {
+   "workload": "tree",
+   "name": "container",
+   "lang": "kotlin",
+   "bytes": 1748992
+  },
+  {
+   "workload": "tree",
+   "name": "container",
+   "lang": "kotlin-warm",
+   "bytes": 1748992
+  },
+  {
+   "workload": "small-writes",
+   "name": "container",
+   "lang": "dart",
+   "bytes": 5345280
+  },
+  {
+   "workload": "small-writes",
+   "name": "container",
+   "lang": "go",
+   "bytes": 5345280
+  },
+  {
+   "workload": "small-writes",
+   "name": "container",
+   "lang": "rust",
+   "bytes": 5345280
+  },
+  {
+   "workload": "small-writes",
+   "name": "container",
+   "lang": "kotlin",
+   "bytes": 5345280
+  },
+  {
+   "workload": "small-writes",
+   "name": "container",
+   "lang": "kotlin-warm",
+   "bytes": 5345280
+  },
+  {
+   "workload": "history",
+   "name": "container",
+   "lang": "dart",
+   "bytes": 8724480
+  },
+  {
+   "workload": "history",
+   "name": "container",
+   "lang": "go",
+   "bytes": 8724480
+  },
+  {
+   "workload": "history",
+   "name": "container",
+   "lang": "rust",
+   "bytes": 8724480
+  },
+  {
+   "workload": "history",
+   "name": "container",
+   "lang": "kotlin",
+   "bytes": 8724480
+  },
+  {
+   "workload": "history",
+   "name": "container",
+   "lang": "kotlin-warm",
+   "bytes": 8724480
+  },
+  {
+   "workload": "large",
+   "name": "container",
+   "lang": "dart",
+   "bytes": 269201408
+  },
+  {
+   "workload": "large",
+   "name": "container",
+   "lang": "go",
+   "bytes": 269201408
+  },
+  {
+   "workload": "large",
+   "name": "container",
+   "lang": "rust",
+   "bytes": 269201408
+  },
+  {
+   "workload": "large",
+   "name": "container",
+   "lang": "kotlin",
+   "bytes": 269201408
+  },
+  {
+   "workload": "large",
+   "name": "container",
+   "lang": "kotlin-warm",
+   "bytes": 269201408
+  },
+  {
+   "workload": "encryption",
+   "name": "container",
+   "lang": "dart",
+   "bytes": 5468160
+  },
+  {
+   "workload": "encryption",
+   "name": "container",
+   "lang": "go",
+   "bytes": 5468160
+  },
+  {
+   "workload": "encryption",
+   "name": "container",
+   "lang": "rust",
+   "bytes": 5468160
+  },
+  {
+   "workload": "encryption",
+   "name": "container",
+   "lang": "kotlin",
+   "bytes": 5468160
+  },
+  {
+   "workload": "encryption",
+   "name": "container",
+   "lang": "kotlin-warm",
+   "bytes": 5468160
+  },
+  {
+   "workload": "seal",
+   "name": "container",
+   "lang": "dart",
+   "bytes": 10231808
+  },
+  {
+   "workload": "seal",
+   "name": "container",
+   "lang": "go",
+   "bytes": 10231808
+  },
+  {
+   "workload": "seal",
+   "name": "container",
+   "lang": "rust",
+   "bytes": 10231808
+  },
+  {
+   "workload": "seal",
+   "name": "container",
+   "lang": "kotlin",
+   "bytes": 10231808
+  },
+  {
+   "workload": "seal",
+   "name": "container",
+   "lang": "kotlin-warm",
+   "bytes": 10231808
+  },
+  {
+   "workload": "signatures",
+   "name": "container",
+   "lang": "dart",
+   "bytes": 5906432
+  },
+  {
+   "workload": "signatures",
+   "name": "container",
+   "lang": "go",
+   "bytes": 5906432
+  },
+  {
+   "workload": "signatures",
+   "name": "container",
+   "lang": "rust",
+   "bytes": 5906432
+  },
+  {
+   "workload": "signatures",
+   "name": "container",
+   "lang": "kotlin",
+   "bytes": 5906432
+  },
+  {
+   "workload": "signatures",
+   "name": "container",
+   "lang": "kotlin-warm",
+   "bytes": 5906432
+  },
+  {
+   "workload": "exchange",
+   "name": "sqlar",
+   "lang": "dart",
+   "bytes": 4657152
+  },
+  {
+   "workload": "exchange",
+   "name": "sqlar",
+   "lang": "go",
+   "bytes": 4657152
+  },
+  {
+   "workload": "exchange",
+   "name": "sqlar",
+   "lang": "rust",
+   "bytes": 4657152
+  },
+  {
+   "workload": "exchange",
+   "name": "sqlar",
+   "lang": "kotlin",
+   "bytes": 4657152
+  },
+  {
+   "workload": "exchange",
+   "name": "sqlar",
+   "lang": "kotlin-warm",
+   "bytes": 4657152
+  },
+  {
+   "workload": "exchange",
+   "name": "zip",
+   "lang": "dart",
+   "bytes": 4239182
+  },
+  {
+   "workload": "exchange",
+   "name": "zip",
+   "lang": "go",
+   "bytes": 4239182
+  },
+  {
+   "workload": "exchange",
+   "name": "zip",
+   "lang": "rust",
+   "bytes": 4239182
+  },
+  {
+   "workload": "exchange",
+   "name": "zip",
+   "lang": "kotlin",
+   "bytes": 4239182
+  },
+  {
+   "workload": "exchange",
+   "name": "zip",
+   "lang": "kotlin-warm",
+   "bytes": 4239182
+  },
+  {
+   "workload": "merge",
+   "name": "container",
+   "lang": "dart",
+   "bytes": 15491072
+  },
+  {
+   "workload": "merge",
+   "name": "container",
+   "lang": "go",
+   "bytes": 15511552
+  },
+  {
+   "workload": "merge",
+   "name": "container",
+   "lang": "rust",
+   "bytes": 15486976
+  },
+  {
+   "workload": "merge",
+   "name": "container",
+   "lang": "kotlin",
+   "bytes": 15486976
+  },
+  {
+   "workload": "merge",
+   "name": "container",
+   "lang": "kotlin-warm",
+   "bytes": 15486976
+  },
+  {
+   "workload": "open",
+   "name": "container",
+   "lang": "dart",
+   "bytes": 6782976
+  },
+  {
+   "workload": "open",
+   "name": "container",
+   "lang": "go",
+   "bytes": 6782976
+  },
+  {
+   "workload": "open",
+   "name": "container",
+   "lang": "rust",
+   "bytes": 6782976
+  },
+  {
+   "workload": "open",
+   "name": "container",
+   "lang": "kotlin",
+   "bytes": 6782976
+  },
+  {
+   "workload": "open",
+   "name": "container",
+   "lang": "kotlin-warm",
+   "bytes": 6782976
+  }
+ ],
+ "checks": {
+  "tree": {
+   "dart": [],
+   "go": [],
+   "rust": [],
+   "kotlin": [],
+   "kotlin-warm": []
+  },
+  "small-writes": {
+   "dart": [],
+   "go": [],
+   "rust": [],
+   "kotlin": [],
+   "kotlin-warm": []
+  },
+  "history": {
+   "dart": [
+    "versions=11"
+   ],
+   "go": [
+    "versions=11"
+   ],
+   "rust": [
+    "versions=11"
+   ],
+   "kotlin": [
+    "versions=11"
+   ],
+   "kotlin-warm": [
+    "versions=11"
+   ]
+  },
+  "large": {
+   "dart": [
+    "read_bytes=268435456"
+   ],
+   "go": [
+    "read_bytes=268435456"
+   ],
+   "rust": [
+    "read_bytes=268435456"
+   ],
+   "kotlin": [
+    "read_bytes=268435456"
+   ],
+   "kotlin-warm": [
+    "read_bytes=268435456"
+   ]
+  },
+  "reads": {
+   "dart": [
+    "read=f40898b89eb5b3b39049e5a53dbc5680849037d00588de50ac6cc44ce298f3f6"
+   ],
+   "go": [
+    "read=f40898b89eb5b3b39049e5a53dbc5680849037d00588de50ac6cc44ce298f3f6"
+   ],
+   "rust": [
+    "read=f40898b89eb5b3b39049e5a53dbc5680849037d00588de50ac6cc44ce298f3f6"
+   ],
+   "kotlin": [
+    "read=f40898b89eb5b3b39049e5a53dbc5680849037d00588de50ac6cc44ce298f3f6"
+   ],
+   "kotlin-warm": [
+    "read=f40898b89eb5b3b39049e5a53dbc5680849037d00588de50ac6cc44ce298f3f6"
+   ]
+  },
+  "encryption": {
+   "dart": [
+    "read=e617673d9304766b35ffda4e153399ec7a5823b26db5e26fcebbf861ffaf3be4"
+   ],
+   "go": [
+    "read=e617673d9304766b35ffda4e153399ec7a5823b26db5e26fcebbf861ffaf3be4"
+   ],
+   "rust": [
+    "read=e617673d9304766b35ffda4e153399ec7a5823b26db5e26fcebbf861ffaf3be4"
+   ],
+   "kotlin": [
+    "read=e617673d9304766b35ffda4e153399ec7a5823b26db5e26fcebbf861ffaf3be4"
+   ],
+   "kotlin-warm": [
+    "read=e617673d9304766b35ffda4e153399ec7a5823b26db5e26fcebbf861ffaf3be4"
+   ]
+  },
+  "unlock": {
+   "dart": [
+    "unlocked=true"
+   ],
+   "go": [
+    "unlocked=true"
+   ],
+   "rust": [
+    "unlocked=true"
+   ],
+   "kotlin": [
+    "unlocked=true"
+   ],
+   "kotlin-warm": [
+    "unlocked=true"
+   ]
+  },
+  "seal": {
+   "dart": [],
+   "go": [],
+   "rust": [],
+   "kotlin": [],
+   "kotlin-warm": []
+  },
+  "signatures": {
+   "dart": [
+    "valid=1000"
+   ],
+   "go": [
+    "valid=1000"
+   ],
+   "rust": [
+    "valid=1000"
+   ],
+   "kotlin": [
+    "valid=1000"
+   ],
+   "kotlin-warm": [
+    "valid=1000"
+   ]
+  },
+  "exchange": {
+   "dart": [
+    "zip=1000/1000",
+    "sqlar=1000/1000",
+    "folder=1000/1000"
+   ],
+   "go": [
+    "zip=1000/1000",
+    "sqlar=1000/1000",
+    "folder=1000/1000"
+   ],
+   "rust": [
+    "zip=1000/1000",
+    "sqlar=1000/1000",
+    "folder=1000/1000"
+   ],
+   "kotlin": [
+    "zip=1000/1000",
+    "sqlar=1000/1000",
+    "folder=1000/1000"
+   ],
+   "kotlin-warm": [
+    "zip=1000/1000",
+    "sqlar=1000/1000",
+    "folder=1000/1000"
+   ]
+  },
+  "merge": {
+   "dart": [
+    "conflicts=0"
+   ],
+   "go": [
+    "conflicts=0"
+   ],
+   "rust": [
+    "conflicts=0"
+   ],
+   "kotlin": [
+    "conflicts=0"
+   ],
+   "kotlin-warm": [
+    "conflicts=0"
+   ]
+  },
+  "open": {
+   "dart": [],
+   "go": [],
+   "rust": [],
+   "kotlin": [],
+   "kotlin-warm": []
+  },
+  "check": {
+   "dart": [
+    "problems=0"
+   ],
+   "go": [
+    "problems=0"
+   ],
+   "rust": [
+    "problems=0"
+   ],
+   "kotlin": [
+    "problems=0"
+   ],
+   "kotlin-warm": [
+    "problems=0"
+   ]
+  }
+ }
+}

@@ -408,3 +408,30 @@ func TestRekeyChecksBlobsBeforeNames(t *testing.T) {
 		t.Fatalf("the failed rekey changed the file:\n%s\n%s", before, after)
 	}
 }
+
+// Sealing a version whose plain comment or author is not UTF-8 is damage
+// (ErrCorrupt, decision F7), and the failed seal changes nothing.
+func TestSealingAPlainTextThatIsNotUTF8IsCorrupt(t *testing.T) {
+	ctx := context.Background()
+	for _, column := range []string{"comment", "created_by"} {
+		t.Run(column, func(t *testing.T) {
+			c, path := newSealingContainer(t)
+			f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
+			must[amqhora.ID](t)(c.Write(ctx, f, []byte("plain content"), "text/plain",
+				amqhora.WithComment("c"), amqhora.WithAuthor("a")))
+			must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+			check(t, c.Close())
+			withoutTrigger(t, path, "versions_immutable", "UPDATE versions SET "+column+" = CAST(x'61ff' AS TEXT)")
+			c = must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
+			t.Cleanup(func() { c.Close() })
+			check(t, c.Unlock(ctx, "pw"))
+			before := dbSnapshot(t, path)
+			if err := c.Seal(ctx, f); !errors.Is(err, amqhora.ErrCorrupt) {
+				t.Fatalf("seal: %v", err)
+			}
+			if after := dbSnapshot(t, path); after != before {
+				t.Fatalf("the failed seal changed the file:\n%s\n%s", before, after)
+			}
+		})
+	}
+}

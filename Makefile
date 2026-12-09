@@ -1,4 +1,4 @@
-.PHONY: help setup doctor check schema-sync schema-check spec spec-axioms conformance conformance-check dart-get dart-analyze dart-test go-vet go-test example-get example-analyze example-test example-container clean
+.PHONY: help setup doctor check schema-sync schema-check spec spec-axioms conformance conformance-check dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
 
 default: help
 
@@ -6,7 +6,7 @@ help:
 	@echo "Amqhora"
 	@perl -nle'print $& if m{^[a-zA-Z0-9_-]+:.*?## .*$$}' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
 
-setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-versions), Lean via elan (spec/lean-toolchain); checks for libsodium
+setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-versions), Lean via elan (spec/lean-toolchain); checks for Rust (rustup), a JDK 21 (Kotlin) and libsodium
 	@command -v asdf >/dev/null 2>&1 || { echo "asdf is missing: https://asdf-vm.com/guide/getting-started.html"; exit 1; }
 	asdf plugin add dart >/dev/null 2>&1 || true
 	asdf install dart
@@ -20,6 +20,8 @@ setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-ve
 	fi
 	@command -v elan >/dev/null 2>&1 || { echo "\nelan (the Lean version manager) is missing. Install it from\n  https://github.com/leanprover/elan\nthen run 'make setup' again."; exit 1; }
 	elan toolchain install `cat spec/lean-toolchain`
+	@command -v cargo >/dev/null 2>&1 || echo "\nRust (cargo) is missing, needed for impl/rust. Install it with rustup: https://rustup.rs"
+	@command -v java >/dev/null 2>&1 || echo "\nA JDK 21 is missing, needed for impl/kotlin (Gradle comes with ./gradlew). Install one, e.g. from https://adoptium.net"
 	@if pkg-config --exists libsodium 2>/dev/null || ls /opt/homebrew/lib/libsodium.* /usr/local/lib/libsodium.* /usr/lib/*/libsodium.* >/dev/null 2>&1; then \
 	  echo "libsodium found"; \
 	elif command -v brew >/dev/null 2>&1; then \
@@ -35,6 +37,8 @@ doctor: ## Show the versions of all tools this repository uses
 	@printf "%-10s %s\n" dart "`command -v dart >/dev/null 2>&1 && dart --version 2>&1 | head -1 || echo missing`"
 	@printf "%-10s %s\n" go "`command -v go >/dev/null 2>&1 && go version || echo missing`"
 	@printf "%-10s %s\n" flutter "`command -v flutter >/dev/null 2>&1 && flutter --version 2>/dev/null | head -1 || echo missing`"
+	@printf "%-10s %s\n" cargo "`cargo --version 2>/dev/null || echo missing`"
+	@printf "%-10s %s\n" java "`command -v java >/dev/null 2>&1 && java -version 2>&1 | grep -v JAVA_TOOL_OPTIONS | head -1 || echo missing` (impl/kotlin needs 21)"
 	@printf "%-10s %s\n" elan "`elan --version 2>/dev/null || echo missing`"
 	@printf "%-10s %s\n" lean "`cd spec && lean --version 2>/dev/null || echo missing`"
 	@printf "%-10s %s\n" libsodium "`pkg-config --modversion libsodium 2>/dev/null || echo 'not found by pkg-config'`"
@@ -43,7 +47,7 @@ doctor: ## Show the versions of all tools this repository uses
 	@printf "%-10s %s (pinned: %s)\n" "go pin" "`sed -n 's/^golang //p' .tool-versions`" ".tool-versions"
 	@printf "%-10s %s (pinned: %s)\n" "flutter pin" "`sed -n 's/^flutter //p' .tool-versions`" ".tool-versions"
 
-check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go and the example app
+check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test kotlin-lint kotlin-test example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin and the example app
 
 schema-sync: ## Copy schema/amqhora-1.sql into README.md and the implementations
 	scripts/schema-sync.sh
@@ -82,6 +86,19 @@ go-vet: ## Check the Go module's formatting and run go vet
 go-test: ## Run the Go tests, including all conformance tests
 	cd impl/go && go test ./...
 
+rust-lint: ## Check the Rust crate's formatting and run clippy
+	cd impl/rust && cargo fmt --check
+	cd impl/rust && cargo clippy --all-targets -- -D warnings
+
+rust-test: ## Run the Rust tests, including all conformance tests
+	cd impl/rust && cargo test
+
+kotlin-lint: ## Check the Kotlin library's formatting with ktlint (warnings are errors when compiling)
+	cd impl/kotlin && ./gradlew --no-daemon ktlintCheck
+
+kotlin-test: ## Run the Kotlin tests, including the conformance tests
+	cd impl/kotlin && ./gradlew --no-daemon test
+
 example-get: ## Fetch the example app's dependencies (needs Flutter)
 	cd impl/dart/example && flutter pub get
 
@@ -94,9 +111,18 @@ example-test: example-get ## Run the example app's tests, including the check th
 example-container: example-get ## Rewrite the example app's bundled container after changing lib/src/example_content.dart
 	cd impl/dart/example && dart run tool/build_example_container.dart
 
-clean: ## Remove build outputs and caches: Lean's .lake, Dart's .dart_tool, the example app's build and generated Flutter files, stray test containers
+bench-build: ## Build the benchmark programs in bench/: Dart ahead of time, Go, Rust with --release
+	bench/run.sh --build-only
+
+bench: ## Run the benchmark on every implementation and write bench/results.md (BENCH_SCALE, BENCH_RUNS, ...: bench/README.md); not part of check
+	bench/run.sh
+
+clean: ## Remove build outputs and caches: Lean's .lake, Dart's .dart_tool, Rust's target, Kotlin's build and Gradle caches, the example app's build and generated Flutter files, the benchmark programs, stray test containers
 	rm -rf spec/.lake
 	rm -rf impl/dart/.dart_tool
+	rm -rf impl/rust/target
+	rm -rf impl/kotlin/build impl/kotlin/.gradle impl/kotlin/.kotlin
+	rm -rf bench/dart/out bench/dart/.dart_tool bench/go/out bench/rust/out bench/rust/target bench/kotlin/out
 	rm -rf impl/dart/example/.dart_tool impl/dart/example/build impl/dart/example/.flutter-plugins-dependencies
 	rm -rf impl/dart/example/macos/Flutter/ephemeral impl/dart/example/ios/Flutter/ephemeral \
 	  impl/dart/example/linux/flutter/ephemeral impl/dart/example/windows/flutter/ephemeral

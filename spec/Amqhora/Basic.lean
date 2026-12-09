@@ -41,11 +41,15 @@ structure Node where
   isWritable : Bool
   isDeletable : Bool
   /-- Files only (always `some 0` for folders): how many previous versions
-  pruning keeps per branch; `none` keeps every version. -/
+  pruning keeps per branch; `none` keeps every version. Stored as a 64-bit
+  integer: a value above `maxInt64` is the language's invalid argument, not
+  a format error, and not modelled. -/
   keepCopies : Option Nat
   /-- Increases by one with every change to this row (`State.modify`). An
-  operation that would change nothing leaves it as it is. -/
-  changeCount : Nat
+  operation that would change nothing leaves it as it is. A signed 64-bit
+  integer that wraps (`bumpChangeCount`); operations never reach the wrap, a
+  file may store any value. -/
+  changeCount : Int
   createdAt : Time
   /-- The last change of the content: a new version or another head. -/
   updatedAt : Time
@@ -57,6 +61,14 @@ structure Node where
   /-- Whether the name is sealed (`nodes.name` a `BLOB`, with `name_mac`). -/
   nameSealed : Bool := false
   deriving DecidableEq, Repr, Inhabited
+
+/-- The largest and smallest signed 64-bit integers, SQLite's `INTEGER`. -/
+def maxInt64 : Int := 2 ^ 63 - 1
+def minInt64 : Int := -(2 ^ 63)
+
+/-- `changeCount + 1`, wrapping from the largest 64-bit integer to the
+smallest (two's complement) instead of failing (README 2.7). -/
+def bumpChangeCount (c : Int) : Int := if c ≥ maxInt64 then minInt64 else c + 1
 
 /-- A new node as the operations create it. -/
 def Node.new (kind : Kind) (id : Id) (parent : Option Id) (name : String) (now : Time) : Node :=
@@ -93,6 +105,9 @@ inductive Error where
   | invalidKey
   | signed
   | otherContainer
+  /-- Damage found by an operation. Only `merge` reports it in the model: a
+  copy whose root is missing, tombstoned, not of type root or has a parent. -/
+  | corrupt
   deriving DecidableEq, Repr
 
 def Error.code : Error → String
@@ -123,6 +138,7 @@ def Error.code : Error → String
   | .invalidKey => "INVALID_KEY"
   | .signed => "SIGNED"
   | .otherContainer => "OTHER_CONTAINER"
+  | .corrupt => "CORRUPT"
 
 /-- A SHA-256 hash as 64 lowercase hex digits. -/
 abbrev Hash := String

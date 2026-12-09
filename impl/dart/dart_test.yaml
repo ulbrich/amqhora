@@ -1,0 +1,3 @@
+tags:
+  # timing tests with generous bounds; skip them with `dart test -x slow`
+  slow:

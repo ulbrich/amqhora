@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -57,12 +58,20 @@ var sqliteInternalTables = map[string]string{
 // comparing a file's schema with the canonical one. (The schema has no "--"
 // inside strings.)
 func normalizeSQL(s string) string {
-	return strings.TrimSpace(whiteSpace.ReplaceAllString(sqlComment.ReplaceAllString(s, " "), " "))
+	// every run of SQLite's white space is one space by now; strings.TrimSpace
+	// would also trim Unicode spaces such as U+00A0 and U+0085
+	return strings.Trim(whiteSpace.ReplaceAllString(sqlComment.ReplaceAllString(s, " "), " "), " ")
 }
+
+// optimisationIndexes are the indexes of the canonical schema that a file may
+// lack: they were added after the first files were written and change no
+// structure. Check reports a missing one, Repair creates it.
+var optimisationIndexes = []string{"nodes_parent", "nodes_head"}
 
 // checkSchema applies rules R9 and R12 of the format (README section 5): every object of
 // the canonical schema is there and unchanged (comments and white space
-// aside), and every other object is an extension table x_… or an index on one.
+// aside), but for optimisationIndexes, which may be missing, and every other
+// object is an extension table x_… or an index on one.
 func (c *Container) checkSchema(ctx context.Context) error {
 	canonical, err := canonicalSchema()
 	if err != nil {
@@ -99,9 +108,49 @@ func (c *Container) checkSchema(ctx context.Context) error {
 		return err
 	}
 	for name, want := range canonical {
+		if _, there := found[name]; !there && slices.Contains(optimisationIndexes, name) {
+			continue
+		}
 		if found[name] != want {
 			return fail(CodeNotAContainer, "schema object %s is missing or changed", name)
 		}
 	}
 	return nil
 }
+
+// missingIndexes returns the optimisation indexes the file lacks, and the SQL
+// that creates each, in the order of optimisationIndexes.
+func (c *Container) missingIndexes(ctx context.Context) (names, create []string, err error) {
+	for _, name := range optimisationIndexes {
+		var there bool
+		err := c.conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?)",
+			name).Scan(&there)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !there {
+			names = append(names, name)
+			create = append(create, indexSQL[name])
+		}
+	}
+	return names, create, nil
+}
+
+// indexSQL is the CREATE INDEX statement of each optimisation index, as
+// schemaSQL has it.
+var indexSQL = func() map[string]string {
+	out := map[string]string{}
+	for _, stmt := range strings.Split(sqlComment.ReplaceAllString(schemaSQL, ""), ";") {
+		fields := strings.Fields(stmt)
+		if len(fields) >= 3 && fields[0] == "CREATE" && fields[1] == "INDEX" &&
+			slices.Contains(optimisationIndexes, fields[2]) {
+			out[fields[2]] = strings.Join(fields, " ")
+		}
+	}
+	for _, name := range optimisationIndexes {
+		if out[name] == "" {
+			panic("amqhora: schema.sql has no index " + name)
+		}
+	}
+	return out
+}()

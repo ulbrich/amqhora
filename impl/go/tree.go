@@ -116,7 +116,8 @@ func (c *Container) NodeAt(ctx context.Context, path string) (Node, error) {
 
 // PathOf returns the "/"-separated path of a node from the root, e.g.
 // "Docs/readme.md"; empty for the root. It returns ErrNotFound for an unknown
-// ID, and ErrLocked for a path with a sealed name while locked.
+// ID, ErrLocked for a path with a sealed name while locked, and ErrCorrupt
+// for a damaged file in which the node is more than 255 levels deep.
 func (c *Container) PathOf(ctx context.Context, id ID) (path string, err error) {
 	err = c.view(ctx, func() error {
 		var names []string
@@ -124,8 +125,13 @@ func (c *Container) PathOf(ctx context.Context, id ID) (path string, err error) 
 			if err != nil {
 				return err
 			}
-			if n.IsRoot() || len(names) > maxDepth {
+			if n.IsRoot() {
 				break
+			}
+			// a chain of parents longer than the deepest a node may be is
+			// damage, also one that loops
+			if len(names) >= maxDepth || n.Parent == nil {
+				return fail(CodeCorrupt, "node %s is more than %d levels deep", id, maxDepth)
 			}
 			if n.NameSealed && c.key == nil {
 				return fail(CodeLocked, "the path has a sealed name")
@@ -424,7 +430,7 @@ func (c *Container) SetWritable(ctx context.Context, id ID, writable bool) error
 // modify changes columns of one node and counts the change.
 func (c *Container) modify(ctx context.Context, id ID, assignments string, args ...any) error {
 	_, err := c.conn.ExecContext(ctx,
-		"UPDATE nodes SET "+assignments+", change_count = change_count + 1 WHERE id = ?", append(args, id[:])...)
+		"UPDATE nodes SET "+assignments+", "+countChange+" WHERE id = ?", append(args, id[:])...)
 	return err
 }
 
@@ -525,7 +531,6 @@ func (c *Container) inTrash(ctx context.Context, id ID) (bool, error) {
 
 func (c *Container) subtreeHasNonDeletable(ctx context.Context, id ID) (bool, error) {
 	return c.flag(ctx, `WITH RECURSIVE down(id) AS (
-		  SELECT ?
-		  UNION SELECT n.id FROM nodes n JOIN down ON n.parent_id = down.id
+		  SELECT ?`+childStep+`
 		) SELECT EXISTS (SELECT 1 FROM down JOIN nodes n ON n.id = down.id WHERE n.is_deletable = 0)`, id[:])
 }

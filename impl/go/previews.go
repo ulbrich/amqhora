@@ -291,6 +291,9 @@ func (c *Container) previewRows(ctx context.Context, node ID) ([]Preview, error)
 		if err := rows.Scan(&p.MaxPx, &p.MediaType, &p.Sealed, &p.Image, &created); err != nil {
 			return nil, err
 		}
+		if err := storedText(p.MediaType); err != nil {
+			return nil, err
+		}
 		p.CreatedAt = millis(created)
 		found = append(found, p)
 	}

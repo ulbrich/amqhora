@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
@@ -170,5 +171,48 @@ func TestStrictKeyParameters(t *testing.T) {
 				t.Fatalf("got %v", err)
 			}
 		})
+	}
+}
+
+// kdfContainer returns a closed container with a password whose kdf_params
+// get the member "x" with the JSON (or SQL expression) member.
+func kdfContainer(t *testing.T, member string) string {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "k.amqhora")
+	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path, amqhora.WithArgon2(8, 1)))
+	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	check(t, c.Close())
+	rawSQL(t, path, "UPDATE encryption_keys SET kdf_params = substr(kdf_params, 1, length(kdf_params) - 1) || ', \"x\": ' || "+
+		member+" || '}' WHERE kdf = 'argon2id'")
+	return path
+}
+
+// An ignored member of kdf_params nested 1,000 levels deep, as deep as
+// SQLite's json_valid accepts, does not keep the password from unlocking
+// (decision F6).
+func TestKDFParamsNestedAsDeepAsSQLiteAllows(t *testing.T) {
+	ctx := context.Background()
+	for _, open := range []string{"[", "{\"a\":"} {
+		closing := map[string]string{"[": "]", "{\"a\":": "}"}[open]
+		// 999 levels below the object of kdf_params
+		path := kdfContainer(t, "'"+strings.Repeat(open, 999)+"1"+strings.Repeat(closing, 999)+"'")
+		c := must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
+		if err := c.Unlock(ctx, "pw"); err != nil {
+			t.Fatalf("%s: %v", open, err)
+		}
+		check(t, c.Close())
+	}
+}
+
+// Bytes that are not UTF-8 anywhere in kdf_params, also in a member that is
+// ignored, are damage (D1).
+func TestKDFParamsThatAreNotUTF8AreCorrupt(t *testing.T) {
+	ctx := context.Background()
+	path := kdfContainer(t, "CAST(x'22ff22' AS TEXT)")
+	c := must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
+	defer c.Close()
+	if err := c.Unlock(ctx, "pw"); !errors.Is(err, amqhora.ErrCorrupt) {
+		t.Fatalf("unlock: %v", err)
 	}
 }

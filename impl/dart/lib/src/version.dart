@@ -47,11 +47,13 @@ final class AmqhoraVersion {
   /// Who wrote this version, e.g. `Jane Doe <jane@example.com>`.
   final String? createdBy;
 
-  final DateTime createdAt;
+  /// Unix milliseconds (UTC), as stored.
+
+  final int createdAt;
 
   /// When this version was moved to the trash. Versions cannot be moved to the
   /// trash yet, so this is always `null` for now.
-  final DateTime? deletedAt;
+  final int? deletedAt;
 
   /// Whether content, comment and author are sealed (stored encrypted). Then
   /// [hash] is an HMAC, and [comment] and [createdBy] read as `null` while

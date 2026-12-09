@@ -1,0 +1,357 @@
+//! Reading and writing content chunk by chunk.
+
+mod common;
+
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use amqhora::{Code, Container, ContentReader, CreateOptions, Error, Id, RandomSource, ReadOptions, VersionOptions};
+use common::*;
+
+const TEXT: &[u8] = b"0123456789abcdefghij!"; // 21 bytes, 6 chunks of 4
+
+fn streaming_container() -> (Container, TempPath) {
+    let t = temp_path("s.amqhora");
+    let c = Container::create(&t.path, cheap(4)).unwrap();
+    (c, t)
+}
+
+fn read_all(c: &Container, file: Id, options: ReadOptions) -> amqhora::Result<Vec<u8>> {
+    let mut r = c.open_reader(file, options)?;
+    let mut out = Vec::new();
+    r.read_to_end(&mut out).map_err(|e| match Error::from_io(&e) {
+        Some(Error::Format { code, message }) => Error::Format { code: *code, message: message.clone() },
+        Some(Error::ContentChanged) => Error::ContentChanged,
+        _ => Error::Io(e),
+    })?;
+    Ok(out)
+}
+
+/// Counts the reads that return data.
+struct Counting<'a> {
+    r: ContentReader<'a>,
+    reads: usize,
+}
+
+impl Read for Counting<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.r.read(buf)?;
+        if n > 0 {
+            self.reads += 1;
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn read_all_or_part_across_chunks() {
+    let (c, _t) = streaming_container();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    assert_eq!(read_all(&c, f, ReadOptions::new()).unwrap(), TEXT);
+    // one read per chunk
+    let mut counter = Counting { r: c.open_reader(f, ReadOptions::new()).unwrap(), reads: 0 };
+    assert_eq!(counter.r.content_size(), 21);
+    io::copy(&mut counter, &mut io::sink()).unwrap();
+    assert_eq!(counter.reads, 6);
+    for (options, want) in [
+        (ReadOptions::new().range(3, 9), "345678"),
+        (ReadOptions::new().start_at(20), "!"),
+        (ReadOptions::new().start_at(21), ""),
+        (ReadOptions::new().range(4, 8), "4567"),
+        (ReadOptions::new().range(5, 5), ""),
+    ] {
+        assert_eq!(read_all(&c, f, options).unwrap(), want.as_bytes(), "{options:?}");
+    }
+    for options in [ReadOptions::new().start_at(22), ReadOptions::new().range(5, 4), ReadOptions::new().range(0, 22)] {
+        let err = c.open_reader(f, options).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "out of range: {err}");
+    }
+    let empty = c.create_file(Id::ROOT, "empty").unwrap();
+    assert!(read_all(&c, empty, ReadOptions::new()).unwrap().is_empty());
+    let folder = c.create_folder(Id::ROOT, "folder").unwrap();
+    assert_eq!(code(c.open_reader(folder, ReadOptions::new())), Code::NotAFile);
+    assert_eq!(code(c.open_reader(f, ReadOptions::new().version(Id::ROOT))), Code::NotFound);
+}
+
+#[test]
+fn reader_of_an_older_version() {
+    let (c, _t) = streaming_container();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.set_keep_copies(f, None).unwrap();
+    let v1 = c.write(f, b"first", "text/plain", VersionOptions::new()).unwrap();
+    c.write(f, b"second", "text/plain", VersionOptions::new()).unwrap();
+    assert_eq!(read_all(&c, f, ReadOptions::new().version(v1).start_at(1)).unwrap(), b"irst");
+}
+
+#[test]
+fn whole_read_checks_the_hash() {
+    let (c, t) = streaming_container();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    raw_sql(&t.path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0");
+    assert_eq!(code(read_all(&c, f, ReadOptions::new())), Code::Corrupt);
+    // a part is not checked against the hash
+    assert_eq!(read_all(&c, f, ReadOptions::new().range(0, 4)).unwrap(), b"HELL");
+    raw_sql(&t.path, "DELETE FROM blob_chunks WHERE seq = 2");
+    assert_eq!(code(read_all(&c, f, ReadOptions::new().start_at(4))), Code::Corrupt, "missing chunk");
+}
+
+/// Gives its parts one read at a time, the last one byte by byte.
+struct Pieces(Vec<Vec<u8>>);
+
+impl Read for Pieces {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let last = self.0.len() == 1;
+        let Some(first) = self.0.first_mut() else {
+            return Ok(0);
+        };
+        let n = buf.len().min(first.len()).min(if last { 1 } else { usize::MAX });
+        buf[..n].copy_from_slice(&first[..n]);
+        first.drain(..n);
+        if first.is_empty() {
+            self.0.remove(0);
+        }
+        Ok(n)
+    }
+}
+
+/// Fails at once.
+struct Broken;
+
+impl Read for Broken {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("broken"))
+    }
+}
+
+#[test]
+fn write_from_stores_what_write_stores() {
+    let (c, _t) = streaming_container();
+    let a = c.create_file(Id::ROOT, "a").unwrap();
+    let b = c.create_file(Id::ROOT, "b").unwrap();
+    let va = c.write(a, TEXT, "text/plain", VersionOptions::new().comment("c")).unwrap();
+    // (a read of 0 bytes is the end in Rust: no empty piece)
+    let source = Pieces(vec![TEXT[..1].to_vec(), TEXT[1..10].to_vec(), TEXT[10..].to_vec()]);
+    let vb = c.write_from(b, source, "text/plain", VersionOptions::new().comment("c")).unwrap();
+    assert_eq!(c.version(vb).unwrap().hash, c.version(va).unwrap().hash);
+    assert_eq!(c.read(b).unwrap().unwrap(), TEXT);
+    assert_eq!(c.dump().unwrap().blobs.len(), 1);
+    // new content in its own blob, with chunks like write's
+    let other = c.write_from(a, &b"streamed content"[..], "text/plain", VersionOptions::new()).unwrap();
+    assert_eq!(c.read_version(a, other).unwrap(), b"streamed content");
+    let e = c.create_file(Id::ROOT, "e").unwrap();
+    let empty = c.write_from(e, io::empty(), "text/plain", VersionOptions::new()).unwrap();
+    assert_eq!(c.version(empty).unwrap().size, 0);
+    // the reader's error is returned and nothing is written
+    let err = c.write_from(e, Broken, "text/plain", VersionOptions::new()).unwrap_err();
+    assert!(matches!(&err, Error::Io(e) if e.to_string() == "broken"), "{err}");
+    assert_eq!(c.versions(e).unwrap().len(), 1);
+}
+
+/// Fails the test if it is read.
+struct Unreadable;
+
+impl Read for Unreadable {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        panic!("the reader was read")
+    }
+}
+
+#[test]
+fn write_from_fails_before_reading() {
+    let (c, _t) = streaming_container();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.set_writable(f, false).unwrap();
+    let sealed = VersionOptions::new().sealed(true);
+    assert_eq!(code(c.write_from(f, Unreadable, "text/plain", VersionOptions::new())), Code::NotWritable);
+    assert_eq!(code(c.write_from(f, Unreadable, "nope", VersionOptions::new())), Code::InvalidMediaType);
+    assert_eq!(code(c.write_from(f, Unreadable, "text/plain", sealed.clone())), Code::NotWritable);
+    let g = c.create_file(Id::ROOT, "g").unwrap();
+    assert_eq!(code(c.write_from(g, Unreadable, "text/plain", sealed)), Code::NotEncrypted);
+}
+
+/// Calls `change` after its first read.
+struct Meddler<R, F: FnMut()> {
+    r: R,
+    change: Option<F>,
+}
+
+impl<R: Read, F: FnMut()> Read for Meddler<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.r.read(buf)?;
+        if let Some(mut change) = self.change.take() {
+            change();
+        }
+        Ok(n)
+    }
+}
+
+#[test]
+fn write_from_checks_again_at_the_end() {
+    let (c, _t) = streaming_container();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let source = Meddler { r: TEXT, change: Some(|| c.set_writable(f, false).unwrap()) };
+    assert_eq!(code(c.write_from(f, source, "text/plain", VersionOptions::new())), Code::NotWritable);
+    assert!(c.versions(f).unwrap().is_empty());
+    assert!(c.dump().unwrap().blobs.is_empty());
+}
+
+#[test]
+fn sealed_content_streams_both_ways() {
+    let (c, _t) = streaming_container();
+    c.add_password("pw", "").unwrap();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let sealed = VersionOptions::new().sealed(true);
+    c.write_from(f, TEXT, "text/plain", sealed.clone()).unwrap();
+    assert_eq!(read_all(&c, f, ReadOptions::new().range(2, 6)).unwrap(), &TEXT[2..6]);
+    assert_eq!(read_all(&c, f, ReadOptions::new()).unwrap(), TEXT);
+    assert_eq!(c.read(f).unwrap().unwrap(), TEXT);
+    c.lock();
+    assert_eq!(code(c.open_reader(f, ReadOptions::new())), Code::Locked);
+    assert_eq!(code(c.write_from(f, Unreadable, "text/plain", sealed.clone())), Code::Locked);
+    // locked while streaming
+    c.unlock("pw").unwrap();
+    let source = Meddler { r: TEXT, change: Some(|| c.lock()) };
+    assert_eq!(code(c.write_from(f, source, "text/plain", sealed)), Code::Locked);
+}
+
+/// Gives 0, 1, 2, … and counts what it gave.
+#[derive(Default)]
+struct CountingRandom(AtomicUsize);
+
+impl RandomSource for CountingRandom {
+    fn fill(&self, buf: &mut [u8]) -> io::Result<()> {
+        for b in buf {
+            *b = self.0.fetch_add(1, Ordering::SeqCst) as u8;
+        }
+        Ok(())
+    }
+}
+
+// write_from stages without the container's random source: it draws what
+// write draws for the same content, so results stay reproducible.
+#[test]
+fn write_from_draws_what_write_draws() {
+    let mut drawn = [0usize; 2];
+    for (i, stream) in [false, true].into_iter().enumerate() {
+        let random = Arc::new(CountingRandom::default());
+        let c = Container::create_in_memory(CreateOptions::from(cheap_open().random(random.clone())).chunk_size(4))
+            .unwrap();
+        c.add_password("pw", "").unwrap();
+        let f = c.create_file(Id::ROOT, "a").unwrap();
+        let before = random.0.load(Ordering::SeqCst);
+        let sealed = VersionOptions::new().sealed(true);
+        if stream {
+            c.write_from(f, TEXT, "text/plain", sealed).unwrap();
+        } else {
+            c.write(f, TEXT, "text/plain", sealed).unwrap();
+        }
+        drawn[i] = random.0.load(Ordering::SeqCst) - before;
+        assert_eq!(c.read(f).unwrap().unwrap(), TEXT, "stream {stream}");
+    }
+    assert_eq!(drawn[0], drawn[1], "write drew {}, write_from {}", drawn[0], drawn[1]);
+}
+
+/// Locks the container (and unlocks it again) on its second read.
+struct Locking<'a> {
+    r: &'a [u8],
+    c: &'a Container,
+    n: usize,
+    unlock: bool,
+}
+
+impl Read for Locking<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.n += 1;
+        if self.n == 2 {
+            self.c.lock();
+            if self.unlock {
+                self.c.unlock("pw").map_err(io::Error::other)?;
+            }
+        }
+        let len = buf.len().min(3);
+        self.r.read(&mut buf[..len])
+    }
+}
+
+#[test]
+fn lock_during_write_from() {
+    for unlock in [false, true] {
+        let (c, _t) = streaming_container();
+        c.add_password("pw", "").unwrap();
+        let f = c.create_file(Id::ROOT, "a").unwrap();
+        let source = Locking { r: TEXT, c: &c, n: 0, unlock };
+        let result = c.write_from(f, source, "text/plain", VersionOptions::new().sealed(true));
+        if !unlock {
+            assert_eq!(code(result), Code::Locked, "locked during write_from");
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(c.read(f).unwrap().unwrap(), TEXT);
+    }
+}
+
+// A new data key while streaming: the staged content was hashed with the old
+// one, so the write fails with LOCKED.
+#[test]
+fn rekey_during_write_from() {
+    let (c, _t) = streaming_container();
+    c.add_password("pw", "").unwrap();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let source = Meddler {
+        r: TEXT,
+        change: Some(|| {
+            c.rekey_with_password("pw2", "").unwrap();
+        }),
+    };
+    assert_eq!(code(c.write_from(f, source, "text/plain", VersionOptions::new().sealed(true))), Code::Locked);
+}
+
+// Content that goes while a reader reads it (here: seal replaces it) ends
+// the reader with ContentChanged, not CORRUPT.
+#[test]
+fn reader_of_content_that_goes() {
+    let (c, _t) = streaming_container();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
+    let mut first = [0u8; 4];
+    r.read_exact(&mut first).unwrap();
+    c.add_password("pw", "").unwrap();
+    c.seal(Id::ROOT).unwrap();
+    let err = r.read_to_end(&mut Vec::new()).unwrap_err();
+    assert!(matches!(Error::from_io(&err), Some(Error::ContentChanged)), "{err}");
+}
+
+// Other threads can work while a reader is open.
+#[test]
+fn readers_do_not_hold_the_lock() {
+    let (c, _t) = streaming_container();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let r = Mutex::new(c.open_reader(f, ReadOptions::new()).unwrap());
+    std::thread::scope(|s| {
+        s.spawn(|| c.create_folder(Id::ROOT, "x").unwrap()).join().unwrap();
+    });
+    let mut out = Vec::new();
+    r.lock().unwrap().read_to_end(&mut out).unwrap();
+    assert_eq!(out, TEXT);
+}
+
+// A read that failed fails again with the same typed error, not with text.
+#[test]
+fn failed_read_repeats_its_error() {
+    let (c, t) = streaming_container();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    raw_sql(&t.path, "UPDATE blob_chunks SET data = X'00' WHERE seq = 1");
+    let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
+    let mut buf = Vec::new();
+    for attempt in 0..3 {
+        let e = r.read_to_end(&mut buf).unwrap_err();
+        let inner = Error::from_io(&e).unwrap_or_else(|| panic!("attempt {attempt}: not an amqhora error: {e}"));
+        assert_eq!(inner.code(), Some(Code::Corrupt), "attempt {attempt}: {inner}");
+    }
+}

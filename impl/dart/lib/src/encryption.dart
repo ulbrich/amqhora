@@ -2,8 +2,8 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
-
+import 'hashing.dart';
+export 'hashing.dart' show hmacSha256, sha256Of;
 import 'node_id.dart';
 import 'sodium.dart';
 
@@ -50,7 +50,9 @@ final class AmqhoraKeyInfo {
   /// `argon2id` (a password) or `raw` (a key from the app).
   final String kdf;
   final String? label;
-  final DateTime createdAt;
+
+  /// Unix milliseconds (UTC), as stored.
+  final int createdAt;
 }
 
 const sealedVersion = 0x01;
@@ -61,8 +63,6 @@ const sealedOverhead = 1 + keyIdSize + nonceSize + tagSize; // 57 bytes
 const saltSize = 16;
 const maxArgon2MemoryKiB = 1 << 20; // 1 GiB, what a reader accepts from a file
 const maxArgon2Passes = 16;
-
-Uint8List hmacSha256(List<int> key, List<int> data) => Uint8List.fromList(Hmac(sha256, key).convert(data).bytes);
 
 /// HKDF-SHA-256 (RFC 5869) without salt, at most 32 bytes.
 Uint8List hkdfSha256(List<int> ikm, String info, int length) {

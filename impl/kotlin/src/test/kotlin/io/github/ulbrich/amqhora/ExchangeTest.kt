@@ -1,0 +1,1194 @@
+package io.github.ulbrich.amqhora
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.PosixFilePermissions
+import java.sql.DriverManager
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.CRC32
+import java.util.zip.Deflater
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+/** Clean copies, and export and import as a folder, a ZIP file and an SQLite Archive, also of untrusted archives. */
+class ExchangeTest {
+    private val archives = Archive.entries
+
+    /** The cause of a [StorageException]. */
+    private fun ioCause(f: () -> Any?): Throwable {
+        val e = assertFailsWith<StorageException> { f() }
+        return assertNotNull(e.cause)
+    }
+
+    private fun assertExists(f: () -> Any?) {
+        val cause = ioCause(f)
+        assertTrue(cause is FileAlreadyExistsException, "not AlreadyExists: $cause")
+    }
+
+    private fun assertDamaged(what: String = "", f: () -> Any?): DamagedArchiveException =
+        assertFailsWith<DamagedArchiveException>(what) { f() }
+
+    private fun exists(p: Path): Boolean = Files.exists(p, LinkOption.NOFOLLOW_LINKS)
+
+    /** Makes the tree the exchange tests export: folders, an empty folder, a file without content and one in the trash. */
+    private fun fill(c: Container) {
+        val docs = c.createFolder(Id.ROOT, "Docs")
+        c.createFolder(docs, "Empty")
+        val notes = c.createFile(docs, "notes ✓.md")
+        c.write(notes, "# Notes\n".repeat(50).toByteArray(), "text/markdown")
+        val bin = ByteArray(300) { it.toByte() }
+        val a = c.createFile(Id.ROOT, "a.bin")
+        c.write(a, bin, "x/y")
+        c.createFile(Id.ROOT, "no content")
+        val gone = c.createFile(Id.ROOT, "gone")
+        c.write(gone, "GONEGONE".toByteArray(), "text/plain")
+        c.softDelete(gone)
+    }
+
+    /** Every path outside the trash with its content (hex); folders end with `/` and map to `<folder>`. */
+    private fun tree(c: Container): Map<String, String> {
+        val out = sortedMapOf<String, String>()
+        val stack = ArrayList<Pair<Id, String>>()
+        stack.add(Id.ROOT to "")
+        while (stack.isNotEmpty()) {
+            val (folder, prefix) = stack.removeAt(stack.size - 1)
+            for (n in c.children(folder)) {
+                val path = prefix + (n.name ?: "")
+                if (n.isFile) {
+                    out[path] = hex(c.read(n.id) ?: ByteArray(0))
+                } else {
+                    out["$path/"] = "<folder>"
+                    stack.add(n.id to "$path/")
+                }
+            }
+        }
+        return out
+    }
+
+    private fun children(c: Container): List<Node> = c.children(Id.ROOT)
+
+    private fun writeFiles(root: Path, vararg files: Pair<String, String>): Path {
+        for ((name, content) in files) {
+            val p = root.resolve(name)
+            Files.createDirectories(p.parent)
+            Files.writeString(p, content)
+        }
+        return root
+    }
+
+    private fun listDir(dir: Path): List<String> = Files.list(dir).use { s ->
+        s
+            .map {
+                it.fileName.toString()
+            }.sorted()
+            .toList()
+    }
+
+    // -------------------------------------------------------------------------------------------------------------
+    // ZIP files byte by byte
+
+    /** One entry of [rawZip]. */
+    private data class RawEntry(
+        val name: ByteArray = ByteArray(0),
+        val data: ByteArray = ByteArray(0),
+        val deflate: Boolean = false,
+        val flags: Int = 0,
+        /** Sizes and CRC in a data descriptor after the content, as streaming writers do. */
+        val descriptor: Boolean = false,
+        val localExtra: ByteArray = ByteArray(0),
+        val centralExtra: ByteArray = ByteArray(0),
+    )
+
+    private fun entry(name: String, data: ByteArray) = RawEntry(name = name.toByteArray(), data = data)
+
+    private fun entry(name: String, data: String) = entry(name, data.toByteArray())
+
+    private class Le {
+        val out = ByteArrayOutputStream()
+
+        fun u16(x: Int) {
+            out.write(x and 0xff)
+            out.write((x shr 8) and 0xff)
+        }
+
+        fun u32(x: Long) {
+            for (i in 0 until 4) out.write(((x shr (8 * i)) and 0xff).toInt())
+        }
+
+        fun bytes(b: ByteArray) {
+            out.write(b)
+        }
+
+        val size: Int get() = out.size()
+    }
+
+    private fun crc32(data: ByteArray): Long = CRC32().also { it.update(data) }.value
+
+    private fun rawDeflate(data: ByteArray): ByteArray {
+        val d = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+        d.setInput(data)
+        d.finish()
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        while (!d.finished()) out.write(buf, 0, d.deflate(buf))
+        d.end()
+        return out.toByteArray()
+    }
+
+    private fun zlib(data: ByteArray): ByteArray {
+        val d = Deflater()
+        d.setInput(data)
+        d.finish()
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        while (!d.finished()) out.write(buf, 0, d.deflate(buf))
+        d.end()
+        return out.toByteArray()
+    }
+
+    /** A ZIP file of the entries; the extra field of a local header may differ from that of its central record. */
+    private fun rawZip(entries: List<RawEntry>): ByteArray {
+        val out = Le()
+        val central = Le()
+        for (e in entries) {
+            val crc = crc32(e.data)
+            val stored = if (e.deflate) rawDeflate(e.data) else e.data
+            val flags = e.flags or if (e.descriptor) 8 else 0
+            val method = if (e.deflate) 8 else 0
+            val offset = out.size.toLong()
+            out.u32(0x04034b50)
+            out.u16(20)
+            out.u16(flags)
+            out.u16(method)
+            out.u16(0)
+            out.u16(0x21)
+            if (e.descriptor) {
+                out.u32(0)
+                out.u32(0)
+                out.u32(0)
+            } else {
+                out.u32(crc)
+                out.u32(stored.size.toLong())
+                out.u32(e.data.size.toLong())
+            }
+            out.u16(e.name.size)
+            out.u16(e.localExtra.size)
+            out.bytes(e.name)
+            out.bytes(e.localExtra)
+            out.bytes(stored)
+            if (e.descriptor) {
+                out.u32(0x08074b50)
+                out.u32(crc)
+                out.u32(stored.size.toLong())
+                out.u32(e.data.size.toLong())
+            }
+            central.u32(0x02014b50)
+            central.u16(20)
+            central.u16(20)
+            central.u16(flags)
+            central.u16(method)
+            central.u16(0)
+            central.u16(0x21)
+            central.u32(crc)
+            central.u32(stored.size.toLong())
+            central.u32(e.data.size.toLong())
+            central.u16(e.name.size)
+            central.u16(e.centralExtra.size)
+            central.bytes(ByteArray(10)) // comment, disk, attributes
+            central.u32(offset)
+            central.bytes(e.name)
+            central.bytes(e.centralExtra)
+        }
+        val start = out.size.toLong()
+        val dir = central.out.toByteArray()
+        out.bytes(dir)
+        out.u32(0x06054b50)
+        out.u32(0) // disks
+        out.u16(entries.size)
+        out.u16(entries.size)
+        out.u32(dir.size.toLong())
+        out.u32(start)
+        out.u16(0)
+        return out.out.toByteArray()
+    }
+
+    private fun isAscii(s: String) = s.all { it.code < 128 }
+
+    /** A ZIP file as a streaming writer makes it: deflated entries, sorted by name, sizes in data descriptors. */
+    private fun writeZip(path: Path, vararg entries: Pair<String, ByteArray>) {
+        val sorted = entries.sortedWith { a, b -> compareUtf8(a.first, b.first) }
+        val raw =
+            sorted.map { (name, data) ->
+                entry(name, data).copy(deflate = true, descriptor = true, flags = if (isAscii(name)) 0 else 0x800)
+            }
+        Files.write(path, rawZip(raw))
+    }
+
+    private fun u32At(b: ByteArray, at: Int): Long = ByteBuffer
+        .wrap(b, at, 4)
+        .order(ByteOrder.LITTLE_ENDIAN)
+        .int
+        .toLong() and 0xffffffffL
+
+    private fun u16At(b: ByteArray, at: Int): Int = (b[at].toInt() and 0xff) or ((b[at + 1].toInt() and 0xff) shl 8)
+
+    private fun putU32(b: ByteArray, at: Int, x: Long) {
+        for (i in 0 until 4) b[at + i] = ((x shr (8 * i)) and 0xff).toByte()
+    }
+
+    /** Patches every local header and central record of a ZIP file. */
+    private fun patchZip(path: Path, f: (Long, ByteArray, Int) -> Unit) {
+        val data = Files.readAllBytes(path)
+        for (i in 0 until data.size - 3) {
+            val sig = u32At(data, i)
+            if (sig == 0x04034b50L || sig == 0x02014b50L) f(sig, data, i)
+        }
+        Files.write(path, data)
+    }
+
+    // -------------------------------------------------------------------------------------------------------------
+    // Round trips
+
+    @Test
+    fun exportImportRoundTrip() {
+        for (format in archives) {
+            val dir = tempDir()
+            val c = testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first
+            fill(c)
+            val path = dir.resolve("out.$format")
+            assertEquals(3, c.export(path, format, Id.ROOT), "$format: exported")
+            assertExists { c.export(path, format, Id.ROOT) }
+            val d = testContainer(dir.resolve("d.amqhora"), chunkSize = 4).first
+            val into = d.createFolder(Id.ROOT, "Imported")
+            val media =
+                ImportOptions(mediaTypeOf = { p ->
+                    if (p.endsWith(".md")) "text/markdown" else "application/octet-stream"
+                })
+            assertEquals(3, d.import(path, format, into, media), "$format: imported")
+            val want = sortedMapOf("Imported/" to "<folder>")
+            for ((k, v) in tree(c)) want["Imported/$k"] = v
+            assertEquals(want, tree(d), "$format: imported tree")
+            val md = d.nodeAt("Imported/Docs/notes ✓.md")
+            val vs = d.versions(md.id)
+            assertTrue(vs.size == 1 && vs[0].mediaType == "text/markdown", "$format: versions $vs")
+            val bin = d.nodeAt("Imported/a.bin")
+            assertEquals("application/octet-stream", d.versions(bin.id)[0].mediaType, "$format")
+            assertNotNull(d.nodeAt("Imported/no content").head, "$format: an empty file gets a version")
+            // a second import into the same folder: the folders are reused, the files clash
+            assertCode(Code.NAME_TAKEN, "$format") { d.import(path, format, into) }
+            assertEquals(3, d.children(into).size, "$format: children after a failed import")
+            c.close()
+            d.close()
+        }
+    }
+
+    // Decision G6: a folder export sets the time of each file from seconds and nanoseconds, not through
+    // FileTime.fromMillis, as far as the JDK passes it on exactly (1677 to 2262, before 1970 whole seconds only).
+    @Test
+    fun exportFileTimesAreExact() {
+        val dir = tempDir()
+        // times every common file system keeps (some keep only 1901 to 2038, as 32-bit seconds)
+        val times = listOf(1L, 1_714_979_290_123L, -1_000L, -631_152_000_000L, 2_000_000_000_999L)
+        val clock = ScriptedClock()
+        val c = testContainer(dir.resolve("c.amqhora"), open = OpenOptions(clock = clock)).first
+        c.use {
+            for ((k, ms) in times.withIndex()) {
+                clock.now = ms
+                val f = c.createFile(Id.ROOT, "f$k")
+                c.write(f, "x".toByteArray(), "text/plain")
+            }
+            c.export(dir.resolve("out"), Archive.FOLDER)
+        }
+        for ((k, ms) in times.withIndex()) {
+            val got = Files.getLastModifiedTime(dir.resolve("out").resolve("f$k")).toInstant()
+            assertEquals(java.time.Instant.ofEpochMilli(ms), got, "f$k")
+        }
+        // what the JDK passes on exactly, as the time to set
+        for (ms in listOf(-9_000_000_000_000L, 9_000_000_000_000L, -9_223_372_036_000L)) {
+            assertEquals(java.time.Instant.ofEpochMilli(ms), exportFileTime(ms).toInstant(), "$ms")
+        }
+        // what the JDK cannot pass on: a fraction of a second before 1970, and past 2262
+        assertEquals(java.time.Instant.ofEpochSecond(0), exportFileTime(-1).toInstant())
+        assertEquals(java.time.Instant.ofEpochSecond(-2), exportFileTime(-1_501).toInstant())
+        assertEquals(java.time.Instant.ofEpochSecond(-1), exportFileTime(-1_500).toInstant())
+        assertEquals(
+            Long.MAX_VALUE,
+            exportFileTime(8_640_000_000_000_000L).to(java.util.concurrent.TimeUnit.NANOSECONDS),
+        )
+        assertEquals(
+            java.time.Instant.ofEpochSecond(-9_223_372_036L),
+            exportFileTime(-8_640_000_000_000_000L).toInstant(),
+        )
+    }
+
+    @Test
+    fun exportTimes() {
+        val dir = tempDir()
+        val ms = 1_714_979_290_000L // 2024-05-06 07:08:10 UTC
+        val c = testContainer(dir.resolve("c.amqhora"), chunkSize = 4, open = OpenOptions(clock = FixedClock(ms))).first
+        c.use {
+            val f = c.createFile(Id.ROOT, "f")
+            c.write(f, "x".toByteArray(), "text/plain")
+            c.export(dir.resolve("out"), Archive.FOLDER)
+            assertEquals(FileTime.fromMillis(ms), Files.getLastModifiedTime(dir.resolve("out").resolve("f")))
+            c.export(dir.resolve("out.zip"), Archive.ZIP)
+            val data = Files.readAllBytes(dir.resolve("out.zip"))
+            val at = (0 until data.size - 3).first { u32At(data, it) == 0x02014b50L }
+            // DOS time and date in UTC
+            assertEquals((7 shl 11) or (8 shl 5) or 5, u16At(data, at + 12))
+            assertEquals((44 shl 9) or (5 shl 5) or 6, u16At(data, at + 14))
+            // the extended timestamp: Unix seconds
+            val extraAt = at + 46 + u16At(data, at + 28)
+            assertEquals(0x5455, u16At(data, extraAt))
+            assertEquals(ms / 1000, u32At(data, extraAt + 5))
+            c.export(dir.resolve("out.sqlar"), Archive.SQLAR)
+            rawDb(dir.resolve("out.sqlar")) { db ->
+                db.createStatement().use { st ->
+                    st.executeQuery("SELECT mode, mtime, sz, data FROM sqlar WHERE name = 'f'").use { rs ->
+                        assertTrue(rs.next())
+                        assertEquals(0x81a4L, rs.getLong(1))
+                        assertEquals(ms / 1000, rs.getLong(2))
+                        assertEquals(1L, rs.getLong(3))
+                        assertContentEquals("x".toByteArray(), rs.getBytes(4))
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun importBadZipName() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val bad = dir.resolve("bad.zip")
+            writeZip(bad, "ok.txt" to "ok".toByteArray(), "../evil.txt" to "evil".toByteArray())
+            assertCode(Code.INVALID_NAME) { c.import(bad, Archive.ZIP) }
+            assertTrue(children(c).isEmpty(), "imported")
+            val broken = dir.resolve("broken.zip")
+            Files.write(broken, byteArrayOf(1, 2, 3))
+            assertDamaged("not a ZIP") { c.import(broken, Archive.ZIP) }
+        }
+    }
+
+    @Test
+    fun exportSealedNeedsKey() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            c.addPassword("pw")
+            val src = writeFiles(dir.resolve("src"), "s/x.txt" to "secret")
+            c.import(src, Archive.FOLDER, Id.ROOT, ImportOptions(sealed = true))
+            assertTrue(c.nodeAt("s/x.txt").nameSealed, "the name is not sealed")
+            c.lock()
+            val out = dir.resolve("out")
+            for (format in archives) {
+                assertCode(Code.LOCKED, "$format while locked") { c.export(out, format) }
+                assertFalse(exists(out), "$format left something behind")
+            }
+            c.unlock("pw")
+            c.export(out, Archive.FOLDER)
+            assertEquals("secret", Files.readString(out.resolve("s").resolve("x.txt")))
+        }
+    }
+
+    @Test
+    fun exportCleanCopy() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            fill(c)
+            val f = c.nodeAt("a.bin").id
+            c.setKeepCopies(f, null)
+            c.write(f, "second".toByteArray(), "x/y")
+            c.setDeletable(f, false)
+            c.purge(c.createFile(Id.ROOT, "purged"))
+            val clean = dir.resolve("clean.amqhora")
+            c.exportCleanCopy(clean)
+            assertExists { c.exportCleanCopy(clean) }
+            Container.open(clean).use { d ->
+                assertNotEquals(c.info.containerId, d.info.containerId, "the copy keeps the container ID")
+                assertEquals(tree(c), tree(d))
+                val vs = d.versions(f)
+                assertTrue(vs.size == 1 && vs[0].parent == null, "versions of the copy: $vs")
+                assertFalse(d.node(f).isDeletable, "the copy lost the protection")
+                assertEquals(emptyList(), d.check(CheckOptions(content = true)))
+            }
+            val raw = Files.readAllBytes(clean)
+            assertFalse(contains(raw, "GONE".toByteArray()), "the copy holds deleted content")
+            val history = dir.resolve("history.amqhora")
+            c.exportCleanCopy(history, CleanCopyOptions(history = true))
+            Container.open(history).use { h -> assertEquals(2, h.versions(f).size, "history") }
+        }
+    }
+
+    /** Counts the IDs it hands out; throws while [fails] is set. */
+    private class CountingIds : IdSource {
+        val inner = UuidV7Source(SystemClock)
+        val count = AtomicInteger()
+        val fails = AtomicBoolean()
+
+        override fun nextId(): Id {
+            if (fails.get()) throw IllegalStateException("no IDs today")
+            count.incrementAndGet()
+            return inner.nextId()
+        }
+    }
+
+    @Test
+    fun failedCleanCopyLeavesNothing() {
+        val dir = tempDir()
+        val ids = CountingIds()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4, open = OpenOptions(idSource = ids)).first.use { c ->
+            val f = c.createFile(Id.ROOT, "a")
+            c.write(f, "a".toByteArray(), "text/plain")
+            Files.writeString(dir.resolve("taken"), "mine")
+            val before = ids.count.get()
+            assertExists { c.exportCleanCopy(dir.resolve("taken")) }
+            assertEquals(before, ids.count.get(), "a failed check took an ID")
+            // fails halfway: the new container ID is taken after the copy is written
+            ids.fails.set(true)
+            val copy = dir.resolve("copy.amqhora")
+            assertFailsWith<IllegalStateException> { c.exportCleanCopy(copy) }
+            ids.fails.set(false)
+            assertEquals(listOf("c.amqhora", "taken"), listDir(dir), "left behind")
+            c.exportCleanCopy(copy)
+            assertEquals(listOf("c.amqhora", "copy.amqhora", "taken"), listDir(dir))
+            Container.open(copy).use { assertEquals(emptyList(), it.check(CheckOptions(content = true))) }
+            assertEquals("mine", Files.readString(dir.resolve("taken")), "the existing file changed")
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------------------------
+    // Untrusted archives and export targets
+
+    /** Writes a ZIP file with one deflated entry of [size] zero bytes whose declared size is [declared]. */
+    private fun bomb(path: Path, size: Int, declared: Long) {
+        writeZip(path, "zeros" to ByteArray(size))
+        patchZip(path) { sig, b, at -> putU32(b, at + if (sig == 0x04034b50L) 22 else 24, declared) }
+    }
+
+    @Test
+    fun importZipLargerThanDeclared() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val path = dir.resolve("bomb.zip")
+            bomb(path, 32 shl 20, 1000)
+            assertDamaged("bomb") { c.import(path, Archive.ZIP) }
+            assertTrue(children(c).isEmpty(), "imported")
+        }
+    }
+
+    @Test
+    fun importZipDataOutsideTheFile() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val path = dir.resolve("lie.zip")
+            writeZip(path, "a" to "hello hello hello".toByteArray())
+            patchZip(path) { sig, b, at -> if (sig == 0x02014b50L) putU32(b, at + 20, 0xf0000000L) }
+            assertDamaged("lie") { c.import(path, Archive.ZIP) }
+            assertTrue(children(c).isEmpty(), "imported")
+        }
+    }
+
+    @Test
+    fun importLargeEntriesChunkByChunk() {
+        val dir = tempDir()
+        Container.create(dir.resolve("c.amqhora"), cheap(1 shl 16)).use { c ->
+            val content = ByteArray(300_000) { ((it * 31) % 251).toByte() }
+            writeZip(dir.resolve("big.zip"), "d/big.bin" to content)
+            assertEquals(1, c.import(dir.resolve("big.zip"), Archive.ZIP))
+            val big = c.nodeAt("d/big.bin")
+            assertContentEquals(content, c.read(big.id), "content differs")
+            // sealed and from a folder
+            c.addPassword("pw")
+            val src = dir.resolve("src")
+            Files.createDirectories(src.resolve("x"))
+            Files.write(src.resolve("x").resolve("big.bin"), content)
+            c.import(src, Archive.FOLDER, Id.ROOT, ImportOptions(sealed = true))
+            val sealed = c.nodeAt("x/big.bin")
+            assertContentEquals(content, c.read(sealed.id), "sealed content differs")
+            assertEquals(emptyList(), c.check(CheckOptions(content = true)))
+        }
+    }
+
+    /** A value of an `sqlar` row, as an SQL literal. */
+    private fun t(s: String) = "'" + s.replace("'", "''") + "'"
+
+    /** Text with these bytes, which need not be UTF-8. */
+    private fun raw(b: ByteArray) = "CAST(x'${hex(b)}' AS TEXT)"
+
+    private fun b(b: ByteArray) = "x'${hex(b)}'"
+
+    private fun newSqlar(
+        path: Path,
+        vararg rows: List<Any?>,
+        table: String = "CREATE TABLE sqlar(name TEXT PRIMARY KEY, mode INT, mtime INT, sz INT, data BLOB)",
+    ) {
+        rawDb(path) { db ->
+            db.createStatement().use { st ->
+                st.executeUpdate(table)
+                for (row in rows) {
+                    val values = row.joinToString(", ") { it?.toString() ?: "NULL" }
+                    st.executeUpdate("INSERT INTO sqlar VALUES ($values)")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun importSqlar() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val path = dir.resolve("ok.sqlar")
+            newSqlar(
+                path,
+                listOf(t("d"), 0x41ed, 0, 0, null),
+                listOf(t("d/raw"), 0x81a4, 0, 3, b("abc".toByteArray())),
+                listOf(t("d/packed"), 0x81a4, 0, 1000, b(zlib(ByteArray(1000)))),
+                listOf(t("d/empty"), 0x81a4, 0, 0, null),
+                listOf(t("link"), 0xa1ff, 0, 1, b("d".toByteArray())),
+            )
+            assertEquals(3, c.import(path, Archive.SQLAR))
+            val want =
+                sortedMapOf(
+                    "d/" to "<folder>",
+                    "d/raw" to hex("abc".toByteArray()),
+                    "d/packed" to hex(ByteArray(1000)),
+                    "d/empty" to "",
+                )
+            assertEquals(want, tree(c))
+        }
+    }
+
+    // An entry's content is found again by its rowid, or in a table without rowid by the exact bytes of its name: a
+    // `name` column that compares without case or trailing spaces cannot give one entry another's content.
+    @Test
+    fun importSqlarFindsEachRowExactly() {
+        val dir = tempDir()
+        val file = 0x81a4
+        val rows =
+            arrayOf(
+                listOf(t("a"), file, 0, 1, b("1".toByteArray())),
+                listOf(t("A"), file, 0, 1, b("2".toByteArray())),
+                listOf(t("x"), file, 0, 1, b("3".toByteArray())),
+                listOf(t("x "), file, 0, 1, b("4".toByteArray())),
+            )
+        val want = sortedMapOf("a" to "31", "A" to "32", "x" to "33", "x " to "34")
+        val tables =
+            mapOf(
+                "nocase" to "CREATE TABLE sqlar(name TEXT COLLATE NOCASE, mode INT, mtime INT, sz INT, data BLOB)",
+                "rtrim" to "CREATE TABLE sqlar(name TEXT COLLATE RTRIM, mode INT, mtime INT, sz INT, data BLOB)",
+                // a column named rowid hides the rowid under that name; the others still reach it
+                "shadowed" to
+                    "CREATE TABLE sqlar(name TEXT COLLATE NOCASE, mode INT, mtime INT, sz INT, data BLOB, rowid INT, " +
+                    "oid INT)",
+                "without_rowid" to
+                    "CREATE TABLE sqlar(name TEXT COLLATE NOCASE, mode INT, mtime INT, sz INT, data BLOB, " +
+                    "k INTEGER PRIMARY KEY) WITHOUT ROWID",
+            )
+        for ((what, table) in tables) {
+            testContainer(dir.resolve("$what.amqhora"), chunkSize = 4).first.use { c ->
+                val path = dir.resolve("$what.sqlar")
+                val values = if (what == "shadowed") rows.map { it + listOf(7, 7) } else rows.toList()
+                val keyed = if (what == "without_rowid") values.mapIndexed { k, r -> r + listOf(k) } else values
+                newSqlar(path, *keyed.toTypedArray(), table = table)
+                assertEquals(4, c.import(path, Archive.SQLAR), what)
+                assertEquals(want, tree(c), what)
+            }
+        }
+        // two rows with the same exact name, which only a table without rowid can hold, are a damaged archive
+        testContainer(dir.resolve("twice.amqhora"), chunkSize = 4).first.use { c ->
+            val path = dir.resolve("twice.sqlar")
+            newSqlar(
+                path,
+                listOf(t("a"), file, 0, 1, b("1".toByteArray()), 1),
+                listOf(t("a"), file, 0, 1, b("2".toByteArray()), 2),
+                table =
+                    "CREATE TABLE sqlar(name TEXT, mode INT, mtime INT, sz INT, data BLOB, k INTEGER PRIMARY KEY) " +
+                        "WITHOUT ROWID",
+            )
+            assertDamaged("two rows named a") { c.import(path, Archive.SQLAR) }
+            assertTrue(children(c).isEmpty(), "imported")
+        }
+    }
+
+    @Test
+    fun importSqlarLargerThanDeclared() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val path = dir.resolve("bomb.sqlar")
+            newSqlar(path, listOf(t("zeros"), 0x81a4, 0, 1000, b(zlib(ByteArray(32 shl 20)))))
+            assertDamaged("bomb") { c.import(path, Archive.SQLAR) }
+            assertTrue(children(c).isEmpty(), "imported")
+        }
+    }
+
+    @Test
+    fun importSqlarWrongShape() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val view = dir.resolve("view.sqlar")
+            rawDb(view) { db ->
+                db.createStatement().use {
+                    it.executeUpdate(
+                        "CREATE VIEW sqlar AS SELECT 'a' AS name, 33188 AS mode, 0 AS mtime, 1 AS sz, x'41' AS data",
+                    )
+                }
+            }
+            assertDamaged("view") { c.import(view, Archive.SQLAR) }
+            val zero = b(byteArrayOf(0))
+            val rows =
+                listOf(
+                    listOf(t("a"), t("not a mode"), 0, 1, zero),
+                    listOf(zero, 0x81a4, 0, 1, zero),
+                    listOf(t("a"), 0x81a4, t("noon"), 1, zero),
+                    listOf(t("a"), 0x81a4, 0, t("one"), zero),
+                    listOf(t("a"), 0x81a4, 0, 1, t("text, not a blob")),
+                    listOf(t("a"), 0x81a4, 0, -1, "x''"),
+                    listOf(t("a"), 0x81a4, 1L shl 60, 1, zero),
+                )
+            for ((i, row) in rows.withIndex()) {
+                val path = dir.resolve("bad$i.sqlar")
+                newSqlar(path, row)
+                assertDamaged("row $row") { c.import(path, Archive.SQLAR) }
+            }
+            assertTrue(children(c).isEmpty(), "imported")
+        }
+    }
+
+    @Test
+    fun exportUnportableNames() {
+        for (name in listOf(
+            "a:b",
+            "a\\b",
+            "what?",
+            "star*",
+            "q\"",
+            "<",
+            ">",
+            "pipe|",
+            "dot.",
+            "space ",
+            "CON",
+            "nul.txt",
+        )) {
+            val dir = tempDir()
+            testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+                val f = c.createFile(Id.ROOT, name)
+                c.write(f, "x".toByteArray(), "text/plain")
+                assertFailsWith<UnportableNameException>(name) { c.export(dir.resolve("out"), Archive.FOLDER) }
+                assertEquals(listOf("c.amqhora"), listDir(dir), "$name left something behind")
+                // an archive keeps any name
+                c.export(dir.resolve("out.zip"), Archive.ZIP)
+            }
+        }
+    }
+
+    @Test
+    fun exportNamesDifferingInCase() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val d = c.createFolder(Id.ROOT, "Docs")
+            for (name in listOf("Read.me", "read.ME")) {
+                val f = c.createFile(d, name)
+                c.write(f, name.toByteArray(), "text/plain")
+            }
+            assertFailsWith<UnportableNameException>("case clash") { c.export(dir.resolve("out"), Archive.FOLDER) }
+            assertEquals(listOf("c.amqhora"), listDir(dir), "left behind")
+        }
+    }
+
+    @Test
+    fun exportTargetSurvives() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val f = c.createFile(Id.ROOT, "a")
+            c.write(f, "a".toByteArray(), "text/plain")
+            val out = writeFiles(dir.resolve("out"), "keep.txt" to "mine")
+            val taken = dir.resolve("taken.zip")
+            Files.writeString(taken, "mine")
+            for (format in archives) {
+                for (target in listOf(out, taken)) assertExists { c.export(target, format) }
+                assertEquals("mine", Files.readString(out.resolve("keep.txt")), "$format changed the folder")
+                assertEquals("mine", Files.readString(taken), "$format changed the file")
+            }
+            assertEquals(listOf("c.amqhora", "out", "taken.zip"), listDir(dir))
+        }
+    }
+
+    @Test
+    fun exportFromTrashOrFile() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val d = c.createFolder(Id.ROOT, "d")
+            val f = c.createFile(d, "a")
+            c.write(f, "a".toByteArray(), "text/plain")
+            val out = dir.resolve("out")
+            assertCode(Code.NOT_A_FOLDER, "from a file") { c.export(out, Archive.FOLDER, f) }
+            c.softDelete(d)
+            assertCode(Code.IN_TRASH, "from the trash") { c.export(out, Archive.FOLDER, d) }
+            assertFalse(exists(out), "left behind")
+            val cause = ioCause { c.import(out, Archive.FOLDER, f) }
+            assertTrue(cause is NoSuchFileException, "import from a missing folder: $cause")
+            val src = writeFiles(dir.resolve("src"), "x" to "x")
+            assertCode(Code.NOT_A_FOLDER, "import into a file") { c.import(src, Archive.FOLDER, f) }
+        }
+    }
+
+    private val unix = Files.getFileStore(tempDir()).supportsFileAttributeView("posix")
+
+    @Test
+    fun importSkipsSymlinks() {
+        if (!unix) return
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val src = writeFiles(dir.resolve("src"), "real.txt" to "real")
+            Files.createSymbolicLink(src.resolve("link.txt"), src.resolve("real.txt"))
+            assertEquals(1, c.import(src, Archive.FOLDER))
+        }
+    }
+
+    // An exported folder has the usual permissions, not those of a temporary folder (0700), and nothing temporary is
+    // left next to it.
+    @Test
+    fun exportedFolderHasTheUsualPermissions() {
+        if (!unix) return
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            c.createFolder(Id.ROOT, "sub")
+            c.export(dir.resolve("out"), Archive.FOLDER)
+            Files.createDirectory(dir.resolve("usual"))
+
+            fun mode(p: Path) = PosixFilePermissions.toString(Files.getPosixFilePermissions(p))
+            val want = mode(dir.resolve("usual"))
+            for (p in listOf("out", "out/sub")) assertEquals(want, mode(dir.resolve(p)), p)
+            for (name in listDir(dir)) assertFalse(name.startsWith(".amqhora-export-"), "left behind: $name")
+        }
+    }
+
+    /** A ZIP file with one stored entry `x` per name. */
+    private fun writeRawZip(path: Path, vararg entries: RawEntry) {
+        Files.write(path, rawZip(entries.map { it.copy(data = "x".toByteArray()) }))
+    }
+
+    // A ZIP entry name without the UTF-8 flag is UTF-8 if it is valid, else Latin-1; one with the flag that is not
+    // valid UTF-8 is damage.
+    @Test
+    fun importZipNameEncodings() {
+        val dir = tempDir()
+        for ((name, flag, want) in listOf(
+            Triple(unhex("636166c3a92e747874"), false, "café.txt"),
+            Triple(unhex("636166e92e747874"), false, "café.txt"),
+            Triple(unhex("636166c3a92e747874"), true, "café.txt"),
+            Triple(unhex("636166e92e747874"), true, null),
+        )) {
+            val sub = tempDir()
+            testContainer(sub.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+                val path = dir.resolve("a.zip")
+                writeRawZip(path, RawEntry(name = name, flags = if (flag) 0x800 else 0))
+                if (want == null) {
+                    assertDamaged("${hex(name)} with the flag") { c.import(path, Archive.ZIP) }
+                } else {
+                    c.import(path, Archive.ZIP)
+                    val got = children(c)
+                    assertTrue(got.size == 1 && got[0].name == want, "${hex(name)} (flag $flag): imported $got")
+                }
+            }
+        }
+    }
+
+    // ZIP64 is not supported: an entry with a ZIP64 extra field is refused.
+    @Test
+    fun importZip64Refused() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val path = dir.resolve("a.zip")
+            val extra = byteArrayOf(1, 0, 0, 0)
+            writeRawZip(path, entry("a.txt", "").copy(localExtra = extra, centralExtra = extra))
+            assertDamaged { c.import(path, Archive.ZIP) }
+        }
+    }
+
+    // An empty media type from `mediaTypeOf` is not replaced by a default: the import fails with INVALID_MEDIA_TYPE.
+    @Test
+    fun importEmptyMediaTypeFails() {
+        val dir = tempDir()
+        Files.writeString(dir.resolve("a"), "x")
+        testContainer(tempDir().resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            assertCode(Code.INVALID_MEDIA_TYPE) {
+                c.import(dir, Archive.FOLDER, Id.ROOT, ImportOptions(mediaTypeOf = { "" }))
+            }
+        }
+    }
+
+    // The `mediaTypeOf` callback runs before `import` takes the container's lock, so it may call the container, also
+    // from another thread.
+    @Test
+    fun mediaTypeOfMayCallTheContainer() {
+        val dir = tempDir()
+        Files.writeString(dir.resolve("a"), "x")
+        Container.create(tempDir().resolve("c.amqhora")).use { c ->
+            val result =
+                CompletableFuture.supplyAsync {
+                    val media =
+                        ImportOptions(mediaTypeOf = {
+                            val other = CompletableFuture.supplyAsync { runCatching { c.children(Id.ROOT) }.isSuccess }
+                            if (other.get(5, TimeUnit.SECONDS)) "text/plain" else ""
+                        })
+                    c.import(dir, Archive.FOLDER, Id.ROOT, media)
+                }
+            assertEquals(1L, result.get(10, TimeUnit.SECONDS), "deadlock: the callback runs under the container's lock")
+        }
+    }
+
+    // A ZIP64 extra field only in an entry's local header is refused as well, whether the entry comes first or
+    // second; nothing is imported. Another extra field in the local header is ignored.
+    @Test
+    fun importZip64InLocalHeaderRefused() {
+        val zip64 =
+            ByteBuffer
+                .allocate(
+                    20,
+                ).order(ByteOrder.LITTLE_ENDIAN)
+                .put(byteArrayOf(1, 0, 16, 0))
+                .putLong(1)
+                .putLong(1)
+                .array()
+        val other = byteArrayOf(0x75, 0x78, 4, 0, 0, 0, 0, 0)
+
+        fun with(extra: ByteArray) = entry("f", "x").copy(localExtra = extra)
+        for ((name, entries, refused) in listOf(
+            Triple("first", listOf(with(zip64)), true),
+            Triple("second", listOf(entry("a", "aa"), with(zip64)), true),
+            Triple("another extra field", listOf(with(other)), false),
+        )) {
+            val dir = tempDir()
+            testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+                val path = dir.resolve("a.zip")
+                Files.write(path, rawZip(entries))
+                if (!refused) {
+                    c.import(path, Archive.ZIP)
+                    val got = children(c)
+                    assertTrue(got.size == 1 && c.read(got[0].id).contentEquals("x".toByteArray()), "$name: $got")
+                } else {
+                    val e = assertDamaged(name) { c.import(path, Archive.ZIP) }
+                    assertTrue(e.message!!.contains("ZIP64"), "$name: $e")
+                    assertTrue(children(c).isEmpty(), "$name: imported")
+                }
+            }
+        }
+    }
+
+    // One ZIP layout only, as in Dart: data in front of the archive, or an end record whose comment does not reach
+    // the end of the file, is damaged.
+    @Test
+    fun importZipLayout() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val good = rawZip(listOf(entry("a.txt", "x")))
+            val short = good.copyOf()
+            short[short.size - 2] = 5
+            val front = ByteArray(100) + good
+            for ((name, data) in listOf("front.zip" to front, "comment.zip" to short)) {
+                val path = dir.resolve(name)
+                Files.write(path, data)
+                assertDamaged(name) { c.import(path, Archive.ZIP) }
+            }
+            val path = dir.resolve("good.zip")
+            Files.write(path, good)
+            assertEquals(1, c.import(path, Archive.ZIP))
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------------------------
+    // ZIP damage, depth, names
+
+    /** The central directory records of a ZIP file: name and flags. */
+    private fun centralFlags(zip: ByteArray): List<Pair<String, Int>> {
+        val found = ArrayList<Pair<String, Int>>()
+        for (i in 0 until zip.size - 46) {
+            if (u32At(zip, i) == 0x02014b50L) {
+                val length = u16At(zip, i + 28)
+                found.add(String(zip, i + 46, length, Charsets.UTF_8) to u16At(zip, i + 8))
+            }
+        }
+        return found
+    }
+
+    // Export sets the UTF-8 flag for names that are not plain ASCII, and only for them (decision D10).
+    @Test
+    fun exportZipUtf8Flag() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val d = c.createFolder(Id.ROOT, "Dokumente")
+            for (name in listOf("plain.txt", "Grüße.txt")) c.createFile(d, name)
+            val path = dir.resolve("out.zip")
+            c.export(path, Archive.ZIP)
+            assertEquals(
+                listOf("Dokumente/" to 0, "Dokumente/Grüße.txt" to 0x800, "Dokumente/plain.txt" to 0),
+                centralFlags(Files.readAllBytes(path)),
+            )
+        }
+    }
+
+    /** The offset of the [k]-th central directory record of a ZIP file. */
+    private fun centralRecord(zip: ByteArray, k: Int): Int =
+        (0 until zip.size - 4).filter { u32At(zip, it) == 0x02014b50L }[k]
+
+    // What the directory of a ZIP file declares wrongly fails an import with DamagedArchive, but only after the target
+    // is checked (NOT_FOUND, NOT_A_FOLDER), and before anything is written.
+    @Test
+    fun importZipChecksTheTargetFirst() {
+        val dir = tempDir()
+        val good = rawZip(listOf(entry("d/", ""), entry("d/a.txt", "hello"), entry("b.txt", "world")))
+        val damaged = ArrayList<Pair<String, ByteArray>>()
+        // a stored entry whose compressed size is not its size
+        var z = good.copyOf()
+        putU32(z, centralRecord(z, 1) + 20, 4)
+        damaged.add("stored size" to z)
+        // data past the directory
+        z = good.copyOf()
+        var at = centralRecord(z, 2)
+        for (field in listOf(20, 24)) putU32(z, at + field, 5000)
+        damaged.add("past the directory" to z)
+        // a CRC-32 of 0 for content
+        z = good.copyOf()
+        putU32(z, centralRecord(z, 2) + 16, 0)
+        damaged.add("CRC 0" to z)
+        // two entries share one local header
+        z = good.copyOf()
+        val first = u32At(z, centralRecord(z, 1) + 42)
+        putU32(z, centralRecord(z, 2) + 42, first)
+        damaged.add("shared local header" to z)
+        // one entry's data runs into the next entry
+        z = rawZip(listOf(entry("a", "hello"), entry("b", "world")))
+        at = centralRecord(z, 0)
+        for (field in listOf(20, 24)) putU32(z, at + field, 10)
+        damaged.add("overlap" to z)
+        for ((what, zip) in damaged) {
+            testContainer(dir.resolve("$what.amqhora"), chunkSize = 4).first.use { c ->
+                val f = c.createFile(Id.ROOT, "f")
+                val path = dir.resolve("a.zip")
+                Files.write(path, zip)
+                val before = c.dump()
+                assertCode(Code.NOT_FOUND, what) { c.import(path, Archive.ZIP, Id.of(ByteArray(16) { 9 })) }
+                assertCode(Code.NOT_A_FOLDER, what) { c.import(path, Archive.ZIP, f) }
+                assertDamaged(what) { c.import(path, Archive.ZIP) }
+                assertEquals(before, c.dump(), "$what: the failed import changed something")
+            }
+        }
+        // the data-descriptor flag with the right sizes in the directory
+        testContainer(dir.resolve("descriptor.amqhora"), chunkSize = 4).first.use { c ->
+            val path = dir.resolve("a.zip")
+            Files.write(path, rawZip(listOf(entry("a.txt", "hello").copy(flags = 8))))
+            assertEquals(1, c.import(path, Archive.ZIP))
+            // a CRC-32 of 0 for empty content is the right one
+            val empty = dir.resolve("b.zip")
+            Files.write(empty, rawZip(listOf(entry("empty.txt", ""))))
+            assertEquals(1, c.import(empty, Archive.ZIP))
+        }
+    }
+
+    // A ZIP path of 32,000 levels creates folders from the top down until one would be too deep (NESTED_TOO_DEEP),
+    // then rolls back; no recursion per level (decision D9).
+    @Test
+    fun importDeepZipPath() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val path = dir.resolve("deep.zip")
+            val name = "a/".repeat(32_000) + "f"
+            Files.write(path, rawZip(listOf(RawEntry(name = name.toByteArray()))))
+            val before = c.dump()
+            var result: Code? = null
+            val t = Thread(null, { result = code { c.import(path, Archive.ZIP) } }, "deep", 1L shl 20)
+            t.start()
+            t.join()
+            assertEquals(Code.NESTED_TOO_DEEP, result)
+            assertEquals(before, c.dump(), "the failed import changed something")
+        }
+    }
+
+    // Folder export compares names by the simple lowercase mapping of each character (decision D4): `İ` and `i`,
+    // `ẞ` and `ß` clash.
+    @Test
+    fun exportNamesDifferingInSimpleCase() {
+        for (pair in listOf(listOf("\u0130", "i"), listOf("\u1e9e", "\u00df"))) {
+            val dir = tempDir()
+            testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+                for (name in pair) c.createFile(Id.ROOT, name)
+                assertFailsWith<UnportableNameException>("$pair") { c.export(dir.resolve("out"), Archive.FOLDER) }
+                assertEquals(listOf("c.amqhora"), listDir(dir), "left behind")
+            }
+        }
+    }
+
+    // A name that is not UTF-8 is INVALID_NAME at its entry (decision F1): after the target is checked (NOT_FOUND,
+    // NOT_A_FOLDER) and after the entries before it, before those after it. Nothing is written.
+    @Test
+    fun importNameThatIsNotUtf8() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val file = c.createFile(Id.ROOT, "zz")
+            val missing = Id.parse("7f000000000000000000000000000009")
+            val path = dir.resolve("bad.sqlar")
+            // in the order of names: "A\xff", "zz" (taken), "\xff"
+            newSqlar(
+                path,
+                listOf(raw(unhex("41ff")), 0x81a4, 0, 1, b("a".toByteArray())),
+                listOf(t("zz"), 0x81a4, 0, 1, b("z".toByteArray())),
+                listOf(raw(unhex("ff2f696e6e6572")), 0x81a4, 0, 1, b("b".toByteArray())),
+            )
+            val before = c.dump()
+            assertCode(Code.NOT_FOUND) { c.import(path, Archive.SQLAR, missing) }
+            assertCode(Code.NOT_A_FOLDER) { c.import(path, Archive.SQLAR, file) }
+            assertCode(Code.INVALID_NAME) { c.import(path, Archive.SQLAR) }
+            // without the first entry, the taken name comes first
+            val later = dir.resolve("later.sqlar")
+            newSqlar(
+                later,
+                listOf(t("zz"), 0x81a4, 0, 1, b("z".toByteArray())),
+                listOf(raw(unhex("ff2f696e6e6572")), 0x81a4, 0, 1, b("b".toByteArray())),
+            )
+            assertCode(Code.NAME_TAKEN) { c.import(later, Archive.SQLAR) }
+            // a folder that is not UTF-8, below valid entries
+            val only = dir.resolve("only.sqlar")
+            newSqlar(
+                only,
+                listOf(t("a"), 0x41ed, 0, 0, null),
+                listOf(raw(unhex("612fff")), 0x41ed, 0, 0, null),
+                listOf(raw(unhex("612fff2f66")), 0x81a4, 0, 1, b("b".toByteArray())),
+            )
+            assertCode(Code.INVALID_NAME) { c.import(only, Archive.SQLAR) }
+            if (unix) {
+                val src = dir.resolve("src")
+                Files.createDirectory(src)
+                // some file systems refuse such names; then there is nothing to test
+                val made =
+                    ProcessBuilder("sh", "-c", "printf x > \"\$(printf '\\377')\"")
+                        .directory(src.toFile())
+                        .start()
+                        .waitFor() == 0 && listDir(src).isNotEmpty()
+                if (made) {
+                    assertCode(Code.NOT_FOUND) { c.import(src, Archive.FOLDER, missing) }
+                    assertCode(Code.NOT_A_FOLDER) { c.import(src, Archive.FOLDER, file) }
+                    assertCode(Code.INVALID_NAME) { c.import(src, Archive.FOLDER) }
+                }
+            }
+            assertEquals(before, c.dump(), "a failed import changed something")
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------------------------
+    // Internals
+
+    @Test
+    fun reservedNames() {
+        for ((name, want) in listOf(
+            "CON" to true,
+            "nul.txt" to true,
+            "Com1" to true,
+            "lpt¹.x" to true,
+            "COM" to false,
+            "com10" to false,
+            "console" to false,
+            "aux." to true,
+            "x.con" to false,
+        )) {
+            assertEquals(want, reservedName(name), name)
+        }
+    }
+
+    // Folder export compares names by the simple lowercase mapping of each character (decision D4).
+    @Test
+    fun simpleLowercaseMapping() {
+        assertEquals("abc", simpleLowercase("ABC"))
+        assertEquals("i", simpleLowercase("\u0130")) // İ: one character, not two
+        assertEquals("οδοσ", simpleLowercase("ΟΔΟΣ")) // no final sigma
+        assertEquals("ς", simpleLowercase("ς"))
+        assertEquals("ß", simpleLowercase("ẞ"))
+        assertNotEquals(simpleLowercase("ss"), simpleLowercase("ß"))
+    }
+
+    // An import entry larger than a chunk that changes between the pass that hashes it and the pass that stores it
+    // fails, and nothing is stored under the first pass's hash.
+    @Test
+    fun importedContentThatChangesFails() {
+        Container.createInMemory(CreateOptions(chunkSize = 4)).use { c ->
+            val f = c.createFile(Id.ROOT, "f")
+            val before = c.dump()
+            var opened = 0
+            val open = {
+                opened++
+                val content = if (opened == 1) "0123456789" else "abcdefghij"
+                ByteArrayInputStream(content.toByteArray()) as InputStream
+            }
+            assertFailsWith<DamagedArchiveException> {
+                c.change { s, _ -> s.writeItem(f, 10, open, "text/plain", false) }
+            }
+            assertEquals(before, c.dump(), "the failed import left changes")
+        }
+    }
+
+    // An export that would need ZIP64 fails before anything is written.
+    @Test
+    fun exportTooLargeForZip() {
+        fun item(path: String, size: Long, isFile: Boolean) = ZipLimitItem(Id.ROOT, path, size, isFile)
+        val many = (0 until 0xffff).map { item(it.toString(), 0, false) }
+        for ((what, items) in listOf(
+            "65535 entries" to many,
+            "4 GiB entry" to listOf(item("a", 0xffffffffL, true)),
+            // a folder's name gets a `/`
+            "long folder name" to listOf(item("a".repeat(MAX_NAME_ZIP), 0, false)),
+            "long file name" to listOf(item("a".repeat(MAX_NAME_ZIP + 1), 0, true)),
+        )) {
+            assertFailsWith<TooLargeForZipException>(what) { checkZipLimits(items) }
+        }
+        checkZipLimits(many.subList(0, 0xfffe))
+        checkZipLimits(listOf(item("a".repeat(MAX_NAME_ZIP), 0, true)))
+    }
+
+    @Test
+    fun dosTimes() {
+        // 2024-05-06 07:08:10 UTC
+        assertEquals(DosTime((44 shl 9) or (5 shl 5) or 6, (7 shl 11) or (8 shl 5) or 5), dosTime(1_714_979_290_000))
+        assertEquals(DosTime((1 shl 5) or 1, 0), dosTime(0))
+        assertEquals(DosTime((1 shl 5) or 1, 0), dosTime(-1))
+        // 2107-12-31 23:59:58 is the last time MS-DOS holds
+        val last = DosTime((127 shl 9) or (12 shl 5) or 31, (23 shl 11) or (59 shl 5) or 29)
+        assertEquals(last, dosTime(4_354_819_198_000))
+        assertEquals(last, dosTime(4_354_819_200_000))
+        assertEquals(last, dosTime(Long.MAX_VALUE))
+        assertEquals(CivilDate(1970L, 1, 1), civilFromDays(0))
+        assertEquals(CivilDate(1969L, 12, 31), civilFromDays(-1))
+        assertEquals(CivilDate(2000L, 2, 29), civilFromDays(11_016))
+    }
+
+    @Test
+    fun zip64Extra() {
+        assertTrue(hasZip64(byteArrayOf(1, 0, 0, 0)))
+        assertFalse(hasZip64(byteArrayOf(0x75, 0x78, 4, 0, 0, 0, 0, 0)))
+        assertTrue(hasZip64(byteArrayOf(0x75, 0x78, 0, 0, 1, 0, 0, 0)))
+        assertFalse(hasZip64(byteArrayOf(1)))
+    }
+
+    private companion object {
+        /** The longest name a ZIP file holds. */
+        const val MAX_NAME_ZIP = 0xffff
+    }
+}

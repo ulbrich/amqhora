@@ -2,7 +2,10 @@
 
 Generated from the Lean specification by `make conformance`. Do not edit these
 files; change the specification instead. `make check` fails if they are out of
-date. License: CC0 1.0.
+date. License: CC0 1.0, except 12 cases of `ed25519_verify` in `crypto.json`
+(their `source` starts with "Taming the many EdDSAs"), which come from
+[ed25519-speccheck](https://github.com/novifinancial/ed25519-speccheck) under
+Apache-2.0.
 
 Every implementation runs all cases and must produce exactly the expected
 results.
@@ -177,6 +180,7 @@ them with the libraries it uses:
 | Key | What |
 |---|---|
 | `ed25519` | RFC 8032, section 7.1: private key, public key, message, signature |
+| `ed25519_verify` | Verification edge cases: `source`, `case` (what it tests), `public_key`, `message`, `signature`, and `valid`, whether the signature is valid under the rule of README 2.10 |
 | `hmac_sha256` | RFC 4231, test cases 1 and 2 |
 | `hkdf_sha256` | RFC 5869, test case 1 (with salt; Amqhora's own derivation has none) |
 | `xchacha20poly1305` | draft-irtf-cfrg-xchacha, A.3.1: key, nonce, associated data, plaintext, ciphertext with tag |
@@ -185,3 +189,17 @@ them with the libraries it uses:
 
 The Argon2id outputs and the `amqhora` section were computed with Go's
 `golang.org/x/crypto` and confirmed with libsodium in the Dart tests.
+
+`ed25519_verify` holds 27 cases. Only 4 are valid. A verifier must give
+exactly the expected boolean for each; it is the result of libsodium's
+`crypto_sign_verify_detached` (checked with libsodium 1.0.18).
+
+| Cases | Source | What they test |
+|---|---|---|
+| 12 | "Taming the many EdDSAs" (Chalkias, Garillot, Nikolaenko, 2020), cases 0 to 11 of `cases.json` in github.com/novifinancial/ed25519-speccheck | Public key A and commitment R of small or mixed order, S ≥ L, non-canonical encodings of A and R. Only case 3 is valid |
+| 13 | Built for Amqhora with curve25519-dalek | A plain valid signature; S + L; S with its top bits set; A or R the neutral element, also as y = p + 1 and with the sign bit set; A of order 8 or 4 where the equation still holds; A of mixed order where k is or is not a multiple of 8 (only the first is valid); A not on the curve |
+| 2 | RFC 8032, 7.1 | Test 1 (valid) and test 2 with one bit of the message changed |
+
+The cases where "the equation holds" are the ones a lax verifier accepts:
+they separate the strict rule from cofactored verification and from
+verifiers that skip the small-order checks.

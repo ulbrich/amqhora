@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import 'hashing.dart';
+
 typedef _InitC = Int32 Function();
 typedef _Init = int Function();
 typedef _KeypairC = Int32 Function(Pointer<Uint8> pk, Pointer<Uint8> sk, Pointer<Uint8> seed);
@@ -89,6 +91,9 @@ typedef _Verify = int Function(Pointer<Uint8> sig, Pointer<Uint8> m, int mLen, P
 /// field encryption. Install it with the system's package manager, e.g. `brew
 /// install libsodium` or `apt install libsodium23`; apps can bundle it and
 /// load it with [Sodium.open]. Containers load it only when they need it.
+///
+/// The first libsodium loaded also computes SHA-256 and HMAC-SHA-256; without
+/// one, `package:crypto` does, in Dart.
 final class Sodium {
   Sodium._(DynamicLibrary lib)
     : _encrypt = lib.lookupFunction<_AeadEncryptC, _AeadEncrypt>('crypto_aead_xchacha20poly1305_ietf_encrypt'),
@@ -100,6 +105,7 @@ final class Sodium {
     if (lib.lookupFunction<_InitC, _Init>('sodium_init')() < 0) {
       throw StateError('libsodium failed to start');
     }
+    useNativeHashing(lib);
   }
 
   /// libsodium from where the system usually has it, loaded on first use.

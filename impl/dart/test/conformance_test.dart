@@ -83,6 +83,23 @@ void main() {
     }
   });
 
+  test('Ed25519 verification edge cases', () {
+    final doc = jsonDecode(File(conformanceFile('crypto.json')).readAsStringSync()) as Map<String, dynamic>;
+    final vectors = (doc['ed25519_verify'] as List).cast<Map<String, dynamic>>();
+    expect(vectors, isNotEmpty);
+    for (final v in vectors) {
+      expect(
+        sodium.verify(
+          _unhex(v['public_key'] as String),
+          _unhex(v['message'] as String),
+          _unhex(v['signature'] as String),
+        ),
+        v['valid'],
+        reason: '${v['source']}: ${v['case']}',
+      );
+    }
+  });
+
   test('HMAC, HKDF, XChaCha20-Poly1305, Argon2id and sealing test vectors', () {
     final doc = jsonDecode(File(conformanceFile('crypto.json')).readAsStringSync()) as Map<String, dynamic>;
     List<Map<String, dynamic>> section(String name) => (doc[name] as List).cast<Map<String, dynamic>>();

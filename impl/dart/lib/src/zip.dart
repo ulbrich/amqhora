@@ -37,8 +37,9 @@ final class ZipEntry {
   /// The path inside the archive, with `/` between the parts.
   final String name;
 
-  /// The time of the last change.
-  final DateTime modified;
+  /// The time of the last change, in Unix milliseconds (UTC); 0 for an entry
+  /// [ZipReader] reads (imports do not keep times).
+  final int modified;
 
   /// The content of a file to write; `null` for a directory and for every
   /// entry [ZipReader] reads (use [ZipReader.read]).
@@ -57,6 +58,9 @@ const _localHeader = 0x04034b50, _centralHeader = 0x02014b50, _end = 0x06054b50;
 const _utf8Flag = 1 << 11, _stored = 0, _deflated = 8;
 // the ZIP64 markers: sizes, offsets and the entry count stay below them
 const _maxSize = 0xffffffff, _maxEntries = 0xffff;
+
+/// The longest name a ZIP entry can have, in bytes (a 16-bit length).
+const _maxName = 0xffff;
 
 /// How much compressed data is read and inflated at a time: deflate expands
 /// at most about 1,000 times, so one step gives at most about 4 MiB.
@@ -83,6 +87,9 @@ final class ZipWriter {
   void add(ZipEntry entry) {
     final name = utf8.encode(entry.isDirectory ? '${entry.name}/' : entry.name);
     final content = entry.content ?? Uint8List(0);
+    if (name.length > _maxName) {
+      throw const FileSystemException('A name is too long for a ZIP file (more than 65,535 bytes)');
+    }
     if (content.length >= _maxSize || ++_count >= _maxEntries) {
       throw const FileSystemException('The export is too large for a ZIP file without ZIP64');
     }
@@ -224,7 +231,7 @@ final class ZipReader {
         central.skip(4);
         final flags = central.u16();
         final method = central.u16();
-        final time = central.u16(), date = central.u16();
+        central.skip(4); // time, date: imports do not keep times
         final crc = central.u32();
         final compressed = central.u32(), uncompressed = central.u32();
         final nameLength = central.u16(), extraLength = central.u16(), commentLength = central.u16();
@@ -234,6 +241,7 @@ final class ZipReader {
         final nameBytes = central.bytes(nameLength);
         final extra = central.bytes(extraLength);
         central.skip(commentLength);
+        if (central.remaining < 0) throw const FormatException('Damaged ZIP directory');
         if (flags & 1 != 0) throw const FormatException('Encrypted ZIP entries are not supported');
         if (compressed == _maxSize || uncompressed == _maxSize || offset == _maxSize || _hasZip64(extra)) {
           throw const FormatException('ZIP64 is not supported');
@@ -241,32 +249,30 @@ final class ZipReader {
         // without the flag: UTF-8 if it is valid (many tools omit the flag),
         // else Latin-1
         final name = flags & _utf8Flag != 0 ? decodeUtf8(nameBytes) : _utf8OrLatin1(nameBytes);
-        final modified = _unixTime(extra) ?? _fromDos(time, date);
         if (name.endsWith('/')) {
           entries.add(
             ZipEntry._read(
               name.substring(0, name.length - 1),
-              modified,
+              0,
               isDirectory: true,
               size: 0,
               method: _stored,
               crc: 0,
               compressed: 0,
-              offset: 0,
+              offset: offset,
             ),
           );
           continue;
         }
-        // what the entry declares is checked before anything is read
+        // what the entry declares is checked before anything is read; its
+        // sizes by [check]
         if (method != _stored && method != _deflated) {
           throw FormatException('ZIP compression method $method is not supported');
         }
-        if (method == _stored && compressed != uncompressed) throw FormatException('The ZIP entry "$name" is damaged');
-        if (offset + 30 + compressed > start) throw FormatException('The ZIP entry "$name" is out of range');
         entries.add(
           ZipEntry._read(
             name,
-            modified,
+            0,
             isDirectory: false,
             size: uncompressed,
             method: method,
@@ -290,20 +296,60 @@ final class ZipReader {
     }
   }
 
-  /// The content of a file [entry], in pieces of at most a few MiB. Throws a
-  /// [FormatException] as soon as it would be longer than the entry declares,
-  /// and at the end if it is shorter or its CRC does not match.
-  Iterable<Uint8List> read(ZipEntry entry) sync* {
-    if (entry.isDirectory) return;
+  /// Checks what the directory declares of each entry, before an import
+  /// writes anything and after it checked its target: a stored entry as long
+  /// as its content, data inside the file and before the directory, a CRC-32
+  /// of 0 only for empty content (no other CRC-32 is 0 so rarely), and no
+  /// entry, its local header and data, reaching into the next one (also two
+  /// entries that share a local header). A [FormatException] otherwise.
+  void check() {
+    for (final e in entries) {
+      if (e.isDirectory) continue;
+      if (e._method == _stored && e._compressed != e.size) {
+        throw FormatException('The ZIP entry "${e.name}" is damaged');
+      }
+      if (e._offset + 30 + e._compressed > _directory) {
+        throw FormatException('The ZIP entry "${e.name}" is out of range');
+      }
+      if (e._crc == 0 && e.size > 0) throw FormatException('The ZIP entry "${e.name}" has no CRC-32');
+    }
+    final order = [...entries]..sort((a, b) => a._offset.compareTo(b._offset));
+    for (final (k, e) in order.indexed) {
+      final next = k + 1 < order.length ? order[k + 1]._offset : _directory;
+      if (_dataRange(e).$3 > next) throw FormatException('The ZIP entry "${e.name}" overlaps another');
+    }
+  }
+
+  /// Where the extra field of [entry]'s local header starts, and where its
+  /// data starts and ends; a [FormatException] if the local header is not
+  /// there.
+  (int, int, int) _dataRange(ZipEntry entry) {
     try {
       _file.setPositionSync(entry._offset);
       final header = _In(_file.readSync(30), 0);
       if (header.u32() != _localHeader) throw const FormatException('Damaged ZIP entry');
       header.skip(22);
       final nameLength = header.u16(), extraLength = header.u16();
-      final start = entry._offset + 30 + nameLength + extraLength;
-      _file.setPositionSync(entry._offset + 30 + nameLength);
-      if (_hasZip64(_file.readSync(extraLength))) throw const FormatException('ZIP64 is not supported');
+      final extra = entry._offset + 30 + nameLength;
+      return (extra, extra + extraLength, extra + extraLength + entry._compressed);
+    } on RangeError {
+      throw const FormatException('Damaged ZIP entry');
+    }
+  }
+
+  /// The content of a file [entry], in pieces of at most a few MiB. Throws a
+  /// [FormatException] as soon as it would be longer than the entry declares,
+  /// and at the end if it is shorter or its CRC does not match.
+  Iterable<Uint8List> read(ZipEntry entry) sync* {
+    if (entry.isDirectory) return;
+    try {
+      final (extra, start, _) = _dataRange(entry);
+      _file.setPositionSync(extra);
+      if (_hasZip64(_file.readSync(start - extra))) throw const FormatException('ZIP64 is not supported');
+      // the shortest deflate stream, of empty content, takes 2 bytes
+      if (entry._method == _deflated && entry._compressed < 2) {
+        throw FormatException('The ZIP entry "${entry.name}" is damaged');
+      }
       if (start + entry._compressed > _directory) {
         throw FormatException('The ZIP entry "${entry.name}" is out of range');
       }
@@ -403,36 +449,45 @@ final _crcTable = Uint32List.fromList([
     }(),
 ]);
 
-/// DOS time and date in UTC; DOS cannot hold times before 1980.
-(int, int) _dosTime(DateTime t) {
-  final u = t.toUtc();
-  if (u.year < 1980) return (0, (1 << 5) | 1);
-  return ((u.hour << 11) | (u.minute << 5) | (u.second ~/ 2), ((u.year - 1980) << 9) | (u.month << 5) | u.day);
+/// [a] divided by [b] > 0, rounded down (also for negative [a]).
+int floorDiv(int a, int b) => a ~/ b - (a % b != 0 && a < 0 ? 1 : 0);
+
+/// The days since 1970-01-01 as a date of the proleptic Gregorian calendar,
+/// for any 64-bit count (DateTime covers only ±10^8 days).
+(int, int, int) _civilFromDays(int days) {
+  final z = days + 719468;
+  final era = floorDiv(z, 146097);
+  final doe = z - era * 146097;
+  final yoe = (doe - doe ~/ 1460 + doe ~/ 36524 - doe ~/ 146096) ~/ 365;
+  final doy = doe - (365 * yoe + yoe ~/ 4 - yoe ~/ 100);
+  final mp = (5 * doy + 2) ~/ 153;
+  final day = doy - (153 * mp + 2) ~/ 5 + 1;
+  final month = mp < 10 ? mp + 3 : mp - 9;
+  return (yoe + era * 400 + (month <= 2 ? 1 : 0), month, day);
 }
 
-DateTime _fromDos(int time, int date) =>
-    DateTime.utc(1980 + (date >> 9), (date >> 5) & 0xf, date & 0x1f, time >> 11, (time >> 5) & 0x3f, (time & 0x1f) * 2);
+/// MS-DOS time and date of Unix milliseconds in UTC. MS-DOS holds the years
+/// 1980 to 2107 only, so earlier times are its first moment and later ones
+/// its last.
+(int, int) _dosTime(int ms) {
+  final secs = floorDiv(ms, 1000);
+  final (year, month, day) = _civilFromDays(floorDiv(secs, 86400));
+  if (year < 1980) return (0, (1 << 5) | 1);
+  if (year > 2107) return ((23 << 11) | (59 << 5) | 29, (127 << 9) | (12 << 5) | 31);
+  final s = secs % 86400;
+  return (((s ~/ 3600) << 11) | ((s ~/ 60 % 60) << 5) | (s % 60 ~/ 2), ((year - 1980) << 9) | (month << 5) | day);
+}
 
-/// The "extended timestamp" extra field (0x5455) with the Unix time.
-Uint8List _timestampExtra(DateTime t) =>
+/// The "extended timestamp" extra field (0x5455) with the Unix time. The
+/// field holds 32 bits: a time outside them keeps its low 32 bits, as other
+/// ZIP writers do.
+Uint8List _timestampExtra(int ms) =>
     (_Out()
           ..u16(0x5455)
           ..u16(5)
           ..u8(1)
-          ..u32(t.millisecondsSinceEpoch ~/ 1000 & 0xffffffff))
+          ..u32(floorDiv(ms, 1000) & 0xffffffff))
         .take();
-
-DateTime? _unixTime(Uint8List extra) {
-  final r = _In(extra, 0);
-  while (r.remaining >= 4) {
-    final id = r.u16(), size = r.u16();
-    if (id == 0x5455 && size >= 5 && r.remaining >= 5 && r.u8() & 1 != 0) {
-      return DateTime.fromMillisecondsSinceEpoch(r.u32() * 1000, isUtc: true);
-    }
-    r.skip(size);
-  }
-  return null;
-}
 
 final class _Out {
   final _b = BytesBuilder();

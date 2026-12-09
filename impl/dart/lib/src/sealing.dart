@@ -15,7 +15,7 @@ extension AmqhoraSealing on AmqhoraContainer {
     final sub = _subtreeIds(node);
     final plain = [
       for (final id in sub)
-        for (final row in _db.select(
+        for (final row in _select(
           'SELECT v.id, v.blob_hash FROM versions v JOIN blobs b ON b.hash = v.blob_hash '
           'WHERE v.node_id = ? AND b.encryption IS NULL',
           [id.bytes],
@@ -34,7 +34,7 @@ extension AmqhoraSealing on AmqhoraContainer {
       final n = this.node(id)!;
       if (n.isRoot || n.isNameSealed) continue;
       final (value, mac) = _storedName(id, n.name, true);
-      _db.execute('UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?', [value, mac, id.bytes]);
+      _run('UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?', [value, mac, id.bytes]);
       changed.add(id);
     }
     final stored = <String>{};
@@ -42,7 +42,7 @@ extension AmqhoraSealing on AmqhoraContainer {
       final hash = sealedHashes[_hex(v.hash)]!;
       if (stored.add(_hex(v.hash))) _storeResealed(v.hash, hash, from: null);
       final version = this.version(v.id)!;
-      _db.execute('UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?', [
+      _run('UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?', [
         hash,
         _sealedText('comment', v.id, version.comment),
         _sealedText('created_by', v.id, version.createdBy),
@@ -51,7 +51,7 @@ extension AmqhoraSealing on AmqhoraContainer {
       changed.add(v.node);
     }
     for (final old in sealedHashes.keys) {
-      _db.execute('DELETE FROM blobs WHERE hash = ? AND NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = ?1)', [
+      _run('DELETE FROM blobs WHERE hash = ? AND NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = ?1)', [
         _hexToBytes(old),
       ]);
     }
@@ -62,7 +62,7 @@ extension AmqhoraSealing on AmqhoraContainer {
       }
     }
     for (final id in changed) {
-      _db.execute('UPDATE nodes SET change_count = change_count + 1 WHERE id = ?', [id.bytes]);
+      _run('UPDATE nodes SET change_count = $_nextChangeCount WHERE id = ?', [id.bytes]);
     }
   });
 
@@ -106,13 +106,17 @@ extension AmqhoraSealing on AmqhoraContainer {
         final fresh = created = DataKey(_random.bytes(keyIdSize), secret);
         // everything sealed: open with the old key, seal with the new one;
         // the content is checked before anything is written
-        final names = _db.select("SELECT id, name FROM nodes WHERE typeof(name) = 'blob'");
-        final texts = _db.select('SELECT id, comment, created_by FROM versions');
+        final names = _select("SELECT id, name FROM nodes WHERE typeof(name) = 'blob'");
+        // only what is sealed: plain text is not read here
+        final texts = _select(
+          "SELECT id, CASE typeof(comment) WHEN 'blob' THEN comment END AS comment, "
+          "CASE typeof(created_by) WHEN 'blob' THEN created_by END AS created_by FROM versions",
+        );
         final blobs = [
-          for (final row in _db.select('SELECT hash FROM blobs WHERE encryption IS NOT NULL'))
+          for (final row in _select('SELECT hash FROM blobs WHERE encryption IS NOT NULL'))
             (hash: row['hash'] as Uint8List, resealed: _resealedHash(row['hash'] as Uint8List, from: old, to: fresh)),
         ];
-        final previews = _db.select('SELECT node_id, max_px, data FROM previews WHERE encryption IS NOT NULL');
+        final previews = _select('SELECT node_id, max_px, data FROM previews WHERE encryption IS NOT NULL');
         Uint8List reseal(Uint8List context, Uint8List value) {
           _key = old;
           final plain = _open(context, value);
@@ -129,8 +133,9 @@ extension AmqhoraSealing on AmqhoraContainer {
           } on FormatException {
             _fail(AmqhoraErrorCode.corrupt, 'A sealed name is not valid UTF-8');
           }
+          if (!isValidName(name)) _fail(AmqhoraErrorCode.corrupt, 'A sealed name is not a valid name');
           _key = fresh;
-          _db.execute('UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?', [
+          _run('UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?', [
             _seal(context, utf8.encode(name)),
             _nameMac(name),
             row['id'],
@@ -140,28 +145,28 @@ extension AmqhoraSealing on AmqhoraContainer {
           for (final column in ['comment', 'created_by']) {
             final value = row[column];
             if (value is! Uint8List) continue;
-            _db.execute('UPDATE versions SET $column = ? WHERE id = ?', [
-              reseal(sealContext('versions.$column', [row['id'] as Uint8List]), value),
-              row['id'],
-            ]);
+            final context = sealContext('versions.$column', [row['id'] as Uint8List]);
+            _key = old;
+            _openText(context, value); // CORRUPT unless it is text
+            _run('UPDATE versions SET $column = ? WHERE id = ?', [reseal(context, value), row['id']]);
           }
         }
         _key = fresh; // _storeResealed seals with the current key
         for (final (:hash, :resealed) in blobs) {
           if (_sameBytes(resealed, hash)) continue; // the same key again
           _storeResealed(hash, resealed, from: old);
-          _db.execute('UPDATE versions SET blob_hash = ? WHERE blob_hash = ?', [resealed, hash]);
-          _db.execute('DELETE FROM blobs WHERE hash = ?', [hash]);
+          _run('UPDATE versions SET blob_hash = ? WHERE blob_hash = ?', [resealed, hash]);
+          _run('DELETE FROM blobs WHERE hash = ?', [hash]);
         }
         for (final row in previews) {
           final context = sealContext('previews.data', [row['node_id'] as Uint8List, be32(row['max_px'] as int)]);
-          _db.execute('UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?', [
+          _run('UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?', [
             reseal(context, row['data'] as Uint8List),
             row['node_id'],
             row['max_px'],
           ]);
         }
-        _db.execute('DELETE FROM encryption_keys');
+        _run('DELETE FROM encryption_keys');
         _insertWrapping(wid, fresh, password, raw, label, now);
       });
     } catch (_) {
@@ -182,7 +187,7 @@ extension AmqhoraSealing on AmqhoraContainer {
   /// content needs a newer version of this library (`UNSUPPORTED_VERSION`).
   /// One chunk at a time is in memory.
   Uint8List _resealedHash(Uint8List hash, {required DataKey? from, required DataKey to}) {
-    final blob = _db.select('SELECT size, compression FROM blobs WHERE hash = ?', [hash]).first;
+    final blob = _select('SELECT size, compression FROM blobs WHERE hash = ?', [hash]).first;
     if (blob['compression'] != null) {
       _fail(AmqhoraErrorCode.unsupportedVersion, 'Compressed content needs a newer version of this library');
     }
@@ -192,27 +197,23 @@ extension AmqhoraSealing on AmqhoraContainer {
       total += size;
     }
     if (total != blob['size']) _fail(AmqhoraErrorCode.corrupt, 'The chunks of ${_hex(hash)} do not add up to its size');
-    final stored = _DigestSink(), resealed = _DigestSink();
-    final checking = from == null
-        ? sha256.startChunkedConversion(stored)
-        : Hmac(sha256, from.content).startChunkedConversion(stored);
-    final hashing = Hmac(sha256, to.content).startChunkedConversion(resealed);
+    final checking = from == null ? Sha256Hasher() : Sha256Hasher.hmac(from.content);
+    final hashing = Sha256Hasher.hmac(to.content);
     for (final piece in _plainChunks(hash, from)) {
       checking.add(piece);
       hashing.add(piece);
     }
-    checking.close();
-    hashing.close();
-    if (!_sameBytes(Uint8List.fromList(stored.value!.bytes), hash)) {
+    final resealed = hashing.close();
+    if (!_sameBytes(checking.close(), hash)) {
       _fail(AmqhoraErrorCode.corrupt, 'Content ${_hex(hash)} does not match its hash');
     }
-    return Uint8List.fromList(resealed.value!.bytes);
+    return resealed;
   }
 
   /// Stores the content of the blob [hash], checked by [_resealedHash], as
   /// [newHash] sealed with the current key, in the same chunks.
   void _storeResealed(Uint8List hash, Uint8List newHash, {required DataKey? from}) {
-    final size = _db.select('SELECT size FROM blobs WHERE hash = ?', [hash]).first['size'] as int;
+    final size = _select('SELECT size FROM blobs WHERE hash = ?', [hash]).first['size'] as int;
     _storeBlob(newHash, size, _plainChunks(hash, from), true);
   }
 
@@ -239,8 +240,8 @@ extension AmqhoraSealing on AmqhoraContainer {
 
   /// The node and everything below it, also what is in the trash.
   List<NodeId> _subtreeIds(NodeId id) => [
-    for (final row in _db.select(
-      'WITH RECURSIVE down(id) AS (SELECT ? UNION SELECT n.id FROM nodes n JOIN down ON n.parent_id = down.id) '
+    for (final row in _select(
+      'WITH RECURSIVE down(id) AS (SELECT ? UNION $_childrenStep) '
       'SELECT id FROM down',
       [id.bytes],
     ))

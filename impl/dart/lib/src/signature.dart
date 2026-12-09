@@ -75,7 +75,9 @@ final class AmqhoraSignature {
   /// The exact signed bytes: RFC 8785 canonical JSON.
   final Uint8List payload;
   final Uint8List signature;
-  final DateTime createdAt;
+
+  /// Unix milliseconds (UTC), as stored.
+  final int createdAt;
 
   @override
   String toString() => 'AmqhoraSignature($id of ${version ?? 'the container'})';
@@ -158,7 +160,7 @@ String versionPayload(AmqhoraVersion v, {Uint8List? contentKey}) {
     'blob_hash': v.hash,
     'size': v.size,
     'media_type': v.mediaType,
-    'created_at': v.createdAt.millisecondsSinceEpoch,
+    'created_at': v.createdAt,
     if (v.isSealed) ...{
       if (v.comment != null) 'comment_mac': mac(v.comment!),
       if (v.createdBy != null) 'created_by_mac': mac(v.createdBy!),

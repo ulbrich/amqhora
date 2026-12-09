@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -504,6 +505,55 @@ func TestImportSQLarWrongShape(t *testing.T) {
 	}
 	if got := must[[]amqhora.Node](t)(c.Children(ctx, amqhora.RootID)); len(got) != 0 {
 		t.Fatalf("imported: %v", got)
+	}
+}
+
+// A crafted sqlar whose names compare without case: each entry still gets its
+// own row's data, found by rowid, or by the exact name in a table without
+// rowid. A column named rowid does not get in the way.
+func TestImportSQLarWithNamesThatCompareWithoutCase(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	for k, table := range []string{
+		"CREATE TABLE sqlar(name TEXT COLLATE NOCASE, mode INT, mtime INT, sz INT, data BLOB)",
+		"CREATE TABLE sqlar(name TEXT COLLATE NOCASE, mode INT, mtime INT, sz INT, data BLOB, rowid INT, oid INT)",
+		"CREATE TABLE sqlar(name TEXT COLLATE NOCASE, mode INT, mtime INT, sz INT, data BLOB, rowid INT, oid INT, _rowid_ INT)",
+		"CREATE TABLE sqlar(name TEXT COLLATE NOCASE, mode INT, mtime INT, sz INT, data BLOB, k INTEGER PRIMARY KEY) WITHOUT ROWID",
+	} {
+		c := exchangeContainer(t, dir, fmt.Sprintf("c%d.amqhora", k))
+		path := filepath.Join(dir, fmt.Sprintf("nocase%d.sqlar", k))
+		db := must[*sql.DB](t)(sql.Open("sqlite", path))
+		must[sql.Result](t)(db.Exec(table))
+		without := strings.Contains(table, "WITHOUT ROWID")
+		for n, row := range [][2]string{{"a.txt", "lower"}, {"A.TXT", "UPPER"}, {"A.txt", "mixed"}} {
+			if without {
+				must[sql.Result](t)(db.Exec("INSERT INTO sqlar (name, mode, mtime, sz, data, k) VALUES (?, 33188, 0, 5, ?, ?)",
+					row[0], []byte(row[1]), n))
+			} else {
+				must[sql.Result](t)(db.Exec("INSERT INTO sqlar (name, mode, mtime, sz, data) VALUES (?, 33188, 0, 5, ?)",
+					row[0], []byte(row[1])))
+			}
+		}
+		// columns named like the rowid hold what would mislead
+		db.Exec("UPDATE sqlar SET rowid = 1, oid = 1")
+		check(t, db.Close())
+		if n, err := c.Import(ctx, path, amqhora.ArchiveSQLar, amqhora.RootID); err != nil || n != 3 {
+			t.Fatalf("%s: imported %d, %v", table, n, err)
+		}
+		want := map[string]string{"a.txt": "lower", "A.TXT": "UPPER", "A.txt": "mixed"}
+		if got := tree(t, c); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: tree %q", table, got)
+		}
+	}
+	// two rows with one name in a table without rowid: a damaged archive
+	c := exchangeContainer(t, dir, "twice.amqhora")
+	path := filepath.Join(dir, "twice.sqlar")
+	db := must[*sql.DB](t)(sql.Open("sqlite", path))
+	must[sql.Result](t)(db.Exec("CREATE TABLE sqlar(name TEXT, mode INT, mtime INT, sz INT, data BLOB, k INTEGER PRIMARY KEY) WITHOUT ROWID"))
+	must[sql.Result](t)(db.Exec("INSERT INTO sqlar VALUES ('a', 33188, 0, 1, x'41', 1), ('a', 33188, 0, 1, x'42', 2)"))
+	check(t, db.Close())
+	if _, err := c.Import(ctx, path, amqhora.ArchiveSQLar, amqhora.RootID); !errors.Is(err, amqhora.ErrDamagedArchive) {
+		t.Fatalf("twice: %v", err)
 	}
 }
 

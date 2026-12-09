@@ -159,7 +159,7 @@ func (c *Container) openText(context []byte, value any) (text string, sealed boo
 	case nil:
 		return "", false, nil
 	case string:
-		return v, false, nil
+		return v, false, storedText(v)
 	case []byte:
 		if c.key == nil {
 			return "", true, nil
@@ -339,6 +339,11 @@ type argon2Params struct {
 // the last counts.
 func parseArgon2Params(text string) (argon2Params, []byte, error) {
 	invalid := fail(CodeCorrupt, "invalid kdf_params")
+	// D1: the whole text, also an ignored member (encoding/json would
+	// replace what is not UTF-8)
+	if !utf8.ValidString(text) {
+		return argon2Params{}, nil, invalid
+	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(text), &fields); err != nil || fields == nil {
 		return argon2Params{}, nil, invalid
@@ -515,6 +520,9 @@ func (c *Container) Keys(ctx context.Context) (found []KeyInfo, err error) {
 				return err
 			}
 			if k.KeyID, err = idFromBytes(keyID); err != nil {
+				return err
+			}
+			if err := storedText(label.String); err != nil {
 				return err
 			}
 			k.Label, k.CreatedAt = label.String, millis(created)

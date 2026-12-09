@@ -1,0 +1,11 @@
+name: amqhora_bench
+description: Runs the Amqhora benchmark workloads on the Dart implementation.
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  amqhora:
+    path: ../../impl/dart
+  crypto: ^3.0.8

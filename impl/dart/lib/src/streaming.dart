@@ -22,7 +22,7 @@ extension AmqhoraStreaming on AmqhoraContainer {
       if (id == null) return null;
       final v = _versionOf(n, id);
       final hash = _hexToBytes(v.hash);
-      final blob = _db.select('SELECT compression, encryption FROM blobs WHERE hash = ?', [hash]).first;
+      final blob = _select('SELECT compression, encryption FROM blobs WHERE hash = ?', [hash]).first;
       if (blob['compression'] != null) {
         _fail(AmqhoraErrorCode.unsupportedVersion, 'Compressed content needs a newer version of this library');
       }
@@ -41,12 +41,11 @@ extension AmqhoraStreaming on AmqhoraContainer {
     RangeError.checkValueInInterval(start, 0, size, 'start');
     RangeError.checkValueInInterval(stop, start, size, 'end');
     final whole = start == 0 && stop == size;
-    final digest = _DigestSink();
     final hashing = !whole
         ? null
         : sealed
-        ? Hmac(sha256, _key!.content).startChunkedConversion(digest)
-        : sha256.startChunkedConversion(digest);
+        ? Sha256Hasher.hmac(_key!.content)
+        : Sha256Hasher();
     var offset = 0;
     for (final (i, (seq, chunkSize)) in chunks.indexed) {
       final chunkEnd = offset + chunkSize;
@@ -70,8 +69,7 @@ extension AmqhoraStreaming on AmqhoraContainer {
       if (offset >= stop && !whole) break;
     }
     if (hashing != null) {
-      hashing.close();
-      if (offset != size || !_sameBytes(Uint8List.fromList(digest.value!.bytes), hash)) {
+      if (!_sameBytes(hashing.close(), hash) || offset != size) {
         _fail(AmqhoraErrorCode.corrupt, 'Content ${_hex(hash)} does not match its hash');
       }
     }
@@ -117,10 +115,7 @@ extension AmqhoraStreaming on AmqhoraContainer {
     final noContext = Uint8List(0);
     _db.execute('CREATE TABLE $table (seq INTEGER PRIMARY KEY, data BLOB NOT NULL)');
     try {
-      final digest = _DigestSink();
-      final hashing = key != null
-          ? Hmac(sha256, key.content).startChunkedConversion(digest)
-          : sha256.startChunkedConversion(digest);
+      final hashing = key != null ? Sha256Hasher.hmac(key.content) : Sha256Hasher();
       final chunkSize = info.chunkSize;
       final buffer = BytesBuilder(copy: false);
       var chunks = 0, size = 0;
@@ -146,8 +141,7 @@ extension AmqhoraStreaming on AmqhoraContainer {
         }
       }
       if (buffer.length > 0) stage(buffer.takeBytes());
-      hashing.close();
-      final hash = Uint8List.fromList(digest.value!.bytes);
+      final hash = hashing.close();
       return _writeVersion(
         file,
         size,

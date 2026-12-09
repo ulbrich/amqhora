@@ -43,6 +43,52 @@ apply, the first check in the order written in the model's files wins;
 implementations must check in the same order. The header of `Tree.lean` states
 the rule behind the order.
 
+Integers that a file stores as SQLite's 64-bit `INTEGER` are natural numbers
+or integers here. `change_count` is an `Int` that wraps from 2^63 − 1 to
+−2^63 (`bumpChangeCount`), so a merge compares wrapped values as signed
+numbers; operations never reach the wrap. `keep_copies` may be anything up to
+2^63 − 1; a larger argument is the language's invalid argument, not modelled.
+
+## Not modelled
+
+These decisions of the review rounds concern bytes, files on disk, SQLite,
+archives or cryptographic primitives. The model has nothing to say about them;
+the README and each implementation's own tests define them.
+
+| Decision | Subject | Why it is outside the model |
+|---|---|---|
+| D1, E5, F7, G2, G3 | Text that is not valid UTF-8 is `CORRUPT`; the dump shows U+FFFD | Model strings are always valid Unicode |
+| D2 | A decrypted sealed name must be a valid name | Sealed names are plain names here; nothing is decrypted |
+| D3 | Ed25519 verification as libsodium | A primitive: `crypto.json` (`ed25519_verify`) checks it |
+| D4, E6 | Case collisions on folder export | Export is not modelled |
+| D6 | Argon2id cost options | Library options, not file contents |
+| D8, F6, G3 | Parsing `kdf_params` | Bytes and JSON of a stored row |
+| D9 | No recursion that the file controls | How a walk is written; every walk here is bounded by the count of nodes or versions |
+| D10, E2, E4, F1 | ZIP and SQLite Archive reading and writing, import check order | Archives are not modelled |
+| E3, F2 | Export of a tree deeper than 255 levels is `CORRUPT` | Export is not modelled; `depthValid` holds after every step |
+| F3 | `path_of` is `CORRUPT` after 255 names | Reads are not modelled; only a damaged file reaches it |
+| G1 (roles, node property values, `kdf_params`) | Copied byte for byte by merge | Not in the model's state; signers and key labels are, and compare by code point, which is byte order |
+| G4 | A tombstone whose `node_id` is not 16 bytes | Bytes of a stored row |
+| G5, G6 | Archive paths in Dart, file times in Kotlin | Implementation fixes |
+
+Damaged copies that operations cannot make, so that no conformance case can
+hold them (`Vectors.mergeSelfCheck` checks the merge's answer instead):
+
+- **The root.** `merge` fails with `CORRUPT` when, in either copy, the node
+  with the root's ID is missing, has a tombstone, is not of type `root` or
+  has a parent (`State.rootSound`), after `OTHER_CONTAINER` and before
+  `WRONG_KEY` and `LOCKED`. So a node the tree fixes move to the root is at
+  depth 1 and on no cycle, every pass of `fixCycles` and `fixDepth` moves
+  another node, and their fuel is never reached.
+- **A node other than the root without a parent.** `fixOrphans` moves it to
+  the root; the schema's CHECK makes such a file fail `PRAGMA quick_check`.
+- **Version parent chains with cycles** (D5). Every walk is bounded by the
+  number of versions; a version on a cycle is never a branch tip, so pruning
+  keeps it only as the head, as a signed version, or above another anchor.
+- **Two rows of one key wrapping or one signature that differ.** The larger
+  label wins, and for signatures the row whose payload matches, then the
+  larger by payload, public key, signer and time, whichever copy it is in.
+
 ## Proof status: folder tree
 
 | Invariant | Status |
@@ -88,7 +134,9 @@ the rule behind the order.
 operations do not cover it: a hard delete in one copy removes a node the other
 made non-deletable. The generator checks every merge instead: the result is
 `wellFormed`, the same in both directions, and merging it again with either
-copy or with itself changes nothing.
+copy or with itself changes nothing. The check found that renumbering could
+give a version string longer than 255 bytes; such a version now gets a
+shorter string by a fallback rule (`Merge.renumber`, conflict `too_long`).
 
 "Proven for every container" means: the new container has the property, and
 every operation keeps it (`Reachable` in `Proofs.lean`). "Checked" means

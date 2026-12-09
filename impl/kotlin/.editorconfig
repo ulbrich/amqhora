@@ -1,0 +1,15 @@
+root = true
+
+[*.{kt,kts}]
+indent_style = space
+indent_size = 4
+max_line_length = 120
+insert_final_newline = true
+ktlint_code_style = ktlint_official
+# A signature stays on one line while it fits, whatever the number of parameters; so does an expression body.
+ktlint_function_signature_rule_force_multiline_when_parameter_count_greater_or_equal_than = unset
+ktlint_function_signature_body_expression_wrapping = default
+ktlint_class_signature_rule_force_multiline_when_parameter_count_greater_or_equal_than = unset
+# Short calls and lambdas after `=` stay on the line of the `=`.
+ktlint_standard_multiline-expression-wrapping = disabled
+ktlint_standard_chain-method-continuation = disabled

@@ -45,23 +45,23 @@ extension AmqhoraCopy on AmqhoraContainer {
       final newIds = {for (final (m, id, _) in plan) m.id: id};
       for (final (m, id, vid) in plan) {
         final (value, nameMac) = _storedName(id, m.id == node ? name ?? m.name : m.name, m.isNameSealed);
-        _db.execute(
+        _run(
           'INSERT INTO nodes (id, parent_id, type, name, name_mac, role, keep_copies, is_deletable, '
           'created_at, updated_at, changed_at) '
           'SELECT ?, ?, type, ?, ?, role, keep_copies, is_deletable, ?, ?, ? FROM nodes WHERE id = ?',
           [id.bytes, (m.id == node ? into : newIds[m.parent]!).bytes, value, nameMac, now, now, now, m.id.bytes],
         );
         if (vid != null) {
-          _db.execute(
+          _run(
             'INSERT INTO versions (id, node_id, version, blob_hash, media_type, created_at) '
             "SELECT ?, ?, '1', blob_hash, media_type, ? FROM versions WHERE id = ?",
             [vid.bytes, id.bytes, now, m.head!.bytes],
           );
-          _db.execute('UPDATE nodes SET head_version_id = ? WHERE id = ?', [vid.bytes, id.bytes]);
+          _run('UPDATE nodes SET head_version_id = ? WHERE id = ?', [vid.bytes, id.bytes]);
         }
         // after the version: a read-only file takes none
-        if (!m.isWritable) _db.execute('UPDATE nodes SET is_writable = 0 WHERE id = ?', [id.bytes]);
-        _db.execute(
+        if (!m.isWritable) _run('UPDATE nodes SET is_writable = 0 WHERE id = ?', [id.bytes]);
+        _run(
           'INSERT INTO node_properties (node_id, key, value) SELECT ?, key, value FROM node_properties WHERE node_id = ?',
           [id.bytes, m.id.bytes],
         );
@@ -77,7 +77,7 @@ extension AmqhoraCopy on AmqhoraContainer {
   /// soft-deleted, a folder before what is inside it, children by ID.
   List<AmqhoraNode> _copyPlan(NodeId id) => [
     _existing(id),
-    for (final row in _db.select('SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL ORDER BY id', [
+    for (final row in _select('SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL ORDER BY id', [
       id.bytes,
     ]))
       ..._copyPlan(_id(row['id'])),

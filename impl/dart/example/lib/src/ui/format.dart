@@ -25,9 +25,11 @@ String formatBinaryBytes(int bytes) {
   return unit == 0 ? formatBytes(bytes) : '$value ${units[unit]}';
 }
 
-/// `2026-12-01 09:05` in local time.
-String formatTime(DateTime time) {
-  final t = time.toLocal();
+/// `2026-12-01 09:05` in local time, from Unix milliseconds.
+String formatTime(int ms) {
+  // a damaged file may hold any 64-bit number; DateTime covers ±8.64e15 ms
+  if (ms > 8640000000000000 || ms < -8640000000000000) return '$ms ms';
+  final t = DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true).toLocal();
   String two(int n) => n.toString().padLeft(2, '0');
   return '${t.year}-${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)}';
 }

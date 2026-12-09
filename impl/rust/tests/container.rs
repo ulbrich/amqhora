@@ -1,0 +1,313 @@
+//! Creating and opening containers, the tree, IDs and app properties.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use amqhora::{
+    Code, Container, CreateOptions, Error, FORMAT_VERSION, Id, IdSource, OpenOptions, UuidV7Source, valid_name,
+};
+use common::*;
+
+#[test]
+fn reopen_keeps_the_tree() {
+    let t = temp_path("notes.amqhora");
+    let c = Container::create(&t.path, CreateOptions::new()).unwrap();
+    let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
+    c.create_file(docs, "readme.md").unwrap();
+    c.close().unwrap();
+
+    let c = open(&t.path).unwrap();
+    let root = c.children(Id::ROOT).unwrap();
+    assert_eq!(root.len(), 1);
+    assert_eq!(root[0].name_or_empty(), "Docs");
+    let in_docs = c.children(docs).unwrap();
+    assert_eq!(in_docs.len(), 1);
+    assert_eq!(in_docs[0].name_or_empty(), "readme.md");
+    assert_eq!(c.info().format_version, FORMAT_VERSION);
+}
+
+#[test]
+fn file_header() {
+    let t = temp_path("x.amqhora");
+    create_closed(&t.path);
+    let data = std::fs::read(&t.path).unwrap();
+    assert_eq!(&data[68..72], b"AMQ1");
+    for suffix in ["-journal", "-wal"] {
+        let mut p = t.path.clone().into_os_string();
+        p.push(suffix);
+        assert!(!std::path::Path::new(&p).exists(), "{suffix} left behind");
+    }
+}
+
+#[test]
+fn create_over_existing_file_fails() {
+    let t = temp_path("x.amqhora");
+    std::fs::write(&t.path, "hello").unwrap();
+    match Container::create(&t.path, CreateOptions::new()) {
+        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists),
+        other => panic!("got {:?}", other.err()),
+    }
+    assert_eq!(std::fs::read(&t.path).unwrap(), b"hello");
+}
+
+#[test]
+fn open_missing_file_fails() {
+    let t = temp_path("missing.amqhora");
+    match open(&t.path) {
+        Err(Error::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound),
+        other => panic!("got {:?}", other.err()),
+    }
+    assert!(!t.path.exists(), "open created the file");
+}
+
+#[test]
+fn ordinary_database_is_not_a_container() {
+    let t = temp_path("other.db");
+    raw_sql(&t.path, "CREATE TABLE t (x)");
+    assert_eq!(code(open(&t.path)), Code::NotAContainer);
+    let text = temp_path("text.amqhora");
+    std::fs::write(&text.path, "not a database ".repeat(100)).unwrap();
+    assert_eq!(code(open(&text.path)), Code::NotAContainer);
+    let empty = temp_path("empty.amqhora");
+    std::fs::write(&empty.path, "").unwrap();
+    assert_eq!(code(open(&empty.path)), Code::NotAContainer);
+}
+
+#[test]
+fn directory_is_not_a_container() {
+    let t = temp_path("folder.amqhora");
+    std::fs::create_dir(&t.path).unwrap();
+    assert_eq!(code(open(&t.path)), Code::NotAContainer);
+}
+
+#[test]
+fn newer_reader_needed() {
+    let t = temp_path("future.amqhora");
+    create_closed(&t.path);
+    raw_sql(&t.path, "UPDATE meta SET value = '2.0' WHERE key = 'min_reader_version'");
+    assert_eq!(code(open(&t.path)), Code::UnsupportedVersion);
+}
+
+#[test]
+fn uuid_v7() {
+    let h = UuidV7Source::new(Arc::new(FixedClock(0x0123_4567_89AB))).next_id().hex();
+    assert_eq!(&h[..12], "0123456789ab");
+    assert_eq!(&h[12..13], "7");
+    assert!("89ab".contains(&h[16..17]), "{h}");
+}
+
+#[test]
+fn monotonic_ids() {
+    let src = UuidV7Source::new(Arc::new(FixedClock(1)));
+    let mut last = src.next_id();
+    for _ in 0..10_000 {
+        let id = src.next_id();
+        assert!(id > last && id.hex().as_bytes()[12] == b'7', "{id} follows {last}");
+        last = id;
+    }
+}
+
+#[test]
+fn id_forms() {
+    let id = Id::parse("0123456789abcdef0123456789abcdef").unwrap();
+    assert_eq!(id.to_string(), "01234567-89ab-cdef-0123-456789abcdef");
+    assert_eq!(Id::parse(&id.to_string()).unwrap(), id);
+    assert_eq!("0123456789ABCDEF0123456789ABCDEF".parse::<Id>().unwrap(), id);
+    assert!(Id::ROOT.is_root());
+    for bad in [
+        "",
+        "xyz",
+        "0123456789abcdef0123456789abcdeg",
+        "0123",
+        "-0123456789abcdef0123456789abcdef",
+        "01-23456789abcdef0123456789abcdef",
+        "0123456789abcdef",
+        "+123456789abcdef0123456789abcdef",
+    ] {
+        assert!(Id::parse(bad).is_err(), "{bad:?} parsed");
+    }
+}
+
+#[test]
+fn paths() {
+    let (c, _t) = new_container();
+    let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
+    let readme = c.create_file(docs, "readme.md").unwrap();
+    for path in ["Docs/readme.md", "/Docs/readme.md/", "Docs//readme.md"] {
+        assert_eq!(c.node_at(path).unwrap().id, readme, "{path}");
+    }
+    assert!(c.node_at("").unwrap().is_root());
+    assert_eq!(code(c.node_at("Docs/missing.md")), Code::NotFound);
+    assert_eq!(c.path_of(readme).unwrap(), "Docs/readme.md");
+    assert_eq!(c.path_of(Id::ROOT).unwrap(), "");
+
+    c.soft_delete(docs).unwrap();
+    assert_eq!(code(c.node_at("Docs/readme.md")), Code::NotFound);
+    assert!(c.is_in_trash(readme).unwrap());
+    let all = c.all_children(Id::ROOT).unwrap();
+    assert!(all.len() == 1 && all[0].is_deleted());
+    assert!(c.children(Id::ROOT).unwrap().is_empty());
+}
+
+#[test]
+fn node_fields() {
+    let (c, _t) = new_container();
+    let n = c.node(c.create_folder(Id::ROOT, "Docs").unwrap()).unwrap();
+    assert!(n.is_folder() && !n.is_file() && !n.is_deleted() && n.parent == Some(Id::ROOT));
+    assert!(c.root().unwrap().is_root());
+    assert_eq!(code(c.node(Id::parse("ffffffffffffffffffffffffffffffff").unwrap())), Code::NotFound);
+}
+
+#[test]
+fn errors() {
+    let (c, _t) = new_container();
+    c.create_folder(Id::ROOT, "Docs").unwrap();
+    let e = c.create_folder(Id::ROOT, "Docs").unwrap_err();
+    assert!(e.is(Code::NameTaken) && !e.is(Code::NotFound));
+    assert_eq!(e.code(), Some(Code::NameTaken));
+    // nodes by ID, never by name: a name may be sealed
+    let message = e.to_string();
+    assert!(!message.contains("Docs") && message.contains(&Id::ROOT.to_string()), "{message}");
+}
+
+#[test]
+fn concurrent_use() {
+    let (c, _t) = new_container();
+    std::thread::scope(|s| {
+        for i in 0..20u8 {
+            let c = &c;
+            s.spawn(move || c.create_folder(Id::ROOT, &char::from(b'a' + i).to_string()).unwrap());
+        }
+    });
+    assert_eq!(c.children(Id::ROOT).unwrap().len(), 20);
+}
+
+#[test]
+fn info() {
+    let created = 1_796_725_800_000; // 2026-12-08 10:30 UTC
+    let c = Container::create_in_memory(
+        CreateOptions::from(OpenOptions::new().clock(Arc::new(FixedClock(created))))
+            .created_by("ExampleApp 2.3.0")
+            .document_type("application/vnd.example.project"),
+    )
+    .unwrap();
+    let info = c.info();
+    assert_eq!(
+        *info,
+        amqhora::Info {
+            container_id: info.container_id,
+            format_version: FORMAT_VERSION.into(),
+            min_reader_version: FORMAT_VERSION.into(),
+            created_at: created,
+            created_by: "ExampleApp 2.3.0".into(),
+            document_type: Some("application/vnd.example.project".into()),
+            chunk_size: amqhora::DEFAULT_CHUNK_SIZE,
+        }
+    );
+    assert_eq!(&info.container_id.hex()[..12], format!("{created:012x}"), "not a UUIDv7 of the creation time");
+
+    let plain = Container::create_in_memory(CreateOptions::new()).unwrap();
+    assert_eq!(plain.info().document_type, None);
+    assert_eq!(plain.info().created_by, format!("amqhora-rust {}", amqhora::PACKAGE_VERSION));
+    // an empty document type means none, as in the other implementations
+    let t = temp_path("empty-type.amqhora");
+    let c = Container::create(&t.path, CreateOptions::new().document_type("")).unwrap();
+    assert_eq!(c.info().document_type, None);
+    c.close().unwrap();
+    let db = rusqlite::Connection::open(&t.path).unwrap();
+    let stored: i64 = db.query_row("SELECT count(*) FROM meta WHERE key = 'document_type'", [], |r| r.get(0)).unwrap();
+    assert_eq!(stored, 0);
+}
+
+#[test]
+fn invalid_create_options() {
+    for options in [
+        CreateOptions::new().chunk_size(0),
+        CreateOptions::new().chunk_size(amqhora::MAX_CHUNK_SIZE + 1),
+        CreateOptions::new().created_by("x".repeat(1025)),
+        CreateOptions::new().document_type("not a media type"),
+    ] {
+        assert!(matches!(Container::create_in_memory(options), Err(Error::InvalidArgument(_))));
+    }
+}
+
+#[test]
+fn properties() {
+    let (c, _t) = new_container();
+    c.set_property("title", "Quarterly report").unwrap();
+    c.set_property("author", "Jane").unwrap();
+    c.set_property("title", "Annual report").unwrap();
+    let want: BTreeMap<String, String> =
+        [("author", "Jane"), ("title", "Annual report")].map(|(k, v)| (k.into(), v.into())).into();
+    assert_eq!(c.properties().unwrap(), want);
+    assert_eq!(c.property("title").unwrap().as_deref(), Some("Annual report"));
+    assert_eq!(c.property("missing").unwrap(), None);
+    c.remove_property("author").unwrap();
+    c.remove_property("missing").unwrap();
+    assert_eq!(c.properties().unwrap().len(), 1);
+
+    for (k, v) in [("", "x".to_owned()), (&"ä".repeat(128)[..], "x".to_owned()), ("k", "x".repeat(65537))] {
+        assert_eq!(code(c.set_property(k, &v)), Code::InvalidProperty, "{k:?}, {} bytes", v.len());
+    }
+    c.set_property(&"ä".repeat(127), &"x".repeat(65536)).unwrap();
+}
+
+#[test]
+fn valid_names() {
+    assert!(valid_name("Ünïcödé ✓") && valid_name("...") && !valid_name("..") && !valid_name("a/b"));
+}
+
+// A leading U+FEFF is part of a text like any other character.
+#[test]
+fn leading_byte_order_mark_is_kept() {
+    let (c, _t) = new_container();
+    let bom = "\u{feff}";
+    let marked = c.create_file(Id::ROOT, &format!("{bom}plain")).unwrap();
+    let plain = c.create_file(Id::ROOT, "plain").unwrap();
+    assert_eq!(c.node(marked).unwrap().name_or_empty(), format!("{bom}plain"));
+    assert_eq!(c.node_at(&format!("{bom}plain")).unwrap().id, marked);
+    assert_eq!(c.node_at("plain").unwrap().id, plain);
+    assert_eq!(c.path_of(marked).unwrap(), format!("{bom}plain"));
+    let names: Vec<String> = c.children(Id::ROOT).unwrap().into_iter().filter_map(|n| n.name).collect();
+    assert_eq!(names, ["plain".to_owned(), format!("{bom}plain")]);
+    assert_eq!(code(c.rename(plain, &format!("{bom}plain"))), Code::NameTaken);
+    c.set_property(&format!("{bom}key"), &format!("{bom}value")).unwrap();
+    assert_eq!(c.property(&format!("{bom}key")).unwrap(), Some(format!("{bom}value")));
+    assert_eq!(c.property("key").unwrap(), None);
+    let v = c
+        .write(marked, b"x", "text/plain", amqhora::VersionOptions::new().comment(format!("{bom}note")).author(bom))
+        .unwrap();
+    let v = c.version(v).unwrap();
+    assert_eq!(v.comment, Some(format!("{bom}note")));
+    assert_eq!(v.created_by.as_deref(), Some(bom));
+}
+
+// The library takes no URIs: a path with URI characters is a plain path.
+#[test]
+fn paths_with_uri_characters() {
+    let t = temp_path("q?#% a.amqhora");
+    create_closed(&t.path);
+    open(&t.path).unwrap().close().unwrap();
+    assert_eq!(std::fs::read_dir(t.dir.path()).unwrap().count(), 1);
+    let uri = temp_path("file:x.amqhora");
+    create_closed(&uri.path);
+    assert!(uri.path.exists());
+}
+
+#[test]
+fn ids_are_used_once() {
+    struct Same;
+    impl IdSource for Same {
+        fn next_id(&self) -> Id {
+            Id::parse("0190f5e27b1c7d3e8f000123456789ab").unwrap()
+        }
+    }
+    let c = Container::create_in_memory(CreateOptions::from(OpenOptions::new().id_source(Arc::new(Same)))).unwrap();
+    // the container's own ID is no node's
+    let f = c.create_folder(Id::ROOT, "a").unwrap();
+    assert_eq!(code(c.create_folder(Id::ROOT, "b")), Code::IdTaken);
+    c.purge(f).unwrap();
+    assert_eq!(code(c.create_folder(Id::ROOT, "b")), Code::HardDeleted);
+}

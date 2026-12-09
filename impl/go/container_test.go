@@ -123,6 +123,14 @@ func TestOrdinaryDatabaseIsNotAContainer(t *testing.T) {
 	}
 }
 
+func TestDirectoryIsNotAContainer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "folder.amqhora")
+	check(t, os.Mkdir(path, 0o755))
+	if _, err := amqhora.Open(context.Background(), path); !errors.Is(err, amqhora.ErrNotAContainer) {
+		t.Fatalf("got %v", err)
+	}
+}
+
 func TestNewerReaderNeeded(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "future.amqhora")
 	check(t, must[*amqhora.Container](t)(amqhora.Create(context.Background(), path)).Close())

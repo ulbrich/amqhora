@@ -63,21 +63,24 @@ final class AmqhoraNode {
   final int? keepCopies;
 
   /// Increases with every change to this node; compare it to detect changes
-  /// made by someone else.
+  /// made by someone else. It wraps from the largest 64-bit integer to the
+  /// smallest.
   final int changeCount;
 
-  final DateTime createdAt;
+  /// Times are Unix milliseconds (UTC), as stored: a file may hold any
+  /// 64-bit value, also one `DateTime` cannot represent.
+  final int createdAt;
 
   /// The last change of the content. Renames, moves and flags do not count.
-  final DateTime updatedAt;
+  final int updatedAt;
 
   /// The last change of name, parent, flags or trash state.
-  final DateTime changedAt;
+  final int changedAt;
 
   /// When this node itself was moved to the trash. A node inside a deleted
   /// folder is in the trash too, but has no `deletedAt` of its own; use
   /// `AmqhoraContainer.isInTrash` for that.
-  final DateTime? deletedAt;
+  final int? deletedAt;
 
   /// Whether the name is sealed (stored encrypted). A sealed name reads as
   /// empty while the container is locked.

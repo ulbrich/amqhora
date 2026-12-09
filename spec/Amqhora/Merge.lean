@@ -11,8 +11,10 @@ them in an order fixed by the data; the dump sorts everything else.
 
 The steps, in order:
 
-1. Errors: another container (`OTHER_CONTAINER`), two different data keys
-   (`WRONG_KEY`), keys but neither copy unlocked (`LOCKED`).
+1. Errors, in this order: another container (`OTHER_CONTAINER`); a copy
+   whose node with the root's ID is missing, tombstoned, not of type root or
+   has a parent (`CORRUPT`, `State.rootSound`); two different data keys
+   (`WRONG_KEY`); keys but neither copy unlocked (`LOCKED`).
 2. Tombstones: the union; nothing with a tombstone comes back.
 3. Nodes: for a node in both copies, the row with the later `changedAt`
    wins (`Node.mergeOrder` breaks ties); `changeCount` and `updatedAt` are
@@ -32,7 +34,11 @@ The steps, in order:
 6. Version strings: a version whose string an earlier version of its file
    (`createdAt`, then ID) or a hard-deleted one uses, or that no longer
    descends from its parent's, gets a new one by the branch rule
-   (`renumbered`).
+   (`renumbered`). If that string would be longer than 255 bytes, the
+   version takes the next free number after its parent's last one instead,
+   or, if that does not fit either, after the last one of the nearest
+   ancestor where it fits, which becomes its parent (`too_long`, see
+   `renumber`).
 7. Heads: the head of the copy whose file row has the later `updatedAt`
    (then the later version, then the larger ID); one that is gone or in the
    trash gives way to the other copy's head, then to the latest version not
@@ -44,7 +50,12 @@ The steps, in order:
    Of two previews of a node and size, the newer wins (then the sealed one,
    then the larger image). Previews of sealed content are sealed. A
    signature whose payload no longer matches its version is dropped
-   (`unsigned`). Of two values of an app property, the larger wins.
+   (`unsigned`). Of two values of an app property, the larger wins. Of two
+   rows of one key wrapping, the larger label (none first); of two rows of
+   one signature, the one whose payload matches its merged version, then the
+   larger by payload, public key, signer (none first) and time. Copies made
+   by operations never hold two different rows of one wrapping or signature;
+   damaged ones can, and the choice must not depend on the side.
 -/
 import Amqhora.Copy
 import Amqhora.Invariants
@@ -113,6 +124,28 @@ def maxBy {α : Type} (lt : α → α → Bool) (x y : α) : α := if lt y x the
 /-- Times and IDs as one key: later first, then the larger ID. -/
 def later (x y : Time × Id) : Bool := x.1 > y.1 || (x.1 == y.1 && x.2 > y.2)
 
+/-- `none` first, then by code points, which is the order of the UTF-8 bytes. -/
+def cmpOptStr (a b : Option String) : Ordering :=
+  match a, b with
+  | none, none => .eq
+  | none, some _ => .lt
+  | some _, none => .gt
+  | some x, some y => cmpStr x y
+
+/-- Of two rows of one key wrapping, the one with the larger label (none
+first); the rest of the row is the same in copies made by operations. -/
+def pickKey (x y : KeyWrap) : KeyWrap := if cmpOptStr x.label y.label == .lt then y else x
+
+/-- Of two rows of one signature: the one whose payload matches its merged
+version (`fits`), if only one does; then the larger by payload, public
+key, signer (none first) and time. (The signature bytes, which come between
+payload and public key in the implementations, are not modelled.) -/
+def pickSignature (fits : Signature → Bool) (x y : Signature) : Signature :=
+  if fits x != fits y then (if fits x then x else y) else
+  let o := (cmpStr x.payload y.payload).then <| (cmpStr x.publicKey y.publicKey).then <|
+    (cmpOptStr x.signer y.signer).then (compare x.createdAt y.createdAt)
+  if o == .lt then y else x
+
 /-! ### The tree -/
 
 /-- Move nodes whose folder was hard-deleted to the root. -/
@@ -131,7 +164,10 @@ def changedLast (s : State) (ids : List Id) : Option Id :=
       let mt := ((s.find? m).map (·.changedAt)).getD 0
       if later (n.changedAt, n.id) (mt, m) then some n.id else some m) none
 
-/-- Break cycles: the node of a cycle that was changed last goes to the root. -/
+/-- Break cycles: the node of a cycle that was changed last goes to the root.
+The root has no parent (`State.rootSound`), so a node moved to it is at depth
+1 and on no cycle: each pass breaks one cycle and makes none, and the fuel
+(`nodes.length + 1`) is never reached. -/
 def fixCycles : Nat → State → List Conflict → State × List Conflict
   | 0, s, acc => (s, acc)
   | fuel + 1, s, acc =>
@@ -144,7 +180,8 @@ def fixCycles : Nat → State → List Conflict → State × List Conflict
       | some m => fixCycles fuel (s.modify m ({ · with parent := some rootId })) (acc ++ [⟨"cycle", m⟩])
 
 /-- Too deep: of the node and its ancestors that are not in the root, the one
-changed last goes to the root. -/
+changed last goes to the root. Each pass moves a node that is not in the root
+yet, so the fuel is never reached either. -/
 def fixDepth : Nat → State → List Conflict → State × List Conflict
   | 0, s, acc => (s, acc)
   | fuel + 1, s, acc =>
@@ -232,25 +269,57 @@ def pickVersion (covered : Version → Bool) (x y : Version) : Version :=
   { content with deletedAt := if cmpOpt x.deletedAt y.deletedAt == .lt then y.deletedAt else x.deletedAt,
                  version := laterString x.version y.version }
 
-/-- A version string for `v` that its file never used, by the branch rule
-(`nextVersion`); without a parent, the smallest free number. -/
-def renumber (s : State) (v : Version) : String :=
-  let t := { s with versions := s.versions.filter (·.id != v.id) }
-  match v.parent.bind t.findVersion? with
-  | some p => nextVersion t v.node (some p)
-  | none =>
-    let used := t.usedVersions v.node
-    ((List.range (used.length + 1)).map (toString <| · + 1)).find? (!used.contains ·) |>.getD "1"
-
 /-- Every version above `v` in `s`. -/
 def versionAncestors (s : State) : Nat → Option Id → List Id
   | 0, _ => []
   | _, none => []
   | fuel + 1, some p => p :: versionAncestors s fuel ((s.findVersion? p).bind (·.parent))
 
+/-- `q` with its last number replaced by `m`: `2.1.4`, 7 → `2.1.7`. -/
+def withLast (q : String) (m : Nat) : String :=
+  ".".intercalate ((q.splitOn ".").dropLast ++ [toString m])
+
+/-- The last number of a version string. -/
+def lastNumber (q : String) : Nat := ((q.splitOn ".").getLast?.getD "").toNat!
+
+/-- How a merge renumbers `v`: its new parent, its new string, and whether
+the branch rule gave a string longer than 255 bytes (`too_long`).
+
+* Without a parent: the smallest number the file never used.
+* With parent `p`: the branch rule of `nextVersion` (`p` increased, or
+  `p.b.1`).
+* If that is longer than 255 bytes: the smallest unused string that has
+  `p`'s numbers with a larger last one, as a child that increases the last
+  number has (`…1.100` → `…1.102` when `…1.101` is taken). The string
+  stays at `p`'s length or grows by a digit; if even that is too long, the
+  same at `p`'s parent, then its parent, and the first ancestor `q` where it
+  fits becomes the version's parent (`descendsFrom` holds for the new pair).
+  The smallest unused number after `q`'s is among the next `used.length + 1`;
+  a larger one is never shorter, so only the smallest needs to fit. If no
+  ancestor has room, the version loses its parent and takes the smallest
+  unused number, as without one. -/
+def renumber (s : State) (v : Version) : Option Id × String × Bool :=
+  let t := { s with versions := s.versions.filter (·.id != v.id) }
+  let used := t.usedVersions v.node
+  let top := ((List.range (used.length + 1)).map (toString <| · + 1)).find? (!used.contains ·) |>.getD "1"
+  match v.parent.bind t.findVersion? with
+  | none => (none, top, false)
+  | some p =>
+    let w := nextVersion t v.node (some p)
+    if w.utf8ByteSize ≤ maxVersionBytes then (some p.id, w, false) else
+    let chain := (versionAncestors t t.versions.length (some p.id)).filterMap t.findVersion?
+    let room (q : Version) : Option String :=
+      ((List.range (used.length + 1)).map (withLast q.version <| lastNumber q.version + 1 + ·)).find?
+        (!used.contains ·) |>.filter (·.utf8ByteSize ≤ maxVersionBytes)
+    match chain.findSome? fun q => (room q).map (q.id, ·) with
+    | some (q, x) => (some q, x, true)
+    | none => (none, top, true)
+
 /-- Renumber versions whose string is taken or no longer descends from their
 parent's: parents before their children (device clocks may disagree), then the
-earliest first. -/
+earliest first. A version for which the branch rule gives a string longer
+than 255 bytes gets one by the fallback of `renumber` and is reported as
+`too_long` instead of `renumbered`. -/
 def fixVersionStrings (s : State) : State × List Conflict :=
   let depth (v : Version) := (versionAncestors s s.versions.length v.parent).length
   let order := (s.versions.mergeSort fun x y =>
@@ -265,9 +334,9 @@ def fixVersionStrings (s : State) : State × List Conflict :=
         t.versionTombstones.any (fun g => g.node == v.node && g.version == v.version)
       let parentString := (v.parent.bind t.findVersion?).map (·.version)
       if !taken && State.descendsFrom parentString v.version then (t, acc) else
-      let w := renumber t v
-      ({ t with versions := t.versions.map fun x => if x.id == id then { x with version := w } else x },
-       acc ++ [⟨"renumbered", id⟩])) (s, [])
+      let (parent, w, long) := renumber t v
+      ({ t with versions := t.versions.map fun x => if x.id == id then { x with version := w, parent } else x },
+       acc ++ [⟨if long then "too_long" else "renumbered", id⟩])) (s, [])
 
 /-- Choose each file's head (step 7). -/
 def fixHeads (a b : State) (s : State) : State × List Conflict :=
@@ -304,11 +373,18 @@ def fixHeads (a b : State) (s : State) : State × List Conflict :=
 
 end Merge
 
+/-- What a merge needs of each copy's root: the node with the root's ID exists,
+has no tombstone, is of type root and has no parent. Operations keep this
+(`onlyRoot`); a damaged file may not. -/
+def State.rootSound (s : State) : Bool :=
+  !s.tombstones.contains rootId && (s.find? rootId).any fun r => r.kind == .root && r.parent.isNone
+
 open Merge in
 /-- Merge two copies of a container (README section 6): the merged state and the
 conflicts it fixed. -/
 def merge (a b : State) : Except Error (State × List Conflict) := do
   if a.containerId != b.containerId then throw .otherContainer
+  if !a.rootSound || !b.rootSound then throw .corrupt
   if !a.keys.isEmpty && !b.keys.isEmpty && a.keyId != b.keyId then throw .wrongKey
   if (!a.keys.isEmpty || !b.keys.isEmpty) && !(a.unlocked || b.unlocked) then throw .locked
   let tombstones := (a.tombstones ++ b.tombstones).eraseDups.mergeSort (· ≤ ·)
@@ -324,19 +400,21 @@ def merge (a b : State) : Except Error (State × List Conflict) := do
   let base : State := {
     nodes, tombstones, versionTombstones, blobs,
     chunkSize := max a.chunkSize b.chunkSize, containerId := a.containerId,
-    keys := unionBy (·.id) (fun x _ => x) a.keys b.keys, dataKey := keyed.dataKey, keyId := keyed.keyId,
+    keys := unionBy (·.id) pickKey a.keys b.keys, dataKey := keyed.dataKey, keyId := keyed.keyId,
     unlocked := a.unlocked || b.unlocked }
   -- 4: the tree
   let (s, c1) := fixOrphans base
   let (s, c2) := fixCycles (s.nodes.length + 1) s []
   let (s, c3) := fixDepth (s.nodes.length + 1) s []
   let (s, c4) := fixNames s
-  -- 5: versions
-  let signatures := unionBy (·.id) (fun x _ => x) a.signatures b.signatures
+  -- 5: versions; every row of a signature counts for `covered`
   let covered (v : Version) : Bool :=
-    signatures.any fun g => g.version == some v.id && g.payload == base.versionPayload v
+    (a.signatures ++ b.signatures).any fun g => g.version == some v.id && g.payload == base.versionPayload v
   let rows := unionBy (·.id) (pickVersion covered) a.versions b.versions
     |>.filter fun v => !versionTombstones.any (·.id == v.id)
+  let fits (g : Signature) : Bool :=
+    g.version.any fun i => (rows.find? (·.id == i)).any (base.versionPayload · == g.payload)
+  let signatures := unionBy (·.id) (pickSignature fits) a.signatures b.signatures
   let (kept, lost) := rows.partition fun v => s.nodes.any (·.id == v.node)
   let live := kept.map (·.id)
   let fuel := a.versions.length + b.versions.length + 1

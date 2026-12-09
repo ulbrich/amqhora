@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/src/container.dart' show subtreeWalksForTesting;
 import 'package:amqhora/src/schema.dart' show schemaSql;
 import 'package:amqhora/src/schema_objects.dart';
 import 'package:amqhora/src/zip.dart';
@@ -111,6 +112,87 @@ void main() {
         ..execute('ANALYZE')
         ..close();
       openContainer(extension).close();
+    });
+
+    test('a file without the optimisation indexes opens; check reports them, repair creates them', () {
+      for (final dropped in [
+        ['nodes_parent'],
+        ['nodes_head'],
+        ['nodes_parent', 'nodes_head'],
+      ]) {
+        final path = p.join(dir.path, 'old-${dropped.join('-')}.amqhora');
+        createContainer(path).close();
+        final db = sqlite3.open(path);
+        for (final name in dropped) {
+          db.execute('DROP INDEX $name');
+        }
+        db.close();
+        final c = openContainer(path);
+        final folder = c.createFolder('a');
+        c.createFolder('b', parent: folder);
+        expect(c.check(), [for (final name in dropped) AmqhoraProblem(AmqhoraProblemKind.missingIndex, 'index $name')]);
+        expect(c.repair(), isEmpty);
+        expect(c.check(), isEmpty);
+        // the subtree walks work before and after
+        c.softDelete(folder);
+        c.emptyTrash();
+        expect(c.children(NodeId.root), isEmpty);
+        c.close();
+        final again = sqlite3.open(path);
+        addTearDown(again.close);
+        final stored = {
+          for (final row in again.select("SELECT name, sql FROM sqlite_schema WHERE type = 'index'"))
+            row['name'] as String: normalizeSql('${row['sql']}'),
+        };
+        final canonical = canonicalSchema(schemaSql);
+        for (final name in optimisationIndexes) {
+          expect(stored[name], canonical[name]!.$2, reason: name);
+        }
+        openContainer(path).close();
+      }
+    });
+
+    test('any other change of an optimisation index is still refused', () {
+      for (final change in [
+        'DROP INDEX nodes_parent; CREATE INDEX nodes_parent ON nodes(parent_id, name)',
+        'DROP INDEX nodes_head; CREATE INDEX nodes_head ON nodes(head_version_id) WHERE head_version_id IS NOT NULL',
+        'DROP INDEX nodes_head; CREATE INDEX nodes_head ON versions(id)',
+        'DROP INDEX nodes_parent; DROP INDEX tombstones_node',
+        'DROP INDEX nodes_parent; CREATE INDEX nodes_parent2 ON nodes(parent_id)',
+      ]) {
+        final path = p.join(dir.path, 'index-${change.hashCode}.amqhora');
+        createContainer(path).close();
+        sqlite3.open(path)
+          ..execute(change)
+          ..close();
+        expect(() => openContainer(path), throwsAmqhora(AmqhoraErrorCode.notAContainer), reason: change);
+      }
+    });
+
+    test('the subtree walks and the merge\'s deletes of versions use the optimisation indexes', () {
+      final db = sqlite3.openInMemory()..execute(schemaSql);
+      addTearDown(db.close);
+      String plan(String sql) => [
+        for (final row in db.select(
+          'EXPLAIN QUERY PLAN $sql',
+          ['?'.allMatches(sql).isEmpty ? null : Uint8List(16)].take('?'.allMatches(sql).length).toList(),
+        ))
+          row['detail'],
+      ].join('\n');
+      for (final sql in subtreeWalksForTesting) {
+        expect(plan(sql), contains('USING INDEX nodes_parent'), reason: sql);
+        // no step reads all of nodes
+        expect(plan(sql), isNot(matches(RegExp(r'^SCAN n( |$)', multiLine: true))), reason: sql);
+      }
+      // the foreign key of head_version_id, checked for every deleted version
+      expect(plan('SELECT 1 FROM nodes WHERE head_version_id = ?'), contains('USING COVERING INDEX nodes_head'));
+    });
+
+    test('a directory is not a container', () {
+      final path = p.join(dir.path, 'folder.amqhora');
+      Directory(path).createSync();
+      expect(() => openContainer(path), throwsAmqhora(AmqhoraErrorCode.notAContainer));
+      expect(() => openContainer(p.join(dir.path, 'missing.amqhora')), throwsA(isA<FileSystemException>()));
     });
 
     test('a damaged file is corrupt', () {
@@ -286,10 +368,10 @@ void main() {
       expect(c.isInTrash(c.children(docs).single.id), isTrue);
     });
 
-    test('timestamps are UTC DateTime values', () {
+    test('timestamps are Unix milliseconds from the clock', () {
       final id = c.createFolder('Docs');
       final node = c.node(id)!;
-      expect(node.createdAt.isUtc, isTrue);
+      expect(node.createdAt, node.changedAt);
       expect(node.isFolder, isTrue);
       expect(node.isDeleted, isFalse);
     });
@@ -310,8 +392,7 @@ void main() {
 
     test('info is typed', () {
       final info = c.info;
-      expect(info.createdAt, created);
-      expect(info.createdAt.isUtc, isTrue);
+      expect(info.createdAt, created.millisecondsSinceEpoch);
       expect(info.createdBy, 'ExampleApp 2.3.0');
       expect(info.documentType, 'application/vnd.example.project');
       expect(info.formatVersion, formatVersion);
@@ -1184,8 +1265,8 @@ void _exchangeTests(Directory Function() dir) {
 
     test('a ZIP file with a bad name is refused as a whole', () {
       final zip = ZipWriter(at('bad.zip'))
-        ..add(ZipEntry('ok.txt', DateTime.utc(2024), bytes('ok')))
-        ..add(ZipEntry('../evil.txt', DateTime.utc(2024), bytes('evil')));
+        ..add(ZipEntry('ok.txt', 1704067200000, bytes('ok')))
+        ..add(ZipEntry('../evil.txt', 1704067200000, bytes('evil')));
       zip.close();
       expect(
         () => c.importFrom(at('bad.zip'), format: AmqhoraArchive.zip),

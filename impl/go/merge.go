@@ -40,11 +40,15 @@ const (
 	ConflictRestored
 	// ConflictUnsigned: a signature no longer matched and was removed.
 	ConflictUnsigned
+	// ConflictTooLong: a version got a new version string, and maybe a new
+	// parent, because the branch rule gave one longer than 255 bytes.
+	ConflictTooLong
 )
 
 var conflictNames = map[ConflictKind]string{
 	ConflictBranch: "branch", ConflictRenamed: "renamed", ConflictCycle: "cycle", ConflictTooDeep: "too_deep",
 	ConflictOrphaned: "orphaned", ConflictRenumbered: "renumbered", ConflictRestored: "restored", ConflictUnsigned: "unsigned",
+	ConflictTooLong: "too_long",
 }
 
 func (k ConflictKind) String() string {
@@ -69,9 +73,11 @@ func (c Conflict) String() string { return c.Kind.String() + " " + c.ID.String()
 // which: a.Merge(b) leaves a as b.Merge(a) leaves b, and merging again changes
 // nothing. Only what differs is written.
 //
-// It returns ErrOtherContainer for a copy of another container, ErrWrongKey
-// if the copies have different data keys, and ErrLocked if either has keys
-// but neither is unlocked. Afterwards this container is unlocked if either
+// It returns, in this order, ErrOtherContainer for a copy of another
+// container, ErrCorrupt if in either copy the node with the root's ID is
+// missing, has a tombstone, is not the root or has a parent, ErrWrongKey if
+// the copies have different data keys, and ErrLocked if either has keys but
+// neither is unlocked. Afterwards this container is unlocked if either
 // was: it takes the other's key if needed.
 func (c *Container) Merge(ctx context.Context, other *Container) ([]Conflict, error) {
 	if other == c {
@@ -92,6 +98,11 @@ func (c *Container) Merge(ctx context.Context, other *Container) ([]Conflict, er
 	err := c.transaction(ctx, true, func() error {
 		if c.info.ContainerID != other.info.ContainerID {
 			return fail(CodeOtherContainer, "the copies belong to different containers")
+		}
+		for _, x := range []*Container{c, other} {
+			if err := checkMergeRoot(ctx, x); err != nil {
+				return err
+			}
 		}
 		mine, err := mergeKeyID(ctx, c)
 		if err != nil {
@@ -133,6 +144,9 @@ func (c *Container) Merge(ctx context.Context, other *Container) ([]Conflict, er
 		}
 		m := newMergeResult(a, b, c)
 		m.run()
+		if m.err != nil {
+			return m.err
+		}
 		conflicts = m.conflicts
 		return c.applyMerge(ctx, m, a, b, other)
 	})
@@ -146,6 +160,23 @@ func (c *Container) Merge(ctx context.Context, other *Container) ([]Conflict, er
 		return nil, err
 	}
 	return conflicts, nil
+}
+
+// checkMergeRoot returns ErrCorrupt unless the node with the root's ID is
+// there, has no tombstone, is of type root and has no parent
+// (State.rootSound). Operations keep this; a damaged file may not.
+func checkMergeRoot(ctx context.Context, c *Container) error {
+	var sound bool
+	err := c.conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1 AND type = 'root' "+
+		"AND parent_id IS NULL) AND NOT EXISTS (SELECT 1 FROM tombstones WHERE id = ?1 AND kind = 'node')",
+		RootID[:]).Scan(&sound)
+	if err != nil {
+		return err
+	}
+	if !sound {
+		return fail(CodeCorrupt, "the root of a copy is damaged")
+	}
+	return nil
 }
 
 func mergeKeyID(ctx context.Context, c *Container) ([]byte, error) {
@@ -334,7 +365,7 @@ func (m *mergeCopy) loadNodes(ctx context.Context, c *Container) error {
 		if n.head, err = optionalID(head); err != nil {
 			return err
 		}
-		if n.name, n.sealed, err = c.openText(sealContext("nodes.name", id), n.storedName); err != nil {
+		if n.name, n.sealed, err = c.openName(id, n.storedName); err != nil {
 			return err
 		}
 		n.keep, n.deletedAt = nullInt(keep), nullInt(deleted)
@@ -371,6 +402,9 @@ func (m *mergeCopy) loadVersions(ctx context.Context, c *Container) error {
 			if v.createdBy, _, err = c.openText(sealContext("versions.created_by", id), v.rawCreatedBy); err != nil {
 				return err
 			}
+			if err := storedText(v.version, v.mediaType); err != nil {
+				return err
+			}
 			v.hash, v.deletedAt = hex.EncodeToString(hash), nullInt(deleted)
 			m.versions[v.id] = &v
 			return nil
@@ -387,16 +421,19 @@ func (m *mergeCopy) loadTombstones(ctx context.Context, c *Container) error {
 			return err
 		}
 		t := mTombstone{version: version.String}
+		if err := storedText(version.String); err != nil {
+			return err
+		}
 		var err error
 		if t.id, err = idFromBytes(id); err != nil {
+			return err
+		}
+		if t.node, err = optionalID(node); err != nil {
 			return err
 		}
 		if kind == "node" {
 			m.nodeTombstones[t.id] = true
 			return nil
-		}
-		if t.node, err = optionalID(node); err != nil {
-			return err
 		}
 		m.versionTombstones[t.id] = t
 		return nil
@@ -425,6 +462,9 @@ func (m *mergeCopy) loadPreviews(ctx context.Context, c *Container) error {
 			if err := rows.Scan(&node, &p.maxPx, &p.mediaType, &p.rawSealed, &p.rawData, &p.createdAt); err != nil {
 				return err
 			}
+			if err := storedText(p.mediaType); err != nil {
+				return err
+			}
 			var err error
 			if p.node, err = idFromBytes(node); err != nil {
 				return err
@@ -450,6 +490,7 @@ func (m *mergeCopy) loadSignatures(ctx context.Context, c *Container) error {
 				&g.createdAt); err != nil {
 				return err
 			}
+			// the signer is compared and copied as stored, byte for byte
 			var err error
 			if g.id, err = idFromBytes(id); err != nil {
 				return err
@@ -473,6 +514,9 @@ func (m *mergeCopy) loadProperties(ctx context.Context, c *Container) error {
 		if err := rows.Scan(&k, &v); err != nil {
 			return err
 		}
+		if err := storedText(k, v); err != nil {
+			return err
+		}
 		m.properties[k] = v
 		return nil
 	})
@@ -487,6 +531,10 @@ func (m *mergeCopy) loadNodeProperties(ctx context.Context, c *Container) error 
 		if err := rows.Scan(&node, &k.key, &v); err != nil {
 			return err
 		}
+		if err := storedText(k.key); err != nil {
+			return err
+		}
+		// the value is compared and copied as stored, byte for byte
 		var err error
 		if k.node, err = idFromBytes(node); err != nil {
 			return err
@@ -504,6 +552,7 @@ func (m *mergeCopy) loadKeys(ctx context.Context, c *Container) error {
 			if err := rows.Scan(&k.id, &k.keyID, &k.kdf, &k.kdfParams, &k.wrapped, &k.label, &k.createdAt); err != nil {
 				return err
 			}
+			// the label and kdf_params are copied as stored, byte for byte
 			id, err := idFromBytes(k.id)
 			if err != nil {
 				return err
@@ -552,6 +601,8 @@ type mergeResult struct {
 	allSignatures     map[ID]*mSignature
 	allSignatureOrder []ID
 	signaturesOf      map[ID][]*mSignature
+
+	err error // the first error of a step, see payload
 }
 
 func newMergeResult(a, b *mergeCopy, c *Container) *mergeResult {
@@ -654,20 +705,6 @@ func (m *mergeResult) modify(n *mNode) *mNode {
 	return n
 }
 
-func (m *mergeResult) ancestors(id ID) []ID {
-	var out []ID
-	p := m.nodes[id].parent
-	for fuel := len(m.nodes); fuel > 0 && p != nil; fuel-- {
-		out = append(out, *p)
-		n := m.nodes[*p]
-		if n == nil {
-			break
-		}
-		p = n.parent
-	}
-	return out
-}
-
 func (m *mergeResult) changedLast(ids []ID) ID {
 	best := ids[0]
 	for _, y := range ids[1:] {
@@ -702,52 +739,111 @@ func (m *mergeResult) fixTree() {
 			m.conflict(ConflictOrphaned, id)
 		}
 	}
-	for fuel := len(m.nodes) + 1; fuel > 0; fuel-- {
-		var found *ID
-		var up []ID
-		for _, id := range m.nodeOrder {
-			if a := m.ancestors(id); slices.Contains(a, id) {
-				found, up = &id, a
+	// Merge refuses a copy whose root has a parent (CORRUPT), so a node
+	// moved to the root is at depth 1 and on no cycle.
+	m.fixCycles()
+	m.fixDepth()
+	m.fixNames()
+}
+
+// fixCycles moves the node of each cycle changed last to the root, the
+// cycles in the order of their first node. Cycles share no node, and moving
+// one node breaks only its own, so they are found in one walk.
+func (m *mergeResult) fixCycles() {
+	root := RootID
+	walkOf := make(map[ID]int, len(m.nodes)) // the walk that reached a node first
+	onCycle := map[ID]bool{}
+	for walk, x := range m.nodeOrder {
+		for {
+			n := m.nodes[x]
+			if n == nil {
 				break
 			}
-		}
-		if found == nil {
-			break
-		}
-		cycle := []ID{*found}
-		for _, i := range up {
-			if i == *found {
-				break
-			}
-			cycle = append(cycle, i)
-		}
-		mover := m.changedLast(cycle)
-		m.modify(m.nodes[mover]).parent = &root
-		m.conflict(ConflictCycle, mover)
-	}
-	for fuel := len(m.nodes) + 1; fuel > 0; fuel-- {
-		var path []ID
-		found := false
-		for _, id := range m.nodeOrder {
-			if a := m.ancestors(id); len(a) > maxDepth {
-				found = true
-				for _, i := range append([]ID{id}, a...) {
-					if len(m.ancestors(i)) >= 2 {
-						path = append(path, i)
-					}
+			if w, seen := walkOf[x]; seen {
+				// back at a node of this walk: a cycle through it
+				for y := x; w == walk && !onCycle[y]; y = *m.nodes[y].parent {
+					onCycle[y] = true
 				}
 				break
 			}
+			walkOf[x] = walk
+			if n.parent == nil {
+				break
+			}
+			x = *n.parent
 		}
-		if !found || len(path) == 0 {
-			break
-		}
-		mover := m.changedLast(path)
-		m.modify(m.nodes[mover]).parent = &root
-		m.conflict(ConflictTooDeep, mover)
 	}
+	for _, id := range m.nodeOrder {
+		var cycle []ID
+		for y := id; onCycle[y]; y = *m.nodes[y].parent {
+			cycle = append(cycle, y)
+			delete(onCycle, y)
+		}
+		if len(cycle) > 0 {
+			mover := m.changedLast(cycle)
+			m.modify(m.nodes[mover]).parent = &root
+			m.conflict(ConflictCycle, mover)
+		}
+	}
+}
+
+// fixDepth moves, of a path deeper than maxDepth, the node changed last that
+// is not in the root to the root, until no path is deeper: the nodes in
+// order, the first one too deep first.
+//
+// Moves only make paths shorter, so a node that is not too deep stays so and
+// the nodes are checked once each, in order. For a node too deep, the nodes
+// the moves take are the ones changed later than every node below them on
+// its path, from the top: one walk up finds them all.
+func (m *mergeResult) fixDepth() {
+	root := RootID
+	var path []ID   // a node and its ancestors, up to the first missing; path[i] at depth len(path)-1-i
+	var marks []int // of the nodes not in the root, those changed later than every node below them
+	for _, id := range m.nodeOrder {
+		path = append(path[:0], id)
+		for p := m.nodes[id].parent; p != nil && len(path) <= len(m.nodes); p = m.nodes[*p].parent {
+			path = append(path, *p)
+			if m.nodes[*p] == nil {
+				break
+			}
+		}
+		depth := len(path) - 1
+		if depth <= maxDepth {
+			continue
+		}
+		marks = marks[:0]
+		for i, x := range path[:len(path)-2] {
+			if len(marks) == 0 || later(m.nodes[x].changedAt, x, m.nodes[path[marks[len(marks)-1]]].changedAt, path[marks[len(marks)-1]]) {
+				marks = append(marks, i)
+			}
+		}
+		// the one changed last goes to the root (depth 1), then the one
+		// changed last below it, until the node is no longer too deep
+		for depth > maxDepth {
+			i := marks[len(marks)-1]
+			marks = marks[:len(marks)-1]
+			m.modify(m.nodes[path[i]]).parent = &root
+			m.conflict(ConflictTooDeep, path[i])
+			depth = i + 1
+		}
+	}
+}
+
+// fixNames gives clashing names suffixes; the node changed first keeps its
+// name.
+func (m *mergeResult) fixNames() {
 	var byChange []ID
 	named := map[nameKey]map[ID]bool{}
+	first := map[nameKey]ID{} // of the nodes under a name, the one changed first
+	add := func(k nameKey, id ID) {
+		if named[k] == nil {
+			named[k] = map[ID]bool{}
+		}
+		named[k][id] = true
+		if f, ok := first[k]; !ok || later(m.nodes[f].changedAt, f, m.nodes[id].changedAt, id) {
+			first[k] = id
+		}
+	}
 	for _, id := range m.nodeOrder {
 		n := m.nodes[id]
 		if n.deletedAt != nil {
@@ -756,11 +852,7 @@ func (m *mergeResult) fixTree() {
 		if n.kind != string(KindRoot) {
 			byChange = append(byChange, id)
 		}
-		k := nameKeyOf(n.parent, n.name)
-		if named[k] == nil {
-			named[k] = map[ID]bool{}
-		}
-		named[k][id] = true
+		add(nameKeyOf(n.parent, n.name), id)
 	}
 	slices.SortStableFunc(byChange, func(x, y ID) int {
 		return compareKeys(m.nodes[x].changedAt, x, m.nodes[y].changedAt, y)
@@ -773,35 +865,38 @@ func (m *mergeResult) fixTree() {
 		}
 		return false
 	}
+	// Only a node changed after another under its name moves away, so the
+	// first stays and a name once used stays used. So the suffixes found
+	// taken for a name stay taken, and tried[k] holds the suffix to try
+	// first.
+	tried := map[nameKey]int{}
 	for _, id := range byChange {
 		n := m.nodes[id]
 		k := nameKeyOf(n.parent, n.name)
-		clash := false
-		for i := range named[k] {
-			if i != id && later(n.changedAt, id, m.nodes[i].changedAt, i) {
-				clash = true
-				break
-			}
-		}
-		if !clash {
+		if first[k] == id {
 			continue
 		}
-		s := 2
+		s := max(2, tried[k])
 		for s < len(m.nodes)+4 && taken(nameKeyOf(n.parent, suffixed(n.name, s)), id) {
 			s++
 		}
+		tried[k] = s
 		delete(named[k], id)
 		m.modify(n).name = suffixed(n.name, s)
-		k = nameKeyOf(n.parent, n.name)
-		if named[k] == nil {
-			named[k] = map[ID]bool{}
-		}
-		named[k][id] = true
+		add(nameKeyOf(n.parent, n.name), id)
 		m.conflict(ConflictRenamed, id)
 	}
 }
 
-func (m *mergeResult) payload(v *mVersion) string { return string(m.c.versionPayload(v.public())) }
+// payload is what a signature of v covers. The first error (ErrLocked) is
+// kept in m.err, which fails the merge once it has run.
+func (m *mergeResult) payload(v *mVersion) string {
+	p, err := m.c.versionPayload(v.public())
+	if err != nil && m.err == nil {
+		m.err = err
+	}
+	return string(p)
+}
 
 // mergeVersions is step 5: the union of the versions, without those of
 // hard-deleted files; parents follow what either copy pruned.
@@ -976,14 +1071,28 @@ func (m *mergeResult) fixVersionStrings() {
 		}
 		return compareKeys(m.versions[x].createdAt, x, m.versions[y].createdAt, y)
 	})
-	for _, id := range order {
-		v := m.versions[id]
-		taken := m.buried[v.node][v.version]
-		for _, w := range m.byFile[v.node] {
-			if !taken && w.id != v.id && w.version == v.version && later(v.createdAt, v.id, w.createdAt, w.id) {
-				taken = true
+	// the strings of each file, and the children of each version within its file
+	files := map[ID]*fileStrings{}
+	children := map[[2]ID]int{}
+	for node, own := range m.byFile {
+		f := newFileStrings(m.versions)
+		files[node] = f
+		for _, v := range own {
+			f.hold(v.version, v.id)
+			if v.parent != nil {
+				children[[2]ID{node, *v.parent}]++
 			}
 		}
+		for s := range m.buried[node] {
+			f.bury(s)
+		}
+		f.sortHolders()
+	}
+	for _, id := range order {
+		v := m.versions[id]
+		f := files[v.node]
+		// an earlier version holds the string, or a tombstone does
+		taken := f.buried[v.version] || f.earliest(v.version) != v.id
 		var parentString *string
 		if v.parent != nil {
 			if p := m.versions[*v.parent]; p != nil {
@@ -993,63 +1102,210 @@ func (m *mergeResult) fixVersionStrings() {
 		if !taken && descendsFrom(parentString, v.version) {
 			continue
 		}
-		v.version = m.renumber(v)
-		m.conflict(ConflictRenumbered, id)
+		parent, renumbered, long := m.renumber(v, f, children)
+		if !sameID(parent, v.parent) {
+			if v.parent != nil {
+				children[[2]ID{v.node, *v.parent}]--
+			}
+			if parent != nil {
+				children[[2]ID{v.node, *parent}]++
+			}
+			v.parent = parent
+		}
+		f.release(v.version, v.id)
+		v.version = renumbered
+		f.hold(renumbered, v.id)
+		if long {
+			m.conflict(ConflictTooLong, id)
+		} else {
+			m.conflict(ConflictRenumbered, id)
+		}
 	}
 }
 
-// renumber returns a new string for v by the branch rule: the parent's
-// incremented if free and the parent has no other child, else the first free
-// branch.
-func (m *mergeResult) renumber(v *mVersion) string {
-	used := map[string]bool{}
-	hasChild := false
+// renumber returns v's new parent and string, and whether the branch rule
+// gave a string longer than 255 bytes (Merge.renumber). The branch rule: the
+// parent's string incremented if free and the parent has no other child,
+// else the first free branch. If that is too long: the smallest free string
+// with the parent's numbers and a larger last one; if even that is too long,
+// the same at the parent's parent and further up, and the first ancestor
+// where one fits becomes v's parent. If none fits, or v has no parent, v
+// takes the smallest free number and loses its parent. f holds the strings of
+// v's file, children how many children each version has in its file.
+func (m *mergeResult) renumber(v *mVersion, f *fileStrings, children map[[2]ID]int) (*ID, string, bool) {
+	// The first free number; one of the first len(used) + 1 is free, so
+	// looking on until one is gives what a search bounded by the count of
+	// the strings in use gives.
+	top := func() string {
+		for n := 1; ; n++ {
+			if s := strconv.Itoa(n); !f.isUsed(s, v) {
+				return s
+			}
+		}
+	}
 	var p *mVersion
 	if v.parent != nil {
 		p = m.versions[*v.parent]
 	}
-	for _, w := range m.byFile[v.node] {
-		if w.id == v.id {
-			continue
-		}
-		used[w.version] = true
-		if p != nil && w.parent != nil && *w.parent == p.id {
-			hasChild = true
-		}
+	if p == nil || p.id == v.id {
+		return nil, top(), false
 	}
-	for s := range m.buried[v.node] {
-		used[s] = true
+	if s := m.branchRule(v, p, f, children); len(s) <= maxVersionBytes {
+		return &p.id, s, false
 	}
-	if p == nil {
-		for n := 1; n <= len(used)+1; n++ {
-			if s := strconv.Itoa(n); !used[s] {
-				return s
-			}
+	// Larger numbers are never shorter, so only the smallest free one needs
+	// to fit. The numbers are digit strings: they can have 255 digits.
+	q := p
+	for fuel := len(m.versions); fuel > 0 && q != nil && q.id != v.id; fuel-- {
+		s := incrementLabel(q.version)
+		for f.isUsed(s, v) {
+			s = incrementLabel(s)
 		}
-		return "1"
+		if len(s) <= maxVersionBytes {
+			return &q.id, s, true
+		}
+		if q.parent == nil {
+			break
+		}
+		q = m.versions[*q.parent]
 	}
-	if inc := incrementLabel(p.version); !hasChild && !used[inc] {
+	return nil, top(), true
+}
+
+// branchRule returns the string nextVersion gives a child v of p: p's
+// string incremented if free and p has no other child, else the first free
+// branch p.b.1.
+func (m *mergeResult) branchRule(v, p *mVersion, f *fileStrings, children map[[2]ID]int) string {
+	// v is a child of p in the same file; another one makes it a branch
+	hasChild := children[[2]ID{v.node, p.id}] >= 2
+	if inc := incrementLabel(p.version); !hasChild && !f.isUsed(inc, v) {
 		return inc
 	}
 	b := 1
-	for b <= len(used) {
-		prefix := p.version + "." + strconv.Itoa(b) + "."
-		taken := false
-		for u := range used {
-			if strings.HasPrefix(u, prefix) {
-				taken = true
-				break
-			}
-		}
-		if !taken {
-			break
-		}
+	for f.hasBranch(p.version, strconv.Itoa(b), v) {
 		b++
 	}
 	return p.version + "." + strconv.Itoa(b) + ".1"
 }
 
-// chooseHeads is step 7: the head of the copy that changed the file later, if
+// fileStrings holds the version strings of one file during step 6: the
+// merged versions holding each, and those of the file's tombstones.
+type fileStrings struct {
+	versions map[ID]*mVersion
+	// each string's holders, earliest (created_at, ID) first; a holder whose
+	// string has changed since stays in the list until it is skipped
+	held map[string][]ID
+	// how many versions hold each string
+	holders map[string]int
+	buried  map[string]bool
+	sorted  bool // the lists of holders are sorted, see sortHolders
+	// for each prefix p and number b, how many held strings (one per holder)
+	// and tombstone strings start with p.b.
+	branches map[branchKey]int
+}
+
+type branchKey struct{ prefix, number string }
+
+func newFileStrings(versions map[ID]*mVersion) *fileStrings {
+	return &fileStrings{versions: versions, held: map[string][]ID{}, holders: map[string]int{}, buried: map[string]bool{},
+		branches: map[branchKey]int{}}
+}
+
+// eachBranch calls f with every prefix p and number b that s starts with as
+// p.b. (the number without dots, followed by one).
+func eachBranch(s string, f func(branchKey)) {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '.' {
+			continue
+		}
+		if j := strings.IndexByte(s[i+1:], '.'); j >= 0 {
+			f(branchKey{s[:i], s[i+1 : i+1+j]})
+		}
+	}
+}
+
+func (f *fileStrings) hold(s string, id ID) {
+	h := f.held[s]
+	if f.holders[s] == 0 {
+		// whoever the list still names holds another string now
+		h = h[:0]
+	}
+	if f.sorted {
+		at, _ := slices.BinarySearchFunc(h, id, f.compare)
+		f.held[s] = slices.Insert(h, at, id)
+	} else {
+		f.held[s] = append(h, id)
+	}
+	f.holders[s]++
+	eachBranch(s, func(k branchKey) { f.branches[k]++ })
+}
+
+// sortHolders sorts every list of holders, earliest first, and keeps them so
+// from then on.
+func (f *fileStrings) sortHolders() {
+	for _, h := range f.held {
+		slices.SortFunc(h, f.compare)
+	}
+	f.sorted = true
+}
+
+// compare orders versions by (created_at, ID).
+func (f *fileStrings) compare(x, y ID) int {
+	return compareKeys(f.versions[x].createdAt, x, f.versions[y].createdAt, y)
+}
+
+func (f *fileStrings) release(s string, id ID) {
+	f.holders[s]--
+	if f.holders[s] == 0 {
+		delete(f.holders, s)
+		delete(f.held, s)
+	}
+	eachBranch(s, func(k branchKey) {
+		if f.branches[k]--; f.branches[k] == 0 {
+			delete(f.branches, k)
+		}
+	})
+}
+
+func (f *fileStrings) bury(s string) {
+	if !f.buried[s] {
+		f.buried[s] = true
+		eachBranch(s, func(k branchKey) { f.branches[k]++ })
+	}
+}
+
+// earliest returns the earliest version that holds s, the zero ID for none.
+func (f *fileStrings) earliest(s string) ID {
+	h := f.held[s]
+	for len(h) > 0 && f.versions[h[0]].version != s {
+		h = h[1:]
+	}
+	f.held[s] = h
+	if len(h) == 0 {
+		return ID{}
+	}
+	return h[0]
+}
+
+// isUsed reports whether a tombstone or a version but v holds s.
+func (f *fileStrings) isUsed(s string, v *mVersion) bool {
+	others := f.holders[s]
+	if v.version == s {
+		others--
+	}
+	return f.buried[s] || others > 0
+}
+
+// hasBranch reports whether a string a tombstone or a version but v holds
+// starts with prefix.number.
+func (f *fileStrings) hasBranch(prefix, number string, v *mVersion) bool {
+	n := f.branches[branchKey{prefix, number}]
+	if strings.HasPrefix(v.version, prefix+"."+number+".") {
+		n--
+	}
+	return n > 0
+}
+
 // it is still there and not in the trash.
 func (m *mergeResult) chooseHeads() {
 	for _, id := range m.nodeOrder {
@@ -1151,50 +1407,64 @@ func (m *mergeResult) prune() {
 	}
 }
 
-func (m *mergeResult) liveAncestors(p *ID) []ID {
-	var out []ID
-	for fuel := len(m.versions); fuel > 0 && p != nil; fuel-- {
-		v := m.versions[*p]
-		if v == nil {
-			break
-		}
-		if v.deletedAt == nil {
-			out = append(out, v.id)
-		}
-		p = v.parent
-	}
-	return out
-}
-
 // pruned returns the versions of n that pruning removes (State.pruned);
 // signed versions stay.
+//
+// The model walks the live versions above every live version; here the next
+// live version above each one is found once, and the walks that keep
+// versions stop where an earlier one kept more.
 func (m *mergeResult) pruned(n *mNode, signed map[ID]bool) []ID {
 	if n.keep == nil {
 		return nil
 	}
-	k := int(*n.keep)
+	k := int(max(*n.keep, 0))
 	var live []*mVersion
 	for _, v := range m.byFile[n.id] {
 		if v.deletedAt == nil {
 			live = append(live, v)
 		}
 	}
+	parent := func(id ID) *ID {
+		if v := m.versions[id]; v != nil {
+			return v.parent
+		}
+		return nil
+	}
+	// the next live version from p up (a parent may be in another file)
+	skipDeleted := newSkipWalk(parent, func(id ID) bool {
+		v := m.versions[id]
+		return v != nil && v.deletedAt != nil
+	}, len(m.versions))
+	memo := map[ID]*ID{}
+	up := func(x ID) *ID {
+		above, ok := memo[x]
+		if !ok {
+			// a missing version, or a cycle in the trash, ends the walk
+			above = skipDeleted.end(parent(x))
+			if above != nil {
+				if v := m.versions[*above]; v == nil || v.deletedAt != nil {
+					above = nil
+				}
+			}
+			memo[x] = above
+		}
+		return above
+	}
+	// every live version above a live one of the file
 	below := map[ID]bool{}
 	for _, w := range live {
-		for _, i := range m.liveAncestors(w.parent) {
-			below[i] = true
+		for x := up(w.id); x != nil && !below[*x]; x = up(*x) {
+			below[*x] = true
 		}
 	}
 	kept := map[ID]bool{}
+	b := budgets{}
 	for _, anchor := range live {
 		if below[anchor.id] && (n.head == nil || *n.head != anchor.id) {
 			continue
 		}
 		kept[anchor.id] = true
-		up := m.liveAncestors(anchor.parent)
-		for _, i := range up[:min(k, len(up))] {
-			kept[i] = true
-		}
+		b.walk(up(anchor.id), k, up, func(x ID) { kept[x] = true })
 	}
 	var gone []ID
 	for _, v := range live {
@@ -1220,11 +1490,11 @@ func (m *mergeResult) removeVersions(file ID, gone []ID, signed map[ID]bool) {
 	for _, v := range own {
 		before[v.id] = v.parent
 	}
-	surviving := func(p *ID) *ID {
-		for fuel := len(before); fuel > 0 && p != nil && out[*p]; fuel-- {
-			p = before[*p]
-		}
-		return p
+	surviving := newSkipWalk(func(id ID) *ID { return before[id] }, func(id ID) bool { return out[id] }, len(before))
+	own = slices.DeleteFunc(own, func(v *mVersion) bool { return out[v.id] })
+	parents := make([]*ID, len(own))
+	for i, v := range own {
+		parents[i] = surviving.end(v.parent)
 	}
 	for _, id := range gone {
 		v := m.versions[id]
@@ -1232,10 +1502,9 @@ func (m *mergeResult) removeVersions(file ID, gone []ID, signed map[ID]bool) {
 		node := v.node
 		m.bury(mTombstone{id: id, node: &node, version: v.version})
 	}
-	own = slices.DeleteFunc(own, func(v *mVersion) bool { return out[v.id] })
 	m.byFile[file] = own
-	for _, v := range own {
-		v.parent = surviving(v.parent)
+	for i, v := range own {
+		v.parent = parents[i]
 	}
 	anySigned := false
 	for _, id := range gone {
@@ -1250,7 +1519,6 @@ func (m *mergeResult) removeVersions(file ID, gone []ID, signed map[ID]bool) {
 	}
 }
 
-// mergePreviews is step 9, previews: of two, the newer, then the sealed one,
 // then the larger image; previews of sealed content are sealed.
 func (m *mergeResult) mergePreviews() {
 	keys := map[previewKey]bool{}
@@ -1393,6 +1661,10 @@ func (c *Container) applyMerge(ctx context.Context, m *mergeResult, a, b *mergeC
 	if len(saved) != len(mergeGuards) {
 		return fail(CodeCorrupt, "%d of the %d triggers a merge suspends are missing", len(mergeGuards)-len(saved), len(mergeGuards))
 	}
+	// SQLite would prepare the cached statements again after the schema
+	// change; dropping them makes that explicit, before and after.
+	c.conn.forget()
+	defer c.conn.forget()
 	for _, g := range mergeGuards {
 		if _, err := c.conn.ExecContext(ctx, "DROP TRIGGER IF EXISTS "+g); err != nil {
 			return err
@@ -1430,7 +1702,15 @@ func (c *Container) applyMerge(ctx context.Context, m *mergeResult, a, b *mergeC
 		},
 		func() error {
 			for id, k := range b.keys {
-				if _, ok := a.keys[id]; ok {
+				if mine, ok := a.keys[id]; ok {
+					// the same wrapping: the larger label by bytes wins, so the
+					// result is the same in both directions
+					if labelOrder(k.label, mine.label) > 0 {
+						if _, err := c.conn.ExecContext(ctx, "UPDATE encryption_keys SET label = ? WHERE id = ?",
+							k.label, k.id); err != nil {
+							return err
+						}
+					}
 					continue
 				}
 				if _, err := c.conn.ExecContext(ctx, "INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, "+
@@ -1454,6 +1734,27 @@ func (c *Container) applyMerge(ctx context.Context, m *mergeResult, a, b *mergeC
 		}
 	}
 	return nil
+}
+
+// labelOrder orders two key labels: no label first, then by bytes.
+func labelOrder(x, y any) int {
+	bytesOrNil := func(v any) []byte {
+		switch v := v.(type) {
+		case string:
+			return []byte(v)
+		case []byte:
+			return v
+		}
+		return nil
+	}
+	bx, by := bytesOrNil(x), bytesOrNil(y)
+	if (bx == nil) != (by == nil) {
+		if bx == nil {
+			return -1
+		}
+		return 1
+	}
+	return bytes.Compare(bx, by)
 }
 
 // mergeContent is step 9, content: what only b has, copied one chunk at a

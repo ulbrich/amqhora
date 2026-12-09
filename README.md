@@ -14,7 +14,7 @@ packages" (Wikipedia)
 > number may still change. The folder tree, content, versions and app
 > properties, pruning, the trash, previews, field encryption, Ed25519
 > signatures, copies and merging are specified in Lean, proven in part, and
-> implemented in Dart and Go, which pass all conformance tests. Section 8.6 has
+> implemented in Dart, Go, Rust and Kotlin, which pass all conformance tests. Section 8.6 has
 > the details.
 
 ```mermaid
@@ -28,7 +28,7 @@ flowchart LR
     tomb["tombstones (IDs of deleted)"]
     nodes --> versions --> blobs
   end
-  app["Your app"] -- "Dart or Go library" --> file
+  app["Your app"] -- "Dart, Go, Rust or Kotlin library" --> file
   sql["Any SQL tool"] -. "read-only queries" .-> file
 ```
 
@@ -86,13 +86,14 @@ if errors.Is(err, amqhora.ErrNameTaken) { /* same codes in every language */ }
 ```
 
 Full examples and API notes: [`impl/dart/README.md`](impl/dart/README.md),
-[`impl/go/README.md`](impl/go/README.md).
+[`impl/go/README.md`](impl/go/README.md), [`impl/rust/README.md`](impl/rust/README.md),
+[`impl/kotlin/README.md`](impl/kotlin/README.md).
 
 ### Work on this repository
 
 ```sh
-make setup    # Dart, Go and Flutter (asdf, .tool-versions), Lean (elan, spec/lean-toolchain)
-make check    # everything CI checks: schema copies, proofs, conformance, Dart, Go, example app
+make setup    # Dart, Go and Flutter (asdf, .tool-versions), Rust (rustup), a JDK 21 for Kotlin, Lean (elan, spec/lean-toolchain)
+make check    # everything CI checks: schema copies, proofs, conformance, Dart, Go, Rust, Kotlin, example app
 make help     # all commands
 ```
 
@@ -101,7 +102,7 @@ make help     # all commands
 | `schema/amqhora-1.sql` | The canonical schema. Copies in this README and the implementations are generated (`make schema-sync`) |
 | `spec/` | Lean 4: the executable model, proofs, the test generator ([`spec/README.md`](spec/README.md)) |
 | `conformance/` | Generated tests every implementation must pass ([`conformance/README.md`](conformance/README.md)); never edit, run `make conformance` |
-| `impl/dart/`, `impl/go/` | The implementations |
+| `impl/dart/`, `impl/go/`, `impl/rust/`, `impl/kotlin/` | The implementations (`make rust-lint`, `make rust-test` for the Rust crate; `make kotlin-lint`, `make kotlin-test` for the Kotlin library) |
 | `impl/dart/example/` | Amqhora Browser, a Flutter app that shows what is inside a container ([README](impl/dart/example/README.md)) |
 | `TODO.md` | Agreed work that is not done yet |
 | `CLAUDE.md` | How to change this repository, for people and coding agents |
@@ -159,6 +160,11 @@ flowchart TD
   case, before it writes anything (2.13).
 - A leading U+FEFF (byte order mark) is part of the name like any other
   character; readers must not drop it when they decode UTF-8.
+- A sealed name (2.11) is checked when it is decrypted: one that is not
+  valid UTF-8 or not a valid name by these rules is damage (`CORRUPT`). The
+  schema cannot see inside it, so this check is the only defence; without it
+  a crafted sealed name `../../x` would make a folder export write outside
+  its target.
 
 ### 2.3 Versions form a tree per file
 
@@ -210,7 +216,8 @@ only (positive numbers without leading zeros, like `1.2.2.5`) and are at most
 255 bytes long; the schema's CHECK constraint enforces both. Only deeply nested
 branches reach the length limit, after about 63 rounds of "go back one
 version, then write". A `write` or `revert` whose new string would be longer
-fails with `VERSION_TOO_LONG`.
+fails with `VERSION_TOO_LONG`; a merge instead takes a shorter free string
+(section 6, step 6).
 
 #### Pruning and the version trash
 
@@ -355,14 +362,16 @@ It prevents mistakes, not attacks.
   nodes and versions (`ID_TAKEN`). Integer keys would be smaller, but IDs must
   stay valid when files move between containers, are referenced from inside
   content, or are compared across copies of a container.
-- Times are `INTEGER` Unix milliseconds, UTC.
+- Times are `INTEGER` Unix milliseconds, UTC. A reader takes any 64-bit
+  value from a file and hands it on as a number; a time that a language's
+  date type cannot hold is not damage.
 
 | Column | Changes when |
 |---|---|
 | `created_at` | Never (stored explicitly: the time inside a UUIDv7 is not data) |
 | `updated_at` | The content changes, i.e. the head moves. For folders it stays `created_at` |
 | `changed_at` | Name, parent, role, flags or `deleted_at` change. Merging uses it to pick a winner |
-| `change_count` | Any change to the row, for cheap optimistic concurrency |
+| `change_count` | Any change to the row, for cheap optimistic concurrency. It wraps from the largest 64-bit integer to the smallest (two's complement), in SQL too, instead of failing |
 
 An operation that would change nothing (renaming to the current name, setting
 a flag to its value, moving into the current folder) succeeds and changes
@@ -371,7 +380,7 @@ nothing: no timestamp and no `change_count` moves.
 ### 2.8 Container metadata and app properties
 
 `meta` belongs to the format and is read-only for apps; the libraries expose it
-as a typed object (`ContainerInfo` in Dart, `Info` in Go):
+as a typed object (`ContainerInfo` in Dart, `Info` in Go, Rust and Kotlin):
 
 | Key | Example | Meaning |
 |---|---|---|
@@ -413,8 +422,11 @@ images and never renders or decodes them.
 - `get_preview(node, min_px)` returns the smallest preview at least `min_px`
   large, else the largest; `list_previews(node)` returns them all.
 - Previews are not versioned and not part of the tree's state: a node in the
-  trash or a read-only file can get new ones, and they change neither
-  `changed_at` nor `change_count`. They go with their node when it is purged.
+  trash or a read-only file can get new ones, and setting or removing them
+  changes neither `changed_at` nor `change_count`. They go with their node
+  when it is purged. The one exception is `seal` (2.11): it counts a change
+  for every node it changes, also for a node whose only sealed item is its
+  previews (the conformance tests require that).
 - If a node's content is sealed, its previews MUST be sealed too (2.11).
 
 OS integrations (Quick Look, Windows thumbnail handlers, Linux thumbnailers)
@@ -454,6 +466,16 @@ integers; IDs are UUIDs in lowercase text form, hashes lowercase hex.
   whose files changed since; or **invalid**, for a wrong signature or a
   payload that no longer matches. The library verifies; whether a key is
   trusted is the app's decision. `list_signatures` lists them.
+- **Ed25519 verification is strict**, as libsodium's
+  `crypto_sign_verify_detached`. A signature is valid only if all of these
+  hold: the scalar S is below the group order L; the public key A is a
+  canonical encoding (y < p), decodes to a point, and that point is not of
+  small order; R is not the encoding of a point of small order (canonical or
+  not); and the cofactorless equation [S]B = R + [k]A holds, with R compared
+  byte for byte with the encoding of the computed point. Lax and cofactored
+  verifiers accept signatures that these rules reject, so the same container
+  would verify differently in different implementations. The list
+  `ed25519_verify` in `conformance/crypto.json` holds the edge cases.
 - **Signed versions are never pruned.** Deleting one on purpose
   (`empty_trash`, `purge`) removes its signatures.
 
@@ -544,7 +566,12 @@ Operations:
   1 KiB) says what it is, e.g. "recovery key".
 - `unlock(password)` or `unlock(key)` finds the data key; `lock()` forgets
   it. Whether a connection is unlocked is not stored: opening a container
-  leaves it locked.
+  leaves it locked. A password tries the `argon2id` wrappings in ID order:
+  the first whose `kdf_params` are damaged (R10) gives `CORRUPT`, even if a
+  later wrapping would open with the password. `kdf_params` is JSON (RFC
+  8259): members other than the four above are ignored, whatever they hold
+  (also escapes of lone surrogates such as `\uD800` or bytes that are not
+  UTF-8), while the four must have exactly the types and ranges R10 gives.
 - `remove_key(id)` removes one wrapping; the last one cannot be removed.
   Whoever had the data key keeps access to existing copies of the file, and
   to this one if they kept the data key.
@@ -588,10 +615,13 @@ Further rules:
   already before stays until `gc_blobs`. Plain content no version needs any
   more after sealing is deleted at once; `secure_delete` overwrites it, and `compact`
   gives the space back. A version that is signed while plain blocks it
-  (`SIGNED`). Changed nodes count a change; their times stay. `seal` and
+  (`SIGNED`). Changed nodes count a change, also a node of which only the
+  previews were sealed (2.9); their times stay. `seal` and
   `rekey` check content against its hash before they seal it again, so
   damaged or shortened content fails with `CORRUPT` instead of becoming
-  valid sealed content.
+  valid sealed content. `rekey` also checks that every sealed name, comment
+  and author decrypts to valid UTF-8 (and a name to a valid name, 2.2) before
+  it writes anything; otherwise it fails with `CORRUPT`.
 - The library never writes plain values of sealed fields to logs, temporary
   files or `cache_` tables.
 
@@ -629,22 +659,71 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   of `\ : * ? " < > |`, no dot or space at the end, no name Windows reserves
   (`CON`, `nul.txt`, …), and no two names in a folder that differ only in
   case.
+- **Case** is compared after the Unicode *simple* lowercase mapping of each
+  code point (UnicodeData.txt, field 13): no final-sigma rule and no mapping
+  to several code points, so U+0130 `İ` maps to U+0069 `i`. A language's
+  Unicode tables may lag behind the newest standard; that is accepted. The
+  simple mapping misses some pairs that a case-insensitive file system
+  treats as equal, such as `σ` and `ς`. That is safe: an export creates every
+  file and folder exclusively (it fails if one exists and never overwrites),
+  so such a pair makes the export fail instead of losing a file.
+- **What only a damaged file holds** fails an export with `CORRUPT` before
+  anything is written: a name that is not valid (2.2), and a node more than
+  255 levels below the root (2.1). An export never writes outside `path`,
+  even if a name slipped through.
+- **Times on export.** A file keeps its time to the millisecond where the file
+  system can hold it. An SQLite Archive holds whole seconds, rounded down
+  (also before 1970). A ZIP entry holds the MS-DOS time in UTC, which covers
+  1980 to 2107 (earlier times become its first moment, later ones its last),
+  and the extended timestamp field (0x5455) with the Unix seconds, rounded
+  down, of which it keeps the low 32 bits.
 - `import(path, format, into)` adds what the folder or archive holds to a
   folder of the container, in one transaction: all of it or nothing. Folders
   that exist are reused. Every file gets one version, with a media type the
   app chooses (by default `application/octet-stream`). Names follow 2.2, so an
   entry such as `../x` fails with `INVALID_NAME`; a file whose name is taken
-  fails with `NAME_TAKEN`. Symbolic links are skipped. With `sealed`, names
+  fails with `NAME_TAKEN`. An archive path is split at `/`. One leading `/`
+  is dropped, so `/a.txt` lands in `into` and `/` alone names `into` itself.
+  A trailing `/` marks a folder entry. An empty part in between, as in
+  `a//b`, fails with `INVALID_NAME`.
+  Symbolic links are skipped. With `sealed`, names
   and content are sealed.
 - ZIP files are read and written with stored or deflated entries and UTF-8
-  names; ZIP64 and encrypted entries are not supported. A name without the
-  UTF-8 flag is read as UTF-8 if it is valid, else as Latin-1. Only one
-  layout is accepted, so that every reader sees the same entries: the first
-  entry starts the file (no data in front, as in self-extracting archives),
-  the directory ends where the end record starts, and the end record's
-  comment reaches the end of the file. Archives are
-  untrusted (R8): an entry that inflates beyond its declared size fails, and
-  an import holds one chunk at a time in memory.
+  names; ZIP64 and encrypted entries are not supported. A writer sets the
+  UTF-8 flag (0x800) for every name that is not plain ASCII. A name longer
+  than 65,535 bytes, content of 4 GiB or more, 65,535 entries or more, or a
+  directory of 4 GiB or more fail an export to ZIP with the too-large-for-ZIP
+  error before anything is written. A name without the UTF-8 flag is read as
+  UTF-8 if it is valid, else as Latin-1. Only one layout is accepted, so that
+  every reader sees the same entries: the first entry starts the file (no
+  data in front, as in self-extracting archives), the directory ends where
+  the end record starts, and the end record's comment reaches the end of the
+  file. The data-descriptor flag (bit 3) is accepted when the directory's
+  sizes and CRC-32 are right. Archives are untrusted (R8): a damaged archive
+  is one whose entries overlap (from the local header to the end of the data,
+  also two entries that share one local header), whose CRC-32 is 0 for
+  content that is not empty, or whose content does not inflate to exactly
+  its declared size and CRC-32. No reader may fail in any other way on huge
+  declared sizes, and an import holds one chunk at a time in memory.
+- In an SQLite Archive or a folder, a name that is not valid UTF-8 fails
+  with `INVALID_NAME` at its entry, like any other invalid name; an `mtime`
+  outside ±8.64 × 10^12 seconds makes the archive damaged.
+- **Check order of an import.** First the archive is opened and its directory
+  read: a folder that does not exist or is not a folder; for a ZIP file the
+  end record and directory (ZIP64, encrypted entries, a name not UTF-8
+  despite its flag, an unsupported compression method); for an SQLite
+  Archive a file that is not one, no `sqlar` table, a `mode`, `mtime` or `sz`
+  of the wrong type (all damaged). Then the target: `NOT_FOUND`,
+  `NOT_A_FOLDER`. Then what the archive declares as a whole: sizes, ranges,
+  overlaps and a CRC-32 of 0 on content (damaged). Then the entries one by
+  one in archive order (the directory's order for ZIP, by name for an SQLite
+  Archive; in a folder each folder before what is inside it, a folder's
+  entries by the bytes of their names), each with the checks of
+  `create_folder` or `create_file` (3.3; a target in the trash fails here
+  with `IN_TRASH`) and then its content (a CRC-32 that does not match or bad
+  deflate data is damaged).
+  The import is one transaction: a failure at any point leaves the container
+  as it was.
 - `export_clean_copy(path, history)` writes a copy to share (R11): without
   the trash, soft-deleted versions, tombstones, unused content and container
   signatures, and, unless `history`, without every version but the current
@@ -652,20 +731,20 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   merge with (section 6). Deleted data is overwritten and the copy is vacuumed, so
   its free pages hold nothing. Sealed values stay sealed with the same keys.
 
-Exchange is outside the Lean model; both implementations test it with unit
+Exchange is outside the Lean model; every implementation tests it with unit
 tests.
 
 ## 3. Operations and errors
 
 ### 3.1 Operations
 
-✅ implemented in Dart and Go and covered by the conformance tests (or, where
+✅ implemented in Dart, Go, Rust and Kotlin and covered by the conformance tests (or, where
 the row says so, by unit tests); 📐 designed in this README, not implemented.
 
 | Area | Operation | Status |
 |---|---|---|
 | Container | `create`, `open` (with the checks of rules R8–R10), `close`, `info` | ✅ |
-| Container | `check` (integrity, foreign keys, unreachable nodes, orphaned blobs, damaged content), `repair`, `compact` (incremental vacuum); unit-tested, not in the conformance tests | ✅ |
+| Container | `check` (integrity, foreign keys, unreachable nodes, orphaned blobs, damaged content, missing optimisation indexes), `repair` (also creates those indexes), `compact` (incremental vacuum); unit-tested, not in the conformance tests | ✅ |
 | App properties | `set_property`, `remove_property`, `property`, `properties` | ✅ |
 | Reading the tree | `node`, `children`, `is_in_trash`, `node_at(path)`, `path_of` | ✅ |
 | Changing the tree | `create_folder`, `create_file`, `rename`, `move` | ✅ |
@@ -713,7 +792,7 @@ every language (messages may differ):
 | `INVALID_PREVIEW` | A size outside 16–4,096 pixels, or an image that is not PNG, JPEG or WebP | `set_preview`, `set_container_preview` |
 | `INVALID_MEDIA_TYPE` | Not a media type such as `text/plain; charset=utf-8` | `write` |
 | `INVALID_TEXT` | A comment over 64 KiB, an author, signer or key label over 1 KiB, or not valid Unicode | `write`, `revert`, `sign_*`, `add_*`, `rekey` |
-| `VERSION_TOO_LONG` | The new version string would exceed 255 bytes | `write`, `revert` |
+| `VERSION_TOO_LONG` | The new version string would exceed 255 bytes; `merge` never gives it (section 6, step 6) | `write`, `revert` |
 | `INVALID_PROPERTY` | A property key outside 1–255 bytes or a value over 64 KiB | `set_property` |
 | `NOT_A_CONTAINER` | Not an Amqhora container, or its schema was changed | `open` |
 | `NOT_ENCRYPTED` | Sealing, or unlocking, needs a password or key first | `create_*`, `write`, `seal`, `rekey`, `unlock` |
@@ -723,7 +802,7 @@ every language (messages may differ):
 | `INVALID_KEY` | A password outside 1–1,024 bytes, or a key that is not 32 bytes | `add_*`, `rekey` |
 | `OTHER_CONTAINER` | The copy to merge belongs to another container | `merge` |
 | `SIGNED` | A signed version cannot be sealed, or sealed again: its signature covers what is stored | `seal`, `rekey` |
-| `CORRUPT` | Damaged: `PRAGMA quick_check` fails (including a broken CHECK constraint), content does not match its hash, a sealed value does not open, or a password's `kdf_params` are out of range (R10) | `open`, `read`, `unlock`, `seal`, `rekey` |
+| `CORRUPT` | Damaged: `PRAGMA quick_check` fails (including a broken CHECK constraint), content does not match its hash, a sealed value does not open, a password's `kdf_params` are out of range (R10), or the root of a copy to merge is damaged (section 6, step 1) | `open`, `read`, `unlock`, `seal`, `rekey`, `merge` |
 | `UNSUPPORTED_VERSION` | Needs a newer library: a newer schema, compressed content, a CMS signature | `open`, `read`, `verify`, `seal`, `rekey` |
 
 Errors that are not about the format (a busy or full database, I/O, a
@@ -768,7 +847,8 @@ before `VERSION_TOO_LONG` in `write` and `revert`. For example:
 | `copy` | `NOT_FOUND`, `IS_ROOT`, `NOT_FOUND` (target), `NOT_A_FOLDER`, `ID_TAKEN`, `HARD_DELETED`, `INVALID_NAME`, `IN_TRASH` (node or target), `NOT_ENCRYPTED`, `LOCKED`, `NAME_TAKEN`, `NESTED_TOO_DEEP` |
 | `seal` | `NOT_FOUND`, `NOT_ENCRYPTED`, `LOCKED`, `SIGNED` |
 | `rekey` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_KEY`, `INVALID_TEXT`, `NOT_ENCRYPTED`, `LOCKED`, `SIGNED` |
-| `merge` | `OTHER_CONTAINER`, `WRONG_KEY`, `LOCKED` |
+| `merge` | `OTHER_CONTAINER`, `CORRUPT` (a damaged root), `WRONG_KEY`, `LOCKED` |
+| `import` | the archive's directory (damaged), `NOT_FOUND` (target), `NOT_A_FOLDER`, the archive as a whole (damaged), then per entry the checks of `create_folder` or `create_file` and its content (damaged); details in 2.13 |
 
 ## 4. Data model
 
@@ -912,24 +992,37 @@ would run inside the reading app. Readers MUST therefore:
   anything else.
 - **R9.** Compare the schema (`sqlite_schema`) with the canonical DDL of that
   version and refuse unknown triggers and views. Extension tables are allowed
-  (R12).
+  (R12). Two indexes only make queries faster, `nodes_parent` and
+  `nodes_head`; files written before they were added lack them. A schema that
+  differs from the canonical one only in that one or both of exactly these
+  two are missing is accepted. Any other difference is refused. `check`
+  reports a missing one (`missing_index`), and `repair` creates it.
 - **R10.** Open with `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF` and
   sensible `sqlite3_limit()` values, and run `PRAGMA quick_check`. Before
   deriving a key from a password, check its `kdf_params`: 8 KiB to 1 GiB of
   memory, 1 to 16 passes, one lane and a 16-byte salt; anything else is
   `CORRUPT`, so a file cannot make a reader spend unbounded memory or time.
+  Text in the file that is not valid UTF-8 is damage: in the schema or in
+  `meta` it makes `open` fail with `NOT_A_CONTAINER`; anywhere else the
+  operation that reads it fails with `CORRUPT`, and the dump shows it with
+  U+FFFD. The exceptions are values the format does not interpret, such as
+  `role` and node property values, which are copied byte for byte. A
+  leading U+FEFF is kept. No reader may recurse to a depth that the file
+  controls: walks up the tree or along version parents are bounded (by 255
+  levels and by the number of versions of the file).
 
-What `open` does in the libraries today (`SQLITE_DBCONFIG_DEFENSIVE` and
-`sqlite3_limit()` are still open, see `TODO.md`):
+What `open` does in the libraries today (the Rust crate applies
+`SQLITE_DBCONFIG_DEFENSIVE` and `sqlite3_limit()`; the Kotlin library only
+`sqlite3_limit()`; Dart and Go neither yet, see `TODO.md`):
 
 ```mermaid
 flowchart TD
-  start([open]) --> a{"application_id = AMQ1?<br/>a SQLite file at all?"}
+  start([open]) --> a{"application_id = AMQ1?<br/>a SQLite file at all (not a directory)?"}
   a -- no --> nac[NOT_A_CONTAINER]
   a -- yes --> b{"user_version"}
   b -- "newer than the library" --> unsup[UNSUPPORTED_VERSION]
   b -- "unknown" --> nac
-  b -- "1" --> c{"schema equals the canonical DDL?<br/>extras only x_… tables and their indexes"}
+  b -- "1" --> c{"schema equals the canonical DDL?<br/>extras only x_… tables and their indexes;<br/>nodes_parent, nodes_head may be missing"}
   c -- no --> nac
   c -- yes --> d{"PRAGMA quick_check<br/>(also checks CHECK constraints)"}
   d -- fails --> cor[CORRUPT]
@@ -970,6 +1063,8 @@ flowchart TD
 | `created_by`, signer, key label | 1 KiB (`INVALID_TEXT`) | a name and an address | |
 | Password | 1 to 1,024 UTF-8 bytes (`INVALID_KEY`) | | Argon2id cost is per byte; a pass phrase, not a document |
 | Argon2id cost in a file | 8 KiB to 1 GiB, 1 to 16 passes (`CORRUPT`, R10) | 64 MiB, 3 passes | A file must not exhaust a reader's memory |
+| Argon2id cost a library is told to use | the same range, checked when the container is created or opened (the language's invalid-argument error) | | A library must not write a file that other readers refuse |
+| `change_count` | none: it wraps from 2^63 − 1 to −2^63 (2.7) | | Never fails |
 | `media_type` | 255 bytes (`INVALID_MEDIA_TYPE`) | | |
 | App property | key 255 UTF-8 bytes, value 64 KiB (`INVALID_PROPERTY`) | short values | Metadata, not content |
 | Preview | 16 to 4,096 pixels, PNG, JPEG or WebP (`INVALID_PREVIEW`) | up to 100 KB each | Thumbnails, not content |
@@ -1007,9 +1102,12 @@ flowchart LR
   s9 --> R[("merged copy<br/>+ conflict report")]
 ```
 
-1. **Checks:** another container gives `OTHER_CONTAINER`; two different data
-   keys `WRONG_KEY`; keys in either copy, but neither unlocked, `LOCKED`.
-   Afterwards the merged copy is unlocked if either copy was.
+1. **Checks, in this order:** another container gives `OTHER_CONTAINER`. A
+   copy whose root is damaged gives `CORRUPT`: in either copy, the node with
+   the root's ID is missing, has a tombstone, is not of type `root`, or has a
+   parent. Two different data keys give `WRONG_KEY`. Keys in either copy, but
+   neither unlocked, give `LOCKED`. Afterwards the merged copy is unlocked if
+   either copy was.
 2. **Tombstones:** the union. **A hard delete is final**: nothing with a
    tombstone comes back, also if the other copy made it non-deletable later.
 3. **Nodes:** the union. For a node in both copies, the row with the later
@@ -1044,6 +1142,16 @@ flowchart LR
    whose string an earlier version of its file or a hard-deleted one uses, or
    that no longer descends from its parent's (2.3), gets a new one by the
    branch rule (`renumbered`). Signatures therefore do not cover version strings.
+   If the branch rule would give a string longer than 255 bytes, the version
+   takes the smallest unused string that has its parent's numbers with a
+   larger last one, like a child that increases the last number (`…1.100`
+   becomes `…1.102` when `…1.101` is taken). If even that is too long, it
+   takes the same kind of string at its parent's parent, then further up.
+   The first ancestor where one fits becomes its parent. If none fits, the
+   version loses its parent and takes the smallest unused number. Such a
+   version is reported as `too_long` instead of `renumbered`. Numbers can
+   have up to 255 digits, so implementations work on digit strings, not on
+   machine integers. A merge therefore never fails with `VERSION_TOO_LONG`.
 7. **Heads:** the head of the copy whose file row has the later `updated_at`
    (then the later version, then the larger ID). A head that is gone or in
    the trash gives way to the other copy's head, then to the latest version
@@ -1057,7 +1165,9 @@ flowchart LR
    version is gone goes with it; one whose payload no longer matches is
    removed (`unsigned`). Of two rows of one signature (possible only in a
    damaged copy), the one whose payload matches wins, else the larger by
-   payload, signature, public key, signer and time. Of two values of an app property, of the container
+   payload, signature, public key, signer and time. Of two rows of one key
+   wrapping (`encryption_keys`), the one with the larger label wins (no
+   label first). Of two values of an app property, of the container
    or of a node (`node_properties`, outside the model), the larger wins, in
    SQLite's order (`NULL`, numbers, text, `BLOB`; an integer before an equal
    real); a node's properties go
@@ -1081,6 +1191,7 @@ flowchart LR
 | A new file in a folder the other copy soft-deleted | It stays in the trash with its folder |
 | Hard-deleted in one copy, made non-deletable in the other | The hard delete wins |
 | Two versions with the same string | The later one is renumbered (`renumbered`) |
+| The new string would be longer than 255 bytes | The next free number at the parent's level, or an ancestor's, which becomes the parent (`too_long`) |
 | Both heads in the trash | The latest version not in the trash becomes the head; if there is none, the winning head is restored (`restored`) |
 | A signature that no longer matches its version | It is removed (`unsigned`) |
 
@@ -1135,14 +1246,18 @@ them at once.
 
 ```mermaid
 flowchart LR
-  schema["schema/amqhora-1.sql"] -- "make schema-sync" --> copies["README appendix<br/>impl/dart/lib/src/schema.dart<br/>impl/go/schema.sql"]
+  schema["schema/amqhora-1.sql"] -- "make schema-sync" --> copies["README appendix<br/>impl/dart/lib/src/schema.dart<br/>impl/go/schema.sql<br/>impl/rust/schema.sql<br/>impl/kotlin/…/schema.sql"]
   lean["spec/Amqhora/*.lean<br/>model + invariants"] --> proofs["Proofs.lean<br/>(lake build)"]
   lean --> gen["spec/Vectors.lean<br/>checks wellFormed after every step"]
   gen -- "make conformance" --> json["conformance/*.json"]
   json --> dart["Dart runner"]
   json --> go["Go runner"]
+  json --> rust["Rust runner"]
+  json --> kotlin["Kotlin runner"]
   copies --> dart
   copies --> go
+  copies --> rust
+  copies --> kotlin
 ```
 
 ### 8.2 What the Lean model covers
@@ -1196,7 +1311,7 @@ vectors) and byte layouts (defined here).
 
 ```mermaid
 flowchart LR
-  p["Proposal<br/>(README)"] --> l["Lean model<br/>+ proofs"] --> t["Generated tests"] --> i["Dart and Go pass"] --> r["Release"]
+  p["Proposal<br/>(README)"] --> l["Lean model<br/>+ proofs"] --> t["Generated tests"] --> i["Dart, Go, Rust and Kotlin pass"] --> r["Release"]
 ```
 
 The specification is versioned (`meta.format_version`, `PRAGMA user_version`);
@@ -1206,23 +1321,26 @@ The specification is versioned (`meta.format_version`, `PRAGMA user_version`);
 
 | Language | Notes |
 |---|---|
-| Dart | For Flutter on mobile and desktop and for the command line, not the web. Synchronous like `package:sqlite3`. Signatures and encryption use libsodium (Ed25519, XChaCha20-Poly1305, Argon2id) through `dart:ffi`, loaded on first use; HMAC and HKDF come from `package:crypto` |
+| Dart | For Flutter on mobile and desktop and for the command line, not the web. Synchronous like `package:sqlite3`. Signatures and encryption use libsodium (Ed25519, XChaCha20-Poly1305, Argon2id) through `dart:ffi`, loaded on first use. SHA-256, HMAC and HKDF use libsodium too when it loads, else `package:crypto`, so plain content needs no libsodium |
 | Go | The second independent implementation, which shows where the specification is vague. Uses `modernc.org/sqlite` (pure Go, no C compiler), the standard library's `crypto/ed25519`, `crypto/hkdf` and `crypto/hmac`, and `golang.org/x/crypto` for XChaCha20-Poly1305 and Argon2id |
-| Rust, Kotlin, TypeScript | After the specification is stable |
+| Rust | Uses `rusqlite` with SQLite bundled (compiled into the crate), the RustCrypto crates for Ed25519, XChaCha20-Poly1305, Argon2id, HKDF and HMAC, and `flate2` for ZIP files. Synchronous. The only implementation so far that opens files with `SQLITE_DBCONFIG_DEFENSIVE` and `sqlite3_limit()` (R10) |
+| Kotlin | A library for the JVM (built with JDK 21, runs on Java 17, so Android can use it). Uses `org.xerial:sqlite-jdbc` through plain JDBC with the SQLite it bundles, Bouncy Castle for Argon2id, Ed25519 signing, ChaCha20-Poly1305, HMAC and HKDF, plus hand-written HChaCha20 (for XChaCha20-Poly1305) and Ed25519 verification. Synchronous. Sets the `sqlite3_limit()` values of R10 but not `SQLITE_DBCONFIG_DEFENSIVE`, which sqlite-jdbc cannot set (see `TODO.md`) |
+| TypeScript | After the specification is stable (📐) |
 
-Work proceeds in vertical slices, each complete in Lean, tests and both
-implementations before the next.
+Work proceeds in vertical slices, each complete in Lean, tests and every
+implementation before the next.
 
-| Slice | Lean model | Proofs | Conformance tests | Dart | Go |
-|---|---|---|---|---|---|
-| Folder tree and app properties | ✅ | Partly | 219 cases, 8,427 steps | ✅ | ✅ |
-| Versions and content | ✅ | Partly | 217 cases, 8,374 steps | ✅ | ✅ |
-| Version trash, pruning, emptying the trash | ✅ | Partly | 212 cases, 8,188 steps | ✅ | ✅ |
-| Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 132 cases, 5,970 steps | ✅ | ✅ |
-| Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ |
-| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 109 cases, 4,201 steps | ✅ | ✅ |
-| Copies | ✅ | Partly | 105 cases, 4,330 steps | ✅ | ✅ |
-| Signatures (Ed25519) | ✅ | Partly | 106 cases, 4,090 steps | ✅ | ✅ |
+| Slice | Lean model | Proofs | Conformance tests | Dart | Go | Rust | Kotlin |
+|---|---|---|---|---|---|---|---|
+| Folder tree and app properties | ✅ | Partly | 220 cases, 8,693 steps | ✅ | ✅ | ✅ | ✅ |
+| Versions and content | ✅ | Partly | 217 cases, 8,374 steps | ✅ | ✅ | ✅ | ✅ |
+| Version trash, pruning, emptying the trash | ✅ | Partly | 214 cases, 8,240 steps | ✅ | ✅ | ✅ | ✅ |
+| Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 142 cases, 7,682 steps | ✅ | ✅ | ✅ | ✅ |
+| Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ | ✅ | ✅ |
+| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 109 cases, 4,201 steps | ✅ | ✅ | ✅ | ✅ |
+| Copies | ✅ | Partly | 105 cases, 4,330 steps | ✅ | ✅ | ✅ | ✅ |
+| Signatures (Ed25519) | ✅ | Partly | 106 cases, 4,090 steps | ✅ | ✅ | ✅ | ✅ |
+| Cryptographic vectors (`crypto.json`) | | | 3 Ed25519, 27 Ed25519 verification, 2 HMAC, 1 HKDF, 1 XChaCha20-Poly1305, 2 Argon2id | ✅ | ✅ | ✅ | ✅ |
 
 The web is not supported: a browser cannot edit a user's file in place, and
 the Dart library relies on `dart:io` and native libraries.
@@ -1353,7 +1471,10 @@ Chosen to make adoption as easy as possible:
 - **Specification, schema and conformance suite** (this README, `schema/`,
   `spec/`, `conformance/`): [CC0 1.0](LICENSE-CC0), as close to the public
   domain as the law allows, with a fallback licence where copyright cannot be
-  waived (e.g. in Germany).
+  waived (e.g. in Germany). The exception: 12 Ed25519 test cases in
+  `conformance/crypto.json` come from
+  [ed25519-speccheck](https://github.com/novifinancial/ed25519-speccheck) and
+  stay under [Apache-2.0](LICENSE-APACHE).
 - **Code** (`impl/` and all tooling): [MIT](LICENSE-MIT) or
   [Apache-2.0](LICENSE-APACHE), at your option. Apache-2.0 adds an explicit
   patent grant; MIT stays compatible with GPLv2 projects.
@@ -1422,6 +1543,10 @@ CREATE TABLE nodes (
 CREATE UNIQUE INDEX nodes_one_root    ON nodes(type) WHERE type = 'root';
 CREATE UNIQUE INDEX nodes_unique_name ON nodes(parent_id, coalesce(name_mac, name)) WHERE deleted_at IS NULL;
 CREATE INDEX        nodes_trash       ON nodes(deleted_at) WHERE deleted_at IS NOT NULL;
+-- Optimisation only: subtree walks and the foreign key checks on parent_id and head_version_id. A file may lack
+-- these two (written before they were added); readers accept that and `repair` adds them.
+CREATE INDEX        nodes_parent      ON nodes(parent_id);
+CREATE INDEX        nodes_head        ON nodes(head_version_id);
 
 -- The version tree of every file. Versions are immutable except for deleted_at.
 CREATE TABLE versions (

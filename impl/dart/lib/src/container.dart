@@ -3,15 +3,17 @@ import 'dart:io';
 import 'dart:math' show max, min;
 import 'dart:typed_data';
 
-import 'package:crypto/crypto.dart';
 import 'package:sqlite3/common.dart';
 import 'package:sqlite3/sqlite3.dart' show OpenMode, sqlite3;
 
+import 'chains.dart';
 import 'container_info.dart';
 import 'database_files.dart';
 import 'encryption.dart';
+import 'modified.dart';
 import 'sodium.dart';
 import 'errors.dart';
+import 'hashing.dart';
 import 'node.dart';
 import 'node_id.dart';
 import 'preview.dart';
@@ -186,6 +188,9 @@ final class AmqhoraContainer {
     int argon2MemoryKiB = defaultArgon2MemoryKiB,
     int argon2Passes = defaultArgon2Passes,
   }) {
+    // the reader limits of R10: a password must open in every reader
+    RangeError.checkValueInInterval(argon2MemoryKiB, 8, maxArgon2MemoryKiB, 'argon2MemoryKiB');
+    RangeError.checkValueInInterval(argon2Passes, 1, maxArgon2Passes, 'argon2Passes');
     _configure(db);
     final Map<String, String> meta;
     try {
@@ -206,6 +211,10 @@ final class AmqhoraContainer {
         for (final row in selectExact(db, 'SELECT ${exactColumn('key')}, ${exactColumn('value')} FROM meta'))
           '${row['key']}': '${row['value']}',
       };
+    } on FormatException catch (e) {
+      // text in the schema or in meta that is not UTF-8 (R10): like any
+      // other malformed meta value
+      _fail(AmqhoraErrorCode.notAContainer, 'Stored text is not valid UTF-8: ${e.message}');
     } on SqliteException catch (e) {
       // SQLITE_NOTADB: not a database at all. Anything else (busy, I/O) is not
       // about the file and passes through.
@@ -236,8 +245,9 @@ final class AmqhoraContainer {
   static final Map<String, (String, String)> _canonical = canonicalSchema(schemaSql);
 
   /// Rules R9 and R12 of the format (README section 5): every object of the canonical
-  /// schema is there and unchanged (comments and white space aside), and
-  /// every other object is an extension table `x_…` or an index on one.
+  /// schema is there and unchanged (comments and white space aside), but
+  /// the [optimisationIndexes] may be missing, and every other object is an
+  /// extension table `x_…` or an index on one.
   static void _checkSchema(CommonDatabase db) {
     final found = <String, (String, String)>{};
     // exact names: a leading U+FEFF must not make a name look canonical
@@ -261,6 +271,7 @@ final class AmqhoraContainer {
       }
     }
     for (final MapEntry(key: name, value: expected) in _canonical.entries) {
+      if (found[name] == null && optimisationIndexes.contains(name)) continue;
       if (found[name] != expected) _fail(AmqhoraErrorCode.notAContainer, 'Schema object $name is missing or changed');
     }
   }
@@ -281,9 +292,9 @@ final class AmqhoraContainer {
     final decimal = RegExp(r'^-?[0-9]+$');
     int number(String key) => decimal.hasMatch(required(key)) ? int.tryParse(meta[key]!) ?? broken(key) : broken(key);
     final chunkSize = number('chunk_size');
-    // DateTime covers ±8.64e15 ms
     final createdAt = number('created_at');
-    if (createdAt.abs() > 8640000000000000) broken('created_at');
+    // not abs(): that of the smallest integer is negative
+    if (createdAt > 8640000000000000 || createdAt < -8640000000000000) broken('created_at');
     if (chunkSize < 1 || chunkSize > maxChunkSize) broken('chunk_size');
     return ContainerInfo(
       containerId: NodeId.tryParse(required('container_id')) ?? broken('container_id'),
@@ -325,8 +336,10 @@ final class AmqhoraContainer {
     return 0;
   }
 
-  /// Closes the database if this container owns it.
+  /// Frees the statements the container keeps prepared, and closes the
+  /// database if this container owns it.
   void close() {
+    _clearStatements();
     if (_ownsDatabase) _db.close();
   }
 
@@ -336,12 +349,11 @@ final class AmqhoraContainer {
   /// The app's own container metadata, sorted by key. Changes to the map do
   /// not change the container; use [setProperty].
   Map<String, String> get properties => {
-    for (final row in selectExact(_db, '$_propertySelect ORDER BY key')) row['key'] as String: row['value'] as String,
+    for (final row in _exact('$_propertySelect ORDER BY key')) row['key'] as String: row['value'] as String,
   };
 
   /// The value of one app property, or `null`.
-  String? property(String key) =>
-      selectExact(_db, '$_propertySelect WHERE key = ?', [key]).firstOrNull?['value'] as String?;
+  String? property(String key) => _exact('$_propertySelect WHERE key = ?', [key]).firstOrNull?['value'] as String?;
 
   static final _propertySelect = 'SELECT ${exactColumn('key')}, ${exactColumn('value')} FROM container_properties';
 
@@ -356,14 +368,11 @@ final class AmqhoraContainer {
     if (valueLength == null || valueLength > maxPropertyValueBytes) {
       _fail(AmqhoraErrorCode.invalidProperty, 'Invalid value for property "$key"');
     }
-    _transaction(
-      () => _db.execute('INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)', [key, value]),
-    );
+    _transaction(() => _run('INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)', [key, value]));
   }
 
   /// Removes an app property; nothing happens if it does not exist.
-  void removeProperty(String key) =>
-      _transaction(() => _db.execute('DELETE FROM container_properties WHERE key = ?', [key]));
+  void removeProperty(String key) => _transaction(() => _run('DELETE FROM container_properties WHERE key = ?', [key]));
 
   // ---------------------------------------------------------------------------
   // Reading the tree
@@ -373,7 +382,7 @@ final class AmqhoraContainer {
 
   /// The node with this ID, also if it is in the trash, or `null`.
   AmqhoraNode? node(NodeId id) {
-    final row = selectExact(_db, '$_nodeSelect WHERE id = ?', [id.bytes]).firstOrNull;
+    final row = _exact('$_nodeSelect WHERE id = ?', [id.bytes]).firstOrNull;
     return row == null ? null : _nodeFromRow(row);
   }
 
@@ -383,11 +392,9 @@ final class AmqhoraContainer {
   List<AmqhoraNode> children(NodeId parent, {bool includeDeleted = false}) => _transaction(write: false, () {
     _existing(parent);
     final found = [
-      for (final row in selectExact(
-        _db,
-        '$_nodeSelect WHERE parent_id = ? ${includeDeleted ? '' : 'AND deleted_at IS NULL'}',
-        [parent.bytes],
-      ))
+      for (final row in _exact('$_nodeSelect WHERE parent_id = ? ${includeDeleted ? '' : 'AND deleted_at IS NULL'}', [
+        parent.bytes,
+      ]))
         _nodeFromRow(row),
     ];
     found.sort((a, b) {
@@ -414,8 +421,7 @@ final class AmqhoraContainer {
   AmqhoraNode? nodeAt(String path) => _transaction(write: false, () {
     var current = root;
     for (final name in path.split('/').where((part) => part.isNotEmpty)) {
-      final row = selectExact(
-        _db,
+      final row = _exact(
         '$_nodeSelect WHERE parent_id = ? AND deleted_at IS NULL '
         "AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?)",
         [current.id.bytes, name, _nameMac(name)],
@@ -474,7 +480,7 @@ final class AmqhoraContainer {
       if (_nameTaken(parent, name, _nameMac(name), id)) _fail(AmqhoraErrorCode.nameTaken, 'The name exists in $parent');
       if (_depth(parent) + 1 > maxDepth) _fail(AmqhoraErrorCode.nestedTooDeep, 'More than $maxDepth levels deep');
       final (value, mac) = _storedName(id, name, sealed);
-      _db.execute(
+      _run(
         'INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) '
         'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         [id.bytes, parent.bytes, kind.value, value, mac, now, now, now],
@@ -573,7 +579,7 @@ final class AmqhoraContainer {
       if (_subtreeHasNonDeletable(id)) {
         _fail(AmqhoraErrorCode.notDeletable, 'The node or something inside it is not deletable');
       }
-      _db.execute('DELETE FROM nodes WHERE id = ?', [id.bytes]);
+      _run('DELETE FROM nodes WHERE id = ?', [id.bytes]);
     });
   }
 
@@ -624,7 +630,7 @@ final class AmqhoraContainer {
   }) => _writeVersion(
     file,
     content.length,
-    () => sealed ? hmacSha256(_key!.content, content) : Uint8List.fromList(sha256.convert(content).bytes),
+    () => sealed ? hmacSha256(_key!.content, content) : sha256Of(content),
     () sync* {
       for (var offset = 0; offset < content.length; offset += info.chunkSize) {
         final end = offset + info.chunkSize < content.length ? offset + info.chunkSize : content.length;
@@ -716,7 +722,7 @@ final class AmqhoraContainer {
 
   /// One version, or `null`.
   AmqhoraVersion? version(VersionId id) {
-    final row = selectExact(_db, '$_versionSelect WHERE v.id = ?', [id.bytes]).firstOrNull;
+    final row = _exact('$_versionSelect WHERE v.id = ?', [id.bytes]).firstOrNull;
     return row == null ? null : _versionFromRow(row);
   }
 
@@ -726,9 +732,7 @@ final class AmqhoraContainer {
   List<AmqhoraVersion> versions(NodeId file) => _transaction(write: false, () {
     _file(file);
     return [
-      for (final row in selectExact(_db, '$_versionSelect WHERE v.node_id = ? ORDER BY v.created_at, v.id', [
-        file.bytes,
-      ]))
+      for (final row in _exact('$_versionSelect WHERE v.node_id = ? ORDER BY v.created_at, v.id', [file.bytes]))
         _versionFromRow(row),
     ];
   });
@@ -772,29 +776,24 @@ final class AmqhoraContainer {
   /// each sealed on its own if [sealed].
   void _storeBlob(Uint8List hash, int size, Iterable<Uint8List> chunks, bool sealed) {
     if (_flag('SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)', [hash])) return;
-    _db.execute('INSERT INTO blobs (hash, size, encryption) VALUES (?, ?, ?)', [
+    _run('INSERT INTO blobs (hash, size, encryption) VALUES (?, ?, ?)', [
       hash,
       size,
       sealed ? 'xchacha20poly1305' : null,
     ]);
-    final insert = _db.prepare('INSERT INTO blob_chunks (blob_hash, seq, size, data) VALUES (?, ?, ?, ?)');
-    try {
-      for (final (seq, chunk) in chunks.indexed) {
-        insert.execute([
-          hash,
-          seq,
-          chunk.length,
-          sealed ? _seal(sealContext('blob_chunks.data', [hash, be64(seq)]), chunk) : chunk,
-        ]);
-      }
-    } finally {
-      insert.close();
+    for (final (seq, chunk) in chunks.indexed) {
+      _run('INSERT INTO blob_chunks (blob_hash, seq, size, data) VALUES (?, ?, ?, ?)', [
+        hash,
+        seq,
+        chunk.length,
+        sealed ? _seal(sealContext('blob_chunks.data', [hash, be64(seq)]), chunk) : chunk,
+      ]);
     }
   }
 
   Uint8List _readBlob(AmqhoraVersion v) {
     final hash = _hexToBytes(v.hash);
-    final blob = _db.select('SELECT compression, encryption FROM blobs WHERE hash = ?', [hash]).first;
+    final blob = _select('SELECT compression, encryption FROM blobs WHERE hash = ?', [hash]).first;
     if (blob['compression'] != null) {
       _fail(AmqhoraErrorCode.unsupportedVersion, 'Compressed content needs a newer version of this library');
     }
@@ -810,7 +809,7 @@ final class AmqhoraContainer {
       out.add(data);
     }
     final bytes = out.takeBytes();
-    final sum = sealed ? _hex(hmacSha256(_key!.content, bytes)) : sha256.convert(bytes).toString();
+    final sum = sealed ? _hex(hmacSha256(_key!.content, bytes)) : _hex(sha256Of(bytes));
     if (bytes.length != v.size || sum != v.hash) {
       _fail(AmqhoraErrorCode.corrupt, 'Content ${v.hash} does not match its hash');
     }
@@ -820,13 +819,13 @@ final class AmqhoraContainer {
   /// The chunk list of the blob [hash]: sequence numbers and plain sizes, in
   /// order.
   List<(int, int)> _chunkIndex(Uint8List hash) => [
-    for (final row in _db.select('SELECT seq, size FROM blob_chunks WHERE blob_hash = ? ORDER BY seq', [hash]))
+    for (final row in _select('SELECT seq, size FROM blob_chunks WHERE blob_hash = ? ORDER BY seq', [hash]))
       (row['seq'] as int, row['size'] as int),
   ];
 
   /// One chunk as stored (sealed if the blob is); `null` if it is not there.
   Uint8List? _chunkData(Uint8List hash, int seq) =>
-      _db.select('SELECT data FROM blob_chunks WHERE blob_hash = ? AND seq = ?', [hash, seq]).firstOrNull?['data']
+      _select('SELECT data FROM blob_chunks WHERE blob_hash = ? AND seq = ?', [hash, seq]).firstOrNull?['data']
           as Uint8List?;
 
   /// The chunks of the blob [hash] as stored, in order, one query per chunk:
@@ -854,7 +853,7 @@ final class AmqhoraContainer {
       return sealed ? _seal(sealContext('versions.$column', [vid.bytes]), utf8.encode(value)) : value;
     }
 
-    _db.execute(
+    _run(
       'INSERT INTO versions (id, node_id, parent_id, version, blob_hash, media_type, comment, created_by, created_at) '
       'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
@@ -886,13 +885,11 @@ final class AmqhoraContainer {
   String _nextLabelOf(AmqhoraNode file) {
     final head = file.head;
     if (head == null) return '1';
-    final rows = _db.select('SELECT id, parent_id, version FROM versions WHERE node_id = ?', [file.id.bytes]);
+    final rows = _select('SELECT id, parent_id, version FROM versions WHERE node_id = ?', [file.id.bytes]);
     // strings of hard-deleted versions are never used again
     final used = {
       for (final row in rows) row['version'] as String,
-      for (final row in selectExact(_db, 'SELECT ${exactColumn('version')} FROM tombstones WHERE node_id = ?', [
-        file.id.bytes,
-      ]))
+      for (final row in _exact('SELECT ${exactColumn('version')} FROM tombstones WHERE node_id = ?', [file.id.bytes]))
         row['version'] as String,
     };
     final parent = rows.firstWhere((row) => _id(row['id']) == head)['version'] as String;
@@ -914,8 +911,8 @@ final class AmqhoraContainer {
     hash: _hex(row['blob_hash']),
     size: row['size'] as int? ?? _fail(AmqhoraErrorCode.corrupt, 'The content of version ${_id(row['id'])} is missing'),
     mediaType: row['media_type'] as String,
-    comment: _openText(sealContext('versions.comment', [row['id'] as Uint8List]), row['comment']),
-    createdBy: _openText(sealContext('versions.created_by', [row['id'] as Uint8List]), row['created_by']),
+    comment: _openNote(sealContext('versions.comment', [row['id'] as Uint8List]), row['comment']),
+    createdBy: _openNote(sealContext('versions.created_by', [row['id'] as Uint8List]), row['created_by']),
     createdAt: _time(row['created_at']),
     deletedAt: row['deleted_at'] == null ? null : _time(row['deleted_at']),
     isSealed: row['sealed'] == 1,
@@ -936,7 +933,7 @@ final class AmqhoraContainer {
       if (v.isDeleted) _fail(AmqhoraErrorCode.inTrash, 'Version $version is in the trash already');
       _checkWritable(n);
       if (n.head == version) _fail(AmqhoraErrorCode.isHead, 'Version $version is the current one');
-      _db.execute('UPDATE versions SET deleted_at = ? WHERE id = ?', [now, version.bytes]);
+      _run('UPDATE versions SET deleted_at = ? WHERE id = ?', [now, version.bytes]);
     });
   }
 
@@ -948,7 +945,7 @@ final class AmqhoraContainer {
       final v = _versionOf(n, version);
       if (!v.isDeleted) _fail(AmqhoraErrorCode.notInTrash, 'Version $version is not in the trash');
       _checkWritable(n);
-      _db.execute('UPDATE versions SET deleted_at = NULL WHERE id = ?', [version.bytes]);
+      _run('UPDATE versions SET deleted_at = NULL WHERE id = ?', [version.bytes]);
     });
   }
 
@@ -979,22 +976,20 @@ final class AmqhoraContainer {
   /// [gcBlobs].
   void emptyTrash() {
     _transaction(() {
-      for (final row in _db.select('SELECT id FROM nodes WHERE deleted_at IS NOT NULL')) {
+      for (final row in _select('SELECT id FROM nodes WHERE deleted_at IS NOT NULL')) {
         final id = _id(row['id']);
         // ON DELETE CASCADE removes the subtree; a node inside that was
         // deleted already is gone, which is fine
-        if (!_subtreeHasNonDeletable(id)) _db.execute('DELETE FROM nodes WHERE id = ?', [id.bytes]);
+        if (!_subtreeHasNonDeletable(id)) _run('DELETE FROM nodes WHERE id = ?', [id.bytes]);
       }
-      for (final row in _db.select(
+      for (final row in _select(
         'SELECT DISTINCT v.node_id FROM versions v JOIN nodes n ON n.id = v.node_id '
         'WHERE v.deleted_at IS NOT NULL AND n.is_writable = 1',
       )) {
         final file = _id(row['node_id']);
         if (isInTrash(file)) continue;
         _removeVersions(file, {
-          for (final v in _db.select('SELECT id FROM versions WHERE node_id = ? AND deleted_at IS NOT NULL', [
-            file.bytes,
-          ]))
+          for (final v in _select('SELECT id FROM versions WHERE node_id = ? AND deleted_at IS NOT NULL', [file.bytes]))
             _id(v['id']),
         });
       }
@@ -1004,12 +999,12 @@ final class AmqhoraContainer {
   /// Deletes the content no version uses any more, also no version in the
   /// trash.
   void gcBlobs() => _transaction(
-    () => _db.execute('DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)'),
+    () => _run('DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)'),
   );
 
   /// The parent and trash state of every version of [file].
   Map<VersionId, ({VersionId? parent, bool deleted})> _links(NodeId file) => {
-    for (final row in _db.select('SELECT id, parent_id, deleted_at FROM versions WHERE node_id = ?', [file.bytes]))
+    for (final row in _select('SELECT id, parent_id, deleted_at FROM versions WHERE node_id = ?', [file.bytes]))
       _id(row['id']): (
         parent: row['parent_id'] == null ? null : _id(row['parent_id']),
         deleted: row['deleted_at'] != null,
@@ -1024,35 +1019,8 @@ final class AmqhoraContainer {
     final keep = n.keepCopies;
     if (keep == null) return;
     final links = _links(file);
-    // the next version above p that is not in the trash
-    VersionId? liveAbove(VersionId? p) {
-      for (var fuel = links.length; p != null && fuel > 0; fuel--) {
-        final link = links[p];
-        if (link == null) return null;
-        if (!link.deleted) return p;
-        p = link.parent;
-      }
-      return null;
-    }
-
-    // a version is a tip unless it is the next live version above a live one
-    final notTips = {
-      for (final link in links.values)
-        if (!link.deleted) ?liveAbove(link.parent),
-    };
-    final kept = <VersionId>{};
-    for (final MapEntry(key: id, value: link) in links.entries) {
-      if (link.deleted || (notTips.contains(id) && n.head != id)) continue;
-      kept.add(id);
-      var p = link.parent;
-      for (var i = 0; i < keep; i++) {
-        final above = liveAbove(p);
-        if (above == null) break;
-        kept.add(above);
-        p = links[above]!.parent;
-      }
-    }
-    for (final row in _db.select(
+    final kept = keptVersions(links, keep, n.head);
+    for (final row in _select(
       'SELECT DISTINCT s.version_id FROM signatures s JOIN versions v ON v.id = s.version_id WHERE v.node_id = ?',
       [file.bytes],
     )) {
@@ -1070,20 +1038,15 @@ final class AmqhoraContainer {
   void _removeVersions(NodeId file, Set<VersionId> gone) {
     if (gone.isEmpty) return;
     final links = _links(file);
-    for (final MapEntry(key: id, value: link) in links.entries) {
-      if (gone.contains(id) || link.parent == null || !gone.contains(link.parent)) continue;
-      var p = link.parent;
-      for (var fuel = links.length; p != null && gone.contains(p) && fuel > 0; fuel--) {
-        p = links[p]!.parent;
-      }
-      _db.execute('UPDATE versions SET parent_id = ? WHERE id = ?', [p?.bytes, id.bytes]);
+    for (final MapEntry(key: id, value: p) in newParents(links, gone).entries) {
+      _run('UPDATE versions SET parent_id = ? WHERE id = ?', [p?.bytes, id.bytes]);
     }
     // detach first: a removed version may be the parent of another
     for (final id in gone) {
-      _db.execute('UPDATE versions SET parent_id = NULL WHERE id = ?', [id.bytes]);
+      _run('UPDATE versions SET parent_id = NULL WHERE id = ?', [id.bytes]);
     }
     for (final id in gone) {
-      _db.execute('DELETE FROM versions WHERE id = ?', [id.bytes]);
+      _run('DELETE FROM versions WHERE id = ?', [id.bytes]);
     }
   }
 
@@ -1141,7 +1104,7 @@ final class AmqhoraContainer {
             _sameBytes(_previewImage(theirs[i]), _previewImage(ours[i]));
       }
       if (same) return;
-      _db.execute('DELETE FROM previews WHERE node_id = ?', [NodeId.root.bytes]);
+      _run('DELETE FROM previews WHERE node_id = ?', [NodeId.root.bytes]);
       for (final p in theirs) {
         _insertPreview(NodeId.root, p.maxPx, p.mediaType, _previewImage(p), p.isSealed, now);
       }
@@ -1179,12 +1142,12 @@ final class AmqhoraContainer {
   /// Removes every preview of [node].
   void removePreviews(NodeId node) => _transaction(() {
     _existing(node);
-    _db.execute('DELETE FROM previews WHERE node_id = ?', [node.bytes]);
+    _run('DELETE FROM previews WHERE node_id = ?', [node.bytes]);
   });
 
   /// A node's previews as stored: sealed images sealed.
   List<AmqhoraPreview> _previewRows(NodeId node) => [
-    for (final row in _db.select('SELECT * FROM previews WHERE node_id = ? ORDER BY max_px', [node.bytes]))
+    for (final row in _select('SELECT * FROM previews WHERE node_id = ? ORDER BY max_px', [node.bytes]))
       AmqhoraPreview(
         node: node,
         maxPx: row['max_px'] as int,
@@ -1200,7 +1163,7 @@ final class AmqhoraContainer {
       p.isSealed ? _open(sealContext('previews.data', [p.node.bytes, be32(p.maxPx)]), p.image) : p.image;
 
   void _insertPreview(NodeId node, int maxPx, String mediaType, Uint8List image, bool sealed, int now) {
-    _db.execute(
+    _run(
       'INSERT OR REPLACE INTO previews (node_id, max_px, media_type, encryption, data, created_at) '
       'VALUES (?, ?, ?, ?, ?, ?)',
       [
@@ -1218,7 +1181,7 @@ final class AmqhoraContainer {
   void _sealPreviews(NodeId node) {
     for (final p in _previewRows(node)) {
       if (p.isSealed) continue;
-      _db.execute("UPDATE previews SET data = ?, encryption = 'xchacha20poly1305' WHERE node_id = ? AND max_px = ?", [
+      _run("UPDATE previews SET data = ?, encryption = 'xchacha20poly1305' WHERE node_id = ? AND max_px = ?", [
         _seal(sealContext('previews.data', [node.bytes, be32(p.maxPx)]), p.image),
         node.bytes,
         p.maxPx,
@@ -1234,19 +1197,17 @@ final class AmqhoraContainer {
   Map<String, Object?> dump() => _transaction(write: false, () {
     String? hexId(Object? bytes) => bytes == null ? null : _id(bytes).hex;
     final chunks = <String, List<int>>{};
-    for (final row in _db.select('SELECT blob_hash, size FROM blob_chunks ORDER BY blob_hash, seq')) {
+    for (final row in _select('SELECT blob_hash, size FROM blob_chunks ORDER BY blob_hash, seq')) {
       (chunks[_hex(row['blob_hash'])] ??= []).add(row['size'] as int);
     }
     return {
       'nodes': [
-        for (final row in selectExact(_db, '$_nodeSelect ORDER BY id'))
+        for (final row in _exact('$_nodeSelect ORDER BY id'))
           {
             'id': hexId(row['id']),
             'parent': hexId(row['parent_id']),
             'type': row['type'],
-            'name': row['name'] is String
-                ? row['name']
-                : _openText(sealContext('nodes.name', [row['id'] as Uint8List]), row['name']),
+            'name': row['name'] is String ? row['name'] : _openName(row['id'] as Uint8List, row['name']),
             'name_sealed': row['name'] is Uint8List,
             'name_mac': row['name_mac'] == null ? null : _hex(row['name_mac']),
             'head': hexId(row['head_version_id']),
@@ -1261,7 +1222,7 @@ final class AmqhoraContainer {
           },
       ],
       'versions': [
-        for (final v in [for (final row in selectExact(_db, '$_versionSelect ORDER BY v.id')) _versionFromRow(row)])
+        for (final v in [for (final row in _exact('$_versionSelect ORDER BY v.id')) _versionFromRow(row)])
           {
             'id': v.id.hex,
             'node': v.file.hex,
@@ -1271,13 +1232,13 @@ final class AmqhoraContainer {
             'media_type': v.mediaType,
             'comment': v.comment,
             'created_by': v.createdBy,
-            'created_at': v.createdAt.millisecondsSinceEpoch,
-            'deleted_at': v.deletedAt?.millisecondsSinceEpoch,
+            'created_at': v.createdAt,
+            'deleted_at': v.deletedAt,
             'sealed': v.isSealed,
           },
       ],
       'blobs': [
-        for (final row in _db.select('SELECT hash, size, encryption FROM blobs ORDER BY hash'))
+        for (final row in _select('SELECT hash, size, encryption FROM blobs ORDER BY hash'))
           {
             'hash': _hex(row['hash']),
             'size': row['size'],
@@ -1286,14 +1247,19 @@ final class AmqhoraContainer {
           },
       ],
       'tombstones': [
-        for (final row in selectExact(
-          _db,
+        for (final row in _exact(
           'SELECT id, ${exactColumn('kind')}, node_id, ${exactColumn('version')} FROM tombstones ORDER BY id',
         ))
-          {'id': hexId(row['id']), 'kind': row['kind'], 'node': hexId(row['node_id']), 'version': row['version']},
+          {
+            'id': hexId(row['id']),
+            'kind': row['kind'],
+            // as stored: a damaged file may hold a node ID of another length
+            'node': row['node_id'] is Uint8List ? _hex(row['node_id']) : row['node_id'],
+            'version': row['version'],
+          },
       ],
       'properties': [
-        for (final row in selectExact(_db, '$_propertySelect ORDER BY key')) {'key': row['key'], 'value': row['value']},
+        for (final row in _exact('$_propertySelect ORDER BY key')) {'key': row['key'], 'value': row['value']},
       ],
       'signatures': [
         for (final g in _signatures('ORDER BY id'))
@@ -1302,36 +1268,30 @@ final class AmqhoraContainer {
             'scope': g.version == null ? 'container' : 'version',
             'version': g.version?.hex,
             'scheme': g.scheme,
-            'signer': g.signer,
+            'signer': (g.signer?.isEmpty ?? true) ? null : g.signer, // an empty signer is none, as in the model
             'public_key': g.publicKey == null ? null : _hex(g.publicKey),
-            'payload': decodeUtf8(g.payload),
-            'created_at': g.createdAt.millisecondsSinceEpoch,
+            'payload': decodeUtf8(g.payload, allowMalformed: true),
+            'created_at': g.createdAt,
           },
       ],
       'previews': [
         for (final p in [
-          for (final row in _db.select('SELECT DISTINCT node_id FROM previews ORDER BY node_id'))
+          for (final row in _select('SELECT DISTINCT node_id FROM previews ORDER BY node_id'))
             ..._previewRows(_id(row['node_id'])),
         ])
           {
             'node': p.node.hex,
             'max_px': p.maxPx,
             'media_type': p.mediaType,
-            'hash': p.isSealed && _key == null ? null : sha256.convert(_previewImage(p)).toString(),
+            'hash': p.isSealed && _key == null ? null : _hex(sha256Of(_previewImage(p))),
             'size': p.image.length - (p.isSealed ? sealedOverhead : 0),
-            'created_at': p.createdAt.millisecondsSinceEpoch,
+            'created_at': p.createdAt,
             'sealed': p.isSealed,
           },
       ],
       'keys': [
         for (final k in keys())
-          {
-            'id': k.id.hex,
-            'key_id': k.keyId.hex,
-            'kdf': k.kdf,
-            'label': k.label,
-            'created_at': k.createdAt.millisecondsSinceEpoch,
-          },
+          {'id': k.id.hex, 'key_id': k.keyId.hex, 'kdf': k.kdf, 'label': k.label, 'created_at': k.createdAt},
       ],
       'unlocked': _key != null,
     };
@@ -1378,7 +1338,10 @@ final class AmqhoraContainer {
     final found = _signatures('WHERE id = ?', [id.bytes]);
     if (found.isEmpty) _fail(AmqhoraErrorCode.notFound, 'No signature $id');
     final g = found.single;
-    final signed = g.version == null ? null : version(g.version!);
+    // a signature of a version that is gone, which only a damaged file holds
+    final signed = g.version == null
+        ? null
+        : version(g.version!) ?? _fail(AmqhoraErrorCode.notFound, 'No version ${g.version}');
     if (signed != null && signed.isSealed && signed.hasText) _requireKey();
     if (g.scheme != 'ed25519') {
       _fail(AmqhoraErrorCode.unsupportedVersion, '${g.scheme} signatures need a newer version of this library');
@@ -1387,11 +1350,9 @@ final class AmqhoraContainer {
     // the exact bytes: decoding could hide a difference
     bool matches(String payload) => _sameBytes(utf8.encode(payload), g.payload);
     if (g.version == null) {
-      return matches(_containerPayload(g.createdAt.millisecondsSinceEpoch))
-          ? SignatureStatus.valid
-          : SignatureStatus.changed;
+      return matches(_containerPayload(g.createdAt)) ? SignatureStatus.valid : SignatureStatus.changed;
     }
-    return signed != null && matches(versionPayload(signed, contentKey: _key?.content))
+    return matches(versionPayload(signed!, contentKey: _key?.content))
         ? SignatureStatus.valid
         : SignatureStatus.invalid;
   });
@@ -1424,7 +1385,7 @@ final class AmqhoraContainer {
     int now,
   ) {
     final bytes = Uint8List.fromList(utf8.encode(payload));
-    _db.execute(
+    _run(
       'INSERT INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, created_at) '
       "VALUES (?, ?, ?, 'ed25519', ?, ?, ?, ?, ?)",
       [
@@ -1441,8 +1402,7 @@ final class AmqhoraContainer {
   }
 
   List<AmqhoraSignature> _signatures(String where, [List<Object?> args = const []]) => [
-    for (final row in selectExact(
-      _db,
+    for (final row in _exact(
       'SELECT id, version_id, scheme, ${exactColumn('signer')}, public_key, payload, signature, created_at '
       'FROM signatures $where',
       args,
@@ -1455,7 +1415,7 @@ final class AmqhoraContainer {
         publicKey: row['public_key'] as Uint8List?,
         payload: row['payload'] as Uint8List,
         signature: row['signature'] as Uint8List,
-        createdAt: DateTime.fromMillisecondsSinceEpoch(row['created_at'] as int, isUtc: true),
+        createdAt: row['created_at'] as int,
       ),
   ];
 
@@ -1463,7 +1423,7 @@ final class AmqhoraContainer {
   /// outside the trash that has content, by node ID.
   String _containerPayload(int now) {
     final files = <Object>[];
-    for (final row in _db.select(
+    for (final row in _select(
       'SELECT n.id, n.head_version_id, v.blob_hash FROM nodes n JOIN versions v ON v.id = n.head_version_id '
       "WHERE n.type = 'file' ORDER BY n.id",
     )) {
@@ -1568,7 +1528,7 @@ final class AmqhoraContainer {
       sealContext('encryption_keys.wrapped_key', [wid.bytes]),
       key.key,
     );
-    _db.execute(
+    _run(
       'INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) '
       'VALUES (?, ?, ?, ?, ?, ?, ?)',
       [wid.bytes, key.id, kdf, params, wrapped, label == '' ? null : label, now],
@@ -1584,7 +1544,11 @@ final class AmqhoraContainer {
 
   void _unlock(Uint8List secret, String kdf) {
     final found = _transaction(write: false, () {
-      final rows = _db.select('SELECT id, key_id, kdf, kdf_params, wrapped_key FROM encryption_keys ORDER BY id');
+      // kdf_params as bytes: all of it must be UTF-8 (D1), also an ignored
+      // member
+      final rows = _select(
+        'SELECT id, key_id, kdf, CAST(kdf_params AS BLOB) AS kdf_params, wrapped_key FROM encryption_keys ORDER BY id',
+      );
       if (rows.isEmpty) _fail(AmqhoraErrorCode.notEncrypted, 'The container has no key');
       final cipher = _sodium;
       for (final row in rows) {
@@ -1618,9 +1582,9 @@ final class AmqhoraContainer {
   }
 
   /// Checks the Argon2id parameters from a file, which is untrusted: rule R10.
-  static (Uint8List, int, int) _argon2Params(Object? text) {
+  static (Uint8List, int, int) _argon2Params(Object? bytes) {
     try {
-      final p = jsonDecode(text as String) as Map<String, Object?>;
+      final p = jsonDecode(utf8.decode(bytes as Uint8List)) as Map<String, Object?>;
       final salt = _hexToBytes(p['salt'] as String);
       final memory = p['memory_kib'] as int, passes = p['passes'] as int;
       if (salt.length == saltSize &&
@@ -1655,13 +1619,12 @@ final class AmqhoraContainer {
     if (_int('SELECT count(*) FROM encryption_keys', []) == 1) {
       _fail(AmqhoraErrorCode.lastKey, 'The last password or key cannot be removed');
     }
-    _db.execute('DELETE FROM encryption_keys WHERE id = ?', [id.bytes]);
+    _run('DELETE FROM encryption_keys WHERE id = ?', [id.bytes]);
   });
 
   /// The passwords and keys that unlock the container, by ID.
   List<AmqhoraKeyInfo> keys() => [
-    for (final row in selectExact(
-      _db,
+    for (final row in _exact(
       'SELECT id, key_id, kdf, ${exactColumn('label')}, created_at FROM encryption_keys ORDER BY id',
     ))
       AmqhoraKeyInfo(
@@ -1707,6 +1670,24 @@ final class AmqhoraContainer {
     }
   }
 
+  /// A comment or author: like [_openText], but empty text, sealed or not,
+  /// counts as none (README 2.3).
+  String? _openNote(Uint8List context, Object? value) {
+    final text = _openText(context, value);
+    return text == null || text.isEmpty ? null : text;
+  }
+
+  /// A node's name as stored (text, or sealed in node [id]); `null` if it is
+  /// sealed and the container locked. A sealed name that does not decrypt to
+  /// a valid name (README 2.2) is damage: the schema cannot check it.
+  String? _openName(Uint8List id, Object? value) {
+    final name = _openText(sealContext('nodes.name', [id]), value);
+    if (value is Uint8List && name != null && !isValidName(name)) {
+      _fail(AmqhoraErrorCode.corrupt, 'A sealed name is not a valid name');
+    }
+    return name;
+  }
+
   /// The MAC of a name; `null` while locked.
   Uint8List? _nameMac(String name) => _key == null ? null : hmacSha256(_key!.name, utf8.encode(name));
 
@@ -1739,8 +1720,23 @@ final class AmqhoraContainer {
 
   /// Runs [body] in a transaction: `BEGIN IMMEDIATE` for changes, a deferred
   /// one for reads, or a savepoint inside a transaction the caller opened.
-  T _transaction<T>(T Function() body, {bool write = true}) =>
-      _inTransaction(_db, write ? 'BEGIN IMMEDIATE' : 'BEGIN DEFERRED', body);
+  T _transaction<T>(T Function() body, {bool write = true}) {
+    final nested = !_db.autocommit;
+    _run(nested ? 'SAVEPOINT amqhora' : (write ? 'BEGIN IMMEDIATE' : 'BEGIN DEFERRED'));
+    try {
+      final result = body();
+      _run(nested ? 'RELEASE amqhora' : 'COMMIT');
+      return result;
+    } catch (_) {
+      if (nested && !_db.autocommit) {
+        _run('ROLLBACK TO amqhora');
+        _run('RELEASE amqhora');
+      } else if (!nested && !_db.autocommit) {
+        _run('ROLLBACK');
+      }
+      rethrow;
+    }
+  }
 
   static T _inTransaction<T>(CommonDatabase db, String begin, T Function() body) {
     final nested = !db.autocommit;
@@ -1763,13 +1759,76 @@ final class AmqhoraContainer {
   /// Changes columns of one node and counts the change.
   void _modify(NodeId id, Map<String, Object?> columns) {
     final assignments = columns.keys.map((c) => '$c = ?').join(', ');
-    _db.execute('UPDATE nodes SET $assignments, change_count = change_count + 1 WHERE id = ?', [
-      ...columns.values,
-      id.bytes,
-    ]);
+    _run('UPDATE nodes SET $assignments, change_count = $_nextChangeCount WHERE id = ?', [...columns.values, id.bytes]);
   }
 
-  bool _flag(String sql, List<Object?> parameters) => _db.select(sql, parameters).first.values.first == 1;
+  /// The rows of [sql]. Stored text that is not valid UTF-8 is damage:
+  /// `CORRUPT` where it is read.
+  ResultSet _select(String sql, [List<Object?> parameters = const []]) => _utf8OrCorrupt(() => _query(sql, parameters));
+
+  /// [selectExact] on this container, with the rule of [_select].
+  List<Map<String, Object?>> _exact(String sql, [List<Object?> parameters = const []]) =>
+      _utf8OrCorrupt(() => exactRows(_query(sql, parameters)));
+
+  /// Prepared statements by their SQL, so that each is compiled once (one
+  /// statement each). Every use runs a statement to its end or resets it, so
+  /// none stays active: none holds a read lock, keeps a transaction open or
+  /// stops a `VACUUM`. SQLite compiles a statement again by itself when the
+  /// schema changes; [_clearStatements] frees them all.
+  final _statements = <String, CommonPreparedStatement>{};
+
+  /// At most this many statements are kept; SQL built at run time (staging
+  /// tables, column lists) would otherwise collect without end.
+  static const _maxStatements = 256;
+
+  CommonPreparedStatement _statement(String sql) {
+    final cached = _statements[sql];
+    if (cached != null) return cached;
+    if (_statements.length >= _maxStatements) _clearStatements();
+    return _statements[sql] = _db.prepare(sql, persistent: true, checkNoTail: true);
+  }
+
+  /// Resets [statement] and drops the copies SQLite keeps of the text and
+  /// blobs bound to it: a cached statement must hold neither memory nor
+  /// what it was given (a chunk of content, a name) until its next use.
+  void _release(CommonPreparedStatement statement, List<Object?> parameters) {
+    statement.reset();
+    for (var i = 0; i < parameters.length; i++) {
+      final p = parameters[i];
+      if (p is List<int> || p is String) statement.raw.bindNull(i + 1);
+    }
+  }
+
+  /// The rows of [sql], with a cached statement.
+  ResultSet _query(String sql, List<Object?> parameters) {
+    final statement = _statement(sql);
+    try {
+      return statement.select(parameters);
+    } finally {
+      _release(statement, parameters);
+    }
+  }
+
+  /// Runs one statement of [sql], with a cached statement.
+  void _run(String sql, [List<Object?> parameters = const []]) {
+    final statement = _statement(sql);
+    try {
+      statement.execute(parameters);
+    } finally {
+      _release(statement, parameters);
+    }
+  }
+
+  /// Frees every cached statement: before the connection closes, and after
+  /// the schema changed.
+  void _clearStatements() {
+    for (final statement in _statements.values) {
+      statement.close();
+    }
+    _statements.clear();
+  }
+
+  bool _flag(String sql, List<Object?> parameters) => _select(sql, parameters).first.values.first == 1;
 
   /// Whether a node in [parent] that is not soft-deleted, other than
   /// [except], has the [plain] name or, sealed, the [mac]. Either may be
@@ -1816,7 +1875,7 @@ final class AmqhoraContainer {
     [of.bytes, id.bytes],
   );
 
-  int _int(String sql, List<Object?> parameters) => _db.select(sql, parameters).first.values.first as int;
+  int _int(String sql, List<Object?> parameters) => _select(sql, parameters).first.values.first as int;
 
   /// How many ancestors [id] has; stops counting past [maxDepth].
   int _depth(NodeId id) => _int(
@@ -1830,33 +1889,24 @@ final class AmqhoraContainer {
 
   /// How many levels the subtree of [id] reaches below it; stops counting
   /// past [maxDepth].
-  int _height(NodeId id) => _int(
-    'WITH RECURSIVE down(id, depth) AS ('
-    '  SELECT ?, 0'
-    '  UNION ALL SELECT n.id, down.depth + 1 FROM nodes n JOIN down ON n.parent_id = down.id'
-    '  WHERE down.depth <= $maxDepth'
-    ') SELECT max(depth) FROM down',
-    [id.bytes],
-  );
+  int _height(NodeId id) => _int(_heightSql, [id.bytes]);
 
-  bool _subtreeHasNonDeletable(NodeId id) => _flag(
-    'WITH RECURSIVE down(id) AS ('
-    '  SELECT ?'
-    '  UNION SELECT n.id FROM nodes n JOIN down ON n.parent_id = down.id'
-    ') SELECT EXISTS (SELECT 1 FROM down JOIN nodes n ON n.id = down.id WHERE n.is_deletable = 0)',
-    [id.bytes],
-  );
+  bool _subtreeHasNonDeletable(NodeId id) => _flag(_nonDeletableSql, [id.bytes]);
 
-  /// Every column of `nodes`, text exact (read with [selectExact]).
+  /// Every column of `nodes`, text exact (read with [selectExact]). `role`
+  /// is the app's: its bytes as they are, `role_is_text` says whether it is
+  /// text; only merging copies it.
   static final _nodeSelect =
-      'SELECT id, parent_id, type, ${exactColumn('name')}, name_mac, ${exactColumn('role')}, head_version_id, '
+      'SELECT id, parent_id, type, ${exactColumn('name')}, name_mac, '
+      "CASE typeof(role) WHEN 'text' THEN CAST(role AS BLOB) ELSE role END AS role, typeof(role) = 'text' AS role_is_text, "
+      'head_version_id, '
       'keep_copies, is_writable, is_deletable, change_count, created_at, updated_at, changed_at, deleted_at FROM nodes';
 
   AmqhoraNode _nodeFromRow(Map<String, Object?> row) => AmqhoraNode(
     id: _id(row['id']),
     parent: row['parent_id'] == null ? null : _id(row['parent_id']),
     kind: NodeKind.fromValue(row['type'] as String),
-    name: _openText(sealContext('nodes.name', [row['id'] as Uint8List]), row['name']) ?? '',
+    name: _openName(row['id'] as Uint8List, row['name']) ?? '',
     isNameSealed: row['name'] is Uint8List,
     nameMac: row['name_mac'] as Uint8List?,
     head: row['head_version_id'] == null ? null : _id(row['head_version_id']),
@@ -1870,6 +1920,32 @@ final class AmqhoraContainer {
     deletedAt: row['deleted_at'] == null ? null : _time(row['deleted_at']),
   );
 }
+
+/// The recursive step of a walk down a subtree `down(id)`: the children
+/// of a node, found with the index `nodes_parent`.
+const _childrenStep = 'SELECT n.id FROM down JOIN nodes n ON n.parent_id = down.id';
+
+const _heightSql =
+    'WITH RECURSIVE down(id, depth) AS ('
+    '  SELECT ?, 0'
+    '  UNION ALL SELECT n.id, down.depth + 1 FROM down JOIN nodes n ON n.parent_id = down.id'
+    '  WHERE down.depth <= $maxDepth'
+    ') SELECT max(depth) FROM down';
+
+const _nonDeletableSql =
+    'WITH RECURSIVE down(id) AS ('
+    '  SELECT ?'
+    '  UNION $_childrenStep'
+    ') SELECT EXISTS (SELECT 1 FROM down CROSS JOIN nodes n ON n.id = down.id WHERE n.is_deletable = 0)';
+
+/// For tests only, not exported: the queries that walk down a subtree, to
+/// check their query plans.
+const subtreeWalksForTesting = [
+  _heightSql,
+  _nonDeletableSql,
+  _unreachableSql,
+  'WITH RECURSIVE down(id) AS (SELECT ? UNION $_childrenStep) SELECT id FROM down',
+];
 
 String _hex(Object? bytes) {
   final b = bytes as Uint8List;
@@ -1914,11 +1990,30 @@ String _incrementLabel(String label) {
 /// Compares two numbers written as digit strings without leading zeros.
 int _compareNumbers(String a, String b) => a.length != b.length ? a.length.compareTo(b.length) : a.compareTo(b);
 
+/// SQL for `change_count` one larger, wrapping from the largest 64-bit
+/// integer to the smallest (two's complement) instead of failing with
+/// SQLite's integer overflow.
+const _nextChangeCount =
+    'CASE WHEN change_count = 9223372036854775807 THEN -9223372036854775808 ELSE change_count + 1 END';
+
 Never _fail(AmqhoraErrorCode code, String message) => throw AmqhoraException(code, message);
 
-NodeId _id(Object? value) => NodeId.fromBytes(value as Uint8List);
+/// [read], with stored text that is not valid UTF-8 (a [FormatException] of
+/// the decoder) as `CORRUPT`.
+T _utf8OrCorrupt<T>(T Function() read) {
+  try {
+    return read();
+  } on FormatException catch (e) {
+    _fail(AmqhoraErrorCode.corrupt, 'Stored text is not valid UTF-8: ${e.message}');
+  }
+}
 
-DateTime _time(Object? ms) => DateTime.fromMillisecondsSinceEpoch(ms as int, isUtc: true);
+/// A stored ID; one that is not 16 bytes is damage (`CORRUPT`).
+NodeId _id(Object? value) => value is Uint8List && value.length == 16
+    ? NodeId.fromBytes(value)
+    : _fail(AmqhoraErrorCode.corrupt, 'A stored ID is not 16 bytes');
+
+int _time(Object? ms) => ms as int;
 
 /// Hex digits only (no sign, no space, an even count); a [FormatException]
 /// otherwise.

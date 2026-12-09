@@ -1,0 +1,467 @@
+package io.github.ulbrich.amqhora
+
+import org.sqlite.SQLiteConnection
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.nio.file.Files
+import java.nio.file.InvalidPathException
+import java.nio.file.LinkOption
+import java.nio.file.NotDirectoryException
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+import java.sql.SQLException
+import java.util.zip.Inflater
+
+// Import from a folder, a ZIP file or an SQLite Archive (README 2.13). Archives are untrusted.
+
+/** [Container.import]. */
+internal fun Container.importFrom(path: Path, format: Archive, into: Id, options: ImportOptions): Long {
+    val source: ImportSource =
+        translate {
+            when (format) {
+                Archive.FOLDER -> FolderSource.open(path)
+                Archive.ZIP -> ZipSource(ZipReader.open(path))
+                Archive.SQLAR -> SqlarSource.open(path)
+            }
+        }
+    source.use {
+        val items = source.items
+        // before the lock: the callback may call the container
+        val mediaTypes =
+            items.map { item ->
+                val name = decodeUtf8OrNull(item.path)
+                when {
+                    item.size == null -> ""
+                    // a name that is not UTF-8 fails at its entry, before the media type counts
+                    name == null -> ""
+                    else -> options.mediaTypeOf?.invoke(name) ?: OCTET_STREAM
+                }
+            }
+        val sealed = options.sealed
+        return locked { s ->
+            s.write { t ->
+                val top = t.existing(into)
+                if (top.isFile) throw fail(Code.NOT_A_FOLDER, "node $into is a file")
+                // damage the directory declares, before anything is written
+                source.check()
+                val folders = HashMap<String, Id>()
+                folders[""] = top.id
+                var files = 0L
+                for ((k, item) in items.withIndex()) {
+                    val size = item.size
+                    if (size == null) {
+                        t.folderAt(folders, item.path, sealed)
+                        continue
+                    }
+                    val slash = item.path.lastIndexOf('/'.code.toByte())
+                    val above = if (slash < 0) ByteArray(0) else item.path.copyOfRange(0, slash)
+                    val parent = t.folderAt(folders, above, sealed)
+                    val name = utf8Name(item.path.copyOfRange(slash + 1, item.path.size))
+                    val file = t.withNewId { u, id, now -> u.createBody(Kind.FILE, parent, name, sealed, id, now) }
+                    t.writeItem(file, size, { source.open(k) }, mediaTypes[k], sealed)
+                    files++
+                }
+                files
+            }
+        }
+    }
+}
+
+/** A part of an imported path as a name: `INVALID_NAME` unless it is UTF-8. Creating the node checks the rest. */
+private fun utf8Name(name: ByteArray): String =
+    decodeUtf8OrNull(name) ?: throw fail(Code.INVALID_NAME, "an archive name is not UTF-8")
+
+/** Bytes as a string of the same length, one character per byte: a key that tells all byte strings apart. */
+private fun byteKey(b: ByteArray, length: Int = b.size): String = String(b, 0, length, Charsets.ISO_8859_1)
+
+/**
+ * The folder at [path] (`/` between the parts) below the import's target: found among the folders not in the trash,
+ * or created, and every folder above it too, from the top down. It walks without recursion: creating a folder too
+ * deep fails with `NESTED_TOO_DEEP` however long the path is. A name that is not UTF-8 is `INVALID_NAME` where the
+ * folder would be created.
+ */
+private fun Session.folderAt(folders: HashMap<String, Id>, path: ByteArray, sealed: Boolean): Id {
+    folders[byteKey(path)]?.let { return it }
+    var parent = folders.getValue("")
+    var start = 0
+    while (start <= path.size) {
+        var end = start
+        while (end < path.size && path[end] != '/'.code.toByte()) end++
+        val key = byteKey(path, end)
+        val known = folders[key]
+        if (known != null) {
+            parent = known
+        } else {
+            // no folder of a valid file has such a name, so it is created, and creating checks the name first
+            val name = utf8Name(path.copyOfRange(start, end))
+            val existing =
+                selectIds(
+                    "id",
+                    "FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND type = 'folder' " +
+                        "AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?)",
+                    parent,
+                    name,
+                    nameMac(name),
+                )
+            val above = parent
+            parent = existing.firstOrNull()
+                ?: withNewId { s, id, now -> s.createBody(Kind.FOLDER, above, name, sealed, id, now) }
+            folders[key] = parent
+        }
+        start = end + 1
+    }
+    return parent
+}
+
+/**
+ * [Container.write] for an imported file's content, inside the caller's transaction. Content larger than a chunk is
+ * read twice: once for the hash, once to store it chunk by chunk. The second pass hashes again and fails with
+ * [DamagedArchiveException] unless it read what the first hashed, which rolls back what it stored.
+ */
+internal fun Session.writeItem(file: Id, size: Long, open: () -> InputStream, mediaType: String, sealed: Boolean) {
+    val note = VersionOptions(sealed = sealed)
+    if (size <= chunkSize) {
+        val content = ByteArrayOutputStream(size.toInt())
+        eachPiece(open, size, chunkSize) { b, n -> content.write(b, 0, n) }
+        val bytes = content.toByteArray()
+        val source = BytesSource(bytes, MessageDigest.getInstance("SHA-256").digest(bytes))
+        withNewId { s, vid, now -> s.writeBody(file, size, mediaType, note, source, vid, now) }
+    } else {
+        val source = TwoPasses(open, size)
+        withNewId { s, vid, now -> s.writeBody(file, size, mediaType, note, source, vid, now) }
+    }
+}
+
+internal fun changed(): DamagedArchiveException = damaged("content changed or is not as long as declared")
+
+/** Content read twice: once for the hash, once to store it. */
+private class TwoPasses(private val open: () -> InputStream, private val size: Long) : ContentSource {
+    /** Whether the hash is keyed: sealed content. */
+    private var sealed = false
+    private var first: ContentHash? = null
+
+    /** The hash of the pieces that pass to [emit]. */
+    private fun hashed(session: Session, chunkSize: Int, emit: (ByteArray, Int, Int) -> Unit): ContentHash {
+        val hashing = Hasher(if (sealed) session.key().content else null)
+        eachPiece(open, size, chunkSize) { b, n ->
+            hashing.update(b, 0, n)
+            emit(b, 0, n)
+        }
+        return hashing.finish()
+    }
+
+    override fun hash(session: Session, sealed: Boolean): ContentHash {
+        this.sealed = sealed
+        return hashed(session, session.chunkSize) { _, _, _ -> }.also { first = it }
+    }
+
+    override fun chunks(session: Session, chunkSize: Int, emit: (ByteArray, Int, Int) -> Unit) {
+        if (hashed(session, chunkSize, emit) != first) throw changed()
+    }
+}
+
+/**
+ * Reads content in pieces of [pieceSize] bytes (the last may be shorter) and fails once it is longer, or at the end
+ * shorter, than [size].
+ */
+private fun eachPiece(open: () -> InputStream, size: Long, pieceSize: Int, f: (ByteArray, Int) -> Unit) {
+    open().use { r ->
+        val buf =
+            ByteArray(
+                maxOf(
+                    1L,
+                    minOf(
+                        pieceSize.toLong(),
+                        if (size ==
+                            Long.MAX_VALUE
+                        ) {
+                            size
+                        } else {
+                            size + 1
+                        },
+                    ),
+                ).toInt(),
+            )
+        var total = 0L
+        while (true) {
+            var n = 0
+            var eof = false
+            while (n < buf.size) {
+                val got = r.read(buf, n, buf.size - n)
+                if (got < 0) {
+                    eof = true
+                    break
+                }
+                n += got
+            }
+            total += n
+            if (total > size) throw changed()
+            if (n > 0) f(buf, n)
+            if (eof) break
+        }
+        if (total != size) throw changed()
+    }
+}
+
+/** One entry of an import: a folder ([size] is `null`) or a file; [path] has `/` between the parts, as bytes. */
+private class ImportItem(val path: ByteArray, val size: Long?)
+
+/** What an import reads: its entries, and the content of each file. */
+private interface ImportSource : AutoCloseable {
+    val items: List<ImportItem>
+
+    /** Checks what the source declares of its entries, once the import's target is checked. */
+    fun check() {}
+
+    /** The content of item [k]; each call reads it from the start. */
+    fun open(k: Int): InputStream
+
+    override fun close() {}
+}
+
+/** A folder of the file system, without following links; files are read when they are imported. */
+private class FolderSource(override val items: List<ImportItem>, private val paths: List<Path?>) : ImportSource {
+    override fun open(k: Int): InputStream =
+        Files.newInputStream(paths[k] ?: throw InternalException("a folder has no content"), LinkOption.NOFOLLOW_LINKS)
+
+    /** One entry of a folder with its name as bytes. */
+    private class Entry(val path: Path, val name: ByteArray)
+
+    companion object {
+        fun open(root: Path): FolderSource {
+            // the root itself may be a link
+            if (!Files.readAttributes(root, BasicFileAttributes::class.java).isDirectory) {
+                throw NotDirectoryException(root.toString())
+            }
+            val base = root.toRealPath()
+            val items = ArrayList<ImportItem>()
+            val paths = ArrayList<Path?>()
+            // per folder on the way down: its path and the entries still to go, a stack rather than recursion
+            val stack = ArrayList<Pair<ByteArray, Iterator<Entry>>>()
+            stack.add(ByteArray(0) to sortedEntries(base).iterator())
+            while (stack.isNotEmpty()) {
+                val (prefix, rest) = stack.last()
+                if (!rest.hasNext()) {
+                    stack.removeAt(stack.size - 1)
+                    continue
+                }
+                val e = rest.next()
+                val path = prefix + e.name
+                val attrs = Files.readAttributes(e.path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                if (attrs.isDirectory) {
+                    items.add(ImportItem(path, null))
+                    paths.add(null)
+                    stack.add(path + '/'.code.toByte() to sortedEntries(e.path).iterator())
+                } else if (attrs.isRegularFile) {
+                    items.add(ImportItem(path, attrs.size()))
+                    paths.add(e.path)
+                } // links and special files are skipped
+            }
+            return FolderSource(items, paths)
+        }
+
+        /** The entries of a folder, by the bytes of their names. */
+        private fun sortedEntries(dir: Path): List<Entry> {
+            val entries = Files.newDirectoryStream(dir).use { s -> s.map { Entry(it, nameBytes(dir, it)) } }
+            return entries.sortedWith { a, b -> compareBytes(a.name, b.name) }
+        }
+
+        /**
+         * The name of [entry] as bytes. The JVM decodes a name that is not UTF-8 with U+FFFD in place of what it
+         * cannot decode; such a name gets a byte that is never UTF-8 (0xFF), so that it fails as one that is not
+         * UTF-8. A name that really holds U+FFFD names the same file when encoded again.
+         */
+        private fun nameBytes(dir: Path, entry: Path): ByteArray {
+            val name = entry.fileName.toString()
+            val bytes = name.toByteArray(Charsets.UTF_8)
+            if ('\uFFFD' !in name) return bytes
+            val same =
+                try {
+                    Files.isSameFile(dir.resolve(name), entry)
+                } catch (_: IOException) {
+                    false
+                } catch (_: InvalidPathException) {
+                    false
+                }
+            return if (same) bytes else bytes + 0xff.toByte()
+        }
+    }
+}
+
+/** A ZIP file; content is checked against its size and CRC-32 while it is read. */
+private class ZipSource(private val zip: ZipReader) : ImportSource {
+    override val items: List<ImportItem> =
+        zip.entries.map { ImportItem(it.name.toByteArray(Charsets.UTF_8), if (it.isDir) null else it.size) }
+
+    override fun check() {
+        zip.check()
+    }
+
+    override fun open(k: Int): InputStream = zip.reader(zip.entries[k])
+
+    override fun close() {
+        zip.close()
+    }
+}
+
+/** How [SqlarSource.open] finds an item's row again. */
+private sealed class SqlarRow {
+    /**
+     * By the rowid the listing read, so that a crafted `name` column that compares without case (`COLLATE NOCASE`)
+     * or ignoring trailing spaces cannot give one entry another's data.
+     */
+    class Rowid(val rowid: Long) : SqlarRow()
+
+    /** By the exact bytes of its name, in a table without rowid; a name two rows hold is a damaged archive. */
+    object Name : SqlarRow()
+}
+
+/**
+ * The directories and regular files of an SQLite Archive, opened read-only and without trusting its schema; the
+ * content of one row is read at a time, inflated piece by piece.
+ */
+private class SqlarSource(
+    private val db: SQLiteConnection,
+    override val items: List<ImportItem>,
+    /** How each item's row is found again. */
+    private val rows: List<SqlarRow>,
+    /** A name of the rowid that no column of `sqlar` takes; `null` for a table without rowid. */
+    private val rowid: String?,
+) : ImportSource {
+    override fun close() {
+        runCatching { db.close() }
+    }
+
+    override fun open(k: Int): InputStream {
+        val item = items[k]
+        // only an entry with a valid name is read
+        val name = utf8Name(item.path)
+
+        fun notBlob() = damaged("the archive entry ${quote(name)} is not a BLOB")
+        val row = rows[k]
+        val (sql, param) =
+            if (row is SqlarRow.Rowid && rowid != null) {
+                "FROM sqlar WHERE $rowid = ?" to row.rowid
+            } else {
+                // the exact bytes, whatever collation the column has
+                "FROM sqlar WHERE name = CAST(? AS TEXT) COLLATE BINARY" to item.path
+            }
+        var stored: ByteArray? = null
+        var found = 0
+        try {
+            db.prepareStatement(typedQuery(listOf("data"), sql)).use { st ->
+                st.bindAll(arrayOf(param))
+                st.eachRow(1) { r ->
+                    if (++found > 1) throw damaged("two archive entries are named ${quote(name)}")
+                    stored =
+                        when (val d = r.value(0)) {
+                            is SqlValue.Blob -> d.bytes
+                            SqlValue.Null -> ByteArray(0)
+                            else -> throw notBlob()
+                        }
+                }
+            }
+        } catch (e: SQLException) {
+            throw damaged(e.message ?: "the archive cannot be read")
+        }
+        val data = stored ?: throw notBlob()
+        // zlib-compressed unless it is as long as the file
+        if (data.size.toLong() == item.size) return ByteArrayInputStream(data)
+        return InflatingStream(ByteArrayInputStream(data), Inflater(false), raw = false)
+    }
+
+    companion object {
+        fun open(path: Path): SqlarSource {
+            Files.readAttributes(path, BasicFileAttributes::class.java)
+            try {
+                return read(path)
+            } catch (e: DamagedArchiveException) {
+                throw e
+            } catch (e: FormatException) {
+                throw e
+            } catch (e: SQLException) {
+                throw damaged("not an SQLite Archive: ${e.message}")
+            } catch (e: IOException) {
+                throw damaged("not an SQLite Archive: ${e.message}")
+            } catch (e: AmqhoraException) {
+                throw damaged("not an SQLite Archive: ${e.message}")
+            }
+        }
+
+        private fun read(path: Path): SqlarSource {
+            val db = openSqlite(path, OpenMode.READ_ONLY)
+            return cleanUpOnFailure({ db.close() }) {
+                val kind =
+                    db.prepareStatement(
+                        typedQuery(listOf("type"), "FROM sqlite_schema WHERE name = 'sqlar' COLLATE NOCASE"),
+                    ).use {
+                        var type: SqlValue? = null
+                        it.eachRow(1) { r -> if (type == null) type = r.value(0) }
+                        (type as? SqlValue.Text)?.bytes?.let(::decodeUtf8OrNull)
+                    }
+                if (kind != "table") throw damaged("not an SQLite Archive: no table sqlar")
+                val rowid = rowidName(db)
+                val items = ArrayList<ImportItem>()
+                val rows = ArrayList<SqlarRow>()
+                val cols = listOf("name", "mode", "mtime", "sz", "typeof(data)", rowid ?: "NULL")
+                db.prepareStatement(typedQuery(cols, "FROM sqlar ORDER BY name")).use { st ->
+                    st.eachRow(cols.size) { r ->
+                        val item = sqlarItem(r) ?: return@eachRow
+                        items.add(item)
+                        rows.add((r.value(5) as? SqlValue.Integer)?.let { SqlarRow.Rowid(it.value) } ?: SqlarRow.Name)
+                    }
+                }
+                SqlarSource(db, items, rows, rowid)
+            }
+        }
+
+        /** A name of the rowid of `sqlar` that no column of it takes; `null` without rowid or with all three taken. */
+        private fun rowidName(db: SQLiteConnection): String? {
+            var withoutRowid = false
+            db
+                .prepareStatement(
+                    typedQuery(
+                        listOf("wr"),
+                        "FROM pragma_table_list WHERE schema = 'main' AND name = 'sqlar' COLLATE NOCASE",
+                    ),
+                ).use { st -> st.eachRow(1) { r -> withoutRowid = (r.value(0) as? SqlValue.Integer)?.value == 1L } }
+            if (withoutRowid) return null
+            val columns = HashSet<String>()
+            db.prepareStatement(typedQuery(listOf("name"), "FROM pragma_table_xinfo('sqlar')")).use { st ->
+                st.eachRow(1) { r ->
+                    (r.value(0) as? SqlValue.Text)?.let {
+                        columns.add(String(it.bytes, Charsets.ISO_8859_1).lowercase())
+                    }
+                }
+            }
+            return listOf("rowid", "_rowid_", "oid").firstOrNull { it !in columns }
+        }
+
+        /** One row of `sqlar` as an item; `null` for a link; damaged for a value of the wrong type. */
+        private fun sqlarItem(r: Row): ImportItem? {
+            fun wrong() = damaged("an SQLite Archive row has a value of the wrong type")
+            // checked at the entry, after the target and the whole archive
+            val name = (r.value(0) as? SqlValue.Text)?.bytes ?: throw wrong()
+            val mode = (r.value(1) as? SqlValue.Integer)?.value ?: throw wrong()
+            val mtime = (r.value(2) as? SqlValue.Integer)?.value ?: throw wrong()
+            val size = (r.value(3) as? SqlValue.Integer)?.value ?: throw wrong()
+            if (size < 0) throw wrong()
+            val shown = String(name, Charsets.UTF_8)
+            val dataType = (r.value(4) as? SqlValue.Text)?.bytes?.let(::decodeUtf8OrNull)
+            if (dataType != "blob" && dataType != "null") {
+                throw damaged("the archive entry ${quote(shown)} is not a BLOB")
+            }
+            if (mtime !in -MAX_SQLAR_SECONDS..MAX_SQLAR_SECONDS) {
+                throw damaged("the archive entry ${quote(shown)} has an invalid time")
+            }
+            return when (mode and 0xf000L) {
+                0x4000L -> ImportItem(name, null)
+                0x8000L -> ImportItem(name, size)
+                else -> null
+            }
+        }
+    }
+}

@@ -1,0 +1,595 @@
+//! Creating and opening containers, their metadata, app properties and
+//! transactions.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
+use rusqlite::{Connection, ErrorCode, OpenFlags, params};
+
+use crate::encryption::DataKey;
+use crate::error::{Code, Error, Result, fail, sqlite_code};
+use crate::id::Id;
+use crate::node::Kind;
+use crate::options::{CreateOptions, MAX_CHUNK_SIZE, OpenOptions, Sources};
+use crate::rows::{RowExt, collect};
+use crate::schema::{SCHEMA_SQL, SCHEMA_VERSION};
+use crate::sources::{Clock, IdSource, RandomSource};
+use crate::validation::{MAX_CREATED_BY_BYTES, MAX_PROPERTY_KEY_BYTES, MAX_PROPERTY_VALUE_BYTES, valid_media_type};
+
+/// `PRAGMA application_id` of every container: `AMQ1`.
+pub const APPLICATION_ID: i64 = 0x414D_5131;
+
+/// The specification version this library implements (`meta.format_version`).
+pub const FORMAT_VERSION: &str = "1.0";
+
+/// The largest time, in milliseconds, a container may record.
+const MAX_TIME: i64 = 8_640_000_000_000_000;
+
+/// The longest value SQLite may hold or return on a container's connection
+/// (rule R10): a sealed chunk of the largest size and much more.
+pub(crate) const MAX_VALUE_BYTES: i32 = 256 << 20;
+
+/// The longest SQL statement, also of the stored schema (rule R10).
+const MAX_SQL_BYTES: i32 = 1 << 20;
+
+/// What the format records about a container (the `meta` table). It never
+/// changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Info {
+    /// Identity of this container; copies of it share it.
+    pub container_id: Id,
+    /// Specification version it was written for, e.g. `1.0`.
+    pub format_version: String,
+    /// Oldest specification version a reader needs.
+    pub min_reader_version: String,
+    /// Unix milliseconds, UTC.
+    pub created_at: i64,
+    /// The app or library that created it, e.g. `ExampleApp 2.3.0`.
+    pub created_by: String,
+    /// E.g. `application/vnd.example.project`.
+    pub document_type: Option<String>,
+    /// Size in bytes of the chunks new content is split into.
+    pub chunk_size: u64,
+}
+
+/// An open Amqhora container. Its operations run one at a time on one SQLite
+/// connection, each in its own transaction: one either succeeds completely or
+/// changes nothing. A container can be shared between threads.
+pub struct Container {
+    inner: Mutex<Inner>,
+    info: Info,
+    /// The order in which an operation on two containers locks them.
+    pub(crate) serial: u64,
+}
+
+/// The state behind the container's lock.
+pub(crate) struct Inner {
+    pub(crate) conn: Connection,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) ids: Arc<dyn IdSource>,
+    pub(crate) random: Arc<dyn RandomSource>,
+    pub(crate) argon2: (u32, u32),
+    pub(crate) chunk_size: usize,
+    /// The data key; `None` while locked.
+    pub(crate) key: Option<DataKey>,
+}
+
+impl std::fmt::Debug for Container {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Container").field("container_id", &self.info.container_id).finish_non_exhaustive()
+    }
+}
+
+/// Counts the containers this process opened.
+static CONTAINERS: AtomicU64 = AtomicU64::new(0);
+
+/// Removes a new container's files unless disarmed: a failed or panicking
+/// create leaves nothing behind.
+struct RemoveOnFailure(Option<PathBuf>);
+
+impl Drop for RemoveOnFailure {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            remove_database_files(&path);
+        }
+    }
+}
+
+/// Removes an SQLite file and its journals; errors are ignored.
+pub(crate) fn remove_database_files(path: &Path) {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// The `file:` URI of a path, so that SQLite takes every path as the name of
+/// a file: a path that begins with `file:` would otherwise be read as a URI
+/// with options. The path is made absolute; every byte other than ASCII
+/// letters, digits and `/._~-` is escaped as `%HH`.
+pub(crate) fn sqlite_uri(path: &Path) -> Result<String> {
+    let absolute = std::path::absolute(path)?;
+    #[cfg(windows)]
+    let bytes: Vec<u8> = {
+        let s = absolute
+            .to_str()
+            .ok_or_else(|| Error::InvalidArgument(format!("the path {} is not valid Unicode", absolute.display())))?;
+        let s = s.replace('\\', "/");
+        // "C:/x" becomes "/C:/x": without the slash, "C:" would be read as an authority
+        if s.starts_with('/') { s.into_bytes() } else { format!("/{s}").into_bytes() }
+    };
+    #[cfg(not(windows))]
+    let bytes: Vec<u8> = absolute.as_os_str().as_encoded_bytes().to_vec();
+    let mut uri = String::from("file://");
+    for b in bytes {
+        if b.is_ascii_alphanumeric() || b"/._~-".contains(&b) {
+            uri.push(char::from(b));
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(uri)
+}
+
+/// Opens the SQLite file at `path`, always as a file (see [`sqlite_uri`]).
+pub(crate) fn open_database(path: &Path, flags: OpenFlags) -> Result<Connection> {
+    Ok(Connection::open_with_flags(sqlite_uri(path)?, flags | OpenFlags::SQLITE_OPEN_URI)?)
+}
+
+impl Container {
+    /// Makes a new container at `path`, which must not exist; if creating
+    /// fails, nothing is left behind. An invalid option is
+    /// [`Error::InvalidArgument`].
+    pub fn create(path: impl AsRef<Path>, options: CreateOptions) -> Result<Container> {
+        Self::create_at(Some(path.as_ref()), options)
+    }
+
+    /// Makes a new container that lives in memory only.
+    pub fn create_in_memory(options: CreateOptions) -> Result<Container> {
+        Self::create_at(None, options)
+    }
+
+    fn create_at(path: Option<&Path>, o: CreateOptions) -> Result<Container> {
+        let sources = o.open.resolve()?;
+        if o.chunk_size < 1 || o.chunk_size > MAX_CHUNK_SIZE {
+            return Err(Error::InvalidArgument(format!(
+                "chunk size {} is not between 1 and {MAX_CHUNK_SIZE}",
+                o.chunk_size
+            )));
+        }
+        if o.created_by.len() > MAX_CREATED_BY_BYTES {
+            return Err(Error::InvalidArgument(format!("created-by is longer than {MAX_CREATED_BY_BYTES} bytes")));
+        }
+        if let Some(t) = &o.document_type
+            && !valid_media_type(t)
+        {
+            return Err(Error::InvalidArgument(format!("document type {t:?} is not a media type")));
+        }
+        // dropped last: after the connection is closed
+        let mut guard = RemoveOnFailure(None);
+        if let Some(p) = path {
+            // fails if the file exists, also when another process creates it now
+            std::fs::OpenOptions::new().write(true).create_new(true).open(p)?;
+            guard.0 = Some(p.to_path_buf());
+        }
+        let mut inner = Inner::connect(path, sources)?;
+        let info = inner.initialize(&o)?;
+        guard.0 = None;
+        Ok(Container::new(inner, info))
+    }
+
+    /// Opens an existing container at `path`. It fails with `NOT_A_CONTAINER`
+    /// if the file is not one (also a directory, or if its schema has unknown triggers or
+    /// views or lacks a part), `CORRUPT` if it is damaged, and
+    /// `UNSUPPORTED_VERSION` if it needs a newer version of this library.
+    pub fn open(path: impl AsRef<Path>, options: OpenOptions) -> Result<Container> {
+        let path = path.as_ref();
+        let sources = options.resolve()?;
+        if std::fs::metadata(path)?.is_dir() {
+            // SQLite cannot open it; like any other file that is not a container
+            return Err(fail(Code::NotAContainer, format!("{} is a directory", path.display())));
+        }
+        let inner = Inner::connect(Some(path), sources)?;
+        let (inner, info) = inner.check().map_err(|e| match sqlite_code(&e) {
+            Some(ErrorCode::DatabaseCorrupt) => fail(Code::Corrupt, e.to_string()),
+            // not a database at all; anything else (busy, I/O) passes through
+            Some(ErrorCode::NotADatabase) => fail(Code::NotAContainer, "not a database"),
+            _ => e,
+        })?;
+        Ok(Container::new(inner, info))
+    }
+
+    fn new(inner: Inner, info: Info) -> Container {
+        Container { inner: Mutex::new(inner), info, serial: CONTAINERS.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+
+    /// Closes the container. Dropping it closes it too, without reporting
+    /// errors.
+    pub fn close(self) -> Result<()> {
+        let inner = self.inner.into_inner().unwrap_or_else(PoisonError::into_inner);
+        inner.conn.close().map_err(|(_, e)| Error::Sqlite(e))
+    }
+
+    /// What the format records about this container.
+    pub fn info(&self) -> &Info {
+        &self.info
+    }
+
+    // -----------------------------------------------------------------------
+    // App properties
+
+    /// The app's own container metadata, sorted by key.
+    pub fn properties(&self) -> Result<BTreeMap<String, String>> {
+        let pairs =
+            self.view(|i| i.rows("SELECT key, value FROM container_properties", [], |r| Ok((r.col(0)?, r.col(1)?))))?;
+        Ok(pairs.into_iter().collect::<BTreeMap<String, String>>())
+    }
+
+    /// The value of one app property; `None` if it is not set.
+    pub fn property(&self, key: &str) -> Result<Option<String>> {
+        self.guard().row("SELECT value FROM container_properties WHERE key = ?", [key], |r| r.col(0))
+    }
+
+    /// Sets an app property. Keys have 1 to 255 bytes, values at most 64 KiB;
+    /// otherwise it fails with `INVALID_PROPERTY`.
+    pub fn set_property(&self, key: &str, value: &str) -> Result<()> {
+        if key.is_empty() || key.len() > MAX_PROPERTY_KEY_BYTES {
+            return Err(fail(Code::InvalidProperty, format!("invalid property key ({} bytes)", key.len())));
+        }
+        if value.len() > MAX_PROPERTY_VALUE_BYTES {
+            return Err(fail(Code::InvalidProperty, format!("property value of {} bytes", value.len())));
+        }
+        self.change(|inner, _| {
+            inner
+                .conn
+                .prepare_cached("INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)")?
+                .execute([key, value])?;
+            Ok(())
+        })
+    }
+
+    /// Removes an app property; nothing happens if it is not set.
+    pub fn remove_property(&self, key: &str) -> Result<()> {
+        self.change(|inner, _| {
+            inner.conn.prepare_cached("DELETE FROM container_properties WHERE key = ?")?.execute([key])?;
+            Ok(())
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // The lock and transactions
+
+    /// Takes the container's lock. A panic inside an operation rolled its
+    /// transaction back, so a poisoned lock is safe to take.
+    pub(crate) fn guard(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `body` in a write transaction with the time of the call.
+    pub(crate) fn change<T>(&self, body: impl FnOnce(&Inner, i64) -> Result<T>) -> Result<T> {
+        let inner = self.guard();
+        let now = inner.now();
+        inner.transaction(true, |i| body(i, now))
+    }
+
+    /// Runs `body` in a read transaction, so that it sees one state of the
+    /// container.
+    pub(crate) fn view<T>(&self, body: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
+        self.guard().transaction(false, body)
+    }
+
+    /// Runs `body` in a write transaction with a new ID, after checking that
+    /// the ID is unused, and returns the ID.
+    pub(crate) fn insert_new(&self, body: impl FnOnce(&Inner, Id, i64) -> Result<()>) -> Result<Id> {
+        let inner = self.guard();
+        inner.insert_new_locked(body)
+    }
+}
+
+/// Rolls a transaction back unless it was committed: on an error and on a
+/// panic.
+struct Rollback<'a> {
+    conn: &'a Connection,
+    done: bool,
+}
+
+impl Drop for Rollback<'_> {
+    fn drop(&mut self) {
+        if !self.done && !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+impl Inner {
+    pub(crate) fn connect(path: Option<&Path>, s: Sources) -> Result<Inner> {
+        let conn = match path {
+            None => Connection::open_in_memory()?,
+            Some(p) => open_database(p, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?,
+        };
+        // Rule R10: defensive, bounded. Settings every connection needs;
+        // SQLite does not store them in the file. busy_timeout: wait up to
+        // 5 s for another connection's write instead of failing at once.
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
+        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
+        conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;")?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(Inner {
+            conn,
+            clock: s.clock,
+            ids: s.ids,
+            random: s.random,
+            argon2: (s.argon2_memory_kib, s.argon2_passes),
+            chunk_size: 0,
+            key: None,
+        })
+    }
+
+    /// Writes the schema, `meta` and the root into a new, empty database.
+    fn initialize(&mut self, o: &CreateOptions) -> Result<Info> {
+        let objects: i64 = self.conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+        if objects != 0 {
+            return Err(Error::Internal("a new container needs an empty database".into()));
+        }
+        let now = self.now();
+        let mut meta: HashMap<String, String> = [
+            ("format", "amqhora".to_owned()),
+            ("format_version", FORMAT_VERSION.to_owned()),
+            ("min_reader_version", FORMAT_VERSION.to_owned()),
+            ("container_id", self.ids.next_id().to_string()),
+            ("created_at", now.to_string()),
+            ("created_by", o.created_by.clone()),
+            ("chunk_size", o.chunk_size.to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        if let Some(t) = &o.document_type {
+            meta.insert("document_type".into(), t.clone());
+        }
+        // No effect inside a transaction, so before it; the schema repeats
+        // it. Create always starts from a new database, where it takes effect.
+        self.incremental_vacuum()?;
+        self.transaction(true, |i| {
+            i.conn.execute_batch(SCHEMA_SQL)?;
+            for (k, v) in &meta {
+                i.conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", [k, v])?;
+            }
+            i.conn.execute(
+                "INSERT INTO nodes (id, parent_id, type, name, created_at, updated_at, changed_at) \
+                 VALUES (?, NULL, ?, '', ?, ?, ?)",
+                params![Id::ROOT, Kind::Root.as_str(), now, now, now],
+            )?;
+            Ok(())
+        })?;
+        let info = read_info(&meta)?;
+        self.chunk_size = chunk_size(&info);
+        Ok(info)
+    }
+
+    fn incremental_vacuum(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL")?;
+        let mode: i64 = self.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        if mode != 2 {
+            return Err(Error::Internal(format!("auto_vacuum is {mode}, not incremental")));
+        }
+        Ok(())
+    }
+
+    /// Checks that the database is a container this library can read (rules
+    /// R8–R10, R12) and returns its [`Info`].
+    fn check(mut self) -> Result<(Self, Info)> {
+        let app_id: i64 = self.conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        if app_id != APPLICATION_ID {
+            return Err(fail(Code::NotAContainer, format!("wrong application ID {app_id:x}")));
+        }
+        let version: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(fail(
+                Code::UnsupportedVersion,
+                format!("schema version {version} is newer than {SCHEMA_VERSION}"),
+            ));
+        }
+        if version != SCHEMA_VERSION {
+            return Err(fail(Code::NotAContainer, format!("unknown schema version {version}")));
+        }
+        self.check_schema()?;
+        let integrity: String = self.conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if integrity != "ok" {
+            return Err(fail(Code::Corrupt, format!("PRAGMA quick_check: {integrity}")));
+        }
+        let info = read_info(&self.meta()?)?;
+        if compare_versions(&info.min_reader_version, FORMAT_VERSION).is_gt() {
+            return Err(fail(
+                Code::UnsupportedVersion,
+                format!("the container needs a reader for version {}", info.min_reader_version),
+            ));
+        }
+        self.chunk_size = chunk_size(&info);
+        Ok((self, info))
+    }
+
+    /// The `meta` table; a key or value that is not UTF-8 means the database
+    /// is not a container.
+    fn meta(&self) -> Result<HashMap<String, String>> {
+        let pairs = collect(&mut self.conn.prepare("SELECT key, value FROM meta")?, [], |r| {
+            let malformed = |_| fail(Code::NotAContainer, "meta has text that is not UTF-8");
+            Ok((r.col(0).map_err(malformed)?, r.col(1).map_err(malformed)?))
+        })?;
+        Ok(pairs.into_iter().collect())
+    }
+
+    pub(crate) fn now(&self) -> i64 {
+        self.clock.now_millis()
+    }
+
+    /// Runs `body` in `BEGIN IMMEDIATE` (write) or a deferred transaction and
+    /// rolls back on an error or a panic.
+    pub(crate) fn transaction<T>(&self, write: bool, body: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" })?;
+        let mut guard = Rollback { conn: &self.conn, done: false };
+        let value = body(self)?;
+        self.conn.execute_batch("COMMIT")?;
+        guard.done = true;
+        Ok(value)
+    }
+
+    /// [`Container::insert_new`] for a caller that holds the lock already,
+    /// e.g. to change the key after the commit.
+    pub(crate) fn insert_new_locked(&self, body: impl FnOnce(&Inner, Id, i64) -> Result<()>) -> Result<Id> {
+        let id = self.ids.next_id();
+        let now = self.now();
+        self.transaction(true, |i| {
+            i.check_new_id(id)?;
+            body(i, id, now)
+        })?;
+        Ok(id)
+    }
+
+    /// [`Container::insert_new`] inside a write transaction the caller runs.
+    pub(crate) fn insert_new_in(&self, body: impl FnOnce(&Inner, Id, i64) -> Result<()>) -> Result<Id> {
+        let id = self.ids.next_id();
+        let now = self.now();
+        self.check_new_id(id)?;
+        body(self, id, now)?;
+        Ok(id)
+    }
+
+    /// `ID_TAKEN` if a node, version, signature or key wrapping has the ID,
+    /// `HARD_DELETED` if it belonged to a purged node or version.
+    pub(crate) fn check_new_id(&self, id: Id) -> Result<()> {
+        if self.id_used(id)? {
+            return Err(fail(Code::IdTaken, format!("ID {id} is in use")));
+        }
+        if self.id_buried(id)? {
+            return Err(fail(Code::HardDeleted, format!("ID {id} was hard-deleted")));
+        }
+        Ok(())
+    }
+
+    /// Whether a node, version, signature or key wrapping has the ID.
+    pub(crate) fn id_used(&self, id: Id) -> Result<bool> {
+        self.flag(
+            "SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1) OR EXISTS (SELECT 1 FROM versions WHERE id = ?1) \
+             OR EXISTS (SELECT 1 FROM signatures WHERE id = ?1) OR EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?1)",
+            [id],
+        )
+    }
+
+    /// Whether the ID belonged to a purged node or version.
+    pub(crate) fn id_buried(&self, id: Id) -> Result<bool> {
+        self.flag("SELECT EXISTS (SELECT 1 FROM tombstones WHERE id = ?)", [id])
+    }
+
+    /// The clock, IDs, random bytes and Argon2id cost of this container, for
+    /// another connection to work with the same.
+    pub(crate) fn sources(&self) -> Sources {
+        Sources {
+            clock: self.clock.clone(),
+            ids: self.ids.clone(),
+            random: self.random.clone(),
+            argon2_memory_kib: self.argon2.0,
+            argon2_passes: self.argon2.1,
+        }
+    }
+}
+
+/// Checks and parses the `meta` table; anything missing or malformed means
+/// the database is not a container.
+fn read_info(meta: &HashMap<String, String>) -> Result<Info> {
+    let broken = |key: &str| fail(Code::NotAContainer, format!("meta.{key} is missing or malformed"));
+    let get = |key: &str| meta.get(key).map(String::as_str);
+    if get("format") != Some("amqhora") {
+        return Err(broken("format"));
+    }
+    let format_version = get("format_version").unwrap_or_default().to_owned();
+    if !is_spec_version(&format_version) {
+        return Err(broken("format_version"));
+    }
+    let min_reader_version = get("min_reader_version").unwrap_or(&format_version).to_owned();
+    if !is_spec_version(&min_reader_version) {
+        return Err(broken("min_reader_version"));
+    }
+    let container_id = Id::parse(get("container_id").unwrap_or_default()).map_err(|_| broken("container_id"))?;
+    // plain decimal digits only, as in every implementation; the range is
+    // what Dart's DateTime covers (±8.64e15 ms)
+    let created = get("created_at").unwrap_or_default();
+    let digits = created.strip_prefix('-').unwrap_or(created);
+    if !is_digits(digits) {
+        return Err(broken("created_at"));
+    }
+    let created_at = created.parse::<i64>().ok().filter(|t| (-MAX_TIME..=MAX_TIME).contains(t));
+    let created_at = created_at.ok_or_else(|| broken("created_at"))?;
+    let chunk = get("chunk_size").unwrap_or_default();
+    if !is_digits(chunk) {
+        return Err(broken("chunk_size"));
+    }
+    let chunk_size = chunk.parse::<u64>().ok().filter(|n| (1..=MAX_CHUNK_SIZE).contains(n));
+    let chunk_size = chunk_size.ok_or_else(|| broken("chunk_size"))?;
+    Ok(Info {
+        container_id,
+        format_version,
+        min_reader_version,
+        created_at,
+        created_by: get("created_by").unwrap_or_default().to_owned(),
+        document_type: get("document_type").map(str::to_owned),
+        chunk_size,
+    })
+}
+
+/// The chunk size of a container, which [`read_info`] checked.
+fn chunk_size(info: &Info) -> usize {
+    usize::try_from(info.chunk_size).expect("at most MAX_CHUNK_SIZE")
+}
+
+/// One or more ASCII digits.
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A specification version like `1.0`: numbers separated by dots.
+fn is_spec_version(s: &str) -> bool {
+    s.split('.').all(is_digits)
+}
+
+/// Compares specification versions like `1.0` and `1.2`; numbers of any
+/// length compare correctly, and missing parts count as 0.
+pub(crate) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
+    let (pa, pb): (Vec<&str>, Vec<&str>) = (a.split('.').collect(), b.split('.').collect());
+    for i in 0..pa.len().max(pb.len()) {
+        let x = pa.get(i).map_or("", |s| s.trim_start_matches('0'));
+        let y = pb.get(i).map_or("", |s| s.trim_start_matches('0'));
+        let order = x.len().cmp(&y.len()).then_with(|| x.cmp(y));
+        if order.is_ne() {
+            return order;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering::*;
+
+    #[test]
+    fn compares_versions() {
+        for (a, b, want) in [
+            ("1.0", "1.0", Equal),
+            ("1.0", "1", Equal),
+            ("1.2", "1.10", Less),
+            ("99999999999999999999", "1.0", Greater),
+            ("01.0", "1.0", Equal),
+        ] {
+            assert_eq!(compare_versions(a, b), want, "{a} {b}");
+        }
+    }
+}

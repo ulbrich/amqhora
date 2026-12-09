@@ -190,6 +190,68 @@ func (c *Container) links(ctx context.Context, file ID) (map[ID]versionLink, err
 	return links, rows.Err()
 }
 
+// keptVersions returns the versions pruning keeps, but the signed ones: the
+// current version and the branch tips, each with up to keep versions above it
+// that are not in the trash. The next such version above each one is found
+// once, and the walks stop where an earlier one kept more.
+func keptVersions(links map[ID]versionLink, keep int64, head *ID) map[ID]bool {
+	// the next version from p up that is not in the trash, each version
+	// walked once
+	skipDeleted := newSkipWalk(func(id ID) *ID { return links[id].parent }, func(id ID) bool {
+		l, ok := links[id]
+		return ok && l.deleted
+	}, len(links))
+	liveAbove := func(p *ID) *ID {
+		// a missing version, or a cycle in the trash, ends the walk
+		end := skipDeleted.end(p)
+		if end == nil {
+			return nil
+		}
+		if l, ok := links[*end]; !ok || l.deleted {
+			return nil
+		}
+		return end
+	}
+	up := make(map[ID]*ID, len(links))
+	// a version is a tip unless it is the next live version above another
+	// live one
+	notTip := map[ID]bool{}
+	for id, l := range links {
+		if !l.deleted {
+			up[id] = liveAbove(l.parent)
+			if up[id] != nil {
+				notTip[*up[id]] = true
+			}
+		}
+	}
+	kept := map[ID]bool{}
+	b := budgets{}
+	// no walk is longer than the versions there are, whatever keep says
+	steps := int(min(keep, int64(len(links))))
+	for id, l := range links {
+		if l.deleted || (notTip[id] && (head == nil || *head != id)) {
+			continue
+		}
+		kept[id] = true
+		b.walk(up[id], steps, func(x ID) *ID { return up[x] }, func(x ID) { kept[x] = true })
+	}
+	return kept
+}
+
+// newParents returns the new parent of each version that stays and whose
+// parent goes: the nearest version above that stays.
+func newParents(links map[ID]versionLink, removed map[ID]bool) map[ID]*ID {
+	surviving := newSkipWalk(func(id ID) *ID { return links[id].parent }, func(id ID) bool { return removed[id] },
+		len(links))
+	out := map[ID]*ID{}
+	for id, l := range links {
+		if !removed[id] && l.parent != nil && removed[*l.parent] {
+			out[id] = surviving.end(l.parent)
+		}
+	}
+	return out
+}
+
 // prune removes the versions of file that its KeepCopies no longer keeps: all
 // but the current version, the branch tips and the signed versions, the
 // current version and the tips each with up to KeepCopies versions above it.
@@ -212,46 +274,11 @@ func (c *Container) prune(ctx context.Context, file ID) error {
 	if err != nil {
 		return err
 	}
-	// liveAbove returns the next version above p that is not in the trash.
-	liveAbove := func(p *ID) *ID {
-		for fuel := len(links); p != nil && fuel > 0; fuel-- {
-			l, ok := links[*p]
-			if !ok {
-				return nil
-			}
-			if !l.deleted {
-				return p
-			}
-			p = l.parent
-		}
-		return nil
+	var k int64
+	if keep.Int64 > 0 {
+		k = keep.Int64
 	}
-	// a version is a tip unless it is the next live version above another
-	// live one
-	notTip := map[ID]bool{}
-	for _, l := range links {
-		if !l.deleted {
-			if above := liveAbove(l.parent); above != nil {
-				notTip[*above] = true
-			}
-		}
-	}
-	kept := map[ID]bool{}
-	for id, l := range links {
-		if l.deleted || (notTip[id] && (head == nil || *head != id)) {
-			continue
-		}
-		kept[id] = true
-		p := l.parent
-		for i := int64(0); i < keep.Int64; i++ {
-			above := liveAbove(p)
-			if above == nil {
-				break
-			}
-			kept[*above] = true
-			p = links[*above].parent
-		}
-	}
+	kept := keptVersions(links, k, head)
 	signed, err := c.selectIDs(ctx, "SELECT DISTINCT s.version_id FROM signatures s JOIN versions v ON v.id = s.version_id "+
 		"WHERE v.node_id = ?", file[:])
 	if err != nil {
@@ -284,14 +311,7 @@ func (c *Container) removeVersions(ctx context.Context, file ID, gone []ID) erro
 	for _, id := range gone {
 		removed[id] = true
 	}
-	for id, l := range links {
-		if removed[id] || l.parent == nil || !removed[*l.parent] {
-			continue
-		}
-		p := l.parent
-		for fuel := len(links); p != nil && removed[*p] && fuel > 0; fuel-- {
-			p = links[*p].parent
-		}
+	for id, p := range newParents(links, removed) {
 		var parent any
 		if p != nil {
 			parent = p[:]
@@ -316,11 +336,11 @@ func (c *Container) removeVersions(ctx context.Context, file ID, gone []ID) erro
 
 // selectIDs returns the IDs a query selects.
 func (c *Container) selectIDs(ctx context.Context, query string, args ...any) ([]ID, error) {
-	rows, err := c.conn.QueryContext(ctx, query, args...)
+	rows, done, err := c.conn.query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer done()
 	var found []ID
 	for rows.Next() {
 		var raw []byte

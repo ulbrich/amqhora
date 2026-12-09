@@ -137,7 +137,7 @@ func (c *Container) Seal(ctx context.Context, id ID) error {
 			}
 		}
 		for id := range changed {
-			if _, err := c.conn.ExecContext(ctx, "UPDATE nodes SET change_count = change_count + 1 WHERE id = ?", id[:]); err != nil {
+			if _, err := c.conn.ExecContext(ctx, "UPDATE nodes SET "+countChange+" WHERE id = ?", id[:]); err != nil {
 				return err
 			}
 		}
@@ -235,14 +235,18 @@ func (c *Container) resealAll(ctx context.Context, from *dataKey) error {
 	return c.resealPreviews(ctx, from)
 }
 
-// reseal opens a sealed value with the key from and seals it with c.key.
-func (c *Container) reseal(from *dataKey, place, value []byte) ([]byte, error) {
+// reseal opens a sealed value with the key from and seals it with c.key;
+// sealed text must open as valid UTF-8.
+func (c *Container) reseal(from *dataKey, place, value []byte, text bool) ([]byte, error) {
 	plain, err := openWith(from.seal, from.id, place, value)
 	if errors.Is(err, errSealed) {
 		return nil, fail(CodeCorrupt, "a sealed value does not open")
 	}
 	if err != nil {
 		return nil, err
+	}
+	if text && !utf8.Valid(plain) {
+		return nil, fail(CodeCorrupt, "sealed text is not valid UTF-8")
 	}
 	return c.seal(place, plain)
 }
@@ -262,8 +266,8 @@ func (c *Container) resealNames(ctx context.Context, from *dataKey) error {
 	for _, n := range names {
 		place := sealContext("nodes.name", n.id)
 		name, err := openWith(from.seal, from.id, place, n.value)
-		if err != nil || !utf8.Valid(name) {
-			return fail(CodeCorrupt, "a sealed name does not open")
+		if err != nil || !ValidName(string(name)) {
+			return fail(CodeCorrupt, "a sealed name does not open or is not a valid name")
 		}
 		value, err := c.seal(place, name)
 		if err != nil {
@@ -302,7 +306,7 @@ func (c *Container) resealTexts(ctx context.Context, from *dataKey) error {
 			if !ok {
 				continue
 			}
-			sealed, err := c.reseal(from, sealContext("versions."+column.name, t.id), value)
+			sealed, err := c.reseal(from, sealContext("versions."+column.name, t.id), value, true)
 			if err != nil {
 				return err
 			}
@@ -375,7 +379,7 @@ func (c *Container) resealPreviews(ctx context.Context, from *dataKey) error {
 		return err
 	}
 	for _, p := range previews {
-		sealed, err := c.reseal(from, sealContext("previews.data", p.node, be32(p.maxPx)), p.data)
+		sealed, err := c.reseal(from, sealContext("previews.data", p.node, be32(p.maxPx)), p.data, false)
 		if err != nil {
 			return err
 		}
@@ -492,6 +496,9 @@ func (c *Container) storeResealed(ctx context.Context, b *checkedBlob) error {
 func (c *Container) sealColumn(column string, version ID, value any) (any, error) {
 	place := sealContext("versions."+column, version[:])
 	if text, ok := value.(string); ok {
+		if err := storedText(text); err != nil {
+			return nil, err
+		}
 		return c.seal(place, []byte(text))
 	}
 	if _, _, err := c.openText(place, value); err != nil {
@@ -504,7 +511,6 @@ func (c *Container) sealColumn(column string, version ID, value any) (any, error
 // trash.
 func (c *Container) subtreeIDs(ctx context.Context, id ID) ([]ID, error) {
 	return c.selectIDs(ctx, `WITH RECURSIVE down(id) AS (
-		  SELECT ?
-		  UNION SELECT n.id FROM nodes n JOIN down ON n.parent_id = down.id
+		  SELECT ?`+childStep+`
 		) SELECT id FROM down`, id[:])
 }

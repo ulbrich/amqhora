@@ -100,6 +100,37 @@ type testCase struct {
 	Final     json.RawMessage `json:"final"`
 }
 
+// TestConformanceEd25519Verify checks the strict verification rule (that of
+// libsodium) against the list ed25519_verify of conformance/crypto.json.
+func TestConformanceEd25519Verify(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "conformance", "crypto.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Verify *[]struct {
+			Source    string `json:"source"`
+			Case      string `json:"case"`
+			PublicKey string `json:"public_key"`
+			Message   string `json:"message"`
+			Signature string `json:"signature"`
+			Valid     bool   `json:"valid"`
+		} `json:"ed25519_verify"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	if file.Verify == nil {
+		t.Skip("crypto.json has no ed25519_verify list")
+	}
+	for _, c := range *file.Verify {
+		got := amqhora.VerifyEd25519(unhex(t, c.PublicKey), unhex(t, c.Message), unhex(t, c.Signature))
+		if got != c.Valid {
+			t.Errorf("%s (%s): valid %v, want %v", c.Source, c.Case, got, c.Valid)
+		}
+	}
+}
+
 func TestConformanceTree(t *testing.T)       { runFile(t, "tree.json") }
 func TestConformanceContent(t *testing.T)    { runFile(t, "content.json") }
 func TestConformanceHistory(t *testing.T)    { runFile(t, "history.json") }

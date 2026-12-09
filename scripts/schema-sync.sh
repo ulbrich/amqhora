@@ -29,16 +29,18 @@ grep -q '<!-- schema:begin -->' README.md || { echo "README.md has no schema mar
   echo "''';"
 } > "$tmp/schema.dart"
 
-# Go embeds an exact copy (go:embed cannot reach outside the module)
+# Go, Rust and Kotlin embed an exact copy (go:embed, a published crate and a JAR resource cannot reach outside their package)
 cp "$schema" "$tmp/schema.sql"
 
 status=0
-for pair in "README.md:README.md" "schema.dart:impl/dart/lib/src/schema.dart" "schema.sql:impl/go/schema.sql"; do
+for pair in "README.md:README.md" "schema.dart:impl/dart/lib/src/schema.dart" "schema.sql:impl/go/schema.sql" "schema.sql:impl/rust/schema.sql" \
+  "schema.sql:impl/kotlin/src/main/resources/io/github/ulbrich/amqhora/schema.sql"; do
   generated="$tmp/${pair%%:*}"
   target="${pair#*:}"
   if [ "${1:-}" = "--check" ]; then
     cmp -s "$generated" "$target" || { echo "$target differs from $schema (run 'make schema-sync')"; status=1; }
   else
+    mkdir -p "$(dirname "$target")"
     cmp -s "$generated" "$target" 2>/dev/null || { cp "$generated" "$target"; echo "updated $target"; }
   fi
 done

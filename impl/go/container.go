@@ -46,7 +46,7 @@ const Memory = ":memory:"
 type Container struct {
 	mu     sync.Mutex
 	db     *sql.DB
-	conn   *sql.Conn // the one connection every operation uses
+	conn   *dbConn // the one connection every operation uses, with its prepared statements
 	clock  Clock
 	ids    IDSource
 	info   Info
@@ -75,6 +75,9 @@ type Info struct {
 // invalid option returns a plain error, not an *Error.
 func Create(ctx context.Context, path string, opts ...CreateOption) (*Container, error) {
 	o := buildCreateOptions(opts)
+	if err := o.check(); err != nil {
+		return nil, err
+	}
 	if o.chunkSize < 1 || o.chunkSize > MaxChunkSize {
 		return nil, fmt.Errorf("amqhora: chunk size %d is not between 1 and %d", o.chunkSize, MaxChunkSize)
 	}
@@ -113,14 +116,22 @@ func Create(ctx context.Context, path string, opts ...CreateOption) (*Container,
 }
 
 // Open opens an existing container at path. It returns ErrNotAContainer if
-// the file is not one (also if its schema has unknown triggers or views or
-// lacks a part), ErrCorrupt if it is damaged, and ErrUnsupportedVersion if it
-// needs a newer version of this package.
+// the file is not one (also a directory, or if its schema has unknown
+// triggers or views or lacks a part), ErrCorrupt if it is damaged, and
+// ErrUnsupportedVersion if it needs a newer version of this package. An invalid option returns a plain
+// error, not an *Error.
 func Open(ctx context.Context, path string, opts ...OpenOption) (*Container, error) {
-	if _, err := os.Stat(path); err != nil {
+	o := buildOpenOptions(opts)
+	if err := o.check(); err != nil {
 		return nil, err
 	}
-	c, err := connect(ctx, path, buildOpenOptions(opts))
+	if st, err := os.Stat(path); err != nil {
+		return nil, err
+	} else if st.IsDir() {
+		// SQLite cannot open it; like any other file that is not a container
+		return nil, fail(CodeNotAContainer, "%s is a directory", path)
+	}
+	c, err := connect(ctx, path, o)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +178,7 @@ func connect(ctx context.Context, path string, o openOptions) (*Container, error
 		db.Close()
 		return nil, err
 	}
-	c := &Container{db: db, conn: conn, clock: o.clock, ids: o.ids, random: o.random,
+	c := &Container{db: db, conn: newDBConn(conn), clock: o.clock, ids: o.ids, random: o.random,
 		argonMemory: o.argonMemory, argonPasses: o.argonPasses, serial: containers.Add(1)}
 	// Settings every connection needs; SQLite does not store them in the file.
 	// busy_timeout: wait up to 5 s for another connection's write instead of
@@ -379,8 +390,14 @@ func (c *Container) Close() error {
 // Info returns what the format records about this container.
 func (c *Container) Info() Info { return c.info }
 
+// meta returns the meta table; text that is not valid UTF-8 means the
+// database is not a container.
 func (c *Container) meta(ctx context.Context) (map[string]string, error) {
-	return stringMap(c.conn.QueryContext(ctx, "SELECT key, value FROM meta"))
+	m, err := stringMap(c.conn.QueryContext(ctx, "SELECT key, value FROM meta"))
+	if errors.Is(err, ErrCorrupt) {
+		return nil, fail(CodeNotAContainer, "meta has text that is not valid UTF-8")
+	}
+	return m, err
 }
 
 // ---------------------------------------------------------------------------
@@ -401,7 +418,13 @@ func (c *Container) Property(ctx context.Context, key string) (value string, ok 
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
-	return value, err == nil, err
+	if err == nil {
+		err = storedText(value)
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return value, true, nil
 }
 
 // SetProperty sets an app property. Keys have 1 to 255 bytes, values at most
@@ -559,6 +582,9 @@ func stringMap(rows *sql.Rows, err error) (map[string]string, error) {
 	for rows.Next() {
 		var k, v string
 		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		if err := storedText(k, v); err != nil {
 			return nil, err
 		}
 		m[k] = v

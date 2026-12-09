@@ -105,10 +105,11 @@ def removeNodes (s : State) (ids : List Id) : State :=
     versionTombstones := s.versionTombstones ++
       (s.versions.filter (fun v => ids.contains v.node)).map Version.tombstone }
 
-/-- Change one node. Every change increases its `changeCount`. -/
+/-- Change one node. Every change increases its `changeCount`, which wraps
+(`bumpChangeCount`). -/
 def modify (s : State) (id : Id) (f : Node → Node) : State :=
   { s with nodes := s.nodes.map fun n =>
-      if n.id == id then { f n with changeCount := n.changeCount + 1 } else n }
+      if n.id == id then { f n with changeCount := bumpChangeCount n.changeCount } else n }
 
 end State
 

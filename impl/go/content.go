@@ -342,11 +342,6 @@ func (c *Container) storeBlob(ctx context.Context, hash []byte, size int64, chun
 		hash, size, encryption); err != nil {
 		return err
 	}
-	insert, err := c.conn.PrepareContext(ctx, "INSERT INTO blob_chunks (blob_hash, seq, size, data) VALUES (?, ?, ?, ?)")
-	if err != nil {
-		return err
-	}
-	defer insert.Close()
 	seq := 0
 	return chunks(func(chunk []byte) error {
 		data := chunk
@@ -356,7 +351,8 @@ func (c *Container) storeBlob(ctx context.Context, hash []byte, size int64, chun
 				return err
 			}
 		}
-		_, err := insert.ExecContext(ctx, hash, seq, len(chunk), data)
+		_, err := c.conn.ExecContext(ctx, "INSERT INTO blob_chunks (blob_hash, seq, size, data) VALUES (?, ?, ?, ?)",
+			hash, seq, len(chunk), data)
 		seq++
 		return err
 	})
@@ -509,11 +505,11 @@ func (c *Container) nextLabelOf(ctx context.Context, file Node) (string, error) 
 	if file.Head == nil {
 		return "1", nil
 	}
-	rows, err := c.conn.QueryContext(ctx, "SELECT id, parent_id, version FROM versions WHERE node_id = ?", file.ID[:])
+	rows, done, err := c.conn.query(ctx, "SELECT id, parent_id, version FROM versions WHERE node_id = ?", file.ID[:])
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
+	defer done()
 	head := *file.Head
 	used := map[string]bool{}
 	var parentLabel string
@@ -522,6 +518,9 @@ func (c *Container) nextLabelOf(ctx context.Context, file Node) (string, error) 
 		var id, parent []byte
 		var label string
 		if err := rows.Scan(&id, &parent, &label); err != nil {
+			return "", err
+		}
+		if err := storedText(label); err != nil {
 			return "", err
 		}
 		used[label] = true
@@ -536,14 +535,17 @@ func (c *Container) nextLabelOf(ctx context.Context, file Node) (string, error) 
 		return "", err
 	}
 	// strings of hard-deleted versions are never used again
-	buried, err := c.conn.QueryContext(ctx, "SELECT version FROM tombstones WHERE node_id = ?", file.ID[:])
+	buried, buriedDone, err := c.conn.query(ctx, "SELECT version FROM tombstones WHERE node_id = ?", file.ID[:])
 	if err != nil {
 		return "", err
 	}
-	defer buried.Close()
+	defer buriedDone()
 	for buried.Next() {
 		var label string
 		if err := buried.Scan(&label); err != nil {
+			return "", err
+		}
+		if err := storedText(label); err != nil {
 			return "", err
 		}
 		used[label] = true

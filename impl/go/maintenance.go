@@ -30,6 +30,9 @@ const (
 	// ProblemDamagedContent: chunks missing, of the wrong size, or not
 	// matching the content's hash.
 	ProblemDamagedContent ProblemKind = "damaged_content"
+	// ProblemMissingIndex: an index that only speeds things up is missing
+	// (files written before it was added); Repair creates it.
+	ProblemMissingIndex ProblemKind = "missing_index"
 )
 
 // Problem is one problem Check found.
@@ -87,7 +90,7 @@ func (c *Container) problems(ctx context.Context, content bool) ([]Problem, erro
 		return nil, err
 	}
 	if err := c.eachRow(ctx, "WITH RECURSIVE down(id) AS (SELECT id FROM nodes WHERE parent_id IS NULL "+
-		"  UNION SELECT n.id FROM nodes n JOIN down ON n.parent_id = down.id) "+
+		childStep+") "+
 		"SELECT id FROM nodes WHERE id NOT IN (SELECT id FROM down) ORDER BY id", nil, func(rows *sql.Rows) error {
 		var raw []byte
 		if err := rows.Scan(&raw); err != nil {
@@ -112,6 +115,13 @@ func (c *Container) problems(ctx context.Context, content bool) ([]Problem, erro
 			return nil
 		}); err != nil {
 		return nil, err
+	}
+	missing, _, err := c.missingIndexes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range missing {
+		add(ProblemMissingIndex, "index %s", name)
 	}
 	if !content {
 		return problems, nil
@@ -217,20 +227,24 @@ func (c *Container) blobDamage(ctx context.Context, hash []byte, size int64, sea
 var errDamaged = errors.New("damaged")
 
 // Repair fixes what can be fixed without losing anything a user made: it
-// rebuilds the indexes and removes content no version uses and rows that
+// creates missing optimisation indexes, rebuilds the indexes and removes content no version uses and rows that
 // belong to nothing (chunks, properties, previews and signatures whose owner
 // is gone). It returns what Check(ctx, content) still finds afterwards:
 // damaged content and broken nodes or versions need a backup.
 func (c *Container) Repair(ctx context.Context, content bool) ([]Problem, error) {
 	err := c.change(ctx, func(int64) error {
-		for _, stmt := range []string{
+		_, create, err := c.missingIndexes(ctx)
+		if err != nil {
+			return err
+		}
+		for _, stmt := range append(create,
 			"REINDEX",
 			"DELETE FROM blob_chunks WHERE blob_hash NOT IN (SELECT hash FROM blobs)",
 			"DELETE FROM node_properties WHERE node_id NOT IN (SELECT id FROM nodes)",
 			"DELETE FROM previews WHERE node_id NOT IN (SELECT id FROM nodes)",
 			"DELETE FROM signatures WHERE version_id IS NOT NULL AND version_id NOT IN (SELECT id FROM versions)",
 			"DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)",
-		} {
+		) {
 			if _, err := c.conn.ExecContext(ctx, stmt); err != nil {
 				return err
 			}
@@ -268,11 +282,11 @@ func (c *Container) Compact(ctx context.Context) (int64, error) {
 
 // eachRow runs query and calls f for each row.
 func (c *Container) eachRow(ctx context.Context, query string, args []any, f func(*sql.Rows) error) error {
-	rows, err := c.conn.QueryContext(ctx, query, args...)
+	rows, done, err := c.conn.query(ctx, query, args...)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer done()
 	for rows.Next() {
 		if err := f(rows); err != nil {
 			return err

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"filippo.io/edwards25519"
 )
 
 // SignatureStatus is what Verify finds.
@@ -73,7 +75,11 @@ func (c *Container) SignVersion(ctx context.Context, file, version ID, key crypt
 				return err
 			}
 		}
-		return c.addSignature(ctx, sid, &version, key, pub, signer, c.versionPayload(v), now)
+		payload, err := c.versionPayload(v)
+		if err != nil {
+			return err
+		}
+		return c.addSignature(ctx, sid, &version, key, pub, signer, payload, now)
 	})
 }
 
@@ -124,7 +130,7 @@ func (c *Container) Verify(ctx context.Context, id ID) (status SignatureStatus, 
 		if g.Scheme != "ed25519" {
 			return fail(CodeUnsupportedVersion, "%s signatures need a newer version of this package", g.Scheme)
 		}
-		if len(g.PublicKey) != ed25519.PublicKeySize || !ed25519.Verify(g.PublicKey, g.Payload, g.Signature) {
+		if !verifyEd25519(g.PublicKey, g.Payload, g.Signature) {
 			status = SignatureInvalid
 			return nil
 		}
@@ -135,7 +141,9 @@ func (c *Container) Verify(ctx context.Context, id ID) (status SignatureStatus, 
 			}
 			status = SignatureChanged
 		} else {
-			now = c.versionPayload(v)
+			if now, err = c.versionPayload(v); err != nil {
+				return err
+			}
 			status = SignatureInvalid
 		}
 		if string(now) == string(g.Payload) {
@@ -179,6 +187,46 @@ func ed25519Public(key crypto.Signer) (ed25519.PublicKey, error) {
 		return nil, fmt.Errorf("amqhora: the signing key is not an Ed25519 key")
 	}
 	return pub, nil
+}
+
+// verifyEd25519 is libsodium's crypto_sign_verify_detached, the strict rule
+// every implementation follows: crypto/ed25519 checks s < L and the
+// cofactorless equation with R compared byte for byte; this adds that the
+// public key is a canonical encoding (y < p) of a point that is not of small
+// order, and that R is not a point of small order.
+func verifyEd25519(public, message, signature []byte) bool {
+	if len(public) != ed25519.PublicKeySize || len(signature) != ed25519.SignatureSize {
+		return false
+	}
+	if !canonicalY(public) || smallOrder(public) || smallOrder(signature[:32]) {
+		return false
+	}
+	return ed25519.Verify(public, message, signature)
+}
+
+// canonicalY reports whether the y coordinate of an encoded point, the
+// sign bit cleared, is less than p = 2^255 - 19.
+func canonicalY(b []byte) bool {
+	if b[31]&0x7f != 0x7f {
+		return true
+	}
+	for i := 30; i > 0; i-- {
+		if b[i] != 0xff {
+			return true
+		}
+	}
+	return b[0] < 0xed
+}
+
+// smallOrder reports whether an encoding is of a point of small order (8P is
+// the identity). One that is no point at all is not: verification fails for
+// it later anyway.
+func smallOrder(b []byte) bool {
+	p, err := new(edwards25519.Point).SetBytes(b)
+	if err != nil {
+		return false
+	}
+	return new(edwards25519.Point).MultByCofactor(p).Equal(edwards25519.NewIdentityPoint()) == 1
 }
 
 func checkSigner(signer string) error {
@@ -231,6 +279,9 @@ func (c *Container) signatures(ctx context.Context, where string, args ...any) (
 		if g.Version, err = optionalID(version); err != nil {
 			return nil, err
 		}
+		if err := storedText(signer.String); err != nil {
+			return nil, err
+		}
 		g.Signer, g.CreatedAt = signer.String, millis(created)
 		found = append(found, g)
 	}
@@ -238,8 +289,9 @@ func (c *Container) signatures(ctx context.Context, where string, args ...any) (
 }
 
 // versionPayload is what a signature of v covers: of a sealed version's
-// comment and author only their MACs, which need the key.
-func (c *Container) versionPayload(v Version) []byte {
+// comment and author only their MACs, which need the key (ErrLocked without
+// it, also in a damaged file that has sealed content but no keys).
+func (c *Container) versionPayload(v Version) ([]byte, error) {
 	fields := jcsObject{
 		"scope": "version", "node_id": v.File.String(), "version_id": v.ID.String(), "blob_hash": v.Hash,
 		"size": v.Size, "media_type": v.MediaType, "created_at": v.CreatedAt.UnixMilli(),
@@ -248,12 +300,15 @@ func (c *Container) versionPayload(v Version) []byte {
 		switch {
 		case text == "":
 		case v.Sealed:
+			if c.key == nil {
+				return nil, fail(CodeLocked, "the container is locked")
+			}
 			fields[key+"_mac"] = hex.EncodeToString(mac(c.key.content, []byte(text)))
 		default:
 			fields[key] = text
 		}
 	}
-	return []byte(fields.jcs())
+	return []byte(fields.jcs()), nil
 }
 
 // containerPayload is what a signature of the container at the time now

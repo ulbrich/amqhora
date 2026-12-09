@@ -2,7 +2,8 @@
 /// and [openContainer], or any SQLite database of `package:sqlite3` with
 /// [AmqhoraContainer.create] and [AmqhoraContainer.open]. For mobile, desktop
 /// and the command line; signatures and field encryption need libsodium
-/// ([Sodium]).
+/// ([Sodium]), which also speeds up hashing (without it, hashing runs in
+/// Dart).
 library;
 
 export 'src/container.dart'
