@@ -225,6 +225,16 @@ pub(crate) fn open_with(key: &[u8; 32], key_id: &[u8; KEY_ID_SIZE], context: &[u
     Some(body)
 }
 
+/// A row of `encryption_keys` without its label and time, from
+/// [`Inner::wrap_key`].
+pub(crate) struct WrappedKey {
+    wid: Id,
+    key_id: [u8; KEY_ID_SIZE],
+    kdf: Kdf,
+    params: Option<String>,
+    wrapped: Vec<u8>,
+}
+
 /// A password or a raw key.
 #[derive(Clone, Copy)]
 pub(crate) enum Secret<'a> {
@@ -642,15 +652,44 @@ impl Inner {
         Ok(DataKey::new(id, &secret))
     }
 
-    /// Stores `key` wrapped with a password (Argon2id) or a raw key.
-    pub(crate) fn insert_wrapping(
-        &self,
-        wid: Id,
-        key: &DataKey,
-        secret: Secret<'_>,
-        label: &str,
-        now: i64,
-    ) -> Result<()> {
+    /// The checks of [`Container::add_password`] after the ID, in the
+    /// model's order; returns the secret and whether a new data key is
+    /// needed.
+    fn add_checks<'a>(&self, wid: Id, secret: Option<Secret<'a>>, label: &str) -> Result<(Secret<'a>, bool)> {
+        self.check_new_id(wid)?;
+        let secret = check_secret(secret, label)?;
+        if self.key.is_some() {
+            return Ok((secret, false));
+        }
+        if self.encrypted()? {
+            return Err(fail(Code::Locked, "the container is locked"));
+        }
+        Ok((secret, true))
+    }
+
+    /// The wrapping [`Container::add_password`] stores: of a new data key
+    /// if `create` (returned with it), else of the container's.
+    fn add_wrapping(&self, wid: Id, create: bool, secret: Secret<'_>) -> Result<(Option<DataKey>, WrappedKey)> {
+        if create {
+            let (key, w) = self.new_wrapped_key(wid, secret)?;
+            return Ok((Some(key), w));
+        }
+        Ok((None, self.wrap_key(wid, self.key()?, secret)?))
+    }
+
+    /// A new data key and its wrapping with `secret`: draws the key, its
+    /// key ID, then what [`Inner::wrap_key`] draws.
+    pub(crate) fn new_wrapped_key(&self, wid: Id, secret: Secret<'_>) -> Result<(DataKey, WrappedKey)> {
+        let key = self.new_data_key()?;
+        let w = self.wrap_key(wid, &key, secret)?;
+        Ok((key, w))
+    }
+
+    /// Wraps `key` for the key wrapping `wid` with a password (Argon2id:
+    /// a salt, then a nonce from the random source) or a raw key (a nonce).
+    /// Argon2id is slow, so callers do this before the write lock when they
+    /// can (see [`Container::add_password`]); it reads nothing from the file.
+    pub(crate) fn wrap_key(&self, wid: Id, key: &DataKey, secret: Secret<'_>) -> Result<WrappedKey> {
         let context = seal_context("encryption_keys.wrapped_key", &[&wid.0]);
         let (params, wrapped) = match secret {
             Secret::Raw(kek) => (None, seal_with(self.random.as_ref(), kek, &key.id, &context, &key.key)?),
@@ -668,13 +707,18 @@ impl Inner {
                 (Some(text), seal_with(self.random.as_ref(), &kek, &key.id, &context, &key.key)?)
             }
         };
+        Ok(WrappedKey { wid, key_id: key.id, kdf: secret.kdf(), params, wrapped })
+    }
+
+    /// Stores a key wrapping made by [`Inner::wrap_key`].
+    pub(crate) fn insert_wrapping(&self, w: &WrappedKey, label: &str, now: i64) -> Result<()> {
         let label = (!label.is_empty()).then_some(label);
         self.conn
             .prepare_cached(
                 "INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) \
                  VALUES (?, ?, ?, ?, ?, ?, ?)",
             )?
-            .execute(params![wid, &key.id[..], secret.kdf().as_str(), params, wrapped, label, now])?;
+            .execute(params![w.wid, &w.key_id[..], w.kdf.as_str(), w.params, w.wrapped, label, now])?;
         Ok(())
     }
 
@@ -759,25 +803,31 @@ impl Container {
     fn add_secret(&self, secret: Option<Secret<'_>>, label: &str) -> Result<Id> {
         // the lock is held across the transaction and the key change
         let mut inner = self.guard();
+        let (wid, now) = (inner.ids.next_id(), inner.now());
+        // Argon2id takes long: if the checks pass now, draw and wrap before
+        // the write lock, with the draws the transaction would make, in its
+        // order; the transaction checks again. Nothing it wraps depends on
+        // the file, only whether a data key is created.
+        let mut early = match inner.transaction(false, |i| i.add_checks(wid, secret, label)) {
+            Ok((secret, create)) => Some(inner.add_wrapping(wid, create, secret)?),
+            Err(_) => None,
+        };
         let mut created: Option<DataKey> = None;
-        let id = inner.insert_new_locked(|i, wid, now| {
-            let secret = check_secret(secret, label)?;
-            let key = match &i.key {
-                Some(k) => k,
-                None => {
-                    if i.encrypted()? {
-                        return Err(fail(Code::Locked, "the container is locked"));
-                    }
-                    &*created.insert(i.new_data_key()?)
-                }
+        inner.transaction(true, |i| {
+            let (secret, create) = i.add_checks(wid, secret, label)?;
+            let (key, w) = match early.take() {
+                Some(e) if e.0.is_some() == create => e,
+                _ => i.add_wrapping(wid, create, secret)?,
             };
-            i.insert_wrapping(wid, key, secret, label, now)
+            i.insert_wrapping(&w, label, now)?;
+            created = key;
+            Ok(())
         })?;
         // a new key that was not committed is dropped, and so wiped
         if let Some(k) = created {
             inner.key = Some(k);
         }
-        Ok(id)
+        Ok(wid)
     }
 
     /// Unlocks the container with a password: `NOT_ENCRYPTED` if it has

@@ -4,9 +4,9 @@ import "testing"
 
 func TestFileURI(t *testing.T) {
 	for in, want := range map[string]string{
-		"/tmp/a b.amqhora":   "file:///tmp/a%20b.amqhora?mode=rw",
-		`C:/Users/x.amqhora`: "file:///C:/Users/x.amqhora?mode=rw",
-		"/tmp/q?#%.amqhora":  "file:///tmp/q%3F%23%25.amqhora?mode=rw",
+		"/tmp/a b.amqhora":   "file:///tmp/a%20b.amqhora?mode=rw&_defensive=1",
+		`C:/Users/x.amqhora`: "file:///C:/Users/x.amqhora?mode=rw&_defensive=1",
+		"/tmp/q?#%.amqhora":  "file:///tmp/q%3F%23%25.amqhora?mode=rw&_defensive=1",
 	} {
 		if got := fileURI(in); got != want {
 			t.Errorf("fileURI(%q) = %q, want %q", in, got, want)

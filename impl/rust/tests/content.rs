@@ -145,3 +145,46 @@ fn compressed_content_is_unsupported() {
     raw_sql(&t.path, "UPDATE blobs SET compression = 'deflate'");
     assert_eq!(code(c.read(f)), Code::UnsupportedVersion);
 }
+
+// The version strings of hard-deleted versions are never used again; with
+// many of them, the next string is found without reading them all.
+#[test]
+fn labels_with_many_tombstones() {
+    let (c, _t) = new_container();
+    let file = c.create_file(Id::ROOT, "a.txt").unwrap();
+    let label = |v: Id| c.version(v).unwrap().label;
+    let write = |s: &str| c.write(file, s.as_bytes(), "text/plain", VersionOptions::new()).unwrap();
+    let mut head = write("0");
+    // keep_copies 0: every write leaves a tombstone of the version before
+    for i in 2..=3000 {
+        head = write(&i.to_string());
+        assert_eq!(label(head), i.to_string());
+    }
+    assert_eq!(c.dump().unwrap().tombstones.len(), 2999);
+    c.set_keep_copies(file, None).unwrap();
+    let next = write("next");
+    assert_eq!(label(next), "3001");
+    c.set_head(file, head).unwrap();
+    let b1 = write("b1");
+    c.set_head(file, head).unwrap();
+    let b2 = write("b2");
+    assert_eq!((label(b1), label(b2)), ("3000.1.1".into(), "3000.2.1".into()));
+    c.set_head(file, head).unwrap();
+    c.soft_delete_version(file, b1).unwrap();
+    c.soft_delete_version(file, b2).unwrap();
+    c.empty_trash().unwrap();
+    assert_eq!(label(write("b3")), "3000.3.1", "branches of hard-deleted versions count");
+    // the incremented string of a head without a child, but hard-deleted
+    c.set_head(file, next).unwrap();
+    let after = write("after");
+    assert_eq!(label(after), "3002");
+    c.set_head(file, next).unwrap();
+    c.soft_delete_version(file, after).unwrap();
+    c.empty_trash().unwrap();
+    let branch = write("branch");
+    assert_eq!(label(branch), "3001.1.1");
+    assert_eq!(label(write("on")), "3001.1.2");
+    // a head with a child branches below it
+    c.set_head(file, branch).unwrap();
+    assert_eq!(label(write("again")), "3001.1.1.1.1");
+}

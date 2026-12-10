@@ -115,6 +115,8 @@ class ExchangeTest {
         val descriptor: Boolean = false,
         val localExtra: ByteArray = ByteArray(0),
         val centralExtra: ByteArray = ByteArray(0),
+        /** The compressed data, if not that of deflating [data]. */
+        val compressed: ByteArray? = null,
     )
 
     private fun entry(name: String, data: ByteArray) = RawEntry(name = name.toByteArray(), data = data)
@@ -170,7 +172,7 @@ class ExchangeTest {
         val central = Le()
         for (e in entries) {
             val crc = crc32(e.data)
-            val stored = if (e.deflate) rawDeflate(e.data) else e.data
+            val stored = e.compressed ?: if (e.deflate) rawDeflate(e.data) else e.data
             val flags = e.flags or if (e.descriptor) 8 else 0
             val method = if (e.deflate) 8 else 0
             val offset = out.size.toLong()
@@ -1190,5 +1192,231 @@ class ExchangeTest {
     private companion object {
         /** The longest name a ZIP file holds. */
         const val MAX_NAME_ZIP = 0xffff
+    }
+
+    // A ZIP export streams each file: its content and deflated form are never whole in memory, and the local header
+    // is written once the sizes are known. The bytes are those of deflating each file whole, stored where that is no
+    // smaller, with no data descriptor, and the file ends with the end record (an incompressible last entry
+    // overwrote the deflated bytes written first).
+    @Test
+    fun zipExportStreamsEachFile() {
+        val dir = tempDir()
+        val rnd = java.util.Random(3)
+
+        fun rand(n: Int) = ByteArray(n).also(rnd::nextBytes)
+        val contents =
+            linkedMapOf(
+                "a/low.bin" to ByteArray(20_000) { rnd.nextInt(16).toByte() },
+                "a/mixed.bin" to rand(3000) + ByteArray(9000) { (it % 7).toByte() },
+                "a/text.txt" to ByteArray(3 * 1024 + 17) { "abcdefgh $it\n"[it % 11].code.toByte() },
+                "empty" to ByteArray(0),
+                "one" to byteArrayOf(1),
+                "sealed.txt" to ByteArray(5000) { 'x'.code.toByte() },
+                "z-random.bin" to rand(10_001),
+            )
+        val path = dir.resolve("x.zip")
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 1024).first.use { c ->
+            c.addPassword("pw")
+            val a = c.createFolder(Id.ROOT, "a")
+            for ((name, data) in contents) {
+                val inA = name.startsWith("a/")
+                val f = c.createFile(if (inA) a else Id.ROOT, name.substringAfter('/'))
+                if (data.isNotEmpty() || name == "empty") {
+                    c.write(f, data, "application/octet-stream", VersionOptions(sealed = name == "sealed.txt"))
+                }
+            }
+            c.export(path, Archive.ZIP)
+        }
+        val zip = Files.readAllBytes(path)
+        val le = ByteBuffer.wrap(zip).order(ByteOrder.LITTLE_ENDIAN)
+        var at = 0
+        val seen = ArrayList<String>()
+        while (le.getInt(at) == 0x04034b50) {
+            val flags = le.getShort(at + 6).toInt()
+            val method = le.getShort(at + 8).toInt()
+            val crc = le.getInt(at + 14).toLong() and 0xffffffffL
+            val stored = le.getInt(at + 18)
+            val size = le.getInt(at + 22)
+            val nameLength = le.getShort(at + 26).toInt()
+            val extraLength = le.getShort(at + 28).toInt()
+            val name = String(zip, at + 30, nameLength, Charsets.UTF_8)
+            val dataAt = at + 30 + nameLength + extraLength
+            val data = zip.copyOfRange(dataAt, dataAt + stored)
+            assertEquals(0, flags and 8, "$name: a data descriptor")
+            seen.add(name)
+            val want = contents[name]
+            if (want == null) {
+                assertEquals("a/", name)
+            } else {
+                val deflated = if (want.isEmpty()) want else rawDeflate(want)
+                val deflate = want.isNotEmpty() && deflated.size < want.size
+                assertEquals(if (deflate) 8 else 0, method, name)
+                assertContentEquals(if (deflate) deflated else want, data, name)
+                assertEquals(want.size, size, name)
+                assertEquals(crc32(want), crc, name)
+            }
+            at = dataAt + stored
+        }
+        assertEquals(listOf("a/") + contents.keys, seen)
+        assertEquals(0x02014b50, le.getInt(at), "the central directory follows the last entry")
+        val end = zip.size - 22
+        assertEquals(0x06054b50, le.getInt(end), "the file ends with the end record")
+        assertEquals(at, le.getInt(end + 16), "where the central directory starts")
+        assertEquals(end - at, le.getInt(end + 12), "the size of the central directory")
+    }
+
+    // A folder export claims its target with an empty folder and renames over it: a folder someone else makes there
+    // after the first check is not replaced, nor is the claimed folder once someone put something into it.
+    @Test
+    fun folderExportNeverReplacesAFolderMadeInBetween() {
+        if (!unix) return
+        val dir = tempDir()
+        val built = Files.createDirectory(dir.resolve("built"))
+        Files.writeString(built.resolve("f"), "f")
+        val target = dir.resolve("out")
+        Files.createDirectory(target)
+        assertFailsWith<FileAlreadyExistsException>("an empty folder there") { moveIntoPlace(built, target) }
+        assertTrue(Files.exists(built.resolve("f")) && listDir(target).isEmpty(), "replaced")
+        Files.delete(target)
+        // something put into the claimed folder
+        assertFailsWith<FileAlreadyExistsException>("something put into it") {
+            moveIntoPlace(built, target) { Files.writeString(target.resolve("theirs"), "t") }
+        }
+        assertEquals(listOf("theirs"), listDir(target), "theirs went")
+        Files.delete(target.resolve("theirs"))
+        Files.delete(target)
+        moveIntoPlace(built, target)
+        assertEquals(listOf("f"), listDir(target))
+        assertFalse(exists(built))
+    }
+
+    // A folder import opens each file without following a link and checks that it is the one it listed: a folder above
+    // it replaced with a link, or another file renamed over it, after the listing is not read.
+    @Test
+    fun folderImportReadsOnlyWhatItListed() {
+        if (!unix) return
+        val dir = tempDir()
+        val elsewhere = writeFiles(dir.resolve("elsewhere"), "sub/a.txt" to "SECRET!")
+        testContainer(dir.resolve("c.amqhora")).first.use { c ->
+            val src = writeFiles(dir.resolve("src1"), "sub/a.txt" to "public!")
+            assertDamaged("a folder replaced with a link") {
+                c.import(
+                    src,
+                    Archive.FOLDER,
+                    Id.ROOT,
+                    ImportOptions(mediaTypeOf = {
+                        if (Files.isDirectory(src.resolve("sub"), LinkOption.NOFOLLOW_LINKS)) {
+                            Files.move(src.resolve("sub"), dir.resolve("moved"))
+                            Files.createSymbolicLink(src.resolve("sub"), elsewhere.resolve("sub"))
+                        }
+                        "text/plain"
+                    }),
+                )
+            }
+            val src2 = writeFiles(dir.resolve("src2"), "a.txt" to "public!")
+            assertDamaged("another file renamed over it") {
+                c.import(
+                    src2,
+                    Archive.FOLDER,
+                    Id.ROOT,
+                    ImportOptions(mediaTypeOf = {
+                        Files.writeString(dir.resolve("other.txt"), "SECRET!")
+                        Files.move(
+                            dir.resolve("other.txt"),
+                            src2.resolve("a.txt"),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        )
+                        "text/plain"
+                    }),
+                )
+            }
+            val src4 = writeFiles(dir.resolve("src4"), "a.txt" to "public!")
+            assertDamaged("a link put in its place") {
+                c.import(
+                    src4,
+                    Archive.FOLDER,
+                    Id.ROOT,
+                    ImportOptions(mediaTypeOf = {
+                        Files.delete(src4.resolve("a.txt"))
+                        Files.createSymbolicLink(src4.resolve("a.txt"), elsewhere.resolve("sub/a.txt"))
+                        "text/plain"
+                    }),
+                )
+            }
+            assertEquals(emptyList(), c.children(Id.ROOT), "something was imported")
+            val src3 = writeFiles(dir.resolve("src3"), "sub/a.txt" to "public!")
+            assertEquals(1, c.import(src3, Archive.FOLDER))
+        }
+    }
+
+    /**
+     * [data] deflated (raw with [nowrap], else zlib) and flushed before the end, so that the stream without its last
+     * byte still gives all of [data] but has not ended.
+     */
+    private fun flushedDeflate(data: ByteArray, nowrap: Boolean): ByteArray {
+        val d = Deflater(Deflater.DEFAULT_COMPRESSION, nowrap)
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        d.setInput(data)
+        while (true) {
+            val n = d.deflate(buf, 0, buf.size, Deflater.SYNC_FLUSH)
+            out.write(buf, 0, n)
+            if (n < buf.size) break
+        }
+        d.finish()
+        while (!d.finished()) out.write(buf, 0, d.deflate(buf))
+        d.end()
+        return out.toByteArray()
+    }
+
+    // README 2.13: a deflated entry whose stream ends early, even after all the content came out, or that has data
+    // after its end, is damaged; in a ZIP file and in an SQLite Archive.
+    @Test
+    fun importDeflateStreamCutOrWithTrailingData() {
+        val dir = tempDir()
+        val data = "hello hello hello hello".toByteArray()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val raw = flushedDeflate(data, nowrap = true)
+            val zlibbed = flushedDeflate(data, nowrap = false)
+            val cases =
+                listOf(
+                    "whole" to raw,
+                    "cut" to raw.copyOf(raw.size - 1),
+                    "trailing" to raw + "junk".toByteArray(),
+                    "trailing zero" to raw + byteArrayOf(0),
+                )
+            for ((what, compressed) in cases) {
+                val path = dir.resolve("$what.zip")
+                Files.write(
+                    path,
+                    rawZip(
+                        listOf(
+                            RawEntry(name = "a".toByteArray(), data = data, deflate = true, compressed = compressed),
+                        ),
+                    ),
+                )
+                if (what == "whole") {
+                    assertEquals(1, c.import(path, Archive.ZIP, c.createFolder(Id.ROOT, "zip-ok")), what)
+                } else {
+                    assertDamaged("zip $what") { c.import(path, Archive.ZIP) }
+                }
+            }
+            val sqlarCases =
+                listOf(
+                    "whole" to zlibbed,
+                    "cut" to zlibbed.copyOf(zlibbed.size - 1),
+                    "trailing" to zlibbed + "junk".toByteArray(),
+                )
+            for ((what, compressed) in sqlarCases) {
+                val path = dir.resolve("$what.sqlar")
+                newSqlar(path, listOf(t("a"), 0x81a4, 0, data.size, b(compressed)))
+                if (what == "whole") {
+                    assertEquals(1, c.import(path, Archive.SQLAR, c.createFolder(Id.ROOT, "sqlar-ok")), what)
+                } else {
+                    assertDamaged("sqlar $what") { c.import(path, Archive.SQLAR) }
+                }
+            }
+            assertEquals(listOf("sqlar-ok", "zip-ok"), children(c).map { it.name })
+        }
     }
 }

@@ -222,10 +222,44 @@ private interface ImportSource : AutoCloseable {
     override fun close() {}
 }
 
-/** A folder of the file system, without following links; files are read when they are imported. */
-private class FolderSource(override val items: List<ImportItem>, private val paths: List<Path?>) : ImportSource {
-    override fun open(k: Int): InputStream =
-        Files.newInputStream(paths[k] ?: throw InternalException("a folder has no content"), LinkOption.NOFOLLOW_LINKS)
+/**
+ * A folder of the file system, without following links; files are read when they are imported. Each file is opened
+ * with `O_NOFOLLOW` and must then be the one listed (the same file key: device and inode), so that a link or another
+ * file put in its place, or in place of a folder above it, after the listing is not read.
+ */
+private class FolderSource(
+    override val items: List<ImportItem>,
+    private val paths: List<Path?>,
+    private val keys: List<Any?>,
+) : ImportSource {
+    override fun open(k: Int): InputStream {
+        val path = paths[k] ?: throw InternalException("a folder has no content")
+        val key = keys[k]
+        val stream =
+            try {
+                Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)
+            } catch (e: IOException) {
+                // ELOOP: a link now; or another file: content that changed
+                if (Files.isSymbolicLink(path) || (key != null && fileKey(path).let { it != null && it != key })) {
+                    throw changed()
+                }
+                throw e
+            }
+        try {
+            // the JDK cannot read the attributes of an open file, so those of the path, once it is open
+            if (key != null && fileKey(path) != key) throw changed()
+        } catch (e: Throwable) {
+            stream.close()
+            throw e
+        }
+        return stream
+    }
+
+    private fun fileKey(path: Path): Any? = try {
+        Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+    } catch (_: IOException) {
+        null
+    }
 
     /** One entry of a folder with its name as bytes. */
     private class Entry(val path: Path, val name: ByteArray)
@@ -239,6 +273,8 @@ private class FolderSource(override val items: List<ImportItem>, private val pat
             val base = root.toRealPath()
             val items = ArrayList<ImportItem>()
             val paths = ArrayList<Path?>()
+            // where the file system has them (null on some): device and inode
+            val keys = ArrayList<Any?>()
             // per folder on the way down: its path and the entries still to go, a stack rather than recursion
             val stack = ArrayList<Pair<ByteArray, Iterator<Entry>>>()
             stack.add(ByteArray(0) to sortedEntries(base).iterator())
@@ -254,13 +290,15 @@ private class FolderSource(override val items: List<ImportItem>, private val pat
                 if (attrs.isDirectory) {
                     items.add(ImportItem(path, null))
                     paths.add(null)
+                    keys.add(null)
                     stack.add(path + '/'.code.toByte() to sortedEntries(e.path).iterator())
                 } else if (attrs.isRegularFile) {
                     items.add(ImportItem(path, attrs.size()))
                     paths.add(e.path)
+                    keys.add(attrs.fileKey())
                 } // links and special files are skipped
             }
-            return FolderSource(items, paths)
+            return FolderSource(items, paths, keys)
         }
 
         /** The entries of a folder, by the bytes of their names. */
@@ -370,7 +408,7 @@ private class SqlarSource(
         val data = stored ?: throw notBlob()
         // zlib-compressed unless it is as long as the file
         if (data.size.toLong() == item.size) return ByteArrayInputStream(data)
-        return InflatingStream(ByteArrayInputStream(data), Inflater(false), raw = false)
+        return InflatingStream(ByteArrayInputStream(data), Inflater(false))
     }
 
     companion object {

@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use flate2::write::ZlibEncoder;
 use rusqlite::{OpenFlags, params};
 
-use super::{Archive, SQLAR_DIRECTORY, SQLAR_FILE, must_not_exist, random_suffix};
+use super::{Archive, SQLAR_DIRECTORY, SQLAR_FILE, must_not_exist, random_suffix, rename_no_replace};
 use crate::container::{Container, Inner, open_database, remove_database_files};
 use crate::content::Version;
 use crate::error::{Code, Error, Result, fail};
@@ -305,9 +305,7 @@ fn export_folder(i: &Inner, path: &Path, items: &[ExportItem]) -> Result<()> {
         f.sync_all()?;
         f.set_modified(system_time(item.modified))?;
     }
-    must_not_exist(path)?;
-    fs::rename(&out, path)?;
-    Ok(())
+    rename_no_replace(&out, path)
 }
 
 /// Writes a new ZIP file; on failure it removes it. It fails with
@@ -335,9 +333,11 @@ fn export_zip(i: &Inner, path: &Path, items: &[ExportItem]) -> Result<()> {
     let mut w = ZipWriter::create(path)?;
     let written = items
         .iter()
-        .try_for_each(|item| {
-            let content = if item.is_file() { Some(item.read(i)?) } else { None };
-            w.add(&item.path, item.modified, content.as_deref())
+        .try_for_each(|item| match &item.content {
+            ExportContent::Folder => w.add_dir(&item.path, item.modified),
+            // content is read chunk by chunk, never whole
+            ExportContent::File(None) => w.add_file(&item.path, item.modified, 0, |_| Ok(())),
+            ExportContent::File(Some(v)) => w.add_file(&item.path, item.modified, v.size, |f| i.each_chunk(v, f)),
         })
         .and_then(|()| w.finish());
     if written.is_err() {

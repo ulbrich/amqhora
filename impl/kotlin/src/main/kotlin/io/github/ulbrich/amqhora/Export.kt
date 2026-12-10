@@ -4,12 +4,14 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.FileAlreadyExistsException
+import java.nio.file.FileSystems
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.SimpleFileVisitor
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
@@ -33,6 +35,11 @@ private class ExportItem(
 ) {
     /** A file's content; empty without a version. */
     fun read(s: Session): ByteArray = version?.let { s.readBlob(it) } ?: ByteArray(0)
+
+    /** Passes a file's content to [f] piece by piece, checked as [readBlob] checks it; nothing without a version. */
+    fun eachPiece(s: Session, f: (ByteArray) -> Unit) {
+        version?.let { s.eachBlobPiece(it, f) }
+    }
 }
 
 /** [Container.export]. */
@@ -165,11 +172,13 @@ private fun removeTree(dir: Path) {
     }
 }
 
-/** Writes all of [data] to [path], which must not exist, and syncs it. */
-private fun writeNew(path: Path, data: ByteArray) {
+/** Writes what [content] passes to its argument, piece by piece, to [path], which must not exist, and syncs it. */
+private fun writeNew(path: Path, content: ((ByteArray) -> Unit) -> Unit) {
     FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW).use { ch ->
-        val buf = ByteBuffer.wrap(data)
-        while (buf.hasRemaining()) ch.write(buf)
+        content { piece ->
+            val buf = ByteBuffer.wrap(piece)
+            while (buf.hasRemaining()) ch.write(buf)
+        }
         ch.force(true)
     }
 }
@@ -215,16 +224,61 @@ private fun Session.exportFolder(path: Path, items: List<ExportItem>) {
                     Files.createDirectory(target)
                     continue
                 }
-                writeNew(target, item.read(this))
+                writeNew(target) { sink -> item.eachPiece(this, sink) }
             } catch (_: FileAlreadyExistsException) {
                 throw clash()
             }
             Files.setLastModifiedTime(target, exportFileTime(item.modified))
         }
-        mustNotExist(path)
-        Files.move(out, path)
+        moveIntoPlace(out, path)
     } finally {
         removeTree(temporary)
+    }
+}
+
+/**
+ * Renames the finished folder [from] to [to], which must not exist (else [FileAlreadyExistsException]).
+ *
+ * The JDK offers no rename that refuses to replace its target (`renameat2` with `RENAME_NOREPLACE` on Linux,
+ * `renamex_np` with `RENAME_EXCL` on macOS) without native code, and `Files.move` checks for the target before it
+ * renames, so an empty folder made at [to] in between would be replaced. On a POSIX file system the target is claimed
+ * first instead: an empty folder made there, which fails if anything is there, then [from] renamed over it with
+ * `rename(2)` (`ATOMIC_MOVE`), which replaces an empty folder and nothing else. Only someone who removes the claimed
+ * folder and makes another in its place in the moment before the rename can still have theirs replaced. Elsewhere
+ * (Windows) it checks and moves. [beforeRename] is for tests: it runs between the claim and the rename.
+ */
+internal fun moveIntoPlace(from: Path, to: Path, beforeRename: () -> Unit = {}) {
+    val fs = to.fileSystem
+    if (fs != FileSystems.getDefault() || !fs.supportedFileAttributeViews().contains("posix")) {
+        mustNotExist(to)
+        Files.move(from, to)
+        return
+    }
+    Files.createDirectory(to)
+
+    fun key(): Any? = try {
+        Files.readAttributes(to, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+    } catch (_: IOException) {
+        null
+    }
+    val claimed = key() ?: throw FileAlreadyExistsException(to.toString(), null, "it was replaced")
+    try {
+        beforeRename()
+        if (key() != claimed) throw FileAlreadyExistsException(to.toString(), null, "it was replaced")
+        try {
+            Files.move(from, to, StandardCopyOption.ATOMIC_MOVE)
+        } catch (e: IOException) {
+            // ENOTEMPTY, which the JDK reports as a plain FileSystemException: someone put something into it
+            val untouched =
+                runCatching { key() == claimed && Files.newDirectoryStream(to).use { !it.iterator().hasNext() } }
+                    .getOrDefault(false)
+            if (!untouched) throw FileAlreadyExistsException(to.toString(), null, "something was put there")
+            throw e
+        }
+    } catch (e: Throwable) {
+        // the claimed folder goes if it is still ours and empty
+        runCatching { if (key() == claimed) Files.delete(to) }
+        throw e
     }
 }
 
@@ -237,7 +291,13 @@ private fun Session.exportZip(path: Path, items: List<ExportItem>) {
     var done = false
     try {
         ZipWriter.create(path).use { w ->
-            for (item in items) w.add(item.path, item.modified, if (item.isFile) item.read(this) else null)
+            for (item in items) {
+                if (!item.isFile) {
+                    w.addDirectory(item.path, item.modified)
+                } else {
+                    w.addFile(item.path, item.modified, item.size) { sink -> item.eachPiece(this, sink) }
+                }
+            }
             w.finish()
         }
         done = true

@@ -48,4 +48,4 @@ const sqliteInternalTables = {
 /// Indexes of the canonical schema that only make queries faster: a file
 /// written before they were added lacks them and is still a container (R9);
 /// `repair` creates them.
-const optimisationIndexes = {'nodes_parent', 'nodes_head'};
+const optimisationIndexes = {'nodes_parent', 'nodes_head', 'tombstones_version'};

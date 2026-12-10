@@ -7,6 +7,7 @@ import 'package:sqlite3/common.dart';
 import 'package:sqlite3/sqlite3.dart' show OpenMode, sqlite3;
 
 import 'chains.dart';
+import 'connection.dart';
 import 'container_info.dart';
 import 'database_files.dart';
 import 'encryption.dart';
@@ -17,6 +18,7 @@ import 'hashing.dart';
 import 'node.dart';
 import 'node_id.dart';
 import 'preview.dart';
+import 'safe_files.dart';
 import 'schema.dart';
 import 'schema_objects.dart';
 import 'signature.dart';
@@ -314,6 +316,7 @@ final class AmqhoraContainer {
     if (!db.autocommit) {
       throw StateError('Create or open a container outside a transaction');
     }
+    makeDefensive(db); // rule R10
     db.execute('PRAGMA foreign_keys = ON');
     db.execute('PRAGMA trusted_schema = OFF');
     db.execute('PRAGMA secure_delete = ON');
@@ -792,6 +795,16 @@ final class AmqhoraContainer {
   }
 
   Uint8List _readBlob(AmqhoraVersion v) {
+    final out = BytesBuilder(copy: false);
+    for (final piece in _blobPieces(v)) {
+      out.add(piece);
+    }
+    return out.takeBytes();
+  }
+
+  /// The content of [v], one chunk at a time; checks each chunk and, after
+  /// the last, the size and the hash (`CORRUPT`).
+  Iterable<Uint8List> _blobPieces(AmqhoraVersion v) sync* {
     final hash = _hexToBytes(v.hash);
     final blob = _select('SELECT compression, encryption FROM blobs WHERE hash = ?', [hash]).first;
     if (blob['compression'] != null) {
@@ -799,21 +812,21 @@ final class AmqhoraContainer {
     }
     final sealed = blob['encryption'] != null;
     if (sealed && _key == null) _fail(AmqhoraErrorCode.locked, 'The content is sealed and the container locked');
-    final out = BytesBuilder(copy: false);
+    final hashing = sealed ? Sha256Hasher.hmac(_key!.content) : Sha256Hasher();
+    var size = 0;
     for (final (i, chunk) in _storedChunks(hash).indexed) {
       var data = chunk.data ?? _fail(AmqhoraErrorCode.corrupt, 'Chunk $i of ${v.hash} is missing');
       if (sealed) data = _open(sealContext('blob_chunks.data', [hash, be64(chunk.seq)]), data);
       if (chunk.seq != i || data.length != chunk.size) {
         _fail(AmqhoraErrorCode.corrupt, 'Chunk $i of ${v.hash} is damaged');
       }
-      out.add(data);
+      hashing.add(data);
+      size += data.length;
+      yield data;
     }
-    final bytes = out.takeBytes();
-    final sum = sealed ? _hex(hmacSha256(_key!.content, bytes)) : _hex(sha256Of(bytes));
-    if (bytes.length != v.size || sum != v.hash) {
+    if (size != v.size || _hex(hashing.close()) != v.hash) {
       _fail(AmqhoraErrorCode.corrupt, 'Content ${v.hash} does not match its hash');
     }
-    return bytes;
   }
 
   /// The chunk list of the blob [hash]: sequence numbers and plain sizes, in
@@ -882,26 +895,36 @@ final class AmqhoraContainer {
     return label;
   }
 
+  /// The head's string with its last number incremented if that was never
+  /// used and the head has no child yet, else a new branch `head.b.1` with
+  /// the smallest `b` no string starts with, counting the strings of
+  /// hard-deleted versions too. Looks up only the strings that can collide,
+  /// so a write does not slow down as versions and tombstones collect.
   String _nextLabelOf(AmqhoraNode file) {
     final head = file.head;
     if (head == null) return '1';
-    final rows = _select('SELECT id, parent_id, version FROM versions WHERE node_id = ?', [file.id.bytes]);
-    // strings of hard-deleted versions are never used again
-    final used = {
-      for (final row in rows) row['version'] as String,
-      for (final row in _exact('SELECT ${exactColumn('version')} FROM tombstones WHERE node_id = ?', [file.id.bytes]))
-        row['version'] as String,
-    };
-    final parent = rows.firstWhere((row) => _id(row['id']) == head)['version'] as String;
-    final hasChild = rows.any((row) => row['parent_id'] != null && _id(row['parent_id']) == head);
+    final parent = _select('SELECT version FROM versions WHERE id = ?', [head.bytes]).first['version'] as String;
+    final hasChild = _flag('SELECT EXISTS (SELECT 1 FROM versions WHERE parent_id = ?)', [head.bytes]);
     final increment = _incrementLabel(parent);
-    if (!hasChild && !used.contains(increment)) return increment;
+    if (!hasChild && !_labelUsed(file, increment, '$increment\u0000')) return increment;
+    // the smallest b no string starts with "parent.b.": in byte order, those strings sort from "parent.b." up to
+    // "parent.b/" ("/" follows "."). SQLite compares them byte by byte, so a damaged string of a hard-deleted version
+    // (which no CHECK constrains) is never decoded, as in every implementation. Each b in use has a row of its own,
+    // so the loop ends.
     var b = 1;
-    while (used.any((u) => u.startsWith('$parent.$b.'))) {
+    while (_labelUsed(file, '$parent.$b.', '$parent.$b/')) {
       b++;
     }
     return '$parent.$b.1';
   }
+
+  /// Whether a version of [file], or a hard-deleted one (whose strings are never used again), has a string from
+  /// [from] up to, not including, [to], compared byte by byte.
+  bool _labelUsed(AmqhoraNode file, String from, String to) => _flag(
+    'SELECT EXISTS (SELECT 1 FROM versions WHERE node_id = ?1 AND version >= ?2 AND version < ?3) '
+    'OR EXISTS (SELECT 1 FROM tombstones WHERE node_id = ?1 AND version >= ?2 AND version < ?3)',
+    [file.id.bytes, from, to],
+  );
 
   AmqhoraVersion _versionFromRow(Map<String, Object?> row) => AmqhoraVersion(
     id: _id(row['id']),
@@ -1474,24 +1497,35 @@ final class AmqhoraContainer {
     }
     final wid = _ids.next();
     final now = _now();
+    void check() {
+      _checkNewId(wid);
+      _checkSecret(password, raw, label);
+      if (_key == null && _flag('SELECT EXISTS (SELECT 1 FROM encryption_keys)', [])) {
+        _fail(AmqhoraErrorCode.locked, 'The container is locked');
+      }
+    }
+
     DataKey? created;
+    _Derived? derived;
     try {
+      // Argon2id is slow: when the checks pass, derive before taking the
+      // write lock, drawing the data key and the salt in the same order as
+      // inside the transaction. When a check fails, nothing is drawn and the
+      // transaction reports the first error.
+      if (password != null && _passes(check)) {
+        if (_key == null) created = _newDataKey();
+        derived = _derive(password);
+      }
       _transaction(() {
-        _checkNewId(wid);
-        _checkSecret(password, raw, label);
-        var key = _key;
-        if (key == null) {
-          if (_flag('SELECT EXISTS (SELECT 1 FROM encryption_keys)', [])) {
-            _fail(AmqhoraErrorCode.locked, 'The container is locked');
-          }
-          final secret = _random.bytes(dataKeySize);
-          key = created = DataKey(_random.bytes(keyIdSize), secret);
-        }
-        _insertWrapping(wid, key, password, raw, label, now);
+        check(); // again: another connection may have written meanwhile
+        final key = _key ?? (created ??= _newDataKey());
+        _insertWrapping(wid, key, password, raw, label, now, derived: derived);
       });
     } catch (_) {
       created?.wipe();
       rethrow;
+    } finally {
+      derived?.kek.fillRange(0, derived.kek.length, 0);
     }
     if (created != null) _key = created;
     return wid;
@@ -1509,31 +1543,76 @@ final class AmqhoraContainer {
     }
   }
 
-  /// Stores [key] wrapped with a password (Argon2id) or a raw key.
-  void _insertWrapping(NodeId wid, DataKey key, Uint8List? password, Uint8List? raw, String? label, int now) {
-    var kdf = 'raw';
-    String? params;
-    var kek = raw;
-    if (password != null) {
-      final salt = _random.bytes(saltSize);
-      kdf = 'argon2id';
-      params = jsonEncode({'salt': _hex(salt), 'memory_kib': _argon2MemoryKiB, 'passes': _argon2Passes, 'lanes': 1});
-      kek = _sodium.argon2id(password, salt, memoryKiB: _argon2MemoryKiB, passes: _argon2Passes);
-    }
-    final wrapped = sealWith(
-      _sodium,
-      _random.bytes(nonceSize),
-      kek!,
-      key.id,
-      sealContext('encryption_keys.wrapped_key', [wid.bytes]),
-      key.key,
-    );
-    _run(
-      'INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) '
-      'VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [wid.bytes, key.id, kdf, params, wrapped, label == '' ? null : label, now],
-    );
+  /// A new data key from the random source: the key, then its key ID.
+  DataKey _newDataKey() {
+    final secret = _random.bytes(dataKeySize);
+    return DataKey(_random.bytes(keyIdSize), secret);
   }
+
+  /// Whether [checks] pass, run in a read transaction; their error, if any,
+  /// is left for the write transaction to report.
+  bool _passes(void Function() checks) {
+    try {
+      _transaction(write: false, checks);
+      return true;
+    } on AmqhoraException {
+      return false;
+    }
+  }
+
+  /// A new salt from the random source and the key [password] derives with
+  /// it at this container's cost.
+  _Derived _derive(Uint8List password) {
+    final salt = _random.bytes(saltSize);
+    return (salt: salt, kek: _sodium.argon2id(password, salt, memoryKiB: _argon2MemoryKiB, passes: _argon2Passes));
+  }
+
+  /// Stores [key] wrapped with a password (Argon2id) or a raw key. [derived]
+  /// is the salt and key already derived from [password], if any.
+  void _insertWrapping(
+    NodeId wid,
+    DataKey key,
+    Uint8List? password,
+    Uint8List? raw,
+    String? label,
+    int now, {
+    _Derived? derived,
+  }) => _storeWrapping(wid, key, _wrap(wid, key, password, raw, derived: derived), label, now);
+
+  /// [key] wrapped with a password (Argon2id, a new salt unless [derived]
+  /// gives salt and key) or a raw key, with a new nonce: what
+  /// `encryption_keys` stores.
+  _Wrapping _wrap(NodeId wid, DataKey key, Uint8List? password, Uint8List? raw, {_Derived? derived}) {
+    if (password == null) {
+      return (kdf: 'raw', params: null, wrapped: _wrapWith(wid, key, raw!));
+    }
+    final mine = derived == null;
+    final (:salt, :kek) = derived ?? _derive(password);
+    try {
+      return (
+        kdf: 'argon2id',
+        params: jsonEncode({'salt': _hex(salt), 'memory_kib': _argon2MemoryKiB, 'passes': _argon2Passes, 'lanes': 1}),
+        wrapped: _wrapWith(wid, key, kek),
+      );
+    } finally {
+      if (mine) kek.fillRange(0, kek.length, 0);
+    }
+  }
+
+  Uint8List _wrapWith(NodeId wid, DataKey key, Uint8List kek) => sealWith(
+    _sodium,
+    _random.bytes(nonceSize),
+    kek,
+    key.id,
+    sealContext('encryption_keys.wrapped_key', [wid.bytes]),
+    key.key,
+  );
+
+  void _storeWrapping(NodeId wid, DataKey key, _Wrapping w, String? label, int now) => _run(
+    'INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) '
+    'VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [wid.bytes, key.id, w.kdf, w.params, w.wrapped, label == '' ? null : label, now],
+  );
 
   /// Unlocks the container with a password: `NOT_ENCRYPTED` if it has none,
   /// `WRONG_KEY` if the password unlocks nothing.
@@ -1995,6 +2074,12 @@ int _compareNumbers(String a, String b) => a.length != b.length ? a.length.compa
 /// SQLite's integer overflow.
 const _nextChangeCount =
     'CASE WHEN change_count = 9223372036854775807 THEN -9223372036854775808 ELSE change_count + 1 END';
+
+/// A salt and the key a password derives with it.
+typedef _Derived = ({Uint8List salt, Uint8List kek});
+
+/// A wrapping of the data key as `encryption_keys` stores it.
+typedef _Wrapping = ({String kdf, String? params, Uint8List wrapped});
 
 Never _fail(AmqhoraErrorCode code, String message) => throw AmqhoraException(code, message);
 

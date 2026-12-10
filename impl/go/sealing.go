@@ -167,6 +167,10 @@ func (c *Container) RekeyWithKey(ctx context.Context, key []byte, label string) 
 	return c.rekey(ctx, nil, key, label)
 }
 
+// signedSealedQuery: is a sealed version signed (ErrSigned for a rekey)?
+const signedSealedQuery = "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash " +
+	"JOIN signatures g ON g.version_id = v.id WHERE b.encryption IS NOT NULL)"
+
 func (c *Container) rekey(ctx context.Context, password, raw []byte, label string) (ID, error) {
 	// c.mu is held across the transaction and the key swap: no other call
 	// sees the new key before the commit, or the old one after it
@@ -174,19 +178,27 @@ func (c *Container) rekey(ctx context.Context, password, raw []byte, label strin
 	defer c.mu.Unlock()
 	old := c.key
 	var fresh *dataKey
-	id, err := c.insertNewLocked(ctx, func(wid ID, now int64) error {
+	var pre *derivedKey
+	defer func() { pre.wipe() }()
+	id, err := c.insertNewPrepared(ctx, func(wid ID) { pre = c.planRekey(ctx, wid, password, label) }, func(wid ID, now int64) error {
 		if err := checkSecret(password, raw, label); err != nil {
 			return err
 		}
 		if err := c.requireKey(ctx); err != nil {
 			return err
 		}
-		signed, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash "+
-			"JOIN signatures g ON g.version_id = v.id WHERE b.encryption IS NOT NULL)")
+		signed, err := c.flag(ctx, signedSealedQuery)
 		if err != nil || signed {
 			return or(err, fail(CodeSigned, "a sealed version is signed"))
 		}
 		if fresh, err = c.newDataKey(); err != nil {
+			return err
+		}
+		// the random draws: the data key, its key ID, the salt and nonce of
+		// the wrapping, then the nonces of what is sealed again (as in the
+		// other implementations)
+		w, err := c.wrap(wid, fresh, password, raw, pre)
+		if err != nil {
 			return err
 		}
 		// in the body, c.key seals with the new key and old opens; the new
@@ -199,7 +211,7 @@ func (c *Container) rekey(ctx context.Context, password, raw []byte, label strin
 		if _, err := c.conn.ExecContext(ctx, "DELETE FROM encryption_keys"); err != nil {
 			return err
 		}
-		return c.insertWrapping(ctx, wid, fresh, password, raw, label, now)
+		return c.storeWrapping(ctx, w, label, now)
 	})
 	if err != nil {
 		// also if the commit failed after the body succeeded

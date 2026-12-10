@@ -127,6 +127,28 @@ fn must_not_exist(path: &Path) -> Result<()> {
     }
 }
 
+/// Renames `from` to `to` unless something is at `to` (`AlreadyExists`):
+/// in one step where the system can (`renameat2` with `RENAME_NOREPLACE` on
+/// Linux, `renamex_np` with `RENAME_EXCL` on macOS), else, also where the
+/// file system does not support it, checked first, which leaves a gap in
+/// which an empty folder made at `to` is replaced.
+fn rename_no_replace(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            // the kernel or the file system cannot do it
+            Err(Errno::NOSYS | Errno::INVAL | Errno::NOTSUP) => {}
+            Err(e) => return Err(io::Error::from(e).into()),
+        }
+    }
+    must_not_exist(to)?;
+    fs::rename(from, to)?;
+    Ok(())
+}
+
 /// 16 random hex digits for a temporary name.
 fn random_suffix() -> Result<String> {
     let mut b = [0u8; 8];
@@ -158,5 +180,35 @@ fn from_io(e: io::Error) -> Error {
     match e.into_inner().map(|inner| inner.downcast::<Error>()) {
         Some(Ok(inner)) => *inner,
         _ => Error::Io(io::Error::from(kind)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Renaming never replaces what is at the target, not even an empty
+    // folder made after the check.
+    #[test]
+    fn rename_does_not_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("f"), "new").unwrap();
+        fs::create_dir(&to).unwrap();
+        match rename_no_replace(&from, &to) {
+            Err(Error::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::AlreadyExists),
+            other => panic!("{other:?}"),
+        }
+        assert!(from.join("f").exists() && fs::read_dir(&to).unwrap().next().is_none());
+        // here the system refuses by itself, without the check
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            rustix::fs::renameat_with(rustix::fs::CWD, &from, rustix::fs::CWD, &to, rustix::fs::RenameFlags::NOREPLACE),
+            Err(rustix::io::Errno::EXIST)
+        );
+        fs::remove_dir(&to).unwrap();
+        rename_no_replace(&from, &to).unwrap();
+        assert_eq!(fs::read(to.join("f")).unwrap(), b"new");
     }
 }

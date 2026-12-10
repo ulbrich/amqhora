@@ -698,4 +698,91 @@ class EncryptionTest {
         c.close()
         assertTrue(k3.name.all { it == 0.toByte() })
     }
+
+    /** A random source that records the size of every draw and whether another connection could write meanwhile. */
+    private class LockProbe(private val path: java.nio.file.Path) : RandomSource {
+        val draws = ArrayList<Pair<Int, Boolean>>()
+
+        override fun fill(buf: ByteArray) {
+            draws.add(buf.size to canWrite())
+            OsRandom.fill(buf)
+        }
+
+        private fun canWrite(): Boolean = rawDb(path) { db ->
+            db.createStatement().use { st ->
+                st.execute("PRAGMA busy_timeout = 0")
+                try {
+                    st.execute("BEGIN IMMEDIATE")
+                    st.execute("ROLLBACK")
+                    true
+                } catch (_: java.sql.SQLException) {
+                    false
+                }
+            }
+        }
+    }
+
+    // Argon2id of a new password, and the wrapping of the key, run before the write transaction; the random source
+    // sees the data key and its ID, the salt, then the nonce of the wrapping, and nothing when a check fails.
+    @Test
+    fun addPasswordDerivesOutsideTheWriteTransaction() {
+        val path = tempPath("probe.amqhora")
+        testContainer(path).first.close()
+        val probe = LockProbe(path)
+        val ids = ScriptedIds()
+        Container.open(
+            path,
+            OpenOptions(idSource = ids, random = probe, argon2MemoryKib = 8, argon2Passes = 1),
+        ).use { c ->
+            // failures before the salt draw nothing
+            ids.push(Id.ROOT)
+            assertCode(Code.ID_TAKEN) { c.addPassword("pw") }
+            ids.push(Id.parse("00000000-0000-0000-0000-000000000001"))
+            assertCode(Code.INVALID_KEY) { c.addPassword("") }
+            assertEquals(emptyList(), probe.draws)
+
+            ids.push(Id.parse("00000000-0000-0000-0000-000000000002"))
+            c.addPassword("first")
+            assertEquals(listOf(32 to true, 16 to true, 16 to true, 24 to true), probe.draws)
+            probe.draws.clear()
+
+            ids.push(Id.parse("00000000-0000-0000-0000-000000000003"))
+            c.addPassword("second")
+            assertEquals(listOf(16 to true, 24 to true), probe.draws)
+            probe.draws.clear()
+
+            c.lock()
+            ids.push(Id.parse("00000000-0000-0000-0000-000000000004"))
+            assertCode(Code.LOCKED) { c.addPassword("third") }
+            assertEquals(emptyList(), probe.draws)
+
+            c.unlock("second")
+            assertEquals(emptyList(), probe.draws)
+            ids.push(Id.parse("00000000-0000-0000-0000-000000000005"))
+            c.addKey(ByteArray(32) { 1 })
+            assertEquals(listOf(24 to true), probe.draws)
+            probe.draws.clear()
+
+            // a rekey: the new data key, its ID, the salt and the wrapping's nonce before the write transaction, then a
+            // nonce for every value it seals again (one name here)
+            ids.push(Id.parse("00000000-0000-0000-0000-000000000007"))
+            c.createFolder(Id.ROOT, "secret", NodeOptions(sealedName = true))
+            probe.draws.clear()
+            ids.push(Id.parse("00000000-0000-0000-0000-000000000006"))
+            c.rekeyWithPassword("new")
+            assertEquals(listOf(32 to true, 16 to true, 16 to true, 24 to true, 24 to false), probe.draws)
+            probe.draws.clear()
+            // a rekey that fails its checks draws nothing
+            c.lock()
+            ids.push(Id.parse("00000000-0000-0000-0000-000000000008"))
+            assertCode(Code.LOCKED) { c.rekeyWithPassword("newer") }
+            assertEquals(emptyList(), probe.draws)
+            c.unlock("new")
+        }
+        Container.open(path, OpenOptions(argon2MemoryKib = 8, argon2Passes = 1)).use { c ->
+            assertCode(Code.WRONG_KEY) { c.unlock("first") }
+            c.unlock("new")
+            assertEquals(1, c.keys().size)
+        }
+    }
 }

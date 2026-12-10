@@ -117,3 +117,48 @@ and prints one line of JSON: `lang`, `workload`, `scale`, `phases` (each with
 n`: the workload runs n times in one process, and the output, with `lang`
 `kotlin-warm`, is that of the last time. To add a language, port `go/main.go`
 line by line and keep every detail of "Every language does the same".
+
+## Findings
+
+From the run of 9 December 2026 in `results.md` (Linux VM on Apple Silicon,
+mains power, nothing else running). A peak is a median more than 3× that of
+the fastest language.
+
+**The one peak left: Dart's read of a large file (4.4× Rust).** Dart hashes
+with libsodium's SHA-256, which does not use the CPU's SHA instructions: about
+450 MiB/s, against 1.8–2 GiB/s in the other languages. It was 8.7× before the
+native hash. Faster needs a hash with hardware support through FFI (OpenSSL's
+`libcrypto` where it is installed), which would add a native dependency.
+
+**Below 3×, with a known cause:**
+
+| Workload | Language | × fastest | Cause |
+|---|---|--:|---|
+| 7 seal | Dart, Kotlin | 2.6–2.7× | SHA-256 as above (Dart); JIT warm-up (Kotlin warm: 1.5×) |
+| 11 open | Go | 1.8× | `PRAGMA quick_check` in modernc's SQLite (translated C) |
+| 6b unlock | Go, Kotlin | 1.6× | Argon2id without SIMD (Go has no arm64 assembly for it; Bouncy Castle is plain Java) |
+| 8 verify | Kotlin | 2.1× (warm 1.6×) | Field arithmetic in Java; was 41× with `BigInteger` |
+
+**Growth with size.** `seal`, `merge` and `check` take about twice as long per
+doubling of the workload (scale 0.5 → 1 → 2, all four languages): linear. Before
+the indexes `nodes_parent` and `nodes_head`, `check` grew 2.5–3.4× and `merge`
+2.2–3.2× per doubling, because subtree walks and the foreign key check on
+`head_version_id` scanned all of `nodes`.
+
+**What changed since the first run (median, fastest language → slowest):**
+
+| Workload | First run | This run | Change |
+|---|---|---|---|
+| 8 verify | 47.8 ms → 1.97 s (Kotlin) | 46.2 ms → 97.0 ms | Kotlin: Ed25519 on Bouncy Castle's field arithmetic |
+| 4 large read | 132 ms → 1.15 s (Dart) | 128 ms → 563 ms | Dart: native SHA-256 and HMAC |
+| 9 import-zip, import-sqlar | 76–82 ms → 264–274 ms (Go) | 70–74 ms → 107–130 ms | Statement caches in Go and Dart |
+| 9 import-folder | 75 ms → 493 ms (Dart) | 67 ms → 222 ms | Statement cache in Dart |
+| 12 check | 31.5 → 63.8 ms (Go) | 9.9 → 20.3 ms | Index `nodes_parent` |
+| 10 merge | 78.9 → 162.3 ms (Kotlin) | 55.5 → 136.7 ms | Index `nodes_head` |
+
+**Spread between runs.** Workloads 1, 2, 6a (write) and 8 (sign) commit one
+durable transaction per operation and spend about two thirds of their time
+waiting for `fsync`. Their spread (up to 2× between fastest and slowest run)
+moves all languages at once: it comes from the host's storage, not from the
+libraries. Run the benchmark on mains power: on battery the timings were
+visibly distorted.

@@ -442,8 +442,7 @@ impl Inner {
         Ok(value)
     }
 
-    /// [`Container::insert_new`] for a caller that holds the lock already,
-    /// e.g. to change the key after the commit.
+    /// [`Container::insert_new`] for a caller that holds the lock already.
     pub(crate) fn insert_new_locked(&self, body: impl FnOnce(&Inner, Id, i64) -> Result<()>) -> Result<Id> {
         let id = self.ids.next_id();
         let now = self.now();

@@ -111,6 +111,8 @@ struct RawEntry {
     descriptor: bool,
     local_extra: Vec<u8>,
     central_extra: Vec<u8>,
+    /// The bytes stored in place of the deflated data.
+    stored: Option<Vec<u8>>,
 }
 
 fn entry(name: &str, data: &[u8]) -> RawEntry {
@@ -125,7 +127,9 @@ fn raw_zip(entries: &[RawEntry]) -> Vec<u8> {
     let u32le = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
     for e in entries {
         let crc = crc32(&e.data);
-        let stored = if e.deflate {
+        let stored = if let Some(s) = &e.stored {
+            s.clone()
+        } else if e.deflate {
             let mut z = DeflateEncoder::new(Vec::new(), Compression::default());
             z.write_all(&e.data).unwrap();
             z.finish().unwrap()
@@ -1053,4 +1057,110 @@ fn import_name_that_is_not_utf8() {
         }
     }
     assert!(c.dump().unwrap() == before, "a failed import changed something");
+}
+
+// ZIP export streams each file's content; its bytes are those of the export
+// that held whole files in memory (the digest of that export), so the
+// languages' exports still compare equal.
+#[test]
+fn zip_export_bytes_are_stable() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let ms = 1_714_979_290_000;
+    let options = CreateOptions::from(options().clock(Arc::new(FixedClock(ms)))).chunk_size(4096);
+    let c = Container::create(dir.path().join("c.amqhora"), options).unwrap();
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut noise = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect()
+    };
+    let text: Vec<u8> = (0..20_000).flat_map(|i| format!("line {i} of a long text\n").into_bytes()).collect();
+    let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
+    c.create_folder(docs, "Empty").unwrap();
+    for (parent, name, content) in [
+        (Id::ROOT, "empty", Vec::new()),
+        (Id::ROOT, "one byte", b"x".to_vec()),
+        (docs, "notes ✓.md", "# Notes\n".repeat(50).into_bytes()),
+        (docs, "noise.bin", noise(300)),
+        (Id::ROOT, "long.txt", text),
+        (Id::ROOT, "long noise.bin", noise(300_000)),
+    ] {
+        let f = c.create_file(parent, name).unwrap();
+        c.write(f, &content, "x/y", VersionOptions::new()).unwrap();
+    }
+    c.create_file(Id::ROOT, "no content").unwrap();
+    let out = dir.path().join("out.zip");
+    c.export(&out, Archive::Zip, Id::ROOT).unwrap();
+    let digest = Sha256::digest(fs::read(&out).unwrap());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex, "620da7f6ebfc0a11a4fa1d04819f860996bebb2b2efd1517f1a45f67a0ea3f7a");
+}
+
+// Content that does not match its hash shows only after it was streamed into
+// the ZIP file: the export is CORRUPT and leaves nothing behind.
+#[test]
+fn zip_export_of_damaged_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.amqhora");
+    let c = exchange_container(dir.path(), "c.amqhora", options());
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.write(f, "abcd".repeat(100).as_bytes(), "text/plain", VersionOptions::new()).unwrap();
+    c.close().unwrap();
+    common::raw_sql(&path, "UPDATE blob_chunks SET data = CAST('abce' AS BLOB) WHERE seq = 99");
+    let c = Container::open(&path, options()).unwrap();
+    assert_eq!(code(c.export(dir.path().join("out.zip"), Archive::Zip, Id::ROOT)), Code::Corrupt);
+    assert_eq!(list_dir(dir.path()), ["c.amqhora"]);
+}
+
+// A deflate stream cut before its final block, even one that yields all the
+// content with the right CRC-32 and size, and one with bytes after its end
+// are damage (README 2.13), in a ZIP entry and in an SQLite Archive row.
+#[test]
+fn import_deflate_stream_cut_or_with_trailing_data() {
+    use V::*;
+    let dir = tempfile::tempdir().unwrap();
+    let c = exchange_container(dir.path(), "c.amqhora", options());
+    let data = "hello, hello, hello\n".repeat(40).into_bytes();
+    let mut deflated = DeflateEncoder::new(Vec::new(), Compression::default());
+    deflated.write_all(&data).unwrap();
+    let deflated = deflated.finish().unwrap();
+    // the last byte holds only the end of the final block: all content is there
+    let cut = deflated[..deflated.len() - 1].to_vec();
+    let mut inflated = vec![0; data.len() + 1];
+    let mut d = flate2::Decompress::new(false);
+    let status = d.decompress(&cut, &mut inflated, flate2::FlushDecompress::None).unwrap();
+    assert_ne!(status, flate2::Status::StreamEnd);
+    assert_eq!(&inflated[..d.total_out() as usize], data, "the cut stream still yields the content");
+    let zip = |what: &str, stored: Vec<u8>| {
+        let path = dir.path().join(format!("{what}.zip"));
+        let e = RawEntry { deflate: true, stored: Some(stored), ..entry("a", &data) };
+        fs::write(&path, raw_zip(&[e])).unwrap();
+        path
+    };
+    let whole = exchange_container(dir.path(), "whole.amqhora", options());
+    assert_eq!(whole.import(zip("whole", deflated.clone()), Archive::Zip, Id::ROOT, ImportOptions::new()).unwrap(), 1);
+    for (what, stored) in [("cut", cut), ("junk", [deflated, b"junk".to_vec()].concat())] {
+        let r = c.import(zip(what, stored), Archive::Zip, Id::ROOT, ImportOptions::new());
+        assert!(is_damaged(&r), "{what}: {r:?}");
+    }
+    assert!(children(&c).is_empty(), "imported");
+    let packed = zlib(&data);
+    let rows = [
+        ("cut", packed[..packed.len() - 1].to_vec()),
+        ("junk", [packed.clone(), b"junk".to_vec()].concat()),
+        ("checksum", [&packed[..packed.len() - 1], &[packed[packed.len() - 1] ^ 1]].concat()),
+    ];
+    for (what, blob) in rows {
+        let path = dir.path().join(format!("{what}.sqlar"));
+        new_sqlar(&path, &[[T("a"), I(0o100644), I(0), I(data.len() as i64), B(blob)]]);
+        let r = c.import(&path, Archive::Sqlar, Id::ROOT, ImportOptions::new());
+        assert!(is_damaged(&r), "{what}: {r:?}");
+    }
+    assert!(children(&c).is_empty(), "imported");
 }

@@ -168,6 +168,16 @@ internal fun Session.requireKey(): DataKey {
 /** Whether the container has a password or key. */
 internal fun Session.encrypted(): Boolean = flag("SELECT EXISTS (SELECT 1 FROM encryption_keys)")
 
+/**
+ * The data key a new password or key wraps: the container's, `null` if there is none yet (the first password or key
+ * makes one), `LOCKED` if the container has one but is locked.
+ */
+internal fun Session.dataKeyToWrap(): DataKey? {
+    key?.let { return it }
+    if (encrypted()) throw fail(Code.LOCKED, "the container is locked")
+    return null
+}
+
 /** The data key, or `LOCKED`. */
 internal fun Session.key(): DataKey = key ?: throw fail(Code.LOCKED, "the container is locked")
 
@@ -241,48 +251,60 @@ internal fun Session.newDataKey(): DataKey {
     }
 }
 
-/** Stores [key] wrapped with a password (Argon2id) or a raw key as the wrapping [wid]. */
-internal fun Session.insertWrapping(wid: Id, key: DataKey, secret: Secret, label: String, now: Long) {
+/** The data key wrapped for the wrapping [wid], ready to be stored; it holds no secret. */
+internal class WrappedKey(val wid: Id, val keyId: ByteArray, val kdf: Kdf, val params: String?, val wrapped: ByteArray)
+
+/**
+ * Wraps [key] with a password (Argon2id with a new salt, then a nonce) or a raw key (a nonce) for the wrapping [wid].
+ * It does not read the file, so it can run before the write transaction: Argon2id takes long.
+ */
+internal fun Session.wrapKey(wid: Id, key: DataKey, secret: Secret): WrappedKey {
     val context = wrappingContext(wid)
-    var params: String? = null
-    val wrapped =
-        when (secret) {
-            is Secret.Raw -> sealWith(random, secret.bytes, key.id, context, key.key)
-            is Secret.Password -> {
-                val salt = ByteArray(SALT_SIZE)
-                random.fill(salt)
-                val p = Argon2Params(argon2MemoryKib, argon2Passes)
-                params = p.json(salt)
-                val kek = p.derive(secret.bytes, salt)
-                try {
-                    sealWith(random, kek, key.id, context, key.key)
-                } finally {
-                    kek.fill(0)
-                }
+    return when (secret) {
+        is Secret.Raw -> WrappedKey(
+            wid,
+            key.id,
+            Kdf.RAW,
+            null,
+            sealWith(random, secret.bytes, key.id, context, key.key),
+        )
+        is Secret.Password -> {
+            val salt = ByteArray(SALT_SIZE)
+            random.fill(salt)
+            val p = Argon2Params(argon2MemoryKib, argon2Passes)
+            val kek = p.derive(secret.bytes, salt)
+            try {
+                WrappedKey(wid, key.id, Kdf.ARGON2ID, p.json(salt), sealWith(random, kek, key.id, context, key.key))
+            } finally {
+                kek.fill(0)
             }
         }
+    }
+}
+
+/** Stores a wrapping made by [wrapKey]. */
+internal fun Session.insertWrapping(w: WrappedKey, label: String, now: Long) {
     execute(
         "INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) " +
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        wid,
-        key.id,
-        secret.kdf.text,
-        params,
-        wrapped,
+        w.wid,
+        w.keyId,
+        w.kdf.text,
+        w.params,
+        w.wrapped,
         label.ifEmpty { null },
         now,
     )
 }
 
 /** One stored wrapping of the data key. */
-private class Wrapping(val id: Id, val keyId: ByteArray, val kdf: Kdf, val params: ByteArray?, val wrapped: ByteArray)
+internal class Wrapping(val id: Id, val keyId: ByteArray, val kdf: Kdf, val params: ByteArray?, val wrapped: ByteArray)
 
 /**
- * Finds the data key that [secret] unwraps: `NOT_ENCRYPTED` without any wrapping, `WRONG_KEY` if it unwraps none.
- * A password of the wrong length unlocks nothing, after the parameters of every password were checked as for any
- * other (`CORRUPT`).
+ * Every stored wrapping of the data key, by ID: `NOT_ENCRYPTED` without any, `CORRUPT` for a damaged row. Unlocking
+ * reads them in a read transaction and runs Argon2id after it, so that no lock is held while it runs.
  */
-internal fun Session.findKey(secret: Secret): DataKey {
+internal fun Session.wrappings(): List<Wrapping> {
     val cols = listOf("id", "key_id", "kdf", "kdf_params", "wrapped_key")
     val all =
         rows(cols, "FROM encryption_keys ORDER BY id") { r ->
@@ -298,6 +320,15 @@ internal fun Session.findKey(secret: Secret): DataKey {
             Wrapping(r.id(0), keyId, Kdf.parse(r.text(2)), params, r.blob(4))
         }
     if (all.isEmpty()) throw fail(Code.NOT_ENCRYPTED, "the container has no key")
+    return all
+}
+
+/**
+ * Finds the data key that [secret] unwraps among [all] (from [wrappings]): `WRONG_KEY` if it unwraps none. A password
+ * of the wrong length unlocks nothing, after the parameters of every password were checked as for any other
+ * (`CORRUPT`).
+ */
+internal fun findKey(all: List<Wrapping>, secret: Secret): DataKey {
     for (w in all) {
         if (w.kdf != secret.kdf) continue
         val kek =

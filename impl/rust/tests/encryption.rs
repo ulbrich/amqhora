@@ -594,3 +594,48 @@ fn kdf_params_nested_as_deeply_as_sqlite_allows() {
     drop(db);
     open(&t.path).unwrap().unlock("pw").unwrap();
 }
+
+/// Records, for every draw, whether another connection could start a write
+/// then: the salt of a password is drawn just before Argon2id runs.
+struct LockProbe {
+    path: std::path::PathBuf,
+    free: std::sync::Mutex<Vec<bool>>,
+}
+
+impl amqhora::RandomSource for LockProbe {
+    fn fill(&self, buf: &mut [u8]) -> std::io::Result<()> {
+        let db = rusqlite::Connection::open(&self.path).unwrap();
+        let free = db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok();
+        self.free.lock().unwrap().push(free);
+        amqhora::OsRandom.fill(buf)
+    }
+}
+
+// Argon2id runs before the write lock: the data key, its key ID, the salt and
+// the nonce of the wrapping are drawn without it; rekey then reseals inside.
+#[test]
+fn argon2id_runs_outside_the_write_lock() {
+    let t = temp_path("x.amqhora");
+    let probe = std::sync::Arc::new(LockProbe { path: t.path.clone(), free: Default::default() });
+    let c = Container::create(&t.path, CreateOptions::from(cheap_open().random(probe.clone()))).unwrap();
+    let drawn = || std::mem::take(&mut *probe.free.lock().unwrap());
+    c.add_password("first", "").unwrap();
+    assert_eq!(drawn(), [true; 4], "data key, key ID, salt, nonce");
+    c.add_password("second", "").unwrap();
+    assert_eq!(drawn(), [true; 2], "salt, nonce");
+    let f = c.create_file_with(Id::ROOT, "s", sealed_name()).unwrap();
+    drawn();
+    c.rekey_with_password("third", "").unwrap();
+    let d = drawn();
+    assert_eq!(d[..4], [true; 4], "data key, key ID, salt, nonce");
+    assert!(d.len() > 4 && d[4..].iter().all(|free| !free), "resealing the name: {d:?}");
+    // a failing check draws nothing, before the lock or in it
+    assert_eq!(code(c.add_password("", "")), Code::InvalidKey);
+    assert_eq!(code(c.rekey_with_password("x", &"l".repeat(1025))), Code::InvalidText);
+    c.lock();
+    assert_eq!(code(c.add_password("fourth", "")), Code::Locked);
+    assert_eq!(code(c.rekey_with_password("fourth", "")), Code::Locked);
+    assert!(drawn().is_empty());
+    c.unlock("third").unwrap();
+    assert_eq!(c.path_of(f).unwrap(), "s");
+}

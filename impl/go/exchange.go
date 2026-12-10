@@ -2,6 +2,7 @@ package amqhora
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"cmp"
 	"compress/flate"
@@ -25,6 +26,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -85,7 +87,22 @@ type exportItem struct {
 	path     string // "/" between the parts
 	modified time.Time
 	size     int64 // of the content
-	content  func() ([]byte, error)
+	// chunks calls f with each piece of the content, in order, then checks
+	// the content; nil for a folder
+	chunks func(f func([]byte) error) error
+}
+
+// content returns the whole content of a file.
+func (item exportItem) content() ([]byte, error) {
+	var out []byte
+	err := item.chunks(func(b []byte) error {
+		out = append(out, b...)
+		return nil
+	})
+	if out == nil {
+		out = []byte{}
+	}
+	return out, err
 }
 
 // importItem is one entry of an import: a folder if open is nil, else a file
@@ -278,7 +295,7 @@ func (c *Container) Export(ctx context.Context, path string, format Archive, fro
 			return err
 		}
 		for _, item := range items {
-			if item.content != nil {
+			if item.chunks != nil {
 				files++
 			}
 		}
@@ -342,9 +359,9 @@ func (c *Container) exportItems(ctx context.Context, folder ID) ([]exportItem, e
 				return nil, err
 			}
 			item.modified, item.size = v.CreatedAt, v.Size
-			item.content = func() ([]byte, error) { return c.readBlob(ctx, v) }
+			item.chunks = func(f func([]byte) error) error { return c.eachChunk(ctx, v, f) }
 		} else if n.IsFile() {
-			item.content = func() ([]byte, error) { return []byte{}, nil }
+			item.chunks = func(func([]byte) error) error { return nil }
 		}
 		items = append(items, item)
 		if !n.IsFile() {
@@ -423,7 +440,7 @@ func exportFolder(path string, items []exportItem) (err error) {
 			return &fs.PathError{Op: "export", Path: path,
 				Err: fmt.Errorf("%w: the name of node %s clashes with another in the file system", ErrUnportableName, item.id)}
 		}
-		if item.content == nil {
+		if item.chunks == nil {
 			if err := os.Mkdir(target, 0o777); err != nil {
 				return err
 			}
@@ -433,22 +450,40 @@ func exportFolder(path string, items []exportItem) (err error) {
 			return err
 		}
 	}
-	if err := mustNotExist(path); err != nil {
-		return err
+	return renameNew(out, path)
+}
+
+// renameNew renames the folder from to to, which must not exist: atomically
+// where the system can (renameat2 with RENAME_NOREPLACE on Linux, renamex_np
+// with RENAME_EXCL on macOS), else checked first, so that an empty folder
+// made at to in between would be replaced.
+func renameNew(from, to string) error {
+	err := renameNoReplace(from, to)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.ENOTEMPTY):
+		return &fs.PathError{Op: "export", Path: to, Err: fs.ErrExist}
+	case errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENOTSUP):
+		if err := mustNotExist(to); err != nil {
+			return err
+		}
+		return os.Rename(from, to)
+	default:
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
 	}
-	return os.Rename(out, path)
 }
 
 func writeNewFile(target string, item exportItem) error {
-	content, err := item.content()
-	if err != nil {
-		return err
-	}
 	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(content)
+	err = item.chunks(func(b []byte) error {
+		_, err := f.Write(b)
+		return err
+	})
 	if err == nil {
 		err = f.Sync()
 	}
@@ -471,7 +506,7 @@ func exportZIP(path string, items []exportItem) (err error) {
 			return fmt.Errorf("%w: node %s has %d bytes", ErrTooLargeForZIP, item.id, item.size)
 		}
 		// a name field has 16 bits; a folder's name ends with "/"
-		if name := len(item.path); name > zipMaxNameBytes || item.content == nil && name+1 > zipMaxNameBytes {
+		if name := len(item.path); name > zipMaxNameBytes || item.chunks == nil && name+1 > zipMaxNameBytes {
 			return fmt.Errorf("%w: the path of node %s is longer than %d bytes", ErrTooLargeForZIP, item.id, zipMaxNameBytes)
 		}
 		directory += 46 + int64(len(item.path)) + 1 + int64(len(timestampExtra(item.modified)))
@@ -534,43 +569,87 @@ func addZIPEntry(w *zip.Writer, item exportItem) error {
 	if !isASCII(item.path) {
 		h.Flags |= zipUTF8Flag
 	}
-	var data []byte
-	if item.content == nil {
+	if item.chunks == nil {
 		h.Name += "/"
 		h.SetMode(fs.ModeDir | 0o755)
-	} else {
-		h.SetMode(0o644)
-		content, err := item.content()
-		if err != nil {
-			return err
-		}
-		h.CRC32 = crc32.ChecksumIEEE(content)
-		h.UncompressedSize64 = uint64(len(content))
-		data = content
-		if len(content) > 0 {
-			var buf bytes.Buffer
-			fw, err := flate.NewWriter(&buf, flate.DefaultCompression)
-			if err != nil {
-				return err
-			}
-			if _, err := fw.Write(content); err != nil {
-				return err
-			}
-			if err := fw.Close(); err != nil {
-				return err
-			}
-			if buf.Len() < len(content) {
-				h.Method, data = zip.Deflate, buf.Bytes()
-			}
-		}
-		h.CompressedSize64 = uint64(len(data))
+		_, err := w.CreateRaw(h)
+		return err
 	}
-	out, err := w.CreateRaw(h)
+	h.SetMode(0o644)
+	// The content is read twice, a chunk at a time: first for its CRC-32
+	// and its deflated size, which the local header holds, then to write it.
+	// Deflated output up to zipKeptDeflated bytes is kept from the first
+	// pass; longer output is made again, the same bytes.
+	crc := crc32.NewIEEE()
+	size := int64(0)
+	kept := &cappedBuffer{max: zipKeptDeflated}
+	deflated := &countingWriter{w: kept}
+	fw, err := flate.NewWriter(deflated, flate.DefaultCompression)
 	if err != nil {
 		return err
 	}
-	_, err = out.Write(data)
+	if err := item.chunks(func(b []byte) error {
+		crc.Write(b)
+		size += int64(len(b))
+		_, err := fw.Write(b)
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := fw.Close(); err != nil {
+		return err
+	}
+	h.CRC32, h.UncompressedSize64, h.CompressedSize64 = crc.Sum32(), uint64(size), uint64(size)
+	// deflated when that makes it smaller
+	deflate := size > 0 && deflated.n < size
+	if deflate {
+		h.Method, h.CompressedSize64 = zip.Deflate, uint64(deflated.n)
+	}
+	raw, err := w.CreateRaw(h)
+	if err != nil {
+		return err
+	}
+	out := &countingWriter{w: raw}
+	switch {
+	case deflate && !kept.over:
+		_, err = out.Write(kept.Bytes())
+	case deflate:
+		if fw, err = flate.NewWriter(out, flate.DefaultCompression); err != nil {
+			return err
+		}
+		if err = item.chunks(func(b []byte) error { _, err := fw.Write(b); return err }); err == nil {
+			err = fw.Close()
+		}
+	default:
+		err = item.chunks(func(b []byte) error { _, err := out.Write(b); return err })
+	}
+	if err == nil && uint64(out.n) != h.CompressedSize64 {
+		err = fmt.Errorf("amqhora: entry %q changed while it was written", item.path)
+	}
 	return err
+}
+
+// zipKeptDeflated is the most deflated output of an entry that is kept in
+// memory between the two passes over its content.
+const zipKeptDeflated = 1 << 20
+
+// cappedBuffer keeps what is written to it until it would hold more than
+// max bytes; then it keeps nothing (over).
+type cappedBuffer struct {
+	bytes.Buffer
+	max  int
+	over bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if !b.over && b.Len()+len(p) > b.max {
+		b.over = true
+		b.Buffer = bytes.Buffer{}
+	}
+	if b.over {
+		return len(p), nil
+	}
+	return b.Buffer.Write(p)
 }
 
 func isASCII(s string) bool {
@@ -639,7 +718,7 @@ func exportSQLar(ctx context.Context, path string, items []exportItem) (err erro
 	defer insert.Close()
 	for _, item := range items {
 		mode, size, data := sqlarDirectory, 0, []byte(nil)
-		if item.content != nil {
+		if item.chunks != nil {
 			content, err := item.content()
 			if err != nil {
 				return err
@@ -956,7 +1035,7 @@ func folderSource(root string) ([]importItem, error) {
 				return err
 			}
 			item.size = info.Size()
-			item.open = func() (io.ReadCloser, error) { return os.Open(p) }
+			item.open = func() (io.ReadCloser, error) { return openListed(p, info) }
 		default: // links and special files
 			return nil
 		}
@@ -964,6 +1043,28 @@ func folderSource(root string) ([]importItem, error) {
 		return nil
 	})
 	return items, err
+}
+
+// openListed opens the file at path that a folder import listed as listed.
+// A symbolic link swapped in since (ELOOP) or another file (another device
+// and inode) is content that changed: errEntryChanged.
+func openListed(path string, listed fs.FileInfo) (io.ReadCloser, error) {
+	f, err := openNoFollow(path)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, errEntryChanged
+	}
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !(info.Mode().IsRegular() && os.SameFile(info, listed)) {
+		err = errEntryChanged
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // ZIP without ZIP64: what the 16-bit and 32-bit fields of a ZIP file hold.
@@ -996,6 +1097,27 @@ func hasZIP64Extra(extra []byte) bool {
 		extra = extra[min(4+size, len(extra)):]
 	}
 	return false
+}
+
+// wholeStream reads a deflate (or zlib) stream from src, an io.ByteReader
+// so that the decompressor reads no byte past the stream's end (README
+// 2.13): a stream that ends early fails (io.ErrUnexpectedEOF), and one
+// followed by more data fails at its end.
+type wholeStream struct {
+	io.ReadCloser
+	src io.ByteReader
+}
+
+var errDataAfterStream = fmt.Errorf("%w: data after the end of a compressed stream", ErrDamagedArchive)
+
+func (w *wholeStream) Read(p []byte) (int, error) {
+	n, err := w.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		if _, more := w.src.ReadByte(); !errors.Is(more, io.EOF) {
+			return n, errDataAfterStream
+		}
+	}
+	return n, err
 }
 
 // damaged marks the errors of an archive's content as ErrDamagedArchive.
@@ -1221,7 +1343,8 @@ func openZIPEntry(at *readRecorder, f *zip.File, directory int64) (io.ReadCloser
 	}
 	inner := io.NopCloser(raw)
 	if f.Method == zip.Deflate {
-		inner = flate.NewReader(raw)
+		src := bufio.NewReader(raw)
+		inner = &wholeStream{ReadCloser: flate.NewReader(src), src: src}
 	}
 	return &checkedEntry{inner: inner, size: f.UncompressedSize64, crc: f.CRC32, sum: crc32.NewIEEE()}, nil
 }
@@ -1492,11 +1615,12 @@ func sqlarItem(ctx context.Context, conn *dbConn, rawName, rawMode, rawMtime, ra
 		if int64(len(stored)) == size {
 			return io.NopCloser(bytes.NewReader(stored)), nil
 		}
-		zr, err := zlib.NewReader(bytes.NewReader(stored))
+		src := bytes.NewReader(stored) // an io.ByteReader: zlib reads no further than the stream
+		zr, err := zlib.NewReader(src)
 		if err != nil {
 			return nil, fmt.Errorf("%w: the archive entry %q is damaged: %w", ErrDamagedArchive, name, err)
 		}
-		return damaged{zr}, nil
+		return damaged{&wholeStream{ReadCloser: zr, src: src}}, nil
 	}}, true, nil
 }
 
@@ -1511,7 +1635,7 @@ func openSQLite(ctx context.Context, path, mode string) (*sql.DB, *sql.Conn, err
 	if err != nil {
 		return nil, nil, err
 	}
-	u.RawQuery = "mode=" + mode
+	u.RawQuery = "mode=" + mode + "&" + defensiveParam
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, nil, err

@@ -8,8 +8,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use flate2::Crc;
-use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
+use flate2::{Decompress, FlushDecompress, Status};
 
 use crate::error::{Error, Result};
 
@@ -62,11 +62,84 @@ impl ZipWriter {
         Ok(ZipWriter { file, offset: 0, central: Vec::new(), count: 0 })
     }
 
-    /// Adds a file with `content`, deflated when that makes it smaller, or
-    /// a directory (`content` is `None`). `modified` is in Unix milliseconds.
+    /// Adds a directory. `modified` is in Unix milliseconds.
+    pub(crate) fn add_dir(&mut self, name: &str, modified: i64) -> Result<()> {
+        let entry = self.entry(&format!("{name}/"), modified, 0, true)?;
+        self.file.write_all(&entry.header(false, STORED, 0, 0))?;
+        self.done(entry, STORED, 0, 0)
+    }
+
+    /// Adds a file of `size` bytes, deflated when that makes it smaller.
+    /// `content` hands the content to its argument piece by piece, each
+    /// time it is called: once, or twice if deflating does not make it
+    /// smaller. Neither the content nor its deflated copy is held in memory:
+    /// the deflated copy goes to the file, and the local header, written
+    /// first, is filled in at the end. `modified` is in Unix milliseconds.
     /// Whatever a field cannot hold is [`Error::TooLargeForZip`]; nothing is
     /// cut off.
-    pub(crate) fn add(&mut self, name: &str, modified: i64, content: Option<&[u8]>) -> Result<()> {
+    pub(crate) fn add_file(
+        &mut self,
+        name: &str,
+        modified: i64,
+        size: u64,
+        mut content: impl FnMut(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        let entry = self.entry(name, modified, size, false)?;
+        let start = self.offset;
+        let local = entry.header(false, STORED, 0, 0);
+        self.file.write_all(&local)?;
+        let data_start = start + local.len() as u64;
+        // deflated into the file unless it is empty; if the deflated copy is
+        // not smaller, the content is written over it, stored
+        let mut crc = Crc::new();
+        let deflated = {
+            let file = &mut self.file;
+            let mut deflater =
+                (size > 0).then(|| DeflateEncoder::new(Counting(file, 0), flate2::Compression::default()));
+            content(&mut |piece| {
+                crc.update(piece);
+                if let Some(d) = &mut deflater {
+                    d.write_all(piece)?;
+                }
+                Ok(())
+            })?;
+            match deflater {
+                Some(d) => Some(d.finish()?.1).filter(|&n| n < size),
+                None => None,
+            }
+        };
+        if u64::from(crc.amount()) != size {
+            return Err(Error::Internal(format!("an entry of {size} bytes gave {} bytes", crc.amount())));
+        }
+        let (method, data_size) = match deflated {
+            Some(n) => (DEFLATED, n),
+            None => {
+                self.file.seek(SeekFrom::Start(data_start))?;
+                let mut again = Crc::new();
+                let file = &mut self.file;
+                content(&mut |piece| {
+                    again.update(piece);
+                    file.write_all(piece)?;
+                    Ok(())
+                })?;
+                if again.sum() != crc.sum() || again.amount() != crc.amount() {
+                    return Err(Error::Internal("an entry's content changed while it was written".into()));
+                }
+                self.file.set_len(data_start + size)?;
+                (STORED, size)
+            }
+        };
+        // deflating only ever makes it smaller
+        let stored = u32::try_from(data_size).map_err(|_| too_large("an entry grows beyond 4 GiB"))?;
+        self.file.seek(SeekFrom::Start(start))?;
+        self.file.write_all(&entry.header(false, method, crc.sum(), stored))?;
+        self.file.seek(SeekFrom::Start(data_start + data_size))?;
+        self.done(entry, method, crc.sum(), stored)
+    }
+
+    /// Checks what an entry's fields must hold, before anything of it is
+    /// written.
+    fn entry(&self, name: &str, modified: i64, size: u64, dir: bool) -> Result<Entry> {
         let offset = u32::try_from(self.offset)
             .ok()
             .filter(|&o| u64::from(o) < MAX_SIZE)
@@ -76,66 +149,21 @@ impl ZipWriter {
             .checked_add(1)
             .filter(|&c| usize::from(c) < MAX_ENTRIES)
             .ok_or_else(|| too_large(format!("{} entries", usize::from(self.count) + 1)))?;
-        let dir = content.is_none();
-        let content = content.unwrap_or_default();
-        let size = u32::try_from(content.len())
+        let size = u32::try_from(size)
             .ok()
             .filter(|&s| u64::from(s) < MAX_SIZE)
-            .ok_or_else(|| too_large(format!("an entry of {} bytes", content.len())))?;
-        let name = if dir { format!("{name}/") } else { name.to_owned() };
+            .ok_or_else(|| too_large(format!("an entry of {size} bytes")))?;
         let name_length =
             u16::try_from(name.len()).map_err(|_| too_large(format!("a name of {} bytes", name.len())))?;
-        let mut crc = Crc::new();
-        crc.update(content);
-        let mut method = STORED;
-        let mut deflated = Vec::new();
-        if !content.is_empty() {
-            let mut w = DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-            w.write_all(content)?;
-            deflated = w.finish()?;
-            if deflated.len() < content.len() {
-                method = DEFLATED;
-            }
-        }
-        let data = if method == DEFLATED { &deflated[..] } else { content };
-        // deflating only ever makes it smaller
-        let stored_size = u32::try_from(data.len()).map_err(|_| too_large("an entry grows beyond 4 GiB"))?;
-        let (date, time) = dos_time(modified);
-        let extra = timestamp_extra(modified);
-        // the flag says the name is UTF-8; plain ASCII needs none
-        let flags = if name.is_ascii() { 0 } else { UTF8_FLAG };
-        let header = |central: bool| {
-            let mut b = Vec::with_capacity(64 + name.len());
-            b.extend_from_slice(&if central { CENTRAL_HEADER } else { LOCAL_HEADER }.to_le_bytes());
-            if central {
-                b.extend_from_slice(&0x031e_u16.to_le_bytes()); // made by: Unix, ZIP 3.0
-            }
-            for v in [20, flags, method, time, date] {
-                b.extend_from_slice(&v.to_le_bytes());
-            }
-            for v in [crc.sum(), stored_size, size] {
-                b.extend_from_slice(&v.to_le_bytes());
-            }
-            b.extend_from_slice(&name_length.to_le_bytes());
-            b.extend_from_slice(&(TIMESTAMP_EXTRA as u16).to_le_bytes());
-            if central {
-                b.extend_from_slice(&[0; 6]); // comment, disk, internal attributes
-                // Unix mode drwxr-xr-x (and the MS-DOS directory bit) or -rw-r--r--
-                let attributes: u32 = if dir { 0o40755 << 16 | 0x10 } else { 0o100644 << 16 };
-                b.extend_from_slice(&attributes.to_le_bytes());
-                b.extend_from_slice(&offset.to_le_bytes());
-            }
-            b.extend_from_slice(name.as_bytes());
-            b.extend_from_slice(&extra);
-            b
-        };
-        let local = header(false);
-        let central = header(true);
-        self.file.write_all(&local)?;
-        self.file.write_all(data)?;
-        self.central.extend_from_slice(&central);
-        self.offset += (local.len() + data.len()) as u64;
-        self.count = count;
+        Ok(Entry { name: name.to_owned(), name_length, modified, size, offset, count, dir })
+    }
+
+    /// Records a written entry in the central directory.
+    fn done(&mut self, entry: Entry, method: u16, crc: u32, stored: u32) -> Result<()> {
+        self.central.extend_from_slice(&entry.header(true, method, crc, stored));
+        let local = LOCAL_RECORD + u64::from(entry.name_length) + TIMESTAMP_EXTRA;
+        self.offset += local + u64::from(stored);
+        self.count = entry.count;
         Ok(())
     }
 
@@ -157,6 +185,66 @@ impl ZipWriter {
         self.file.write_all(&end)?;
         self.file.sync_all()?;
         Ok(())
+    }
+}
+
+/// The fields of an entry that [`ZipWriter::entry`] checked.
+struct Entry {
+    /// A directory's ends with `/`.
+    name: String,
+    name_length: u16,
+    modified: i64,
+    size: u32,
+    offset: u32,
+    /// The entry count with this one.
+    count: u16,
+    dir: bool,
+}
+
+impl Entry {
+    /// The local header or the central directory record.
+    fn header(&self, central: bool, method: u16, crc: u32, stored: u32) -> Vec<u8> {
+        let (date, time) = dos_time(self.modified);
+        // the flag says the name is UTF-8; plain ASCII needs none
+        let flags = if self.name.is_ascii() { 0 } else { UTF8_FLAG };
+        let mut b = Vec::with_capacity(64 + self.name.len());
+        b.extend_from_slice(&if central { CENTRAL_HEADER } else { LOCAL_HEADER }.to_le_bytes());
+        if central {
+            b.extend_from_slice(&0x031e_u16.to_le_bytes()); // made by: Unix, ZIP 3.0
+        }
+        for v in [20, flags, method, time, date] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [crc, stored, self.size] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&self.name_length.to_le_bytes());
+        b.extend_from_slice(&(TIMESTAMP_EXTRA as u16).to_le_bytes());
+        if central {
+            b.extend_from_slice(&[0; 6]); // comment, disk, internal attributes
+            // Unix mode drwxr-xr-x (and the MS-DOS directory bit) or -rw-r--r--
+            let attributes: u32 = if self.dir { 0o40755 << 16 | 0x10 } else { 0o100644 << 16 };
+            b.extend_from_slice(&attributes.to_le_bytes());
+            b.extend_from_slice(&self.offset.to_le_bytes());
+        }
+        b.extend_from_slice(self.name.as_bytes());
+        b.extend_from_slice(&timestamp_extra(self.modified));
+        b
+    }
+}
+
+/// Writes to a file and counts the bytes.
+struct Counting<'f>(&'f mut File, u64);
+
+impl Write for Counting<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(buf)?;
+        self.1 += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -394,7 +482,7 @@ impl ZipReader {
         }
         let section = Section { file: &self.file, at: start, left: e.compressed };
         let inner: Box<dyn Read + '_> =
-            if e.method == DEFLATED { Box::new(DeflateDecoder::new(section)) } else { Box::new(section) };
+            if e.method == DEFLATED { Box::new(Inflater::new(section, false)) } else { Box::new(section) };
         Ok(Box::new(Checked { inner, name: e.name.clone(), size: e.size, crc: e.crc, total: 0, sum: Crc::new() }))
     }
 }
@@ -510,6 +598,87 @@ impl Read for Checked<'_> {
             return Err(io::Error::other(damaged(format!("the ZIP entry {:?} is damaged", self.name))));
         }
         Ok(n)
+    }
+}
+
+/// Inflates a raw deflate stream (ZIP) or a zlib stream (SQLite Archive)
+/// and refuses, as damage (README 2.13), a stream that ends before its
+/// final block (and, for zlib, its checksum) and any byte after its end.
+pub(crate) struct Inflater<R> {
+    source: R,
+    state: Decompress,
+    input: Box<[u8]>,
+    pos: usize,
+    len: usize,
+    /// The source has nothing more.
+    eof: bool,
+    /// The stream ended, and nothing came after it.
+    done: bool,
+}
+
+impl<R: Read> Inflater<R> {
+    pub(crate) fn new(source: R, zlib: bool) -> Self {
+        let input = vec![0; 32 << 10].into_boxed_slice();
+        Inflater { source, state: Decompress::new(zlib), input, pos: 0, len: 0, eof: false, done: false }
+    }
+
+    fn broken(what: &str) -> io::Error {
+        io::Error::other(damaged(format!("a deflate stream {what}")))
+    }
+
+    /// Fills the input buffer once it is used up; `false` at the end.
+    fn refill(&mut self) -> io::Result<bool> {
+        if self.pos < self.len {
+            return Ok(true);
+        }
+        loop {
+            match self.source.read(&mut self.input) {
+                Ok(n) => {
+                    (self.pos, self.len) = (0, n);
+                    return Ok(n > 0);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for Inflater<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if !self.eof && !self.refill()? {
+                self.eof = true;
+            }
+            let flush = if self.eof { FlushDecompress::Finish } else { FlushDecompress::None };
+            let (before_in, before_out) = (self.state.total_in(), self.state.total_out());
+            let status = self
+                .state
+                .decompress(&self.input[self.pos..self.len], buf, flush)
+                .map_err(|e| Self::broken(&format!("is damaged: {e}")))?;
+            self.pos += (self.state.total_in() - before_in) as usize;
+            let produced = (self.state.total_out() - before_out) as usize;
+            if status == Status::StreamEnd {
+                // nothing may follow, in the buffer or the source
+                if self.pos < self.len || (!self.eof && self.refill()?) {
+                    return Err(Self::broken("has data after its end"));
+                }
+                self.done = true;
+                return Ok(produced);
+            }
+            if produced > 0 {
+                return Ok(produced);
+            }
+            if self.eof {
+                return Err(Self::broken("ends early"));
+            }
+            if self.pos < self.len && self.state.total_in() == before_in {
+                return Err(Self::broken("does not progress"));
+            }
+        }
     }
 }
 

@@ -992,10 +992,10 @@ would run inside the reading app. Readers MUST therefore:
   anything else.
 - **R9.** Compare the schema (`sqlite_schema`) with the canonical DDL of that
   version and refuse unknown triggers and views. Extension tables are allowed
-  (R12). Two indexes only make queries faster, `nodes_parent` and
-  `nodes_head`; files written before they were added lack them. A schema that
-  differs from the canonical one only in that one or both of exactly these
-  two are missing is accepted. Any other difference is refused. `check`
+  (R12). Three indexes only make queries faster: `nodes_parent`,
+  `nodes_head` and `tombstones_version`. Files written before they were added
+  lack them. A schema that differs from the canonical one only in that some of
+  exactly these three are missing is accepted. Any other difference is refused. `check`
   reports a missing one (`missing_index`), and `repair` creates it.
 - **R10.** Open with `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF` and
   sensible `sqlite3_limit()` values, and run `PRAGMA quick_check`. Before
@@ -1011,9 +1011,12 @@ would run inside the reading app. Readers MUST therefore:
   controls: walks up the tree or along version parents are bounded (by 255
   levels and by the number of versions of the file).
 
-What `open` does in the libraries today (the Rust crate applies
-`SQLITE_DBCONFIG_DEFENSIVE` and `sqlite3_limit()`; the Kotlin library only
-`sqlite3_limit()`; Dart and Go neither yet, see `TODO.md`):
+What `open` does in the libraries today. Rust and Go apply both
+`SQLITE_DBCONFIG_DEFENSIVE` and `sqlite3_limit()`. Dart applies
+`SQLITE_DBCONFIG_DEFENSIVE`, and the limits only with a SQLite library that
+exports `sqlite3_limit` (the system's; the one package:sqlite3 downloads does
+not). Kotlin sets the limits but not `SQLITE_DBCONFIG_DEFENSIVE`, which
+sqlite-jdbc cannot set. See `TODO.md`:
 
 ```mermaid
 flowchart TD
@@ -1022,7 +1025,7 @@ flowchart TD
   a -- yes --> b{"user_version"}
   b -- "newer than the library" --> unsup[UNSUPPORTED_VERSION]
   b -- "unknown" --> nac
-  b -- "1" --> c{"schema equals the canonical DDL?<br/>extras only x_… tables and their indexes;<br/>nodes_parent, nodes_head may be missing"}
+  b -- "1" --> c{"schema equals the canonical DDL?<br/>extras only x_… tables and their indexes;<br/>nodes_parent, nodes_head,<br/>tombstones_version may be missing"}
   c -- no --> nac
   c -- yes --> d{"PRAGMA quick_check<br/>(also checks CHECK constraints)"}
   d -- fails --> cor[CORRUPT]
@@ -1323,7 +1326,7 @@ The specification is versioned (`meta.format_version`, `PRAGMA user_version`);
 |---|---|
 | Dart | For Flutter on mobile and desktop and for the command line, not the web. Synchronous like `package:sqlite3`. Signatures and encryption use libsodium (Ed25519, XChaCha20-Poly1305, Argon2id) through `dart:ffi`, loaded on first use. SHA-256, HMAC and HKDF use libsodium too when it loads, else `package:crypto`, so plain content needs no libsodium |
 | Go | The second independent implementation, which shows where the specification is vague. Uses `modernc.org/sqlite` (pure Go, no C compiler), the standard library's `crypto/ed25519`, `crypto/hkdf` and `crypto/hmac`, and `golang.org/x/crypto` for XChaCha20-Poly1305 and Argon2id |
-| Rust | Uses `rusqlite` with SQLite bundled (compiled into the crate), the RustCrypto crates for Ed25519, XChaCha20-Poly1305, Argon2id, HKDF and HMAC, and `flate2` for ZIP files. Synchronous. The only implementation so far that opens files with `SQLITE_DBCONFIG_DEFENSIVE` and `sqlite3_limit()` (R10) |
+| Rust | Uses `rusqlite` with SQLite bundled (compiled into the crate), the RustCrypto crates for Ed25519, XChaCha20-Poly1305, Argon2id, HKDF and HMAC, and `flate2` for ZIP files. Synchronous |
 | Kotlin | A library for the JVM (built with JDK 21, runs on Java 17, so Android can use it). Uses `org.xerial:sqlite-jdbc` through plain JDBC with the SQLite it bundles, Bouncy Castle for Argon2id, Ed25519 signing, ChaCha20-Poly1305, HMAC and HKDF, plus hand-written HChaCha20 (for XChaCha20-Poly1305) and Ed25519 verification. Synchronous. Sets the `sqlite3_limit()` values of R10 but not `SQLITE_DBCONFIG_DEFENSIVE`, which sqlite-jdbc cannot set (see `TODO.md`) |
 | TypeScript | After the specification is stable (📐) |
 
@@ -1654,6 +1657,9 @@ CREATE TABLE tombstones (
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX tombstones_node ON tombstones(node_id) WHERE node_id IS NOT NULL;
+-- Optimisation only, like nodes_parent and nodes_head: the version strings a write must not reuse. A file may lack
+-- it; `repair` adds it.
+CREATE INDEX tombstones_version ON tombstones(node_id, version) WHERE node_id IS NOT NULL;
 
 -- Parents must be live folders (or the root). No cycles.
 CREATE TRIGGER nodes_parent_insert BEFORE INSERT ON nodes

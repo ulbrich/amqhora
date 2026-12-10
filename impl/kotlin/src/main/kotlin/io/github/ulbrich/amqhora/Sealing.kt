@@ -175,13 +175,13 @@ private fun Session.sealColumn(column: String, version: Id, value: SqlValue): Sq
 // Rekeying
 
 /**
- * Replaces the data key [old] with [new]: everything sealed is sealed again, every wrapping removed and [secret]
- * stored as the only one. The caller runs the transaction and swaps the keys after the commit.
+ * Replaces the data key [old] with [new]: everything sealed is sealed again, every wrapping removed and [wrapped] (of
+ * [new]) stored as the only one. The caller runs the transaction and swaps the keys after the commit.
  */
-internal fun Session.rekeyBody(secret: Secret, old: DataKey, new: DataKey, wid: Id, label: String, now: Long) {
+internal fun Session.rekeyBody(old: DataKey, new: DataKey, wrapped: WrappedKey, label: String, now: Long) {
     resealAll(old, new)
     execute("DELETE FROM encryption_keys")
-    insertWrapping(wid, new, secret, label, now)
+    insertWrapping(wrapped, label, now)
 }
 
 /** `SIGNED` if a sealed version is signed: sealing it again would make the signature wrong. */

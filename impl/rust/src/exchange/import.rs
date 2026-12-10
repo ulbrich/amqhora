@@ -5,7 +5,6 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use flate2::read::ZlibDecoder;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, params};
 use sha2::{Digest, Sha256};
@@ -17,7 +16,7 @@ use crate::encryption::Hasher;
 use crate::error::{Code, Error, Result, fail};
 use crate::id::{ContentHash, Id};
 use crate::node::Kind;
-use crate::zip::{ZipReader, as_damaged, damaged};
+use crate::zip::{Inflater, ZipReader, as_damaged, damaged};
 
 impl Container {
     /// Imports a folder of the file system, a ZIP file or an SQLite Archive
@@ -271,8 +270,26 @@ trait Source {
 /// when they are imported.
 struct FolderSource {
     items: Vec<ImportItem>,
-    /// Where each file of `items` is; `None` for a folder.
-    paths: Vec<Option<PathBuf>>,
+    /// Where each file of `items` is and which file it was when it was
+    /// listed; `None` for a folder.
+    paths: Vec<Option<(PathBuf, Option<FileKey>)>>,
+}
+
+/// Which file a path leads to: device and inode on Unix.
+type FileKey = (u64, u64);
+
+/// The [`FileKey`] of a file; `None` where the platform has none.
+fn file_key(m: &fs::Metadata) -> Option<FileKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = m;
+        None
+    }
 }
 
 impl FolderSource {
@@ -303,9 +320,10 @@ impl FolderSource {
                 path.push(b'/');
                 stack.push((path, sorted_entries(&e.path())?));
             } else if kind.is_file() {
-                let size = e.metadata()?.len();
-                items.push(ImportItem { path, size: Some(size) });
-                paths.push(Some(e.path()));
+                // of the entry itself, not of what a link leads to
+                let m = e.metadata()?;
+                items.push(ImportItem { path, size: Some(m.len()) });
+                paths.push(Some((e.path(), file_key(&m))));
             } // links and special files are skipped
         }
         Ok(FolderSource { items, paths })
@@ -325,8 +343,22 @@ impl Source for FolderSource {
     }
 
     fn open(&self, k: usize) -> Result<Box<dyn Read + '_>> {
-        let path = self.paths[k].as_ref().ok_or_else(|| Error::Internal("a folder has no content".into()))?;
-        Ok(Box::new(fs::File::open(path)?))
+        let (path, key) = self.paths[k].as_ref().ok_or_else(|| Error::Internal("a folder has no content".into()))?;
+        // the file listed, not a link or another file put there since
+        let changed = || damaged("a file was replaced since the folder was listed");
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        let f = match options.open(path) {
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => return Err(changed()),
+            r => r?,
+        };
+        if key.is_some() && file_key(&f.metadata()?) != *key {
+            return Err(changed());
+        }
+        Ok(Box::new(f))
     }
 }
 
@@ -539,7 +571,7 @@ impl Source for SqlarSource {
         if Some(stored.len() as u64) == item.size {
             return Ok(Box::new(io::Cursor::new(stored)));
         }
-        Ok(Box::new(Damaged(ZlibDecoder::new(io::Cursor::new(stored)))))
+        Ok(Box::new(Damaged(Inflater::new(io::Cursor::new(stored), true))))
     }
 }
 
@@ -575,5 +607,34 @@ mod tests {
         let err = c.change(|i, _| i.write_item(f, 10, &open, "text/plain", false)).unwrap_err();
         assert!(matches!(err, Error::DamagedArchive(_)), "{err}");
         assert_eq!(c.dump().unwrap(), before, "the failed import left changes");
+    }
+
+    // A file swapped for a link, or for another file, after the folder was
+    // listed is not read: the import fails as for content that changed.
+    #[cfg(unix)]
+    #[test]
+    fn folder_import_reads_only_the_files_it_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("in");
+        fs::create_dir(&root).unwrap();
+        let elsewhere = dir.path().join("secret");
+        fs::write(&elsewhere, "secret").unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(root.join(name), "mine").unwrap();
+        }
+        let source = FolderSource::open(&root).unwrap();
+        let names: Vec<&[u8]> = source.items().iter().map(|i| &i.path[..]).collect();
+        assert_eq!(names, [b"a", b"b", b"c"]);
+        fs::remove_file(root.join("a")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("a")).unwrap();
+        fs::remove_file(root.join("b")).unwrap();
+        fs::write(root.join("b"), "mine").unwrap();
+        for k in [0, 1] {
+            let err = source.open(k).err().unwrap();
+            assert!(matches!(err, Error::DamagedArchive(_)), "{}: {err}", k);
+        }
+        let mut content = String::new();
+        source.open(2).unwrap().read_to_string(&mut content).unwrap();
+        assert_eq!(content, "mine");
     }
 }

@@ -335,6 +335,7 @@ extension AmqhoraExchange on AmqhoraContainer {
         size: head?.size ?? 0,
         // the version as found, not looked up again by the node's ID
         content: n.isFile ? () => head == null ? Uint8List(0) : _readBlob(head) : null,
+        pieces: n.isFile ? () => head == null ? const <Uint8List>[] : _blobPieces(head) : null,
       ));
       if (!n.isFile) {
         final below = children(n.id);
@@ -347,8 +348,17 @@ extension AmqhoraExchange on AmqhoraContainer {
   }
 }
 
-/// [modified]: Unix milliseconds; [size]: the declared size of the content.
-typedef _ExportItem = ({NodeId id, String path, int modified, int size, Uint8List Function()? content});
+/// [modified]: Unix milliseconds; [size]: the declared size of the content,
+/// which [content] gives whole and [pieces] chunk by chunk (both `null` for
+/// a folder).
+typedef _ExportItem = ({
+  NodeId id,
+  String path,
+  int modified,
+  int size,
+  Uint8List Function()? content,
+  Iterable<Uint8List> Function()? pieces,
+});
 
 /// A file or folder to import: a folder has no [pieces]; a file has [size]
 /// bytes that [pieces] gives, each time it is called.
@@ -398,16 +408,24 @@ void _exportFolder(String path, List<_ExportItem> items) {
       if (item.content == null) {
         Directory(target).createSync();
       } else {
-        File(target)
-          ..createSync(exclusive: true)
-          ..writeAsBytesSync(item.content!(), flush: true);
+        File(target).createSync(exclusive: true);
+        final file = File(target).openSync(mode: FileMode.writeOnly);
+        try {
+          for (final piece in item.pieces!()) {
+            file.writeFromSync(piece);
+          }
+          file.flushSync();
+        } finally {
+          file.closeSync();
+        }
         setModified(target, item.modified);
       }
     }
     if (FileSystemEntity.typeSync(path, followLinks: false) != FileSystemEntityType.notFound) {
       throw FileSystemException('The path exists', path);
     }
-    out.renameSync(path);
+    // never onto something put there meanwhile, such as an empty folder
+    renameNoReplace(out.path, path);
   } finally {
     temporary.deleteSync(recursive: true);
   }
@@ -430,7 +448,12 @@ void _exportZip(String path, List<_ExportItem> items) {
   final zip = ZipWriter(path); // fails if the file exists
   try {
     for (final item in items) {
-      zip.add(ZipEntry(item.path, item.modified, item.content?.call()));
+      final pieces = item.pieces;
+      zip.add(
+        pieces == null
+            ? ZipEntry(item.path, item.modified)
+            : ZipEntry.pieces(item.path, item.modified, item.size, pieces),
+      );
     }
     zip.close();
   } catch (_) {
@@ -502,7 +525,19 @@ _ImportSource _folderSource(String root) {
     final path = '$prefix${notUtf8 ? '$_notUtf8$name' : name}';
     switch (e) {
       case File():
-        items.add((path: path, size: notUtf8 ? 0 : e.lengthSync(), pieces: () => _fileContent(e.path)));
+        if (notUtf8) {
+          items.add((path: path, size: 0, pieces: () => readListedFile(e.path, null, defaultChunkSize)));
+        } else {
+          // opened without following a link, and later read only if it is
+          // still the same file
+          final listed = listFile(e.path);
+          final key = listed?.key;
+          items.add((
+            path: path,
+            size: listed?.size ?? e.lengthSync(),
+            pieces: () => readListedFile(e.path, key, defaultChunkSize),
+          ));
+        }
       case Directory():
         items.add((path: path, size: 0, pieces: null));
         // what is inside cannot be listed, and the import fails at the folder
@@ -558,24 +593,6 @@ String _decodePath(List<int> raw) {
     }
   }
   return names.join('/');
-}
-
-/// A file's content, 4 MiB at a time; the file is open only while a piece is
-/// read, so stopping early leaves nothing open.
-Iterable<Uint8List> _fileContent(String path) sync* {
-  for (var at = 0; ;) {
-    final file = File(path).openSync();
-    final Uint8List piece;
-    try {
-      file.setPositionSync(at);
-      piece = file.readSync(defaultChunkSize);
-    } finally {
-      file.closeSync();
-    }
-    if (piece.isEmpty) return;
-    at += piece.length;
-    yield piece;
-  }
 }
 
 _ImportSource _zipSource(String path) {

@@ -89,21 +89,35 @@ extension AmqhoraSealing on AmqhoraContainer {
     final wid = _ids.next();
     final now = _now();
     final old = _key;
+    void check() {
+      _checkNewId(wid);
+      _checkSecret(password, raw, label);
+      _requireKey();
+      if (_flag(
+        'SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash '
+        'JOIN signatures g ON g.version_id = v.id WHERE b.encryption IS NOT NULL)',
+        [],
+      )) {
+        _fail(AmqhoraErrorCode.signed, 'A sealed version is signed');
+      }
+    }
+
     DataKey? created;
+    _Wrapping? wrapping;
     try {
+      // The new data key and its wrapping come first: data key, key ID,
+      // salt, the wrapping's nonce, then the nonces of sealing again. When
+      // the checks pass they are made before the write lock is taken, so
+      // Argon2id does not hold it; when one fails, nothing is drawn and the
+      // transaction reports the first error.
+      if (_passes(check)) {
+        created = _newDataKey();
+        wrapping = _wrap(wid, created, password, raw);
+      }
       _transaction(() {
-        _checkNewId(wid);
-        _checkSecret(password, raw, label);
-        _requireKey();
-        if (_flag(
-          'SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash '
-          'JOIN signatures g ON g.version_id = v.id WHERE b.encryption IS NOT NULL)',
-          [],
-        )) {
-          _fail(AmqhoraErrorCode.signed, 'A sealed version is signed');
-        }
-        final secret = _random.bytes(dataKeySize);
-        final fresh = created = DataKey(_random.bytes(keyIdSize), secret);
+        check(); // again: another connection may have written meanwhile
+        final fresh = created ??= _newDataKey();
+        wrapping ??= _wrap(wid, fresh, password, raw);
         // everything sealed: open with the old key, seal with the new one;
         // the content is checked before anything is written
         final names = _select("SELECT id, name FROM nodes WHERE typeof(name) = 'blob'");
@@ -167,7 +181,7 @@ extension AmqhoraSealing on AmqhoraContainer {
           ]);
         }
         _run('DELETE FROM encryption_keys');
-        _insertWrapping(wid, fresh, password, raw, label, now);
+        _storeWrapping(wid, fresh, wrapping!, label, now);
       });
     } catch (_) {
       _key = old;

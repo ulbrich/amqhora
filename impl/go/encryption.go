@@ -240,7 +240,9 @@ func (c *Container) addKey(ctx context.Context, password, raw []byte, label stri
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var created *dataKey
-	id, err := c.insertNewLocked(ctx, func(wid ID, now int64) error {
+	var pre *derivedKey
+	defer func() { pre.wipe() }()
+	id, err := c.insertNewPrepared(ctx, func(wid ID) { pre = c.planAddKey(ctx, wid, password, label) }, func(wid ID, now int64) error {
 		if err := checkSecret(password, raw, label); err != nil {
 			return err
 		}
@@ -258,7 +260,7 @@ func (c *Container) addKey(ctx context.Context, password, raw []byte, label stri
 			}
 			created = key
 		}
-		return c.insertWrapping(ctx, wid, key, password, raw, label, now)
+		return c.insertWrapping(ctx, wid, key, password, raw, label, now, pre)
 	})
 	if err != nil {
 		// also if the commit failed after the body succeeded
@@ -300,27 +302,53 @@ func (c *Container) newDataKey() (*dataKey, error) {
 }
 
 // insertWrapping stores key wrapped with a password (Argon2id) or a raw key.
-func (c *Container) insertWrapping(ctx context.Context, wid ID, key *dataKey, password, raw []byte, label string, now int64) error {
+// pre is the key derived ahead, if any.
+func (c *Container) insertWrapping(ctx context.Context, wid ID, key *dataKey, password, raw []byte, label string, now int64,
+	pre *derivedKey,
+) error {
+	w, err := c.wrap(wid, key, password, raw, pre)
+	if err != nil {
+		return err
+	}
+	return c.storeWrapping(ctx, w, label, now)
+}
+
+// wrapping is a row of encryption_keys before it is stored.
+type wrapping struct {
+	id      ID
+	keyID   [keyIDSize]byte
+	kdf     string
+	params  any
+	wrapped []byte
+}
+
+// wrap wraps key with a password or a raw key: for a password, it draws the
+// salt, then the nonce. pre is the key derived ahead, if any.
+func (c *Container) wrap(wid ID, key *dataKey, password, raw []byte, pre *derivedKey) (wrapping, error) {
 	kdf, params, kek := "raw", any(nil), raw
 	if password != nil {
 		salt := make([]byte, saltSize)
 		if _, err := io.ReadFull(c.random, salt); err != nil {
-			return err
+			return wrapping{}, err
 		}
 		p := argon2Params{Salt: hex.EncodeToString(salt), MemoryKiB: c.argonMemory, Passes: c.argonPasses, Lanes: 1}
 		text, err := json.Marshal(p)
 		if err != nil {
-			return err
+			return wrapping{}, err
 		}
-		kdf, params, kek = "argon2id", string(text), p.derive(password, salt)
+		kdf, params, kek = "argon2id", string(text), c.kekFor(pre, p, password, salt)
 	}
 	wrapped, err := sealWith(c.random, kek, key.id, sealContext("encryption_keys.wrapped_key", wid[:]), key.key)
 	if err != nil {
-		return err
+		return wrapping{}, err
 	}
-	_, err = c.conn.ExecContext(ctx,
+	return wrapping{id: wid, keyID: key.id, kdf: kdf, params: params, wrapped: wrapped}, nil
+}
+
+func (c *Container) storeWrapping(ctx context.Context, w wrapping, label string, now int64) error {
+	_, err := c.conn.ExecContext(ctx,
 		"INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-		wid[:], key.id[:], kdf, params, wrapped, nullIfEmpty(label), now)
+		w.id[:], w.keyID[:], w.kdf, w.params, w.wrapped, nullIfEmpty(label), now)
 	return err
 }
 
@@ -368,7 +396,13 @@ func parseArgon2Params(text string) (argon2Params, []byte, error) {
 	return argon2Params{Salt: saltHex, MemoryKiB: uint32(memory), Passes: uint32(passes), Lanes: 1}, salt, nil
 }
 
+// beforeDerive, if set, runs before each derivation; for tests.
+var beforeDerive func()
+
 func (p argon2Params) derive(password, salt []byte) []byte {
+	if beforeDerive != nil {
+		beforeDerive()
+	}
 	return argon2.IDKey(password, salt, p.Passes, p.MemoryKiB, p.Lanes, DataKeySize)
 }
 

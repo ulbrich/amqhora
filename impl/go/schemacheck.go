@@ -66,7 +66,7 @@ func normalizeSQL(s string) string {
 // optimisationIndexes are the indexes of the canonical schema that a file may
 // lack: they were added after the first files were written and change no
 // structure. Check reports a missing one, Repair creates it.
-var optimisationIndexes = []string{"nodes_parent", "nodes_head"}
+var optimisationIndexes = []string{"nodes_parent", "nodes_head", "tombstones_version"}
 
 // checkSchema applies rules R9 and R12 of the format (README section 5): every object of
 // the canonical schema is there and unchanged (comments and white space

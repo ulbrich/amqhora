@@ -179,30 +179,42 @@ internal val CHUNK_COLUMNS = listOf("seq", "size", "data")
 
 /** Reads the content of [v] and checks it against its size and hash. */
 internal fun Session.readBlob(v: Version): ByteArray {
-    val sealed = blobOf(v)
-    val key = if (sealed) key() else null
     // reserve at most one maximal chunk up front: the stored size may be damaged
     val out = ByteArrayOutputStream(minOf(v.size, MAX_CHUNK_SIZE.toLong()).toInt())
-    val hasher = Hasher(key?.content)
-    var i = 0L
-    each(CHUNK_COLUMNS, "FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", v.hash) { r ->
-        val seq = r.long(0)
-        val size = r.long(1)
-        val data = openChunk(key, v.hash, seq, r.blob(2))
-        if (seq != i || data.size.toLong() != size || out.size().toLong() + data.size > v.size) {
-            throw fail(Code.CORRUPT, "chunk $i of ${v.hash} is damaged")
-        }
+    eachBlobPiece(v) { data ->
         if (out.size().toLong() + data.size > Int.MAX_VALUE - 8) {
             throw InvalidArgumentException("content of ${v.size} bytes is too large for one array")
         }
         out.write(data)
-        hasher.update(data)
-        i++
-    }
-    if (out.size().toLong() != v.size || hasher.finish() != v.hash) {
-        throw fail(Code.CORRUPT, "content ${v.hash} does not match its hash")
     }
     return out.toByteArray()
+}
+
+/**
+ * Passes the content of [v] to [f] chunk by chunk, checking each against its number and size. At the end, the whole
+ * is checked against its size and hash (`CORRUPT`): what [f] got is good only if this returns.
+ */
+internal fun Session.eachBlobPiece(v: Version, f: (ByteArray) -> Unit) {
+    val sealed = blobOf(v)
+    val key = if (sealed) key() else null
+    val hasher = Hasher(key?.content)
+    var i = 0L
+    var total = 0L
+    each(CHUNK_COLUMNS, "FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", v.hash) { r ->
+        val seq = r.long(0)
+        val size = r.long(1)
+        val data = openChunk(key, v.hash, seq, r.blob(2))
+        if (seq != i || data.size.toLong() != size || total + data.size > v.size) {
+            throw fail(Code.CORRUPT, "chunk $i of ${v.hash} is damaged")
+        }
+        f(data)
+        hasher.update(data)
+        total += data.size
+        i++
+    }
+    if (total != v.size || hasher.finish() != v.hash) {
+        throw fail(Code.CORRUPT, "content ${v.hash} does not match its hash")
+    }
 }
 
 /**
@@ -266,36 +278,37 @@ internal fun Session.nextLabel(file: Node): String {
 /**
  * The head's string with its last number incremented if that was never used and the head has no child yet, else a
  * new branch `head.b.1` with the smallest `b` no string starts with, counting the strings of hard-deleted versions
- * too.
+ * too. It reads only the strings that can collide: the incremented one, and those that start with `head.`, each
+ * through an index on the file (a file may have many versions and tombstones).
  */
 private fun Session.nextLabelOf(file: Node): String {
     val head = file.head ?: return "1"
-    val used = HashSet<String>()
-    var parentLabel = ""
-    var hasChild = false
-    each(listOf("id", "parent_id", "version"), "FROM versions WHERE node_id = ?", file.id) {
-        if (it.id(0) == head) parentLabel = it.text(2)
-        if (it.idOrNull(1) == head) hasChild = true
-        used.add(it.text(2))
-    }
-    // strings of hard-deleted versions are never used again
-    each(listOf("version"), "FROM tombstones WHERE node_id = ?", file.id) { r -> r.textOrNull(0)?.let(used::add) }
+    val parentLabel =
+        row(listOf("version"), "FROM versions WHERE id = ? AND node_id = ?", head, file.id) { it.text(0) } ?: ""
+    val hasChild = flag("SELECT EXISTS (SELECT 1 FROM versions WHERE parent_id = ? AND node_id = ?)", head, file.id)
     // as digits: the schema allows numbers beyond 64 bits
     val next = incrementLabel(parentLabel)
-    if (!hasChild && next !in used) return next
-    // the branch numbers in use: what follows `head.` up to the next dot; one of the first used.size + 1 is free
-    val prefix = "$parentLabel."
-    val branches = HashSet<String>()
-    for (u in used) {
-        if (!u.startsWith(prefix)) continue
-        val dot = u.indexOf('.', prefix.length)
-        if (dot >= 0) branches.add(u.substring(prefix.length, dot))
-    }
-    for (b in 1L..used.size.toLong() + 1) {
-        if (b.toString() !in branches) return "$prefix$b.1"
-    }
-    throw InternalException("no free branch number")
+    if (!hasChild && !labelUsed(file.id, next, "$next\u0000")) return next
+    // the smallest b no string starts with `head.b.`: in byte order, those strings sort from `head.b.` up to
+    // `head.b/` ('/' follows '.'). SQLite compares them byte by byte, so a damaged string of a hard-deleted version
+    // (which no CHECK constrains) is never decoded, as in every implementation. Each b in use has a row of its own,
+    // so the loop ends.
+    var b = 1L
+    while (labelUsed(file.id, "$parentLabel.$b.", "$parentLabel.$b/")) b++
+    return "$parentLabel.$b.1"
 }
+
+/**
+ * Whether a version of [file], or a hard-deleted one (whose strings are never used again), has a string from [from] up
+ * to, not including, [to], compared byte by byte.
+ */
+private fun Session.labelUsed(file: Id, from: String, to: String): Boolean = flag(
+    "SELECT EXISTS (SELECT 1 FROM versions WHERE node_id = ?1 AND version >= ?2 AND version < ?3) " +
+        "OR EXISTS (SELECT 1 FROM tombstones WHERE node_id = ?1 AND version >= ?2 AND version < ?3)",
+    file,
+    from,
+    to,
+)
 
 /** Adds one to the last number of a version string, as digits. */
 internal fun incrementLabel(label: String): String {

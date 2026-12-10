@@ -20,7 +20,7 @@ pub(crate) const SCHEMA_SQL: &str = include_str!("../schema.sql");
 /// the schema's order. A file written before they were added lacks them: it
 /// is accepted (R12), [`crate::Container::check`] reports them and
 /// [`crate::Container::repair`] creates them.
-pub(crate) const OPTIMISATION_INDEXES: [&str; 2] = ["nodes_parent", "nodes_head"];
+pub(crate) const OPTIMISATION_INDEXES: [&str; 3] = ["nodes_parent", "nodes_head", "tombstones_version"];
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct SchemaObject {

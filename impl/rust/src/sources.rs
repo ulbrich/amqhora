@@ -41,9 +41,10 @@ pub trait IdSource: Send + Sync {
 
 /// Where a container gets random bytes from: data keys, salts and nonces.
 ///
-/// A container calls it while it holds its lock, inside a transaction: it
-/// must not call that container (or one that waits for it), which would
-/// deadlock.
+/// A container calls it while it holds its lock, mostly inside a
+/// transaction (a new password's data key, salt and nonce come before it,
+/// so that Argon2id runs outside): it must not call that container (or one
+/// that waits for it), which would deadlock.
 pub trait RandomSource: Send + Sync {
     /// Fills `buf` with random bytes.
     fn fill(&self, buf: &mut [u8]) -> std::io::Result<()>;

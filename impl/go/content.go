@@ -2,12 +2,12 @@ package amqhora
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
 	"strconv"
-	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -415,47 +415,60 @@ func openChunkOrCorrupt(key *dataKey, hash []byte, seq int64, data []byte) ([]by
 
 // readBlob reads the content of v and checks it against its size and hash.
 func (c *Container) readBlob(ctx context.Context, v Version) ([]byte, error) {
-	hash, sealed, err := c.blobOf(ctx, v)
+	// Reserve at most one maximal chunk up front: the stored size may be damaged.
+	out := make([]byte, 0, min(v.Size, MaxChunkSize))
+	err := c.eachChunk(ctx, v, func(data []byte) error {
+		out = append(out, data...)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	return out, nil
+}
+
+// eachChunk calls f with each chunk of the content of v, in order, and then
+// checks the content against its size and hash: f sees the content before
+// it is known to be intact. The caller holds c.mu; f must not use the
+// connection.
+func (c *Container) eachChunk(ctx context.Context, v Version, f func([]byte) error) error {
+	hash, sealed, err := c.blobOf(ctx, v)
+	if err != nil {
+		return err
+	}
 	var key *dataKey
+	h := sha256.New()
 	if sealed {
 		key = c.key
+		h = hmac.New(sha256.New, c.key.content)
 	}
-	// Reserve at most one maximal chunk up front: the stored size may be damaged.
-	out := make([]byte, 0, min(v.Size, MaxChunkSize))
-	i := int64(0)
+	i, size := int64(0), int64(0)
 	err = c.eachRow(ctx, "SELECT seq, size, data FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", []any{hash},
 		func(rows *sql.Rows) error {
-			var seq, size int64
+			var seq, chunkSize int64
 			var data []byte
-			if err := rows.Scan(&seq, &size, &data); err != nil {
+			if err := rows.Scan(&seq, &chunkSize, &data); err != nil {
 				return err
 			}
 			data, err := openChunkOrCorrupt(key, hash, seq, data)
 			if err != nil {
 				return err
 			}
-			if seq != i || int64(len(data)) != size {
+			if seq != i || int64(len(data)) != chunkSize {
 				return fail(CodeCorrupt, "chunk %d of %s is damaged", i, v.Hash)
 			}
-			out = append(out, data...)
+			h.Write(data)
+			size += chunkSize
 			i++
-			return nil
+			return f(data)
 		})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	sum := sha256.Sum256(out)
-	got := sum[:]
-	if sealed {
-		got = mac(c.key.content, out)
+	if size != v.Size || hex.EncodeToString(h.Sum(nil)) != v.Hash {
+		return fail(CodeCorrupt, "content %s does not match its hash", v.Hash)
 	}
-	if int64(len(out)) != v.Size || hex.EncodeToString(got) != v.Hash {
-		return nil, fail(CodeCorrupt, "content %s does not match its hash", v.Hash)
-	}
-	return out, nil
+	return nil
 }
 
 // addVersion adds the version label on top of the file's head and makes it the head.
@@ -505,71 +518,47 @@ func (c *Container) nextLabelOf(ctx context.Context, file Node) (string, error) 
 	if file.Head == nil {
 		return "1", nil
 	}
-	rows, done, err := c.conn.query(ctx, "SELECT id, parent_id, version FROM versions WHERE node_id = ?", file.ID[:])
-	if err != nil {
-		return "", err
-	}
-	defer done()
+	// looks up only the strings that could collide, in SQLite: reading every
+	// version and tombstone of the file slowed down each write. The
+	// versions' strings are indexed; the tombstones' are not, so SQLite
+	// still steps through the file's tombstones.
 	head := *file.Head
-	used := map[string]bool{}
 	var parentLabel string
-	hasChild := false
-	for rows.Next() {
-		var id, parent []byte
-		var label string
-		if err := rows.Scan(&id, &parent, &label); err != nil {
-			return "", err
-		}
-		if err := storedText(label); err != nil {
-			return "", err
-		}
-		used[label] = true
-		if string(id) == string(head[:]) {
-			parentLabel = label
-		}
-		if string(parent) == string(head[:]) {
-			hasChild = true
-		}
-	}
-	if err := rows.Err(); err != nil {
+	err := c.conn.QueryRowContext(ctx, "SELECT version FROM versions WHERE id = ? AND node_id = ?", head[:], file.ID[:]).
+		Scan(&parentLabel)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
-	// strings of hard-deleted versions are never used again
-	buried, buriedDone, err := c.conn.query(ctx, "SELECT version FROM tombstones WHERE node_id = ?", file.ID[:])
+	hasChild, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM versions WHERE parent_id = ? AND node_id = ?)", head[:], file.ID[:])
 	if err != nil {
-		return "", err
-	}
-	defer buriedDone()
-	for buried.Next() {
-		var label string
-		if err := buried.Scan(&label); err != nil {
-			return "", err
-		}
-		if err := storedText(label); err != nil {
-			return "", err
-		}
-		used[label] = true
-	}
-	if err := buried.Err(); err != nil {
 		return "", err
 	}
 	// as digits: the schema allows numbers beyond int64
-	if next := incrementLabel(parentLabel); !hasChild && !used[next] {
-		return next, nil
+	next := incrementLabel(parentLabel)
+	if !hasChild {
+		// only next itself sorts from it to it with a NUL appended
+		used, err := c.labelUsed(ctx, file.ID, next, next+"\x00")
+		if err != nil || !used {
+			return next, err
+		}
 	}
 	for b := 1; ; b++ {
+		// the strings that start with prefix sort from it to the same with
+		// '/', the byte after '.', in its place
 		prefix := parentLabel + "." + strconv.Itoa(b) + "."
-		taken := false
-		for u := range used {
-			if strings.HasPrefix(u, prefix) {
-				taken = true
-				break
-			}
-		}
-		if !taken {
-			return prefix + "1", nil
+		used, err := c.labelUsed(ctx, file.ID, prefix, parentLabel+"."+strconv.Itoa(b)+"/")
+		if err != nil || !used {
+			return prefix + "1", err
 		}
 	}
+}
+
+// labelUsed reports whether a version of file, or a hard-deleted one (whose
+// strings are never used again), has a string from from up to, not
+// including, to, compared byte by byte.
+func (c *Container) labelUsed(ctx context.Context, file ID, from, to string) (bool, error) {
+	return c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM versions WHERE node_id = ?1 AND version >= ?2 AND version < ?3) "+
+		"OR EXISTS (SELECT 1 FROM tombstones WHERE node_id = ?1 AND version >= ?2 AND version < ?3)", file[:], from, to)
 }
 
 func nullIfEmpty(s string) any {

@@ -3,10 +3,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/src/connection.dart' show connectionLimit;
 import 'package:amqhora/src/encryption.dart' show DataKey, openWith, sealContext, sealWith;
+import 'package:amqhora/src/inflate.dart' show hasZlib;
+import 'package:amqhora/src/safe_files.dart';
 import 'package:amqhora/src/zip.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
@@ -331,6 +335,214 @@ void main() {
     });
   });
 
+  group('Argon2id outside the write lock', () {
+    test('add_password derives before taking the write lock, with the same random draws', () {
+      final random = _WatchingRandom(at('k.amqhora'));
+      final c = create('k.amqhora', random: random);
+      addTearDown(c.close);
+      c.addPassword('pw');
+      // data key, key ID, salt (no write lock: Argon2id follows), nonce
+      expect(random.draws, [(32, false), (16, false), (16, false), (24, true)]);
+      random.draws.clear();
+      c.addPassword('second', label: 'b');
+      expect(random.draws, [(16, false), (24, true)]);
+      random.draws.clear();
+      c.addKey(Uint8List(32));
+      expect(random.draws, [(24, true)]);
+      expect(c.keys(), hasLength(3));
+      c.lock();
+      c.unlock('second');
+      c.unlock('pw');
+    });
+
+    test('a failing add_password draws nothing and reports its first error as before', () {
+      final random = _WatchingRandom(at('k.amqhora'));
+      final c = create('k.amqhora', random: random);
+      addTearDown(c.close);
+      expect(() => c.addPassword('pw', label: 'x' * 1025), throwsAmqhora(AmqhoraErrorCode.invalidText));
+      expect(() => c.addPassword(''), throwsAmqhora(AmqhoraErrorCode.invalidKey));
+      expect(random.draws, isEmpty);
+      c.addPassword('pw');
+      c.lock();
+      random.draws.clear();
+      expect(() => c.addPassword('more'), throwsAmqhora(AmqhoraErrorCode.locked));
+      expect(random.draws, isEmpty);
+      expect(c.keys(), hasLength(1));
+    });
+
+    test('rekey derives before taking the write lock: data key, key ID, salt, nonce, then sealing again', () {
+      final random = _WatchingRandom(at('k.amqhora'));
+      final c = create('k.amqhora', random: random)..addPassword('pw');
+      addTearDown(c.close);
+      final f = c.createFile('f', sealedName: true);
+      c.write(f, bytes('secret'), mediaType: 'text/plain', sealed: true); // two chunks of 4 bytes
+      random.draws.clear();
+      c.rekeyWithPassword('new');
+      expect(random.draws, [
+        (32, false), (16, false), (16, false), (24, false), // the new key and its wrapping
+        (24, true), (24, true), (24, true), // the name and the two chunks
+      ]);
+      c.lock();
+      c.unlock('new');
+      expect(utf8.decode(c.read(f)!), 'secret');
+      random.draws.clear();
+      c.rekeyWithKey(Uint8List(32));
+      expect(random.draws.map((d) => d.$1), [32, 16, 24, 24, 24, 24]);
+    });
+
+    test('a failing rekey draws nothing and reports its first error as before', () {
+      final random = _WatchingRandom(at('k.amqhora'));
+      final c = create('k.amqhora', random: random);
+      addTearDown(c.close);
+      expect(() => c.rekeyWithPassword('new'), throwsAmqhora(AmqhoraErrorCode.notEncrypted));
+      c.addPassword('pw');
+      expect(() => c.rekeyWithPassword(''), throwsAmqhora(AmqhoraErrorCode.invalidKey));
+      c.lock();
+      random.draws.clear();
+      expect(() => c.rekeyWithPassword('new'), throwsAmqhora(AmqhoraErrorCode.locked));
+      expect(random.draws, isEmpty);
+      c.unlock('pw');
+      expect(c.keys(), hasLength(1));
+    });
+  });
+
+  group('version strings with many tombstones', () {
+    /// The next string as the library made it before it looked strings up
+    /// one by one: from every version and tombstone of the file.
+    String expectedLabel(Database db, NodeId file) {
+      final head = db.select('SELECT head_version_id AS h FROM nodes WHERE id = ?', [file.bytes]).single['h'];
+      if (head == null) return '1';
+      final rows = db.select('SELECT id, parent_id, version FROM versions WHERE node_id = ?', [file.bytes]);
+      final used = {
+        for (final row in rows) row['version'] as String,
+        for (final row in db.select('SELECT version FROM tombstones WHERE node_id = ?', [file.bytes]))
+          row['version'] as String,
+      };
+      bool same(Object? a, Object? b) => a is Uint8List && b is Uint8List && a.toString() == b.toString();
+      final parent = rows.firstWhere((row) => same(row['id'], head))['version'] as String;
+      final hasChild = rows.any((row) => same(row['parent_id'], head));
+      final last = parent.lastIndexOf('.');
+      final increment = '${parent.substring(0, last + 1)}${BigInt.parse(parent.substring(last + 1)) + BigInt.one}';
+      if (!hasChild && !used.contains(increment)) return increment;
+      var b = 1;
+      while (used.any((u) => u.startsWith('$parent.$b.'))) {
+        b++;
+      }
+      return '$parent.$b.1';
+    }
+
+    test('the sequence is the same as from all strings at once, on random histories', () {
+      create('v.amqhora').close();
+      final (db, c) = openWithDb('v.amqhora');
+      addTearDown(c.close);
+      final f = c.createFile('f');
+      final random = Random(7);
+      final versions = <VersionId>[];
+      var tombstone = 0;
+      void bury(String label) =>
+          db.execute("INSERT INTO tombstones (id, kind, node_id, version) VALUES (?, 'version', ?, ?)", [
+            NodeId.fromBytes(
+              Uint8List(16)
+                ..[0] = 0x0b
+                ..[14] = tombstone >> 8
+                ..[15] = tombstone++ & 0xff,
+            ).bytes,
+            f.bytes,
+            label,
+          ]);
+      for (var step = 0; step < 600; step++) {
+        versions.removeWhere((v) => c.version(v) == null); // pruned
+        final labels = [for (final v in versions) c.version(v)!.label];
+        switch (random.nextInt(10)) {
+          case 0 || 1 when versions.isNotEmpty:
+            c.setHead(f, to: versions[random.nextInt(versions.length)]);
+          case 2 || 3 when labels.isNotEmpty:
+            final l = labels[random.nextInt(labels.length)];
+            bury(switch (random.nextInt(4)) {
+              0 => '$l.${random.nextInt(3) + 1}.${random.nextInt(3) + 1}',
+              1 => '${l.substring(0, l.lastIndexOf('.') + 1)}${int.parse(l.substring(l.lastIndexOf('.') + 1)) + 1}',
+              2 => '$l.${random.nextInt(3) + 1}.1.2.1',
+              _ => '$l.${random.nextInt(3) + 1}', // no dot after the branch: blocks nothing
+            });
+          default:
+            final expected = expectedLabel(db, f);
+            final v = c.write(f, bytes('$step'), mediaType: 'text/plain');
+            expect(c.version(v)!.label, expected, reason: 'step $step');
+            versions.add(v);
+        }
+      }
+      expect(tombstone, greaterThan(50));
+    });
+
+    test('20,000 tombstones of the file do not slow down a write', () {
+      create('v.amqhora').close();
+      final (db, c) = openWithDb('v.amqhora');
+      addTearDown(c.close);
+      final f = c.createFile('f');
+      c.write(f, bytes('a'), mediaType: 'text/plain');
+      db.execute('BEGIN');
+      final insert = db.prepare("INSERT INTO tombstones (id, kind, node_id, version) VALUES (?, 'version', ?, ?)");
+      for (var i = 0; i < 20000; i++) {
+        final id = Uint8List(16)
+          ..[0] = 0x0c
+          ..[13] = i >> 16
+          ..[14] = (i >> 8) & 0xff
+          ..[15] = i & 0xff;
+        // "2", branches 1.1 and 1.2 are taken; the rest is elsewhere
+        insert.execute([
+          id,
+          f.bytes,
+          switch (i) {
+            0 => '2',
+            1 => '1.1.1',
+            2 => '1.2.5.1.1',
+            _ => '7.$i.1',
+          },
+        ]);
+      }
+      insert.close();
+      db.execute('COMMIT');
+      final watch = Stopwatch()..start();
+      final labels = [for (var i = 0; i < 100; i++) c.version(c.write(f, bytes('$i'), mediaType: 'text/plain'))!.label];
+      expect(labels.take(3), ['1.3.1', '1.3.2', '1.3.3']);
+      expect(watch.elapsed, lessThan(const Duration(seconds: 5)));
+    });
+  });
+
+  group('rule R10: the connection', () {
+    test('is defensive: the schema cannot be written directly', () {
+      create('d.amqhora').close();
+      final (db, c) = openWithDb('d.amqhora');
+      addTearDown(c.close);
+      db.execute('PRAGMA writable_schema = ON');
+      expect(
+        () => db.execute("UPDATE sqlite_schema SET sql = sql WHERE name = 'nodes'"),
+        throwsA(isA<SqliteException>()),
+      );
+      db.execute('PRAGMA writable_schema = OFF');
+      final defensive = sqlite3.openInMemory();
+      addTearDown(defensive.close);
+      defensive.execute('CREATE TABLE t(x)');
+      defensive.execute('PRAGMA writable_schema = ON');
+      defensive.execute("UPDATE sqlite_schema SET sql = sql WHERE name = 't'"); // a plain connection allows it
+    });
+
+    test('bounds the length of values and of SQL', () {
+      create('d.amqhora').close();
+      final (db, c) = openWithDb('d.amqhora');
+      addTearDown(c.close);
+      if (connectionLimit(db, 'length') == null) {
+        markTestSkipped('This SQLite library does not export sqlite3_limit');
+        return;
+      }
+      expect(connectionLimit(db, 'length'), 256 << 20);
+      expect(connectionLimit(db, 'sql_length'), 1 << 20);
+      expect(db.select('SELECT length(zeroblob(?)) AS n', [256 << 20]).single['n'], 256 << 20);
+      expect(() => db.select('SELECT length(zeroblob(?))', [(256 << 20) + 1]), throwsA(isA<SqliteException>()));
+      expect(() => db.select("SELECT '${'x' * (1 << 20)}'"), throwsA(isA<SqliteException>()));
+    });
+  });
+
   group('streams', () {
     Future<List<int>> all(Stream<Uint8List> s) => s.fold(<int>[], (a, b) => a..addAll(b));
 
@@ -405,6 +617,133 @@ void main() {
       expect(error, isA<StateError>());
       expect(utf8.decode(await all(c.openRead(f))), '0123456789abcdef');
     });
+  });
+
+  group('streamed ZIP export', () {
+    final r = Random(5);
+    Uint8List rnd(int n) => Uint8List.fromList([for (var i = 0; i < n; i++) r.nextInt(256)]);
+    Uint8List text(int n) => Uint8List.fromList(List.generate(n, (i) => 0x61 + (i * i ~/ 7) % 26));
+    final contents = {
+      'empty': Uint8List(0),
+      'one': Uint8List.fromList([65]),
+      'random': rnd(100000),
+      'text': text(300000),
+      'zeros': Uint8List(1 << 20),
+      'mixed': Uint8List.fromList([...rnd(70000), ...text(200000), ...rnd(5000)]),
+    };
+
+    Iterable<Uint8List> split(Uint8List data, int size) sync* {
+      for (var o = 0; o < data.length; o += size) {
+        yield Uint8List.sublistView(data, o, o + size < data.length ? o + size : data.length);
+      }
+    }
+
+    test('piece by piece gives the bytes of deflating it whole, or it stored if that is not smaller', () {
+      final whole = at('whole.zip');
+      final zip = ZipWriter(whole);
+      for (final MapEntry(:key, :value) in contents.entries) {
+        zip.add(ZipEntry(key, 1704067200000, value));
+      }
+      zip.close();
+      final data = File(whole).readAsBytesSync();
+      final view = ByteData.sublistView(data);
+      // what the writer gave before it streamed: deflated whole, kept if smaller
+      var at0 = 0;
+      for (final value in contents.values) {
+        final compressed = view.getUint32(at0 + 18, Endian.little);
+        final start = at0 + 30 + view.getUint16(at0 + 26, Endian.little) + view.getUint16(at0 + 28, Endian.little);
+        final deflated = value.isEmpty ? value : ZLibCodec(raw: true).encode(value);
+        final expected = deflated.length < value.length ? deflated : value;
+        expect(view.getUint16(at0 + 8, Endian.little), deflated.length < value.length ? 8 : 0);
+        expect(view.getUint32(at0 + 14, Endian.little), crc32(value));
+        expect(data.sublist(start, start + compressed), expected);
+        at0 = start + compressed;
+      }
+      for (final size in [1, 7, 4096, 65536]) {
+        final path = at('pieces$size.zip');
+        final z = ZipWriter(path);
+        for (final MapEntry(:key, :value) in contents.entries) {
+          z.add(ZipEntry.pieces(key, 1704067200000, value.length, () => split(value, size)));
+        }
+        z.close();
+        expect(File(path).readAsBytesSync(), data, reason: 'pieces of $size bytes');
+      }
+    });
+
+    test('pieces that do not add up to the size are a FormatException', () {
+      final z = ZipWriter(at('bad.zip'));
+      addTearDown(z.abort);
+      final data = text(1000);
+      expect(() => z.add(ZipEntry.pieces('short', 0, 1001, () => [data])), throwsFormatException);
+      expect(() => z.add(ZipEntry.pieces('long', 0, 999, () => [data])), throwsFormatException);
+      expect(() => z.add(ZipEntry.pieces('random', 0, 99, () => [rnd(100)])), throwsFormatException);
+    });
+
+    test('a damaged chunk found while streaming leaves no file behind', () {
+      create('z.amqhora').close();
+      final (db, c) = openWithDb('z.amqhora');
+      addTearDown(c.close);
+      final f = c.createFile('f');
+      c.write(f, text(100), mediaType: 'text/plain'); // 25 chunks of 4 bytes
+      db.execute("UPDATE blob_chunks SET data = x'00000000' WHERE seq = 20");
+      expect(() => c.exportTo(at('z.zip'), format: AmqhoraArchive.zip), throwsAmqhora(AmqhoraErrorCode.corrupt));
+      expect(File(at('z.zip')).existsSync(), isFalse);
+    });
+  });
+
+  group('folder export and import against swaps', () {
+    test('the finished folder is never renamed onto something put there meanwhile', () {
+      if (Platform.isLinux || Platform.isMacOS) expect(hasExclusiveRename, isTrue);
+      final from = Directory(at('from'))..createSync();
+      File(p.join(from.path, 'a')).writeAsStringSync('a');
+      final to = Directory(at('to'))..createSync(); // empty: rename(2) would replace it
+      expect(
+        () => renameNoReplace(from.path, to.path),
+        throwsA(isA<FileSystemException>().having((e) => e.message, 'message', 'The path exists')),
+      );
+      expect(to.listSync(), isEmpty);
+      expect(File(p.join(from.path, 'a')).existsSync(), isTrue);
+      renameNoReplace(from.path, at('new'));
+      expect(File(p.join(at('new'), 'a')).readAsStringSync(), 'a');
+    });
+
+    test('a listed file read later must be the same file, not a link or another file', () {
+      final path = at('f');
+      File(path).writeAsBytesSync(List.filled(10, 1));
+      final listed = listFile(path);
+      if (listed == null) {
+        markTestSkipped('No O_NOFOLLOW here');
+        return;
+      }
+      expect(listed.size, 10);
+      expect(readListedFile(path, listed.key, 4).map((p) => p.length), [4, 4, 2]);
+      // a symbolic link swapped in
+      File(at('other')).writeAsBytesSync([2, 2]);
+      File(path).deleteSync();
+      Link(path).createSync(at('other'));
+      expect(() => readListedFile(path, listed.key, 4).toList(), throwsFormatException);
+      expect(() => listFile(path), throwsFormatException);
+      // another regular file renamed over it
+      Link(path).deleteSync();
+      File(at('other')).renameSync(path);
+      expect(() => readListedFile(path, listed.key, 4).toList(), throwsFormatException);
+      File(path).deleteSync(); // gone: the platform's error, as before
+      expect(() => readListedFile(path, listed.key, 4).toList(), throwsA(isA<FileSystemException>()));
+      // a FIFO is refused without waiting for a writer
+      expect(Process.runSync('mkfifo', [at('fifo')]).exitCode, 0);
+      expect(() => listFile(at('fifo')), throwsFormatException);
+    }, testOn: '!windows');
+
+    test('a folder import still reads its files and leaves links out', () {
+      final src = Directory(at('src'))..createSync();
+      File(p.join(src.path, 'a.txt')).writeAsStringSync('hello' * 1000000);
+      Link(p.join(src.path, 'link')).createSync(p.join(src.path, 'a.txt'));
+      final c = create('i.amqhora', chunkSize: 1 << 20);
+      addTearDown(c.close);
+      c.importFrom(src.path, format: AmqhoraArchive.folder);
+      expect(c.children(NodeId.root).map((n) => n.name), ['a.txt']);
+      expect(c.read(c.nodeAt('a.txt')!.id)!.length, 5000000);
+    }, testOn: '!windows');
   });
 
   group('export', () {
@@ -1245,6 +1584,144 @@ void main() {
     ]);
   });
 
+  group('deflated data that ends early or goes on after its end', () {
+    final content = Uint8List.fromList(List.generate(100000, (i) => (i * i) % 251));
+    final deflated = ZLibCodec(raw: true).encode(content);
+
+    /// A ZIP file with one deflated entry "a" of [content] whose data is
+    /// [data].
+    String zipOf(String name, List<int> data) {
+      final out = BytesBuilder();
+      void u16(int v) => out.add([v & 0xff, v >> 8]);
+      void u32(int v) => out.add([v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, v >> 24]);
+      void fields() {
+        u16(0x800);
+        u16(8);
+        u32(0); // time, date
+        u32(crc32(content));
+        u32(data.length);
+        u32(content.length);
+        u16(1);
+        u16(0);
+      }
+
+      u32(0x04034b50);
+      u16(20);
+      fields();
+      out
+        ..addByte(0x61)
+        ..add(data);
+      final directory = out.length;
+      u32(0x02014b50);
+      u16(0x031e);
+      u16(20);
+      fields();
+      for (var i = 0; i < 4; i++) {
+        u16(0); // comment, disk, internal attributes, half the external ones
+      }
+      u16(0x81a4);
+      u32(0);
+      out.addByte(0x61);
+      final end = out.length;
+      u32(0x06054b50);
+      u32(0);
+      u16(1);
+      u16(1);
+      u32(end - directory);
+      u32(directory);
+      u16(0);
+      File(at(name)).writeAsBytesSync(out.takeBytes());
+      return at(name);
+    }
+
+    test('is damaged in a ZIP file, even when it gives all the content', () {
+      if (!hasZlib) {
+        markTestSkipped('No system zlib: ZLibDecoder cannot tell');
+        return;
+      }
+      // the last byte only ends the stream: without it, all the content is there
+      final cut = deflated.sublist(0, deflated.length - 1);
+      expect(ZLibDecoder(raw: true).convert(cut), content);
+      for (final (name, data) in [
+        ('cut.zip', cut),
+        ('trailing.zip', [...deflated, 0]),
+        ('cut-more.zip', deflated.sublist(0, deflated.length - 10)),
+      ]) {
+        final zip = ZipReader(zipOf(name, data));
+        addTearDown(zip.close);
+        expect(() => zip.read(zip.entries.single).toList(), throwsFormatException, reason: name);
+        final c = create('$name.amqhora');
+        addTearDown(c.close);
+        expect(() => c.importFrom(at(name), format: AmqhoraArchive.zip), throwsFormatException, reason: name);
+        expect(c.children(NodeId.root), isEmpty);
+      }
+      final zip = ZipReader(zipOf('ok.zip', deflated));
+      addTearDown(zip.close);
+      expect(zip.read(zip.entries.single).expand((p) => p).length, content.length);
+    });
+
+    test('raw and zlib streams: the end must be where the data ends', () {
+      if (!hasZlib) {
+        markTestSkipped('No system zlib');
+        return;
+      }
+      final z = ZLibCodec().encode(content);
+      expect(inflate([z], raw: false, size: content.length).expand((p) => p).length, content.length);
+      expect(
+        () => inflate([z.sublist(0, z.length - 1)], raw: false, size: content.length).toList(),
+        throwsFormatException,
+      );
+      expect(
+        () => inflate(
+          [
+            z,
+            [1],
+          ],
+          raw: false,
+          size: content.length,
+        ).toList(),
+        throwsFormatException,
+      );
+      // in pieces of any size, also empty ones
+      final pieces = [
+        for (var i = 0; i < deflated.length; i += 333) deflated.sublist(i, min(i + 333, deflated.length)),
+        <int>[],
+      ];
+      expect(inflate(pieces, raw: true, size: content.length).expand((p) => p), content);
+      // empty content: one final, empty block; one that is not final is cut off
+      expect(
+        inflate(
+          [
+            [0x03, 0x00],
+          ],
+          raw: true,
+          size: 0,
+        ).toList(),
+        isEmpty,
+      );
+      expect(
+        () => inflate(
+          [
+            [0x02, 0x00],
+          ],
+          raw: true,
+          size: 0,
+        ).toList(),
+        throwsFormatException,
+      );
+      expect(
+        () => inflate(
+          [
+            [0xff, 0xff, 0xff],
+          ],
+          raw: true,
+          size: 10,
+        ).toList(),
+        throwsFormatException,
+      );
+    });
+  });
+
   group('ZIP files this reader does not support', () {
     /// A ZIP with the entries [names]; [patch] changes its bytes.
     String zipWith(String file, List<String> names, void Function(Uint8List data, ByteData view) patch) {
@@ -1381,4 +1858,35 @@ String _writeFolder(String root, Map<String, String> files) {
       ..writeAsStringSync(value);
   }
   return root;
+}
+
+/// Random bytes that note each draw's length and whether the write lock of
+/// the file at [path] was taken at that moment.
+final class _WatchingRandom implements RandomSource {
+  _WatchingRandom(this.path);
+
+  final String path;
+  final draws = <(int, bool)>[];
+  final _random = SecureRandomSource();
+
+  @override
+  Uint8List bytes(int length) {
+    draws.add((length, _writeLocked()));
+    return _random.bytes(length);
+  }
+
+  bool _writeLocked() {
+    if (!File(path).existsSync()) return false;
+    final other = sqlite3.open(path);
+    try {
+      other.execute('PRAGMA busy_timeout = 0');
+      other.execute('BEGIN IMMEDIATE');
+      other.execute('ROLLBACK');
+      return false;
+    } on SqliteException {
+      return true;
+    } finally {
+      other.close();
+    }
+  }
 }

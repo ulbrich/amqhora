@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"filippo.io/edwards25519"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // A decrypted sealed name must be a valid name: "../../x" is damage, read as
@@ -169,10 +171,10 @@ func TestVersionPayloadWithoutKeyIsLocked(t *testing.T) {
 func TestZIPExportRefusesNamesLongerThan65535Bytes(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "a.zip")
-	empty := func() ([]byte, error) { return []byte{}, nil }
+	empty := func(func([]byte) error) error { return nil }
 	for what, item := range map[string]exportItem{
 		"folder": {path: strings.Repeat("a", zipMaxNameBytes)}, // a folder's name gets a "/"
-		"file":   {path: strings.Repeat("a", zipMaxNameBytes+1), content: empty},
+		"file":   {path: strings.Repeat("a", zipMaxNameBytes+1), chunks: empty},
 	} {
 		if err := exportZIP(path, []exportItem{item}); !errors.Is(err, ErrTooLargeForZIP) {
 			t.Errorf("%s: %v", what, err)
@@ -181,7 +183,7 @@ func TestZIPExportRefusesNamesLongerThan65535Bytes(t *testing.T) {
 			t.Fatalf("%s: the export left %s: %v", what, path, err)
 		}
 	}
-	if err := exportZIP(path, []exportItem{{path: strings.Repeat("a", zipMaxNameBytes), content: empty}}); err != nil {
+	if err := exportZIP(path, []exportItem{{path: strings.Repeat("a", zipMaxNameBytes), chunks: empty}}); err != nil {
 		t.Fatalf("the longest name: %v", err)
 	}
 }
@@ -202,6 +204,43 @@ func TestDOSTimeIsClampedTo1980Through2107(t *testing.T) {
 		date, clock := dosTime(c.at)
 		if got := [2]uint16{date, clock}; got != c.want {
 			t.Errorf("dosTime(%v) = %v, want %v", c.at, got, c.want)
+		}
+	}
+}
+
+// Rule R10: every connection is defensive and bounded, in memory and in a
+// file.
+func TestConnectionIsDefensiveAndBounded(t *testing.T) {
+	ctx := context.Background()
+	for _, path := range []string{Memory, filepath.Join(t.TempDir(), "r10.amqhora")} {
+		c, err := Create(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// defensive: writable_schema is a no-op, so the schema cannot be written
+		if _, err := c.conn.ExecContext(ctx, "PRAGMA writable_schema = ON"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.conn.ExecContext(ctx, "UPDATE sqlite_schema SET sql = sql WHERE name = 'nodes'"); err == nil {
+			t.Errorf("%s: sqlite_schema was written", path)
+		}
+		for _, l := range []struct{ id, want int }{
+			{sqlite3.SQLITE_LIMIT_LENGTH, maxValueBytes},
+			{sqlite3.SQLITE_LIMIT_SQL_LENGTH, maxSQLBytes},
+		} {
+			if got, err := sqlite.Limit(c.conn.Conn, l.id, -1); err != nil || got != l.want {
+				t.Errorf("%s: limit %d is %d, want %d (%v)", path, l.id, got, l.want, err)
+			}
+		}
+		// the limit is enforced
+		if _, err := c.conn.ExecContext(ctx, "SELECT zeroblob(?)", maxValueBytes+1); err == nil {
+			t.Errorf("%s: a value longer than the limit was made", path)
+		}
+		if _, err := c.conn.ExecContext(ctx, "SELECT 1 -- "+strings.Repeat("x", maxSQLBytes)); err == nil {
+			t.Errorf("%s: a statement longer than the limit ran", path)
+		}
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

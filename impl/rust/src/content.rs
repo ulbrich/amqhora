@@ -1,8 +1,6 @@
 //! Content and versions. The checks, and their order, follow
 //! `spec/Amqhora/Content.lean` (README 3.3).
 
-use std::collections::HashSet;
-
 use std::borrow::Cow;
 
 use rusqlite::params;
@@ -352,29 +350,41 @@ impl Inner {
 
     /// Reads the content of `v` and checks it against its size and hash.
     pub(crate) fn read_blob(&self, v: &Version) -> Result<Vec<u8>> {
-        let sealed = self.blob_of(v)?;
-        let key = if sealed { Some(self.key()?) } else { None };
         // Reserve at most one maximal chunk up front: the stored size may be damaged.
         let mut out = Vec::with_capacity(v.size.min(MAX_CHUNK_SIZE) as usize);
+        self.each_chunk(v, |data| {
+            out.extend_from_slice(data);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Hands the content of `v` to `f` chunk by chunk and then checks it
+    /// against its size and hash: `CORRUPT` after `f` saw what does not
+    /// match, so a caller that keeps what it saw must drop it on an error.
+    pub(crate) fn each_chunk(&self, v: &Version, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        let sealed = self.blob_of(v)?;
+        let key = if sealed { Some(self.key()?) } else { None };
         let mut stmt =
             self.conn.prepare_cached("SELECT seq, size, data FROM blob_chunks WHERE blob_hash = ? ORDER BY seq")?;
         let mut rows = stmt.query([v.hash])?;
-        let mut i: i64 = 0;
+        let mut got = Hasher::new(key.map(|k| &k.content[..]));
+        let (mut i, mut total): (i64, u64) = (0, 0);
         while let Some(r) = rows.next()? {
             let (seq, size): (i64, i64) = (r.col(0)?, r.col(1)?);
             let data = open_chunk(key, &v.hash, seq, blob(r.get_ref(2)?)?)?;
             if seq != i || i64::try_from(data.len()) != Ok(size) {
                 return Err(fail(Code::Corrupt, format!("chunk {i} of {} is damaged", v.hash)));
             }
-            out.extend_from_slice(&data);
+            got.update(&data);
+            total += data.len() as u64;
+            f(&data)?;
             i += 1;
         }
-        let mut got = Hasher::new(key.map(|k| &k.content[..]));
-        got.update(&out);
-        if out.len() as u64 != v.size || got.finish() != v.hash {
+        if total != v.size || got.finish() != v.hash {
             return Err(fail(Code::Corrupt, format!("content {} does not match its hash", v.hash)));
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Adds the version `label` on top of the file's head and makes it the head.
@@ -421,37 +431,41 @@ impl Inner {
         let Some(head) = file.head else {
             return Ok("1".into());
         };
-        let mut used = HashSet::new();
-        let mut parent_label = String::new();
-        let mut has_child = false;
-        let versions = self.rows("SELECT id, parent_id, version FROM versions WHERE node_id = ?", [file.id], |r| {
-            Ok((r.col::<Id>(0)?, r.col::<Option<Id>>(1)?, r.col::<String>(2)?))
-        })?;
-        for (id, parent, label) in versions {
-            if id == head {
-                parent_label = label.clone();
-            }
-            if parent == Some(head) {
-                has_child = true;
-            }
-            used.insert(label);
-        }
-        // strings of hard-deleted versions are never used again
-        let buried =
-            self.rows("SELECT version FROM tombstones WHERE node_id = ?", [file.id], |r| r.col::<Option<String>>(0))?;
-        used.extend(buried.into_iter().flatten());
+        // looks up only the strings that could collide, in SQLite: reading
+        // every version and tombstone of the file slowed down each write.
+        // The versions' strings are indexed; the tombstones' are not, so
+        // SQLite still steps through the file's tombstones.
+        let parent_label: String = self
+            .row("SELECT version FROM versions WHERE id = ? AND node_id = ?", [head, file.id], |r| r.col(0))?
+            .unwrap_or_default();
+        let has_child =
+            self.flag("SELECT EXISTS (SELECT 1 FROM versions WHERE parent_id = ? AND node_id = ?)", [head, file.id])?;
         // as digits: the schema allows numbers beyond 64 bits
         let next = increment_label(&parent_label);
-        if !has_child && !used.contains(&next) {
+        // only `next` itself sorts from it to it with a NUL appended
+        if !has_child && !self.label_used(file.id, &next, &format!("{next}\0"))? {
             return Ok(next);
         }
         for b in 1u64.. {
+            // the strings that start with `prefix` sort from it to the same
+            // with '/', the byte after '.', in its place
             let prefix = format!("{parent_label}.{b}.");
-            if !used.iter().any(|u| u.starts_with(&prefix)) {
+            if !self.label_used(file.id, &prefix, &format!("{parent_label}.{b}/"))? {
                 return Ok(prefix + "1");
             }
         }
         unreachable!("there are fewer versions than numbers")
+    }
+
+    /// Whether a version of `file`, or a hard-deleted one (whose strings are
+    /// never used again), has a string from `from` up to, not including,
+    /// `to`, compared byte by byte.
+    fn label_used(&self, file: Id, from: &str, to: &str) -> Result<bool> {
+        self.flag(
+            "SELECT EXISTS (SELECT 1 FROM versions WHERE node_id = ?1 AND version >= ?2 AND version < ?3) \
+             OR EXISTS (SELECT 1 FROM tombstones WHERE node_id = ?1 AND version >= ?2 AND version < ?3)",
+            params![file, from, to],
+        )
     }
 }
 

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -52,7 +51,7 @@ type Container struct {
 	info   Info
 	closed bool
 
-	random                   io.Reader
+	random                   *aheadReader
 	argonMemory, argonPasses uint32
 	key                      *dataKey // nil while locked
 	serial                   uint64   // the order in which Merge locks two containers
@@ -153,14 +152,26 @@ func fileURI(abs string) string {
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	return (&url.URL{Scheme: "file", Path: p, RawQuery: "mode=rw"}).String()
+	return (&url.URL{Scheme: "file", Path: p, RawQuery: "mode=rw&" + defensiveParam}).String()
 }
+
+// Rule R10: every connection is defensive (SQLITE_DBCONFIG_DEFENSIVE, which
+// the driver sets right after sqlite3_open_v2 when the DSN asks for it) and
+// bounded (sqlite3_limit), as in the other implementations.
+const (
+	defensiveParam = "_defensive=1"
+	// maxValueBytes is SQLITE_LIMIT_LENGTH: the longest string or BLOB,
+	// above every value the format stores (chunks are at most 64 MiB).
+	maxValueBytes = 256 << 20
+	// maxSQLBytes is SQLITE_LIMIT_SQL_LENGTH: the longest SQL statement.
+	maxSQLBytes = 1 << 20
+)
 
 // containers counts the containers this process opened.
 var containers atomic.Uint64
 
 func connect(ctx context.Context, path string, o openOptions) (*Container, error) {
-	dsn := Memory
+	dsn := Memory + "?" + defensiveParam
 	if path != Memory {
 		abs, err := filepath.Abs(path)
 		if err != nil {
@@ -178,7 +189,17 @@ func connect(ctx context.Context, path string, o openOptions) (*Container, error
 		db.Close()
 		return nil, err
 	}
-	c := &Container{db: db, conn: newDBConn(conn), clock: o.clock, ids: o.ids, random: o.random,
+	for _, l := range []struct{ id, value int }{
+		{sqlite3.SQLITE_LIMIT_LENGTH, maxValueBytes},
+		{sqlite3.SQLITE_LIMIT_SQL_LENGTH, maxSQLBytes},
+	} {
+		if _, err := sqlite.Limit(conn, l.id, l.value); err != nil {
+			conn.Close()
+			db.Close()
+			return nil, err
+		}
+	}
+	c := &Container{db: db, conn: newDBConn(conn), clock: o.clock, ids: o.ids, random: newAheadReader(o.random),
 		argonMemory: o.argonMemory, argonPasses: o.argonPasses, serial: containers.Add(1)}
 	// Settings every connection needs; SQLite does not store them in the file.
 	// busy_timeout: wait up to 5 s for another connection's write instead of
@@ -482,8 +503,17 @@ func (c *Container) insertNew(ctx context.Context, body func(id ID, now int64) e
 // insertNewLocked is insertNew for a caller that holds c.mu already, e.g. to
 // change c.key after the commit without another caller seeing it before.
 func (c *Container) insertNewLocked(ctx context.Context, body func(id ID, now int64) error) (ID, error) {
+	return c.insertNewPrepared(ctx, nil, body)
+}
+
+// insertNewPrepared is insertNewLocked that runs prepare with the new ID
+// before the write transaction, for work that should not hold the write lock.
+func (c *Container) insertNewPrepared(ctx context.Context, prepare func(id ID), body func(id ID, now int64) error) (ID, error) {
 	id := c.ids.NextID()
 	now := c.now()
+	if prepare != nil {
+		prepare(id)
+	}
 	err := c.transaction(ctx, true, func() error {
 		if err := c.checkNewID(ctx, id); err != nil {
 			return err

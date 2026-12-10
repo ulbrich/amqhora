@@ -350,6 +350,25 @@ void main() {
       db.execute("UPDATE tombstones SET node_id = x'01' WHERE node_id IS NOT NULL");
       expect(((d.dump()['tombstones'] as List).single as Map)['node'], '01');
     });
+
+    test('a hard-deleted version string that is not UTF-8 is compared as bytes, never decoded', () {
+      final c = create('c.amqhora');
+      final f = c.createFile('f');
+      c.write(f, bytes('a'), mediaType: 'text/plain');
+      c.write(f, bytes('b'), mediaType: 'text/plain');
+      c.close();
+      final (db, d) = reopen('c.amqhora');
+      addTearDown(d.close);
+      // "3" is taken, so the next string branches; "2.1\xff.1" starts with "2." but not with "2.1."
+      db
+        ..execute("INSERT INTO tombstones VALUES (x'7e000000000000000000000000000001', 'version', ?, '3')", [f.bytes])
+        ..execute(
+          "INSERT INTO tombstones VALUES (x'7e000000000000000000000000000002', 'version', ?, CAST(x'322e31ff2e31' AS TEXT))",
+          [f.bytes],
+        );
+      final v = d.write(f, bytes('c'), mediaType: 'text/plain');
+      expect(d.version(v)!.label, '2.1.1');
+    });
   });
 
   group('options', () {

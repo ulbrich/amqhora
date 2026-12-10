@@ -187,4 +187,96 @@ class ContentTest {
             assertEquals(b, incrementLabel(a))
         }
     }
+
+    /**
+     * The version string of a new version as it was computed before it read only the strings that can collide: from
+     * every version and tombstone of the file.
+     */
+    private fun labelFromEverything(c: Container, file: Id): String {
+        val head = c.node(file).head ?: return "1"
+        return c.locked { s ->
+            val used = HashSet<String>()
+            var parentLabel = ""
+            var hasChild = false
+            s.each(listOf("id", "parent_id", "version"), "FROM versions WHERE node_id = ?", file) {
+                if (it.id(0) == head) parentLabel = it.text(2)
+                if (it.idOrNull(1) == head) hasChild = true
+                used.add(it.text(2))
+            }
+            s.each(listOf("version"), "FROM tombstones WHERE node_id = ?", file) { r ->
+                r.textOrNull(0)?.let(used::add)
+            }
+            val next = incrementLabel(parentLabel)
+            if (!hasChild && next !in used) return@locked next
+            val prefix = "$parentLabel."
+            val branches = HashSet<String>()
+            for (u in used) {
+                if (!u.startsWith(prefix)) continue
+                val dot = u.indexOf('.', prefix.length)
+                if (dot >= 0) branches.add(u.substring(prefix.length, dot))
+            }
+            (1L..used.size.toLong() + 1).first { it.toString() !in branches }.let { "$prefix$it.1" }
+        }
+    }
+
+    // The next version string reads only what can collide with it; with many tombstones and branches, the strings are
+    // those it gave when it read every version and tombstone of the file.
+    @Test
+    fun versionStringsWithManyTombstones() {
+        val c = Container.createInMemory()
+        val f = c.createFile(Id.ROOT, "f")
+        val other = c.createFile(Id.ROOT, "other")
+        val rnd = java.util.Random(7)
+        val labels = ArrayList<String>()
+        var buried = 0L
+
+        fun bury(label: String, node: Id = f) {
+            buried++
+            c.sql(
+                "INSERT INTO tombstones (id, kind, node_id, version) VALUES (?, 'version', ?, ?)",
+                Id.of(0x7fff_0000_0000_0000L, buried),
+                node,
+                label,
+            )
+        }
+        // many that never collide, also with the same strings on another file
+        for (i in 1..3000) bury("9$i.$i")
+        for (i in 1..200) bury("${i + 1}", other)
+        repeat(400) { step ->
+            val head = c.node(f).head
+            val headLabel = head?.let { c.version(it).label } ?: ""
+            // pruning (a new file keeps no previous versions) buries versions as well; a branch on a long string would
+            // not fit
+            when (if (headLabel.length > 200) -1 else rnd.nextInt(6)) {
+                0 -> c.versions(f).takeIf { it.isNotEmpty() }?.let { c.setHead(f, it[rnd.nextInt(it.size)].id) }
+                1 -> bury(incrementLabel(headLabel))
+                2 -> bury("$headLabel.${1 + rnd.nextInt(4)}.${1 + rnd.nextInt(3)}")
+                else -> {}
+            }
+            val expected = labelFromEverything(c, f)
+            val v = c.write(f, "step $step".toByteArray(), "text/plain")
+            labels.add(c.version(v).label)
+            assertEquals(expected, labels.last(), "step $step")
+        }
+        assertTrue(labels.any { it.count { ch -> ch == '.' } >= 4 }, "no deep branches")
+    }
+
+    // A hard-deleted version's string, which no CHECK constrains, is compared as bytes and never decoded, as in every
+    // implementation: one that is not UTF-8 does not make a write fail.
+    @Test
+    fun versionStringOfATombstoneThatIsNotUtf8() {
+        val c = Container.createInMemory()
+        val f = c.createFile(Id.ROOT, "f")
+        c.write(f, "a".toByteArray(), "text/plain")
+        c.write(f, "b".toByteArray(), "text/plain")
+        // "3" is taken, so the next string branches; "2.1\xff.1" starts with "2." but not with "2.1."
+        c.sql("INSERT INTO tombstones VALUES (?, 'version', ?, '3')", Id.of(0x7e00_0000_0000_0000L, 1), f)
+        c.sql(
+            "INSERT INTO tombstones VALUES (?, 'version', ?, CAST(x'322e31ff2e31' AS TEXT))",
+            Id.of(0x7e00_0000_0000_0000L, 2),
+            f,
+        )
+        val v = c.write(f, "c".toByteArray(), "text/plain")
+        assertEquals("2.1.1", c.version(v).label)
+    }
 }

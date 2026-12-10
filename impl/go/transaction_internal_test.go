@@ -153,10 +153,10 @@ func TestExportTooLargeForZIP(t *testing.T) {
 	for i := range many {
 		many[i] = exportItem{path: fmt.Sprint(i)}
 	}
-	unread := func() ([]byte, error) { t.Fatal("content read"); return nil, nil }
+	unread := func(func([]byte) error) error { t.Fatal("content read"); return nil }
 	for what, items := range map[string][]exportItem{
 		"65535 entries": many,
-		"4 GiB entry":   {{path: "a", size: 0xffffffff, content: unread}},
+		"4 GiB entry":   {{path: "a", size: 0xffffffff, chunks: unread}},
 	} {
 		if err := exportZIP(path, items); !errors.Is(err, ErrTooLargeForZIP) {
 			t.Errorf("%s: got %v", what, err)

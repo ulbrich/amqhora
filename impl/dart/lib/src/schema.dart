@@ -171,6 +171,9 @@ CREATE TABLE tombstones (
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX tombstones_node ON tombstones(node_id) WHERE node_id IS NOT NULL;
+-- Optimisation only, like nodes_parent and nodes_head: the version strings a write must not reuse. A file may lack
+-- it; `repair` adds it.
+CREATE INDEX tombstones_version ON tombstones(node_id, version) WHERE node_id IS NOT NULL;
 
 -- Parents must be live folders (or the root). No cycles.
 CREATE TRIGGER nodes_parent_insert BEFORE INSERT ON nodes

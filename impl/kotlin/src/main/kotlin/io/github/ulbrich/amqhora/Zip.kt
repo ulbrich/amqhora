@@ -79,38 +79,93 @@ internal class ZipWriter private constructor(private val out: FileChannel) : Aut
             ZipWriter(FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW))
     }
 
-    private fun write(b: ByteArray) {
-        val buf = ByteBuffer.wrap(b)
-        while (buf.hasRemaining()) out.write(buf)
+    /** Writes [len] bytes of [b] from [off] at [offset], which does not move. */
+    private fun writeAt(b: ByteArray, off: Int, len: Int, at: Long) {
+        val buf = ByteBuffer.wrap(b, off, len)
+        var pos = at
+        while (buf.hasRemaining()) pos += out.write(buf, pos)
+    }
+
+    /** Adds a directory. [modified] is in Unix milliseconds. */
+    fun addDirectory(name: String, modified: Long) {
+        addEntry(name, modified, null, 0) { }
     }
 
     /**
-     * Adds a file with [content], deflated when that makes it smaller, or a directory ([content] is `null`).
-     * [modified] is in Unix milliseconds. Whatever a field cannot hold is a [TooLargeForZipException]; nothing is
-     * cut off.
+     * Adds a file of [size] bytes, deflated when that makes it smaller. [content] passes the content to its argument
+     * piece by piece; it runs once, or twice when the content is stored after all, and must pass the same bytes each
+     * time. Neither the content nor its deflated form is held whole: the local header is written once the sizes are
+     * known, before the data, as if both had been known in advance. [modified] is in Unix milliseconds. Whatever a
+     * field cannot hold is a [TooLargeForZipException]; nothing is cut off.
      */
-    fun add(name: String, modified: Long, content: ByteArray?) {
+    fun addFile(name: String, modified: Long, size: Long, content: ((ByteArray) -> Unit) -> Unit) {
+        addEntry(name, modified, size, size, content)
+    }
+
+    private fun addEntry(
+        name: String,
+        modified: Long,
+        file: Long?,
+        size: Long,
+        content: ((ByteArray) -> Unit) -> Unit,
+    ) {
         if (offset >= ZIP_MAX_SIZE) throw TooLargeForZipException("the file grows beyond 4 GiB")
         if (count + 1 >= ZIP_MAX_ENTRIES) throw TooLargeForZipException("${count + 1} entries")
-        val dir = content == null
-        val data = content ?: ByteArray(0)
-        if (data.size.toLong() >= ZIP_MAX_SIZE) throw TooLargeForZipException("an entry of ${data.size} bytes")
+        val dir = file == null
+        if (size >= ZIP_MAX_SIZE) throw TooLargeForZipException("an entry of $size bytes")
         val fullName = utf8OrNull(if (dir) "$name/" else name) ?: throw InternalException("a name is not Unicode")
         if (fullName.size > ZIP_MAX_NAME) throw TooLargeForZipException("a name of ${fullName.size} bytes")
-        val crc = CRC32().also { it.update(data) }.value
-        var method = STORED
-        var stored = data
-        if (data.isNotEmpty()) {
-            val deflated = deflate(data)
-            if (deflated.size < data.size) {
-                method = DEFLATED
-                stored = deflated
-            }
-        }
         val (date, time) = dosTime(modified)
         val extra = timestampExtra(modified)
         // the flag says the name is UTF-8; plain ASCII needs none
         val flags = if (fullName.all { it >= 0 }) 0 else UTF8_FLAG
+        val dataStart = offset + LOCAL_RECORD + fullName.size + extra.size
+
+        // the data first, deflated, as long as that stays smaller than the content
+        val crc = CRC32()
+        var method = STORED
+        var stored = 0L
+        var seen = 0L
+        if (size > 0) {
+            val d = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+            try {
+                val buf = ByteArray(64 shl 10)
+                // false once the deflated form is no smaller than the content: then it is stored
+                var smaller = true
+
+                fun emit(n: Int) {
+                    writeAt(buf, 0, n, dataStart + stored)
+                    stored += n
+                    if (stored >= size) smaller = false
+                }
+                content { piece ->
+                    seen += piece.size
+                    crc.update(piece)
+                    if (smaller) {
+                        d.setInput(piece)
+                        while (smaller && !d.needsInput()) emit(d.deflate(buf))
+                    }
+                }
+                if (smaller) {
+                    d.finish()
+                    while (smaller && !d.finished()) emit(d.deflate(buf))
+                }
+                if (smaller) method = DEFLATED
+            } finally {
+                d.end()
+            }
+            if (method == STORED) {
+                // deflating does not make it smaller: the content as it is, over what was written
+                stored = 0L
+                content { piece ->
+                    writeAt(piece, 0, piece.size, dataStart + stored)
+                    stored += piece.size
+                }
+                out.truncate(dataStart + stored)
+            }
+        }
+        if (seen != size || stored > size) throw InternalException("the content is not $size bytes")
+        val crcValue = crc.value
 
         fun header(isCentral: Boolean): ByteArray {
             val b = LeBytes(64 + fullName.size)
@@ -122,7 +177,7 @@ internal class ZipWriter private constructor(private val out: FileChannel) : Aut
                 .u16(method)
                 .u16(time)
                 .u16(date)
-            b.u32(crc).u32(stored.size.toLong()).u32(data.size.toLong())
+            b.u32(crcValue).u32(stored).u32(size)
             b.u16(fullName.size).u16(TIMESTAMP_EXTRA.toInt())
             if (isCentral) {
                 b.bytes(ByteArray(6)) // comment, disk, internal attributes
@@ -134,11 +189,9 @@ internal class ZipWriter private constructor(private val out: FileChannel) : Aut
             return b.bytes(fullName).bytes(extra).toByteArray()
         }
         val local = header(false)
-        val record = header(true)
-        write(local)
-        write(stored)
-        central.write(record)
-        offset += local.size + stored.size
+        writeAt(local, 0, local.size, offset)
+        central.write(header(true))
+        offset = dataStart + stored
         count++
     }
 
@@ -156,8 +209,10 @@ internal class ZipWriter private constructor(private val out: FileChannel) : Aut
                 .u32(offset)
                 .u16(0) // comment
                 .toByteArray()
-        write(central.toByteArray())
-        write(end)
+        val directory = central.toByteArray()
+        writeAt(directory, 0, directory.size, offset)
+        writeAt(end, 0, end.size, offset + directory.size)
+        out.truncate(offset + directory.size + end.size)
         out.force(true)
     }
 
@@ -165,9 +220,6 @@ internal class ZipWriter private constructor(private val out: FileChannel) : Aut
         out.close()
     }
 }
-
-/** Raw deflate (no zlib header) at the default level. */
-private fun deflate(data: ByteArray): ByteArray = compress(data, Deflater(Deflater.DEFAULT_COMPRESSION, true))
 
 /** Deflate with a zlib header and trailer, as an SQLite Archive stores content. */
 internal fun zlibCompress(data: ByteArray): ByteArray = compress(data, Deflater(Deflater.DEFAULT_COMPRESSION, false))
@@ -501,23 +553,27 @@ private class Section(private val file: FileChannel, private var at: Long, priva
 }
 
 /**
- * Inflates what [source] gives, piece by piece; bad data is a [DamagedArchiveException]. Raw deflate ([raw]) needs
- * one byte past the end of the data, which it gets.
+ * Inflates what [source] gives, piece by piece; bad data is a [DamagedArchiveException] (README 2.13). So is a
+ * stream that ends early, even if all the content came out of it, and data after its end.
  */
-internal class InflatingStream(
-    private val source: InputStream,
-    private val inflater: Inflater,
-    private val raw: Boolean = true,
-) : InputStream() {
+internal class InflatingStream(private val source: InputStream, private val inflater: Inflater) : InputStream() {
     private val input = ByteArray(16 shl 10)
-    private var dummyGiven = false
+    private var ended = false
 
     override fun read(): Int = readOneByte()
 
     override fun read(b: ByteArray, off: Int, len: Int): Int {
         if (len == 0) return 0
         while (true) {
-            if (inflater.finished()) return -1
+            if (inflater.finished()) {
+                if (!ended) {
+                    if (inflater.remaining > 0 || source.read(input, 0, input.size) > 0) {
+                        throw damaged("data after the end of the compressed data")
+                    }
+                    ended = true
+                }
+                return -1
+            }
             val n =
                 try {
                     inflater.inflate(b, off, len)
@@ -526,16 +582,10 @@ internal class InflatingStream(
                 }
             if (n > 0) return n
             if (inflater.needsDictionary()) throw damaged("bad compressed data: a dictionary is needed")
-            if (inflater.needsInput()) {
+            if (inflater.needsInput() && !inflater.finished()) {
                 val got = source.read(input, 0, input.size)
-                if (got > 0) {
-                    inflater.setInput(input, 0, got)
-                } else if (raw && !dummyGiven) {
-                    dummyGiven = true
-                    inflater.setInput(ByteArray(1), 0, 1)
-                } else {
-                    throw damaged("the compressed data is cut off")
-                }
+                if (got <= 0) throw damaged("the compressed data is cut off")
+                inflater.setInput(input, 0, got)
             }
         }
     }

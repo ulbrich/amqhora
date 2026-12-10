@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'inflate.dart';
 import 'text.dart';
 
 /// One entry of a ZIP file: a directory (its name ends with `/`) or a file.
@@ -14,6 +15,19 @@ final class ZipEntry {
   ZipEntry(this.name, this.modified, [this.content])
     : isDirectory = content == null,
       size = content?.length ?? 0,
+      _pieces = null,
+      _method = _stored,
+      _crc = 0,
+      _compressed = 0,
+      _offset = 0;
+
+  /// A file to write whose [size] bytes [pieces] gives, piece by piece, each
+  /// time it is called; [ZipWriter] may call it twice. A [FormatException]
+  /// if the pieces do not add up to [size].
+  ZipEntry.pieces(this.name, this.modified, this.size, Iterable<Uint8List> Function() pieces)
+    : isDirectory = false,
+      content = null,
+      _pieces = pieces,
       _method = _stored,
       _crc = 0,
       _compressed = 0,
@@ -29,6 +43,7 @@ final class ZipEntry {
     required int compressed,
     required int offset,
   }) : content = null,
+       _pieces = null,
        _method = method,
        _crc = crc,
        _compressed = compressed,
@@ -50,6 +65,8 @@ final class ZipEntry {
   /// The size of a file's content; as the archive declares it for an entry
   /// [ZipReader] reads.
   final int size;
+
+  final Iterable<Uint8List> Function()? _pieces;
 
   final int _method, _crc, _compressed, _offset;
 }
@@ -83,25 +100,26 @@ final class ZipWriter {
   var _count = 0;
   var _closed = false;
 
-  /// Adds a file, deflated when that makes it smaller, or a directory.
+  /// Adds a file, deflated when that makes it smaller, or a directory. The
+  /// content is read, deflated and written piece by piece: the local header
+  /// is written first and filled in at the end. If deflating does not make
+  /// the content smaller, it is written again, stored.
   void add(ZipEntry entry) {
     final name = utf8.encode(entry.isDirectory ? '${entry.name}/' : entry.name);
-    final content = entry.content ?? Uint8List(0);
+    final size = entry.size;
+    final content = entry.content;
+    final pieces = entry._pieces ?? () => [?content];
     if (name.length > _maxName) {
       throw const FileSystemException('A name is too long for a ZIP file (more than 65,535 bytes)');
     }
-    if (content.length >= _maxSize || ++_count >= _maxEntries) {
+    if (size >= _maxSize || ++_count >= _maxEntries) {
       throw const FileSystemException('The export is too large for a ZIP file without ZIP64');
     }
-    final deflated = content.isEmpty ? content : Uint8List.fromList(ZLibCodec(raw: true).encode(content));
-    final method = deflated.length < content.length ? _deflated : _stored;
-    final data = method == _deflated ? deflated : content;
-    final crc = crc32(content);
     final (time, date) = _dosTime(entry.modified);
     final offset = _file.positionSync();
     if (offset >= _maxSize) throw const FileSystemException('The export is too large for a ZIP file without ZIP64');
     final extra = _timestampExtra(entry.modified);
-    Uint8List header(int signature, {required bool central}) {
+    Uint8List header(int signature, {required bool central, required int method, required int crc, required int data}) {
       final b = _Out()
         ..u32(signature)
         ..u16(central ? 0x031e : 20); // made by: Unix, ZIP 3.0
@@ -112,8 +130,8 @@ final class ZipWriter {
         ..u16(time)
         ..u16(date)
         ..u32(crc)
-        ..u32(data.length)
-        ..u32(content.length)
+        ..u32(data)
+        ..u32(size)
         ..u16(name.length)
         ..u16(extra.length);
       if (central) {
@@ -130,10 +148,55 @@ final class ZipWriter {
           .take();
     }
 
+    // a placeholder of the same length, filled in below
+    final local = header(_localHeader, central: false, method: _stored, crc: 0, data: 0);
+    _file.writeFromSync(local);
+    final start = offset + local.length;
+    var method = _stored, crc = 0xffffffff, written = 0;
+    if (size > 0) {
+      // deflated, until it is clearly no smaller than the content
+      final sink = _CountingSink(_file, limit: size);
+      final deflater = ZLibEncoder(raw: true).startChunkedConversion(sink);
+      var read = 0;
+      try {
+        for (final piece in pieces()) {
+          read += piece.length;
+          if (read > size) break;
+          crc = _crcUpdate(crc, piece);
+          deflater.add(piece);
+          if (sink.full) break;
+        }
+      } finally {
+        deflater.close();
+      }
+      if (!sink.full) {
+        if (read != size) throw FormatException('The content of ${entry.name} is not $size bytes long');
+        method = _deflated;
+        written = sink.count;
+      } else {
+        // stored after all: the content again, over what was deflated
+        _file
+          ..setPositionSync(start)
+          ..truncateSync(start);
+        crc = 0xffffffff;
+        read = 0;
+        for (final piece in pieces()) {
+          read += piece.length;
+          if (read > size) break;
+          crc = _crcUpdate(crc, piece);
+          _file.writeFromSync(piece);
+        }
+        if (read != size) throw FormatException('The content of ${entry.name} is not $size bytes long');
+        written = size;
+      }
+    }
+    crc ^= 0xffffffff;
+    final end = start + written;
     _file
-      ..writeFromSync(header(_localHeader, central: false))
-      ..writeFromSync(data);
-    _central.add(header(_centralHeader, central: true));
+      ..setPositionSync(offset)
+      ..writeFromSync(header(_localHeader, central: false, method: method, crc: crc, data: written))
+      ..setPositionSync(end);
+    _central.add(header(_centralHeader, central: true, method: method, crc: crc, data: written));
   }
 
   /// Writes the central directory and closes the file.
@@ -385,7 +448,22 @@ final class ZipReader {
 /// exactly [size] bytes, piece by piece. Throws a [FormatException] as soon as
 /// the output exceeds [size] (a "zip bomb" stops there), and at the end if
 /// the output is shorter or the data is damaged.
+///
+/// With the system's zlib, data that is cut off before the end of the
+/// compressed stream, or goes on after it, is damaged too; [ZLibDecoder],
+/// the fallback, does not notice either.
 Iterable<Uint8List> inflate(Iterable<List<int>> input, {required bool raw, required int size}) sync* {
+  final exact = inflateExactly(input, raw: raw, step: _step);
+  if (exact != null) {
+    var total = 0;
+    for (final piece in exact) {
+      total += piece.length;
+      if (total > size) throw const FormatException('Compressed data is longer than declared');
+      yield piece;
+    }
+    if (total != size) throw const FormatException('Compressed data is shorter than declared');
+    return;
+  }
   final out = _BoundedSink(size);
   final sink = ZLibDecoder(raw: raw).startChunkedConversion(out);
   for (final piece in input) {
@@ -488,6 +566,32 @@ Uint8List _timestampExtra(int ms) =>
           ..u8(1)
           ..u32(floorDiv(ms, 1000) & 0xffffffff))
         .take();
+
+/// Writes deflated data to a file and counts it; once [limit] bytes would
+/// be reached, deflating cannot make the content smaller, and it stops
+/// writing ([full]).
+final class _CountingSink implements Sink<List<int>> {
+  _CountingSink(this._file, {required this.limit});
+
+  final RandomAccessFile _file;
+  final int limit;
+  var count = 0;
+  var full = false;
+
+  @override
+  void add(List<int> data) {
+    if (full) return;
+    if (count + data.length >= limit) {
+      full = true;
+      return;
+    }
+    _file.writeFromSync(data);
+    count += data.length;
+  }
+
+  @override
+  void close() {}
+}
 
 final class _Out {
   final _b = BytesBuilder();

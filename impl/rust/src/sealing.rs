@@ -111,28 +111,49 @@ impl Container {
         // the lock is held across the transaction and the key swap: no other
         // call sees the new key before the commit, or the old one after it
         let mut inner = self.guard();
+        let (wid, now) = (inner.ids.next_id(), inner.now());
+        // Argon2id takes long: if the checks pass now, draw the new key and
+        // wrap it before the write lock; the transaction checks again. The
+        // wrapping does not depend on the file.
+        let mut early = match inner.transaction(false, |i| i.rekey_checks(wid, secret, label).map(|(s, _)| s)) {
+            Ok(secret) => Some(inner.new_wrapped_key(wid, secret)?),
+            Err(_) => None,
+        };
         let mut fresh: Option<DataKey> = None;
-        let id = inner.insert_new_locked(|i, wid, now| {
-            let secret = check_secret(secret, label)?;
-            let old = i.require_key()?;
-            if i.flag(
-                "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash \
-                 JOIN signatures g ON g.version_id = v.id WHERE b.encryption IS NOT NULL)",
-                [],
-            )? {
-                return Err(fail(Code::Signed, "a sealed version is signed"));
-            }
-            let new = i.new_data_key()?;
+        inner.transaction(true, |i| {
+            let (secret, old) = i.rekey_checks(wid, secret, label)?;
+            let (new, w) = match early.take() {
+                Some(e) => e,
+                None => i.new_wrapped_key(wid, secret)?,
+            };
             i.reseal_all(old, &new)?;
             i.conn.execute("DELETE FROM encryption_keys", [])?;
-            i.insert_wrapping(wid, &new, secret, label, now)?;
+            i.insert_wrapping(&w, label, now)?;
             fresh = Some(new);
             Ok(())
         })?;
         // the old key is dropped, and so wiped; a new key that was not
         // committed is wiped when `fresh` goes
         inner.key = fresh;
-        Ok(id)
+        Ok(wid)
+    }
+}
+
+impl Inner {
+    /// The checks of [`Container::rekey_with_password`] in the model's
+    /// order; returns the secret and the current data key.
+    fn rekey_checks<'a>(&self, wid: Id, secret: Option<Secret<'a>>, label: &str) -> Result<(Secret<'a>, &DataKey)> {
+        self.check_new_id(wid)?;
+        let secret = check_secret(secret, label)?;
+        let old = self.require_key()?;
+        if self.flag(
+            "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash \
+             JOIN signatures g ON g.version_id = v.id WHERE b.encryption IS NOT NULL)",
+            [],
+        )? {
+            return Err(fail(Code::Signed, "a sealed version is signed"));
+        }
+        Ok((secret, old))
     }
 }
 

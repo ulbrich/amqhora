@@ -47,7 +47,7 @@ private fun canonicalPair(): Pair<Map<String, SchemaObject>, Map<String, String>
  * The indexes of the canonical schema that only make queries faster. A file written before they were added lacks
  * them; it is accepted (R12), [Container.check] reports them and [Container.repair] creates them.
  */
-internal val OPTIMISATION_INDEXES: List<String> = listOf("nodes_parent", "nodes_head")
+internal val OPTIMISATION_INDEXES: List<String> = listOf("nodes_parent", "nodes_head", "tombstones_version")
 
 /** The optimisation indexes the file lacks, in the canonical schema's order (as every implementation lists them). */
 internal fun Session.missingIndexes(): List<String> {

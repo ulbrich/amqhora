@@ -477,38 +477,78 @@ public class Container private constructor(
     @JvmOverloads
     public fun addKey(key: ByteArray, label: String = ""): Id = addSecret(Secret.raw(key), label)
 
-    private fun addSecret(secret: Secret?, label: String): Id = withNewDataKey(secret) { t, wid, now, fresh ->
-        val checked = checkSecret(secret, label)
-        val key =
-            t.key ?: run {
-                if (t.encrypted()) throw fail(Code.LOCKED, "the container is locked")
-                fresh()
+    /**
+     * Wrapping the key takes long with a password (Argon2id), so it runs before the write transaction when it can:
+     * the checks run first in a read transaction, in the order of the write transaction, and only if they pass are
+     * the new data key (for the first password or key) drawn and the key wrapped, so that the random source sees the
+     * same draws in the same order as when everything ran in the write transaction. That transaction checks again
+     * and reports the first failure; the wrapping does not depend on the file.
+     */
+    private fun addSecret(secret: Secret?, label: String): Id = withNewDataKey(secret) { s, wid ->
+        fun checks(t: Session): Pair<Secret, DataKey?> {
+            t.checkNewId(wid)
+            val checked = checkSecret(secret, label)
+            return checked to t.dataKeyToWrap()
+        }
+        object : KeyChange {
+            var fresh: DataKey? = null
+            var early: WrappedKey? = null
+
+            override val newKey: DataKey? get() = fresh
+
+            override fun prepare() {
+                val (checked, key) = s.read { checks(it) }
+                val k = key ?: s.newDataKey().also { fresh = it }
+                early = s.wrapKey(wid, k, checked)
             }
-        t.insertWrapping(wid, key, checked, label, now)
+
+            override fun apply(t: Session, now: Long) {
+                val (checked, key) = checks(t)
+                val k = key ?: fresh ?: t.newDataKey().also { fresh = it }
+                t.insertWrapping(early ?: t.wrapKey(wid, k, checked), label, now)
+            }
+        }
+    }
+
+    /** What [withNewDataKey] runs: [prepare] before the write transaction, [apply] in it. */
+    private interface KeyChange {
+        /** The new data key, once there is one; it becomes the container's when the transaction commits. */
+        val newKey: DataKey?
+
+        /** The checks in a read transaction, then the random draws and the wrapping; a failure here is ignored. */
+        fun prepare()
+
+        /** The checks again, then the change. */
+        fun apply(t: Session, now: Long)
     }
 
     /**
-     * Runs [body] in a write transaction with a new ID, holding the lock across the transaction and the key change,
-     * and returns the ID. [body] may make a new data key with its last argument; once the transaction commits, that
-     * key becomes the container's, so no other call sees it before the commit or the old one after it. A new key
-     * that is not committed is wiped, and so is [secret] in any case.
+     * Takes a new ID and the time, runs [change]'s preparation (whose failure the write transaction reports again),
+     * then its change in a write transaction, holding the lock across both and the key change, and returns the ID.
+     * Once the transaction commits, a new data key becomes the container's, so no other call sees it before the
+     * commit or the old one after it. A new key that is not committed is wiped, and so is [secret] in any case.
      */
-    private fun withNewDataKey(secret: Secret?, body: (Session, Id, Long, () -> DataKey) -> Unit): Id = try {
+    private fun withNewDataKey(secret: Secret?, change: (Session, Id) -> KeyChange): Id = try {
         locked { s ->
-            var fresh: DataKey? = null
+            val wid = s.ids.nextId()
+            val now = s.now()
+            val c = change(s, wid)
+            var committed = false
             try {
-                val id =
-                    s.writeWithNewId { t, wid, now ->
-                        body(t, wid, now) { t.newDataKey().also { fresh = it } }
-                    }
-                fresh?.let {
+                try {
+                    c.prepare()
+                } catch (_: AmqhoraException) {
+                    // the write transaction checks again and reports it
+                }
+                s.write { t -> c.apply(t, now) }
+                c.newKey?.let {
                     s.key?.wipe()
                     s.key = it
                 }
-                fresh = null
-                id
+                committed = true
+                wid
             } finally {
-                fresh?.wipe()
+                if (!committed) c.newKey?.wipe()
             }
         }
     } finally {
@@ -538,7 +578,8 @@ public class Container private constructor(
     private fun unlockWith(secret: Secret) {
         try {
             locked { s ->
-                val found = s.read { it.findKey(secret) }
+                // Argon2id runs after the read transaction, which holds a lock that keeps writers from committing
+                val found = findKey(s.read { it.wrappings() }, secret)
                 s.key?.wipe()
                 s.key = found
             }
@@ -601,11 +642,37 @@ public class Container private constructor(
     @JvmOverloads
     public fun rekeyWithKey(key: ByteArray, label: String = ""): Id = rekey(Secret.raw(key), label)
 
-    private fun rekey(secret: Secret?, label: String): Id = withNewDataKey(secret) { t, wid, now, fresh ->
-        val checked = checkSecret(secret, label)
-        val old = t.requireKey()
-        t.checkNoSignedSealed()
-        t.rekeyBody(checked, old, fresh(), wid, label, now)
+    /**
+     * As [addSecret]: the new data key is drawn and wrapped before the write transaction if the checks pass, so the
+     * random source gives the data key, its ID, the salt and the wrapping's nonce, then the nonces of re-sealing.
+     */
+    private fun rekey(secret: Secret?, label: String): Id = withNewDataKey(secret) { s, wid ->
+        fun checks(t: Session): Pair<Secret, DataKey> {
+            t.checkNewId(wid)
+            val checked = checkSecret(secret, label)
+            val old = t.requireKey()
+            t.checkNoSignedSealed()
+            return checked to old
+        }
+        object : KeyChange {
+            var fresh: DataKey? = null
+            var early: WrappedKey? = null
+
+            override val newKey: DataKey? get() = fresh
+
+            override fun prepare() {
+                val (checked, _) = s.read { checks(it) }
+                val k = s.newDataKey().also { fresh = it }
+                early = s.wrapKey(wid, k, checked)
+            }
+
+            override fun apply(t: Session, now: Long) {
+                val (checked, old) = checks(t)
+                val new = fresh ?: t.newDataKey().also { fresh = it }
+                val w = early ?: t.wrapKey(wid, new, checked)
+                t.rekeyBody(old, new, w, label, now)
+            }
+        }
     }
 
     // -------------------------------------------------------------------------------------------------------------
