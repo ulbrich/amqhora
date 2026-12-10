@@ -171,6 +171,9 @@ flowchart TD
 Every write adds an **immutable version**. Each version points to its parent;
 versions that share a parent are branches. `nodes.head_version_id` marks the
 **head**, the current version, and every write adds a child of the head.
+A new file has no version until the first write; `create_file_with_content`
+creates a file with its version `1` in one step, so that a failed write
+leaves no empty file behind.
 
 ```mermaid
 flowchart LR
@@ -441,7 +444,7 @@ file read-only.
 | Scheme | For | Trust | Status |
 |---|---|---|---|
 | `ed25519` (RFC 8032) | Integrity and authorship, simple and fast | The public key is stored with the signature; whose it is is settled outside the file, as with minisign or SSH signatures | ✅ |
-| `cms` (RFC 5652) | Legally binding signatures (eIDAS) | X.509 chain inside the signature, optionally an RFC 3161 timestamp; compatible with the CAdES profiles of eIDAS | 📐 (`verify` returns `UNSUPPORTED_VERSION`) |
+| `cms` (RFC 5652) | Signatures with X.509 certificates, such as qualified signatures under eIDAS | X.509 chain inside the signature, validated against trust anchors the caller gives, optionally at the time of an RFC 3161 timestamp; signed attributes as CAdES-BES requires | ✅ |
 
 `payload` holds the exact signed bytes, JSON in RFC 8785 canonical form, so
 verifying never rebuilds them from scratch. Payloads contain only strings and
@@ -464,8 +467,9 @@ integers; IDs are UUIDs in lowercase text form, hashes lowercase hex.
 - `verify(signature)` checks the signature and compares the payload with the
   container as it is now: **valid**; **changed**, for a container signature
   whose files changed since; or **invalid**, for a wrong signature or a
-  payload that no longer matches. The library verifies; whether a key is
-  trusted is the app's decision. `list_signatures` lists them.
+  payload that no longer matches. For Ed25519 the library verifies; whether a
+  key is trusted is the app's decision. A CMS signature can also be
+  **untrusted**, **expired** or **not_yet_valid** (below). `list_signatures` lists them.
 - **Ed25519 verification is strict**, as libsodium's
   `crypto_sign_verify_detached`. A signature is valid only if all of these
   hold: the scalar S is below the group order L; the public key A is a
@@ -482,6 +486,202 @@ integers; IDs are UUIDs in lowercase text form, hashes lowercase hex.
 ```json
 {"blob_hash":"2cf24dba…","created_at":1700000003000,"media_type":"text/plain","node_id":"00000000-0000-0000-0000-000000000001","scope":"version","size":5,"version_id":"00000000-0000-0000-0000-000000000065"}
 ```
+
+#### CMS signatures
+
+A `cms` signature signs the same payload as Ed25519. `signature` holds a
+detached CMS SignedData in DER (RFC 5652), `public_key` is `NULL`: the keys
+are in the certificates. The library builds the SignedData itself; an
+**external signer** (a smart card, an HSM, a remote signing service) only
+signs the signed attributes. Verifying takes **trust anchors** and a
+**validation time** from the caller. The library has no clock, makes no
+network requests and checks no revocation: the result names the signer's
+certificate and its path, so the app can ask OCSP or a CRL itself.
+
+**Signing.** `sign_version_cms(file, version, signer, name, options)` and
+`sign_container_cms(signer, name, options)` have the checks and error codes
+of `sign_version` and `sign_container`. The signer supplies its certificate
+first, then the intermediates to include (1 to 8, each once), and an
+algorithm. The library computes the payload, builds the signed attributes,
+asks the signer for the raw signature over their DER (the `SET OF`, tag
+0x31), checks that signature with the certificate's key, and stores the
+SignedData below. A signer that does not fit the profile, fails, or returns
+a signature that does not verify gives the language's own error, and nothing
+changes.
+
+A signer (a card that asks for a PIN, a remote service) and a TSA can take
+seconds, so neither runs while the library holds a lock of the file: the
+library runs the checks of signing in a read transaction, calls the signer
+(and the timestamper) only if they pass, then runs the same checks again,
+in the same order, in the write transaction. A check that fails there
+returns its error and the signature is discarded; so is one whose payload
+changed in between (the language's own error: sign again). The same
+pattern keeps Argon2id out of the write transaction (2.11).
+
+**Timestamps when signing (CAdES-T).** The options may carry a
+**timestamper**: the library hashes the signature value with the signature's
+hash (the message imprint), passes it to the timestamper, which asks a TSA
+(the network is the app's, never the library's), and checks the RFC 3161
+token it returns as `verify` would: it decodes, is in the profile, holds at
+most 8 certificates, its signature and message digest verify, its imprint is
+that of the signature value, the SignedData stays within 64 KiB, and, if the
+options name TSA anchors (with a time), the TSA's path reaches one, keeps
+the rules below and is valid at that time. A token that fails any of these
+is `INVALID_TIMESTAMP`. It is checked after the first pass of checks and
+before the second, so it follows every check of signing in the order of 3.3;
+only a check that newly fails in the second pass (the file changed while the
+signer ran) comes after it. A timestamper that fails gives its own error.
+Either way nothing changes. The token becomes the one unsigned attribute
+(`[1]`, `id-aa-timeStampToken`).
+
+Every library also has an in-memory signer for tests and simple
+use: ECDSA P-256 with SHA-256, P-384 with SHA-384, or RSA-PSS with SHA-256.
+RSA-PSS because the SOG-IS Agreed Cryptographic Mechanisms recommend it and
+list PKCS #1 v1.5 as legacy; `verify` still accepts PKCS #1 v1.5, which many
+smart cards and signing services produce.
+
+The SignedData a library builds, field by field, so that every
+implementation writes the same bytes for the same signature value:
+
+- `ContentInfo`: `id-signedData`, `[0]` the SignedData.
+- `version` 1; `digestAlgorithms` the one digest algorithm, parameters
+  absent; `encapContentInfo` `id-data` without content (detached).
+- `certificates` `[0]`: the signer's certificates, sorted as DER sorts a
+  `SET OF`; no `crls`.
+- One `SignerInfo`: `version` 1, `sid` issuer and serial number of the
+  signer's certificate, `digestAlgorithm`, `signedAttrs` `[0]`, the
+  `signatureAlgorithm`, the signature, no unsigned attributes.
+- Signed attributes, sorted as a `SET OF`: `content-type` (`id-data`),
+  `message-digest` (the hash of the payload), `signing-certificate-v2`
+  (RFC 5035: one `ESSCertIDv2` with the SHA-256 of the signer's certificate,
+  hash algorithm left out as the default, no `issuerSerial`, as ETSI EN
+  319 122-1 (CAdES baseline) recommends), and
+  `signing-time` only if the caller passes one (whole seconds, `UTCTime`
+  for 1950 to 2049, else `GeneralizedTime`). That is what CAdES-BES needs.
+- With a timestamper, unsigned attributes `[1]` with the token.
+- `signatureAlgorithm`: `ecdsa-with-SHA256/384/512` without parameters;
+  `sha256/384/512WithRSAEncryption` with `NULL`; `id-RSASSA-PSS` with all
+  parameters written out: the hash and `id-mgf1` with the same hash, each
+  with `NULL` parameters, and a salt as long as the hash.
+
+**The profile `verify` accepts.** A SignedData that does not decode is
+`CORRUPT`; one that decodes but is outside this profile is
+`UNSUPPORTED_VERSION` (a later version may accept more):
+
+| Part | Accepted |
+|---|---|
+| Structure | `ContentInfo` with `id-signedData`; strict DER (definite, minimal lengths, nothing after the end); `version` 1 |
+| Content | Detached: `encapContentInfo` is `id-data` without `eContent` |
+| Digest | SHA-256, SHA-384 or SHA-512, parameters absent or `NULL`; one entry in `digestAlgorithms`, the same as the SignerInfo's |
+| Signature | ECDSA with a P-256 or P-384 key (`ecdsa-with-SHA*` matching the digest); RSA of 2,048 to 8,192 bits with PKCS #1 v1.5 (`sha*WithRSAEncryption` matching the digest, or `rsaEncryption`) or PSS (hash and MGF1 hash equal to the digest, salt length the hash length, trailer field 1). Not Ed25519 in CMS: the `ed25519` scheme covers it, and qualified certificates use ECDSA or RSA |
+| Signers | Exactly one SignerInfo, `version` 1, identified by issuer and serial number |
+| Signed attributes | Required. `content-type` (`id-data`), `message-digest` and `signing-certificate-v2` exactly once with one value each; `signing-time` at most once; other attributes are ignored; no attribute type twice |
+| Certificates | Present, plain X.509 certificates only (no other `CertificateChoices`), the signer's among them; no `crls` |
+| Unsigned attributes | None, or one `signature-time-stamp` (`id-aa-timeStampToken`) with one value: an RFC 3161 token |
+| Timestamp token | A SignedData of `version` 3 with `eContent` of type `id-ct-TSTInfo`, the same rules for digest, signature, signer and certificates; signed attributes `content-type` (`id-ct-TSTInfo`) and `message-digest`; a `TSTInfo` of version 1 whose message imprint uses SHA-256, SHA-384 or SHA-512 |
+
+**Limits** (R13), so that a hostile file cannot cost unbounded work: the DER
+is at most 65,536 bytes, timestamp included; a SignedData and its timestamp
+token hold at most 8 certificates each (more is `CORRUPT`); a certification
+path has at most 6 certificates, signer and anchor included (a longer one is
+**untrusted**). Building a path costs at most 5 steps of (anchors + 8)
+signature checks.
+
+**Certification paths.** A certificate *p* issued *c* if *p*'s subject is
+byte for byte *c*'s issuer and *p*'s key verifies *c*'s signature (ECDSA or
+RSA as in the profile, with SHA-256, SHA-384 or SHA-512). The path is built
+greedily, without backtracking, so that every implementation finds the same
+one: from the last certificate found, the first anchor in the caller's order
+that issued it ends the path; else the first certificate of the SignedData,
+in stored order, that issued it and is not on the path yet comes next. Of an
+anchor only its subject and key count, not its validity or extensions. An
+anchor trusts what it issued, not itself: the signer's own certificate as
+the only anchor gives **untrusted** (unless it is self-issued). Then:
+
+- the signer's certificate has no key usage, or one with `digitalSignature`
+  or `nonRepudiation`; a TSA's has extended key usage `id-kp-timeStamping`;
+- every certificate between it and the anchor has basic constraints with
+  `cA`, no key usage or one with `keyCertSign`, and a `pathLenConstraint`, if
+  any, of at least the number of intermediates below it;
+- no certificate but the anchor has a critical extension other than key
+  usage, subject alternative name, basic constraints, certificate policies
+  and extended key usage;
+- each certificate but the anchor is valid at the validation time, both
+  ends of its validity included, compared in milliseconds.
+
+**Order of the checks of `verify`** for a CMS signature, after `NOT_FOUND`
+and `LOCKED` (as for Ed25519). The first that applies decides:
+
+1. `CORRUPT`: the DER is longer than 65,536 bytes; it does not decode
+   (ContentInfo, SignedData, SignerInfos, attributes, certificates with
+   X.509 syntax, the timestamp token and its `TSTInfo`); or a SignedData or
+   its token holds more than 8 certificates.
+2. `UNSUPPORTED_VERSION`: outside the profile.
+3. **invalid**: the message digest is not the hash of the stored payload,
+   the signature over the signed attributes does not verify with the
+   signer's key, `signing-certificate-v2` does not hold the hash of the
+   signer's certificate, or the timestamp token does not verify (its
+   message digest, its signature, or a message imprint that is not the hash
+   of the signature value it stamps); or, as for Ed25519, the payload of a
+   version signature is no longer the version's.
+4. **untrusted**: no path from the signer's certificate to an anchor, or
+   one that breaks a rule above; then the same for the TSA's certificate.
+5. **not_yet_valid** or **expired**: first the TSA's path at the caller's
+   time, then the signer's path at the timestamp's `genTime` if there is a
+   token, else at the caller's time. In a path, the first certificate outside
+   its validity, from the end certificate up to the anchor, decides: the time
+   is before its validity (**not_yet_valid**) or after it (**expired**).
+6. **valid**, or **changed** for a container signature whose files changed.
+
+A timestamp that is present but bad (it does not verify, its TSA has no
+valid path to an anchor, or its TSA certificate is outside its validity)
+fails the whole signature with the status of that step: **invalid**,
+**untrusted**, **expired** or **not_yet_valid**. It is not ignored, since
+the signature would then be judged at another time than it claims.
+
+The validation time is the caller's; a timestamp replaces it for the
+signer's path only. So a signature whose certificate has expired since is
+still **valid** if a timestamp from before the expiry proves it existed
+then, as long as the TSA's certificate is valid at the caller's time. The
+`signing-time` attribute is the signer's claim and never used for
+validation. Long-term validation, which keeps a signature valid after the
+TSA's certificate expires (archive timestamps, CAdES-LT and -LTA, stored
+certificates and revocation data), is 📐 future work.
+
+**What `verify` returns** besides the status: the signer's certificate, the
+path (signer first, anchor last; as far as it was built if **untrusted**),
+the `signing-time` if any, the timestamp's `genTime` and the TSA's path if
+there is a token, and the time the signer's path was validated at.
+`verify(signature)` without anchors gives **untrusted** at best for CMS.
+
+```mermaid
+flowchart TD
+  s([verify a cms signature]) --> size{"DER ≤ 64 KiB, decodes,<br/>≤ 8 certificates?"}
+  size -- no --> cor[CORRUPT]
+  size -- yes --> prof{"in the profile?"}
+  prof -- no --> uns[UNSUPPORTED_VERSION]
+  prof -- yes --> cry{"digest, signature, signing certificate,<br/>timestamp verify; version payload matches?"}
+  cry -- no --> inv[invalid]
+  cry -- yes --> path{"paths of signer and TSA<br/>to an anchor, rules kept?"}
+  path -- no --> unt[untrusted]
+  path -- yes --> time{"TSA path valid at the caller's time,<br/>signer's at genTime or the caller's time?"}
+  time -- "too early" --> nyv[not_yet_valid]
+  time -- "too late" --> exp[expired]
+  time -- yes --> now{"container changed?"}
+  now -- yes --> chg[changed]
+  now -- no --> val[valid]
+```
+
+| Library | Signing | Verifying |
+|---|---|---|
+| Go | `SignVersionCMS(ctx, file, version, signer CMSSigner, name, CMSSignOptions{SigningTime, Timestamp, TSAAnchors, Time})`, `SignContainerCMS`; `Timestamp` is `func(ctx, imprint, hash) (token, error)`; `CMSSigner` has `Certificates()`, `Algorithm()` (`ecdsa-sha256`, …, `rsa-pkcs1-sha256`, …, `rsa-pss-sha256`, …) and `SignCMS(ctx, signedAttributes)`; `NewKeyCMSSigner(key, chain)` | `VerifyWith(ctx, id, VerifyOptions{Anchors, Time})` returns a `Verification`: `Status`, `Signer`, `Chain`, `SigningTime`, `Timestamp`, `TSAChain`, `ValidatedAt`. Anchors without a time are an error of the language |
+| Dart | `signVersionCms(file, version, cmsSigner, {signer, options})`, `signContainerCms`; async, as a signer or timestamper may take seconds; `CmsKeySigner(CmsPrivateKey.fromPkcs8(der), chain)` | `verifyWith(id, AmqhoraVerifyOptions(anchors, time))` returns an `AmqhoraVerification` |
+| Rust | `sign_version_cms(file, version, &dyn CmsSigner, name, CmsSignOptions)`, `sign_container_cms`; `KeyCmsSigner::new(CmsKey, chain)` | `verify_with(id, VerifyOptions::new().anchors(..).time(ms))` returns a `Verification` |
+| Kotlin | `signVersionCms(file, version, cms, signer, CmsSignOptions)`, `signContainerCms`; `CmsTimestamper` is a fun interface; `KeyCmsSigner(privateKey, chain)` | `verifyWith(id, VerifyOptions(anchors, time))` returns a `Verification` |
+
+The Lean model (`spec/Amqhora/Signatures.lean`, `State.cmsStatus`) holds
+this order with the cryptography and the X.509 details as facts the
+conformance tests take from fixtures (`spec/fixtures/cms`).
 
 ### 2.11 Encryption
 
@@ -777,6 +977,7 @@ the row says so, by unit tests); 📐 designed in this README, not implemented.
 | Trash | `empty_trash`, `gc_blobs` | ✅ |
 | Flags | `set_writable`, `set_deletable` | ✅ |
 | Content | `write`, `read` (head or any version), `version`, `versions` | ✅ |
+| Content | `create_file_with_content`: `create_file` and its first `write` in one transaction | ✅ |
 | Content | Streaming reads (a byte range) and writes; unit-tested | ✅ |
 | Content | `copy` (a file, or a folder with what is inside) | ✅ |
 | Versions | `set_head`, `revert` | ✅ |
@@ -786,7 +987,7 @@ the row says so, by unit tests); 📐 designed in this README, not implemented.
 | Encryption | `add_password`, `add_key`, `unlock`, `lock`, `remove_key`, `list_keys`; sealed names, content and previews (2.11) | ✅ |
 | Encryption | `seal` (what is already stored), `rekey` (a new data key) (2.11) | ✅ |
 | Signatures | `sign_version`, `sign_container`, `verify`, `list_signatures` (Ed25519) | ✅ |
-| Signatures | CMS signatures (2.10) | 📐 |
+| Signatures | `sign_version_cms`, `sign_container_cms` with an external signer, `verify` with trust anchors and a time (CMS, 2.10) | ✅ |
 | Exchange | `export` and `import` (folder, ZIP, `sqlar`) (2.13) | ✅ |
 | Exchange | `export_clean_copy`; sealed import and export; unit-tested | ✅ |
 
@@ -816,8 +1017,8 @@ every language (messages may differ):
 | `NOT_WRITABLE` | The file is read-only | `write`, `set_head`, `revert`, `*_version`, `set_keep_copies` |
 | `IS_HEAD` | The current version cannot go to the trash | `soft_delete_version` |
 | `INVALID_PREVIEW` | A size outside 16–4,096 pixels, or an image that is not PNG, JPEG or WebP | `set_preview`, `set_container_preview` |
-| `INVALID_MEDIA_TYPE` | Not a media type such as `text/plain; charset=utf-8` | `write` |
-| `INVALID_TEXT` | A comment over 64 KiB, an author, signer or key label over 1 KiB, or not valid Unicode | `write`, `revert`, `sign_*`, `add_*`, `rekey` |
+| `INVALID_MEDIA_TYPE` | Not a media type such as `text/plain; charset=utf-8` | `write`, `create_file_with_content` |
+| `INVALID_TEXT` | A comment over 64 KiB, an author, signer or key label over 1 KiB, or not valid Unicode | `write`, `create_file_with_content`, `revert`, `sign_*`, `add_*`, `rekey` |
 | `VERSION_TOO_LONG` | The new version string would exceed 255 bytes; `merge` never gives it (section 6, step 6) | `write`, `revert` |
 | `INVALID_PROPERTY` | A property key outside 1–255 bytes or a value over 64 KiB | `set_property` |
 | `NOT_A_CONTAINER` | Not an Amqhora container, or its schema was changed | `open` |
@@ -828,11 +1029,20 @@ every language (messages may differ):
 | `INVALID_KEY` | A password outside 1–1,024 bytes, or a key that is not 32 bytes | `add_*`, `rekey` |
 | `OTHER_CONTAINER` | The copy to merge belongs to another container | `merge` |
 | `SIGNED` | A signed version cannot be sealed, or sealed again: its signature covers what is stored | `seal`, `rekey` |
-| `CORRUPT` | Damaged: `PRAGMA quick_check` fails (including a broken CHECK constraint), content does not match its hash, a sealed value does not open, a password's `kdf_params` are out of range (R10), or the root of a copy to merge is damaged (section 6, step 1) | `open`, `read`, `unlock`, `seal`, `rekey`, `merge` |
-| `UNSUPPORTED_VERSION` | Needs a newer library: a newer schema, compressed content, a CMS signature | `open`, `read`, `verify`, `seal`, `rekey` |
+| `CORRUPT` | Damaged: `PRAGMA quick_check` fails (including a broken CHECK constraint), content does not match its hash, a sealed value does not open, a password's `kdf_params` are out of range (R10), the root of a copy to merge is damaged (section 6, step 1), or a CMS signature does not decode or is over a limit (2.10) | `open`, `read`, `unlock`, `seal`, `rekey`, `merge`, `verify` |
+| `UNSUPPORTED_VERSION` | Needs a newer library: a newer schema, compressed content, a CMS signature outside the profile of 2.10 (or any CMS signature in a library without CMS) | `open`, `read`, `verify`, `seal`, `rekey` |
+| `INVALID_TIMESTAMP` | The token the caller's timestamper returned is not one `verify` would accept, or its TSA has no valid path to the sign options' TSA anchors (2.10) | `sign_*_cms` |
 
 Errors that are not about the format (a busy or full database, I/O, a
-cancelled context in Go) pass through as the platform's own errors.
+cancelled context in Go) pass through as the platform's own errors. So do a
+CMS signer that fails or does not fit the profile, and trust anchors without a
+validation time (2.10).
+
+`verify` reports a **status**, not an error, for a signature that decodes and
+is in the profile: `valid`, `changed`, `invalid`, and for CMS also
+`untrusted` (no path to a trust anchor, or a broken rule of the path),
+`expired` and `not_yet_valid` (a certificate after or before its validity
+at the validation time).
 
 ### 3.3 Which error wins
 
@@ -842,7 +1052,9 @@ specification. It follows one rule:
 1. An operation that creates something checks the **new ID** first
    (`ID_TAKEN`, `HARD_DELETED`). `copy` is the exception: how many IDs it
    needs depends on what it copies, so it looks up the node and the target
-   folder first.
+   folder first. `create_file_with_content` is the other: it is
+   `create_file`, then `write` on the new file, and does all checks of the
+   one, then all of the other.
 2. Then it looks up the **node** it works on and checks its kind (`NOT_FOUND`,
    `IS_ROOT`, `NOT_A_FILE`). An argument that refers to the node, such as a
    version of the file, counts as part of the lookup.
@@ -866,8 +1078,11 @@ before `VERSION_TOO_LONG` in `write` and `revert`. For example:
 | `create_folder`, `create_file` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_NAME`, `NOT_FOUND` (parent), `NOT_A_FOLDER`, `IN_TRASH`, `NOT_ENCRYPTED`, `LOCKED`, `NAME_TAKEN`, `NESTED_TOO_DEEP` |
 | `move` | `NOT_FOUND`, `IS_ROOT`, `NOT_FOUND` (target), `NOT_A_FOLDER`, `CYCLE`, `IN_TRASH`, `NAME_TAKEN`, `NESTED_TOO_DEEP` |
 | `write` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_MEDIA_TYPE`, `INVALID_TEXT`, `NOT_FOUND`, `NOT_A_FILE`, `IN_TRASH`, `NOT_WRITABLE`, `NOT_ENCRYPTED`, `LOCKED`, `VERSION_TOO_LONG` |
+| `create_file_with_content` | The checks of `create_file`, then `ID_TAKEN`, `HARD_DELETED` (the version's ID, also when it is the file's), `INVALID_MEDIA_TYPE`, `INVALID_TEXT`, `NOT_ENCRYPTED`, `LOCKED` (sealed content); so `NAME_TAKEN` wins over an invalid media type |
 | `revert` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_TEXT`, `NOT_FOUND`, `NOT_A_FILE`, `NOT_FOUND` (version), `IN_TRASH`, `NOT_WRITABLE`, `VERSION_TOO_LONG` |
-| `sign_version` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_TEXT`, `NOT_FOUND`, `NOT_A_FILE`, `NOT_FOUND` (version), `IN_TRASH` (version), `LOCKED` |
+| `sign_version`, `sign_version_cms` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_TEXT`, `NOT_FOUND`, `NOT_A_FILE`, `NOT_FOUND` (version), `IN_TRASH` (version), `LOCKED`; for CMS with a timestamper then `INVALID_TIMESTAMP` |
+| `sign_container_cms` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_TEXT`, `INVALID_TIMESTAMP` |
+| `verify` | `NOT_FOUND`, `LOCKED`; for CMS then `CORRUPT`, `UNSUPPORTED_VERSION`, and the statuses `invalid`, `untrusted`, `expired` or `not_yet_valid`, `changed` or `valid` in this order (2.10) |
 | `add_password`, `add_key` | `ID_TAKEN`, `HARD_DELETED`, `INVALID_KEY`, `INVALID_TEXT`, `LOCKED` |
 | `remove_key` | `NOT_FOUND`, `LOCKED`, `LAST_KEY` |
 | `copy` | `NOT_FOUND`, `IS_ROOT`, `NOT_FOUND` (target), `NOT_A_FOLDER`, `ID_TAKEN`, `HARD_DELETED`, `INVALID_NAME`, `IN_TRASH` (node or target), `NOT_ENCRYPTED`, `LOCKED`, `NAME_TAKEN`, `NESTED_TOO_DEEP` |
@@ -1090,6 +1305,7 @@ flowchart TD
 | Version string | 255 bytes (`VERSION_TOO_LONG`) | | Reached only by branches of branches of branches |
 | `comment` | 64 KiB (`INVALID_TEXT`) | a few lines | A comment, not a document |
 | `created_by`, signer, key label | 1 KiB (`INVALID_TEXT`) | a name and an address | |
+| CMS signature | 65,536 bytes of DER, 8 certificates in the SignedData and in its timestamp token (`CORRUPT`); a certification path of 6 certificates with signer and anchor (longer: `untrusted`); RSA keys of 2,048 to 8,192 bits (`UNSUPPORTED_VERSION`) | a chain of 3 or 4, about 5 KB | Bounded work for a hostile file (2.10) |
 | Password | 1 to 1,024 UTF-8 bytes (`INVALID_KEY`) | | Argon2id cost is per byte; a pass phrase, not a document |
 | Argon2id cost in a file | 8 KiB to 1 GiB, 1 to 16 passes (`CORRUPT`, R10) | 64 MiB, 3 passes | A file must not exhaust a reader's memory |
 | Argon2id cost a library is told to use | the same range, checked when the container is created or opened (the language's invalid-argument error) | | A library must not write a file that other readers refuse |
@@ -1372,8 +1588,8 @@ The specification is versioned (`meta.format_version`, `PRAGMA user_version`);
 
 | Language | Notes |
 |---|---|
-| Dart | For Flutter on mobile and desktop and for the command line, not the web. Synchronous like `package:sqlite3`. Signatures and encryption use libsodium (Ed25519, XChaCha20-Poly1305, Argon2id) through `dart:ffi`, loaded on first use. SHA-256, HMAC and HKDF use libsodium too when it loads, else `package:crypto`, so plain content needs no libsodium |
-| Go | The second independent implementation, which shows where the specification is vague. Uses `modernc.org/sqlite` (pure Go, no C compiler), the standard library's `crypto/ed25519`, `crypto/hkdf` and `crypto/hmac`, and `golang.org/x/crypto` for XChaCha20-Poly1305 and Argon2id |
+| Dart | For Flutter on mobile and desktop and for the command line, not the web. Synchronous like `package:sqlite3`. Signatures and encryption use libsodium (Ed25519, XChaCha20-Poly1305, Argon2id) through `dart:ffi`, loaded on first use. SHA-256, HMAC and HKDF use libsodium too when it loads, else `package:crypto`, so plain content needs no libsodium. CMS signatures: hand-written strict DER and X.509 parsing (ported from Go), `pointycastle` for ECDSA |
+| Go | The second independent implementation, which shows where the specification is vague. Uses `modernc.org/sqlite` (pure Go, no C compiler), the standard library's `crypto/ed25519`, `crypto/hkdf`, `crypto/hmac`, `crypto/x509`, `crypto/ecdsa` and `crypto/rsa`, and `golang.org/x/crypto` for XChaCha20-Poly1305, Argon2id and the DER parser of CMS signatures (`cryptobyte`). The reference for CMS signatures |
 | Rust | Uses `rusqlite` with SQLite bundled (compiled into the crate), the RustCrypto crates for Ed25519, XChaCha20-Poly1305, Argon2id, HKDF and HMAC, and `flate2` for ZIP files. Synchronous |
 | Kotlin | A library for the JVM (built with JDK 21, runs on Java 17, so Android can use it). Uses `org.xerial:sqlite-jdbc` through plain JDBC with the SQLite it bundles, Bouncy Castle for Argon2id, Ed25519 signing, ChaCha20-Poly1305, HMAC and HKDF, plus hand-written HChaCha20 (for XChaCha20-Poly1305) and Ed25519 verification. Synchronous. Sets the `sqlite3_limit()` values of R10 but not `SQLITE_DBCONFIG_DEFENSIVE`, which sqlite-jdbc cannot set (see `TODO.md`) |
 | TypeScript | After the specification is stable (📐) |
@@ -1384,13 +1600,14 @@ implementation before the next.
 | Slice | Lean model | Proofs | Conformance tests | Dart | Go | Rust | Kotlin |
 |---|---|---|---|---|---|---|---|
 | Folder tree and app properties | ✅ | Partly | 220 cases, 8,693 steps | ✅ | ✅ | ✅ | ✅ |
-| Versions and content | ✅ | Partly | 217 cases, 8,374 steps | ✅ | ✅ | ✅ | ✅ |
+| Versions and content | ✅ | Partly | 222 cases, 8,680 steps | ✅ | ✅ | ✅ | ✅ |
 | Version trash, pruning, emptying the trash | ✅ | Partly | 214 cases, 8,240 steps | ✅ | ✅ | ✅ | ✅ |
 | Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 154 cases, 8,439 steps | ✅ | ✅ | ✅ | ✅ |
 | Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ | ✅ | ✅ |
-| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 110 cases, 4,235 steps | ✅ | ✅ | ✅ | ✅ |
+| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 111 cases, 4,255 steps | ✅ | ✅ | ✅ | ✅ |
 | Copies | ✅ | Partly | 105 cases, 4,330 steps | ✅ | ✅ | ✅ | ✅ |
 | Signatures (Ed25519) | ✅ | Partly | 106 cases, 4,090 steps | ✅ | ✅ | ✅ | ✅ |
+| CMS signatures (2.10) | ✅ (cryptography and X.509 as facts from fixtures) | Partly | 9 cases, 138 steps (`cms.json`) | ✅ | ✅ | ✅ | ✅ |
 | Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 195 cases, 489 steps (123 ZIP imports, 48 SQLite Archive imports, 24 exports) | ✅ | ✅ | ✅ | ✅ |
 | Cryptographic vectors (`crypto.json`) | | | 3 Ed25519, 27 Ed25519 verification, 2 HMAC, 1 HKDF, 1 XChaCha20-Poly1305, 2 Argon2id | ✅ | ✅ | ✅ | ✅ |
 

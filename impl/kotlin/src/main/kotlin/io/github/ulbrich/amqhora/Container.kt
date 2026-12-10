@@ -276,6 +276,36 @@ public class Container private constructor(
     }
 
     /**
+     * Creates a file in [parent] with [content] as its first version, in one transaction, and returns the file's ID.
+     * It creates and writes as [createFile] and [write] would, at the same time, with their checks in that order: if
+     * either fails, nothing changes.
+     */
+    @JvmOverloads
+    public fun createFileWithContent(
+        parent: Id,
+        name: String,
+        content: ByteArray,
+        mediaType: String,
+        nodeOptions: NodeOptions = NodeOptions(),
+        versionOptions: VersionOptions = VersionOptions(),
+    ): Id {
+        val sum = MessageDigest.getInstance("SHA-256").digest(content) // outside the lock: hashing takes time
+        val source = BytesSource(content, sum)
+        return locked { s ->
+            val id = s.ids.nextId()
+            val vid = s.ids.nextId()
+            val now = s.now()
+            s.write {
+                s.checkNewId(id)
+                s.createBody(Kind.FILE, parent, name, nodeOptions.sealedName, id, now)
+                s.checkNewId(vid)
+                s.writeBody(id, content.size.toLong(), mediaType, versionOptions, source, vid, now)
+            }
+            id
+        }
+    }
+
+    /**
      * Makes an older version the current one; the next write starts a branch from it. A version in the trash cannot
      * become the current one (`IN_TRASH`). Nothing changes if it already is the current one.
      */
@@ -427,12 +457,14 @@ public class Container private constructor(
      * Signs one version of a file with an Ed25519 key and returns the signature's ID. [signer] is a display name (at
      * most 1 KiB, `INVALID_TEXT`; empty means none). A version in the trash cannot be signed (`IN_TRASH`); the
      * comment or author of a sealed version is covered by its MAC, which needs the container unlocked. A signed
-     * version is never pruned.
+     * version is never pruned. The key signs outside any transaction: the checks run before it and again after it.
      */
     @JvmOverloads
     public fun signVersion(file: Id, version: Id, key: Ed25519Signer, signer: String = ""): Id {
         val public = publicKeyOf(key)
-        return insertNew { s, sid, now -> s.signVersion(file, version, key, public, signer, sid, now) }
+        return signTwice(version, signer, Scheme.ED25519, public, ed25519Sign(key)) { s, _ ->
+            s.versionSignChecks(file, version, signer)
+        }
     }
 
     /**
@@ -443,15 +475,88 @@ public class Container private constructor(
     @JvmOverloads
     public fun signContainer(key: Ed25519Signer, signer: String = ""): Id {
         val public = publicKeyOf(key)
-        return insertNew { s, sid, now -> s.signContainer(info.containerId, key, public, signer, sid, now) }
+        return signTwice(null, signer, Scheme.ED25519, public, ed25519Sign(key)) { s, now ->
+            s.containerSignChecks(info.containerId, signer, now)
+        }
     }
 
     /**
-     * Checks a signature and compares what it covers with the container as it is now. A signature of a sealed version
-     * with a comment or author needs the container unlocked; a `cms` signature is `UNSUPPORTED_VERSION`. Whether the
-     * key is trusted is the app's decision.
+     * Signs one version of a file with CMS (README 2.10): the library builds a detached SignedData whose signature the
+     * external signer [cms] makes, and returns the signature's ID. The checks and codes are those of [signVersion],
+     * then, with a timestamper, `INVALID_TIMESTAMP`. A signer that does not fit the profile, or returns a signature
+     * that does not verify with its certificate, is an [InvalidArgumentException]; an exception of the signer or the
+     * timestamper is passed on. Either way nothing changes. Neither runs inside a transaction of the file.
      */
-    public fun verify(id: Id): SignatureStatus = view { it.verify(info.containerId, id) }
+    @JvmOverloads
+    public fun signVersionCms(
+        file: Id,
+        version: Id,
+        cms: CmsSigner,
+        signer: String = "",
+        options: CmsSignOptions = CmsSignOptions(),
+    ): Id {
+        val builder = CmsBuilder(cms, options)
+        return signTwice(version, signer, Scheme.CMS, null, builder::build) { s, _ ->
+            s.versionSignChecks(file, version, signer)
+        }
+    }
+
+    /** Signs the whole container as it is now with CMS, as [signContainer] does with Ed25519 and [signVersionCms]. */
+    @JvmOverloads
+    public fun signContainerCms(cms: CmsSigner, signer: String = "", options: CmsSignOptions = CmsSignOptions()): Id {
+        val builder = CmsBuilder(cms, options)
+        return signTwice(null, signer, Scheme.CMS, null, builder::build) { s, now ->
+            s.containerSignChecks(info.containerId, signer, now)
+        }
+    }
+
+    /**
+     * Stores a SignedData as another program wrote it, of [version] (in [file]) or, if it is `null`, of the
+     * container: the checks of signing, but the bytes as they are. For tests.
+     */
+    internal fun storeCms(file: Id?, version: Id?, der: ByteArray, signer: String): Id {
+        val stored = { _: ByteArray -> der }
+        if (version == null) {
+            return signTwice(null, signer, Scheme.CMS, null, stored) { s, now ->
+                s.containerSignChecks(info.containerId, signer, now)
+            }
+        }
+        return signTwice(version, signer, Scheme.CMS, null, stored) { s, _ ->
+            s.versionSignChecks(file!!, version, signer)
+        }
+    }
+
+    private fun signTwice(
+        version: Id?,
+        signer: String,
+        scheme: Scheme,
+        public: ByteArray?,
+        sign: (ByteArray) -> ByteArray,
+        checks: (Session, Long) -> ByteArray,
+    ): Id = locked { it.signTwice(version, signer, scheme, public, sign, checks) }
+
+    /**
+     * Checks a signature and compares what it covers with the container as it is now. A signature of a sealed version
+     * with a comment or author needs the container unlocked. Whether an Ed25519 key is trusted is the app's decision; a
+     * CMS signature needs trust anchors and a time ([verifyWith]), without them it is at best
+     * [SignatureStatus.UNTRUSTED].
+     */
+    public fun verify(id: Id): SignatureStatus = verifyWith(id).status
+
+    /**
+     * Checks a signature as [verify] does; a CMS signature also against the trust anchors and at the time of
+     * [options] (README 2.10). A SignedData that does not decode or is over a limit is `CORRUPT`, one outside the
+     * profile `UNSUPPORTED_VERSION`. Anchors without a time, or an anchor that is no certificate this library
+     * accepts, are an [InvalidArgumentException].
+     */
+    @JvmOverloads
+    public fun verifyWith(id: Id, options: VerifyOptions = VerifyOptions()): Verification {
+        if (options.anchors.isNotEmpty() && options.time == null) {
+            throw InvalidArgumentException("verify options with anchors need a time")
+        }
+        val anchors = Anchors(options.anchors)
+        return view { it.verifyWith(info.containerId, id, anchors, options.time) }
+    }
 
     /** Every signature, oldest first. */
     public fun signatures(): List<Signature> = view { it.signaturesWhere("ORDER BY created_at, id") }

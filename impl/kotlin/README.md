@@ -23,6 +23,8 @@ Container.create(Path.of("notes.amqhora")).use { c -> // Container.open for an e
     c.revert(readme, v2)           // or copy v2 as a new version on top
     val content = c.read(readme)   // null while a file has no content
     val versions = c.versions(readme) // oldest first; label is "1", "2", "1.1.1", …
+    // a file with version "1" in one transaction: no empty file if the write fails
+    val todo = c.createFileWithContent(docs, "todo.txt", "milk".toByteArray(), "text/plain")
     val children = c.children(Id.ROOT)
 
     try {
@@ -49,8 +51,20 @@ Container.create(Path.of("notes.amqhora")).use { c -> // Container.open for an e
   NodeOptions(sealedName = true))` does not. `CreateOptions(open = …)` takes the
   `OpenOptions` (clock, ID source, random source, Argon2id cost) of a new
   container.
-- The clock, the ID and random sources and `Ed25519Signer.sign` are called while
-  the container's lock is held: they must not call that container.
+- The clock, the ID and random sources, `Ed25519Signer.sign`, `CmsSigner` and
+  `CmsTimestamper` are called while the container's lock is held: they must not
+  call that container. Signers and timestampers run outside any transaction of
+  the file, so other connections can work meanwhile; the checks of signing run
+  before and again after them (README 2.10).
+- Signatures: `signVersion` and `signContainer` with Ed25519;
+  `signVersionCms(file, version, cms, signer, CmsSignOptions(signingTime,
+  timestamper, tsaAnchors, time))` and `signContainerCms` with CMS, where `cms`
+  is an external `CmsSigner` (`certificates()`, `algorithm()`,
+  `signCms(signedAttributes)`) or a `KeyCmsSigner(privateKey, chain)`.
+  `verifyWith(id, VerifyOptions(anchors, time))` returns a `Verification`:
+  `status`, `signer`, `chain`, `signingTime`, `timestamp`, `tsaChain`,
+  `validatedAt`; `verify(id)` its status. Certificates are
+  `java.security.cert.X509Certificate`; times Unix milliseconds.
 - `OpenOptions.clock`, `idSource` and `random` replace the clock and the sources
   of IDs and random bytes, which the conformance tests use. New IDs are UUIDv7.
 - Content is stored once per SHA-256 and split into chunks of
@@ -71,6 +85,13 @@ Container.create(Path.of("notes.amqhora")).use { c -> // Container.open for an e
   strict Ed25519 verification rule of libsodium are written by hand, the latter
   on Bouncy Castle's field arithmetic (`X25519Field`); the vectors in
   `conformance/crypto.json` check both.
+- CMS signatures (README 2.10) use no further library. The DER reader ports
+  Go's `cryptobyte` rule for rule, and certificates are parsed as Go's
+  `crypto/x509.ParseCertificate` parses them, so that exactly the same
+  SignedData structures and certificates decode; path building and its rules
+  are the README's. ECDSA verification uses Bouncy Castle's `ECDSASigner`, RSA
+  (PKCS #1 v1.5 and PSS) is checked by hand as Go's `crypto/rsa` checks it, and
+  `KeyCmsSigner` signs with the JDK's `Signature`.
 - ZIP files are read and written by hand, with `java.util.zip.Inflater` and
   `Deflater` for the data.
 
@@ -91,7 +112,8 @@ make kotlin-test    # from the repository root; make kotlin-lint for ktlint
 ```
 
 `ConformanceTest` runs every case in `../../conformance/`, merges included;
-`CryptoTest` checks `conformance/crypto.json`. Format the code with
+`CryptoTest` checks `conformance/crypto.json`. `CmsTest` uses the test PKI of
+`../../spec/fixtures/cms`. Format the code with
 `./gradlew ktlintFormat`.
 
 License: MIT or Apache-2.0, at your option.

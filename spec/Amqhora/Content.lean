@@ -184,6 +184,18 @@ def write (file vid : Id) (content : String) (mediaType : String)
     (comment createdBy : Option String) (now : Time) (s : State) : Except Error State :=
   writeAs false file vid content mediaType comment createdBy now s
 
+/-- Create a file and write its first version in one step: `createNode`, then
+`writeAs` on the new file, at the same `now`. `nameSealed` seals the name (as
+`createSealed`), `sealed` the content, comment and author (as `writeSealed`).
+The checks are those of `createFile`, then those of `write`, each in its own
+order; the first that fails wins and nothing changes. On success the file's
+head is its version `1`. -/
+def createFileWithContent (id parent : Id) (name : String) (nameSealed : Bool) (vid : Id)
+    (content mediaType : String) (comment createdBy : Option String) (sealed : Bool) (now : Time)
+    (s : State) : Except Error State := do
+  let s1 ← createNode .file id parent name nameSealed now s
+  writeAs sealed id vid content mediaType comment createdBy now s1
+
 /-- Make an older version the current one. The next write starts a branch
 from it. A version in the trash cannot become the head. Setting the version
 that already is the head changes nothing. -/

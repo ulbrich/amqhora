@@ -6,10 +6,11 @@
 //! too deep) by walking the ancestors of every node. That costs time with
 //! the cube of a long chain's length. This computes the same moves, in the
 //! same order, from a dense copy of the tree: which nodes are on a cycle is
-//! computed once, and each node's path is walked once to find the moves
-//! that make it shallow enough (as Go's `fixDepth` does). A merge refuses a
-//! copy whose root is damaged (`State.rootSound`), so the root is there, at
-//! the top: a move sends a node to depth 1 and closes no cycle.
+//! computed once, and the moves that make each node shallow enough are
+//! found with a path maximum in logarithmic time (as Go's `fixDepth` does).
+//! A merge refuses a copy whose root is damaged (`State.rootSound`), so the
+//! root is there, at the top: a move sends a node to depth 1 and closes no
+//! cycle.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -164,57 +165,195 @@ impl<'a> Tree<'a> {
     ///
     /// A move sends a node to depth 1, so moves only make paths shorter: a
     /// node that is not too deep stays so, and the nodes are checked once
-    /// each, in order. For a node too deep, the nodes the moves take are
-    /// those changed later than every node below them on its path, from the
-    /// top: one walk up finds them all, as the root is at depth 0.
+    /// each, in order. A move keeps the moved node's subtree, so a node's
+    /// path is its path in the tree before the first move, up to the
+    /// nearest node above it (or itself) that moved: see [`DepthIndex`].
     fn fix_depth(&mut self, moves: &mut Vec<(ConflictKind, Id)>) {
-        let n = self.len();
-        let max = MAX_DEPTH as usize;
-        // a node and its ancestors, up to the root or a missing one;
-        // path[i] is at depth `depth - i`
-        let mut path: Vec<usize> = Vec::new();
-        // of the nodes not in the root, those changed later than every
-        // node below them, as indices into `path`
-        let mut marks: Vec<usize> = Vec::new();
-        for start in 0..n {
-            path.clear();
-            path.push(start);
-            let mut x = self.up[start];
-            let mut missing = false;
-            // no cycle is left; the bound only guards against one
-            while path.len() <= n {
-                match x {
-                    Up::Node(k) => {
-                        path.push(k);
-                        x = self.up[k];
-                    }
-                    Up::Missing => {
-                        missing = true;
-                        break;
-                    }
-                    Up::Top => break,
-                }
-            }
-            let mut depth = path.len() - 1 + usize::from(missing);
-            if depth <= max {
-                continue;
-            }
-            marks.clear();
-            for (i, &k) in path.iter().enumerate().take(depth - 1) {
-                if marks.last().is_none_or(|&m| later(&self.nodes[k], &self.nodes[path[m]])) {
-                    marks.push(i);
-                }
-            }
-            // the one changed last goes to the root (depth 1), then the one
-            // changed last below it, until the node is no longer too deep
-            while depth > max {
-                let i = marks.pop().expect("a node too deep has a node to move");
-                let mover = path[i];
-                self.move_to_root(mover);
-                moves.push((ConflictKind::TooDeep, self.nodes[mover].id));
-                depth = i + 1;
+        let parent: Vec<Option<usize>> =
+            self.up.iter().map(|u| if let Up::Node(k) = u { Some(*k) } else { None }).collect();
+        let base: Vec<u32> = self.up.iter().map(|u| u32::from(*u == Up::Missing)).collect();
+        let changed: Vec<(i64, Id)> = self.nodes.iter().map(|n| (n.changed_at, n.id)).collect();
+        for mover in DepthIndex::moves(&parent, &base, &changed) {
+            self.move_to_root(mover);
+            moves.push((ConflictKind::TooDeep, self.nodes[mover].id));
+        }
+    }
+}
+
+/// The tree before the depth fix moves anything, for the depth fix in
+/// logarithmic time per move. The node to move for a node too deep is the
+/// one changed last on its path below the nearest moved node, a path
+/// maximum, which binary lifting finds; the nearest moved node is the
+/// deepest one whose subtree, a range of the nodes in depth-first order,
+/// holds the node, which a segment tree over that order finds.
+struct DepthIndex {
+    depth: Vec<u32>,
+    enter: Vec<u32>,
+    leave: Vec<u32>,
+    /// Position in the order of change, then of ID.
+    rank: Vec<u32>,
+    /// `up[k][i]`: the node 2^k above `i`; `best[k][i]`: the one changed
+    /// last of `i` and the 2^k - 1 above it.
+    up: Vec<Vec<Option<u32>>>,
+    best: Vec<Vec<u32>>,
+    /// Per segment of positions, the deepest moved node whose subtree
+    /// holds them all.
+    moved: Vec<Option<u32>>,
+    size: usize,
+}
+
+impl DepthIndex {
+    /// The moves of the depth fix in order, for an acyclic tree: each
+    /// node's parent, its depth if it has none (1 below a missing parent),
+    /// and its key (time, ID).
+    fn moves(parent: &[Option<usize>], base: &[u32], changed: &[(i64, Id)]) -> Vec<usize> {
+        let n = parent.len();
+        let max = MAX_DEPTH as u32;
+        // depth-first order, from every node without a parent
+        let mut depth = base.to_vec();
+        let (mut enter, mut leave) = (vec![0u32; n], vec![0u32; n]);
+        let (mut first, mut next) = (vec![u32::MAX; n], vec![u32::MAX; n]);
+        for i in (0..n).rev() {
+            if let Some(p) = parent[i] {
+                next[i] = first[p];
+                first[p] = i as u32;
             }
         }
+        let mut deepest = 0;
+        let mut pos = 0u32;
+        let mut stack: Vec<usize> = Vec::new();
+        for r in (0..n).filter(|&r| parent[r].is_none()) {
+            deepest = deepest.max(depth[r]);
+            enter[r] = pos;
+            pos += 1;
+            stack.push(r);
+            while let Some(&x) = stack.last() {
+                let c = first[x];
+                if c == u32::MAX {
+                    leave[x] = pos;
+                    stack.pop();
+                    continue;
+                }
+                let c = c as usize;
+                first[x] = next[c];
+                depth[c] = depth[x] + 1;
+                deepest = deepest.max(depth[c]);
+                enter[c] = pos;
+                pos += 1;
+                stack.push(c);
+            }
+        }
+        if deepest <= max {
+            return Vec::new();
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by(|&x, &y| changed[x].cmp(&changed[y]));
+        let mut rank = vec![0u32; n];
+        for (r, &i) in order.iter().enumerate() {
+            rank[i] = r as u32;
+        }
+        let mut t = DepthIndex {
+            depth,
+            enter,
+            leave,
+            rank,
+            up: vec![parent.iter().map(|p| p.map(|p| p as u32)).collect()],
+            best: vec![(0..n as u32).collect()],
+            moved: Vec::new(),
+            size: n.next_power_of_two(),
+        };
+        let mut k = 1;
+        while 1u64 << k <= u64::from(deepest) {
+            let (pu, pb) = (&t.up[k - 1], &t.best[k - 1]);
+            let mut u = vec![None; n];
+            let mut b = pb.clone();
+            for i in 0..n {
+                if let Some(mid) = pu[i] {
+                    u[i] = pu[mid as usize];
+                    b[i] = t.later(pb[i], pb[mid as usize]);
+                }
+            }
+            t.up.push(u);
+            t.best.push(b);
+            k += 1;
+        }
+        t.moved = vec![None; 2 * t.size];
+        let mut moves = Vec::new();
+        for x in 0..n as u32 {
+            let d = t.depth[x as usize];
+            // the path of x: x and the nodes above it at depth `top` or deeper
+            let (mut depth, mut top) = match t.nearest_moved(x) {
+                Some(c) => (d - t.depth[c as usize] + 1, t.depth[c as usize] + 1),
+                None => (d, 2),
+            };
+            while depth > max {
+                let y = t.path_best(x, d + 1 - top);
+                moves.push(y as usize);
+                t.mark_moved(y);
+                depth = d - t.depth[y as usize] + 1;
+                top = t.depth[y as usize] + 1;
+            }
+        }
+        moves
+    }
+
+    /// Of two nodes, the one changed last.
+    fn later(&self, x: u32, y: u32) -> u32 {
+        if self.rank[y as usize] > self.rank[x as usize] { y } else { x }
+    }
+
+    /// The node changed last of `x` and the `count - 1` nodes above it.
+    fn path_best(&self, mut x: u32, mut count: u32) -> u32 {
+        let mut best = x;
+        let mut k = 0;
+        while count > 0 {
+            if count & 1 == 1 {
+                best = self.later(best, self.best[k][x as usize]);
+                if let Some(u) = self.up[k][x as usize] {
+                    x = u;
+                }
+            }
+            count >>= 1;
+            k += 1;
+        }
+        best
+    }
+
+    fn mark_moved(&mut self, y: u32) {
+        let (mut l, mut r) = (self.enter[y as usize] as usize + self.size, self.leave[y as usize] as usize + self.size);
+        while l < r {
+            if l & 1 == 1 {
+                self.deeper(l, y);
+                l += 1;
+            }
+            if r & 1 == 1 {
+                r -= 1;
+                self.deeper(r, y);
+            }
+            l >>= 1;
+            r >>= 1;
+        }
+    }
+
+    fn deeper(&mut self, slot: usize, y: u32) {
+        if self.moved[slot].is_none_or(|c| self.depth[y as usize] > self.depth[c as usize]) {
+            self.moved[slot] = Some(y);
+        }
+    }
+
+    /// The deepest moved node of `x` and those above it.
+    fn nearest_moved(&self, x: u32) -> Option<u32> {
+        let mut best: Option<u32> = None;
+        let mut slot = self.enter[x as usize] as usize + self.size;
+        while slot > 0 {
+            if let Some(c) = self.moved[slot]
+                && best.is_none_or(|b| self.depth[c as usize] > self.depth[b as usize])
+            {
+                best = Some(c);
+            }
+            slot >>= 1;
+        }
+        best
     }
 }
 
@@ -282,6 +421,59 @@ mod tests {
     }
 
     impl Tree<'_> {
+        /// The depth fix this replaced: for each node too deep, a walk up
+        /// its whole path, which takes quadratic time on
+        /// [`chain_with_leaves`].
+        fn fix_depth_by_path_walk(&mut self, moves: &mut Vec<(ConflictKind, Id)>) {
+            let n = self.len();
+            let max = MAX_DEPTH as usize;
+            // a node and its ancestors, up to the root or a missing one;
+            // path[i] is at depth `depth - i`
+            let mut path: Vec<usize> = Vec::new();
+            // of the nodes not in the root, those changed later than every
+            // node below them, as indices into `path`
+            let mut marks: Vec<usize> = Vec::new();
+            for start in 0..n {
+                path.clear();
+                path.push(start);
+                let mut x = self.up[start];
+                let mut missing = false;
+                // no cycle is left; the bound only guards against one
+                while path.len() <= n {
+                    match x {
+                        Up::Node(k) => {
+                            path.push(k);
+                            x = self.up[k];
+                        }
+                        Up::Missing => {
+                            missing = true;
+                            break;
+                        }
+                        Up::Top => break,
+                    }
+                }
+                let mut depth = path.len() - 1 + usize::from(missing);
+                if depth <= max {
+                    continue;
+                }
+                marks.clear();
+                for (i, &k) in path.iter().enumerate().take(depth - 1) {
+                    if marks.last().is_none_or(|&m| later(&self.nodes[k], &self.nodes[path[m]])) {
+                        marks.push(i);
+                    }
+                }
+                // the one changed last goes to the root (depth 1), then the one
+                // changed last below it, until the node is no longer too deep
+                while depth > max {
+                    let i = marks.pop().expect("a node too deep has a node to move");
+                    let mover = path[i];
+                    self.move_to_root(mover);
+                    moves.push((ConflictKind::TooDeep, self.nodes[mover].id));
+                    depth = i + 1;
+                }
+            }
+        }
+
         /// How many ancestors each node has, at most as many as there are
         /// nodes (`Tree.depth`): that many for a node whose chain runs into a
         /// cycle.
@@ -498,5 +690,81 @@ mod tests {
         assert_eq!(moves.len(), expected.len());
         let first_diff = moves.iter().zip(&expected).position(|(a, b)| a != b);
         assert_eq!(first_diff, None, "{:?}", first_diff.map(|k| (moves[k], expected[k])));
+    }
+
+    /// A chain of `depth` folders changed later the deeper they are, plus
+    /// `leaves` nodes with smaller IDs, one under each of its lowest
+    /// folders. Each leaf is too deep and moves the folder above it.
+    fn chain_with_leaves(depth: u64, leaves: u64) -> Vec<TreeNode> {
+        let chain = |k: u64| id(1_000_000 + k);
+        let mut nodes = vec![TreeNode { id: Id::ROOT, parent: None, changed_at: 0 }];
+        for j in 0..leaves {
+            nodes.push(TreeNode { id: id(j + 1), parent: Some(chain(depth - j)), changed_at: 0 });
+        }
+        for k in 1..=depth {
+            let parent = if k == 1 { Id::ROOT } else { chain(k - 1) };
+            nodes.push(TreeNode { id: chain(k), parent: Some(parent), changed_at: k as i64 });
+        }
+        nodes
+    }
+
+    // Walking each leaf's path up to the root took quadratic time.
+    #[test]
+    fn chain_with_leaves_is_fast() {
+        let (depth, leaves) = (20_000, 10_000);
+        let nodes = chain_with_leaves(depth, leaves);
+        let start = std::time::Instant::now();
+        let moves = tree_moves(&nodes);
+        let took = start.elapsed();
+        // one per leaf, then every 255th of the rest of the chain
+        assert_eq!(moves.len() as u64, leaves + (depth - leaves - 1) / MAX_DEPTH as u64);
+        assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+    }
+
+    /// The moves with the depth fix this replaced.
+    fn path_walk_moves(nodes: &[TreeNode]) -> Vec<(ConflictKind, Id)> {
+        let mut t = Tree::new(nodes);
+        let mut moves = Vec::new();
+        t.fix_cycles(&mut moves);
+        t.fix_depth_by_path_walk(&mut moves);
+        moves
+    }
+
+    // Random trees with cycles, chains deeper than 255 levels and missing
+    // parents: the same moves as the depth fix this replaced.
+    #[test]
+    fn same_moves_as_by_path_walk() {
+        let mut rng = Rng(13);
+        let mut deep_rounds = 0;
+        for round in 0..300 {
+            let n = 1 + rng.next(1500) as usize;
+            let jumps = [1, 5, 30][rng.next(3) as usize];
+            let mut parents = Vec::with_capacity(n);
+            for k in 0..n {
+                let x = rng.next(1000);
+                let p = if x < jumps || k == 0 {
+                    Some(rng.next(n as u64 + 1)) // anywhere: a cycle or a branch
+                } else if x < jumps + 3 {
+                    Some(n as u64 + 5) // missing
+                } else if x < jumps + 6 {
+                    Some(0)
+                } else {
+                    Some(k as u64)
+                };
+                parents.push(p);
+            }
+            let changed: Vec<i64> = match round % 3 {
+                0 => (0..n).map(|_| rng.next(5) as i64).collect(),
+                1 => (0..n as i64).collect(),
+                _ => (0..n as i64).map(|k| -k).collect(),
+            };
+            let nodes = nodes_of(&parents, &changed);
+            let moves = tree_moves(&nodes);
+            if moves.iter().any(|m| m.0 == ConflictKind::TooDeep) {
+                deep_rounds += 1;
+            }
+            assert_eq!(moves, path_walk_moves(&nodes), "round {round}");
+        }
+        assert!(deep_rounds >= 50, "only {deep_rounds} rounds had nodes too deep");
     }
 }

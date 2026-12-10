@@ -12,3 +12,6 @@ import Amqhora.Merge
 import Amqhora.Ops
 import Amqhora.Invariants
 import Amqhora.Proofs
+import Amqhora.ProofsTree
+import Amqhora.ProofsContent
+import Amqhora.ProofsVersions

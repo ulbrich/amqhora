@@ -25,6 +25,21 @@ export 'src/container.dart'
         formatVersion,
         maxChunkSize,
         packageVersion;
+export 'src/cms.dart'
+    show
+        AmqhoraVerification,
+        AmqhoraVerifyOptions,
+        CmsAlgorithm,
+        CmsCertificate,
+        CmsHash,
+        CmsKeySigner,
+        CmsPrivateKey,
+        CmsSignOptions,
+        CmsSigner,
+        CmsTimestamper,
+        maxCmsBytes,
+        maxCmsCerts,
+        maxChainCerts;
 export 'src/container_info.dart';
 export 'src/encryption.dart'
     show

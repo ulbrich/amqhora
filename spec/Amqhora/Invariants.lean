@@ -120,13 +120,16 @@ def previewsValid (s : State) : Bool :=
       (s.previews.filter fun q => q.node == p.node && q.maxPx == p.maxPx).length == 1)
 
 /-- Signatures have unique IDs, unlike any node or version; a version's
-signature belongs to an existing version and its payload is that version's. -/
+signature belongs to an existing version and its payload is that version's.
+An Ed25519 signature has a public key, a CMS signature none (its keys are in
+its certificates). -/
 def signaturesValid (s : State) : Bool :=
   let ids := s.signatures.map (·.id)
   ids.eraseDups.length == ids.length &&
   s.signatures.all fun g =>
     (s.find? g.id).isNone && !s.versions.any (·.id == g.id) &&
     g.signer.all (fun t => !t.isEmpty && validCreatedBy t) &&
+    g.cms.isSome == g.publicKey.isEmpty &&
     match g.version with
     | some v => (s.findVersion? v).any (s.versionPayload · == g.payload)
     | none => true

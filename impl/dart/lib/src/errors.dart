@@ -62,7 +62,8 @@ enum AmqhoraErrorCode {
   versionTooLong('VERSION_TOO_LONG'),
 
   /// Stored content does not match its hash or size, or `PRAGMA quick_check`
-  /// found damage when opening (including a broken CHECK constraint).
+  /// found damage when opening (including a broken CHECK constraint), or a
+  /// CMS signature does not decode or is over a limit.
   corrupt('CORRUPT'),
 
   /// An app property's key is empty or longer than 255 UTF-8 bytes, its value
@@ -72,7 +73,8 @@ enum AmqhoraErrorCode {
   /// The file is not an Amqhora container.
   notAContainer('NOT_A_CONTAINER'),
 
-  /// The container needs a newer version of this library.
+  /// The container needs a newer version of this library, or a CMS
+  /// signature is outside the profile of README 2.10.
   unsupportedVersion('UNSUPPORTED_VERSION'),
 
   /// The current version of a file cannot go to the trash.
@@ -102,7 +104,11 @@ enum AmqhoraErrorCode {
   signed('SIGNED'),
 
   /// The copy to merge belongs to another container.
-  otherContainer('OTHER_CONTAINER');
+  otherContainer('OTHER_CONTAINER'),
+
+  /// The token the caller's timestamper returned is not one `verify` would
+  /// accept, or its TSA has no valid path to the sign options' TSA anchors.
+  invalidTimestamp('INVALID_TIMESTAMP');
 
   const AmqhoraErrorCode(this.value);
 

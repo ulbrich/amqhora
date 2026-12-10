@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use amqhora::{
-    Archive, Code, Container, CreateOptions, Error, Id, ImportOptions, OpenOptions, ReadOptions, SignatureStatus,
-    SigningKey, VersionOptions,
+    Archive, Certificate, CmsAlgorithm, CmsSignOptions, CmsSigner, Code, Container, CreateOptions, Error,
+    ExternalError, Id, ImportOptions, OpenOptions, ReadOptions, SignatureStatus, SigningKey, VerifyOptions,
+    VersionOptions,
 };
 use common::{ScriptedClock, ScriptedIds, ScriptedRandom, hex, unhex};
 use serde_json::Value;
@@ -115,6 +116,21 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
             c.write(id(&step["id"]), string(&step["content"]).as_bytes(), string(&step["media_type"]), options)
                 .map(drop)
         }
+        "create_file_with_content" => {
+            s.ids.push(id(&step["id"]));
+            s.ids.push(id(&step["new_version_id"]));
+            let node = amqhora::NodeOptions::new().sealed_name(step["sealed_name"].as_bool().unwrap_or(false));
+            let version = notes().sealed(step["sealed"].as_bool().unwrap_or(false));
+            c.create_file_with_content(
+                id(&step["parent"]),
+                string(&step["name"]),
+                string(&step["content"]).as_bytes(),
+                string(&step["media_type"]),
+                node,
+                version,
+            )
+            .map(drop)
+        }
         "set_head" => c.set_head(id(&step["id"]), id(&step["version_id"])),
         "revert" => {
             s.ids.push(id(&step["new_version_id"]));
@@ -131,18 +147,26 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
         }
         "use_as_container_preview" => c.use_as_container_preview(id(&step["id"])),
         "remove_previews" => c.remove_previews(id(&step["id"])),
-        "sign_version" => {
+        "sign_version" | "sign_container" => {
             s.ids.push(id(&step["new_signature_id"]));
             let signer = step["signer"].as_str().unwrap_or("");
-            c.sign_version(id(&step["id"]), id(&step["version_id"]), &test_key(step), signer).map(drop)
+            let file_version = (op == "sign_version").then(|| (id(&step["id"]), id(&step["version_id"])));
+            match (step["scheme"].as_str(), &step["build"], file_version) {
+                (Some("cms"), Value::Null, _) => c.store_cms(file_version, &unhex(string(&step["signature"])), signer),
+                (Some("cms"), build, Some((file, version))) => {
+                    c.sign_version_cms(file, version, &ReplaySigner::of(build), signer, cms_options(build))
+                }
+                (Some("cms"), build, None) => {
+                    c.sign_container_cms(&ReplaySigner::of(build), signer, cms_options(build))
+                }
+                (_, _, Some((file, version))) => c.sign_version(file, version, &test_key(step), signer),
+                (_, _, None) => c.sign_container(&test_key(step), signer),
+            }
+            .map(drop)
         }
-        "sign_container" => {
-            s.ids.push(id(&step["new_signature_id"]));
-            c.sign_container(&test_key(step), step["signer"].as_str().unwrap_or("")).map(drop)
-        }
-        "verify" => match c.verify(id(&step["id"])) {
-            Ok(status) if status.as_str() != string(&step["result"]) => {
-                return format!("verify gives {status}, want {}", step["result"]);
+        "verify" => match c.verify_with(id(&step["id"]), verify_options(step)) {
+            Ok(v) if v.status.as_str() != string(&step["result"]) => {
+                return format!("verify gives {}, want {}", v.status, step["result"]);
             }
             r => r.map(drop),
         },
@@ -192,6 +216,75 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
         Ok(()) => "ok".into(),
         Err(e) => e.code().map_or_else(|| format!("unexpected error: {e}"), |c| c.as_str().to_owned()),
     }
+}
+
+/// Certificates from a list of hex strings.
+fn certificates(v: &Value) -> Vec<Certificate> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| Certificate::from_der(&unhex(string(h))).expect("a certificate"))
+        .collect()
+}
+
+/// A verify step's trust anchors and time.
+fn verify_options(step: &Value) -> VerifyOptions {
+    let mut o = VerifyOptions::new().anchors(certificates(&step["anchors"]));
+    if let Some(t) = step["time"].as_i64() {
+        o = o.time(t);
+    }
+    o
+}
+
+/// The external signer of a CMS step: it gives the library the certificates
+/// and the signature value of a fixture; the library must build the
+/// fixture's SignedData around them.
+struct ReplaySigner {
+    certs: Vec<Certificate>,
+    algorithm: CmsAlgorithm,
+    raw: Vec<u8>,
+}
+
+impl ReplaySigner {
+    fn of(build: &Value) -> Self {
+        ReplaySigner {
+            certs: certificates(&build["certificates"]),
+            algorithm: CmsAlgorithm::parse(string(&build["algorithm"])).expect("an algorithm"),
+            raw: unhex(string(&build["raw_signature"])),
+        }
+    }
+}
+
+impl CmsSigner for ReplaySigner {
+    fn certificates(&self) -> Vec<Certificate> {
+        self.certs.clone()
+    }
+
+    fn algorithm(&self) -> CmsAlgorithm {
+        self.algorithm
+    }
+
+    fn sign_cms(&self, _: &[u8]) -> Result<Vec<u8>, ExternalError> {
+        Ok(self.raw.clone())
+    }
+}
+
+/// The sign options of a CMS step: the signing time, and a timestamper that
+/// returns the step's token for any imprint, with the TSA anchors.
+fn cms_options(build: &Value) -> CmsSignOptions<'static> {
+    let mut o = CmsSignOptions::new();
+    if let Some(t) = build["signing_time"].as_i64() {
+        o = o.signing_time(t);
+    }
+    if let Some(token) = build["timestamp_token"].as_str() {
+        let token = unhex(token);
+        o = o.timestamper(move |_, _| Ok(token.clone()));
+        let anchors = certificates(&build["tsa_anchors"]);
+        if !anchors.is_empty() {
+            o = o.tsa_anchors(anchors, build["tsa_time"].as_i64().expect("tsa_time"));
+        }
+    }
+    o
 }
 
 fn scripted(now: i64) -> Scripted {
@@ -257,6 +350,18 @@ fn run_case(case: &Value, raw: Option<PathBuf>) -> Result<(), String> {
         {
             return Err(format!("{what} failed but changed the state"));
         }
+        // the library builds exactly the SignedData of the fixture
+        if step["scheme"] == "cms" && expect == "ok" {
+            let sid = id(&step["new_signature_id"]);
+            let stored = c.signatures().expect("signatures").into_iter().find(|g| g.id == sid).expect("stored");
+            if hex(&stored.signature) != string(&step["signature"]) {
+                return Err(format!(
+                    "{what}: the stored SignedData differs\ngot:  {}\nwant: {}",
+                    hex(&stored.signature),
+                    string(&step["signature"])
+                ));
+            }
+        }
     }
     let dump = c.dump().map_err(|e| e.to_string())?;
     let got = dump.to_json();
@@ -268,8 +373,9 @@ fn run_case(case: &Value, raw: Option<PathBuf>) -> Result<(), String> {
         ));
     }
     // Ed25519 is deterministic, but the dump leaves the signature bytes out:
-    // every signature must verify
-    for g in &dump.signatures {
+    // every signature must verify (CMS needs anchors and a time; the steps
+    // check it)
+    for g in dump.signatures.iter().filter(|g| g.scheme != "cms") {
         match c.verify(Id::parse(&g.id).unwrap()) {
             Err(e) if e.is(Code::Locked) => {}
             Ok(SignatureStatus::Valid | SignatureStatus::Changed) => {}
@@ -381,6 +487,11 @@ fn conformance_previews() {
 #[test]
 fn conformance_signatures() {
     run_file("signatures.json");
+}
+
+#[test]
+fn conformance_cms() {
+    run_file("cms.json");
 }
 
 #[test]

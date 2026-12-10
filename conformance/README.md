@@ -17,6 +17,7 @@ results.
 | `history.json` | The trash of versions, pruning, emptying the trash, unused content (with content and tree operations in between) |
 | `previews.json` | Previews (with tree operations in between) |
 | `signatures.json` | Signing and verifying (with content and tree operations in between) |
+| `cms.json` | CMS signatures (README 2.10): built with an external signer, or stored as another program wrote them, and verified with trust anchors and a time (below) |
 | `encryption.json` | Field encryption: keys, sealed names, content and previews, sealing what is stored, a new data key (with content, tree, preview and signature operations in between) |
 | `copy.json` | Copies of files and folders (with content, tree and version operations in between) |
 | `exchange.json` | Import of ZIP files and SQLite Archives, export to ZIP, SQLite Archive and a folder (below) |
@@ -54,6 +55,7 @@ To run a case:
 2. For each step, set the clock to `now` (if present) and run `op`. For
    `create_folder` and `create_file`, the next ID the container generates must
    be `id`; for `write` and `revert`, it must be `new_version_id`; for
+   `create_file_with_content`, `id`, then `new_version_id`; for
    `sign_version` and `sign_container`, `new_signature_id`; for `add_password`
    and `add_key`, `id`; for `rekey`, `id`, and the random source returns
    `data_key`, then `key_id`; for `copy`, the IDs of `new_ids` in order and,
@@ -69,9 +71,11 @@ To run a case:
    `NOT_DELETABLE`, `NOT_A_FILE`, `NESTED_TOO_DEEP`, `INVALID_PROPERTY`,
    `NOT_WRITABLE`, `INVALID_MEDIA_TYPE`, `INVALID_TEXT`, `VERSION_TOO_LONG`,
    `IS_HEAD`, `INVALID_PREVIEW`, `NOT_ENCRYPTED`, `LOCKED`, `WRONG_KEY`,
-   `LAST_KEY`, `INVALID_KEY`). A failed step must not change anything, and neither does
-   a step that succeeds without anything to change (renaming to the same name,
-   for example): no timestamp and no `change_count` moves.
+   `LAST_KEY`, `INVALID_KEY`, `CORRUPT`, `UNSUPPORTED_VERSION`,
+   `INVALID_TIMESTAMP`). A failed
+   step must not change anything, and neither does a step that succeeds
+   without anything to change (renaming to the same name, for example): no
+   timestamp and no `change_count` moves.
 4. After the last step, compare the canonical dump with `final`, and read every
    version's content back: its SHA-256 must be the version's `blob` (for a
    sealed version, its HMAC with the content key, which reading checks; while
@@ -87,6 +91,7 @@ To run a case:
 | `purge` | `id` |
 | `set_deletable`, `set_writable` | `id`, `value` (`true` or `false`), `now` |
 | `write` | `id` (the file), `new_version_id`, `content`, `media_type`, `comment`, `created_by` (both may be `null`), `now`; `sealed: true` for sealed content |
+| `create_file_with_content` | `id`, `parent`, `name` as for `create_file`, then `new_version_id`, `content`, `media_type`, `comment`, `created_by` as for `write`, and `now`; `sealed_name: true` for a sealed name, `sealed: true` for sealed content |
 | `set_head` | `id` (the file), `version_id`, `now` |
 | `revert` | `id` (the file), `version_id` (the one to copy), `new_version_id`, `comment`, `created_by`, `now` |
 | `set_property` | `key`, `value` (text); no `now`: app properties carry no timestamps |
@@ -100,7 +105,7 @@ To run a case:
 | `remove_previews` | `id` |
 | `sign_version` | `id` (the file), `version_id`, `new_signature_id`, `private_key` and `public_key` (Ed25519, hex), `signer` (text or `null`), `now` |
 | `sign_container` | `new_signature_id`, `private_key`, `public_key`, `signer`, `now` |
-| `verify` | `id` (the signature); a successful step also has `result`: `valid`, `changed` or `invalid` |
+| `verify` | `id` (the signature); for CMS also `anchors` (trust anchors, a list of DER certificates as hex; empty or missing: none) and `time` (when to validate; missing: none). A successful step also has `result`: `valid`, `changed`, `invalid`, `untrusted`, `expired` or `not_yet_valid` |
 | `add_password` | `id`, `password` (text), `label` (text or `null`), `now`, and `data_key` and `key_id` (hex) if the container has no key yet |
 | `add_key` | as `add_password`, with `raw_key` (hex) instead of `password` |
 | `unlock` | `password` or `raw_key` |
@@ -148,8 +153,10 @@ order of the hex strings), blobs by hash, properties by key (byte order of
 the UTF-8 encoding, SQLite's `BINARY` collation), previews by node and
 `max_px`, signatures and keys by ID. A preview's `hash` and `size` are the SHA-256 and
 length of its image. The dump leaves out the signature bytes: Ed25519 is
-deterministic, but the runners check them by verifying every signature at the
-end of a case instead, which must not give `invalid`. `chunks` lists the sizes of the
+deterministic, but the runners check them by verifying every Ed25519
+signature at the end of a case instead, which must not give `invalid`. CMS
+signatures have `scheme` `cms` and `public_key` `null`; their steps check
+their bytes. `chunks` lists the sizes of the
 blob's chunks in order. A version's tombstone names its file (`node`) and its
 version string; a node's has `null` for both.
 
@@ -178,6 +185,7 @@ operation on plain values.
 | `seal` | Of the node and everything below it, trash included: `comment`, then `created_by`, of the plain versions by ID (only those that are not null); the plain names by node ID (never the root's); the chunks of the plain blobs of those versions by their plain hash, each by `seq` (none if the sealed blob exists already); the plain previews by node ID and `max_px` |
 | `write`, sealed | The chunks by `seq` (none if the sealed blob exists already); `comment`; `created_by` (each only if not empty); then the file's plain previews by `max_px` |
 | `revert` to a sealed version | `comment`; `created_by` (each only if not empty); the file's plain previews by `max_px` |
+| `create_file_with_content` | The name if `sealed_name`; then, if `sealed`, as `write`, sealed: the chunks by `seq` (none if the sealed blob exists already), `comment`, `created_by` (each only if not empty). A new file has no previews |
 | `create_folder`, `create_file` with `sealed: true`; `rename` of a sealed name to another name; `restore` of a sealed name with a new name (also the same one) | The name |
 | `set_preview` of a file with a sealed version | The image (none if the same preview is stored already) |
 | `use_as_container_preview` | The node's sealed previews by `max_px` |
@@ -208,6 +216,34 @@ order (`pragma_table_info`, by `cid`), each as SQLite's `quote()` gives it,
 separated by commas, and a line break. Rows are sorted by those quoted values,
 column by column. The row `created_by` of `meta` is left out: it names the
 library that wrote the file.
+
+## `cms.json`
+
+The cases have the format above. The SignedData structures and the test PKI
+come from `spec/fixtures/cms` (made once by `scripts/cms-fixtures/main.go`;
+`manifest.json` there says what each fixture is). Every case signs version
+`…65` of file `…01` ("hello", written at 1700000002000) or the container at
+1700000003000; the fixtures sign exactly those payloads. `sign_version` and
+`sign_container` steps have these fields besides those of Ed25519 (and no
+`private_key` or `public_key`):
+
+| Field | What |
+|---|---|
+| `scheme` | `cms` |
+| `signature` | The SignedData (DER, hex) the container must hold after the step |
+| `build` | Present if the library builds it: `certificates` (DER, hex; the signer's first), `algorithm` (`ecdsa-sha256`, `rsa-pss-sha256`, `rsa-pkcs1-sha256`, …), `signing_time` (milliseconds or `null`) and `raw_signature` (hex); with a timestamper also `timestamp_token` (hex, what it returns for any imprint), `tsa_anchors` (DER, hex; empty: no path check) and `tsa_time` (milliseconds) for the sign options |
+
+With `build`, sign through the library's CMS signing with an external signer
+that returns these certificates and algorithm and, for any signed
+attributes, `raw_signature`; the library must check it and store exactly
+`signature`, which shows that it builds the same DER. Without `build`, the
+SignedData is one another program wrote: store `signature` as it is, with the
+checks of signing (ID, signer, file, version, trash, key) but without
+building or checking anything, as a test hook may.
+
+The fixtures are valid from 2023 to 2030 and verified at 2026-01-01
+(`time` 1767225600000) unless a step says otherwise; the anchors are mostly
+`root` and `tsa-root`. Every runner runs all of `cms.json`.
 
 ## `exchange.json`
 

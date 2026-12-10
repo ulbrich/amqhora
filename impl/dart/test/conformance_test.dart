@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/src/container.dart' show storeCmsForTesting;
 import 'package:amqhora/src/encryption.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -302,6 +303,56 @@ void main() {
     });
   }
 
+  {
+    final doc = jsonDecode(File(conformanceFile('cms.json')).readAsStringSync()) as Map<String, dynamic>;
+    final cases = (doc['cases'] as List).cast<Map<String, dynamic>>();
+    group('cms (${cases.length} cases from ${doc['generated_by']})', () {
+      for (final c in cases) {
+        test(c['name'] as String, () async {
+          final clock = ScriptedClock(c['created_at'] as int);
+          final ids = ScriptedIds()..queue.add(containerId);
+          final db = sqlite3.openInMemory();
+          addTearDown(db.close);
+          final random = ScriptedRandom();
+          final container = AmqhoraContainer.create(
+            db,
+            clock: clock,
+            ids: ids,
+            chunkSize: c['chunk_size'] as int,
+            sodium: sodium,
+            random: random,
+          );
+          final steps = (c['steps'] as List).cast<Map<String, dynamic>>();
+          for (final (index, step) in steps.indexed) {
+            if (step['now'] != null) clock.ms = step['now'] as int;
+            random.startStep(index + 1);
+            final reason = 'step ${index + 1}: ${_short(step)}';
+            final before = step['expect'] == 'ok' ? null : container.dump();
+            final actual = await _runCms(container, ids, random, step);
+            expect(actual, step['expect'], reason: reason);
+            if (before != null) expect(container.dump(), before, reason: '$reason failed but changed the state');
+            if (step['op'] == 'verify' && step['expect'] == 'ok') {
+              final got = container.verifyWith(NodeId.parse(step['id'] as String), _verifyOptions(step));
+              expect(got.status.value, step['result'], reason: reason);
+            }
+            // the library builds exactly the SignedData of the fixture
+            if (step['scheme'] == 'cms' && step['expect'] == 'ok') {
+              final sid = NodeId.parse(step['new_signature_id'] as String);
+              final stored = container.signatures().singleWhere((g) => g.id == sid);
+              expect(_hex(stored.signature), step['signature'], reason: '$reason: the stored SignedData');
+            }
+          }
+          final dump = container.dump();
+          expect(dump, c['final']);
+          for (final g in (dump['signatures'] as List).cast<Map<String, Object?>>()) {
+            if (g['scheme'] == 'cms') continue; // needs anchors and a time; the steps check it
+            expect(container.verify(NodeId.parse(g['id'] as String)), isNot(SignatureStatus.invalid));
+          }
+        });
+      }
+    });
+  }
+
   for (final slice in ['tree', 'content', 'history', 'previews', 'signatures', 'encryption', 'copy', 'exchange']) {
     final file = File(conformanceFile('$slice.json'));
     final doc = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
@@ -386,6 +437,86 @@ AmqhoraSigningKey _testKey(Map<String, dynamic> step) {
   final key = AmqhoraSigningKey(_unhex(step['private_key'] as String));
   if (_hex(key.publicKey) != step['public_key']) throw StateError('The test key does not match its public key');
   return key;
+}
+
+/// A verify step's trust anchors and time.
+AmqhoraVerifyOptions _verifyOptions(Map<String, dynamic> step) => AmqhoraVerifyOptions(
+  anchors: [for (final h in (step['anchors'] as List? ?? const [])) CmsCertificate.parse(_unhex(h as String))],
+  time: step['time'] == null ? null : DateTime.fromMillisecondsSinceEpoch(step['time'] as int, isUtc: true),
+);
+
+/// Gives the library the certificates and the signature value of a fixture;
+/// the library must build the fixture's SignedData around them.
+final class _ReplaySigner implements CmsSigner {
+  _ReplaySigner(this.certificates, this.algorithm, this.raw);
+  @override
+  final List<CmsCertificate> certificates;
+  @override
+  final CmsAlgorithm algorithm;
+  final Uint8List raw;
+  @override
+  Uint8List signCms(Uint8List signedAttributes) => raw;
+}
+
+/// Runs one step of cms.json: CMS signing and verifying here, the rest as
+/// [_run] does.
+Future<String> _runCms(
+  AmqhoraContainer container,
+  ScriptedIds ids,
+  ScriptedRandom random,
+  Map<String, dynamic> step,
+) async {
+  final op = step['op'];
+  if (op == 'verify') {
+    try {
+      container.verifyWith(NodeId.parse(step['id'] as String), _verifyOptions(step));
+      return 'ok';
+    } on AmqhoraException catch (e) {
+      return e.code.value;
+    }
+  }
+  if ((op != 'sign_version' && op != 'sign_container') || step['scheme'] != 'cms') {
+    return _run(container, ids, random, step);
+  }
+  final file = op == 'sign_version' ? NodeId.parse(step['id'] as String) : null;
+  final version = op == 'sign_version' ? NodeId.parse(step['version_id'] as String) : null;
+  final signer = step['signer'] as String?;
+  ids.queue.add(NodeId.parse(step['new_signature_id'] as String));
+  try {
+    final build = step['build'] as Map<String, dynamic>?;
+    if (build == null) {
+      // a SignedData another program wrote, stored as it is
+      storeCmsForTesting(container, file, version, _unhex(step['signature'] as String), signer: signer);
+      return 'ok';
+    }
+    final cmsSigner = _ReplaySigner(
+      [for (final h in build['certificates'] as List) CmsCertificate.parse(_unhex(h as String))],
+      CmsAlgorithm.fromValue(build['algorithm'] as String)!,
+      _unhex(build['raw_signature'] as String),
+    );
+    final token = build['timestamp_token'] as String?;
+    final tsaAnchors = token == null
+        ? const <CmsCertificate>[]
+        : _verifyOptions({'anchors': build['tsa_anchors']}).anchors;
+    final options = CmsSignOptions(
+      signingTime: build['signing_time'] == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(build['signing_time'] as int, isUtc: true),
+      timestamp: token == null ? null : (_, _) => _unhex(token),
+      tsaAnchors: tsaAnchors,
+      time: tsaAnchors.isEmpty ? null : DateTime.fromMillisecondsSinceEpoch(build['tsa_time'] as int, isUtc: true),
+    );
+    if (version != null) {
+      await container.signVersionCms(file!, version, cmsSigner, signer: signer, options: options);
+    } else {
+      await container.signContainerCms(cmsSigner, signer: signer, options: options);
+    }
+    return 'ok';
+  } on AmqhoraException catch (e) {
+    return e.code.value;
+  } finally {
+    ids.queue.clear();
+  }
 }
 
 String _short(Map<String, dynamic> step) {
@@ -566,6 +697,18 @@ String _run(
         container.write(
           id('id'),
           Uint8List.fromList(utf8.encode(step['content'] as String)),
+          mediaType: step['media_type'] as String,
+          comment: step['comment'] as String?,
+          createdBy: step['created_by'] as String?,
+          sealed: sealed,
+        );
+      case 'create_file_with_content':
+        ids.queue.addAll([id('id'), id('new_version_id')]);
+        container.createFileWithContent(
+          step['name'] as String,
+          Uint8List.fromList(utf8.encode(step['content'] as String)),
+          parent: id('parent'),
+          sealedName: step['sealed_name'] == true,
           mediaType: step['media_type'] as String,
           comment: step['comment'] as String?,
           createdBy: step['created_by'] as String?,

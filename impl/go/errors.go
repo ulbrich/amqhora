@@ -30,13 +30,14 @@ const (
 	CodeUnsupportedVersion Code = "UNSUPPORTED_VERSION"
 	CodeIsHead             Code = "IS_HEAD" // the current version cannot go to the trash
 	CodeInvalidPreview     Code = "INVALID_PREVIEW"
-	CodeNotEncrypted       Code = "NOT_ENCRYPTED"   // sealing needs a password or key first
-	CodeLocked             Code = "LOCKED"          // the data key is needed: Unlock first
-	CodeWrongKey           Code = "WRONG_KEY"       // the password or key unlocks nothing
-	CodeLastKey            Code = "LAST_KEY"        // the last password or key cannot be removed
-	CodeInvalidKey         Code = "INVALID_KEY"     // a password of 1 to 1,024 bytes, a key of 32
-	CodeSigned             Code = "SIGNED"          // a signed version cannot be sealed (again): its signature covers what is stored
-	CodeOtherContainer     Code = "OTHER_CONTAINER" // a merge needs two copies of one container
+	CodeNotEncrypted       Code = "NOT_ENCRYPTED"     // sealing needs a password or key first
+	CodeLocked             Code = "LOCKED"            // the data key is needed: Unlock first
+	CodeWrongKey           Code = "WRONG_KEY"         // the password or key unlocks nothing
+	CodeLastKey            Code = "LAST_KEY"          // the last password or key cannot be removed
+	CodeInvalidKey         Code = "INVALID_KEY"       // a password of 1 to 1,024 bytes, a key of 32
+	CodeSigned             Code = "SIGNED"            // a signed version cannot be sealed (again): its signature covers what is stored
+	CodeOtherContainer     Code = "OTHER_CONTAINER"   // a merge needs two copies of one container
+	CodeInvalidTimestamp   Code = "INVALID_TIMESTAMP" // the timestamper's token is not one Verify accepts
 )
 
 // Error is a failed operation. The container is unchanged.
@@ -93,6 +94,7 @@ var (
 	ErrInvalidKey         = &Error{Code: CodeInvalidKey}
 	ErrSigned             = &Error{Code: CodeSigned}
 	ErrOtherContainer     = &Error{Code: CodeOtherContainer}
+	ErrInvalidTimestamp   = &Error{Code: CodeInvalidTimestamp}
 )
 
 func fail(code Code, format string, args ...any) error {

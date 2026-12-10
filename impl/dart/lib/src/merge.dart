@@ -915,12 +915,43 @@ final class _MergeResult {
   /// the first one too deep first.
   ///
   /// Moves only make paths shorter, so a node that is not too deep stays so
-  /// and the nodes are checked once each, in order. For a node too deep, the
-  /// nodes the moves take are the ones changed later than every node below
-  /// them on its path, from the top: one walk up finds them all. A walk is
-  /// cut off once it is too deep only when the node passes, so each node is
-  /// on the too-deep part of a walk at most once.
+  /// and the nodes are checked once each, in order. A move keeps the moved
+  /// node's subtree, so a node's path is its path in the tree before the
+  /// first move, up to the nearest node above it (or itself) that moved: see
+  /// [_DepthIndex].
   void _fixDepth() {
+    final ids = nodes.keys.toList();
+    final index = {for (final (k, id) in ids.indexed) id: k};
+    final n = ids.length;
+    final parent = Int32List(n), base = Int32List(n);
+    for (var k = 0; k < n; k++) {
+      final p = nodes[ids[k]]!.parent;
+      final i = p == null ? null : index[p];
+      parent[k] = i ?? -1;
+      // a missing parent counts as an ancestor
+      base[k] = p != null && i == null ? 1 : 0;
+    }
+    // the order of change: by time, then by ID, which is the index
+    final order = List<int>.generate(n, (k) => k)
+      ..sort((x, y) {
+        final c = nodes[ids[x]]!.changedAt.compareTo(nodes[ids[y]]!.changedAt);
+        return c != 0 ? c : x.compareTo(y);
+      });
+    final rank = Int32List(n);
+    for (final (r, k) in order.indexed) {
+      rank[k] = r;
+    }
+    for (final k in _DepthIndex.moves(parent, base, rank)) {
+      final mover = ids[k];
+      _modify(nodes[mover]!).parent = NodeId.root;
+      _conflict(AmqhoraConflictKind.tooDeep, mover);
+    }
+  }
+
+  /// For tests only, the depth fix [_fixDepth] replaced: for each node too
+  /// deep, a walk up its whole path, which takes quadratic time on a long
+  /// chain with a node under each of its lowest folders.
+  void _fixDepthByPathWalk() {
     for (final n in nodes.keys) {
       // n and its ancestors, up to the first that is missing; depth of
       // path[i] is path.length - 1 - i
@@ -1737,11 +1768,12 @@ final class _RawText {
 /// For tests only, not exported: step 4 of a merge (orphans, cycles, depth,
 /// names) on [nodes], each a folder unless its kind is given; with [walking],
 /// cycles and depth are fixed by the oracle that walks every node's
-/// ancestors on each pass, as the model does, instead of the fast path. Returns the conflicts and each node's parent,
-/// name and change count.
+/// ancestors on each pass, as the model does, instead of the fast path; with [pathWalk], depth is fixed by the depth
+/// fix the fast path replaced. Returns the conflicts and each node's parent, name and change count.
 ({List<AmqhoraConflict> conflicts, Map<NodeId, (NodeId?, String, int)> nodes}) fixTreeForTesting(
   Iterable<({NodeId id, NodeId? parent, String kind, String name, int changedAt})> nodes, {
   bool walking = false,
+  bool pathWalk = false,
 }) {
   final c = AmqhoraContainer.create(sqlite3.openInMemory(), ownsDatabase: true);
   try {
@@ -1766,6 +1798,11 @@ final class _RawText {
     if (walking) {
       m._fixOrphans();
       m._fixTreeByWalking();
+      m._fixNames();
+    } else if (pathWalk) {
+      m._fixOrphans();
+      m._fixCycles();
+      m._fixDepthByPathWalk();
       m._fixNames();
     } else {
       m._fixTree();
@@ -1847,5 +1884,144 @@ versionStepsForTesting(
     );
   } finally {
     c.close();
+  }
+}
+
+/// The tree before the depth fix moves anything, for the depth fix in
+/// logarithmic time per move. The node to move for a node too deep is the
+/// one changed last on its path below the nearest moved node, a path
+/// maximum, which binary lifting finds; the nearest moved node is the
+/// deepest one whose subtree, a range of the nodes in depth-first order,
+/// holds the node, which a segment tree over that order finds.
+final class _DepthIndex {
+  _DepthIndex(this.depth, this.enter, this.leave, this.rank);
+
+  final Int32List depth, enter, leave;
+
+  /// Position in the order of change, then of ID.
+  final Int32List rank;
+
+  /// `up[k][i]`: the node 2^k above `i`, or -1; `best[k][i]`: the one
+  /// changed last of `i` and the 2^k - 1 above it.
+  final up = <Int32List>[];
+  final best = <Int32List>[];
+
+  /// Per segment of positions, the deepest moved node whose subtree holds
+  /// them all, or -1.
+  Int32List moved = Int32List(0);
+  int size = 1;
+
+  /// The moves of the depth fix in order, for an acyclic tree: each node's
+  /// parent (or -1), its depth if it has none (1 below a missing parent),
+  /// and its [rank] in the order of change.
+  static List<int> moves(Int32List parent, Int32List base, Int32List rank) {
+    final n = parent.length;
+    // depth-first order, from every node without a parent
+    final depth = Int32List.fromList(base), enter = Int32List(n), leave = Int32List(n);
+    final first = Int32List(n)..fillRange(0, n, -1), next = Int32List(n)..fillRange(0, n, -1);
+    for (var i = n - 1; i >= 0; i--) {
+      final p = parent[i];
+      if (p >= 0) {
+        next[i] = first[p];
+        first[p] = i;
+      }
+    }
+    var deepest = 0, pos = 0;
+    final stack = Int32List(n);
+    for (var r = 0; r < n; r++) {
+      if (parent[r] >= 0) continue;
+      deepest = max(deepest, depth[r]);
+      enter[r] = pos++;
+      var top = 0;
+      stack[top++] = r;
+      while (top > 0) {
+        final x = stack[top - 1];
+        final c = first[x];
+        if (c < 0) {
+          leave[x] = pos;
+          top--;
+          continue;
+        }
+        first[x] = next[c];
+        depth[c] = depth[x] + 1;
+        deepest = max(deepest, depth[c]);
+        enter[c] = pos++;
+        stack[top++] = c;
+      }
+    }
+    if (deepest <= maxDepth) return const [];
+    final t = _DepthIndex(depth, enter, leave, rank);
+    t.up.add(parent);
+    t.best.add(Int32List.fromList(List<int>.generate(n, (i) => i)));
+    for (var k = 1; 1 << k <= deepest; k++) {
+      final pu = t.up[k - 1], pb = t.best[k - 1];
+      final u = Int32List(n)..fillRange(0, n, -1), b = Int32List.fromList(pb);
+      for (var i = 0; i < n; i++) {
+        final mid = pu[i];
+        if (mid >= 0) {
+          u[i] = pu[mid];
+          b[i] = t._later(pb[i], pb[mid]);
+        }
+      }
+      t.up.add(u);
+      t.best.add(b);
+    }
+    while (t.size < n) {
+      t.size *= 2;
+    }
+    t.moved = Int32List(2 * t.size)..fillRange(0, 2 * t.size, -1);
+    final moves = <int>[];
+    for (var x = 0; x < n; x++) {
+      final d = depth[x];
+      // the path of x: x and the nodes above it at depth `top` or deeper
+      final c = t._nearestMoved(x);
+      var now = c >= 0 ? d - depth[c] + 1 : d;
+      var top = c >= 0 ? depth[c] + 1 : 2;
+      while (now > maxDepth) {
+        final y = t._pathBest(x, d + 1 - top);
+        moves.add(y);
+        t._markMoved(y);
+        now = d - depth[y] + 1;
+        top = depth[y] + 1;
+      }
+    }
+    return moves;
+  }
+
+  /// Of two nodes, the one changed last.
+  int _later(int x, int y) => rank[y] > rank[x] ? y : x;
+
+  /// The node changed last of [x] and the [count] - 1 nodes above it.
+  int _pathBest(int x, int count) {
+    var result = x;
+    for (var k = 0; count > 0; k++, count >>= 1) {
+      if (count & 1 == 1) {
+        result = _later(result, best[k][x]);
+        x = up[k][x];
+      }
+    }
+    return result;
+  }
+
+  void _markMoved(int y) {
+    for (var l = enter[y] + size, r = leave[y] + size; l < r; l >>= 1, r >>= 1) {
+      if (l & 1 == 1) _deeper(l++, y);
+      if (r & 1 == 1) _deeper(--r, y);
+    }
+  }
+
+  void _deeper(int slot, int y) {
+    final c = moved[slot];
+    if (c < 0 || depth[y] > depth[c]) moved[slot] = y;
+  }
+
+  /// The deepest moved node of [x] and those above it, or -1.
+  int _nearestMoved(int x) {
+    var result = -1;
+    for (var slot = enter[x] + size; slot > 0; slot >>= 1) {
+      final c = moved[slot];
+      if (c >= 0 && (result < 0 || depth[c] > depth[result])) result = c;
+    }
+    return result;
   }
 }

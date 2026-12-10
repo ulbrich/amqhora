@@ -1,0 +1,93 @@
+# Runs `make check` (everything CLAUDE.md asks for before a change is done) on Linux and macOS.
+# Toolchain versions come from the repository's pins: .tool-versions (Go, Flutter with its Dart),
+# rust-toolchain.toml (rustup reads it), spec/lean-toolchain (elan) and JDK 21 for Kotlin.
+name: check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read pinned versions
+        id: pins
+        shell: bash
+        run: |
+          echo "flutter=$(sed -n 's/^flutter \(.*\)-stable$/\1/p' .tool-versions)" >> "$GITHUB_OUTPUT"
+          echo "lean=$(cat spec/lean-toolchain)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: .tool-versions
+          cache-dependency-path: |
+            impl/go/go.sum
+            bench/go/go.sum
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ steps.pins.outputs.flutter }}
+          cache: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: Rust (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            impl/rust/target
+          key: rust-${{ matrix.os }}-${{ hashFiles('rust-toolchain.toml', 'impl/rust/Cargo.lock') }}
+
+      - name: Lean (elan)
+        shell: bash
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            spec/.lake
+          key: lean-${{ matrix.os }}-${{ steps.pins.outputs.lean }}-${{ hashFiles('spec/**/*.lean', 'spec/lakefile.toml', 'spec/lake-manifest.json') }}
+          restore-keys: lean-${{ matrix.os }}-${{ steps.pins.outputs.lean }}-
+
+      - name: libsodium and zlib (Dart tests)
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y libsodium-dev zlib1g-dev
+          else
+            brew install libsodium
+          fi
+
+      - name: make doctor
+        run: make doctor
+
+      - name: make check
+        run: make check

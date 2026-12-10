@@ -99,7 +99,7 @@ def testKeys : List (String × String) := [
    "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")]
 
 /-- The public key of test key `i`. -/
-def pk (i : Nat) : String := (testKeys[i]!).2
+def pk (i : Nat) : SigKey := .ed25519 (testKeys[i]!).2
 
 def seedOf (publicKey : String) : String :=
   ((testKeys.find? (·.2 == publicKey)).map (·.1)).getD ""
@@ -109,9 +109,9 @@ def signatureJson (g : Signature) : Json :=
     ("id", toJson (uuid g.id)),
     ("scope", toJson (if g.version.isSome then "version" else "container")),
     ("version", optId g.version),
-    ("scheme", toJson "ed25519"),
+    ("scheme", toJson (if g.cms.isSome then "cms" else "ed25519")),
     ("signer", optStr g.signer),
-    ("public_key", toJson g.publicKey),
+    ("public_key", if g.cms.isSome then Json.null else toJson g.publicKey),
     ("payload", toJson g.payload),
     ("created_at", toJson g.createdAt)]
 
@@ -153,6 +153,25 @@ def stateJson (s : State) : Json :=
 def secretJson (pre : String) : Secret → List (String × Json)
   | .password text => [("op", toJson (pre ++ "password")), ("password", toJson text)]
   | .raw key => [("op", toJson (pre ++ "key")), ("raw_key", toJson (hexBytes key))]
+
+/-- The fields of a signing step that depend on the scheme: an Ed25519 key
+pair, or the CMS SignedData the library stores, and, if the library builds
+it, what the external signer gives it (`build`). -/
+def keyJson' : SigKey → List (String × Json)
+  | .ed25519 publicKey => [("private_key", toJson (seedOf publicKey)), ("public_key", toJson publicKey)]
+  | .cms c =>
+    [("scheme", toJson "cms"), ("signature", toJson c.der)] ++
+    match c.build with
+    | none => []
+    | some b =>
+      let stamp : List (String × Json) := match b.timestampToken with
+        | none => []
+        | some t => [("timestamp_token", toJson t),
+            ("tsa_anchors", Json.arr (b.tsaAnchors.map fun (a : Cert) => toJson a.der).toArray),
+            ("tsa_time", toJson b.tsaTime)]
+      [("build", Json.mkObj ([
+        ("certificates", Json.arr (b.certificates.map toJson).toArray), ("algorithm", toJson b.algorithm),
+        ("signing_time", jsonTime b.signingTime), ("raw_signature", toJson b.rawSignature)] ++ stamp))]
 
 def opJson : Op → List (String × Json)
   | .createFolder id parent name now =>
@@ -211,15 +230,16 @@ def opJson : Op → List (String × Json)
   | .useAsContainerPreview node now =>
     [("op", toJson "use_as_container_preview"), ("id", toJson (uuid node)), ("now", toJson now)]
   | .removePreviews node => [("op", toJson "remove_previews"), ("id", toJson (uuid node))]
-  | .signVersion file version sid signer publicKey now =>
+  | .signVersion file version sid signer key now =>
     [("op", toJson "sign_version"), ("id", toJson (uuid file)), ("version_id", toJson (uuid version)),
-     ("new_signature_id", toJson (uuid sid)), ("private_key", toJson (seedOf publicKey)),
-     ("public_key", toJson publicKey), ("signer", optStr signer), ("now", toJson now)]
-  | .signContainer sid signer publicKey now =>
-    [("op", toJson "sign_container"), ("new_signature_id", toJson (uuid sid)),
-     ("private_key", toJson (seedOf publicKey)), ("public_key", toJson publicKey), ("signer", optStr signer),
-     ("now", toJson now)]
-  | .verify sid => [("op", toJson "verify"), ("id", toJson (uuid sid))]
+     ("new_signature_id", toJson (uuid sid))] ++ keyJson' key ++ [("signer", optStr signer), ("now", toJson now)]
+  | .signContainer sid signer key now =>
+    [("op", toJson "sign_container"), ("new_signature_id", toJson (uuid sid))] ++ keyJson' key ++
+    [("signer", optStr signer), ("now", toJson now)]
+  | .verify sid o =>
+    [("op", toJson "verify"), ("id", toJson (uuid sid))] ++
+    (if o == default then [] else
+      [("anchors", Json.arr (o.anchors.map (toJson ·.der)).toArray), ("time", toJson o.time)])
   | .addKey wid secret label dataKey keyId now =>
     secretJson "add_" secret ++
     [("id", toJson (uuid wid)), ("label", optStr label), ("data_key", toJson (hexBytes dataKey)),
@@ -239,6 +259,12 @@ def opJson : Op → List (String × Json)
     [("op", toJson "copy"), ("id", toJson (uuid id)), ("parent", toJson (uuid parent)),
      ("name", optStr name), ("new_ids", Json.arr (ids.map (toJson ∘ uuid)).toArray), ("now", toJson now)]
   | .sealNode id => [("op", toJson "seal"), ("id", toJson (uuid id))]
+  | .createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now =>
+    [("op", toJson "create_file_with_content"), ("id", toJson (uuid id)), ("parent", toJson (uuid parent)),
+     ("name", toJson name), ("new_version_id", toJson (uuid vid)), ("content", toJson content),
+     ("media_type", toJson mediaType), ("comment", optStr comment), ("created_by", optStr createdBy)] ++
+    (if nameSealed then [("sealed_name", toJson true)] else []) ++
+    (if sealed then [("sealed", toJson true)] else []) ++ [("now", toJson now)]
   | .rekey wid secret label dataKey keyId now =>
     [("op", toJson "rekey")] ++ (secretJson "" secret).filter (·.1 != "op") ++
     [("id", toJson (uuid wid)), ("label", optStr label), ("data_key", toJson (hexBytes dataKey)),
@@ -264,9 +290,12 @@ def Run.step (r : Run) (caseName : String) (op : Op) : Except String Run := do
       throw s!"invariant broken in case '{caseName}' after {repr op}"
     -- a query also gives its result
     let result := match op with
-      | .verify sid =>
+      | .verify sid o =>
         match s'.signatures.find? (·.id == sid) with
-        | some g => [("result", toJson (s'.verifyResult g))]
+        | some g =>
+          match s'.verifyStatus g o with
+          | .ok status => [("result", toJson status)]
+          | .error _ => []
         | none => []
       | _ => []
     return { r with steps := r.steps.push (Json.mkObj (stepJson r.state op ++ [("expect", toJson "ok")] ++ result)),
@@ -414,6 +443,10 @@ def longVersionChain : List (Time → Op) :=
   ((List.range 64).map fun k =>
     [w 1 (1001 + 2 * k) "sibling", .setHead 1 (1000 + 2 * k), w 1 (1002 + 2 * k) "deeper"]).flatten
 
+/-- Create a file with content, plain, with no comment and no author. -/
+def cw (id parent : Id) (name : String) (vid : Id) (content : String) (mediaType := txt) : Time → Op :=
+  .createFileWithContent id parent name false vid content mediaType none none false
+
 /-- Content scenarios and their chunk size. -/
 def contentScenarios : List (String × Nat × List (Time → Op)) := [
   ("write versions", defaultChunkSize, [
@@ -491,6 +524,37 @@ def contentScenarios : List (String × Nat × List (Time → Op)) := [
     .write 1 106 "x" txt (some (String.ofList (List.replicate 32768 'ä'))) none,
     .write 1 107 "x" txt (some (String.ofList (List.replicate 32769 'ä'))) none,
     .createFile 2 0 "next\u0085line", .createFile 3 0 "zero\u200Bwidth"]),
+  ("create a file with content", defaultChunkSize, [
+    cw 1 0 "a.txt" 101 "hello", w 1 102 "hello again", .createFolder 2 0 "F",
+    .createFileWithContent 3 2 "b.md" false 103 "# B" md (some "First") (some "Jane Doe") false,
+    cw 4 0 "empty" 104 "", cw 5 2 "same" 105 "hello", .setHead 1 101, w 1 106 "branch"]),
+  ("create a file with content in chunks", 4, [
+    cw 1 0 "a" 101 "abcd", cw 2 0 "b" 102 "abcdefghij", cw 3 0 "c" 103 "abcdefghij", cw 4 0 "d" 104 "äöü"]),
+  ("create with content: the create checks come first", defaultChunkSize, [
+    .createFolder 1 0 "F", .createFile 2 0 "a.txt", w 2 101 "x", .createFolder 3 0 "T", .softDelete 3,
+    .createFile 4 0 "gone", purgeAt 4,
+    -- each also breaks every check after its own
+    cw 1 0 "a.txt" 101 "x" "bad", cw 101 0 "a.txt" 101 "x" "bad", cw 4 0 "a.txt" 101 "x" "bad",
+    cw 5 0 "" 101 "x" "bad", cw 5 0 "a/b" 101 "x" "bad", cw 5 99 "a.txt" 101 "x" "bad",
+    cw 5 2 "a.txt" 101 "x" "bad", cw 5 3 "a.txt" 101 "x" "bad", cw 5 0 "a.txt" 101 "x" "bad",
+    cw 5 0 "a.txt" 4 "x" "bad", cw 5 0 "a.txt" 105 "x",
+    -- the create checks pass: the write checks, in their order
+    cw 5 0 "b.txt" 101 "x" "bad", cw 5 0 "b.txt" 5 "x" "bad", cw 5 0 "b.txt" 4 "x" "bad",
+    .createFileWithContent 5 0 "b.txt" false 105 "x" "bad" none (some tooLongAuthor) false,
+    .createFileWithContent 5 0 "b.txt" false 105 "x" txt none (some tooLongAuthor) false,
+    cw 5 3 "b.txt" 105 "x",
+    -- nothing was left behind: the same IDs and name work
+    cw 5 0 "b.txt" 105 "x", cw 5 0 "c.txt" 106 "x", cw 6 0 "c.txt" 5 "x"]),
+  ("create with content: inputs at their limits", defaultChunkSize, [
+    cw 1 0 (longName 127 ++ "a") 101 "x", cw 2 0 (longName 128) 102 "x",
+    cw 2 0 "m" 102 "x" ("text/" ++ chars 250 'x'), cw 3 0 "n" 103 "x" ("text/" ++ chars 251 'x'),
+    .createFileWithContent 3 0 "c" false 103 "x" txt (some (chars 65536 'c')) none false,
+    .createFileWithContent 4 0 "d" false 104 "x" txt (some (chars 65537 'c')) none false,
+    .createFileWithContent 4 0 "e" false 104 "x" txt none (some (chars 1024 'a')) false,
+    .createFileWithContent 5 0 "f" false 105 "x" txt none (some tooLongAuthor) false,
+    .createFileWithContent 5 0 "g" false 105 "x" txt (some "") (some "") false]),
+  ("create with content is nested at most 255 levels deep", defaultChunkSize, deepChain ++ [
+    cw 1000 255 "f" 1001 "x" "bad", cw 1000 254 "f" 1001 "too deep?", cw 1002 255 "f" 1003 "x"]),
   ("version strings are limited to 255 bytes", defaultChunkSize, longVersionChain ++ [
     .revert 1 1000 2000 none none, .setWritable 1 false, w 1 2001 "x",
     .setWritable 1 true, .setHead 1 1000, w 1 2002 "short again"])
@@ -600,7 +664,9 @@ def randomContentOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
     else if kind < 800 then .setHead file version
     else if kind < 900 then .revert file version vid comment createdBy
     else if kind < 950 then .setWritable file (kind % 2 == 0)
-    else .createFile (maxId + 1) rootId (pick validNames x)
+    else if kind < 975 then .createFile (maxId + 1) rootId (pick validNames x)
+    else .createFileWithContent (maxId + 1) rootId (pick validNames x) false
+      (if vid == maxId + 1 then maxId + 2 else vid) content mediaType comment createdBy false
   return (op, x)
 
 /-- A random case: `steps` steps, each chosen from the state the previous ones left. -/
@@ -624,7 +690,7 @@ def treeCodes : List String :=
 
 def contentCodes : List String :=
   [.notFound, .idTaken, .hardDeleted, .notAFile, .inTrash, .notWritable, .invalidMediaType,
-   .invalidText, .versionTooLong].map Error.code
+   .invalidText, .versionTooLong, .invalidName, .notAFolder, .nameTaken, .nestedTooDeep].map Error.code
 
 /-! ### The version trash, pruning, emptying the trash -/
 
@@ -817,7 +883,7 @@ def previewCodes : List String := [.notFound, .isRoot, .invalidPreview].map Erro
 
 /-! ### Signatures -/
 
-def verifyAt (sid : Id) : Time → Op := fun _ => .verify sid
+def verifyAt (sid : Id) : Time → Op := fun _ => .verify sid {}
 
 /-- Text with every kind of character RFC 8785 treats differently. -/
 def awkward : String := "say \"hi\" \\ back\x08\t\n\x0C\r \x01\x1F\x7F / é ✓ 😀"
@@ -881,7 +947,7 @@ def randomSignatureOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
   let (r, x1) := roll x; x := x1
   let signer := if r < 50 then some tooLongAuthor else if r < 500 then none else some "Jane"
   let (_, x1) := roll x; x := x1
-  let key := pick (testKeys.map (·.2)) x
+  let key := pick (testKeys.map (SigKey.ed25519 ·.2)) x
   let (r, x1) := roll x; x := x1
   let toVerify := if r < 100 || s.signatures.isEmpty then maxId + 11 else pick (s.signatures.map (·.id)) x
   let op : Time → Op :=
@@ -968,6 +1034,27 @@ def encryptionScenarios : List (String × List (Time → Op)) := [
     .signVersion 3 103 201 none (pk 0), sealAt 0, .createFile 4 1 "c", w 4 104 "y", sealAt 4,
     .softDelete 4, .createFile 5 0 "d", w 5 105 "z", .signVersion 5 105 202 none (pk 0), sealAt 1,
     w 2 106 "plain again", .setPreview 2 (png 3) 128, sealAt 2]),
+  ("create with content, sealed", [
+    .createFileWithContent 1 0 "a" true 101 "x" txt none none false,
+    .createFileWithContent 1 0 "a" false 101 "x" txt none none true,
+    .createFileWithContent 1 0 "a" false 101 "x" txt none none false, pw 10 "pw",
+    .createFileWithContent 2 0 "s" true 102 "secret" txt (some "c") (some "a") true,
+    .createFileWithContent 3 0 "n" true 103 "plain" txt none none false,
+    .createFolder 4 0 "P", .createFileWithContent 5 4 "c" false 105 "secret" md (some "c") none true,
+    .createFileWithContent 6 4 "d" false 106 "secret" txt none none false, lockAt,
+    -- the create checks first: the sealed name needs the key, before the name is compared
+    .createFileWithContent 7 0 "s" true 107 "x" "bad" none none false,
+    .createFileWithContent 7 4 "c" true 107 "x" "bad" none none true,
+    -- a plain name among sealed ones needs the key
+    .createFileWithContent 7 0 "z" false 107 "x" txt none none false,
+    -- among plain names: the name is taken before the content needs the key
+    .createFileWithContent 7 4 "c" false 107 "x" txt none none true,
+    -- the write checks: the arguments before the key
+    .createFileWithContent 7 4 "e" false 107 "x" "bad" none none true,
+    .createFileWithContent 7 4 "e" false 107 "x" txt none (some tooLongAuthor) true,
+    .createFileWithContent 7 4 "e" false 107 "x" txt none none true,
+    .createFileWithContent 7 4 "e" false 107 "plain" txt none none false, unlockPw "pw",
+    .createFileWithContent 8 4 "f" true 108 "secret" txt none (some "b") true]),
   ("a new data key", [
     rekeyPw 20 "new", pw 10 "pw", raw 11 (rawKey 0), sealedFile 1 0 "s", ws 1 101 "secret" (some "c"),
     .createFile 2 0 "p", w 2 102 "plain", .signVersion 2 102 201 none (pk 0), lockAt, rekeyPw 20 "new",
@@ -1029,7 +1116,9 @@ def randomEncryptionOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
     else if kind < 660 then lockAt
     else if kind < 700 then removeKeyAt toRemove
     else if kind < 780 then .createSealed .folder newId parent name
-    else if kind < 860 then .createSealed .file newId parent name
+    else if kind < 820 then .createSealed .file newId parent name
+    else if kind < 860 then .createFileWithContent newId parent name (r % 2 == 0) (newId + 1) content txt note note
+      (kind % 2 == 0)
     else if kind < 940 then .writeSealed file newId content txt note note
     else if kind < 990 then sealAt (pick (s.nodes.map (·.id)) x)
     else rekeyPw newId (if r < 500 then "pw" else "other")
@@ -1388,13 +1477,14 @@ def Op.mapIds (f : Id → Id) : Op → Op
   | .removePreviews n => .removePreviews (f n)
   | .signVersion fl v sid g k t => .signVersion (f fl) (f v) (f sid) g k t
   | .signContainer sid g k t => .signContainer (f sid) g k t
-  | .verify sid => .verify (f sid)
+  | .verify sid o => .verify (f sid) o
   | .addKey wid sec l d k t => .addKey (f wid) sec l d k t
   | .removeKey wid => .removeKey (f wid)
   | .createSealed k id p n t => .createSealed k (f id) (f p) n t
   | .writeSealed fl v c m a b t => .writeSealed (f fl) (f v) c m a b t
   | .copy id p n ids t => .copy (f id) (f p) n (ids.map f) t
   | .sealNode id => .sealNode (f id)
+  | .createFileWithContent id p n ns v c m a b sd t => .createFileWithContent (f id) (f p) n ns (f v) c m a b sd t
   | .rekey wid sec l d k t => .rekey (f wid) sec l d k t
   | op => op
 
@@ -1800,7 +1890,7 @@ payload); and a damaged root (`CORRUPT`, in its place in the check order). -/
 def mergeSelfCheck : Except String Unit := do
   let wrap (label : Option String) : KeyWrap := { id := 90, secret := .password "pw", label, createdAt := 0 }
   let sig (payload : String) (signer : Option String) : Signature :=
-    { id := 201, version := none, signer, publicKey := pk 0, payload, createdAt := 5 }
+    { id := 201, version := none, signer, publicKey := (testKeys[0]!).2, payload, createdAt := 5 }
   let base : State := { State.empty created with dataKey := testDataKey, keyId := testKeyId, unlocked := true }
   let cases : List (String × State × State × (State → Bool)) := [
     ("key labels", { base with keys := [wrap (some "a")] }, { base with keys := [wrap (some "b")] },
@@ -1843,6 +1933,159 @@ def mergeCodes : List String :=
   [Error.otherContainer, .wrongKey, .locked].map Error.code ++
     ["branch", "renamed", "cycle", "too_deep", "orphaned", "renumbered", "too_long", "restored", "unsigned"].map
       (s!"conflict {·}")
+
+/-! ### CMS signatures
+
+The fixtures in `fixtures/cms` (made once by `scripts/cms-fixtures/main.go`)
+hold a test PKI and SignedData structures; `manifest.json` gives the facts
+about each that the model needs (`Cert`, `Cms`). -/
+
+structure CmsFixtures where
+  payloads : List (String × String)
+  certs : List (String × Cert)
+  sigs : List (String × Cms)
+
+def CmsFixtures.cert (fx : CmsFixtures) (name : String) : Cert :=
+  ((fx.certs.find? (·.1 == name)).map (·.2)).getD default
+
+def CmsFixtures.sig (fx : CmsFixtures) (name : String) : Cms :=
+  ((fx.sigs.find? (·.1 == name)).map (·.2)).getD default
+
+def CmsFixtures.payload (fx : CmsFixtures) (key : String) : String :=
+  ((fx.payloads.find? (·.1 == key)).map (·.2)).getD ""
+
+def readHex (path : String) : IO String := do
+  return hexBytes (← IO.FS.readBinFile path).toList
+
+def field {α} [Lean.FromJson α] (j : Json) (key : String) : IO α :=
+  IO.ofExcept (j.getObjValAs? α key |>.mapError (s!"manifest.json, {key}: " ++ ·))
+
+def loadCmsFixtures (dir : String) : IO CmsFixtures := do
+  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile (dir ++ "/manifest.json")))
+  let payloadsJson : Json ← field j "payloads"
+  let payloads ← ["version", "tampered", "container"].mapM fun k => do
+    return (k, ← field (α := String) payloadsJson k)
+  let mut certs : List (String × Cert) := []
+  for c in (← field (α := Array Json) j "certs") do
+    let name : String ← field c "name"
+    certs := certs ++ [(name, {
+      der := ← readHex s!"{dir}/certs/{name}.der",
+      subject := ← field c "subject", issuer := ← field c "issuer",
+      key := ← field c "key", signedBy := ← field c "signed_by",
+      ca := ← field c "ca", pathLen := ← field c "path_len",
+      certSign := ← field c "cert_sign", docSign := ← field c "doc_sign",
+      timeStamping := ← field c "time_stamping", unknownCritical := ← field c "unknown_critical",
+      notBefore := ← field c "not_before", notAfter := ← field c "not_after" })]
+  let fx0 : CmsFixtures := { payloads, certs, sigs := [] }
+  let certsOf (names : List String) := names.map fx0.cert
+  let mut sigs : List (String × Cms) := []
+  for g in (← field (α := Array Json) j "signatures") do
+    let name : String ← field g "name"
+    let attests : String ← field g "attests"
+    let timestamp ← match g.getObjValD "timestamp" with
+      | .null => pure none
+      | t => do
+        pure (some ({ ok := ← field t "ok", certs := certsOf (← field t "certs"),
+                      signer := fx0.cert (← field t "signer"), genTime := ← field t "gen_time",
+                      decodes := ← field t "decodes", inProfile := ← field t "in_profile" } : Timestamp))
+    let build ← match g.getObjValD "build" with
+      | .null => pure none
+      | b => do
+        let names : List String ← field b "certificates"
+        pure (some ({ certificates := (certsOf names).map (·.der), algorithm := ← field b "algorithm",
+                      signingTime := ← field b "signing_time", rawSignature := ← field b "raw_signature",
+                      timestampToken := ← field b "timestamp_token" } : CmsBuild))
+    sigs := sigs ++ [(name, {
+      der := ← readHex s!"{dir}/signatures/{name}.der", size := ← field g "size",
+      decodes := ← field g "decodes", inProfile := ← field g "in_profile",
+      certs := certsOf (← field g "certs"), signer := fx0.cert (← field g "signer"),
+      attests := if attests.isEmpty then "" else fx0.payload attests,
+      sigOk := ← field g "sig_ok", timestamp, build })]
+  return { fx0 with sigs }
+
+/-- The cases sign version 101 of file 1, "hello", written at 1700000002000,
+and the container at 1700000003000: the payloads the fixtures sign. -/
+def cmsBase : List (Time → Op) := [.createFile 1 0 "a.txt", w 1 101 "hello"]
+
+/-- The fixtures sign the payloads the model gives. -/
+def cmsPayloadsOk (fx : CmsFixtures) : Except String Unit := do
+  let mut st := State.empty created
+  let mut now := created
+  for op in cmsBase do
+    now := now + 1000
+    st ← (op now).apply st |>.mapError (·.code)
+  let some v := st.findVersion? 101 | throw "no version 101"
+  unless st.versionPayload v == fx.payload "version" do
+    throw s!"the fixtures sign another version payload than {st.versionPayload v}"
+  unless st.containerPayload (now + 1000) == fx.payload "container" do
+    throw s!"the fixtures sign another container payload than {st.containerPayload (now + 1000)}"
+
+/-- 2026-01-01, when the fixtures' signer certificates are valid (2023 to
+2030) and the one that expired is not (2023 to 2025). -/
+def cmsTime : Time := 1767225600000
+
+def cmsScenarios (fx : CmsFixtures) : List (String × List (Time → Op)) :=
+  let root := fx.cert "root"
+  let tsaRoot := fx.cert "tsa-root"
+  let other := fx.cert "other-root"
+  let anchors := [root, tsaRoot]
+  let sign (sid : Id) (name : String) (signer : Option String := none) : Time → Op :=
+    .signVersion 1 101 sid signer (.cms (fx.sig name))
+  let check (sid : Id) (as : List Cert := anchors) (t := cmsTime) : Time → Op :=
+    fun _ => .verify sid { anchors := as, time := t }
+  let leaf := fx.cert "signer-p256"
+  -- sign with a timestamper; the sign options name `as` at `t`
+  let stamped (sid : Id) (name : String) (as : List Cert := []) (t : Time := 0) : Time → Op :=
+    let c := fx.sig name
+    .signVersion 1 101 sid none (.cms { c with build := c.build.map ({ · with tsaAnchors := as, tsaTime := t }) })
+  let eachValid (names : List String) : List (Time → Op) :=
+    (names.zip (List.range names.length)).flatMap fun (n, i) => [sign (201 + i) n, check (201 + i)]
+  [
+  ("CMS signatures built by the library", cmsBase ++ [
+    sign 201 "p256" (some "Jane"), check 201, sign 202 "p384", check 202, sign 203 "rsa-pss", check 203,
+    sign 204 "rsa-pkcs1", check 204, .signVersion 1 101 205 none (pk 0), check 205, verifyAt 205]),
+  ("CMS: trust anchors and the time are the caller's", cmsBase ++ [
+    sign 201 "p256", verifyAt 201, check 201 [], check 201 [other], check 201 [other, root], check 201 [root],
+    check 201 [fx.cert "intermediate"], check 201 [leaf], check 201 [leaf, root],
+    check 201 anchors (leaf.notBefore - 1), check 201 anchors leaf.notBefore,
+    check 201 anchors leaf.notAfter, check 201 anchors (leaf.notAfter + 1)]),
+  ("a CMS signature of the container", cmsBase ++ [
+    .signContainer 201 (some "Jane") (.cms (fx.sig "container")), check 201, w 1 102 "more", check 201]),
+  ("CMS signatures that do not verify", cmsBase ++
+    eachValid ["bad-signature", "tampered-payload", "digest-mismatch", "wrong-signing-certificate"]),
+  ("CMS certificates: validity, key usage, path length", cmsBase ++
+    eachValid ["expired", "not-yet-valid", "key-usage", "chain-6", "chain-7", "path-len", "critical-extension"] ++
+    [check 201 anchors (fx.cert "signer-expired").notAfter]),
+  ("CMS timestamps", cmsBase ++
+    eachValid ["timestamped", "timestamped-late", "timestamp-wrong-imprint"] ++
+    [check 201 [root], check 201 [tsaRoot], check 201 [tsaRoot, root],
+     check 201 anchors (fx.cert "tsa").notAfter, check 201 anchors ((fx.cert "tsa").notAfter + 1)]),
+  ("CMS limits and profile", cmsBase ++
+    eachValid ["size-65536", "size-65537", "certs-8", "certs-9", "truncated", "sha1", "two-signers",
+      "no-signed-attributes", "no-signing-certificate", "unparsable-certificate"]),
+  ("CMS signing with a timestamp (CAdES-T)", cmsBase ++ [
+    stamped 201 "timestamp-built", check 201, check 201 [root], check 201 [tsaRoot],
+    stamped 202 "timestamp-built" [tsaRoot] cmsTime, check 202,
+    stamped 203 "timestamp-built" [root] cmsTime, stamped 203 "timestamp-built" [tsaRoot, root] cmsTime,
+    stamped 204 "timestamp-built" [tsaRoot] ((fx.cert "tsa").notAfter + 1),
+    stamped 204 "timestamp-built" [tsaRoot] (fx.cert "tsa").notAfter,
+    stamped 205 "timestamp-built-wrong-imprint", stamped 205 "timestamp-built-certs-9",
+    stamped 205 "timestamp-built-truncated", stamped 201 "timestamp-built-truncated",
+    .signVersion 9 101 205 none (.cms (fx.sig "timestamp-built-truncated")),
+    .signVersion 1 101 205 (some tooLongAuthor) (.cms (fx.sig "timestamp-built-wrong-imprint")), check 999]),
+  ("the first failing check wins for CMS", cmsBase ++ [
+    sign 1 "p256", sign 201 "p256" (some tooLongAuthor), .signVersion 9 101 201 none (.cms (fx.sig "p256")),
+    .signVersion 1 999 201 none (.cms (fx.sig "p256")), .signVersion 0 101 201 none (.cms (fx.sig "p256")),
+    sign 201 "truncated", sign 201 "p256", check 999,
+    .createFile 2 0 "b.txt", pw 11 "pw", ws 2 102 "secret" (some "note"),
+    .signVersion 2 102 202 none (.cms (fx.sig "truncated")), .signVersion 2 102 203 none (.cms (fx.sig "sha1")),
+    lockAt, .signVersion 2 102 204 none (.cms (fx.sig "p256")), check 202, check 203, check 201,
+    unlockPw "pw", check 202, check 203])
+  ]
+
+def cmsCodes : List String :=
+  [Error.notFound, .idTaken, .invalidText, .notAFile, .locked, .corrupt, .unsupportedVersion,
+    .invalidTimestamp].map Error.code
 
 def main (args : List String) : IO UInt32 := do
   let dir := args.headD "../conformance"
@@ -1904,6 +2147,12 @@ def main (args : List String) : IO UInt32 := do
     (List.range 100).map fun i =>
       (runRandomMergeCase s!"random {i + 1}" (7000 + i) (if i % 2 == 0 then 4 else defaultChunkSize), 50)
   unless ← generate dir "merge" mergeCodes merges do return 1
+  let fx ← loadCmsFixtures "fixtures/cms"
+  if let .error msg := cmsPayloadsOk fx then
+    IO.eprintln msg
+    return 1
+  let cms := (cmsScenarios fx).map fun (name, ops) => (runCase name ops, ops.length)
+  unless ← generate dir "cms" cmsCodes cms do return 1
   unless ← ExchangeVectors.generate dir stateJson opJson do return 1
   writeCrypto dir
   return 0

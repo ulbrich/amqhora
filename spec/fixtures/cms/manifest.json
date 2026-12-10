@@ -1,0 +1,1042 @@
+{
+  "certs": [
+    {
+      "name": "root",
+      "subject": "Amqhora Test root",
+      "issuer": "Amqhora Test root",
+      "key": 1,
+      "signed_by": 1,
+      "ca": true,
+      "path_len": null,
+      "cert_sign": true,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    },
+    {
+      "name": "intermediate",
+      "subject": "Amqhora Test intermediate",
+      "issuer": "Amqhora Test root",
+      "key": 2,
+      "signed_by": 1,
+      "ca": true,
+      "path_len": null,
+      "cert_sign": true,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    },
+    {
+      "name": "signer-p256",
+      "subject": "Amqhora Test signer-p256",
+      "issuer": "Amqhora Test intermediate",
+      "key": 3,
+      "signed_by": 2,
+      "ca": false,
+      "path_len": null,
+      "cert_sign": false,
+      "doc_sign": true,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1672531200000,
+      "not_after": 1893456000000
+    },
+    {
+      "name": "signer-p384",
+      "subject": "Amqhora Test signer-p384",
+      "issuer": "Amqhora Test intermediate",
+      "key": 4,
+      "signed_by": 2,
+      "ca": false,
+      "path_len": null,
+      "cert_sign": false,
+      "doc_sign": true,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1672531200000,
+      "not_after": 1893456000000
+    },
+    {
+      "name": "signer-rsa",
+      "subject": "Amqhora Test signer-rsa",
+      "issuer": "Amqhora Test intermediate",
+      "key": 5,
+      "signed_by": 2,
+      "ca": false,
+      "path_len": null,
+      "cert_sign": false,
+      "doc_sign": true,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1672531200000,
+      "not_after": 1893456000000
+    },
+    {
+      "name": "signer-expired",
+      "subject": "Amqhora Test signer-expired",
+      "issuer": "Amqhora Test intermediate",
+      "key": 6,
+      "signed_by": 2,
+      "ca": false,
+      "path_len": null,
+      "cert_sign": false,
+      "doc_sign": true,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1672531200000,
+      "not_after": 1735689600000
+    },
+    {
+      "name": "signer-not-yet-valid",
+      "subject": "Amqhora Test signer-not-yet-valid",
+      "issuer": "Amqhora Test intermediate",
+      "key": 7,
+      "signed_by": 2,
+      "ca": false,
+      "path_len": null,
+      "cert_sign": false,
+      "doc_sign": true,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1798761600000,
+      "not_after": 1893456000000
+    },
+    {
+      "name": "signer-key-agreement",
+      "subject": "Amqhora Test signer-key-agreement",
+      "issuer": "Amqhora Test intermediate",
+      "key": 8,
+      "signed_by": 2,
+      "ca": false,
+      "path_len": null,
+      "cert_sign": false,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1672531200000,
+      "not_after": 1893456000000
+    },
+    {
+      "name": "signer-critical-extension",
+      "subject": "Amqhora Test signer-critical-extension",
+      "issuer": "Amqhora Test intermediate",
+      "key": 9,
+      "signed_by": 2,
+      "ca": false,
+      "path_len": null,
+      "cert_sign": false,
+      "doc_sign": true,
+      "time_stamping": false,
+      "unknown_critical": true,
+      "not_before": 1672531200000,
+      "not_after": 1893456000000
+    },
+    {
+      "name": "long-1",
+      "subject": "Amqhora Test long-1",
+      "issuer": "Amqhora Test root",
+      "key": 10,
+      "signed_by": 1,
+      "ca": true,
+      "path_len": null,
+      "cert_sign": true,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    },
+    {
+      "name": "long-2",
+      "subject": "Amqhora Test long-2",
+      "issuer": "Amqhora Test long-1",
+      "key": 11,
+      "signed_by": 10,
+      "ca": true,
+      "path_len": null,
+      "cert_sign": true,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    },
+    {
+      "name": "long-3",
+      "subject": "Amqhora Test long-3",
+      "issuer": "Amqhora Test long-2",
+      "key": 12,
+      "signed_by": 11,
+      "ca": true,
+      "path_len": null,
+      "cert_sign": true,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    },
+    {
+      "name": "long-4",
+      "subject": "Amqhora Test long-4",
+      "issuer": "Amqhora Test long-3",
+      "key": 13,
+      "signed_by": 12,
+      "ca": true,
+      "path_len": null,
+      "cert_sign": true,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    },
+    {
+      "name": "long-5",
+      "subject": "Amqhora Test long-5",
+      "issuer": "Amqhora Test long-4",
+      "key": 14,
+      "signed_by": 13,
+      "ca": true,
+      "path_len": null,
+      "cert_sign": true,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    },
+    {
+      "name": "signer-chain-6",
+      "subject": "Amqhora Test signer-chain-6",
+      "issuer": "Amqhora Test long-4",
+      "key": 15,
+      "signed_by": 13,
+      "ca": false,
+      "path_len": null,
+      "cert_sign": false,
+      "doc_sign": true,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1672531200000,
+      "not_after": 1893456000000
+    },
+    {
+      "name": "signer-chain-7",
+      "subject": "Amqhora Test signer-chain-7",
+      "issuer": "Amqhora Test long-5",
+      "key": 16,
+      "signed_by": 14,
+      "ca": false,
+      "path_len": null,
+      "cert_sign": false,
+      "doc_sign": true,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1672531200000,
+      "not_after": 1893456000000
+    },
+    {
+      "name": "path-len-0",
+      "subject": "Amqhora Test path-len-0",
+      "issuer": "Amqhora Test root",
+      "key": 17,
+      "signed_by": 1,
+      "ca": true,
+      "path_len": 0,
+      "cert_sign": true,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    },
+    {
+      "name": "below-path-len-0",
+      "subject": "Amqhora Test below-path-len-0",
+      "issuer": "Amqhora Test path-len-0",
+      "key": 18,
+      "signed_by": 17,
+      "ca": true,
+      "path_len": null,
+      "cert_sign": true,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    },
+    {
+      "name": "signer-path-len",
+      "subject": "Amqhora Test signer-path-len",
+      "issuer": "Amqhora Test below-path-len-0",
+      "key": 19,
+      "signed_by": 18,
+      "ca": false,
+      "path_len": null,
+      "cert_sign": false,
+      "doc_sign": true,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1672531200000,
+      "not_after": 1893456000000
+    },
+    {
+      "name": "tsa-root",
+      "subject": "Amqhora Test tsa-root",
+      "issuer": "Amqhora Test tsa-root",
+      "key": 20,
+      "signed_by": 20,
+      "ca": true,
+      "path_len": null,
+      "cert_sign": true,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    },
+    {
+      "name": "tsa",
+      "subject": "Amqhora Test tsa",
+      "issuer": "Amqhora Test tsa-root",
+      "key": 21,
+      "signed_by": 20,
+      "ca": false,
+      "path_len": null,
+      "cert_sign": false,
+      "doc_sign": true,
+      "time_stamping": true,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    },
+    {
+      "name": "other-root",
+      "subject": "Amqhora Test other-root",
+      "issuer": "Amqhora Test other-root",
+      "key": 22,
+      "signed_by": 22,
+      "ca": true,
+      "path_len": null,
+      "cert_sign": true,
+      "doc_sign": false,
+      "time_stamping": false,
+      "unknown_critical": false,
+      "not_before": 1577836800000,
+      "not_after": 2208988800000
+    }
+  ],
+  "generated_by": "scripts/cms-fixtures/main.go",
+  "payloads": {
+    "container": "{\"container_id\":\"ffffffff-ffff-ffff-ffff-ffffffffffff\",\"files\":[{\"blob_hash\":\"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\",\"node_id\":\"00000000-0000-0000-0000-000000000001\",\"version_id\":\"00000000-0000-0000-0000-000000000065\"}],\"scope\":\"container\",\"signed_at\":1700000003000}",
+    "tampered": "{\"blob_hash\":\"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\",\"created_at\":1700000002000,\"media_type\":\"text/plain\",\"node_id\":\"00000000-0000-0000-0000-000000000001\",\"scope\":\"version\",\"size\":6,\"version_id\":\"00000000-0000-0000-0000-000000000065\"}",
+    "version": "{\"blob_hash\":\"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824\",\"created_at\":1700000002000,\"media_type\":\"text/plain\",\"node_id\":\"00000000-0000-0000-0000-000000000001\",\"scope\":\"version\",\"size\":5,\"version_id\":\"00000000-0000-0000-0000-000000000065\"}"
+  },
+  "signatures": [
+    {
+      "name": "p256",
+      "what": "ECDSA P-256 with SHA-256, built by the library",
+      "size": 1114,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": {
+        "certificates": [
+          "signer-p256",
+          "intermediate"
+        ],
+        "algorithm": "ecdsa-sha256",
+        "signing_time": null,
+        "raw_signature": "3045022100842a8bf658e88d75cf766ccfff16a1261204ba8f208d9c17e049a88826ba71a20220257abeaf7acac8ff269263e7dc822b6f7b9d8470b711ee43c9a37a32fd0b0c4e",
+        "timestamp_token": null
+      }
+    },
+    {
+      "name": "p384",
+      "what": "ECDSA P-384 with SHA-384, built by the library",
+      "size": 1190,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p384",
+        "intermediate"
+      ],
+      "signer": "signer-p384",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": {
+        "certificates": [
+          "signer-p384",
+          "intermediate"
+        ],
+        "algorithm": "ecdsa-sha384",
+        "signing_time": null,
+        "raw_signature": "3064023031b943617ab9d0ce5a01c721b1f1939209ac4e5dec4c6dd514a9936773b7b340fa215c3123eccc975b1bb5c62c01940b02301739a84214b06cc1ccd36c77c8ed15ecdb828013b95ea8fbcd937083f8e807e12f536eff833563be0bec154ffa46e301",
+        "timestamp_token": null
+      }
+    },
+    {
+      "name": "rsa-pss",
+      "what": "RSA-PSS with SHA-256, built by the library",
+      "size": 1559,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "intermediate",
+        "signer-rsa"
+      ],
+      "signer": "signer-rsa",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": {
+        "certificates": [
+          "signer-rsa",
+          "intermediate"
+        ],
+        "algorithm": "rsa-pss-sha256",
+        "signing_time": null,
+        "raw_signature": "d6bd778e0e1ea29066cfcd0bde6685b2b161d989fffa3f6f6274328ab7a0d0dfd392f589b723d7dca6e0b62a36abeee0bb1ef53f19162dba2de6020b982c2bda685f0d8f566618b8a06a32be2d95a35d921c869bdff9b717e651d571e56e3e61a7b1e2c293cc5601e923f343a4fb9013dfbc92e8c75ef27de72d56de02524684dfce9c92992ba5fb4b1f99aa82fe2c4fbc6f1b0cdaf496c49f29b323603f4399154d30d0c9f7428dc2c5a3071b8f4a8c06aff55c54c9a461f169143dae4d2daaa591e130a07fc8e9659c8be65f35728be82756f87f8820ae12c30ff9c1bee5c30a6a3134ee334d022020722fdd1ada19bc6167533966065befe696b3941a5f34",
+        "timestamp_token": null
+      }
+    },
+    {
+      "name": "rsa-pkcs1",
+      "what": "RSA PKCS #1 v1.5 with SHA-256, built by the library",
+      "size": 1507,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "intermediate",
+        "signer-rsa"
+      ],
+      "signer": "signer-rsa",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": {
+        "certificates": [
+          "signer-rsa",
+          "intermediate"
+        ],
+        "algorithm": "rsa-pkcs1-sha256",
+        "signing_time": null,
+        "raw_signature": "9d40b8e2f898be9083ea4bb61dd4fbb88c978c9fa6b7bd5a1e7dacaa7b741426d9119a77fb2d035e6209ad6774b655e2081fcd4870e9cbce1709b4a7aa06147ac3bacf7fea50986d2b856422de4918c0ce4a32a046ef8f1e443a861a4adac2f6acf419c0f55199c4d568b8522d306a4ef72c910a0c7053429ed313a15d133f7358272c9508e57e1e3e1b9210dd4e9cac1ab61deb31505025cd397feb040d12ed99419b64317cfc63a687d0c5aafdb4763d55924a0c509dff4a9ee508c2a886526b2aeb911be74722544b86711005ed135965ebcd3e17987b80f6c17e5e4917b78ba70326db929b3f644c88d8be15f75efa4a9b92b34934b2c7f609ccac04d465",
+        "timestamp_token": null
+      }
+    },
+    {
+      "name": "container",
+      "what": "The container, with a signing time, built by the library",
+      "size": 1143,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "container",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": {
+        "certificates": [
+          "signer-p256",
+          "intermediate"
+        ],
+        "algorithm": "ecdsa-sha256",
+        "signing_time": 1700000003000,
+        "raw_signature": "304402203df48a7c583cc550a26ad20b8342fb0cead1ede7ae3a239148e4e734149359e0022071921c5e5ca57973d53923a0df2d468be5706a09adb928058d2aa0e8a516868a",
+        "timestamp_token": null
+      }
+    },
+    {
+      "name": "bad-signature",
+      "what": "One bit of the signature value flipped",
+      "size": 1115,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": false,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "tampered-payload",
+      "what": "A correct signature of another payload (size 6)",
+      "size": 1114,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "tampered",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "digest-mismatch",
+      "what": "message-digest holds 32 zero bytes, the signature over the attributes is correct",
+      "size": 1114,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "wrong-signing-certificate",
+      "what": "signing-certificate-v2 names the intermediate",
+      "size": 1114,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": false,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "expired",
+      "what": "The signer's certificate expired on 2025-01-01",
+      "size": 1118,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-expired",
+        "intermediate"
+      ],
+      "signer": "signer-expired",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "not-yet-valid",
+      "what": "The signer's certificate is valid from 2027-01-01",
+      "size": 1124,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-not-yet-valid",
+        "intermediate"
+      ],
+      "signer": "signer-not-yet-valid",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "key-usage",
+      "what": "The signer's certificate allows key agreement only",
+      "size": 1123,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-key-agreement",
+        "intermediate"
+      ],
+      "signer": "signer-key-agreement",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "chain-6",
+      "what": "A path of 6 certificates: signer, 4 intermediates, root",
+      "size": 2306,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-chain-6",
+        "long-1",
+        "long-2",
+        "long-4",
+        "long-3"
+      ],
+      "signer": "signer-chain-6",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "chain-7",
+      "what": "A path of 7 certificates: signer, 5 intermediates, root",
+      "size": 2708,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-chain-7",
+        "long-1",
+        "long-2",
+        "long-4",
+        "long-5",
+        "long-3"
+      ],
+      "signer": "signer-chain-7",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "path-len",
+      "what": "An intermediate below one with pathLenConstraint 0",
+      "size": 1546,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-path-len",
+        "path-len-0",
+        "below-path-len-0"
+      ],
+      "signer": "signer-path-len",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "timestamped",
+      "what": "The expired signer, timestamped on 2024-06-01",
+      "size": 1943,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-expired",
+        "intermediate"
+      ],
+      "signer": "signer-expired",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": {
+        "decodes": true,
+        "in_profile": true,
+        "ok": true,
+        "certs": [
+          "tsa"
+        ],
+        "signer": "tsa",
+        "gen_time": 1717200000000
+      },
+      "build": null
+    },
+    {
+      "name": "timestamped-late",
+      "what": "The expired signer, timestamped on 2025-06-01",
+      "size": 1943,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-expired",
+        "intermediate"
+      ],
+      "signer": "signer-expired",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": {
+        "decodes": true,
+        "in_profile": true,
+        "ok": true,
+        "certs": [
+          "tsa"
+        ],
+        "signer": "tsa",
+        "gen_time": 1748736000000
+      },
+      "build": null
+    },
+    {
+      "name": "timestamp-wrong-imprint",
+      "what": "A timestamp token over other bytes",
+      "size": 1945,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-expired",
+        "intermediate"
+      ],
+      "signer": "signer-expired",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": {
+        "decodes": true,
+        "in_profile": true,
+        "ok": false,
+        "certs": [
+          "tsa"
+        ],
+        "signer": "tsa",
+        "gen_time": 1717200000000
+      },
+      "build": null
+    },
+    {
+      "name": "certs-8",
+      "what": "8 certificates, the most allowed",
+      "size": 3496,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "tsa",
+        "long-1",
+        "long-2",
+        "long-4",
+        "long-5",
+        "long-3",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "certs-9",
+      "what": "9 certificates, one too many",
+      "size": 3873,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "tsa",
+        "other-root",
+        "long-1",
+        "long-2",
+        "long-4",
+        "long-5",
+        "long-3",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "size-65536",
+      "what": "65,536 bytes of DER, the most allowed (padded with a signed attribute)",
+      "size": 65536,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "size-65537",
+      "what": "65,537 bytes of DER, one too many",
+      "size": 65537,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "truncated",
+      "what": "The p256 signature without its last 10 bytes",
+      "size": 1103,
+      "decodes": false,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "sha1",
+      "what": "SHA-1, outside the profile",
+      "size": 1092,
+      "decodes": true,
+      "in_profile": false,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "two-signers",
+      "what": "Two SignerInfos",
+      "size": 2206,
+      "decodes": true,
+      "in_profile": false,
+      "certs": [
+        "signer-p256",
+        "intermediate",
+        "signer-rsa"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "no-signed-attributes",
+      "what": "The payload's hash signed directly, without signed attributes",
+      "size": 978,
+      "decodes": true,
+      "in_profile": false,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "no-signing-certificate",
+      "what": "Signed attributes without signing-certificate-v2",
+      "size": 1055,
+      "decodes": true,
+      "in_profile": false,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "unparsable-certificate",
+      "what": "A certificate that is a SEQUENCE but no X.509 certificate",
+      "size": 1119,
+      "decodes": false,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "critical-extension",
+      "what": "The signer's certificate has a critical extension no verifier knows",
+      "size": 1143,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-critical-extension",
+        "intermediate"
+      ],
+      "signer": "signer-critical-extension",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": null,
+      "build": null
+    },
+    {
+      "name": "timestamp-built",
+      "what": "Built by the library with a timestamper (CAdES-T), token of 2025-06-01",
+      "size": 1941,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": {
+        "decodes": true,
+        "in_profile": true,
+        "ok": true,
+        "certs": [
+          "tsa"
+        ],
+        "signer": "tsa",
+        "gen_time": 1748736000000
+      },
+      "build": {
+        "certificates": [
+          "signer-p256",
+          "intermediate"
+        ],
+        "algorithm": "ecdsa-sha256",
+        "signing_time": null,
+        "raw_signature": "304502205420702a1c1ab36ea3a6adc00c32445700bc3871f2dca2300999dbaaa84b2f13022100bcbab6f45c71ba377cdf2b88dbbab262db807f455f738323a4b73b463d0a26c0",
+        "timestamp_token": "3082031e06092a864886f70d010702a082030f3082030b020103310d300b06096086480165030402013060060b2a864886f70d0109100104a051044f304d0201010603883702302f300b06096086480165030402010420b0a46849331179db4e0a4f3bd54e44100d11fb0c410818e9199ea18ba0b8ef19020107180f32303235303630313030303030305aa08201763082017230820118a003020102020115300a06082a8648ce3d0403023020311e301c06035504031315416d71686f72612054657374207473612d726f6f74301e170d3230303130313030303030305a170d3430303130313030303030305a301b3119301706035504031310416d71686f72612054657374207473613059301306072a8648ce3d020106082a8648ce3d030107034200041c67d50d45c90704efbeba42e51f7adbf13d874a3601dbff117c563ed154823ff770b5504300280c3c1a5b4d62a4daace06784c17a9b516fd12693a2407f0ffaa3483046300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070308301f0603551d23041830168014eea577d6b1d86d25c0c5123d0a415aacda462879300a06082a8648ce3d0403020348003045022001457ad21d530720bcdeeadf10541b4bada3faa8c1afcdc58ea079b842511bf4022100a659b0e93651a051fe13e077f9fa2f0f56255bd6a8dc9f02681adb24d6df8b48318201193082011502010130253020311e301c06035504031315416d71686f72612054657374207473612d726f6f74020115300b0609608648016503040201a08186301a06092a864886f70d010903310d060b2a864886f70d0109100104302f06092a864886f70d01090431220420e30df0763d06b88c89c4f5b24728a8a179e2d6009fbe8b1ae9da5b0dd40fd3f73037060b2a864886f70d010910022f312830263024302204200e53836b59a499dba05fd2e9d04f5b6466b4159eaeee0ecbdf625d56569487c3300a06082a8648ce3d040302044730450221009982fb6a84ebe06f175619df932f4490869ce3d3600098db25e031a53df62c2702207ba3bed6f8a926879c6662abe28980962737167b197b4fc873eb4cbef16c9eed"
+      }
+    },
+    {
+      "name": "timestamp-built-wrong-imprint",
+      "what": "A timestamper that stamps other bytes",
+      "size": 1942,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": {
+        "decodes": true,
+        "in_profile": true,
+        "ok": false,
+        "certs": [
+          "tsa"
+        ],
+        "signer": "tsa",
+        "gen_time": 1748736000000
+      },
+      "build": {
+        "certificates": [
+          "signer-p256",
+          "intermediate"
+        ],
+        "algorithm": "ecdsa-sha256",
+        "signing_time": null,
+        "raw_signature": "30460221008f6cb4a485e9369b9b77c72c462154f6d4f18d6a51bd0fca3a3c3f70f5c9df87022100deff28ba16085084553a1259794ecc0aab728c890975916a668c71ae69c0e125",
+        "timestamp_token": "3082031e06092a864886f70d010702a082030f3082030b020103310d300b06096086480165030402013060060b2a864886f70d0109100104a051044f304d0201010603883702302f300b06096086480165030402010420d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa020107180f32303235303630313030303030305aa08201763082017230820118a003020102020115300a06082a8648ce3d0403023020311e301c06035504031315416d71686f72612054657374207473612d726f6f74301e170d3230303130313030303030305a170d3430303130313030303030305a301b3119301706035504031310416d71686f72612054657374207473613059301306072a8648ce3d020106082a8648ce3d030107034200041c67d50d45c90704efbeba42e51f7adbf13d874a3601dbff117c563ed154823ff770b5504300280c3c1a5b4d62a4daace06784c17a9b516fd12693a2407f0ffaa3483046300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070308301f0603551d23041830168014eea577d6b1d86d25c0c5123d0a415aacda462879300a06082a8648ce3d0403020348003045022001457ad21d530720bcdeeadf10541b4bada3faa8c1afcdc58ea079b842511bf4022100a659b0e93651a051fe13e077f9fa2f0f56255bd6a8dc9f02681adb24d6df8b48318201193082011502010130253020311e301c06035504031315416d71686f72612054657374207473612d726f6f74020115300b0609608648016503040201a08186301a06092a864886f70d010903310d060b2a864886f70d0109100104302f06092a864886f70d01090431220420d1c61666f40d9a1b663ddc3845d33e46841322635e842a24a058aecca713ac223037060b2a864886f70d010910022f312830263024302204200e53836b59a499dba05fd2e9d04f5b6466b4159eaeee0ecbdf625d56569487c3300a06082a8648ce3d0403020447304502205cf9feca6fb45d85a22205ba779fac58ea84afeebe25cf5d65e934090570f3bd022100d1e1801311a67d26f476dd352a6bd2100092ab75e998cceb0d1c211e42363e09"
+      }
+    },
+    {
+      "name": "timestamp-built-certs-9",
+      "what": "A timestamper whose token holds 9 certificates",
+      "size": 5103,
+      "decodes": true,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": {
+        "decodes": true,
+        "in_profile": true,
+        "ok": true,
+        "certs": [
+          "tsa-root",
+          "tsa",
+          "other-root",
+          "long-1",
+          "long-2",
+          "long-4",
+          "long-5",
+          "long-3",
+          "intermediate"
+        ],
+        "signer": "tsa",
+        "gen_time": 1748736000000
+      },
+      "build": {
+        "certificates": [
+          "signer-p256",
+          "intermediate"
+        ],
+        "algorithm": "ecdsa-sha256",
+        "signing_time": null,
+        "raw_signature": "3045022100bbe8711a4f602c4b7c07b6cd2b913b920d1647bdc0b169a440c970a64cd63d120220206ba1b90c6fc648bf60f7e75bfc162f32aec4fd4beb874c61875b24100ebbcd",
+        "timestamp_token": "30820f7806092a864886f70d010702a0820f6930820f65020103310d300b06096086480165030402013060060b2a864886f70d0109100104a051044f304d0201010603883702302f300b0609608648016503040201042087046fbc4ac931a464e9f0a4862a6e1d0c1dcc63de2970067acf28e35eb574a3020107180f32303235303630313030303030305aa0820dd03082017030820117a003020102020114300a06082a8648ce3d0403023020311e301c06035504031315416d71686f72612054657374207473612d726f6f74301e170d3230303130313030303030305a170d3430303130313030303030305a3020311e301c06035504031315416d71686f72612054657374207473612d726f6f743059301306072a8648ce3d020106082a8648ce3d03010703420004904c5d7aa1cd656c1411f9f3f7aa82ebdf2b87118e31f4dd6f2806b925c909f43d9fd0a19a94f817496bfb143b7d67893d7782d237b8ed826605f370be639a69a3423040300e0603551d0f0101ff040403020106300f0603551d130101ff040530030101ff301d0603551d0e04160414eea577d6b1d86d25c0c5123d0a415aacda462879300a06082a8648ce3d04030203470030440220385b371dc0bdb44f1587dfecf6a00a5c159b0a00f3e552d901c5cf3f96478d870220723471cffa5d6de1e35536d48f44163e06c41a0a860749921b3729e7446d695c3082017230820118a003020102020115300a06082a8648ce3d0403023020311e301c06035504031315416d71686f72612054657374207473612d726f6f74301e170d3230303130313030303030305a170d3430303130313030303030305a301b3119301706035504031310416d71686f72612054657374207473613059301306072a8648ce3d020106082a8648ce3d030107034200041c67d50d45c90704efbeba42e51f7adbf13d874a3601dbff117c563ed154823ff770b5504300280c3c1a5b4d62a4daace06784c17a9b516fd12693a2407f0ffaa3483046300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070308301f0603551d23041830168014eea577d6b1d86d25c0c5123d0a415aacda462879300a06082a8648ce3d0403020348003045022001457ad21d530720bcdeeadf10541b4bada3faa8c1afcdc58ea079b842511bf4022100a659b0e93651a051fe13e077f9fa2f0f56255bd6a8dc9f02681adb24d6df8b48308201763082011ba003020102020116300a06082a8648ce3d04030230223120301e06035504031317416d71686f72612054657374206f746865722d726f6f74301e170d3230303130313030303030305a170d3430303130313030303030305a30223120301e06035504031317416d71686f72612054657374206f746865722d726f6f743059301306072a8648ce3d020106082a8648ce3d03010703420004590967a03b1408574eadfb36fe9a379d93aec990392cc5efaef1940b39270e70d13828dd63fb9bc8d5a1185175f3e059acf79b43c277998c9b28027022779009a3423040300e0603551d0f0101ff040403020106300f0603551d130101ff040530030101ff301d0603551d0e04160414b04fc7e3e59e1814062bb6778011d5e73dd88729300a06082a8648ce3d0403020349003046022100eb9decd282eb77b5dd758aa15f1df847f5a028b7a0825f21551d04e6b42a904f022100f5a90fbc22678912efaa31e6227dd208005e3f0d083c7548d2e4a07da4bf55fe3082018b30820132a00302010202010a300a06082a8648ce3d040302301c311a301806035504031311416d71686f7261205465737420726f6f74301e170d3230303130313030303030305a170d3430303130313030303030305a301e311c301a06035504031313416d71686f72612054657374206c6f6e672d313059301306072a8648ce3d020106082a8648ce3d03010703420004f634c010902a0dd2002a1140d9247a8b9c5dec2ac7b1bf9fcf02e9412f88507004fed7f9e44045c8c25816548b05675164714df13922f8a6ab68bcae0a2d50c9a3633061300e0603551d0f0101ff040403020106300f0603551d130101ff040530030101ff301d0603551d0e04160414178da96593b51a82e8ae1e701b61bfc585d24b15301f0603551d230418301680143b942f326cba4af20784068e620cfe02aeb8ebda300a06082a8648ce3d040302034700304402201fca37ff79ffe1dc9dfe07087cd0ad28fd5a373681746988cc1d4d52110bafe002200d37864a5b95ef8656ca5da6f4241dcc729245c75d39243ca1245a5395f930ff3082018d30820134a00302010202010b300a06082a8648ce3d040302301e311c301a06035504031313416d71686f72612054657374206c6f6e672d31301e170d3230303130313030303030305a170d3430303130313030303030305a301e311c301a06035504031313416d71686f72612054657374206c6f6e672d323059301306072a8648ce3d020106082a8648ce3d0301070342000476153e8b82bf07e107d07f71877900596360ddef752d8e4c0cd38cb31275124c7ed0dfb40a835e2d7f53900dd6704e6e3b066b17da3be83d8082cd9ab858b0eaa3633061300e0603551d0f0101ff040403020106300f0603551d130101ff040530030101ff301d0603551d0e04160414d0f26dc0caf41c4658791b00fb12858edf6d57ca301f0603551d23041830168014178da96593b51a82e8ae1e701b61bfc585d24b15300a06082a8648ce3d040302034700304402207069fb4179806c6845306a34f9ada30950c9ab8a098339b8d51f5b20221ebaca02206baab9ffacccec698db96d459c5db978d51597e3a308d21259ea0ef0ffa153cc3082018e30820134a00302010202010d300a06082a8648ce3d040302301e311c301a06035504031313416d71686f72612054657374206c6f6e672d33301e170d3230303130313030303030305a170d3430303130313030303030305a301e311c301a06035504031313416d71686f72612054657374206c6f6e672d343059301306072a8648ce3d020106082a8648ce3d03010703420004442ef71a4cbfc7e96be98a87be7801ff44c6f43440c32b9c3b7cb6a0f23a4d51a5bf1d2edae55a653db370b9842084ac4f09f311913353c2bd925b76155b926ea3633061300e0603551d0f0101ff040403020106300f0603551d130101ff040530030101ff301d0603551d0e041604144bc74ea04a5011206cdef361db724ebd2fc7a1f9301f0603551d23041830168014c46a4f2f1c36aee67d9eb8b89de9833319fb460c300a06082a8648ce3d0403020348003045022100d5b1cc0f43c42f25bb713990338937e6a3af92abd6353effce8205de5b092c33022071a1a722a42ff2728d939c630deccfc4bc653fde4dd8582d332a620888c524133082018e30820134a00302010202010e300a06082a8648ce3d040302301e311c301a06035504031313416d71686f72612054657374206c6f6e672d34301e170d3230303130313030303030305a170d3430303130313030303030305a301e311c301a06035504031313416d71686f72612054657374206c6f6e672d353059301306072a8648ce3d020106082a8648ce3d03010703420004b7cd4040c2aa20d00a9ca0bb81e54ee7c59c86d5f173d14bb1ed8dcc74f7c478fa35e9576d6f80fe8e8ee1ddb3df9ef363845703e3c772458f78c937ee869656a3633061300e0603551d0f0101ff040403020106300f0603551d130101ff040530030101ff301d0603551d0e04160414520bb3c1c6cdee75df6000a646c0fcde6950dbcc301f0603551d230418301680144bc74ea04a5011206cdef361db724ebd2fc7a1f9300a06082a8648ce3d040302034800304502202b3126db42bc28f0baf4f6833e05414f501c94be6496d813a80a529a797aa998022100b131c8de7bbebdd1b1d7f991329b891b9b234fdfa08af0877d2badb31048c6aa3082018f30820134a00302010202010c300a06082a8648ce3d040302301e311c301a06035504031313416d71686f72612054657374206c6f6e672d32301e170d3230303130313030303030305a170d3430303130313030303030305a301e311c301a06035504031313416d71686f72612054657374206c6f6e672d333059301306072a8648ce3d020106082a8648ce3d03010703420004c3d04daa63da643cf87d75d7c936cf430a341b096ec0979bbbfaa8344c672c8c4b17bfaf6c2b5e07b22a710f721dc1e7adb9e9e769948db3099ebd641aa9162ca3633061300e0603551d0f0101ff040403020106300f0603551d130101ff040530030101ff301d0603551d0e04160414c46a4f2f1c36aee67d9eb8b89de9833319fb460c301f0603551d23041830168014d0f26dc0caf41c4658791b00fb12858edf6d57ca300a06082a8648ce3d04030203490030460221008e129d31d7a643d82687c0b9bd65467ca28acd70757603b0fc80788666948a19022100af01d13ab3418a254c1a42c607a8eb7ba4603934a517a9ecdcca2cdbe5b847343082019130820138a003020102020102300a06082a8648ce3d040302301c311a301806035504031311416d71686f7261205465737420726f6f74301e170d3230303130313030303030305a170d3430303130313030303030305a30243122302006035504031319416d71686f7261205465737420696e7465726d6564696174653059301306072a8648ce3d020106082a8648ce3d0301070342000452c841e618ddd754896caf520b95592e5e33d94fbaefe143600c6f5a4f05a859cd0e91c4991d0bde9c4a1ff77b43ad53af5d70a1b3b33bfd425a9f940233f045a3633061300e0603551d0f0101ff040403020106300f0603551d130101ff040530030101ff301d0603551d0e041604148ea9c7d3202f1d8a1135f5820f0471e81af4dfed301f0603551d230418301680143b942f326cba4af20784068e620cfe02aeb8ebda300a06082a8648ce3d0403020347003044022008bd22edad9017193d9189ad77ecb8e2f25a573f22b962c1711233768e7bf20d02204a88847e666598136ae35a468f6714acbfef888977c4635ef30b7b5c657a25c6318201193082011502010130253020311e301c06035504031315416d71686f72612054657374207473612d726f6f74020115300b0609608648016503040201a08186301a06092a864886f70d010903310d060b2a864886f70d0109100104302f06092a864886f70d01090431220420359c3a7a0baef3748220f96070ad4e5729cfb3a8e04a36159a81b6e09a6b1f733037060b2a864886f70d010910022f312830263024302204200e53836b59a499dba05fd2e9d04f5b6466b4159eaeee0ecbdf625d56569487c3300a06082a8648ce3d04030204473045022100e677ea670cecd8cdc1d69860c5fdc73d4ca1334f8b37b6fcd42ee945cf45ae9702200b3f4783c7bccdc8a421b6d44f0aa055fcd4503f95d7ecddbe569ad0ed277a8e"
+      }
+    },
+    {
+      "name": "timestamp-built-truncated",
+      "what": "A timestamper whose token lacks its last 10 bytes",
+      "size": 1933,
+      "decodes": false,
+      "in_profile": true,
+      "certs": [
+        "signer-p256",
+        "intermediate"
+      ],
+      "signer": "signer-p256",
+      "attests": "version",
+      "sig_ok": true,
+      "timestamp": {
+        "decodes": false,
+        "in_profile": false,
+        "ok": false,
+        "certs": [],
+        "signer": "tsa",
+        "gen_time": 1748736000000
+      },
+      "build": {
+        "certificates": [
+          "signer-p256",
+          "intermediate"
+        ],
+        "algorithm": "ecdsa-sha256",
+        "signing_time": null,
+        "raw_signature": "30460221008dd1ee75e3e0bafa3e90d7bf9f775c4682f682d64b9c617ad7e1485d0cc2bb49022100cd4cecb443178ddb505fadf41444c1bfb6376407a3a98f69642b64d67cf053af",
+        "timestamp_token": "3082031f06092a864886f70d010702a08203103082030c020103310d300b06096086480165030402013060060b2a864886f70d0109100104a051044f304d0201010603883702302f300b06096086480165030402010420adab3436b005f610e7d77340a1a7d4ac11d57d7abda6586576f312d092ac697e020107180f32303235303630313030303030305aa08201763082017230820118a003020102020115300a06082a8648ce3d0403023020311e301c06035504031315416d71686f72612054657374207473612d726f6f74301e170d3230303130313030303030305a170d3430303130313030303030305a301b3119301706035504031310416d71686f72612054657374207473613059301306072a8648ce3d020106082a8648ce3d030107034200041c67d50d45c90704efbeba42e51f7adbf13d874a3601dbff117c563ed154823ff770b5504300280c3c1a5b4d62a4daace06784c17a9b516fd12693a2407f0ffaa3483046300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070308301f0603551d23041830168014eea577d6b1d86d25c0c5123d0a415aacda462879300a06082a8648ce3d0403020348003045022001457ad21d530720bcdeeadf10541b4bada3faa8c1afcdc58ea079b842511bf4022100a659b0e93651a051fe13e077f9fa2f0f56255bd6a8dc9f02681adb24d6df8b483182011a3082011602010130253020311e301c06035504031315416d71686f72612054657374207473612d726f6f74020115300b0609608648016503040201a08186301a06092a864886f70d010903310d060b2a864886f70d0109100104302f06092a864886f70d010904312204205cb18490a84825ca4c1c50401707c942092fb4136f12712f3e6ba5835fefe6ba3037060b2a864886f70d010910022f312830263024302204200e53836b59a499dba05fd2e9d04f5b6466b4159eaeee0ecbdf625d56569487c3300a06082a8648ce3d040302044830460221008aa02a88e7f4778ec46a5ad5a24b1847ec2e270ff2f576e23cb027920d818119022100d8ec88a5b2905c9a5fceda029f7c3f03b1eceb948edc"
+      }
+    }
+  ]
+}

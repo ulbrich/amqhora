@@ -1,6 +1,8 @@
-// What the speed-ups must not change: libsodium's hashing gives what
-// package:crypto gives, and cached statements leave nothing active.
+// What the speed-ups must not change: every hashing backend (CommonCrypto,
+// libcrypto, libsodium, package:crypto) gives the known answers, and cached
+// statements leave nothing active.
 import 'dart:convert';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -11,26 +13,139 @@ import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
 
+const _millionA = 'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0';
+
+String hex(List<int> b) => [for (final x in b) x.toRadixString(16).padLeft(2, '0')].join();
+
+bool _hasLibcrypto() {
+  for (final name in ['libcrypto.so.3', 'libcrypto.so.1.1']) {
+    try {
+      DynamicLibrary.open(name);
+      return true;
+    } on ArgumentError {
+      // the next one
+    }
+  }
+  return false;
+}
+
 Uint8List pattern(int length) => Uint8List.fromList([for (var i = 0; i < length; i++) (i * 131 + 7) & 0xff]);
 
 void main() {
   group('hashing', () {
-    tearDown(() => debugUseNativeHashing(true));
+    tearDown(() => debugUseHashBackend(null));
 
-    test('libsodium is used here (the tests need it anyway)', () {
+    test('the backend with hardware SHA is chosen where there is one', () {
       Sodium.instance;
-      expect(Sha256Hasher().runtimeType.toString(), contains('Native'));
+      final expected = Platform.isMacOS || Platform.isIOS
+          ? HashBackend.commonCrypto
+          : (Platform.isLinux || Platform.isAndroid) && _hasLibcrypto()
+          ? HashBackend.libcrypto
+          : HashBackend.libsodium;
+      expect(hashBackend, expected);
+      expect(availableHashBackends, containsAll([expected, HashBackend.libsodium, HashBackend.dart]));
+      expect(availableHashBackends.first, expected);
     });
 
-    for (final native in [true, false]) {
-      group(native ? 'libsodium' : 'package:crypto', () {
-        setUp(() => debugUseNativeHashing(native));
+    test('a backend that is not here cannot be chosen', () {
+      for (final b in HashBackend.values) {
+        if (!availableHashBackends.contains(b)) expect(() => debugUseHashBackend(b), throwsStateError);
+      }
+    });
+
+    for (final backend in HashBackend.values) {
+      group(backend.name, () {
+        setUp(() {
+          Sodium.instance;
+          if (!availableHashBackends.contains(backend)) {
+            markTestSkipped('${backend.name} is not available here');
+            return;
+          }
+          debugUseHashBackend(backend);
+        });
+
+        bool skip() => !availableHashBackends.contains(backend);
+
+        test('is the one in use', () {
+          if (skip()) return;
+          expect(hashBackend, backend);
+        });
+
+        test('SHA-256 known answers (FIPS 180-2)', () {
+          if (skip()) return;
+          expect(hex(sha256Of([])), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+          expect(
+            hex(sha256Of(ascii.encode('abc'))),
+            'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+          );
+          expect(hex(sha256Of(Uint8List(1 << 20))), '30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58');
+          expect(hex(sha256Of(List.filled(1000000, 0x61))), _millionA);
+          // an unmodifiable view and a view into the middle of a buffer
+          final big = Uint8List(3 << 20);
+          expect(
+            hex(sha256Of(Uint8List.sublistView(big, 5, 5 + (1 << 20)).asUnmodifiableView())),
+            '30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58',
+          );
+        });
+
+        test('SHA-256 streamed in pieces of odd sizes', () {
+          if (skip()) return;
+          final msg = ascii.encode('abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq');
+          final h = Sha256Hasher();
+          for (var o = 0, step = 1; o < msg.length; o += step, step += 2) {
+            h.add(msg.sublist(o, o + step < msg.length ? o + step : msg.length));
+          }
+          expect(hex(h.close()), '248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1');
+          final a = Uint8List(1000000)..fillRange(0, 1000000, 0x61);
+          final g = Sha256Hasher();
+          var o = 0;
+          for (final step in [1, 3, 63, 65, 127, 4095, 65537, 262143, 262145]) {
+            g.add(Uint8List.sublistView(a, o, o + step));
+            g.add([]);
+            o += step;
+          }
+          g.add(Uint8List.sublistView(a, o));
+          expect(hex(g.close()), _millionA);
+        });
+
+        test('HMAC-SHA-256 known answers (RFC 4231), keys longer than the block', () {
+          if (skip()) return;
+          expect(hex(hmacSha256([], [])), 'b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad');
+          expect(
+            hex(hmacSha256(List.filled(20, 0x0b), ascii.encode('Hi There'))),
+            'b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7',
+          );
+          expect(
+            hex(hmacSha256(ascii.encode('Jefe'), ascii.encode('what do ya want for nothing?'))),
+            '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843',
+          );
+          final longKey = List.filled(131, 0xaa);
+          expect(
+            hex(hmacSha256(longKey, ascii.encode('Test Using Larger Than Block-Size Key - Hash Key First'))),
+            '60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54',
+          );
+          final text = ascii.encode(
+            'This is a test using a larger than block-size key and a larger than block-size data. '
+            'The key needs to be hashed before being used by the HMAC algorithm.',
+          );
+          final h = Sha256Hasher.hmac(longKey);
+          for (var o = 0, step = 7; o < text.length; o += step, step += 6) {
+            h.add(text.sublist(o, o + step < text.length ? o + step : text.length));
+          }
+          expect(hex(h.close()), '9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2');
+          expect(
+            hex(hmacSha256(Uint8List.fromList([for (var i = 0; i < 200; i++) i]), Uint8List(1 << 20))),
+            '1fbb573372060cb9c8ed5ebdb61443e244b8467702ea4a1a582ab4d9492c2c95',
+          );
+        });
 
         test('SHA-256 of lengths around the block sizes, in one piece or many', () {
+          if (skip()) return;
           for (final n in [0, 1, 55, 56, 63, 64, 65, 1000, 256 * 1024 - 1, 256 * 1024, 256 * 1024 + 1, 600000]) {
             final data = pattern(n);
             final expected = dart_crypto.sha256.convert(data).bytes;
             expect(sha256Of(data), expected, reason: 'length $n');
+            expect(sha256Of(data.toList()), expected, reason: 'length $n as List<int>');
             final h = Sha256Hasher();
             for (var o = 0; o < n; o += 9999) {
               h.add(Uint8List.sublistView(data, o, o + 9999 < n ? o + 9999 : n));
@@ -40,6 +155,7 @@ void main() {
         });
 
         test('HMAC-SHA-256 with keys of any length', () {
+          if (skip()) return;
           for (final k in [0, 1, 32, 64, 65, 300]) {
             final key = pattern(k).reversed.toList(); // also a plain List<int>
             for (final n in [0, 3, 64, 100000]) {
@@ -54,7 +170,8 @@ void main() {
           }
         });
 
-        test('interleaved hashes keep their own state', () {
+        test('interleaved hashes keep their own state; a closed one takes nothing', () {
+          if (skip()) return;
           final a = Sha256Hasher(), b = Sha256Hasher.hmac([1, 2, 3]);
           final x = pattern(5000), y = pattern(7000);
           a.add(x);
@@ -64,6 +181,23 @@ void main() {
           expect(a.close(), dart_crypto.sha256.convert([...x, ...y]).bytes);
           expect(b.close(), dart_crypto.Hmac(dart_crypto.sha256, [1, 2, 3]).convert([...y, ...x]).bytes);
           expect(() => a.add([1]), throwsStateError);
+          expect(a.close, throwsStateError);
+        });
+
+        test('closing frees the native context', () {
+          if (skip()) return;
+          final before = debugOpenHashContexts;
+          final open = [for (var i = 0; i < 50; i++) i.isEven ? Sha256Hasher() : Sha256Hasher.hmac(pattern(i))];
+          for (final h in open) {
+            h.add(pattern(100));
+          }
+          if (backend == HashBackend.commonCrypto || backend == HashBackend.libcrypto) {
+            expect(debugOpenHashContexts, before + 50);
+          }
+          for (final h in open) {
+            h.close();
+          }
+          expect(debugOpenHashContexts, before);
         });
       });
     }
@@ -78,7 +212,7 @@ void main() {
       c.write(plain, pattern(4321), mediaType: 'application/octet-stream');
       c.write(sealed, pattern(2500), mediaType: 'application/octet-stream', sealed: true);
       final dump = c.dump();
-      debugUseNativeHashing(false);
+      debugUseHashBackend(HashBackend.dart);
       expect(c.read(plain), pattern(4321));
       expect(c.read(sealed), pattern(2500));
       expect(c.check(), isEmpty);

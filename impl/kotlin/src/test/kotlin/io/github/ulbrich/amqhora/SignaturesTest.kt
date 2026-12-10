@@ -100,7 +100,7 @@ class SignaturesTest {
     }
 
     // In the dump, a signature without a public key (scheme cms keeps it in the signature) has public_key null;
-    // verifying it needs a newer library.
+    // one whose SignedData does not decode is CORRUPT.
     @Test
     fun aCmsSignature() {
         val path = tempPath("c.amqhora")
@@ -114,7 +114,7 @@ class SignaturesTest {
             val d = c.dump()
             assertEquals(1, d.signatures.size)
             assertTrue(d.toJson().contains("\"public_key\":null"), d.toJson())
-            assertCode(Code.UNSUPPORTED_VERSION) { c.verify(Id.parse("0190000000007000800000000000000a")) }
+            assertCode(Code.CORRUPT) { c.verify(Id.parse("0190000000007000800000000000000a")) }
         }
     }
 

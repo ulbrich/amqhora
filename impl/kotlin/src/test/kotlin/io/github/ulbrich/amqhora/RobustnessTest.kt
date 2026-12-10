@@ -666,4 +666,37 @@ class RobustnessTest {
             }
         }
     }
+
+    // A failed createFileWithContent leaves no file behind: neither when the write checks fail after the node is
+    // inserted, nor on a failure injected after the node and the blob are stored.
+    @Test
+    fun failedCreateFileWithContentLeavesNothing() {
+        val c = Container.createInMemory()
+        c.use {
+            val create = { mediaType: String ->
+                c.createFileWithContent(
+                    Id.ROOT,
+                    "a.txt",
+                    "x".toByteArray(),
+                    mediaType,
+                    versionOptions = VersionOptions(comment = "first"),
+                )
+            }
+            val before = c.dump()
+            assertCode(Code.INVALID_MEDIA_TYPE) { create("bad") }
+            assertEquals(before, c.dump(), "the failed write checks left changes")
+            c.locked {
+                it.conn.exec(
+                    "CREATE TEMP TRIGGER fail BEFORE INSERT ON main.versions BEGIN SELECT RAISE(ABORT, 'boom'); END",
+                )
+            }
+            assertFailsWith<DatabaseException> { create("text/plain") }
+            assertEquals(before, c.dump(), "the injected failure left changes")
+            c.locked { it.conn.exec("DROP TRIGGER temp.fail") }
+            val f = create("text/plain")
+            val v = c.version(c.node(f).head!!)
+            assertEquals("1" to "first", v.label to v.comment)
+            assertEquals("x", c.read(f)!!.decodeToString())
+        }
+    }
 }

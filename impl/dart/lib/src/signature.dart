@@ -33,14 +33,33 @@ final class AmqhoraSigningKey {
 enum SignatureStatus {
   /// The signature is correct and its payload is what the version or the
   /// container is now.
-  valid,
+  valid('valid'),
 
   /// A correct signature of the container, which changed since it was signed.
-  changed,
+  changed('changed'),
 
   /// The signature is wrong, or the version no longer matches it (its
   /// metadata was changed outside this library).
-  invalid,
+  invalid('invalid'),
+
+  /// A correct CMS signature without a certification path to one of the
+  /// caller's trust anchors, or with one that breaks a constraint (key usage,
+  /// basic constraints, path length), for the signer or the timestamp
+  /// authority.
+  untrusted('untrusted'),
+
+  /// A correct and trusted CMS signature with a certificate whose validity
+  /// ended before the time it is validated at.
+  expired('expired'),
+
+  /// As [expired], for a certificate whose validity begins after that time.
+  notYetValid('not_yet_valid');
+
+  const SignatureStatus(this.value);
+
+  /// The status as the specification and the conformance tests write it,
+  /// e.g. `not_yet_valid`.
+  final String value;
 }
 
 /// The ID of a signature; unique among nodes, versions and signatures.
@@ -65,15 +84,19 @@ final class AmqhoraSignature {
   /// The signed version; `null` for a signature of the container.
   final VersionId? version;
 
-  /// `ed25519`; `cms` is designed but not implemented.
+  /// `ed25519` or `cms`.
   final String scheme;
 
   /// A display name, or `null`.
   final String? signer;
+
+  /// The Ed25519 public key; null for CMS, whose keys are in its certificates.
   final Uint8List? publicKey;
 
   /// The exact signed bytes: RFC 8785 canonical JSON.
   final Uint8List payload;
+
+  /// Ed25519: 64 bytes; CMS: a detached SignedData (DER).
   final Uint8List signature;
 
   /// Unix milliseconds (UTC), as stored.

@@ -106,7 +106,7 @@ fn tampered_signatures() {
 }
 
 // In the dump, a signature without a public key (scheme cms keeps it in the
-// signature) has public_key null; verifying it needs a newer library.
+// signature) has public_key null; one byte is no SignedData.
 #[test]
 fn a_cms_signature() {
     let t = temp_path("c.amqhora");
@@ -121,7 +121,7 @@ fn a_cms_signature() {
     assert_eq!(d.signatures.len(), 1);
     assert_eq!(d.to_json()["signatures"][0]["public_key"], serde_json::Value::Null);
     let id = Id::parse("0190000000007000800000000000000a").unwrap();
-    assert_eq!(code(c.verify(id)), Code::UnsupportedVersion);
+    assert_eq!(code(c.verify(id)), Code::Corrupt);
 }
 
 // The payload of a sealed version has MACs of its comment and author, which

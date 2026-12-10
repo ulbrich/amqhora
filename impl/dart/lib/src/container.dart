@@ -7,6 +7,7 @@ import 'package:sqlite3/common.dart';
 import 'package:sqlite3/sqlite3.dart' show OpenMode, sqlite3;
 
 import 'chains.dart';
+import 'cms.dart';
 import 'connection.dart';
 import 'container_info.dart';
 import 'database_files.dart';
@@ -473,23 +474,26 @@ final class AmqhoraContainer {
   NodeId _create(NodeKind kind, NodeId parent, String name, bool sealed) {
     final id = _ids.next();
     final now = _now();
-    _transaction(() {
-      _checkNewId(id);
-      _checkName(name);
-      final p = node(parent) ?? _fail(AmqhoraErrorCode.notFound, 'No parent $parent');
-      if (p.isFile) _fail(AmqhoraErrorCode.notAFolder, 'Node $parent is a file');
-      if (isInTrash(parent)) _fail(AmqhoraErrorCode.inTrash, 'The parent is in the trash');
-      _keyForName(sealed, parent, sealed, id);
-      if (_nameTaken(parent, name, _nameMac(name), id)) _fail(AmqhoraErrorCode.nameTaken, 'The name exists in $parent');
-      if (_depth(parent) + 1 > maxDepth) _fail(AmqhoraErrorCode.nestedTooDeep, 'More than $maxDepth levels deep');
-      final (value, mac) = _storedName(id, name, sealed);
-      _run(
-        'INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) '
-        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-        [id.bytes, parent.bytes, kind.value, value, mac, now, now, now],
-      );
-    });
+    _transaction(() => _createBody(kind, id, parent, name, sealed, now));
     return id;
+  }
+
+  /// What [_create] does inside its transaction.
+  void _createBody(NodeKind kind, NodeId id, NodeId parent, String name, bool sealed, int now) {
+    _checkNewId(id);
+    _checkName(name);
+    final p = node(parent) ?? _fail(AmqhoraErrorCode.notFound, 'No parent $parent');
+    if (p.isFile) _fail(AmqhoraErrorCode.notAFolder, 'Node $parent is a file');
+    if (isInTrash(parent)) _fail(AmqhoraErrorCode.inTrash, 'The parent is in the trash');
+    _keyForName(sealed, parent, sealed, id);
+    if (_nameTaken(parent, name, _nameMac(name), id)) _fail(AmqhoraErrorCode.nameTaken, 'The name exists in $parent');
+    if (_depth(parent) + 1 > maxDepth) _fail(AmqhoraErrorCode.nestedTooDeep, 'More than $maxDepth levels deep');
+    final (value, mac) = _storedName(id, name, sealed);
+    _run(
+      'INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [id.bytes, parent.bytes, kind.value, value, mac, now, now, now],
+    );
   }
 
   /// Renames a node. A soft-deleted node may take a name that is in use.
@@ -634,17 +638,56 @@ final class AmqhoraContainer {
     file,
     content.length,
     () => sealed ? hmacSha256(_key!.content, content) : sha256Of(content),
-    () sync* {
-      for (var offset = 0; offset < content.length; offset += info.chunkSize) {
-        final end = offset + info.chunkSize < content.length ? offset + info.chunkSize : content.length;
-        yield Uint8List.sublistView(content, offset, end);
-      }
-    },
+    () => _chunksOf(content),
     mediaType: mediaType,
     comment: comment,
     createdBy: createdBy,
     sealed: sealed,
   );
+
+  /// Creates a file in [parent] (the root by default) with [content] as its
+  /// first version, in one transaction, and returns the file's ID. The file
+  /// is created and written as by [createFile] and [write], at the same time,
+  /// with their checks in that order: if either fails, nothing changes.
+  /// [sealedName] seals the name, [sealed] the content, comment and author.
+  NodeId createFileWithContent(
+    String name,
+    Uint8List content, {
+    NodeId? parent,
+    bool sealedName = false,
+    required String mediaType,
+    String? comment,
+    String? createdBy,
+    bool sealed = false,
+  }) {
+    final id = _ids.next();
+    final vid = _ids.next();
+    final now = _now();
+    _transaction(() {
+      _createBody(NodeKind.file, id, parent ?? NodeId.root, name, sealedName, now);
+      _writeBody(
+        id,
+        vid,
+        now,
+        content.length,
+        () => sealed ? hmacSha256(_key!.content, content) : sha256Of(content),
+        () => _chunksOf(content),
+        mediaType: mediaType,
+        comment: comment,
+        createdBy: createdBy,
+        sealed: sealed,
+      );
+    });
+    return id;
+  }
+
+  /// [content] in chunks of `info.chunkSize` bytes.
+  Iterable<Uint8List> _chunksOf(Uint8List content) sync* {
+    for (var offset = 0; offset < content.length; offset += info.chunkSize) {
+      final end = offset + info.chunkSize < content.length ? offset + info.chunkSize : content.length;
+      yield Uint8List.sublistView(content, offset, end);
+    }
+  }
 
   /// [write] for content of [size] bytes in [chunks] of `info.chunkSize`,
   /// with the [hash] of the plain content (keyed if [sealed]).
@@ -660,19 +703,46 @@ final class AmqhoraContainer {
   }) {
     final vid = _ids.next();
     final now = _now();
-    _transaction(() {
-      _checkNewId(vid);
-      _checkWriteArguments(mediaType, comment, createdBy);
-      final n = _file(file);
-      _checkWritable(n);
-      if (sealed) _requireKey();
-      final label = _nextLabel(n);
-      final h = hash();
-      _storeBlob(h, size, chunks(), sealed);
-      _addVersion(n, vid, label, h, mediaType, comment, createdBy, now, sealed);
-      _prune(file);
-    });
+    _transaction(
+      () => _writeBody(
+        file,
+        vid,
+        now,
+        size,
+        hash,
+        chunks,
+        mediaType: mediaType,
+        comment: comment,
+        createdBy: createdBy,
+        sealed: sealed,
+      ),
+    );
     return vid;
+  }
+
+  /// What [_writeVersion] does inside its transaction.
+  void _writeBody(
+    NodeId file,
+    VersionId vid,
+    int now,
+    int size,
+    Uint8List Function() hash,
+    Iterable<Uint8List> Function() chunks, {
+    required String mediaType,
+    required String? comment,
+    required String? createdBy,
+    required bool sealed,
+  }) {
+    _checkNewId(vid);
+    _checkWriteArguments(mediaType, comment, createdBy);
+    final n = _file(file);
+    _checkWritable(n);
+    if (sealed) _requireKey();
+    final label = _nextLabel(n);
+    final h = hash();
+    _storeBlob(h, size, chunks(), sealed);
+    _addVersion(n, vid, label, h, mediaType, comment, createdBy, now, sealed);
+    _prune(file);
   }
 
   void _checkWriteArguments(String mediaType, String? comment, String? createdBy) {
@@ -1327,58 +1397,106 @@ final class AmqhoraContainer {
   /// a display name, at most 1 KiB; empty means none. A version in the trash
   /// cannot be signed. A signed version is never pruned.
   SignatureId signVersion(NodeId file, VersionId version, AmqhoraSigningKey key, {String? signer}) {
-    final sid = _ids.next();
-    final now = _now();
-    _transaction(() {
-      _checkNewId(sid);
-      _checkSigner(signer);
-      final n = _file(file);
-      final v = _versionOf(n, version);
-      if (v.isDeleted) _fail(AmqhoraErrorCode.inTrash, 'Version ${v.label} is in the trash');
-      if (v.isSealed && v.hasText) _requireKey();
-      _addSignature(sid, version, key, signer, versionPayload(v, contentKey: _key?.content), now);
-    });
-    return sid;
+    Uint8List checks(int now) => _versionSignChecks(file, version, signer);
+    final (sid, now, payload) = _signFirstPass(checks);
+    return _signSecondPass(sid, now, version, 'ed25519', key.publicKey, signer, payload, key.sign(payload), checks);
   }
 
   /// Signs the whole container as it is now: every file outside the trash
   /// that has content, with its current version. Later changes do not make
   /// the signature wrong; [verify] reports them as [SignatureStatus.changed].
   SignatureId signContainer(AmqhoraSigningKey key, {String? signer}) {
-    final sid = _ids.next();
-    final now = _now();
-    _transaction(() {
-      _checkNewId(sid);
-      _checkSigner(signer);
-      _addSignature(sid, null, key, signer, _containerPayload(now), now);
-    });
-    return sid;
+    Uint8List checks(int now) => _containerSignChecks(signer, now);
+    final (sid, now, payload) = _signFirstPass(checks);
+    return _signSecondPass(sid, now, null, 'ed25519', key.publicKey, signer, payload, key.sign(payload), checks);
+  }
+
+  /// Signs one version of a file with CMS: builds a detached SignedData
+  /// (README 2.10) whose signature the external [cmsSigner] makes, and
+  /// returns the signature's ID. The checks and error codes are those of
+  /// [signVersion]; with a timestamper then `INVALID_TIMESTAMP`. A signer
+  /// that does not fit the profile is an [ArgumentError] before anything
+  /// else; one that fails throws its own error, and one whose signature does
+  /// not verify with its certificate a [StateError]; nothing changes then.
+  ///
+  /// The checks run in a read transaction, the signer and the timestamper
+  /// without any transaction of this library, so that a slow card or TSA
+  /// holds no lock of the file, and the same checks run again in the write
+  /// transaction: an error there wins, and the signature is discarded; so is
+  /// one of a payload that changed in between ([StateError]: sign again).
+  Future<SignatureId> signVersionCms(
+    NodeId file,
+    VersionId version,
+    CmsSigner cmsSigner, {
+    String? signer,
+    CmsSignOptions options = const CmsSignOptions(),
+  }) async {
+    final build = cmsBuilder(cmsSigner, options);
+    Uint8List checks(int now) => _versionSignChecks(file, version, signer);
+    final (sid, now, payload) = _signFirstPass(checks);
+    final sig = await build(payload);
+    return _signSecondPass(sid, now, version, 'cms', null, signer, payload, sig, checks);
+  }
+
+  /// Signs the whole container as it is now with CMS, as [signContainer]
+  /// does with Ed25519 and [signVersionCms] with a version.
+  Future<SignatureId> signContainerCms(
+    CmsSigner cmsSigner, {
+    String? signer,
+    CmsSignOptions options = const CmsSignOptions(),
+  }) async {
+    final build = cmsBuilder(cmsSigner, options);
+    Uint8List checks(int now) => _containerSignChecks(signer, now);
+    final (sid, now, payload) = _signFirstPass(checks);
+    final sig = await build(payload);
+    return _signSecondPass(sid, now, null, 'cms', null, signer, payload, sig, checks);
   }
 
   /// Checks a signature and compares what it covers with the container as it
-  /// is now. Whether the key is trusted is the app's decision.
-  SignatureStatus verify(SignatureId id) => _transaction(write: false, () {
-    final found = _signatures('WHERE id = ?', [id.bytes]);
-    if (found.isEmpty) _fail(AmqhoraErrorCode.notFound, 'No signature $id');
-    final g = found.single;
-    // a signature of a version that is gone, which only a damaged file holds
-    final signed = g.version == null
-        ? null
-        : version(g.version!) ?? _fail(AmqhoraErrorCode.notFound, 'No version ${g.version}');
-    if (signed != null && signed.isSealed && signed.hasText) _requireKey();
-    if (g.scheme != 'ed25519') {
+  /// is now. Whether an Ed25519 key is trusted is the app's decision. A CMS
+  /// signature needs trust anchors and a time ([verifyWith]); without them it
+  /// is at best [SignatureStatus.untrusted].
+  SignatureStatus verify(SignatureId id) => verifyWith(id).status;
+
+  /// Checks a signature as [verify] does; a CMS signature also against the
+  /// trust anchors and at the time of [options] (README 2.10). A SignedData
+  /// that does not decode or is over a limit is `CORRUPT`, one outside the
+  /// profile `UNSUPPORTED_VERSION`. Anchors without a time are an
+  /// [ArgumentError].
+  AmqhoraVerification verifyWith(SignatureId id, [AmqhoraVerifyOptions options = const AmqhoraVerifyOptions()]) {
+    if (options.anchors.isNotEmpty && options.time == null) {
+      throw ArgumentError('AmqhoraVerifyOptions with anchors needs a time');
+    }
+    return _transaction(write: false, () {
+      final found = _signatures('WHERE id = ?', [id.bytes]);
+      if (found.isEmpty) _fail(AmqhoraErrorCode.notFound, 'No signature $id');
+      final g = found.single;
+      // a signature of a version that is gone, which only a damaged file holds
+      final signed = g.version == null
+          ? null
+          : version(g.version!) ?? _fail(AmqhoraErrorCode.notFound, 'No version ${g.version}');
+      if (signed != null && signed.isSealed && signed.hasText) _requireKey();
+      // the exact bytes: decoding could hide a difference
+      bool matches(String payload) => _sameBytes(utf8.encode(payload), g.payload);
+      SignatureStatus now() {
+        if (g.version == null) {
+          return matches(_containerPayload(g.createdAt)) ? SignatureStatus.valid : SignatureStatus.changed;
+        }
+        return matches(versionPayload(signed!, contentKey: _key?.content))
+            ? SignatureStatus.valid
+            : SignatureStatus.invalid;
+      }
+
+      switch (g.scheme) {
+        case 'ed25519':
+          final ok = g.publicKey != null && _sodium.verify(g.publicKey!, g.payload, g.signature);
+          return AmqhoraVerification(ok ? now() : SignatureStatus.invalid);
+        case 'cms':
+          return verifyCms(g.signature, g.payload, options, now);
+      }
       _fail(AmqhoraErrorCode.unsupportedVersion, '${g.scheme} signatures need a newer version of this library');
-    }
-    if (g.publicKey == null || !_sodium.verify(g.publicKey!, g.payload, g.signature)) return SignatureStatus.invalid;
-    // the exact bytes: decoding could hide a difference
-    bool matches(String payload) => _sameBytes(utf8.encode(payload), g.payload);
-    if (g.version == null) {
-      return matches(_containerPayload(g.createdAt)) ? SignatureStatus.valid : SignatureStatus.changed;
-    }
-    return matches(versionPayload(signed!, contentKey: _key?.content))
-        ? SignatureStatus.valid
-        : SignatureStatus.invalid;
-  });
+    });
+  }
 
   /// Every signature, oldest first.
   List<AmqhoraSignature> signatures() => _transaction(write: false, () => _signatures('ORDER BY created_at, id'));
@@ -1389,6 +1507,71 @@ final class AmqhoraContainer {
     return _signatures('WHERE version_id = ? ORDER BY created_at, id', [version.bytes]);
   });
 
+  /// The checks of signing a version, after the new ID's; its payload.
+  Uint8List _versionSignChecks(NodeId file, VersionId version, String? signer) {
+    _checkSigner(signer);
+    final n = _file(file);
+    final v = _versionOf(n, version);
+    if (v.isDeleted) _fail(AmqhoraErrorCode.inTrash, 'Version ${v.label} is in the trash');
+    if (v.isSealed && v.hasText) _requireKey();
+    return Uint8List.fromList(utf8.encode(versionPayload(v, contentKey: _key?.content)));
+  }
+
+  /// The checks of signing the container at [now], after the new ID's; its
+  /// payload.
+  Uint8List _containerSignChecks(String? signer, int now) {
+    _checkSigner(signer);
+    return Uint8List.fromList(utf8.encode(_containerPayload(now)));
+  }
+
+  /// The first pass of signing: draws the new ID and the time and runs the
+  /// checks in a read transaction; the payload to sign.
+  (SignatureId, int, Uint8List) _signFirstPass(Uint8List Function(int now) checks) {
+    final sid = _ids.next();
+    final now = _now();
+    final payload = _transaction(write: false, () {
+      _checkNewId(sid);
+      return checks(now);
+    });
+    return (sid, now, payload);
+  }
+
+  /// The second pass: the same checks again in the write transaction, then
+  /// the signature [sig] of [signed] is stored, unless the payload changed.
+  SignatureId _signSecondPass(
+    SignatureId sid,
+    int now,
+    VersionId? version,
+    String scheme,
+    Uint8List? publicKey,
+    String? signer,
+    Uint8List signed,
+    Uint8List sig,
+    Uint8List Function(int now) checks,
+  ) {
+    _transaction(() {
+      _checkNewId(sid);
+      final payload = checks(now);
+      if (!_sameBytes(payload, signed)) throw StateError('The container changed while signing; sign again');
+      _run(
+        'INSERT INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+          sid.bytes,
+          version == null ? 'container' : 'version',
+          version?.bytes,
+          scheme,
+          signer == null || signer.isEmpty ? null : signer,
+          publicKey,
+          payload,
+          sig,
+          now,
+        ],
+      );
+    });
+    return sid;
+  }
+
   void _checkSigner(String? signer) {
     final b = signer == null ? 0 : utf8Length(signer);
     if (b == null || b > maxCreatedByBytes) {
@@ -1397,31 +1580,6 @@ final class AmqhoraContainer {
         "The signer's name is longer than $maxCreatedByBytes bytes or not valid Unicode",
       );
     }
-  }
-
-  void _addSignature(
-    SignatureId sid,
-    VersionId? version,
-    AmqhoraSigningKey key,
-    String? signer,
-    String payload,
-    int now,
-  ) {
-    final bytes = Uint8List.fromList(utf8.encode(payload));
-    _run(
-      'INSERT INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, created_at) '
-      "VALUES (?, ?, ?, 'ed25519', ?, ?, ?, ?, ?)",
-      [
-        sid.bytes,
-        version == null ? 'container' : 'version',
-        version?.bytes,
-        signer == null || signer.isEmpty ? null : signer,
-        key.publicKey,
-        bytes,
-        key.sign(bytes),
-        now,
-      ],
-    );
   }
 
   List<AmqhoraSignature> _signatures(String where, [List<Object?> args = const []]) => [
@@ -2108,3 +2266,14 @@ Uint8List _hexToBytes(String hex) {
 }
 
 final _hexPairs = RegExp(r'^(?:[0-9a-fA-F]{2})*$');
+
+/// For tests: stores [der] as a CMS SignedData another program wrote, of
+/// [version] in [file] if [version] is not null, else of the container. It
+/// runs the checks of [AmqhoraContainer.signVersionCms] and
+/// [AmqhoraContainer.signContainerCms] but takes the bytes as they are.
+SignatureId storeCmsForTesting(AmqhoraContainer c, NodeId? file, VersionId? version, Uint8List der, {String? signer}) {
+  Uint8List checks(int now) =>
+      version == null ? c._containerSignChecks(signer, now) : c._versionSignChecks(file!, version, signer);
+  final (sid, now, payload) = c._signFirstPass(checks);
+  return c._signSecondPass(sid, now, version, 'cms', null, signer, payload, Uint8List.fromList(der), checks);
+}

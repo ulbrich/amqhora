@@ -34,8 +34,9 @@
 //!
 //! A [`Container`] can be shared between threads; its operations run one at
 //! a time. The callbacks it calls while it holds its lock, [`Clock`],
-//! [`IdSource`], [`RandomSource`] and [`Ed25519Signer::sign`], must not
-//! call that container.
+//! [`IdSource`], [`RandomSource`], [`Ed25519Signer::sign`],
+//! [`CmsSigner::sign_cms`] and a CMS timestamper, must not call that
+//! container.
 
 #![warn(missing_docs)]
 
@@ -49,9 +50,11 @@ macro_rules! child_step {
 }
 
 mod chains;
+mod cms;
 mod container;
 mod content;
 mod copy;
+mod der;
 mod dump;
 mod encryption;
 mod error;
@@ -71,11 +74,16 @@ mod streaming;
 mod trash;
 mod tree;
 mod validation;
+mod x509;
 mod zip;
 
 #[cfg(test)]
 mod tests;
 
+pub use cms::{
+    CmsAlgorithm, CmsKey, CmsSignOptions, CmsSigner, ExternalError, KeyCmsSigner, Timestamper, Verification,
+    VerifyOptions,
+};
 pub use container::{APPLICATION_ID, Container, FORMAT_VERSION, Info};
 pub use content::{Version, VersionOptions};
 pub use dump::{
@@ -99,6 +107,7 @@ pub use signatures::{Ed25519Signer, Scheme, Signature, SignatureStatus};
 pub use sources::{Clock, IdSource, OsRandom, RandomSource, SystemClock, UuidV7Source};
 pub use streaming::{ContentReader, ReadOptions};
 pub use validation::{valid_media_type, valid_name};
+pub use x509::{Certificate, CmsHash};
 
 /// The version of this library, written to `meta.created_by` by default.
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");

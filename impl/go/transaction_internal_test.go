@@ -169,3 +169,50 @@ func TestExportTooLargeForZIP(t *testing.T) {
 		t.Fatalf("65534 entries: %v", err)
 	}
 }
+
+// A failed CreateFileWithContent leaves no file behind: neither when the
+// write checks fail after the node is inserted, nor on a failure injected
+// after the node and the blob are stored.
+func TestFailedCreateFileWithContentLeavesNothing(t *testing.T) {
+	ctx := context.Background()
+	c, err := Create(ctx, Memory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	before, _ := c.Dump(ctx)
+	if _, err := c.CreateFileWithContent(ctx, RootID, "a.txt", []byte("x"), "bad"); !errors.Is(err, ErrInvalidMediaType) {
+		t.Fatalf("got %v, want ErrInvalidMediaType", err)
+	}
+	if after, _ := c.Dump(ctx); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the failed write checks left changes: %+v", after)
+	}
+	trigger := "CREATE TEMP TRIGGER fail BEFORE INSERT ON main.versions BEGIN SELECT RAISE(ABORT, 'boom'); END"
+	if _, err := c.conn.ExecContext(ctx, trigger); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateFileWithContent(ctx, RootID, "a.txt", []byte("x"), "text/plain"); err == nil {
+		t.Fatal("CreateFileWithContent succeeded")
+	}
+	if after, _ := c.Dump(ctx); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the injected failure left changes: %+v", after)
+	}
+	if _, err := c.conn.ExecContext(ctx, "DROP TRIGGER temp.fail"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := c.CreateFileWithContent(ctx, RootID, "a.txt", []byte("x"), "text/plain", WithComment("first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := c.Node(ctx, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := c.Version(ctx, *n.Head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Label != "1" || v.Comment != "first" {
+		t.Fatalf("head %q with comment %q, want 1 and first", v.Label, v.Comment)
+	}
+}

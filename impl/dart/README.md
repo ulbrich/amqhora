@@ -3,9 +3,8 @@
 The Dart implementation of [Amqhora](../../README.md), an open file format that
 stores a tree of versioned files in a single SQLite database.
 
-> Early development: the folder tree, content and versions are implemented and
-> pass all conformance tests. Streaming, merging, encryption, signatures and
-> previews follow.
+> Early development: every slice of the format is implemented and passes the
+> conformance tests.
 
 ```dart
 import 'dart:convert';
@@ -27,6 +26,8 @@ void main() {
     container.setHead(readme, to: v1);                      // the next write branches
     print(utf8.decode(container.read(readme)!));            // # Notes
     print(container.versions(readme).map((v) => v.label));  // (1, 2)
+    // a file with version "1" in one transaction: no empty file if the write fails
+    container.createFileWithContent('todo.txt', utf8.encode('milk'), parent: docs, mediaType: 'text/plain');
   } on AmqhoraException catch (e) {
     print(e.code.value);                                    // e.g. NAME_TAKEN
   } finally {
@@ -43,15 +44,29 @@ void main() {
   system's package manager (`brew install libsodium`, `apt install
   libsodium23`) or bundle it with the app and load it with `Sodium.open`.
 - SHA-256 and HMAC-SHA-256 (content hashes, sealed hashes, HKDF) come from
-  libsodium too when it can be loaded, about twice as fast as pure Dart;
-  without libsodium they fall back to `package:crypto`, so plain content needs
-  no native library besides SQLite.
+  the system's library with the CPU's SHA instructions where there is one:
+  CommonCrypto on macOS and iOS, OpenSSL's `libcrypto.so.3` or `.so.1.1` on
+  Linux and Android. Otherwise they come from libsodium when it can be
+  loaded, and else from `package:crypto`, so plain content needs no native
+  library besides SQLite. The choice is made once, on first use.
 - Each container keeps its prepared statements (one per SQL text) until
   `close`; call `close` also when the container does not own the database.
 - Failed operations change nothing. A broken rule of the format throws
   `AmqhoraException`; its `AmqhoraErrorCode` has a `value` such as
   `NAME_TAKEN` that is the same in every implementation. Errors of SQLite
   itself (a busy or full database) pass through as `SqliteException`.
+- Signatures (README 2.10): Ed25519 with `signVersion` and `signContainer`;
+  CMS with an external `CmsSigner` (a smart card, an HSM, a signing service)
+  or the in-memory `CmsKeySigner` (ECDSA P-256 or P-384, RSA-PSS) through
+  `signVersionCms` and `signContainerCms`, optionally with a timestamper
+  (`CmsSignOptions.timestamp`, CAdES-T). `verify` checks a signature;
+  `verifyWith` also checks a CMS signature's certification path against the
+  caller's trust anchors and time (`AmqhoraVerifyOptions`) and returns the
+  signer, the path, the signing time, the timestamp and the TSA's path.
+  Signing checks in a read transaction, signs outside any transaction and
+  checks again in the write transaction. DER and certificates are read by a
+  strict parser ported from the Go implementation, so both accept exactly
+  the same signatures; `pointycastle` does the ECDSA arithmetic.
 - Compressed content, which this version cannot read yet, gives
   `UNSUPPORTED_VERSION`.
 - Opening checks untrusted files: the schema must match the canonical one
@@ -66,7 +81,9 @@ void main() {
   `setProperty`, `property`, `properties` and `removeProperty`.
 - Timestamps are UTC `DateTime` values; IDs are `NodeId` (UUIDv7).
 - The API is synchronous, like `package:sqlite3`. Call it from a worker
-  isolate if a long operation would block the UI.
+  isolate if a long operation would block the UI. CMS signing is the
+  exception: it returns a `Future`, since a signer or a timestamp authority
+  may take seconds, and holds no lock of the file while it waits.
 - `Clock` and `IdSource` are replaceable, which the conformance tests use.
 - `package:sqlite3` bundles a current SQLite, so the minimum version the format
   needs is always met.

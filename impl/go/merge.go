@@ -2,6 +2,7 @@ package amqhora
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -836,41 +837,197 @@ func (m *mergeResult) fixCycles() {
 // order, the first one too deep first.
 //
 // Moves only make paths shorter, so a node that is not too deep stays so and
-// the nodes are checked once each, in order. For a node too deep, the nodes
-// the moves take are the ones changed later than every node below them on
-// its path, from the top: one walk up finds them all.
+// the nodes are checked once each, in order. A move takes a node to the root
+// and keeps its subtree, so a node's path is its path in the tree before the
+// first move, up to the nearest node above it (or itself) that moved. The
+// node to move is the one changed last on that path below the moved one, a
+// path maximum, which binary lifting finds in logarithmic time; the nearest
+// moved node is the deepest one whose subtree, a range of the nodes in
+// depth-first order, holds the node.
 func (m *mergeResult) fixDepth() {
+	t := newDepthIndex(len(m.nodeOrder))
+	index := make(map[ID]int32, len(m.nodeOrder))
+	for i, id := range m.nodeOrder {
+		index[id] = int32(i)
+	}
+	for i, id := range m.nodeOrder {
+		t.parent[i] = -1
+		if p := m.nodes[id].parent; p != nil {
+			if j, ok := index[*p]; ok {
+				t.parent[i] = j
+			}
+		}
+		t.changedAt[i] = m.nodes[id].changedAt
+	}
 	root := RootID
-	var path []ID   // a node and its ancestors, up to the first missing; path[i] at depth len(path)-1-i
-	var marks []int // of the nodes not in the root, those changed later than every node below them
-	for _, id := range m.nodeOrder {
-		path = append(path[:0], id)
-		for p := m.nodes[id].parent; p != nil && len(path) <= len(m.nodes); p = m.nodes[*p].parent {
-			path = append(path, *p)
-			if m.nodes[*p] == nil {
-				break
-			}
-		}
-		depth := len(path) - 1
-		if depth <= maxDepth {
-			continue
-		}
-		marks = marks[:0]
-		for i, x := range path[:len(path)-2] {
-			if len(marks) == 0 || later(m.nodes[x].changedAt, x, m.nodes[path[marks[len(marks)-1]]].changedAt, path[marks[len(marks)-1]]) {
-				marks = append(marks, i)
-			}
-		}
-		// the one changed last goes to the root (depth 1), then the one
-		// changed last below it, until the node is no longer too deep
-		for depth > maxDepth {
-			i := marks[len(marks)-1]
-			marks = marks[:len(marks)-1]
-			m.modify(m.nodes[path[i]]).parent = &root
-			m.conflict(ConflictTooDeep, path[i])
-			depth = i + 1
+	t.fix(func(i int32) {
+		id := m.nodeOrder[i]
+		m.modify(m.nodes[id]).parent = &root
+		m.conflict(ConflictTooDeep, id)
+	})
+}
+
+// depthIndex holds the tree before fixDepth moves anything: nodes are
+// indexes into the nodes in ID order, which is also the order of their IDs.
+type depthIndex struct {
+	parent    []int32 // -1: none
+	changedAt []int64
+	depth     []int32
+	enter     []int32 // position in depth-first order
+	leave     []int32 // one past the last position of the subtree
+	rank      []int32 // position in the order of change, then of ID
+	up        [][]int32
+	best      [][]int32 // up[k][i]: 2^k nodes up; best[k][i]: the one changed last of i and the 2^k-1 above it
+	moved     []int32   // a segment tree over positions: the deepest moved node whose subtree holds them
+	size      int
+}
+
+func newDepthIndex(n int) *depthIndex {
+	return &depthIndex{parent: make([]int32, n), changedAt: make([]int64, n)}
+}
+
+// fix moves nodes too deep as fixDepth describes, calling move for each.
+func (t *depthIndex) fix(move func(int32)) {
+	n := len(t.parent)
+	// depth-first order, from every node without a parent
+	t.depth, t.enter, t.leave = make([]int32, n), make([]int32, n), make([]int32, n)
+	first, next := make([]int32, n), make([]int32, n)
+	for i := range first {
+		first[i] = -1
+	}
+	for i := n - 1; i >= 0; i-- {
+		if p := t.parent[i]; p >= 0 {
+			next[i], first[p] = first[p], int32(i)
 		}
 	}
+	maxDepthSeen, pos := int32(0), int32(0)
+	var stack []int32
+	for r := range n {
+		if t.parent[r] >= 0 {
+			continue
+		}
+		stack = append(stack[:0], int32(r))
+		t.enter[r] = pos
+		pos++
+		for len(stack) > 0 {
+			x := stack[len(stack)-1]
+			c := first[x]
+			if c < 0 {
+				t.leave[x] = pos
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			first[x] = next[c]
+			t.depth[c] = t.depth[x] + 1
+			maxDepthSeen = max(maxDepthSeen, t.depth[c])
+			t.enter[c] = pos
+			pos++
+			stack = append(stack, c)
+		}
+	}
+	if maxDepthSeen <= maxDepth {
+		return
+	}
+	// the order of change: by time, then by ID, which is the index
+	order := make([]int32, n)
+	for i := range order {
+		order[i] = int32(i)
+	}
+	slices.SortStableFunc(order, func(x, y int32) int { return cmp.Compare(t.changedAt[x], t.changedAt[y]) })
+	t.rank = make([]int32, n)
+	for r, i := range order {
+		t.rank[i] = int32(r)
+	}
+	self := make([]int32, n)
+	for i := range self {
+		self[i] = int32(i)
+	}
+	t.up, t.best = [][]int32{t.parent}, [][]int32{self}
+	for k := 1; 1<<k <= maxDepthSeen; k++ {
+		pu, pb := t.up[k-1], t.best[k-1]
+		u, b := make([]int32, n), make([]int32, n)
+		for i := range n {
+			u[i], b[i] = -1, pb[i]
+			if mid := pu[i]; mid >= 0 {
+				u[i] = pu[mid]
+				b[i] = t.later(pb[i], pb[mid])
+			}
+		}
+		t.up, t.best = append(t.up, u), append(t.best, b)
+	}
+	t.size = 1
+	for t.size < n {
+		t.size *= 2
+	}
+	t.moved = make([]int32, 2*t.size)
+	for i := range t.moved {
+		t.moved[i] = -1
+	}
+	for i := range n {
+		x := int32(i)
+		// the path of x: x and the nodes above it at depth top or deeper
+		depth, top := t.depth[x], int32(2)
+		if c := t.nearestMoved(x); c >= 0 {
+			depth, top = t.depth[x]-t.depth[c]+1, t.depth[c]+1
+		}
+		for depth > maxDepth {
+			y := t.pathBest(x, t.depth[x]-top+1)
+			move(y)
+			t.markMoved(y)
+			depth, top = t.depth[x]-t.depth[y]+1, t.depth[y]+1
+		}
+	}
+}
+
+// later returns, of two nodes, the one changed last.
+func (t *depthIndex) later(x, y int32) int32 {
+	if t.rank[y] > t.rank[x] {
+		return y
+	}
+	return x
+}
+
+// pathBest returns the node changed last of x and the count-1 nodes above it.
+func (t *depthIndex) pathBest(x, count int32) int32 {
+	best := x
+	for k := 0; count > 0; k++ {
+		if count&1 == 1 {
+			best = t.later(best, t.best[k][x])
+			x = t.up[k][x]
+		}
+		count >>= 1
+	}
+	return best
+}
+
+func (t *depthIndex) markMoved(y int32) {
+	for l, r := int(t.enter[y])+t.size, int(t.leave[y])+t.size; l < r; l, r = l>>1, r>>1 {
+		if l&1 == 1 {
+			t.deeper(l, y)
+			l++
+		}
+		if r&1 == 1 {
+			r--
+			t.deeper(r, y)
+		}
+	}
+}
+
+func (t *depthIndex) deeper(slot int, y int32) {
+	if c := t.moved[slot]; c < 0 || t.depth[y] > t.depth[c] {
+		t.moved[slot] = y
+	}
+}
+
+// nearestMoved returns the deepest moved node of x and those above it, or -1.
+func (t *depthIndex) nearestMoved(x int32) int32 {
+	best := int32(-1)
+	for slot := int(t.enter[x]) + t.size; slot > 0; slot >>= 1 {
+		if c := t.moved[slot]; c >= 0 && (best < 0 || t.depth[c] > t.depth[best]) {
+			best = c
+		}
+	}
+	return best
 }
 
 // fixNames gives clashing names suffixes; the node changed first keeps its

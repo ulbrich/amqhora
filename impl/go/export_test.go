@@ -14,6 +14,17 @@ func (c *Container) VacuumInto(ctx context.Context, path string) error {
 	return err
 }
 
+// StoreCMS stores a SignedData as another program wrote it: of version
+// (in file) if version is not nil, else of the container. It runs the checks
+// of SignVersionCMS and SignContainerCMS but takes the bytes as they are.
+func (c *Container) StoreCMS(ctx context.Context, file, version *ID, der []byte, signer string) (ID, error) {
+	stored := func(context.Context, []byte) ([]byte, error) { return der, nil }
+	if version == nil {
+		return c.signContainer(ctx, signer, schemeCMS, nil, stored)
+	}
+	return c.signVersion(ctx, *file, *version, signer, schemeCMS, nil, stored)
+}
+
 // VerifyEd25519 is the strict Ed25519 verification of Verify, for the
 // vectors in conformance/crypto.json.
 var VerifyEd25519 = verifyEd25519

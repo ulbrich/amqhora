@@ -66,7 +66,7 @@ spec: ## Build the Lean specification and check all proofs
 	cd spec && lake build
 
 spec-axioms: spec ## Show the axioms the main theorems rely on (fails on 'sorry')
-	@cd spec && printf 'import Amqhora\n#print axioms Amqhora.tombstones_grow\n#print axioms Amqhora.hard_deleted_never_return\n#print axioms Amqhora.ids_stay_unique\n#print axioms Amqhora.non_deletable_survives\n#print axioms Amqhora.softDelete_needs_deletable_subtree\n#print axioms Amqhora.versions_kept\n#print axioms Amqhora.content_frozen\n#print axioms Amqhora.reachable_nodeIdsUnique\n#print axioms Amqhora.reachable_noTombstonedNodes\n#print axioms Amqhora.reachable_non_deletable_survives\n' > .lake/Axioms.lean && \
+	@cd spec && printf 'import Amqhora\n#print axioms Amqhora.tombstones_grow\n#print axioms Amqhora.hard_deleted_never_return\n#print axioms Amqhora.ids_stay_unique\n#print axioms Amqhora.non_deletable_survives\n#print axioms Amqhora.softDelete_needs_deletable_subtree\n#print axioms Amqhora.versions_kept\n#print axioms Amqhora.content_frozen\n#print axioms Amqhora.reachable_nodeIdsUnique\n#print axioms Amqhora.reachable_noTombstonedNodes\n#print axioms Amqhora.reachable_non_deletable_survives\n#print axioms Amqhora.op_treeInv\n#print axioms Amqhora.reachable_tree_wellFormed\n#print axioms Amqhora.op_versionInv\n#print axioms Amqhora.reachable_versions_wellFormed\n#print axioms Amqhora.sealNode_keeps_plain\n#print axioms Amqhora.rekey_keeps_plain\n#print axioms Amqhora.reachable_validChunkSize\n' > .lake/Axioms.lean && \
 	  out=`lake env lean .lake/Axioms.lean` && echo "$$out" && ! echo "$$out" | grep -q sorryAx
 
 conformance: spec ## Regenerate the conformance tests in conformance/ from the specification

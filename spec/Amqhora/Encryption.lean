@@ -56,9 +56,9 @@ def removeKey (wid : Id) (s : State) : Except Error State := do
   return { s with keys := s.keys.filter (·.id != wid) }
 
 /-- Create a folder or file with a sealed name. -/
-def createSealed (kind : Kind) (id parent : Id) (name : String) (now : Time) (s : State) :
+def createSealed (kind : NewKind) (id parent : Id) (name : String) (now : Time) (s : State) :
     Except Error State :=
-  createNode kind id parent name true now s
+  createNode kind.toKind id parent name true now s
 
 /-- Write sealed content, comment and author. -/
 def writeSealed (file vid : Id) (content : String) (mediaType : String)

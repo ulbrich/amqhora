@@ -376,3 +376,35 @@ fn dump_keeps_a_payload_that_is_not_utf8() {
     assert_eq!(dump.signatures[0].payload, b"\xe2\x82A\xed\xa0\x80");
     assert_eq!(dump.to_json()["signatures"][0]["payload"], "\u{fffd}A\u{fffd}\u{fffd}\u{fffd}");
 }
+
+// A failed create_file_with_content leaves no file behind: neither when the
+// write checks fail after the node is inserted, nor on a failure injected
+// after the node and the blob are stored.
+#[test]
+fn failed_create_file_with_content_leaves_nothing() {
+    let c = Container::create_in_memory(test_options()).unwrap();
+    let create = |media_type: &str| {
+        c.create_file_with_content(
+            Id::ROOT,
+            "a.txt",
+            b"x",
+            media_type,
+            crate::NodeOptions::new(),
+            VersionOptions::new().comment("first"),
+        )
+    };
+    let before = c.dump().unwrap();
+    assert!(create("bad").unwrap_err().is(Code::InvalidMediaType));
+    assert_eq!(c.dump().unwrap(), before, "the failed write checks left changes");
+    c.guard()
+        .conn
+        .execute_batch("CREATE TEMP TRIGGER fail BEFORE INSERT ON main.versions BEGIN SELECT RAISE(ABORT, 'boom'); END")
+        .unwrap();
+    assert!(create("text/plain").is_err());
+    assert_eq!(c.dump().unwrap(), before, "the injected failure left changes");
+    c.guard().conn.execute_batch("DROP TRIGGER temp.fail").unwrap();
+    let f = create("text/plain").unwrap();
+    let v = c.version(c.node(f).unwrap().head.unwrap()).unwrap();
+    assert_eq!((v.label.as_str(), v.comment.as_deref()), ("1", Some("first")));
+    assert_eq!(c.read(f).unwrap().unwrap(), b"x");
+}

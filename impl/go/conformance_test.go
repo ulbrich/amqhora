@@ -5,8 +5,10 @@ package amqhora_test
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -102,8 +104,14 @@ type step struct {
 	PrivateKey   string          `json:"private_key"` // Ed25519 private key (seed), hex
 	PublicKey    string          `json:"public_key"`  // its public key, hex
 	Signer       *string         `json:"signer"`
-	Result       string          `json:"result"` // a query's result
+	Scheme       string          `json:"scheme"`    // "cms", or "" for Ed25519
+	Signature    string          `json:"signature"` // cms: the SignedData (DER, hex) the container stores
+	Build        *cmsBuild       `json:"build"`     // cms: what the external signer gives the library
+	Anchors      []string        `json:"anchors"`   // verify: trust anchors (DER, hex)
+	Time         *int64          `json:"time"`      // verify: the time to validate at
+	Result       string          `json:"result"`    // a query's result
 	Sealed       bool            `json:"sealed"`
+	SealedName   bool            `json:"sealed_name"`
 	Password     *string         `json:"password"`
 	RawKey       string          `json:"raw_key"` // hex
 	Label        *string         `json:"label"`
@@ -164,6 +172,7 @@ func TestConformanceContent(t *testing.T)    { runFile(t, "content.json") }
 func TestConformanceHistory(t *testing.T)    { runFile(t, "history.json") }
 func TestConformancePreviews(t *testing.T)   { runFile(t, "previews.json") }
 func TestConformanceSignatures(t *testing.T) { runFile(t, "signatures.json") }
+func TestConformanceCMS(t *testing.T)        { runFile(t, "cms.json") }
 func TestConformanceEncryption(t *testing.T) { runFile(t, "encryption.json") }
 func TestConformanceCopy(t *testing.T)       { runFile(t, "copy.json") }
 func TestConformanceExchange(t *testing.T)   { runFile(t, "exchange.json") }
@@ -240,8 +249,19 @@ func runCase(t *testing.T, tc testCase, rawPath string) {
 			}
 		}
 		if s.Op == "verify" && s.Expect == "ok" {
-			if got := must[amqhora.SignatureStatus](t)(c.Verify(ctx, amqhora.MustParseID(s.ID))); string(got) != s.Result {
-				t.Fatalf("step %d: verify gives %s, want %s", i+1, got, s.Result)
+			got := must[amqhora.Verification](t)(c.VerifyWith(ctx, amqhora.MustParseID(s.ID), verifyOptions(s)))
+			if string(got.Status) != s.Result {
+				t.Fatalf("step %d: verify gives %s, want %s", i+1, got.Status, s.Result)
+			}
+		}
+		// the library builds exactly the SignedData of the fixture
+		if s.Scheme == "cms" && s.Expect == "ok" {
+			stored := must[[]amqhora.Signature](t)(c.Signatures(ctx))
+			sid := amqhora.MustParseID(s.NewSigID)
+			for _, g := range stored {
+				if g.ID == sid && !bytes.Equal(g.Signature, unhex(t, s.Signature)) {
+					t.Fatalf("step %d: the stored SignedData differs\ngot:  %x\nwant: %s", i+1, g.Signature, s.Signature)
+				}
 			}
 		}
 	}
@@ -256,6 +276,9 @@ func runCase(t *testing.T, tc testCase, rawPath string) {
 		t.Fatalf("final state differs\ngot:  %s\nwant: %s", g, w)
 	}
 	for _, g := range dump.Signatures {
+		if g.Scheme == "cms" { // needs anchors and a time; the steps check it
+			continue
+		}
 		status, err := c.Verify(ctx, amqhora.MustParseID(g.ID))
 		if errors.Is(err, amqhora.ErrLocked) {
 			continue
@@ -348,6 +371,19 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 			opts = append(opts, amqhora.Sealed())
 		}
 		_, err = c.Write(ctx, id(s.ID), []byte(s.Content), s.MediaType, opts...)
+	case "create_file_with_content":
+		ids.queue = append(ids.queue, id(s.ID), id(s.NewVersionID))
+		var opts []amqhora.FileOption
+		if s.SealedName {
+			opts = append(opts, amqhora.SealedName())
+		}
+		if s.Sealed {
+			opts = append(opts, amqhora.Sealed())
+		}
+		for _, o := range notes(s) {
+			opts = append(opts, o)
+		}
+		_, err = c.CreateFileWithContent(ctx, id(s.Parent), name(), []byte(s.Content), s.MediaType, opts...)
 	case "set_head":
 		err = c.SetHead(ctx, id(s.ID), id(s.VersionID))
 	case "revert":
@@ -377,14 +413,27 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 		err = c.UseAsContainerPreview(ctx, id(s.ID))
 	case "remove_previews":
 		err = c.RemovePreviews(ctx, id(s.ID))
-	case "sign_version":
+	case "sign_version", "sign_container":
 		ids.queue = append(ids.queue, id(s.NewSigID))
-		_, err = c.SignVersion(ctx, id(s.ID), id(s.VersionID), testKey(s), deref(s.Signer))
-	case "sign_container":
-		ids.queue = append(ids.queue, id(s.NewSigID))
-		_, err = c.SignContainer(ctx, testKey(s), deref(s.Signer))
+		var file, version *amqhora.ID
+		if s.Op == "sign_version" {
+			f, v := id(s.ID), id(s.VersionID)
+			file, version = &f, &v
+		}
+		switch {
+		case s.Scheme == "" && file != nil:
+			_, err = c.SignVersion(ctx, *file, *version, testKey(s), deref(s.Signer))
+		case s.Scheme == "":
+			_, err = c.SignContainer(ctx, testKey(s), deref(s.Signer))
+		case s.Build == nil: // a SignedData another program wrote, stored as it is
+			_, err = c.StoreCMS(ctx, file, version, unhexOrPanic(s.Signature), deref(s.Signer))
+		case file != nil:
+			_, err = c.SignVersionCMS(ctx, *file, *version, s.Build.signer(), deref(s.Signer), s.Build.options())
+		default:
+			_, err = c.SignContainerCMS(ctx, s.Build.signer(), deref(s.Signer), s.Build.options())
+		}
 	case "verify":
-		_, err = c.Verify(ctx, id(s.ID))
+		_, err = c.VerifyWith(ctx, id(s.ID), verifyOptions(s))
 	case "add_password", "add_key":
 		ids.queue = append(ids.queue, id(s.ID))
 		if s.DataKey != "" {
@@ -473,6 +522,76 @@ func unhexOrPanic(s string) []byte {
 		panic(err)
 	}
 	return b
+}
+
+// cmsBuild is what the external signer of a CMS step gives the library.
+type cmsBuild struct {
+	Certificates []string `json:"certificates"` // DER, hex; the signer's first
+	Algorithm    string   `json:"algorithm"`
+	SigningTime  *int64   `json:"signing_time"`
+	RawSignature string   `json:"raw_signature"` // hex
+	// CAdES-T: what the timestamper returns, and the sign options' TSA anchors
+	TimestampToken *string  `json:"timestamp_token"`
+	TSAAnchors     []string `json:"tsa_anchors"`
+	TSATime        int64    `json:"tsa_time"`
+}
+
+// replaySigner gives the library the certificates and the signature value of
+// a fixture; the library must build the fixture's SignedData around them.
+type replaySigner struct {
+	certs []*x509.Certificate
+	alg   amqhora.CMSAlgorithm
+	raw   []byte
+}
+
+func (r replaySigner) Certificates() []*x509.Certificate { return r.certs }
+func (r replaySigner) Algorithm() amqhora.CMSAlgorithm   { return r.alg }
+func (r replaySigner) SignCMS(context.Context, []byte) ([]byte, error) {
+	return r.raw, nil
+}
+
+func (b *cmsBuild) signer() amqhora.CMSSigner {
+	r := replaySigner{alg: amqhora.CMSAlgorithm(b.Algorithm), raw: unhexOrPanic(b.RawSignature)}
+	for _, h := range b.Certificates {
+		cert, err := x509.ParseCertificate(unhexOrPanic(h))
+		if err != nil {
+			panic(err)
+		}
+		r.certs = append(r.certs, cert)
+	}
+	return r
+}
+
+func (b *cmsBuild) options() amqhora.CMSSignOptions {
+	var o amqhora.CMSSignOptions
+	if b.SigningTime != nil {
+		o.SigningTime = time.UnixMilli(*b.SigningTime)
+	}
+	if b.TimestampToken != nil {
+		token := unhexOrPanic(*b.TimestampToken)
+		o.Timestamp = func(context.Context, []byte, crypto.Hash) ([]byte, error) { return token, nil }
+		o.TSAAnchors = verifyOptions(step{Anchors: b.TSAAnchors}).Anchors
+		if len(o.TSAAnchors) > 0 {
+			o.Time = time.UnixMilli(b.TSATime)
+		}
+	}
+	return o
+}
+
+// verifyOptions are a verify step's trust anchors and time.
+func verifyOptions(s step) amqhora.VerifyOptions {
+	var o amqhora.VerifyOptions
+	for _, h := range s.Anchors {
+		cert, err := x509.ParseCertificate(unhexOrPanic(h))
+		if err != nil {
+			panic(err)
+		}
+		o.Anchors = append(o.Anchors, cert)
+	}
+	if s.Time != nil {
+		o.Time = time.UnixMilli(*s.Time)
+	}
+	return o
 }
 
 func deref(s *string) string {

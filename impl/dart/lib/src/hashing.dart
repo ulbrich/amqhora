@@ -1,4 +1,5 @@
 import 'dart:ffi';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as dart_crypto;
@@ -6,23 +7,22 @@ import 'package:ffi/ffi.dart';
 
 import 'sodium.dart';
 
-/// SHA-256 or HMAC-SHA-256 over data that comes in pieces.
-///
-/// libsodium computes it when it can be loaded (about seven times as fast
-/// as pure Dart); without libsodium, `package:crypto` does, so plain content
-/// needs no native library.
+/// Who computes SHA-256 and HMAC-SHA-256, chosen once, on first use, in this
+/// order: the system's library with the CPU's SHA instructions where there is
+/// one ([commonCrypto] on macOS and iOS, OpenSSL's [libcrypto] on Linux and
+/// Android), else [libsodium] (in software, about seven times as fast as
+/// pure Dart), else `package:crypto` ([dart]), so plain content needs no
+/// native library.
+enum HashBackend { commonCrypto, libcrypto, libsodium, dart }
+
+/// SHA-256 or HMAC-SHA-256 over data that comes in pieces, computed by
+/// [hashBackend].
 abstract interface class Sha256Hasher {
   /// SHA-256.
-  factory Sha256Hasher() => switch (_native) {
-    final n? => _NativeHasher(n, null),
-    null => _DartHasher(null),
-  };
+  factory Sha256Hasher() => _start(null);
 
   /// HMAC-SHA-256 with [key].
-  factory Sha256Hasher.hmac(List<int> key) => switch (_native) {
-    final n? => _NativeHasher(n, key is Uint8List ? key : Uint8List.fromList(key)),
-    null => _DartHasher(key),
-  };
+  factory Sha256Hasher.hmac(List<int> key) => _start(key is Uint8List ? key : Uint8List.fromList(key));
 
   void add(List<int> data);
 
@@ -35,6 +35,441 @@ Uint8List sha256Of(List<int> data) => (Sha256Hasher()..add(data)).close();
 
 /// The HMAC-SHA-256 of [data] with [key].
 Uint8List hmacSha256(List<int> key, List<int> data) => (Sha256Hasher.hmac(key)..add(data)).close();
+
+/// The backend that hashes here.
+HashBackend get hashBackend => _forced ?? _system?.kind ?? (_native != null ? HashBackend.libsodium : HashBackend.dart);
+
+/// The backends this machine has, the one chosen first.
+List<HashBackend> get availableHashBackends => [
+  if (_system case final s?) s.kind,
+  if (_native != null) HashBackend.libsodium,
+  HashBackend.dart,
+];
+
+/// For tests: hash with [backend] from now on, or with the usual one again
+/// (`null`). Throws a [StateError] for a backend that is not available.
+void debugUseHashBackend(HashBackend? backend) {
+  if (backend != null && !availableHashBackends.contains(backend)) {
+    throw StateError('${backend.name} is not available here');
+  }
+  _forced = backend;
+}
+
+HashBackend? _forced;
+
+/// For tests: how many native hash contexts are open. Closing a hash frees
+/// its context; one whose hasher is dropped unclosed is freed by a finalizer
+/// later, without counting down.
+int get debugOpenHashContexts => _openContexts;
+int _openContexts = 0;
+
+Sha256Hasher _start(Uint8List? key) {
+  switch (_forced) {
+    case null:
+      if (_system case final s?) return s.start(key);
+      if (_native case final n?) return _SodiumHasher(n, key);
+      return _DartHasher(key);
+    case HashBackend.dart:
+      return _DartHasher(key);
+    case HashBackend.libsodium:
+      return _SodiumHasher(_native!, key);
+    case HashBackend.commonCrypto || HashBackend.libcrypto:
+      return _system!.start(key);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The system's library: CommonCrypto or libcrypto.
+
+/// The system's hashing with hardware support, loaded on first use; `null`
+/// where there is none (Windows, or Linux without OpenSSL).
+final _System? _system = () {
+  try {
+    if (Platform.isMacOS || Platform.isIOS) return _CommonCrypto.load();
+    if (Platform.isLinux || Platform.isAndroid) return _Libcrypto.load();
+  } on Object {
+    // missing functions or a library that does not start: hash otherwise
+  }
+  return null;
+}();
+
+/// Native memory shared by all hashes of the isolate: data and keys are
+/// copied into it in blocks, results come out of it. The API is synchronous,
+/// so one call at a time uses it. It lives as long as the isolate.
+final class _Buffer {
+  _Buffer() : data = malloc<Uint8>(_block + 64) {
+    view = data.asTypedList(_block);
+    out = data + _block;
+    outView = out.asTypedList(32);
+    length = (out + 32).cast();
+  }
+
+  /// Data goes to the library in blocks of this size: large enough that the
+  /// calls cost nothing next to hashing, small enough to stay in the cache.
+  static const _block = 256 * 1024;
+
+  final Pointer<Uint8> data;
+  late final Uint8List view;
+  late final Pointer<Uint8> out;
+  late final Uint8List outView;
+
+  /// Room for a length the library writes back.
+  late final Pointer<Size> length;
+}
+
+final _buffer = _Buffer();
+
+/// What a hash of one kind (plain or HMAC) does with its native context.
+final class _Ops {
+  _Ops({required this.update, required this.finish, required this.free, required this.finalizer});
+
+  /// Adds data; `false` on failure.
+  final bool Function(Pointer<Void> ctx, Pointer<Uint8> data, int length) update;
+
+  /// Writes the 32-byte result to `out`; `false` on failure.
+  final bool Function(Pointer<Void> ctx, Pointer<Uint8> out) finish;
+
+  /// Frees the context (and wipes it, where the library does not).
+  final void Function(Pointer<Void> ctx) free;
+
+  /// Frees a context whose hasher is dropped without being closed.
+  final NativeFinalizer finalizer;
+}
+
+abstract base class _System {
+  HashBackend get kind;
+  _Ops get sha;
+  _Ops get hmac;
+
+  /// A new context for SHA-256; [nullptr] on failure.
+  Pointer<Void> newSha();
+
+  /// A new context for HMAC-SHA-256 with the key at [key]; [nullptr] on
+  /// failure.
+  Pointer<Void> newHmac(Pointer<Uint8> key, int length);
+
+  Sha256Hasher start(Uint8List? key) {
+    if (key == null) return _ContextHasher(sha, _check(newSha()));
+    // HMAC hashes so long a key first (RFC 2104)
+    final k = key.length <= _Buffer._block ? key : sha256Of(key);
+    final b = _buffer;
+    b.view.setRange(0, k.length, k);
+    try {
+      return _ContextHasher(hmac, _check(newHmac(b.data, k.length)));
+    } finally {
+      b.view.fillRange(0, k.length, 0);
+    }
+  }
+
+  Pointer<Void> _check(Pointer<Void> ctx) =>
+      ctx != nullptr ? ctx : throw StateError('${kind.name} failed to start a hash (out of memory?)');
+}
+
+/// A hash in a native context, which closing frees; a finalizer frees it if
+/// the hasher is dropped before.
+final class _ContextHasher implements Sha256Hasher, Finalizable {
+  _ContextHasher(this._ops, this._ctx) {
+    _ops.finalizer.attach(this, _ctx, detach: this, externalSize: 512);
+    _openContexts++;
+  }
+
+  final _Ops _ops;
+  Pointer<Void> _ctx;
+
+  @override
+  void add(List<int> data) {
+    final ctx = _ctx;
+    if (ctx == nullptr) throw StateError('The hash is closed');
+    final b = _buffer, update = _ops.update;
+    for (var offset = 0; offset < data.length; offset += _Buffer._block) {
+      final n = data.length - offset < _Buffer._block ? data.length - offset : _Buffer._block;
+      b.view.setRange(0, n, data, offset);
+      if (!update(ctx, b.data, n)) {
+        _release();
+        throw StateError('The hash failed');
+      }
+    }
+  }
+
+  @override
+  Uint8List close() {
+    final ctx = _ctx;
+    if (ctx == nullptr) throw StateError('The hash is closed');
+    final b = _buffer;
+    try {
+      if (!_ops.finish(ctx, b.out)) throw StateError('The hash failed');
+      return Uint8List.fromList(b.outView);
+    } finally {
+      _release();
+    }
+  }
+
+  void _release() {
+    _ops.finalizer.detach(this);
+    _ops.free(_ctx);
+    _ctx = nullptr;
+    _openContexts--;
+  }
+}
+
+typedef _NewC = Pointer<Void> Function();
+typedef _FetchC = Pointer<Void> Function(Pointer<Void>, Pointer<Utf8>, Pointer<Void>);
+typedef _FreeC = Void Function(Pointer<Void>);
+typedef _Free = void Function(Pointer<Void>);
+typedef _CtxDataC = Int32 Function(Pointer<Void>, Pointer<Uint8>, Size);
+typedef _CtxData = int Function(Pointer<Void>, Pointer<Uint8>, int);
+
+/// Apple's CommonCrypto from libSystem: uses the SHA extensions on Apple
+/// Silicon. Contexts live in memory from `malloc`.
+final class _CommonCrypto extends _System {
+  _CommonCrypto(DynamicLibrary lib)
+    : _shaInit = lib.lookupFunction<Int32 Function(Pointer<Void>), int Function(Pointer<Void>)>(
+        'CC_SHA256_Init',
+        isLeaf: true,
+      ),
+      _hmacInit = lib
+          .lookupFunction<
+            Void Function(Pointer<Void>, Uint32, Pointer<Uint8>, Size),
+            void Function(Pointer<Void>, int, Pointer<Uint8>, int)
+          >('CCHmacInit', isLeaf: true) {
+    final shaUpdate = lib.lookupFunction<Int32 Function(Pointer<Void>, Pointer<Uint8>, Uint32), _CtxData>(
+      'CC_SHA256_Update',
+      isLeaf: true,
+    );
+    final shaFinal = lib
+        .lookupFunction<Int32 Function(Pointer<Uint8>, Pointer<Void>), int Function(Pointer<Uint8>, Pointer<Void>)>(
+          'CC_SHA256_Final',
+          isLeaf: true,
+        );
+    final hmacUpdate = lib.lookupFunction<Void Function(Pointer<Void>, Pointer<Uint8>, Size), _HmacUpdate>(
+      'CCHmacUpdate',
+      isLeaf: true,
+    );
+    final hmacFinal = lib
+        .lookupFunction<Void Function(Pointer<Void>, Pointer<Uint8>), void Function(Pointer<Void>, Pointer<Uint8>)>(
+          'CCHmacFinal',
+          isLeaf: true,
+        );
+    final finalizer = NativeFinalizer(malloc.nativeFree);
+    sha = _Ops(
+      update: (ctx, data, n) => shaUpdate(ctx, data, n) == 1,
+      finish: (ctx, out) => shaFinal(out, ctx) == 1,
+      free: _wipeAndFree,
+      finalizer: finalizer,
+    );
+    hmac = _Ops(
+      update: (ctx, data, n) {
+        hmacUpdate(ctx, data, n);
+        return true;
+      },
+      finish: (ctx, out) {
+        hmacFinal(ctx, out);
+        return true;
+      },
+      free: _wipeAndFree,
+      finalizer: finalizer,
+    );
+  }
+
+  static _CommonCrypto load() {
+    try {
+      return _CommonCrypto(DynamicLibrary.open('/usr/lib/libSystem.B.dylib'));
+    } on ArgumentError {
+      return _CommonCrypto(DynamicLibrary.process());
+    }
+  }
+
+  /// `CC_SHA256_CTX` takes 104 bytes, `CCHmacContext` 384; with room to
+  /// spare.
+  static const _ctxSize = 512;
+
+  /// `kCCHmacAlgSHA256`.
+  static const _sha256 = 2;
+
+  final int Function(Pointer<Void>) _shaInit;
+  final void Function(Pointer<Void>, int, Pointer<Uint8>, int) _hmacInit;
+
+  @override
+  HashBackend get kind => HashBackend.commonCrypto;
+  @override
+  late final _Ops sha, hmac;
+
+  static void _wipeAndFree(Pointer<Void> ctx) {
+    ctx.cast<Uint8>().asTypedList(_ctxSize).fillRange(0, _ctxSize, 0); // an HMAC context holds what the key derives
+    malloc.free(ctx);
+  }
+
+  @override
+  Pointer<Void> newSha() {
+    final ctx = malloc<Uint8>(_ctxSize).cast<Void>();
+    if (_shaInit(ctx) == 1) return ctx;
+    malloc.free(ctx);
+    return nullptr;
+  }
+
+  @override
+  Pointer<Void> newHmac(Pointer<Uint8> key, int length) {
+    final ctx = malloc<Uint8>(_ctxSize).cast<Void>();
+    _hmacInit(ctx, _sha256, key, length);
+    return ctx;
+  }
+}
+
+typedef _HmacUpdate = void Function(Pointer<Void>, Pointer<Uint8>, int);
+
+/// `OSSL_PARAM` of OpenSSL 3.
+final class _OsslParam extends Struct {
+  external Pointer<Utf8> key;
+  @Uint32()
+  external int dataType;
+  external Pointer<Void> data;
+  @Size()
+  external int dataSize;
+  @Size()
+  external int returnSize;
+}
+
+/// OpenSSL's libcrypto (3.x, else 1.1): uses the CPU's SHA instructions
+/// where there are some. Hashes through `EVP_Digest*`; HMAC through
+/// `EVP_MAC` on 3.x and `HMAC_*` on 1.1. The library frees and wipes its
+/// contexts.
+final class _Libcrypto extends _System {
+  _Libcrypto(DynamicLibrary lib) {
+    final mdNew = lib.lookupFunction<_NewC, _NewC>('EVP_MD_CTX_new');
+    final mdFree = lib.lookupFunction<_FreeC, _Free>('EVP_MD_CTX_free');
+    final init = lib
+        .lookupFunction<
+          Int32 Function(Pointer<Void>, Pointer<Void>, Pointer<Void>),
+          int Function(Pointer<Void>, Pointer<Void>, Pointer<Void>)
+        >('EVP_DigestInit_ex');
+    final update = lib.lookupFunction<_CtxDataC, _CtxData>('EVP_DigestUpdate', isLeaf: true);
+    final digestFinal = lib
+        .lookupFunction<
+          Int32 Function(Pointer<Void>, Pointer<Uint8>, Pointer<Void>),
+          int Function(Pointer<Void>, Pointer<Uint8>, Pointer<Void>)
+        >('EVP_DigestFinal_ex', isLeaf: true);
+    // 3.x fetches the algorithms once here instead of in every init
+    final v3 = lib.providesSymbol('EVP_MAC_fetch');
+    final name = 'SHA256'.toNativeUtf8(); // lives as long as the isolate
+    final md = v3
+        ? lib.lookupFunction<_FetchC, _FetchC>('EVP_MD_fetch')(nullptr, name, nullptr)
+        : lib.lookupFunction<_NewC, _NewC>('EVP_sha256')();
+    if (md == nullptr) throw StateError('libcrypto has no SHA-256');
+    _newSha = () {
+      final ctx = mdNew();
+      if (ctx == nullptr) return nullptr;
+      if (init(ctx, md, nullptr) == 1) return ctx;
+      mdFree(ctx);
+      return nullptr;
+    };
+    sha = _Ops(
+      update: (ctx, data, n) => update(ctx, data, n) == 1,
+      finish: (ctx, out) => digestFinal(ctx, out, nullptr) == 1,
+      free: mdFree,
+      finalizer: NativeFinalizer(lib.lookup('EVP_MD_CTX_free')),
+    );
+    if (v3) {
+      final mac = lib.lookupFunction<_FetchC, _FetchC>('EVP_MAC_fetch')(nullptr, 'HMAC'.toNativeUtf8(), nullptr);
+      if (mac == nullptr) throw StateError('libcrypto has no HMAC');
+      final ctxNew = lib.lookupFunction<Pointer<Void> Function(Pointer<Void>), Pointer<Void> Function(Pointer<Void>)>(
+        'EVP_MAC_CTX_new',
+      );
+      final ctxFree = lib.lookupFunction<_FreeC, _Free>('EVP_MAC_CTX_free');
+      final macInit = lib
+          .lookupFunction<
+            Int32 Function(Pointer<Void>, Pointer<Uint8>, Size, Pointer<_OsslParam>),
+            int Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<_OsslParam>)
+          >('EVP_MAC_init');
+      final macUpdate = lib.lookupFunction<_CtxDataC, _CtxData>('EVP_MAC_update', isLeaf: true);
+      final macFinal = lib
+          .lookupFunction<
+            Int32 Function(Pointer<Void>, Pointer<Uint8>, Pointer<Size>, Size),
+            int Function(Pointer<Void>, Pointer<Uint8>, Pointer<Size>, int)
+          >('EVP_MAC_final', isLeaf: true);
+      // {"digest": "SHA256"} and the end of the list; lives as long as the isolate
+      final params = calloc<_OsslParam>(2);
+      params[0]
+        ..key = 'digest'.toNativeUtf8()
+        ..dataType =
+            4 // OSSL_PARAM_UTF8_STRING
+        ..data = name.cast()
+        ..dataSize = 6
+        ..returnSize = -1; // OSSL_PARAM_UNMODIFIED
+      _newHmac = (key, length) {
+        final ctx = ctxNew(mac);
+        if (ctx == nullptr) return nullptr;
+        if (macInit(ctx, key, length, params) == 1) return ctx;
+        ctxFree(ctx);
+        return nullptr;
+      };
+      hmac = _Ops(
+        update: (ctx, data, n) => macUpdate(ctx, data, n) == 1,
+        finish: (ctx, out) => macFinal(ctx, out, _buffer.length, 32) == 1 && _buffer.length.value == 32,
+        free: ctxFree,
+        finalizer: NativeFinalizer(lib.lookup('EVP_MAC_CTX_free')),
+      );
+    } else {
+      final ctxNew = lib.lookupFunction<_NewC, _NewC>('HMAC_CTX_new');
+      final ctxFree = lib.lookupFunction<_FreeC, _Free>('HMAC_CTX_free');
+      final hmacInit = lib
+          .lookupFunction<
+            Int32 Function(Pointer<Void>, Pointer<Uint8>, Int32, Pointer<Void>, Pointer<Void>),
+            int Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Void>, Pointer<Void>)
+          >('HMAC_Init_ex');
+      final hmacUpdate = lib.lookupFunction<_CtxDataC, _CtxData>('HMAC_Update', isLeaf: true);
+      final hmacFinal = lib
+          .lookupFunction<
+            Int32 Function(Pointer<Void>, Pointer<Uint8>, Pointer<Void>),
+            int Function(Pointer<Void>, Pointer<Uint8>, Pointer<Void>)
+          >('HMAC_Final', isLeaf: true);
+      _newHmac = (key, length) {
+        final ctx = ctxNew();
+        if (ctx == nullptr) return nullptr;
+        if (hmacInit(ctx, key, length, md, nullptr) == 1) return ctx;
+        ctxFree(ctx);
+        return nullptr;
+      };
+      hmac = _Ops(
+        update: (ctx, data, n) => hmacUpdate(ctx, data, n) == 1,
+        finish: (ctx, out) => hmacFinal(ctx, out, nullptr) == 1,
+        free: ctxFree,
+        finalizer: NativeFinalizer(lib.lookup('HMAC_CTX_free')),
+      );
+    }
+  }
+
+  /// The versioned names only: an unversioned `libcrypto` may be any
+  /// version, or (on macOS) abort the process when loaded.
+  static _Libcrypto? load() {
+    for (final name in ['libcrypto.so.3', 'libcrypto.so.1.1']) {
+      final DynamicLibrary lib;
+      try {
+        lib = DynamicLibrary.open(name);
+      } on ArgumentError {
+        continue;
+      }
+      return _Libcrypto(lib);
+    }
+    return null;
+  }
+
+  late final Pointer<Void> Function() _newSha;
+  late final Pointer<Void> Function(Pointer<Uint8>, int) _newHmac;
+
+  @override
+  HashBackend get kind => HashBackend.libcrypto;
+  @override
+  late final _Ops sha, hmac;
+
+  @override
+  Pointer<Void> newSha() => _newSha();
+
+  @override
+  Pointer<Void> newHmac(Pointer<Uint8> key, int length) => _newHmac(key, length);
+}
+
+// ---------------------------------------------------------------------------
+// libsodium: SHA-256 in software.
 
 typedef _SizeC = Size Function();
 typedef _SizeF = int Function();
@@ -64,7 +499,6 @@ void useNativeHashing(DynamicLibrary lib) {
 /// libsodium's hashing, or `null` without libsodium: that of the first
 /// [Sodium] loaded, else that of [Sodium.instance], tried once.
 _NativeSha256? get _native {
-  if (_forcedDart) return null;
   if (_loaded == null && !_missing) {
     try {
       Sodium.instance;
@@ -120,8 +554,8 @@ final class _NativeSha256 {
   void _wipe(int stateSize) => stateView.fillRange(0, stateSize, 0);
 }
 
-final class _NativeHasher implements Sha256Hasher {
-  _NativeHasher(this._lib, Uint8List? key)
+final class _SodiumHasher implements Sha256Hasher {
+  _SodiumHasher(this._lib, Uint8List? key)
     : _hmac = key != null,
       _state = Uint8List(key != null ? _lib.hmacStateSize : _lib.hashStateSize) {
     final lib = _lib;
@@ -187,11 +621,18 @@ final class _DartHasher implements Sha256Hasher {
   final _sink = _DigestSink();
   late final Sink<List<int>> _input;
 
+  bool _closed = false;
+
   @override
-  void add(List<int> data) => _input.add(data);
+  void add(List<int> data) {
+    if (_closed) throw StateError('The hash is closed');
+    _input.add(data);
+  }
 
   @override
   Uint8List close() {
+    if (_closed) throw StateError('The hash is closed');
+    _closed = true;
     _input.close();
     return Uint8List.fromList(_sink.value!.bytes);
   }
@@ -206,11 +647,3 @@ final class _DigestSink implements Sink<dart_crypto.Digest> {
   @override
   void close() {}
 }
-
-/// For tests: hash in Dart even if libsodium is there ([native] false), or
-/// as usual again.
-void debugUseNativeHashing(bool native) {
-  _forcedDart = !native;
-}
-
-bool _forcedDart = false;

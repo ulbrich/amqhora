@@ -12,6 +12,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
+import kotlinx.serialization.json.longOrNull
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
@@ -206,6 +207,18 @@ class ConformanceTest {
                 val content = step.str("content").toByteArray(Charsets.UTF_8)
                 c.write(step.id("id"), content, step.str("media_type"), notes(step).copy(sealed = step.flag("sealed")))
             },
+            "create_file_with_content" to { c, s, step ->
+                s.ids.push(step.id("id"))
+                s.ids.push(step.id("new_version_id"))
+                c.createFileWithContent(
+                    step.id("parent"),
+                    step.str("name"),
+                    step.str("content").toByteArray(Charsets.UTF_8),
+                    step.str("media_type"),
+                    NodeOptions(sealedName = step.flag("sealed_name")),
+                    notes(step).copy(sealed = step.flag("sealed")),
+                )
+            },
             "set_head" to { c, _, step -> c.setHead(step.id("id"), step.id("version_id")) },
             "revert" to { c, s, step ->
                 s.ids.push(step.id("new_version_id"))
@@ -223,16 +236,10 @@ class ConformanceTest {
             },
             "use_as_container_preview" to { c, _, step -> c.useAsContainerPreview(step.id("id")) },
             "remove_previews" to { c, _, step -> c.removePreviews(step.id("id")) },
-            "sign_version" to { c, s, step ->
-                s.ids.push(step.id("new_signature_id"))
-                c.signVersion(step.id("id"), step.id("version_id"), testKey(step), step.strOrNull("signer") ?: "")
-            },
-            "sign_container" to { c, s, step ->
-                s.ids.push(step.id("new_signature_id"))
-                c.signContainer(testKey(step), step.strOrNull("signer") ?: "")
-            },
+            "sign_version" to { c, s, step -> sign(c, s, step, step.id("id"), step.id("version_id")) },
+            "sign_container" to { c, s, step -> sign(c, s, step, null, null) },
             "verify" to { c, _, step ->
-                val status = c.verify(step.id("id"))
+                val status = c.verifyWith(step.id("id"), verifyOptions(step)).status
                 if (status.text != step.str("result")) throw WrongResult("verify gives $status, want ${step["result"]}")
             },
             "add_password" to { c, s, step -> addSecret(c, s, step) },
@@ -273,6 +280,67 @@ class ConformanceTest {
         assertEquals(step.str("public_key"), hex(key.publicKey()), "the test key")
         return key
     }
+
+    /**
+     * A `sign_version` (of [version] in [file]) or `sign_container` step: Ed25519 with the step's key, or CMS. A CMS
+     * step with `build` signs through the library with an external signer that replays the fixture's signature value;
+     * one without stores the SignedData another program wrote.
+     */
+    private fun sign(c: Container, s: Scripted, step: JsonObject, file: Id?, version: Id?) {
+        s.ids.push(step.id("new_signature_id"))
+        val signer = step.strOrNull("signer") ?: ""
+        if (step.strOrNull("scheme") != "cms") {
+            if (version !=
+                null
+            ) {
+                c.signVersion(file!!, version, testKey(step), signer)
+            } else {
+                c.signContainer(testKey(step), signer)
+            }
+            return
+        }
+        val build = step["build"] as? JsonObject
+        if (build == null) {
+            c.storeCms(file, version, unhex(step.str("signature")), signer)
+            return
+        }
+        val certs = build.getValue("certificates").jsonArray.map { certificate(it.jsonPrimitive.content) }
+        val alg = CmsAlgorithm.fromText(build.str("algorithm")) ?: error("unknown algorithm ${build["algorithm"]}")
+        val raw = unhex(build.str("raw_signature"))
+        val replay =
+            object : CmsSigner {
+                override fun certificates() = certs
+
+                override fun algorithm() = alg
+
+                override fun signCms(signedAttributes: ByteArray) = raw.copyOf()
+            }
+        var options = CmsSignOptions(signingTime = (build["signing_time"] as? JsonPrimitive)?.longOrNull)
+        val token = build.strOrNull("timestamp_token")
+        if (token != null) {
+            val anchors =
+                (build["tsa_anchors"] as? JsonArray)?.map { certificate(it.jsonPrimitive.content) } ?: emptyList()
+            options =
+                options.copy(
+                    timestamper = { _, _ -> unhex(token) },
+                    tsaAnchors = anchors,
+                    time = if (anchors.isEmpty()) null else build.getValue("tsa_time").jsonPrimitive.long,
+                )
+        }
+        if (version !=
+            null
+        ) {
+            c.signVersionCms(file!!, version, replay, signer, options)
+        } else {
+            c.signContainerCms(replay, signer, options)
+        }
+    }
+
+    /** A verify step's trust anchors and time. */
+    private fun verifyOptions(step: JsonObject): VerifyOptions = VerifyOptions(
+        (step["anchors"] as? JsonArray)?.map { certificate(it.jsonPrimitive.content) } ?: emptyList(),
+        (step["time"] as? JsonPrimitive)?.longOrNull,
+    )
 
     /** Queues the data key and its key ID of an `add_password`, `add_key` or `rekey` step. */
     private fun queueDataKey(s: Scripted, step: JsonObject) {
@@ -416,6 +484,16 @@ class ConformanceTest {
                 val what = "step ${n + 1} (${step.str("op")} ${step["id"]})"
                 if (got != expect) return "$what: got $got, want $expect"
                 if (before != null && c.dump() != before) return "$what failed but changed the state"
+                // the library builds exactly the SignedData of the fixture
+                if (step.strOrNull("scheme") == "cms" && expect == "ok") {
+                    val sid = step.id("new_signature_id")
+                    val stored = c.signatures().first { it.id == sid }
+                    if (hex(stored.signature) != step.str("signature")) {
+                        return "$what: the stored SignedData differs\ngot:  ${hex(
+                            stored.signature,
+                        )}\nwant: ${step.str("signature")}"
+                    }
+                }
             }
             val dump = c.dump()
             val got = Json.parseToJsonElement(dump.toJson())
@@ -424,6 +502,7 @@ class ConformanceTest {
             }
             // Ed25519 is deterministic, but the dump leaves the signature bytes out: every signature must verify
             for (g in dump.signatures) {
+                if (g.scheme == "cms") continue // needs anchors and a time; the steps check it
                 val status =
                     try {
                         c.verify(Id.parse(g.id))
@@ -491,6 +570,9 @@ class ConformanceTest {
 
     @Test
     fun signatures() = runFile("signatures.json")
+
+    @Test
+    fun cms() = runFile("cms.json")
 
     @Test
     fun encryption() = runFile("encryption.json")

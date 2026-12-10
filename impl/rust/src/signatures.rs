@@ -1,6 +1,8 @@
-//! Signatures (README 2.10): Ed25519 signatures of one version or of the
-//! whole container. The checks, and their order, follow
-//! `spec/Amqhora/Signatures.lean`.
+//! Signatures (README 2.10): Ed25519 and CMS signatures of one version or
+//! of the whole container. The checks, and their order, follow
+//! `spec/Amqhora/Signatures.lean`. Signing runs its checks in a read
+//! transaction, signs without a transaction, and runs the same checks again
+//! in the write transaction that stores the signature.
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
@@ -8,10 +10,11 @@ use std::fmt::{self, Write as _};
 use rusqlite::params;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 
+use crate::cms::{self, Builder, CmsSignOptions, CmsSigner, Verification, VerifyOptions};
 use crate::container::{Container, Inner};
 use crate::content::Version;
 use crate::encryption::mac;
-use crate::error::{Code, Result, fail};
+use crate::error::{Code, Error, Result, fail};
 use crate::id::{ContentHash, Id, to_hex};
 use crate::rows::RowExt;
 use crate::validation::MAX_CREATED_BY_BYTES;
@@ -27,15 +30,30 @@ pub enum SignatureStatus {
     Changed,
     /// The signature is wrong, or the version no longer matches it.
     Invalid,
+    /// A correct CMS signature without a certification path to one of the
+    /// caller's trust anchors, or with one that breaks a rule of the path
+    /// (key usage, basic constraints, path length, critical extensions), for
+    /// the signer or the timestamp authority.
+    Untrusted,
+    /// A correct and trusted CMS signature with a certificate whose validity
+    /// ended before the time it is validated at.
+    Expired,
+    /// As [`SignatureStatus::Expired`], for a certificate whose validity
+    /// begins after that time.
+    NotYetValid,
 }
 
 impl SignatureStatus {
-    /// `valid`, `changed` or `invalid`.
+    /// `valid`, `changed`, `invalid`, `untrusted`, `expired` or
+    /// `not_yet_valid`.
     pub fn as_str(self) -> &'static str {
         match self {
             SignatureStatus::Valid => "valid",
             SignatureStatus::Changed => "changed",
             SignatureStatus::Invalid => "invalid",
+            SignatureStatus::Untrusted => "untrusted",
+            SignatureStatus::Expired => "expired",
+            SignatureStatus::NotYetValid => "not_yet_valid",
         }
     }
 }
@@ -51,7 +69,7 @@ impl fmt::Display for SignatureStatus {
 pub enum Scheme {
     /// Ed25519 with a public key of its own.
     Ed25519,
-    /// CMS (designed, not implemented: verifying one is `UNSUPPORTED_VERSION`).
+    /// CMS (RFC 5652): a detached SignedData with X.509 certificates.
     Cms,
 }
 
@@ -106,12 +124,13 @@ pub struct Signature {
 /// A key that signs with Ed25519, such as [`SigningKey`](crate::SigningKey).
 /// Implement it for keys kept elsewhere, e.g. in hardware.
 ///
-/// The container calls [`Ed25519Signer::sign`] while it holds its lock,
-/// inside the transaction that stores the signature: `sign` must not call
-/// that container (or one that waits for it), which would deadlock, and a
-/// slow signer, such as one that waits for a person, keeps every other call
-/// to the container waiting. [`Ed25519Signer::public_key`] is called
-/// before the lock is taken.
+/// The container calls [`Ed25519Signer::sign`] between the read transaction
+/// that runs the checks of signing and the write transaction that runs them
+/// again and stores the signature, so it holds no lock of the file, but it
+/// holds the container's own lock: `sign` must not call that container (or
+/// one that waits for it), which would deadlock, and a slow signer keeps
+/// every other call to the container waiting. [`Ed25519Signer::public_key`]
+/// is called before the lock is taken.
 pub trait Ed25519Signer {
     /// The 32 bytes of the public key.
     fn public_key(&self) -> [u8; 32];
@@ -138,7 +157,79 @@ impl Container {
     /// version is never pruned.
     pub fn sign_version(&self, file: Id, version: Id, key: &dyn Ed25519Signer, signer: &str) -> Result<Id> {
         let public = key.public_key();
-        self.insert_new(|i, sid, now| {
+        let mut sign = |payload: &[u8]| key.sign(payload).map(|s| s.to_vec());
+        self.sign_version_with(file, version, signer, Scheme::Ed25519, Some(&public), &mut sign)
+    }
+
+    /// Signs one version of a file with CMS: it builds a detached SignedData
+    /// (README 2.10) whose signature the external signer makes. The checks
+    /// and errors are those of [`Container::sign_version`]; with a
+    /// timestamper, a bad token is `INVALID_TIMESTAMP`, checked last. A
+    /// signer that does not fit the profile, or returns a signature that does
+    /// not verify with its certificate, is [`Error::Signing`]; one that
+    /// fails, or a timestamper that fails, [`Error::Signer`]. Nothing changes
+    /// then.
+    pub fn sign_version_cms(
+        &self,
+        file: Id,
+        version: Id,
+        cms_signer: &dyn CmsSigner,
+        signer: &str,
+        options: CmsSignOptions<'_>,
+    ) -> Result<Id> {
+        let builder = Builder::new(cms_signer, options)?;
+        let mut sign = |payload: &[u8]| builder.build(payload);
+        self.sign_version_with(file, version, signer, Scheme::Cms, None, &mut sign)
+    }
+
+    /// Signs the whole container as it is now with an Ed25519 key: every
+    /// file outside the trash that has content, with its current version.
+    /// Later changes do not make the signature wrong; [`Container::verify`]
+    /// reports them as [`SignatureStatus::Changed`].
+    pub fn sign_container(&self, key: &dyn Ed25519Signer, signer: &str) -> Result<Id> {
+        let public = key.public_key();
+        let mut sign = |payload: &[u8]| key.sign(payload).map(|s| s.to_vec());
+        self.sign_container_with(signer, Scheme::Ed25519, Some(&public), &mut sign)
+    }
+
+    /// Signs the whole container as it is now with CMS, as
+    /// [`Container::sign_container`] does with Ed25519 and with the errors of
+    /// [`Container::sign_version_cms`].
+    pub fn sign_container_cms(
+        &self,
+        cms_signer: &dyn CmsSigner,
+        signer: &str,
+        options: CmsSignOptions<'_>,
+    ) -> Result<Id> {
+        let builder = Builder::new(cms_signer, options)?;
+        let mut sign = |payload: &[u8]| builder.build(payload);
+        self.sign_container_with(signer, Scheme::Cms, None, &mut sign)
+    }
+
+    /// Stores a SignedData as another program wrote it: of `version` of
+    /// `file`, or of the container. It runs the checks of signing but takes
+    /// the bytes as they are. For tests.
+    #[doc(hidden)]
+    pub fn store_cms(&self, file_version: Option<(Id, Id)>, der: &[u8], signer: &str) -> Result<Id> {
+        let mut sign = |_: &[u8]| Ok(der.to_vec());
+        match file_version {
+            Some((file, version)) => self.sign_version_with(file, version, signer, Scheme::Cms, None, &mut sign),
+            None => self.sign_container_with(signer, Scheme::Cms, None, &mut sign),
+        }
+    }
+
+    /// Runs the checks of signing a version and stores what `sign` makes of
+    /// its payload.
+    fn sign_version_with(
+        &self,
+        file: Id,
+        version: Id,
+        signer: &str,
+        scheme: Scheme,
+        public: Option<&[u8]>,
+        sign: &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Id> {
+        let checks = |i: &Inner, _now: i64| {
             check_signer(signer)?;
             let n = i.file(file)?;
             let v = i.version_of(&n, version)?;
@@ -148,31 +239,80 @@ impl Container {
             if v.sealed && v.has_text {
                 i.require_key()?;
             }
-            let payload = i.version_payload(&v)?;
-            i.add_signature(sid, Some(version), key, &public, signer, &payload, now)
-        })
+            i.version_payload(&v)
+        };
+        self.sign_twice(Some(version), signer, scheme, public, sign, &checks)
     }
 
-    /// Signs the whole container as it is now with an Ed25519 key: every
-    /// file outside the trash that has content, with its current version.
-    /// Later changes do not make the signature wrong; [`Container::verify`]
-    /// reports them as [`SignatureStatus::Changed`].
-    pub fn sign_container(&self, key: &dyn Ed25519Signer, signer: &str) -> Result<Id> {
-        let public = key.public_key();
+    /// Runs the checks of signing the container and stores what `sign` makes
+    /// of its payload.
+    fn sign_container_with(
+        &self,
+        signer: &str,
+        scheme: Scheme,
+        public: Option<&[u8]>,
+        sign: &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Id> {
         let container = self.info().container_id;
-        self.insert_new(|i, sid, now| {
+        let checks = |i: &Inner, now: i64| {
             check_signer(signer)?;
-            let payload = i.container_payload(container, now)?;
-            i.add_signature(sid, None, key, &public, signer, &payload, now)
-        })
+            i.container_payload(container, now)
+        };
+        self.sign_twice(None, signer, scheme, public, sign, &checks)
+    }
+
+    /// Runs the checks of a signing operation (after the new ID's) in a read
+    /// transaction, calls `sign` on the payload outside any transaction, so
+    /// that a slow signer or timestamper holds no lock of the file, and then
+    /// runs the same checks again in the write transaction before storing. A
+    /// check that fails there wins, and the signature is discarded; so is one
+    /// of a payload that changed in between.
+    fn sign_twice(
+        &self,
+        version: Option<Id>,
+        signer: &str,
+        scheme: Scheme,
+        public: Option<&[u8]>,
+        sign: &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>,
+        checks: &dyn Fn(&Inner, i64) -> Result<Vec<u8>>,
+    ) -> Result<Id> {
+        let inner = self.guard();
+        let sid = inner.ids.next_id();
+        let now = inner.now();
+        let pass = |i: &Inner| {
+            i.check_new_id(sid)?;
+            checks(i, now)
+        };
+        let payload = inner.transaction(false, pass)?;
+        let signature = sign(&payload)?;
+        inner.transaction(true, |i| {
+            if pass(i)? != payload {
+                return Err(Error::Signing("the container changed while signing; sign again".into()));
+            }
+            i.add_signature(sid, version, scheme, public, &signature, signer, &payload, now)
+        })?;
+        Ok(sid)
     }
 
     /// Checks a signature and compares what it covers with the container as
     /// it is now. A signature of a sealed version with a comment or author
-    /// needs the container unlocked; a `cms` signature is
-    /// `UNSUPPORTED_VERSION`. Whether the key is trusted is the app's
-    /// decision.
+    /// needs the container unlocked. Whether an Ed25519 key is trusted is the
+    /// app's decision; a CMS signature needs trust anchors and a time
+    /// ([`Container::verify_with`]), without them it is at best
+    /// [`SignatureStatus::Untrusted`].
     pub fn verify(&self, id: Id) -> Result<SignatureStatus> {
+        self.verify_with(id, VerifyOptions::new()).map(|v| v.status)
+    }
+
+    /// Checks a signature as [`Container::verify`] does; a CMS signature also
+    /// against the trust anchors and at the time of `options` (README 2.10).
+    /// A SignedData that does not decode or is over a limit is `CORRUPT`, one
+    /// outside the profile `UNSUPPORTED_VERSION`. Anchors without a time are
+    /// an [`Error::InvalidArgument`].
+    pub fn verify_with(&self, id: Id, options: VerifyOptions) -> Result<Verification> {
+        if !options.anchors.is_empty() && options.time.is_none() {
+            return Err(Error::InvalidArgument("VerifyOptions with anchors needs a time".into()));
+        }
         let container = self.info().container_id;
         self.view(|i| {
             let Some(g) = i.signatures("WHERE id = ?", [id])?.into_iter().next() else {
@@ -188,20 +328,22 @@ impl Container {
                     Some(v)
                 }
             };
-            if g.scheme != Scheme::Ed25519 {
-                return Err(fail(
-                    Code::UnsupportedVersion,
-                    format!("{} signatures need a newer version of this library", g.scheme),
-                ));
-            }
-            if !ed25519_valid(g.public_key.as_deref(), &g.payload, &g.signature) {
-                return Ok(SignatureStatus::Invalid);
-            }
-            let (now, otherwise) = match &version {
-                None => (i.container_payload(container, g.created_at)?, SignatureStatus::Changed),
-                Some(v) => (i.version_payload(v)?, SignatureStatus::Invalid),
+            let now = || -> Result<SignatureStatus> {
+                let (now, otherwise) = match &version {
+                    None => (i.container_payload(container, g.created_at)?, SignatureStatus::Changed),
+                    Some(v) => (i.version_payload(v)?, SignatureStatus::Invalid),
+                };
+                Ok(if now == g.payload { SignatureStatus::Valid } else { otherwise })
             };
-            Ok(if now == g.payload { SignatureStatus::Valid } else { otherwise })
+            match g.scheme {
+                Scheme::Ed25519 => {
+                    if !ed25519_valid(g.public_key.as_deref(), &g.payload, &g.signature) {
+                        return Ok(Verification::of(SignatureStatus::Invalid));
+                    }
+                    Ok(Verification::of(now()?))
+                }
+                Scheme::Cms => cms::verify_cms(&g.signature, &g.payload, &options, now),
+            }
         })
     }
 
@@ -256,21 +398,21 @@ impl Inner {
         &self,
         sid: Id,
         version: Option<Id>,
-        key: &dyn Ed25519Signer,
-        public: &[u8; 32],
+        scheme: Scheme,
+        public: Option<&[u8]>,
+        signature: &[u8],
         signer: &str,
         payload: &[u8],
         now: i64,
     ) -> Result<()> {
-        let signature = key.sign(payload)?;
         let scope = if version.is_some() { "version" } else { "container" };
         let signer = (!signer.is_empty()).then_some(signer);
         self.conn
             .prepare_cached(
                 "INSERT INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, \
-                 created_at) VALUES (?, ?, ?, 'ed25519', ?, ?, ?, ?, ?)",
+                 created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )?
-            .execute(params![sid, scope, version, signer, &public[..], payload, &signature[..], now])?;
+            .execute(params![sid, scope, version, scheme.as_str(), signer, public, payload, signature, now])?;
         Ok(())
     }
 

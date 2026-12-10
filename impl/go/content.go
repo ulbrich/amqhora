@@ -82,6 +82,54 @@ func (c *Container) Write(ctx context.Context, file ID, content []byte, mediaTyp
 	return c.writeVersion(ctx, file, int64(len(content)), mediaType, note, hash, chunks)
 }
 
+// FileOption sets how CreateFileWithContent makes the file and its first
+// version: a NodeOption (SealedName) or a VersionOption (Sealed, WithComment,
+// WithAuthor).
+type FileOption interface {
+	applyFile(*nodeOptions, *versionNote)
+}
+
+func (o NodeOption) applyFile(n *nodeOptions, _ *versionNote)    { o(n) }
+func (o VersionOption) applyFile(_ *nodeOptions, v *versionNote) { o(v) }
+
+// CreateFileWithContent creates a file in parent with content as its first
+// version, in one transaction, and returns the file's ID. It creates and
+// writes as CreateFile and Write would, at the same time, with their checks
+// in that order: if either fails, nothing changes.
+func (c *Container) CreateFileWithContent(ctx context.Context, parent ID, name string, content []byte, mediaType string,
+	opts ...FileOption) (ID, error) {
+	var o nodeOptions
+	var note versionNote
+	for _, opt := range opts {
+		opt.applyFile(&o, &note)
+	}
+	sum := sha256.Sum256(content) // outside the lock: hashing takes time
+	hash, chunks := c.contentSource(content, sum, note)
+	create := c.createBody(ctx, KindFile, parent, name, o.sealed)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	id := c.ids.NextID()
+	vid := c.ids.NextID()
+	now := c.now()
+	write := c.writeBody(ctx, id, int64(len(content)), mediaType, note, hash, chunks)
+	err := c.transaction(ctx, true, func() error {
+		if err := c.checkNewID(ctx, id); err != nil {
+			return err
+		}
+		if err := create(id, now); err != nil {
+			return err
+		}
+		if err := c.checkNewID(ctx, vid); err != nil {
+			return err
+		}
+		return write(vid, now)
+	})
+	if err != nil {
+		return ID{}, err
+	}
+	return id, nil
+}
+
 // contentSource gives writeBody the hash and chunks of content whose SHA-256
 // is sum.
 func (c *Container) contentSource(content []byte, sum [32]byte, note versionNote) (func() ([]byte, error), func(emit func([]byte) error) error) {

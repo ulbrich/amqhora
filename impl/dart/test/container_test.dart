@@ -681,6 +681,40 @@ void main() {
       c.createFolder('still works');
     });
 
+    test('createFileWithContent creates and writes in one step', () {
+      final c = createContainer(p.join(dir.path, 'x.amqhora'));
+      addTearDown(c.close);
+      final file = c.createFileWithContent('a.txt', _bytes('hello'), mediaType: 'text/plain', comment: 'first');
+      final n = c.node(file)!;
+      final v = c.versions(file).single;
+      expect((n.isFile, n.name, n.head), (true, 'a.txt', v.id));
+      expect((v.label, v.comment, v.mediaType), ('1', 'first', 'text/plain'));
+      expect(c.read(file), _bytes('hello'));
+    });
+
+    test('a failed createFileWithContent leaves no file behind', () {
+      final db = sqlite3.openInMemory();
+      addTearDown(db.close);
+      final c = AmqhoraContainer.create(db);
+      final before = c.dump();
+      // the write checks fail after the node is inserted
+      expect(
+        () => c.createFileWithContent('a.txt', _bytes('x'), mediaType: 'bad'),
+        throwsAmqhora(AmqhoraErrorCode.invalidMediaType),
+      );
+      expect(c.dump(), before);
+      // a failure injected after the node and the blob are stored
+      db.execute("CREATE TEMP TRIGGER fail BEFORE INSERT ON main.versions BEGIN SELECT RAISE(ABORT, 'boom'); END");
+      expect(
+        () => c.createFileWithContent('a.txt', _bytes('x'), mediaType: 'text/plain'),
+        throwsA(isA<SqliteException>()),
+      );
+      expect(c.dump(), before);
+      db.execute('DROP TRIGGER temp.fail');
+      final file = c.createFileWithContent('a.txt', _bytes('x'), mediaType: 'text/plain');
+      expect(c.read(file), _bytes('x'));
+    });
+
     test('a failure inside a caller transaction rolls back only the operation', () {
       final db = sqlite3.openInMemory();
       addTearDown(db.close);

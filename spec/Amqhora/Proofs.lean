@@ -13,19 +13,25 @@ at the end for every container that operations can produce from a new one:
 * `softDelete_needs_deletable_subtree`: a soft delete succeeds only if
   everything it hides is deletable.
 * `versions_kept`: a version never disappears without a tombstone, and its
-  description never changes. That its blob keeps the same plain content when
-  it is sealed is not proven yet.
+  description never changes. That sealing keeps its plain content is in
+  `ProofsContent.lean`.
 * `content_frozen`: `write`, `setHead` and `revert` fail on a file that is not
   writable. (A deletable read-only file can still be purged as a whole.)
+* `createFileWithContent_ok_iff`, `createFileWithContent_error_iff`: creating
+  a file with content succeeds exactly when `createNode` and then `writeAs`
+  do, and otherwise fails with the first one's error; `_ok` and `_head`: it
+  adds just the new file, whose head is the new version.
 * `setProperty_ok`, `removeProperty_ok`: the app-property operations change
   nothing but the properties (`KeepsContent`), so every theorem above holds
   for them too.
 
-Still checked only by the test generator (`State.wellFormed`, listed in
-spec/README.md): a single root, valid parents, no cycles, unique and valid
-names, and the invariants of versions, heads and blobs. The propositions here
-are stated on their own; no lemma yet ties them to the Boolean checks of
-`wellFormed`.
+`Reachable` starts from a new container with a valid chunk size. More
+theorems build on this file: `ProofsTree.lean` (a single root, valid parents,
+no cycles, unique and valid names), `ProofsVersions.lean` (unique IDs,
+versions of existing files, heads, the chunk size) and `ProofsContent.lean`
+(sealing keeps plain content); those tie their propositions to the Boolean
+checks of `State.wellFormed`. What is still checked only by the test
+generator is listed in spec/README.md.
 -/
 import Amqhora.Ops
 
@@ -211,6 +217,106 @@ theorem revert_ok {file version vid comment createdBy now s s'}
   op_cases h
   all_goals pruned_from h
 
+/-- `writeAs` changes the file it writes and no other node. -/
+theorem writeAs_modifies {sealed file vid content mediaType comment createdBy now s s'}
+    (h : writeAs sealed file vid content mediaType comment createdBy now s = .ok s') :
+    ∃ f : Node → Node, (∀ m, (f m).id = m.id) ∧ s'.nodes = (s.modify file f).nodes ∧
+      s'.tombstones = s.tombstones ∧ VersionsKept s s' := by
+  simp only [writeAs, fileNode, checkWritable, checkVersionLength, requireKey, prune] at h
+  op_cases h
+  all_goals
+    subst h
+    refine ⟨_, ?_, rfl, rfl, ?_⟩
+    · intro _; rfl
+    · refine VersionsKept.trans ?_ (removeVersions_kept _ _)
+      exact VersionsKept.of_subset (by intro v hv; simp [State.modify, addVersion, hv]) rfl
+
+/-- `createFileWithContent` is `createNode` of a file, then `writeAs` on it. -/
+theorem createFileWithContent_eq (id parent : Id) (name : String) (nameSealed : Bool) (vid : Id)
+    (content mediaType : String) (comment createdBy : Option String) (sealed : Bool) (now : Time)
+    (s : State) :
+    createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now s =
+      (createNode .file id parent name nameSealed now s).bind
+        (writeAs sealed id vid content mediaType comment createdBy now) := rfl
+
+/-- Without sealing, it is `createFile`, then `write`. -/
+theorem createFileWithContent_plain (id parent : Id) (name : String) (vid : Id)
+    (content mediaType : String) (comment createdBy : Option String) (now : Time) (s : State) :
+    createFileWithContent id parent name false vid content mediaType comment createdBy false now s =
+      (createFile id parent name now s).bind (write id vid content mediaType comment createdBy now) := rfl
+
+/-- It succeeds exactly when `createNode` succeeds and `writeAs` succeeds on its result. -/
+theorem createFileWithContent_ok_iff {id parent name nameSealed vid content mediaType comment createdBy
+    sealed now s s'} :
+    createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now s =
+        .ok s' ↔
+      ∃ s1, createNode .file id parent name nameSealed now s = .ok s1 ∧
+        writeAs sealed id vid content mediaType comment createdBy now s1 = .ok s' := by
+  rw [createFileWithContent_eq]
+  cases createNode .file id parent name nameSealed now s <;> simp [Except.bind]
+
+/-- It fails with the error of `createNode`, or else with that of `writeAs`:
+the create checks come first. A failed operation returns no state, so nothing
+changes. -/
+theorem createFileWithContent_error_iff {id parent name nameSealed vid content mediaType comment createdBy
+    sealed now s e} :
+    createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now s =
+        .error e ↔
+      createNode .file id parent name nameSealed now s = .error e ∨
+        ∃ s1, createNode .file id parent name nameSealed now s = .ok s1 ∧
+          writeAs sealed id vid content mediaType comment createdBy now s1 = .error e := by
+  rw [createFileWithContent_eq]
+  cases createNode .file id parent name nameSealed now s <;> simp [Except.bind]
+
+/-- Changing a node appended with a fresh ID changes only that node. -/
+theorem modify_append_fresh {s : State} {n : Node} {f : Node → Node} (hf : s.find? n.id = none) :
+    (({ s with nodes := s.nodes ++ [n] } : State).modify n.id f).nodes =
+      s.nodes ++ [{ f n with changeCount := bumpChangeCount n.changeCount }] := by
+  simp only [State.find?, List.find?_eq_none] at hf
+  simp only [State.modify, List.map_append, List.map_cons, List.map_nil, beq_self_eq_true, ite_true]
+  congr 1
+  conv => rhs; rw [← List.map_id s.nodes]
+  apply List.map_congr_left
+  intro m hm
+  simp [hf m hm]
+
+/-- On success the container has one node more, the new file, and keeps every
+other node, every tombstone and the content of every version. -/
+theorem createFileWithContent_ok {id parent name nameSealed vid content mediaType comment createdBy
+    sealed now s s'}
+    (h : createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now s =
+      .ok s') :
+    ∃ n : Node, n.id = id ∧ s.find? id = none ∧ id ∉ s.tombstones ∧ s'.nodes = s.nodes ++ [n] ∧
+      s'.tombstones = s.tombstones ∧ VersionsKept s s' := by
+  obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
+  obtain ⟨hf, ht, rfl⟩ := createNode_ok h1
+  obtain ⟨f, hid, hn, ht', hv⟩ := writeAs_modifies h2
+  let n : Node := { Node.new .file id (some parent) name now with nameSealed }
+  have hnid : n.id = id := rfl
+  refine ⟨{ f n with changeCount := bumpChangeCount n.changeCount }, by simp [hid, hnid], hf,
+    by simpa using ht, ?_, ht', ?_⟩
+  · exact hn.trans (modify_append_fresh (n := n) hf)
+  · exact (VersionsKept.of_subset (fun _ hv => hv) rfl).trans hv
+
+/-- After `writeAs`, the new version is the file's head. -/
+theorem writeAs_head {sealed file vid content mediaType comment createdBy now s s'}
+    (h : writeAs sealed file vid content mediaType comment createdBy now s = .ok s') {n : Node}
+    (hn : n ∈ s.nodes) (hid : n.id = file) : ∃ n' ∈ s'.nodes, n'.id = file ∧ n'.head = some vid := by
+  simp only [writeAs, fileNode, checkWritable, checkVersionLength, requireKey, prune] at h
+  op_cases h
+  all_goals
+    subst h
+    exact ⟨_, List.mem_map.2 ⟨n, hn, rfl⟩, by simp [hid], by simp [hid]⟩
+
+/-- On success the new file's head is the new version. -/
+theorem createFileWithContent_head {id parent name nameSealed vid content mediaType comment createdBy
+    sealed now s s'}
+    (h : createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now s =
+      .ok s') : ∃ n ∈ s'.nodes, n.id = id ∧ n.head = some vid := by
+  obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
+  obtain ⟨_, _, rfl⟩ := createNode_ok h1
+  exact writeAs_head h2 (List.mem_append_right _ (List.mem_singleton_self _)) rfl
+
 /-- Operations that leave the nodes alone: app properties, the version trash,
 removing unused content, previews. -/
 def KeepsNodes (s s' : State) : Prop :=
@@ -276,9 +382,40 @@ theorem signContainer_ok {sid signer publicKey now s s'}
   op_cases h
   all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
 
-theorem verify_ok {sid s s'} (h : verify sid s = .ok s') : s' = s := by
+theorem verify_ok {sid o s s'} (h : verify sid o s = .ok s') : s' = s := by
   simp only [verify] at h
   op_cases h
+
+/-- Ed25519 verification never fails with `CORRUPT` or `UNSUPPORTED_VERSION`:
+those come only from a CMS signature's bytes. -/
+theorem verifyStatus_ed25519 {s : State} {g : Signature} {o : VerifyOpts} (h : g.cms = none) :
+    s.verifyStatus g o = .ok (s.verifyResult g) := by
+  simp [State.verifyStatus, h]
+
+/-- A CMS signature over the size limit is `CORRUPT`, whatever else holds. -/
+theorem cmsStatus_too_large {s : State} {g : Signature} {c : Cms} {o : VerifyOpts}
+    (h : c.size > maxCmsBytes) : s.cmsStatus g c o = .error .corrupt := by
+  simp [State.cmsStatus, h, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
+
+/-- A path the greedy search finds never has more than `maxChainCerts`
+certificates. -/
+theorem buildPath_length {anchors pool : List Cert} :
+    ∀ {fuel : Nat} {path p : List Cert}, buildPath anchors pool fuel path = some p →
+      p.length ≤ path.length + fuel
+  | 0, _, _, h => by simp [buildPath] at h
+  | _ + 1, [], _, h => by simp [buildPath] at h
+  | fuel + 1, c :: rest, p, h => by
+    simp only [buildPath] at h
+    split at h
+    · simp at h; subst h; simp; omega
+    · split at h
+      · have := buildPath_length h; simp at this ⊢; omega
+      · simp at h
+
+theorem pathTo_length {anchors pool : List Cert} {leaf : Cert} {p : List Cert}
+    (h : pathTo anchors pool leaf = some p) : p.length ≤ maxChainCerts := by
+  have := buildPath_length h
+  simp [maxChainCerts] at this ⊢; omega
 
 theorem addKey_ok {wid secret label dataKey keyId now s s'}
     (h : addKey wid secret label dataKey keyId now s = .ok s') : KeepsNodes s s' := by
@@ -502,7 +639,7 @@ theorem outcome {op : Op} {s s' : State} (h : op.apply s = .ok s') : Outcome s s
   | removePreviews node => exact .keeps (removePreviews_ok h)
   | signVersion file version sid signer publicKey now => exact .keeps (signVersion_ok h)
   | signContainer sid signer publicKey now => exact .keeps (signContainer_ok h)
-  | verify sid => exact .same (verify_ok h)
+  | verify sid o => exact .same (verify_ok h)
   | addKey wid secret label dataKey keyId now => exact .keeps (addKey_ok h)
   | unlock secret => exact .keeps (unlock_ok h)
   | lock => exact .keeps (lock_ok h)
@@ -518,6 +655,9 @@ theorem outcome {op : Op} {s s' : State} (h : op.apply s = .ok s') : Outcome s s
     obtain ⟨f, h1, h2, h3, h4⟩ := sealNode_ok h
     exact .maps f h1 h2 h3 h4
   | rekey wid secret label dataKey keyId now => exact .keeps (rekey_ok h)
+  | createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now =>
+    obtain ⟨n, hid, hf, ht, hn, ht', hv⟩ := createFileWithContent_ok h
+    refine .adds [n] (by simp [hid, hf, ht]) (by simp) hn ht' hv
 
 /-! ### The theorems -/
 
@@ -731,7 +871,8 @@ operations can produce. -/
 
 /-- The states operations can produce from a new container. -/
 inductive Reachable : State → Prop
-  | empty (now : Time) (chunkSize : Nat) : Reachable (State.empty now chunkSize)
+  | empty (now : Time) (chunkSize : Nat) : validChunkSize chunkSize = true →
+      Reachable (State.empty now chunkSize)
   | step {s s' : State} (op : Op) : Reachable s → op.apply s = .ok s' → Reachable s'
 
 theorem empty_nodeIdsUnique (now : Time) (chunkSize : Nat) :
@@ -745,13 +886,13 @@ theorem empty_noTombstonedNodes (now : Time) (chunkSize : Nat) :
 /-- Node IDs are unique in every container. -/
 theorem reachable_nodeIdsUnique {s : State} (h : Reachable s) : NodeIdsUnique s := by
   induction h with
-  | empty now chunkSize => exact empty_nodeIdsUnique now chunkSize
+  | empty now chunkSize _ => exact empty_nodeIdsUnique now chunkSize
   | step _ _ hop ih => exact ids_stay_unique ih hop
 
 /-- No node carries a tombstoned ID in any container. -/
 theorem reachable_noTombstonedNodes {s : State} (h : Reachable s) : NoTombstonedNodes s := by
   induction h with
-  | empty now chunkSize => exact empty_noTombstonedNodes now chunkSize
+  | empty now chunkSize _ => exact empty_noTombstonedNodes now chunkSize
   | step _ _ hop ih => exact hard_deleted_never_return ih hop
 
 /-- A non-deletable node survives every single operation, in every container.

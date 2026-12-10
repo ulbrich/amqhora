@@ -10,8 +10,8 @@ use crate::container::{Container, Inner};
 use crate::encryption::{CIPHER, DataKey, Hasher, open_with, seal_context};
 use crate::error::{Code, Result, fail};
 use crate::id::{ContentHash, Id};
-use crate::node::Node;
-use crate::options::MAX_CHUNK_SIZE;
+use crate::node::{Kind, Node};
+use crate::options::{MAX_CHUNK_SIZE, NodeOptions};
 use crate::rows::{RowExt, VERSION_SELECT, blob, version_context};
 use crate::validation::{MAX_COMMENT_BYTES, MAX_CREATED_BY_BYTES, MAX_VERSION_BYTES, valid_media_type};
 
@@ -138,6 +138,35 @@ impl Container {
         self.insert_new(|i, vid, now| {
             i.write_body(file, content.len() as u64, media_type, &options, &mut source, vid, now)
         })
+    }
+
+    /// Creates a file in `parent` with `content` as its first version, in
+    /// one transaction, and returns the file's ID. It creates and writes as
+    /// [`Container::create_file_with`] and [`Container::write`] would, at the
+    /// same time, with their checks in that order: if either fails, nothing
+    /// changes.
+    pub fn create_file_with_content(
+        &self,
+        parent: Id,
+        name: &str,
+        content: &[u8],
+        media_type: &str,
+        node: NodeOptions,
+        version: VersionOptions,
+    ) -> Result<Id> {
+        let sum: [u8; 32] = Sha256::digest(content).into(); // outside the lock: hashing takes time
+        let mut source = Bytes { content, sum };
+        let inner = self.guard();
+        let id = inner.ids.next_id();
+        let vid = inner.ids.next_id();
+        let now = inner.now();
+        inner.transaction(true, |i| {
+            i.check_new_id(id)?;
+            i.create_body(Kind::File, parent, name, node.sealed_name, id, now)?;
+            i.check_new_id(vid)?;
+            i.write_body(id, content.len() as u64, media_type, &version, &mut source, vid, now)
+        })?;
+        Ok(id)
     }
 
     /// Makes an older version the current one; the next write starts a

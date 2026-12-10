@@ -30,6 +30,10 @@ err = c.SetHead(ctx, readme, v1)          // back to "1"; the next Write branche
 _, err = c.Revert(ctx, readme, v2)        // or copy v2 as a new version on top
 content, err := c.Read(ctx, readme)       // nil while a file has no content
 versions, err := c.Versions(ctx, readme)  // oldest first; Label is "1", "2", "1.1.1", …
+// a file with version "1" in one transaction: no empty file if the write fails;
+// takes NodeOption and VersionOption values
+todo, err := c.CreateFileWithContent(ctx, docs, "todo.txt", []byte("milk"), "text/plain",
+	amqhora.WithComment("First"))
 
 if errors.Is(err, amqhora.ErrNameTaken) { ... }
 ```

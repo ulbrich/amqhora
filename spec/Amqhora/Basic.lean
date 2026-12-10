@@ -27,6 +27,17 @@ def Kind.code : Kind → String
   | .folder => "folder"
   | .file => "file"
 
+/-- What an operation may create: a folder or a file. There is one root, made
+with the container. -/
+inductive NewKind where
+  | folder
+  | file
+  deriving DecidableEq, Repr, Inhabited
+
+def NewKind.toKind : NewKind → Kind
+  | .folder => .folder
+  | .file => .file
+
 /-- One row of the `nodes` table. -/
 structure Node where
   id : Id
@@ -105,9 +116,16 @@ inductive Error where
   | invalidKey
   | signed
   | otherContainer
-  /-- Damage found by an operation. Only `merge` reports it in the model: a
-  copy whose root is missing, tombstoned, not of type root or has a parent. -/
+  /-- Damage found by an operation. In the model `merge` reports it for a
+  copy whose root is missing, tombstoned, not of type root or has a parent,
+  and `verify` for a CMS signature that does not decode or is over a limit. -/
   | corrupt
+  /-- Needs a newer library: in the model, a CMS signature outside the
+  profile of README 2.10. -/
+  | unsupportedVersion
+  /-- The RFC 3161 token a timestamper returned while signing is not one
+  `verify` would accept (README 2.10). -/
+  | invalidTimestamp
   deriving DecidableEq, Repr
 
 def Error.code : Error → String
@@ -139,6 +157,8 @@ def Error.code : Error → String
   | .signed => "SIGNED"
   | .otherContainer => "OTHER_CONTAINER"
   | .corrupt => "CORRUPT"
+  | .unsupportedVersion => "UNSUPPORTED_VERSION"
+  | .invalidTimestamp => "INVALID_TIMESTAMP"
 
 /-- A SHA-256 hash as 64 lowercase hex digits. -/
 abbrev Hash := String
@@ -203,19 +223,149 @@ structure Preview where
   sealed : Bool := false
   deriving DecidableEq, Repr, Inhabited
 
+/-! ### CMS signatures, abstractly
+
+The model does no cryptography and parses no DER. A CMS signature (README
+2.10) is described by the facts an implementation finds in its bytes; the
+conformance tests take them from the fixtures (`spec/fixtures/cms`). The
+model fixes how they combine: the order of the checks and which status or
+error code each outcome gives (`State.cmsStatus`). -/
+
+/-- What path validation needs to know about one X.509 certificate. -/
+structure Cert where
+  /-- The certificate, DER as hex (only for the conformance tests). -/
+  der : String := ""
+  /-- Subject and issuer names. Implementations compare the DER of the names
+  byte for byte. -/
+  subject : String
+  issuer : String
+  /-- Which key pair the certificate certifies, and which one signed it: `p`
+  issued `c` when `p.subject = c.issuer` and `p.key = c.signedBy` (the
+  signature verifies with `p`'s key, its algorithm in the profile). -/
+  key : Nat
+  signedBy : Nat
+  /-- Basic constraints with `cA` true. -/
+  ca : Bool := false
+  /-- `pathLenConstraint`, if there is one. -/
+  pathLen : Option Nat := none
+  /-- Key usage absent, or with `keyCertSign`. -/
+  certSign : Bool := true
+  /-- Key usage absent, or with `digitalSignature` or `nonRepudiation`. -/
+  docSign : Bool := true
+  /-- Extended key usage present, with `id-kp-timeStamping`. -/
+  timeStamping : Bool := false
+  /-- A critical extension other than key usage, basic constraints, extended
+  key usage, certificate policies and subject alternative name. -/
+  unknownCritical : Bool := false
+  /-- The validity period, Unix milliseconds, both ends included. -/
+  notBefore : Time
+  notAfter : Time
+  deriving DecidableEq, Repr, Inhabited
+
+/-- An RFC 3161 timestamp token over the signature value. -/
+structure Timestamp where
+  /-- The token's signature verifies with the TSA's certificate, its
+  message digest is that of its `TSTInfo`, and the `TSTInfo`'s message
+  imprint is the hash of the signature value it stamps. -/
+  ok : Bool
+  /-- The token's `certificates`, in stored order. -/
+  certs : List Cert
+  /-- The TSA's certificate. -/
+  signer : Cert
+  /-- `genTime`, Unix milliseconds. -/
+  genTime : Time
+  /-- The token decodes (a SignedData with a `TSTInfo`), and is in the
+  profile. -/
+  decodes : Bool := true
+  inProfile : Bool := true
+  deriving DecidableEq, Repr, Inhabited
+
+/-- How the library built a SignedData with an external signer: what the
+signer gave it. Only for the conformance tests, which replay the signer. -/
+structure CmsBuild where
+  /-- The signer's certificate, then the others it supplies, DER as hex. -/
+  certificates : List String
+  /-- `ecdsa-sha256`, `rsa-pss-sha256`, … (README 2.10). -/
+  algorithm : String
+  signingTime : Option Time
+  /-- What the signer returned for the signed attributes, hex. -/
+  rawSignature : String
+  /-- What the caller's timestamper returned for the signature value (an
+  RFC 3161 token, hex), if the caller gave one (CAdES-T); its facts are the
+  `Cms`'s `timestamp`. -/
+  timestampToken : Option String := none
+  /-- The sign options: anchors to check the TSA's path against (none: no
+  path check) and the time to check it at. -/
+  tsaAnchors : List Cert := []
+  tsaTime : Time := 0
+  deriving DecidableEq, Repr, Inhabited
+
+/-- A detached CMS SignedData as the facts found in its bytes. -/
+structure Cms where
+  /-- The DER as hex (only for the conformance tests). -/
+  der : String := ""
+  /-- Its length in bytes. -/
+  size : Nat
+  /-- The bytes decode as the ASN.1 types of README 2.10: ContentInfo,
+  SignedData, SignerInfo, X.509 certificates, attributes, the timestamp
+  token and its TSTInfo. -/
+  decodes : Bool := true
+  /-- Everything is in the profile of README 2.10 (versions, algorithms,
+  keys, one SignerInfo, the signed attributes it needs, the signer's
+  certificate inside). -/
+  inProfile : Bool := true
+  /-- The `certificates`, in stored order. -/
+  certs : List Cert := []
+  /-- The signer's certificate (found by issuer and serial number). -/
+  signer : Cert := default
+  /-- The payload whose hash the `message-digest` attribute holds (empty if
+  it is the hash of nothing in particular). -/
+  attests : String := ""
+  /-- The signature over the signed attributes verifies with the signer's
+  key, and `signing-certificate-v2` names the signer's certificate. -/
+  sigOk : Bool := true
+  timestamp : Option Timestamp := none
+  /-- How the library built it, if it did. -/
+  build : Option CmsBuild := none
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The two schemes, and what a signature stores besides its payload. -/
+inductive SigKey where
+  /-- The Ed25519 public key as 64 hex digits. -/
+  | ed25519 (publicKey : String)
+  | cms (c : Cms)
+  deriving DecidableEq, Repr, Inhabited
+
 /-- One row of the `signatures` table, without the signature bytes: the model
 fixes what is signed, the implementations sign it with Ed25519 (checked
-against the test vectors of RFC 8032). -/
+against the test vectors of RFC 8032), or build a CMS SignedData. -/
 structure Signature where
   id : Id
   /-- `none` for a signature of the whole container. -/
   version : Option Id
   signer : Option String
-  /-- The Ed25519 public key as 64 hex digits. -/
+  /-- The Ed25519 public key as 64 hex digits; empty for CMS. -/
   publicKey : String
   /-- The exact signed bytes: RFC 8785 canonical JSON. -/
   payload : String
   createdAt : Time
+  /-- `some` for scheme `cms`. -/
+  cms : Option Cms := none
+  deriving DecidableEq, Repr, Inhabited
+
+def SigKey.publicKey : SigKey → String
+  | .ed25519 k => k
+  | .cms _ => ""
+
+def SigKey.cms? : SigKey → Option Cms
+  | .ed25519 _ => none
+  | .cms c => some c
+
+/-- What `verify` is given for a CMS signature: the trust anchors and the
+time to validate at (Unix milliseconds). Ed25519 ignores both. -/
+structure VerifyOpts where
+  anchors : List Cert := []
+  time : Time := 0
   deriving DecidableEq, Repr, Inhabited
 
 /-- The default for `meta.chunk_size`: 4 MiB. -/
@@ -236,6 +386,13 @@ def maxPropertyValueBytes : Nat := 65536
 def maxMediaTypeBytes : Nat := 255
 def maxCommentBytes : Nat := 65536
 def maxCreatedByBytes : Nat := 1024
+
+/-- Limits of a CMS signature (README 2.10, R13): its DER, the certificates
+in it (and in its timestamp token), and a certification path, signer and
+anchor included. -/
+def maxCmsBytes : Nat := 65536
+def maxCmsCerts : Nat := 8
+def maxChainCerts : Nat := 6
 
 /-- What unlocks the data key: a password (`kdf = 'argon2id'`) or a 256-bit
 key from the app (`kdf = 'raw'`). The model compares secrets; the

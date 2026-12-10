@@ -658,6 +658,113 @@ class MergeTest {
         assertEquals((MAX_DEPTH until n).reversed().map { ConflictKind.TOO_DEEP to id(it) }, moves)
     }
 
+    /**
+     * A chain of [depth] folders changed later the deeper they are, plus [leaves] nodes with smaller IDs, one under each
+     * of its lowest folders. Each leaf is too deep and moves the folder above it.
+     */
+    private fun chainWithLeaves(depth: Long, leaves: Long): List<TreeNode> {
+        fun chain(k: Long) = id(1_000_000 + k)
+        val nodes = arrayListOf(TreeNode(Id.ROOT, null, 0))
+        for (j in 0 until leaves) nodes.add(TreeNode(id(j + 1), chain(depth - j), 0))
+        for (k in 1..depth) nodes.add(TreeNode(chain(k), if (k == 1L) Id.ROOT else chain(k - 1), k))
+        return nodes
+    }
+
+    // Walking each leaf's path up to the root took quadratic time.
+    @Test
+    fun chainWithLeavesIsFast() {
+        val depth = 40_000L
+        val leaves = 20_000L
+        val nodes = chainWithLeaves(depth, leaves)
+        val start = System.nanoTime()
+        val moves = treeMoves(nodes)
+        val took = (System.nanoTime() - start) / 1_000_000
+        // one per leaf, then every 255th of the rest of the chain
+        assertEquals((leaves + (depth - leaves - 1) / MAX_DEPTH).toInt(), moves.size)
+        assertTrue(took < 500, "took $took ms")
+    }
+
+    /**
+     * The moves with the depth fix this replaced, which walks the whole path of each node too deep: cycles broken as
+     * [treeMoves] does, then for each node too deep the moves from one walk up.
+     */
+    private fun treeMovesByPathWalk(nodes: List<TreeNode>): List<Pair<ConflictKind, Id>> {
+        val n = nodes.size
+        val index = HashMap<Id, Int>()
+        for ((k, x) in nodes.withIndex()) index[x.id] = k
+        val top = -1
+        val missing = -2
+        val up = IntArray(n) { k -> nodes[k].parent?.let { index[it] ?: missing } ?: top }
+        val root = index.getValue(Id.ROOT)
+        val moves = ArrayList(treeMoves(nodes).filter { it.first == ConflictKind.CYCLE })
+        for ((_, mover) in moves) up[index.getValue(mover)] = root
+
+        fun later(x: Int, y: Int): Boolean {
+            val a = nodes[x]
+            val b = nodes[y]
+            return a.changedAt > b.changedAt || (a.changedAt == b.changedAt && a.id > b.id)
+        }
+        val path = ArrayList<Int>()
+        val marks = ArrayList<Int>()
+        for (start in 0 until n) {
+            path.clear()
+            path.add(start)
+            var x = up[start]
+            while (path.size <= n && x >= 0) {
+                path.add(x)
+                x = up[x]
+            }
+            var depth = path.size - 1 + if (x == missing) 1 else 0
+            if (depth <= MAX_DEPTH) continue
+            marks.clear()
+            for (i in 0 until depth - 1) {
+                if (marks.isEmpty() || later(path[i], path[marks.last()])) marks.add(i)
+            }
+            while (depth > MAX_DEPTH) {
+                val i = marks.removeAt(marks.size - 1)
+                up[path[i]] = root
+                moves.add(ConflictKind.TOO_DEEP to nodes[path[i]].id)
+                depth = i + 1
+            }
+        }
+        return moves
+    }
+
+    // Random trees with cycles, chains deeper than 255 levels and missing parents: the same moves as the depth fix
+    // this replaced.
+    @Test
+    fun sameMovesAsByPathWalk() {
+        val rng = Rng(13)
+        var deepRounds = 0
+        for (round in 0 until 300) {
+            val n = 1 + rng.next(1500).toInt()
+            val jumps = listOf(1L, 5L, 30L)[rng.next(3).toInt()]
+            val parents = ArrayList<Long?>(n)
+            for (k in 0 until n) {
+                val x = rng.next(1000)
+                parents.add(
+                    when {
+                        x < jumps || k == 0 -> rng.next(n + 1L) // anywhere: a cycle or a branch
+                        x < jumps + 3 -> n + 5L // missing
+                        x < jumps + 6 -> 0L
+                        else -> k.toLong()
+                    },
+                )
+            }
+            val changed =
+                when (round % 3) {
+                    0 -> (0 until n).map { rng.next(5) }
+                    1 -> (0 until n).map { it.toLong() }
+                    else -> (0 until n).map { -it.toLong() }
+                }
+            val nodes = nodesOf(parents, changed)
+            val moves = treeMoves(nodes)
+            if (moves.any { it.first == ConflictKind.TOO_DEEP }) deepRounds++
+            assertEquals(treeMovesByPathWalk(nodes), moves, "round $round")
+        }
+        assertTrue(deepRounds >= 50, "only $deepRounds rounds had nodes too deep")
+    }
+
     // 3,000 versions on top of one, whose strings do not descend from it ("1.k.1" on "5"): each gets a new branch.
     // Finding a free branch looked at every string for every branch number, for each version.
     @Test

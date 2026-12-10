@@ -484,6 +484,171 @@ func TestMergeDeepChain(t *testing.T) {
 	}
 }
 
+// deepChainWithLeaves is step 4's input for a copy holding a chain of depth
+// folders changed later the deeper they are, plus leaves files with smaller
+// IDs, one under each of its lowest folders. Each file is too deep and moves
+// the folder above it: walking each file's path up to the root takes
+// quadratic time.
+func deepChainWithLeaves(depth, leaves int) *mergeResult {
+	m := &mergeResult{nodes: map[ID]*mNode{}}
+	m.nodes[RootID] = &mNode{id: RootID, kind: string(KindRoot)}
+	id := func(tag byte, k int) ID {
+		var b ID
+		b[0] = tag
+		binary.BigEndian.PutUint32(b[12:], uint32(k))
+		return b
+	}
+	for k := 1; k <= depth; k++ {
+		parent := RootID
+		if k > 1 {
+			parent = id(0x7f, k-1)
+		}
+		m.nodes[id(0x7f, k)] = &mNode{id: id(0x7f, k), parent: &parent, kind: "folder", name: fmt.Sprint(k), changedAt: int64(k)}
+	}
+	for j := range leaves {
+		parent := id(0x7f, depth-j)
+		m.nodes[id(0x10, j)] = &mNode{id: id(0x10, j), parent: &parent, kind: "file", name: "f"}
+	}
+	m.nodeOrder = sortedIDs(m.nodes)
+	return m
+}
+
+// TestFixDepthOfADeepChainWithLeaves checks that the depth fix takes less
+// than quadratic time on deepChainWithLeaves.
+func TestFixDepthOfADeepChainWithLeaves(t *testing.T) {
+	const depth, leaves = 20000, 10000
+	m := deepChainWithLeaves(depth, leaves)
+	start := time.Now()
+	m.fixDepth()
+	took := time.Since(start)
+	t.Logf("a chain of %d folders and %d files: %d moved in %v", depth, leaves, len(m.conflicts), took)
+	// one per file, then every 255th of the rest of the chain
+	if want := leaves + (depth-leaves-1)/maxDepth; len(m.conflicts) != want {
+		t.Fatalf("%d moved, want %d", len(m.conflicts), want)
+	}
+	if took > time.Second {
+		t.Fatalf("fixing the depth took %v", took)
+	}
+}
+
+// TestFixTreeAsBefore checks step 4 against the same steps with
+// fixDepthByPathWalk, the depth fix it replaced.
+func TestFixTreeAsBefore(t *testing.T) {
+	rounds := 400
+	if testing.Short() {
+		rounds = 50
+	}
+	kinds := map[ConflictKind]int{}
+	for seed := range uint64(rounds) {
+		fast, slow := randomTree(seed+1000), randomTree(seed+1000)
+		fast.fixTree()
+		root := RootID
+		for _, id := range slow.nodeOrder {
+			n := slow.nodes[id]
+			if n.kind != string(KindRoot) && n.parent != nil && slow.nodes[*n.parent] == nil {
+				slow.modify(n).parent = &root
+				slow.conflict(ConflictOrphaned, id)
+			}
+		}
+		slow.fixCycles()
+		fixDepthByPathWalk(slow)
+		slow.fixNames()
+		if !reflect.DeepEqual(fast.conflicts, slow.conflicts) {
+			t.Fatalf("seed %d: conflicts %v, want %v", seed, fast.conflicts, slow.conflicts)
+		}
+		for _, c := range fast.conflicts {
+			kinds[c.Kind]++
+		}
+		for _, id := range fast.nodeOrder {
+			x, y := fast.nodes[id], slow.nodes[id]
+			if !sameID(x.parent, y.parent) || x.name != y.name || x.changeCount != y.changeCount {
+				t.Fatalf("seed %d: node %v differs", seed, id)
+			}
+		}
+	}
+	t.Logf("conflicts: %v", kinds)
+	for _, k := range []ConflictKind{ConflictOrphaned, ConflictCycle, ConflictTooDeep, ConflictRenamed} {
+		if kinds[k] == 0 {
+			t.Fatalf("no %v conflicts", k)
+		}
+	}
+}
+
+// fixDepthByPathWalk is the depth fix as it was: for each node too deep, a
+// walk up its whole path, which takes quadratic time on deepChainWithLeaves.
+func fixDepthByPathWalk(m *mergeResult) {
+	root := RootID
+	var path []ID
+	var marks []int
+	for _, id := range m.nodeOrder {
+		path = append(path[:0], id)
+		for p := m.nodes[id].parent; p != nil && len(path) <= len(m.nodes); p = m.nodes[*p].parent {
+			path = append(path, *p)
+			if m.nodes[*p] == nil {
+				break
+			}
+		}
+		depth := len(path) - 1
+		if depth <= maxDepth {
+			continue
+		}
+		marks = marks[:0]
+		for i, x := range path[:len(path)-2] {
+			if len(marks) == 0 || later(m.nodes[x].changedAt, x, m.nodes[path[marks[len(marks)-1]]].changedAt, path[marks[len(marks)-1]]) {
+				marks = append(marks, i)
+			}
+		}
+		for depth > maxDepth {
+			i := marks[len(marks)-1]
+			marks = marks[:len(marks)-1]
+			m.modify(m.nodes[path[i]]).parent = &root
+			m.conflict(ConflictTooDeep, path[i])
+			depth = i + 1
+		}
+	}
+}
+
+// randomTree is step 4's input for a random tree with cycles, orphans,
+// chains deeper than maxDepth and clashing names.
+func randomTree(seed uint64) *mergeResult {
+	r := rand.New(rand.NewPCG(seed, 2))
+	m := &mergeResult{nodes: map[ID]*mNode{}}
+	size, order := 1+r.IntN(1200), r.IntN(3) // changed at random, as the chain goes, or against it
+	ids := []ID{RootID}
+	m.nodes[RootID] = &mNode{id: RootID, kind: string(KindRoot)}
+	for range size {
+		var id ID
+		id[0] = 1
+		binary.BigEndian.PutUint64(id[8:], r.Uint64())
+		if m.nodes[id] != nil {
+			continue
+		}
+		ids = append(ids, id)
+		at := []int64{int64(r.IntN(5)), int64(len(ids)), -int64(len(ids))}[order]
+		m.nodes[id] = &mNode{id: id, kind: "folder", name: []string{"a", "b", "a (2)"}[r.IntN(3)], changedAt: at}
+	}
+	// chains, with jumps back to a random node (cycles or branches)
+	// and parents that are not there (orphans)
+	prev, jumps := RootID, []int{1, 5, 30}[r.IntN(3)]
+	for _, id := range ids[1:] {
+		p := prev
+		switch x := r.IntN(1000); {
+		case x < jumps:
+			p = ids[r.IntN(len(ids))]
+		case x < jumps+3:
+			var gone ID
+			gone[0] = 2
+			p = gone
+		case x < jumps+6:
+			p = RootID
+		}
+		m.nodes[id].parent = &p
+		prev = id
+	}
+	m.nodeOrder = sortedIDs(m.nodes)
+	return m
+}
+
 // TestFixTreeAsByWalking checks that the cycle and depth fixes decide as
 // walking every node's ancestors on each pass does, on random trees with
 // cycles, orphans and chains deeper than maxDepth.
@@ -494,45 +659,7 @@ func TestFixTreeAsByWalking(t *testing.T) {
 	}
 	kinds := map[ConflictKind]int{}
 	for seed := range uint64(rounds) {
-		build := func() *mergeResult {
-			r := rand.New(rand.NewPCG(seed, 2))
-			m := &mergeResult{nodes: map[ID]*mNode{}}
-			size, order := 1+r.IntN(1200), r.IntN(3) // changed at random, as the chain goes, or against it
-			ids := []ID{RootID}
-			m.nodes[RootID] = &mNode{id: RootID, kind: string(KindRoot)}
-			for range size {
-				var id ID
-				id[0] = 1
-				binary.BigEndian.PutUint64(id[8:], r.Uint64())
-				if m.nodes[id] != nil {
-					continue
-				}
-				ids = append(ids, id)
-				at := []int64{int64(r.IntN(5)), int64(len(ids)), -int64(len(ids))}[order]
-				m.nodes[id] = &mNode{id: id, kind: "folder", name: []string{"a", "b", "a (2)"}[r.IntN(3)], changedAt: at}
-			}
-			// chains, with jumps back to a random node (cycles or branches)
-			// and parents that are not there (orphans)
-			prev, jumps := RootID, []int{1, 5, 30}[r.IntN(3)]
-			for _, id := range ids[1:] {
-				p := prev
-				switch x := r.IntN(1000); {
-				case x < jumps:
-					p = ids[r.IntN(len(ids))]
-				case x < jumps+3:
-					var gone ID
-					gone[0] = 2
-					p = gone
-				case x < jumps+6:
-					p = RootID
-				}
-				m.nodes[id].parent = &p
-				prev = id
-			}
-			m.nodeOrder = sortedIDs(m.nodes)
-			return m
-		}
-		fast, slow := build(), build()
+		fast, slow := randomTree(seed), randomTree(seed)
 		fast.fixTree()
 		root := RootID
 		for _, id := range slow.nodeOrder {

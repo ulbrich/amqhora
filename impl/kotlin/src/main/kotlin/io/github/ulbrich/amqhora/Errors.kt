@@ -97,6 +97,9 @@ public enum class Code {
 
     /** Needs a newer version of this library. */
     UNSUPPORTED_VERSION,
+
+    /** The token a timestamper returned is not one verifying would accept, or its TSA has no valid path (2.10). */
+    INVALID_TIMESTAMP,
 }
 
 /**
@@ -146,6 +149,10 @@ public class InternalException(message: String, cause: Throwable? = null) :
  * removed it. The container is fine; open a new reader to read what is there now.
  */
 public class ContentChangedException : AmqhoraException("amqhora: the content changed while it was read")
+
+/** The container changed while a signer signed, so that what it signed is out of date: sign again. */
+public class ChangedWhileSigningException :
+    AmqhoraException("amqhora: the container changed while signing; sign again")
 
 /**
  * An archive to import is damaged or not supported: an entry that inflates to more or less than it declares, a ZIP

@@ -4,12 +4,12 @@ import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import java.util.TreeMap
 import org.bouncycastle.crypto.signers.Ed25519Signer as BcEd25519Signer
 
-// Signatures (README 2.10): Ed25519 signatures of one version or of the whole container. The checks, and their
-// order, follow `spec/Amqhora/Signatures.lean`.
+// Signatures (README 2.10): Ed25519 and CMS signatures of one version or of the whole container. The checks, and their
+// order, follow `spec/Amqhora/Signatures.lean`; CMS itself is in Cms.kt.
 
 /** What [Container.verify] finds. */
 public enum class SignatureStatus(
-    /** `valid`, `changed` or `invalid`. */
+    /** `valid`, `changed`, `invalid`, `untrusted`, `expired` or `not_yet_valid`. */
     public val text: String,
 ) {
     /** The signature is correct and its payload is what the version or the container is now. */
@@ -20,6 +20,18 @@ public enum class SignatureStatus(
 
     /** The signature is wrong, or the version no longer matches it. */
     INVALID("invalid"),
+
+    /**
+     * A correct CMS signature without a certification path to one of the caller's trust anchors, or with one that
+     * breaks a constraint (key usage, basic constraints, path length), for the signer or the timestamp authority.
+     */
+    UNTRUSTED("untrusted"),
+
+    /** A correct and trusted CMS signature with a certificate whose validity ended before the validation time. */
+    EXPIRED("expired"),
+
+    /** As [EXPIRED], for a certificate whose validity begins after the validation time. */
+    NOT_YET_VALID("not_yet_valid"),
     ;
 
     override fun toString(): String = text
@@ -33,7 +45,7 @@ public enum class Scheme(
     /** Ed25519 with a public key of its own. */
     ED25519("ed25519"),
 
-    /** CMS (designed, not implemented: verifying one is `UNSUPPORTED_VERSION`). */
+    /** A detached CMS SignedData with X.509 certificates (README 2.10). */
     CMS("cms"),
     ;
 
@@ -151,15 +163,8 @@ internal fun checkSigner(signer: String) {
 internal fun ed25519Valid(publicKey: ByteArray?, payload: ByteArray, signature: ByteArray): Boolean =
     publicKey != null && Ed25519Verify.verify(publicKey, payload, signature)
 
-internal fun Session.signVersion(
-    file: Id,
-    version: Id,
-    key: Ed25519Signer,
-    public: ByteArray,
-    signer: String,
-    sid: Id,
-    now: Long,
-) {
+/** The checks of signing a version, in the order of the model; returns the payload. */
+internal fun Session.versionSignChecks(file: Id, version: Id, signer: String): ByteArray {
     checkSigner(signer)
     val n = file(file)
     val row = versionRow(version)
@@ -167,22 +172,56 @@ internal fun Session.signVersion(
     if (v.file != n.id) throw fail(Code.NOT_FOUND, "no version $version of $file")
     if (v.isDeleted) throw fail(Code.IN_TRASH, "version $version is in the trash")
     if (v.sealed && row.hasText) requireKey()
-    addSignature(sid, version, key, public, signer, versionPayload(v), now)
+    return versionPayload(v)
 }
 
-internal fun Session.signContainer(
-    container: Id,
-    key: Ed25519Signer,
-    public: ByteArray,
-    signer: String,
-    sid: Id,
-    now: Long,
-) {
+/** The checks of signing the container at the time [now]; returns the payload. */
+internal fun Session.containerSignChecks(container: Id, signer: String, now: Long): ByteArray {
     checkSigner(signer)
-    addSignature(sid, null, key, public, signer, containerPayload(container, now), now)
+    return containerPayload(container, now)
 }
 
-internal fun Session.verify(container: Id, id: Id): SignatureStatus {
+/**
+ * Signs in two passes: the checks of signing (after the new ID's) in a read transaction, then [sign] on the payload
+ * outside any transaction, so that a slow signer or timestamper holds no lock of the file, then the same checks again
+ * in the write transaction before storing. A check that fails there wins, and the signature is discarded; so is one
+ * of a payload that changed in between ([ChangedWhileSigningException]).
+ */
+internal fun Session.signTwice(
+    version: Id?,
+    signer: String,
+    scheme: Scheme,
+    public: ByteArray?,
+    sign: (ByteArray) -> ByteArray,
+    checks: (Session, Long) -> ByteArray,
+): Id {
+    val sid = ids.nextId()
+    val now = now()
+    val pass = { s: Session ->
+        s.checkNewId(sid)
+        checks(s, now)
+    }
+    val payload = read(pass)
+    val signature = sign(payload.copyOf())
+    write { s ->
+        if (!pass(s).contentEquals(payload)) throw ChangedWhileSigningException()
+        s.addSignature(sid, version, scheme, public, signature, signer, payload, now)
+    }
+    return sid
+}
+
+/** What signs a payload with an Ed25519 key. */
+internal fun ed25519Sign(key: Ed25519Signer): (ByteArray) -> ByteArray = { payload ->
+    val signature = key.sign(payload)
+    if (signature.size != 64) throw InvalidArgumentException("an Ed25519 signature has 64 bytes, not ${signature.size}")
+    signature
+}
+
+/**
+ * Checks a signature as [Container.verifyWith] describes: an Ed25519 signature, or a CMS one against [anchors] at
+ * [time].
+ */
+internal fun Session.verifyWith(container: Id, id: Id, anchors: Anchors, time: Long?): Verification {
     val g = signaturesWhere("WHERE id = ?", id).firstOrNull() ?: throw fail(Code.NOT_FOUND, "no signature $id")
     val version =
         g.version?.let { vid ->
@@ -191,38 +230,52 @@ internal fun Session.verify(container: Id, id: Id): SignatureStatus {
                 r.version
             }
         }
-    if (g.scheme != Scheme.ED25519) {
-        throw fail(Code.UNSUPPORTED_VERSION, "${g.scheme} signatures need a newer version of this library")
-    }
-    if (!ed25519Valid(g.keyBytes, g.payloadBytes, g.signatureBytes)) return SignatureStatus.INVALID
-    return if (version == null) {
-        if (containerPayload(container, g.createdAt).contentEquals(g.payloadBytes)) {
-            SignatureStatus.VALID
+    val now = {
+        if (version == null) {
+            if (containerPayload(container, g.createdAt).contentEquals(g.payloadBytes)) {
+                SignatureStatus.VALID
+            } else {
+                SignatureStatus.CHANGED
+            }
         } else {
-            SignatureStatus.CHANGED
+            if (versionPayload(
+                    version,
+                ).contentEquals(g.payloadBytes)
+            ) {
+                SignatureStatus.VALID
+            } else {
+                SignatureStatus.INVALID
+            }
         }
-    } else {
-        if (versionPayload(version).contentEquals(g.payloadBytes)) SignatureStatus.VALID else SignatureStatus.INVALID
+    }
+    return when (g.scheme) {
+        Scheme.ED25519 ->
+            if (ed25519Valid(g.keyBytes, g.payloadBytes, g.signatureBytes)) {
+                Verification(now())
+            } else {
+                Verification(SignatureStatus.INVALID)
+            }
+        Scheme.CMS -> verifyCms(g.signatureBytes, g.payloadBytes, anchors, time, now)
     }
 }
 
 private fun Session.addSignature(
     sid: Id,
     version: Id?,
-    key: Ed25519Signer,
-    public: ByteArray,
+    scheme: Scheme,
+    public: ByteArray?,
+    signature: ByteArray,
     signer: String,
     payload: ByteArray,
     now: Long,
 ) {
-    val signature = key.sign(payload)
-    if (signature.size != 64) throw InvalidArgumentException("an Ed25519 signature has 64 bytes, not ${signature.size}")
     execute(
         "INSERT INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, created_at) " +
-            "VALUES (?, ?, ?, 'ed25519', ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         sid,
         if (version != null) "version" else "container",
         version,
+        scheme.text,
         signer.ifEmpty { null },
         public,
         payload,
