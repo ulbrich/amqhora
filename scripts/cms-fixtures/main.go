@@ -1,7 +1,7 @@
 // Command cms-fixtures writes the test PKI and the CMS signatures of
 // spec/fixtures/cms, from which spec/Vectors.lean makes conformance/cms.json.
 //
-//	go run scripts/cms-fixtures/main.go spec/fixtures/cms
+//	go run scripts/cms-fixtures/main.go scripts/cms-fixtures/ltv.go spec/fixtures/cms
 //
 // Its output is committed. Every run gives the same bytes: keys come from a
 // seeded stream (seeded), ECDSA signatures are deterministic (RFC 6979), the
@@ -293,7 +293,13 @@ type certInfo struct {
 	UnknownCrit  bool              `json:"unknown_critical"`
 	NotBefore    int64             `json:"not_before"`
 	NotAfter     int64             `json:"not_after"`
+	Serial       int64             `json:"serial"`
+	CRLSign      bool              `json:"crl_sign"`
+	OCSPSigning  bool              `json:"ocsp_signing"`
+	CRLDP        []string          `json:"crldp"` // the DistributionPointNames, DER as hex
 	cert         *x509.Certificate // as made, before any change to its DER
+	rawSubject   []byte
+	keyBits      []byte // the content of the subjectPublicKey BIT STRING, without the unused-bits octet
 	raw          []byte            // the DER in the fixtures
 	rawIssuer    []byte
 	serial       []byte // the DER of the serial number
@@ -326,6 +332,7 @@ type certSpec struct {
 	// critical name constraints; a subject alternative name with this URI
 	nameConstraints bool
 	uri             string
+	crldp           string // a CRL distribution point with this URI
 }
 
 func (p *pki) add(s certSpec) *certInfo {
@@ -366,6 +373,9 @@ func (p *pki) add(s certSpec) *certInfo {
 	if s.uri != "" {
 		tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, pkix.Extension{Id: oidSAN, Value: seq(tlv(0x86, []byte(s.uri)))})
 	}
+	if s.crldp != "" {
+		tmpl.CRLDistributionPoints = []string{s.crldp}
+	}
 	if s.ca && s.pathLen >= 0 {
 		tmpl.MaxPathLen, tmpl.MaxPathLenZero = s.pathLen, s.pathLen == 0
 	} else if s.ca {
@@ -386,6 +396,11 @@ func (p *pki) add(s certSpec) *certInfo {
 	tbs := elements(inner(der))[0]
 	fields := elements(inner(tbs))
 	info.serial, info.rawIssuer = fields[1], fields[3]
+	if !s.v1 {
+		info.rawSubject = fields[5]
+		info.keyBits = contentOf(elements(inner(fields[6]))[1])[1:]
+	}
+	info.Serial = p.serial
 	if s.serial != nil || s.v1 {
 		if s.serial != nil {
 			fields[1] = tlv(0x02, s.serial)
@@ -413,9 +428,15 @@ func (p *pki) add(s certSpec) *certInfo {
 		info.PathLen = &n
 	}
 	info.CertSign = s.usage&x509.KeyUsageCertSign != 0
+	info.CRLSign = s.usage == 0 || s.usage&x509.KeyUsageCRLSign != 0
+	info.CRLDP = []string{}
+	if s.crldp != "" {
+		info.CRLDP = []string{hex.EncodeToString(tlv(0xa0, tlv(0x86, []byte(s.crldp))))}
+	}
 	info.DocSign = s.usage&(x509.KeyUsageDigitalSignature|x509.KeyUsageContentCommitment) != 0
 	for _, e := range s.ext {
 		info.TimeStamping = info.TimeStamping || e == x509.ExtKeyUsageTimeStamping
+		info.OCSPSigning = info.OCSPSigning || e == x509.ExtKeyUsageOCSPSigning
 	}
 	info.UnknownCrit = s.critical || s.nameConstraints
 	info.NotBefore, info.NotAfter = s.from.UnixMilli(), s.to.UnixMilli()
@@ -470,6 +491,7 @@ type signerSpec struct {
 	paddingByte byte // of this value
 	flipSig     bool
 	timestamp   func(sig []byte) []byte // the unsigned attribute's token
+	unsigned    [][]byte                // more unsigned attributes
 }
 
 type built struct {
@@ -561,10 +583,14 @@ func buildSignerInfo(s signerSpec, contentType asn1.ObjectIdentifier, content []
 		sig[len(sig)/2] ^= 0x01
 	}
 	parts = append(parts, sigAlgID(s.alg, s.hash), octets(sig))
+	unsigned := s.unsigned
 	if s.timestamp != nil {
 		token := s.timestamp(sig)
 		b.token = token
-		parts = append(parts, tlv(0xa1, attr(oidTimeStampToken, token)))
+		unsigned = append([][]byte{attr(oidTimeStampToken, token)}, unsigned...)
+	}
+	if len(unsigned) > 0 {
+		parts = append(parts, tlv(0xa1, sortDER(unsigned)...))
 	}
 	b.signerInfo = seq(parts...)
 	return b
@@ -607,10 +633,16 @@ func timestampToken(tsa *certInfo, certs []*certInfo, sig []byte, genTime time.T
 	if imprintOf == nil {
 		imprintOf = sig
 	}
+	return timestampTokenWith(tsa, certs, imprintOf, genTime, nil)
+}
+
+// timestampTokenWith is an RFC 3161 token from tsa over the SHA-256 of
+// imprintOf at genTime, with these unsigned attributes in its SignerInfo.
+func timestampTokenWith(tsa *certInfo, certs []*certInfo, imprintOf []byte, genTime time.Time, unsigned [][]byte) []byte {
 	imprint := sha256.Sum256(imprintOf)
 	tst := seq(integer(1), oid(oidTSAPolicy), seq(algID(oidSHA256), octets(imprint[:])), integer(7),
 		must(asn1.MarshalWithParams(genTime.UTC(), "generalized")))
-	si := buildSignerInfo(signerSpec{signer: tsa, hash: sha256Alg, alg: "ecdsa"}, oidTSTInfo, tst)
+	si := buildSignerInfo(signerSpec{signer: tsa, hash: sha256Alg, alg: "ecdsa", unsigned: unsigned}, oidTSTInfo, tst)
 	set, _ := certSet(certs)
 	sd := seq(integer(3), setOf(algID(oidSHA256)), seq(oid(oidTSTInfo), tlv(0xa0, octets(tst))), set,
 		setOf(si.signerInfo))

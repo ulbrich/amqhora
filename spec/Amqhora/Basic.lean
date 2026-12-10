@@ -517,9 +517,14 @@ def maxCreatedByBytes : Nat := 1024
 /-- Limits of a CMS signature (README 2.10, R13): its DER, the certificates
 in it, in a timestamp token and in an OCSP response, the CRLs and OCSP
 responses, the archive timestamps, and a certification path, signer and
-anchor included. -/
-def maxCmsBytes : Nat := 1048576
-def maxCmsCerts : Nat := 32
+anchor included. The SignedData limits are those README 2.10 states and
+every library enforces today: 64 KiB and 8 certificates. Long-term
+validation (📐, not implemented yet) is planned to raise them to 1 MiB and
+32 certificates; the CRL, OCSP and archive limits below serve only that
+planned part of the model (`augmentSignature`), which no generated case
+uses yet. -/
+def maxCmsBytes : Nat := 65536
+def maxCmsCerts : Nat := 8
 def maxTokenCerts : Nat := 8
 def maxOcspCerts : Nat := 4
 def maxRevInfos : Nat := 32
