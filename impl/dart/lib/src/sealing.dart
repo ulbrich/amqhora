@@ -1,5 +1,9 @@
 part of 'container.dart';
 
+/// For tests: how many times the content of a blob has been checked before
+/// it is sealed or sealed again.
+int debugBlobChecks = 0;
+
 /// Sealing what is already stored, and replacing the data key.
 extension AmqhoraSealing on AmqhoraContainer {
   /// Seals what is plain in [node] and everything below it, also in the
@@ -29,9 +33,10 @@ extension AmqhoraSealing on AmqhoraContainer {
       if (_isSigned(v.id)) _fail(AmqhoraErrorCode.signed, 'Version ${v.id} is signed');
     }
     // the content is checked before anything is written
-    final sealedHashes = <String, Uint8List>{
-      for (final v in plain) _hex(v.hash): _resealedHash(v.hash, from: null, to: _key!),
-    };
+    final sealedHashes = <String, Uint8List>{};
+    for (final v in plain) {
+      sealedHashes.putIfAbsent(_hex(v.hash), () => _resealedHash(v.hash, from: null, to: _key!));
+    }
     // as stored: plain text is sealed, a value sealed already kept if it
     // opens as text (else CORRUPT)
     Object? sealColumn(String column, VersionId id, Object? value) {
@@ -222,6 +227,7 @@ extension AmqhoraSealing on AmqhoraContainer {
   /// content needs a newer version of this library (`UNSUPPORTED_VERSION`).
   /// One chunk at a time is in memory.
   Uint8List _resealedHash(Uint8List hash, {required DataKey? from, required DataKey to}) {
+    debugBlobChecks++;
     final blob = _select('SELECT size, compression FROM blobs WHERE hash = ?', [hash]).first;
     if (blob['compression'] != null) {
       _fail(AmqhoraErrorCode.unsupportedVersion, 'Compressed content needs a newer version of this library');

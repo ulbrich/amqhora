@@ -1,7 +1,11 @@
-// X.509 certificates for CMS signatures (README 2.10): a port of the parser
-// of Go's crypto/x509 (parser.go), so that a certificate this library cannot
-// parse is exactly one the Go implementation cannot parse either, and of the
-// signature checks a certification path needs.
+// X.509 certificates for CMS signatures (README 2.10, "The certificate
+// profile"): read by the library's own rules, not by those of an X.509
+// library, in two steps. A certificate that does not decode makes a
+// signature CORRUPT; one that decodes but is outside the profile makes it
+// UNSUPPORTED_VERSION. Only what the profile names is read: the values of
+// other extensions (subject alternative names, policies, name constraints,
+// key identifiers, access information) are not. Also the signature checks a
+// certification path needs.
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -11,19 +15,20 @@ import 'package:pointycastle/export.dart' as pc;
 
 import 'der.dart';
 
-/// An X.509 certificate, parsed as strictly as the Go implementation parses
-/// one (Go's `x509.ParseCertificate`).
+/// An X.509 certificate that decodes by the rules of the certificate profile
+/// (README 2.10); [inProfile] tells whether it is also in the profile.
 final class CmsCertificate {
   CmsCertificate._(this.der);
 
-  /// Parses the DER of a certificate; a [FormatException] if it is not one.
+  /// Decodes the DER of a certificate; a [FormatException] if it does not
+  /// decode. A certificate outside the profile decodes: see [inProfile].
   factory CmsCertificate.parse(Uint8List der) {
     final c = _parse(Uint8List.fromList(der));
     if (c == null) throw const FormatException('Not an X.509 certificate');
     return c;
   }
 
-  /// Parses the DER of a certificate, or returns null.
+  /// Decodes the DER of a certificate, or returns null.
   static CmsCertificate? tryParse(Uint8List der) => _parse(Uint8List.fromList(der));
 
   /// The certificate as DER.
@@ -39,21 +44,27 @@ final class CmsCertificate {
   late final DateTime notBefore;
   late final DateTime notAfter;
 
-  /// The subject's common name (the last one), or null.
+  /// Whether the certificate is in the profile of README 2.10. Every
+  /// certificate of a SignedData must be; of a trust anchor only the subject
+  /// and the key count, and an anchor whose key is outside the profile issues
+  /// nothing.
+  bool get inProfile => _inProfile;
+  bool _inProfile = false;
+
+  /// The subject's common name (the last one), or null; for display only,
+  /// read as well as it goes.
   String? get commonName => _commonName;
   String? _commonName;
 
-  late final int _version;
-  late final _CertSignature? _sigAlg;
+  _CertSignature? _sigAlg;
   late final Uint8List _signature;
-  Object? _publicKey; // _RsaKey, _EcKey, or another key that only parses
-  final List<(String, bool)> _extensions = []; // OID, critical
+  Object? _publicKey; // RsaKey or EcKey in the profile, else null
+  final List<(String, bool)> _extensions = []; // the OID's DER as a key, critical
   int _keyUsage = 0;
   final List<String> _extKeyUsage = [];
-  bool _basicConstraintsValid = false;
+  bool _basicConstraints = false;
   bool _isCA = false;
-  int _maxPathLen = 0;
-  bool _maxPathLenZero = false;
+  int? _pathLen;
 
   /// Whether two certificates are the same bytes.
   @override
@@ -78,23 +89,24 @@ bool sameBytes(List<int> a, List<int> b) {
 // Internal access for cms.dart
 
 extension CertificateInternals on CmsCertificate {
+  /// The key if it is in the profile (RsaKey or EcKey), else null.
   Object? get publicKey => _publicKey;
-  bool hasExtension(String oid) => _extensions.any((e) => e.$1 == oid);
+  bool get hasKeyUsage => _extensions.any((e) => e.$1 == _oidKeyUsage);
   bool get unknownCritical => _extensions.any((e) => e.$2 && !_knownCritical.contains(e.$1));
   int get keyUsage => _keyUsage;
-  List<String> get extKeyUsage => _extKeyUsage;
-  bool get basicConstraintsValid => _basicConstraintsValid;
+  bool get timeStamping => _extKeyUsage.contains(_oidTimeStamping);
+  bool get basicConstraintsValid => _basicConstraints;
   bool get isCA => _isCA;
-  int get maxPathLen => _maxPathLen;
-  bool get maxPathLenZero => _maxPathLenZero;
-  int get version => _version;
+
+  /// The pathLenConstraint, or null without one.
+  int? get pathLen => _pathLen;
 
   /// Whether the certificate's signature is one of the profile: ECDSA or
   /// RSA (PKCS #1 v1.5 or PSS) with SHA-256, SHA-384 or SHA-512.
   bool get signatureInProfile => _sigAlg != null;
 
-  /// Whether [issuer]'s key verifies this certificate's signature (Go's
-  /// `CheckSignature`); [issuer]'s key must be in the profile already.
+  /// Whether [issuer]'s key verifies this certificate's signature; false if
+  /// [issuer]'s key is outside the profile.
   bool signedBy(CmsCertificate issuer) {
     final alg = _sigAlg;
     if (alg == null) return false;
@@ -108,18 +120,10 @@ extension CertificateInternals on CmsCertificate {
   }
 }
 
-const oidKeyUsage = '2.5.29.15';
-const oidExtKeyUsageTimeStamping = '1.3.6.1.5.5.7.3.8';
-
-/// Key usage bits as Go numbers them.
+/// Key usage bits, bit i of the BIT STRING as 1 << i.
 const keyUsageDigitalSignature = 1 << 0;
 const keyUsageContentCommitment = 1 << 1;
 const keyUsageCertSign = 1 << 5;
-
-/// The extensions a certificate may mark critical: key usage, subject
-/// alternative name, basic constraints, certificate policies, extended key
-/// usage.
-const _knownCritical = {'2.5.29.15', '2.5.29.17', '2.5.29.19', '2.5.29.32', '2.5.29.37'};
 
 // ---------------------------------------------------------------------------
 // Hashes and signatures
@@ -170,7 +174,40 @@ const rsaOids = {
 const oidRsa = '1.2.840.113549.1.1.1';
 const oidRsaPss = '1.2.840.113549.1.1.10';
 const oidMgf1 = '1.2.840.113549.1.1.8';
-const _oidEcPublicKey = '1.2.840.10045.2.1';
+
+/// RSASSA-PSS-params as the profile allows them (RFC 4055): the hash
+/// (SHA-256, SHA-384 or SHA-512, parameters NULL or absent), MGF1 with the
+/// same hash, a salt as long as the hash, the trailer field 1 or absent,
+/// nothing else. The hash, or null.
+CmsHash? pssHash(Uint8List params) {
+  final input = Der(params);
+  final seq = input.read(Tag.sequence);
+  if (seq == null || !input.isEmpty) return null;
+  CmsHash? plain(Der d) {
+    final a = d.read(Tag.sequence);
+    final oid = a?.readOid();
+    if (a == null || oid == null) return null;
+    if (!a.isEmpty && (!sameBytes(a.rest, derNull))) return null;
+    return CmsHash.fromOid(oid);
+  }
+
+  var e = seq.read(Tag.context(0));
+  final h = e == null ? null : plain(e);
+  if (h == null || !e!.isEmpty) return null;
+  e = seq.read(Tag.context(1));
+  final mgf = e?.read(Tag.sequence);
+  if (mgf == null || !e!.isEmpty || mgf.readOid() != oidMgf1) return null;
+  if (plain(mgf) != h || !mgf.isEmpty) return null;
+  e = seq.read(Tag.context(2));
+  final salt = e?.readInt64();
+  if (salt == null || !e!.isEmpty || salt != h.size) return null;
+  if (seq.peek(Tag.context(3))) {
+    e = seq.read(Tag.context(3));
+    final trailer = e?.readInt64();
+    if (trailer == null || !e!.isEmpty || trailer != 1) return null;
+  }
+  return seq.isEmpty ? h : null;
+}
 
 /// An RSA public key.
 final class RsaKey {
@@ -180,8 +217,7 @@ final class RsaKey {
   int get size => (n.bitLength + 7) ~/ 8;
 }
 
-/// An ECDSA public key on a NIST curve; [curve] is `P-224`, `P-256`, `P-384`
-/// or `P-521`.
+/// An ECDSA public key; [curve] is `P-256` or `P-384`.
 final class EcKey {
   EcKey(this.curve, this.x, this.y);
   final String curve;
@@ -194,68 +230,7 @@ final class EcKey {
   }
 }
 
-pc.ECDomainParameters ecDomain(String curve) => switch (curve) {
-  'P-224' => pc.ECCurve_secp224r1(),
-  'P-256' => pc.ECCurve_secp256r1(),
-  'P-384' => pc.ECCurve_secp384r1(),
-  _ => pc.ECCurve_secp521r1(),
-};
-
-const _namedCurves = {
-  '1.3.132.0.33': 'P-224',
-  '1.2.840.10045.3.1.7': 'P-256',
-  '1.3.132.0.34': 'P-384',
-  '1.3.132.0.35': 'P-521',
-};
-
-/// The certificate signature algorithms of the profile, as Go maps them;
-/// others are null (Go's `UnknownSignatureAlgorithm` or one outside the
-/// profile).
-_CertSignature? _certSignature(String oid, Uint8List? params) {
-  for (final h in CmsHash.values) {
-    if (ecdsaOids[h] == oid) return _CertSignature(SigKind.ecdsa, h);
-    if (rsaOids[h] == oid) return _CertSignature(SigKind.pkcs1, h);
-  }
-  if (oid != oidRsaPss || params == null) return null;
-  // Go reads RSASSA-PSS-params with encoding/asn1: hashAlgorithm [0],
-  // maskGenAlgorithm [1] and saltLength [2] present, trailerField [3]
-  // optional (default 1); what follows a field it does not know is ignored.
-  final top = Der(params).read(Tag.sequence);
-  if (top == null) return null;
-  (String, Uint8List?)? algorithm(Der? explicit) {
-    final seq = explicit?.read(Tag.sequence);
-    final o = seq?.readOid();
-    if (seq == null || o == null) return null;
-    if (seq.isEmpty) return (o, null);
-    final p = seq.readAnyElement();
-    return p == null ? null : (o, p.$2);
-  }
-
-  final hashAlg = top.peek(Tag.context(0)) ? algorithm(top.read(Tag.context(0))) : null;
-  final mgf = top.peek(Tag.context(1)) ? algorithm(top.read(Tag.context(1))) : null;
-  final salt = top.peek(Tag.context(2)) ? top.read(Tag.context(2))?.readInt64() : null;
-  if (hashAlg == null || mgf == null || salt == null) return null;
-  var trailer = 1;
-  if (top.peek(Tag.context(3))) {
-    final t = top.read(Tag.context(3))?.readInt64();
-    if (t == null) return null;
-    trailer = t;
-  }
-  final mgfParams = mgf.$2;
-  if (mgfParams == null) return null;
-  final mgfHash = algorithm(Der(mgfParams));
-  bool nullOrAbsent(Uint8List? p) => p == null || sameBytes(p, derNull);
-  if (mgfHash == null ||
-      !nullOrAbsent(hashAlg.$2) ||
-      mgf.$1 != oidMgf1 ||
-      mgfHash.$1 != hashAlg.$1 ||
-      !nullOrAbsent(mgfHash.$2) ||
-      trailer != 1) {
-    return null;
-  }
-  final h = CmsHash.fromOid(hashAlg.$1);
-  return h != null && salt == h.size ? _CertSignature(SigKind.pss, h) : null;
-}
+pc.ECDomainParameters ecDomain(String curve) => curve == 'P-256' ? pc.ECCurve_secp256r1() : pc.ECCurve_secp384r1();
 
 /// RSASSA-PKCS1-v1_5 verification as Go's `rsa.VerifyPKCS1v15`.
 bool verifyPkcs1(RsaKey k, CmsHash h, Uint8List digest, Uint8List sig) {
@@ -354,130 +329,165 @@ bool verifyEcdsa(EcKey k, Uint8List digest, Uint8List sig) {
 }
 
 // ---------------------------------------------------------------------------
-// Parsing (Go's crypto/x509 parser.go)
+// Object identifiers, compared as their DER: the contents as a string key
+
+String _k(String dotted) => String.fromCharCodes(derOid(dotted).sublist(2));
+final _oidKeyUsage = _k('2.5.29.15');
+final _oidBasicConstraints = _k('2.5.29.19');
+final _oidExtKeyUsage = _k('2.5.29.37');
+final _oidTimeStamping = _k('1.3.6.1.5.5.7.3.8');
+final _oidCommonName = _k('2.5.4.3');
+final _oidEcPublicKey = _k('1.2.840.10045.2.1');
+final _oidRsaKey = _k(oidRsa);
+final _oidRsaPssKey = _k(oidRsaPss);
+final _curves = {_k('1.2.840.10045.3.1.7'): 'P-256', _k('1.3.132.0.34'): 'P-384'};
+
+/// The certificate signature algorithms of the profile but RSASSA-PSS.
+final _certSignatures = {
+  for (final h in CmsHash.values) ...{
+    _k(ecdsaOids[h]!): _CertSignature(SigKind.ecdsa, h),
+    _k(rsaOids[h]!): _CertSignature(SigKind.pkcs1, h),
+  },
+};
+
+/// The extensions a certificate may mark critical: key usage, subject
+/// alternative name, basic constraints, certificate policies, extended key
+/// usage.
+final _knownCritical = {
+  for (final o in ['2.5.29.15', '2.5.29.17', '2.5.29.19', '2.5.29.32', '2.5.29.37']) _k(o),
+};
+
+/// An OBJECT IDENTIFIER: at least one octet, the last below 0x80, no
+/// subidentifier starting with 0x80. Its contents as a key, or null.
+String? _readOid(Der d) {
+  final c = d.read(Tag.oid);
+  if (c == null) return null;
+  final b = c.rest;
+  if (b.isEmpty || b.last >= 0x80) return null;
+  for (var i = 0; i < b.length; i++) {
+    if (b[i] == 0x80 && (i == 0 || b[i - 1] < 0x80)) return null;
+  }
+  return String.fromCharCodes(b);
+}
+
+/// An AlgorithmIdentifier: the OID and at most one element of parameters
+/// (its TLV, null if absent).
+(String, Uint8List?)? _readAlgorithm(Der d) {
+  final seq = d.read(Tag.sequence);
+  final oid = seq == null ? null : _readOid(seq);
+  if (oid == null) return null;
+  if (seq!.isEmpty) return (oid, null);
+  final params = seq.readAnyElement();
+  if (params == null || !seq.isEmpty) return null;
+  return (oid, params.$2);
+}
+
+// ---------------------------------------------------------------------------
+// Decoding, then the profile
 
 CmsCertificate? _parse(Uint8List der) {
-  final input0 = Der(der);
-  final raw = input0.readElement(Tag.sequence);
-  // ParseCertificate: no trailing data
-  if (raw == null || raw.length != der.length) return null;
-  final cert = CmsCertificate._(raw);
-  final input = Der(raw).read(Tag.sequence);
-  if (input == null) return null;
-  final tbsRaw = input.readElement(Tag.sequence);
-  if (tbsRaw == null) return null;
-  cert.tbs = tbsRaw;
-  final tbs = Der(tbsRaw).read(Tag.sequence);
-  if (tbs == null) return null;
+  // Certificate: tbsCertificate, signatureAlgorithm, signatureValue
+  final input = Der(der);
+  final c = input.read(Tag.sequence);
+  if (c == null || !input.isEmpty) return null;
+  final cert = CmsCertificate._(der);
+  final tbsRaw = c.readElement(Tag.sequence);
+  final outerAlg = c.readElement(Tag.sequence);
+  if (tbsRaw == null || outerAlg == null || _readAlgorithm(Der(outerAlg)) == null) return null;
+  final signature = c.readBitString();
+  if (signature == null || !c.isEmpty) return null;
+  cert
+    ..tbs = tbsRaw
+    .._signature = signature.bytes;
 
-  var version = 0;
-  if (tbs.peek(Tag.context(0))) {
-    final v = tbs.read(Tag.context(0));
-    final n = v?.readInt64();
-    if (v == null || n == null || !v.isEmpty) return null;
-    version = n;
+  final t = Der(tbsRaw).read(Tag.sequence)!;
+  BigInt? version;
+  if (t.peek(Tag.context(0))) {
+    final v = t.read(Tag.context(0));
+    version = v?.readBigInt();
+    if (version == null || !v!.isEmpty) return null;
   }
-  if (version < 0) return null;
-  version++;
-  if (version > 3) return null;
-  cert._version = version;
-
-  final serial = tbs.readBigInt();
-  if (serial == null || serial.isNegative) return null;
+  final serialRaw = t.readElement(Tag.integer);
+  final serial = serialRaw == null ? null : Der(serialRaw).readBigInt();
+  if (serial == null) return null;
+  final serialOctets = Der(serialRaw!).read(Tag.integer)!.length;
   cert.serialNumber = serial;
+  final sigRaw = t.readElement(Tag.sequence);
+  final sigAlg = sigRaw == null ? null : _readAlgorithm(Der(sigRaw));
+  if (sigAlg == null) return null;
 
-  final sigAIRaw = tbs.readElement(Tag.sequence);
-  if (sigAIRaw == null) return null;
-  final sigAI = Der(sigAIRaw).read(Tag.sequence);
-  if (sigAI == null) return null;
-  final outer = input.read(Tag.sequence);
-  if (outer == null || !sameBytes(outer.rest, sigAI.rest)) return null;
-  final ai = _parseAI(sigAI);
-  if (ai == null) return null;
-  cert._sigAlg = _certSignature(ai.$1, ai.$2);
-
-  final issuer = tbs.readElement(Tag.sequence);
-  if (issuer == null || _parseName(issuer) == null) return null;
+  final issuer = t.readElement(Tag.sequence);
+  if (issuer == null || _readName(issuer) == null) return null;
   cert.rawIssuer = issuer;
+  final validity = t.read(Tag.sequence);
+  final notBefore = validity == null ? null : _readTime(validity);
+  final notAfter = notBefore == null ? null : _readTime(validity!);
+  if (notAfter == null || !validity!.isEmpty) return null;
+  cert
+    ..notBefore = DateTime.fromMillisecondsSinceEpoch(notBefore!, isUtc: true)
+    ..notAfter = DateTime.fromMillisecondsSinceEpoch(notAfter, isUtc: true);
+  final subject = t.readElement(Tag.sequence);
+  final cn = subject == null ? null : _readName(subject);
+  if (cn == null) return null;
+  cert
+    ..rawSubject = subject!
+    .._commonName = cn.isEmpty ? null : cn;
 
-  final validity = tbs.read(Tag.sequence);
-  if (validity == null) return null;
-  final notBefore = _readTime(validity), notAfter = _readTime(validity);
-  if (notBefore == null || notAfter == null) return null;
-  cert.notBefore = notBefore;
-  cert.notAfter = notAfter;
+  final spki = t.read(Tag.sequence);
+  final keyAlg = spki == null ? null : _readAlgorithm(spki);
+  final keyBits = keyAlg == null ? null : spki!.readBitString();
+  if (keyBits == null || !spki!.isEmpty) return null;
 
-  final subject = tbs.readElement(Tag.sequence);
-  final subjectRdns = subject == null ? null : _parseName(subject);
-  if (subject == null || subjectRdns == null) return null;
-  cert.rawSubject = subject;
-  cert._commonName = subjectRdns;
-  if (subjectRdns.isEmpty) cert._commonName = null;
-
-  final spkiRaw = tbs.readElement(Tag.sequence);
-  final spki = spkiRaw == null ? null : Der(spkiRaw).read(Tag.sequence);
-  if (spki == null) return null;
-  final pkAISeq = spki.read(Tag.sequence);
-  final pkAI = pkAISeq == null ? null : _parseAI(pkAISeq);
-  if (pkAI == null) return null;
-  final spk = spki.readBitString();
-  if (spk == null) return null;
-  if (_knownKeyAlgorithms.contains(pkAI.$1)) {
-    final key = _parsePublicKey(pkAI.$1, pkAI.$2, spk.rightAlign());
-    if (key == null) return null;
-    cert._publicKey = key;
+  var uniqueIds = false;
+  for (final tag in [Tag.contextPrimitive(1), Tag.contextPrimitive(2)]) {
+    if (!t.peek(tag)) continue;
+    if (!t.skip(tag)) return null;
+    uniqueIds = true;
   }
-
-  if (version > 1) {
-    if (!tbs.skipOptional(Tag.contextPrimitive(1)) || !tbs.skipOptional(Tag.contextPrimitive(2))) return null;
-    if (version == 3 && tbs.peek(Tag.context(3))) {
-      final extensions = tbs.read(Tag.context(3))?.read(Tag.sequence);
-      if (extensions == null) return null;
-      final seen = <String>{};
-      final values = <(String, bool, Uint8List)>[];
-      while (!extensions.isEmpty) {
-        final e = extensions.read(Tag.sequence);
-        final oid = e?.readOid();
-        if (e == null || oid == null) return null;
-        var critical = false;
-        if (e.peek(Tag.boolean)) {
-          final b = e.readBoolean();
-          if (b == null) return null;
-          critical = b;
-        }
-        final value = e.read(Tag.octetString);
-        if (value == null) return null;
-        if (!seen.add(oid)) return null;
-        values.add((oid, critical, value.rest));
-        cert._extensions.add((oid, critical));
+  final extensions = <(String, bool, Uint8List)>[];
+  if (t.peek(Tag.context(3))) {
+    final x = t.read(Tag.context(3));
+    final list = x?.read(Tag.sequence);
+    if (list == null || !x!.isEmpty || list.isEmpty) return null;
+    while (!list.isEmpty) {
+      final e = list.read(Tag.sequence);
+      final oid = e == null ? null : _readOid(e);
+      if (oid == null) return null;
+      var critical = false;
+      if (e!.peek(Tag.boolean)) {
+        final b = e.readBoolean();
+        if (b == null) return null;
+        critical = b;
       }
-      if (!_processExtensions(cert, values)) return null;
+      final value = e.read(Tag.octetString);
+      if (value == null || !e.isEmpty) return null;
+      extensions.add((oid, critical, value.rest));
     }
   }
+  if (!t.isEmpty) return null;
 
-  final signature = input.readBitString();
-  if (signature == null) return null;
-  cert._signature = signature.rightAlign();
+  // It decodes; now the profile.
+  cert
+    .._sigAlg = _certSignature(sigAlg)
+    .._publicKey = keyBits.bitLength % 8 == 0 ? _readKey(keyAlg!, keyBits.bytes) : null;
+  final extensionsOk = _readExtensions(cert, extensions);
+  cert._inProfile =
+      version == BigInt.two &&
+      serial.sign > 0 &&
+      serialOctets <= 20 &&
+      cert._sigAlg != null &&
+      sameBytes(sigRaw!, outerAlg) &&
+      signature.bitLength % 8 == 0 &&
+      cert._publicKey != null &&
+      !uniqueIds &&
+      extensionsOk;
   return cert;
 }
 
-(String, Uint8List?)? _parseAI(Der der) {
-  final oid = der.readOid();
-  if (oid == null) return null;
-  if (der.isEmpty) return (oid, null);
-  final params = der.readAnyElement();
-  return params == null ? null : (oid, params.$2);
-}
-
-DateTime? _readTime(Der der) {
-  if (der.peek(Tag.utcTime)) return der.readUtcTime();
-  if (der.peek(Tag.generalizedTime)) return der.readGeneralizedTime();
-  return null;
-}
-
-/// Parses a Name as Go's `parseName` and returns the last common name, ''
-/// without one, or null if it does not parse.
-String? _parseName(Uint8List raw) {
+/// A Name: a SEQUENCE OF SET OF SEQUENCE of an OID and one element, whose
+/// values are not interpreted. The last common name for display ('' without
+/// one), or null if the Name does not decode.
+String? _readName(Uint8List raw) {
   final seq = Der(raw).read(Tag.sequence);
   if (seq == null) return null;
   var cn = '';
@@ -485,146 +495,109 @@ String? _parseName(Uint8List raw) {
     final set = seq.read(Tag.set);
     if (set == null) return null;
     while (!set.isEmpty) {
-      final atav = set.read(Tag.sequence);
-      final type = atav?.readOid();
-      if (atav == null || type == null) return null;
-      final (ok, value) = _readAny(atav);
-      if (!ok) return null;
-      if (type == '2.5.4.3' && value is String) cn = value;
+      final atv = set.read(Tag.sequence);
+      final type = atv == null ? null : _readOid(atv);
+      final value = type == null ? null : atv!.readAny();
+      if (value == null || !atv!.isEmpty) return null;
+      if (type == _oidCommonName) cn = _display(value.$1, value.$2.rest) ?? cn;
     }
   }
   return cn;
 }
 
-const _stringTags = {
-  Tag.t61String,
-  Tag.printableString,
-  Tag.utf8String,
-  Tag.bmpString,
-  Tag.ia5String,
-  Tag.numericString,
+/// A directory string as text, best effort; never decides anything.
+String? _display(int tag, Uint8List v) => switch (tag) {
+  Tag.utf8String => utf8.decode(v, allowMalformed: true),
+  Tag.printableString || Tag.ia5String || Tag.t61String || Tag.numericString => latin1.decode(v),
+  Tag.bmpString => String.fromCharCodes([for (var i = 0; i + 1 < v.length; i += 2) (v[i] << 8) | v[i + 1]]),
+  _ => null,
 };
 
-/// Go's `readASN1Any`: whether the value parses, and the value.
-(bool, Object?) _readAny(Der der) {
-  final full = der.readAnyElement();
-  if (full == null) return (false, null);
-  final tag = full.$1;
-  final value = Der(full.$2);
-  if (_stringTags.contains(tag)) {
-    final content = value.read(tag);
-    if (content == null) return (false, null);
-    final s = _parseString(tag, content.rest);
-    return (s != null, s);
+/// A UTCTime `YYMMDDHHMMSSZ` (`YY` below 50 is 20YY, else 19YY) or a
+/// GeneralizedTime `YYYYMMDDHHMMSSZ`, a real date and time of day, in
+/// milliseconds since 1970; null otherwise.
+int? _readTime(Der d) {
+  final e = d.readAny();
+  if (e == null) return null;
+  final s = e.$2.rest;
+  final yearDigits = switch (e.$1) {
+    Tag.utcTime => 2,
+    Tag.generalizedTime => 4,
+    _ => 0,
+  };
+  if (yearDigits == 0 || s.length != yearDigits + 11 || s.last != 0x5a) return null;
+  for (var i = 0; i < s.length - 1; i++) {
+    if (s[i] < 0x30 || s[i] > 0x39) return null;
   }
-  switch (tag) {
-    case Tag.integer:
-      return (value.readInt64() != null, null);
-    case Tag.bitString:
-      return (value.readBitString() != null, null);
-    case Tag.octetString:
-      return (value.read(Tag.octetString) != null, null);
-    case Tag.oid:
-      return (value.readOid() != null, null);
-    case Tag.utcTime || Tag.generalizedTime:
-      return (_readTime(value) != null, null);
-    case Tag.boolean:
-      return (value.readBoolean() != null, null);
-    case Tag.nullTag:
-      return (true, null);
+  int num(int from, int n) {
+    var v = 0;
+    for (var i = from; i < from + n; i++) {
+      v = v * 10 + s[i] - 0x30;
+    }
+    return v;
   }
-  return (value.readAny() != null, null);
+
+  var year = num(0, yearDigits);
+  if (yearDigits == 2) year += year < 50 ? 2000 : 1900;
+  final i = yearDigits;
+  final month = num(i, 2), day = num(i + 2, 2), hour = num(i + 4, 2), minute = num(i + 6, 2), second = num(i + 8, 2);
+  if (month < 1 || month > 12 || day < 1 || day > _daysInMonth(year, month)) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  return ((_daysFromCivil(year, month, day) * 24 + hour) * 60 + minute) * 60000 + second * 1000;
 }
 
-String? _parseString(int tag, Uint8List v) {
-  switch (tag) {
-    case Tag.t61String:
-      return String.fromCharCodes(v);
-    case Tag.printableString:
-      return v.every(_isPrintable) ? String.fromCharCodes(v) : null;
-    case Tag.utf8String:
-      try {
-        return const Utf8Decoder(allowMalformed: false).convert(v);
-      } on FormatException {
-        return null;
-      }
-    case Tag.bmpString:
-      if (v.length.isOdd) return null;
-      var n = v.length;
-      if (n >= 2 && v[n - 1] == 0 && v[n - 2] == 0) n -= 2;
-      final units = <int>[];
-      for (var i = 0; i < n; i += 2) {
-        final p = (v[i] << 8) | v[i + 1];
-        if (p == 0xfffe || p == 0xffff || (p >= 0xfdd0 && p <= 0xfdef) || (p >= 0xd800 && p <= 0xdfff)) {
-          return null;
-        }
-        units.add(p);
-      }
-      return String.fromCharCodes(units);
-    case Tag.ia5String:
-      return v.every((b) => b < 0x80) ? String.fromCharCodes(v) : null;
-    case Tag.numericString:
-      return v.every((b) => (b >= 0x30 && b <= 0x39) || b == 0x20) ? String.fromCharCodes(v) : null;
+int _daysInMonth(int y, int m) {
+  if (m == 2) return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) ? 29 : 28;
+  return const [31, 0, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+}
+
+/// Days since 1970-01-01 in the proleptic Gregorian calendar (H. Hinnant's
+/// days_from_civil).
+int _daysFromCivil(int y, int m, int d) {
+  y -= m <= 2 ? 1 : 0;
+  final era = (y >= 0 ? y : y - 399) ~/ 400;
+  final yoe = y - era * 400;
+  final doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) ~/ 5 + d - 1;
+  final doe = yoe * 365 + yoe ~/ 4 - yoe ~/ 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+
+/// The certificate signature algorithm if it is in the profile.
+_CertSignature? _certSignature((String, Uint8List?) a) {
+  final (oid, params) = a;
+  final s = _certSignatures[oid];
+  if (s != null) {
+    final ok = s.kind == SigKind.ecdsa ? params == null : params == null || sameBytes(params, derNull);
+    return ok ? s : null;
   }
-  return null;
+  if (oid != _oidRsaPssKey || params == null) return null;
+  final h = pssHash(params);
+  return h == null ? null : _CertSignature(SigKind.pss, h);
 }
 
-bool _isPrintable(int b) =>
-    (b >= 0x61 && b <= 0x7a) ||
-    (b >= 0x41 && b <= 0x5a) ||
-    (b >= 0x30 && b <= 0x39) ||
-    (b >= 0x27 && b <= 0x29) ||
-    (b >= 0x2b && b <= 0x2f) ||
-    b == 0x20 ||
-    b == 0x3a ||
-    b == 0x3d ||
-    b == 0x3f ||
-    b == 0x2a ||
-    b == 0x26;
-
-const _oidDsa = '1.2.840.10040.4.1';
-const _oidEd25519 = '1.3.101.112';
-const _mldsa = {'2.16.840.1.101.3.4.3.17': 1312, '2.16.840.1.101.3.4.3.18': 1952, '2.16.840.1.101.3.4.3.19': 2592};
-final _knownKeyAlgorithms = {oidRsa, _oidDsa, _oidEcPublicKey, _oidEd25519, ..._mldsa.keys};
-
-/// A key that parses but that the profile does not use.
-final class _OtherKey {
-  const _OtherKey();
-}
-
-Object? _parsePublicKey(String oid, Uint8List? params, Uint8List data) {
-  switch (oid) {
-    case oidRsa:
-      if (params == null || !sameBytes(params, derNull)) return null;
-      final der = Der(data).read(Tag.sequence);
-      final n = der?.readBigInt();
-      final e = der?.readInt64();
-      if (n == null || e == null || n.sign <= 0 || e <= 0) return null;
-      return RsaKey(n, BigInt.from(e));
-    case _oidEcPublicKey:
-      final curveOid = params == null ? null : Der(params).readOid();
-      final curve = _namedCurves[curveOid];
-      if (curve == null) return null;
-      return _parseUncompressedPoint(curve, data);
-    case _oidEd25519:
-      return params == null && data.length == 32 ? const _OtherKey() : null;
-    case _oidDsa:
-      final y = Der(data).readBigInt();
-      if (y == null) return null;
-      final p = params == null ? null : Der(params).read(Tag.sequence);
-      final pp = p?.readBigInt(), q = p?.readBigInt(), g = p?.readBigInt();
-      if (pp == null || q == null || g == null) return null;
-      if (y.sign <= 0 || pp.sign <= 0 || q.sign <= 0 || g.sign <= 0) return null;
-      return const _OtherKey();
+/// The key if it is in the profile: ECDSA on P-256 or P-384 with an
+/// uncompressed point on the curve, or RSA with NULL parameters, an odd
+/// modulus of 2,048 to 8,192 bits and an odd exponent from 3 to 2^31 - 1.
+Object? _readKey((String, Uint8List?) alg, Uint8List data) {
+  final (oid, params) = alg;
+  if (oid == _oidEcPublicKey) {
+    if (params == null) return null;
+    final p = Der(params);
+    final curve = _curves[_readOid(p)];
+    return curve == null || !p.isEmpty ? null : _uncompressedPoint(curve, data);
   }
-  final size = _mldsa[oid];
-  if (size != null) return params == null && data.length == size ? const _OtherKey() : null;
-  return null;
+  if (oid != _oidRsaKey || params == null || !sameBytes(params, derNull)) return null;
+  final input = Der(data);
+  final seq = input.read(Tag.sequence);
+  final n = seq?.readBigInt(), e = seq?.readBigInt();
+  if (n == null || e == null || !seq!.isEmpty || !input.isEmpty) return null;
+  if (n.isNegative || !n.isOdd || n.bitLength < 2048 || n.bitLength > 8192) return null;
+  if (!e.isOdd || e < BigInt.from(3) || e > BigInt.from(0x7fffffff)) return null;
+  return RsaKey(n, e);
 }
 
-/// An uncompressed point: 0x04, then x and y reduced modulo p, on the
-/// curve.
-EcKey? _parseUncompressedPoint(String curve, Uint8List data) {
+/// 0x04, then x and y below p, on the curve.
+EcKey? _uncompressedPoint(String curve, Uint8List data) {
   final d = ecDomain(curve);
   final p = (d.curve as fp.ECCurve).q!;
   final size = (p.bitLength + 7) ~/ 8;
@@ -637,244 +610,66 @@ EcKey? _parseUncompressedPoint(String curve, Uint8List data) {
   return EcKey(curve, x, y);
 }
 
-/// Go's `processExtensions`: false if a known extension is malformed.
-bool _processExtensions(CmsCertificate out, List<(String, bool, Uint8List)> extensions) {
-  for (final (oid, critical, value) in extensions) {
-    final v = Der(value);
-    switch (oid) {
-      case '2.5.29.15':
-        final bits = v.readBitString();
-        if (bits == null) return false;
-        var usage = 0;
-        for (var i = 0; i < 9; i++) {
-          if (bits.at(i) != 0) usage |= 1 << i;
-        }
-        out._keyUsage = usage;
-      case '2.5.29.19':
-        final seq = v.read(Tag.sequence);
-        if (seq == null) return false;
-        var isCA = false;
-        if (seq.peek(Tag.boolean)) {
-          final b = seq.readBoolean();
-          if (b == null) return false;
-          isCA = b;
-        }
-        var maxPathLen = -1;
-        if (seq.peek(Tag.integer)) {
-          final n = seq.readUintAsInt();
-          if (n == null) return false;
-          maxPathLen = n;
-        }
-        out._isCA = isCA;
-        out._maxPathLen = maxPathLen;
-        out._basicConstraintsValid = true;
-        out._maxPathLenZero = maxPathLen == 0;
-      case '2.5.29.17':
-        if (!_parseSan(v)) return false;
-      case '2.5.29.30':
-        if (!_parseNameConstraints(value)) return false;
-      case '2.5.29.31':
-        final seq = v.read(Tag.sequence);
-        if (seq == null) return false;
-        while (!seq.isEmpty) {
-          final dp = seq.read(Tag.sequence);
-          if (dp == null) return false;
-          if (!dp.peek(Tag.context(0))) continue;
-          final name = dp.read(Tag.context(0))?.read(Tag.context(0));
-          if (name == null) return false;
-          while (!name.isEmpty) {
-            if (!name.peek(Tag.contextPrimitive(6))) break;
-            if (name.read(Tag.contextPrimitive(6)) == null) return false;
-          }
-        }
-      case '2.5.29.35':
-        if (critical) return false;
-        final akid = v.read(Tag.sequence);
-        if (akid == null) return false;
-        if (akid.peek(Tag.contextPrimitive(0)) && akid.read(Tag.contextPrimitive(0)) == null) return false;
-      case '2.5.29.36':
-        final seq = v.read(Tag.sequence);
-        if (seq == null) return false;
-        if (seq.peek(Tag.contextPrimitive(0)) && seq.readInt64(tag: Tag.contextPrimitive(0)) == null) return false;
-        if (seq.peek(Tag.contextPrimitive(1)) && seq.readInt64(tag: Tag.contextPrimitive(1)) == null) return false;
-      case '2.5.29.37':
-        final seq = v.read(Tag.sequence);
-        if (seq == null) return false;
-        while (!seq.isEmpty) {
-          final eku = seq.readOid();
-          if (eku == null) return false;
-          out._extKeyUsage.add(eku);
-        }
-      case '2.5.29.14':
-        if (critical || v.read(Tag.octetString) == null) return false;
-      case '2.5.29.32':
-        final seq = v.read(Tag.sequence);
-        if (seq == null) return false;
-        final seen = <String>{};
-        while (!seq.isEmpty) {
-          final cp = seq.read(Tag.sequence);
-          final o = cp?.read(Tag.oid);
-          if (o == null) return false;
-          final key = o.rest.join(',');
-          if (!seen.add(key) || !_validOidDer(o.rest)) return false;
-        }
-      case '2.5.29.33':
-        final seq = v.read(Tag.sequence);
-        if (seq == null) return false;
-        while (!seq.isEmpty) {
-          final s = seq.read(Tag.sequence);
-          if (s == null || s.read(Tag.oid) == null || s.read(Tag.oid) == null) return false;
-        }
-      case '2.5.29.54':
-        if (v.readInt64() == null) return false;
-      case '1.3.6.1.5.5.7.1.1': // authority information access
-        if (critical) return false;
-        final seq = v.read(Tag.sequence);
-        if (seq == null) return false;
-        while (!seq.isEmpty) {
-          final aia = seq.read(Tag.sequence);
-          if (aia == null || aia.readOid() == null) return false;
-          if (!aia.peek(Tag.contextPrimitive(6))) continue;
-          if (aia.read(Tag.contextPrimitive(6)) == null) return false;
-        }
+/// Records the extensions and reads the values of key usage, basic
+/// constraints and extended key usage; false if one is outside the profile
+/// or an extension is there twice. Other values are not read.
+bool _readExtensions(CmsCertificate cert, List<(String, bool, Uint8List)> extensions) {
+  bool keyUsage(Der v) {
+    final bits = v.readBitString();
+    if (bits == null || !v.isEmpty) return false;
+    var usage = 0;
+    for (var i = 0; i < 9; i++) {
+      if (bits.at(i) != 0) usage |= 1 << i;
     }
+    cert._keyUsage = usage;
+    return true;
   }
-  return true;
-}
 
-/// Go's `newOIDFromDER`: not empty, minimal, the last octet ends a number.
-bool _validOidDer(Uint8List der) {
-  if (der.isEmpty || der.last & 0x80 != 0) return false;
-  var start = 0;
-  for (var i = 0; i < der.length; i++) {
-    if (i == start && der[i] == 0x80) return false;
-    if (der[i] & 0x80 == 0) start = i + 1;
-  }
-  return true;
-}
-
-bool _ia5(Uint8List v) => v.every((b) => b < 0x80);
-
-/// Go's `parseSANExtension`, with a simpler check of URIs than Go's
-/// `url.Parse`.
-bool _parseSan(Der der) {
-  final seq = der.read(Tag.sequence);
-  if (seq == null) return false;
-  while (!seq.isEmpty) {
-    final san = seq.readAny();
-    if (san == null) return false;
-    final data = san.$2.rest;
-    switch (san.$1 ^ 0x80) {
-      case 1 || 2: // rfc822Name, dNSName
-        if (!_ia5(data)) return false;
-      case 6: // uniformResourceIdentifier
-        if (!_ia5(data)) return false;
-        final uri = Uri.tryParse(String.fromCharCodes(data));
-        if (uri == null) return false;
-        if (uri.host.isNotEmpty && !_domainNameValid(uri.host, false)) return false;
-      case 7: // iPAddress
-        if (data.length == 16) {
-          final mapped = data.sublist(0, 10).every((b) => b == 0) && data[10] == 0xff && data[11] == 0xff;
-          if (mapped) return false;
-        } else if (data.length != 4) {
-          return false;
-        }
+  bool basicConstraints(Der v) {
+    final seq = v.read(Tag.sequence);
+    if (seq == null || !v.isEmpty) return false;
+    var isCA = false;
+    if (seq.peek(Tag.boolean)) {
+      final b = seq.readBoolean();
+      if (b == null) return false;
+      isCA = b;
     }
-  }
-  return true;
-}
-
-bool _domainNameValid(String s, bool constraint) {
-  if (s.isEmpty) return true;
-  if (s.endsWith('.')) return false;
-  if (constraint && s.startsWith('.')) s = s.substring(1);
-  var lastDot = -1;
-  for (var i = 0; i <= s.length; i++) {
-    if (i < s.length && (s.codeUnitAt(i) < 33 || s.codeUnitAt(i) > 126)) return false;
-    if (i == s.length || s[i] == '.') {
-      var labelLen = i;
-      if (lastDot >= 0) labelLen -= lastDot + 1;
-      if (labelLen == 0) return false;
-      lastDot = i;
+    int? pathLen;
+    if (seq.peek(Tag.integer)) {
+      final n = seq.readBigInt();
+      if (n == null || n.isNegative || n > BigInt.from(0x7fffffff)) return false;
+      pathLen = n.toInt();
     }
+    if (!seq.isEmpty) return false;
+    cert
+      .._basicConstraints = true
+      .._isCA = isCA
+      .._pathLen = pathLen;
+    return true;
   }
-  return true;
-}
 
-/// Go's `parseNameConstraintsExtension`, with a simpler check of mailbox
-/// constraints than Go's `parseRFC2821Mailbox`.
-bool _parseNameConstraints(Uint8List value) {
-  final outer = Der(value);
-  final top = outer.read(Tag.sequence);
-  if (top == null || !outer.isEmpty) return false;
-  Der? permitted, excluded;
-  if (top.peek(Tag.context(0))) {
-    permitted = top.read(Tag.context(0));
-    if (permitted == null) return false;
-  }
-  if (top.peek(Tag.context(1))) {
-    excluded = top.read(Tag.context(1));
-    if (excluded == null) return false;
-  }
-  if (!top.isEmpty) return false;
-  if ((permitted == null && excluded == null) || ((permitted?.length ?? 0) == 0 && (excluded?.length ?? 0) == 0)) {
-    return false;
-  }
-  bool values(Der? subtrees) {
-    if (subtrees == null) return true;
-    while (!subtrees.isEmpty) {
-      final seq = subtrees.read(Tag.sequence);
-      final v = seq?.readAny();
-      if (v == null) return false;
-      final data = v.$2.rest;
-      final text = String.fromCharCodes(data);
-      switch (v.$1) {
-        case 0x82: // dNSName
-          if (!_ia5(data) || !_domainNameValid(text, true)) return false;
-        case 0x87: // iPAddress
-          if (data.length != 8 && data.length != 32) return false;
-          final half = data.length ~/ 2;
-          if (!_validIpMask(data.sublist(half))) return false;
-          if (half == 16) {
-            final mapped = data.sublist(0, 10).every((b) => b == 0) && data[10] == 0xff && data[11] == 0xff;
-            if (mapped) return false;
-          }
-        case 0x81: // rfc822Name
-          if (!_ia5(data)) return false;
-          if (text.contains('@')) {
-            final at = text.lastIndexOf('@');
-            if (at == 0 || !_domainNameValid(text.substring(at + 1), false)) return false;
-          } else if (!_domainNameValid(text, true)) {
-            return false;
-          }
-        case 0x86: // uniformResourceIdentifier
-          if (!_ia5(data) || _looksLikeIp(text) || !_domainNameValid(text, true)) return false;
-      }
+  bool extKeyUsage(Der v) {
+    final seq = v.read(Tag.sequence);
+    if (seq == null || seq.isEmpty || !v.isEmpty) return false;
+    while (!seq.isEmpty) {
+      final usage = _readOid(seq);
+      if (usage == null) return false;
+      cert._extKeyUsage.add(usage);
     }
     return true;
   }
 
-  return values(permitted) && values(excluded);
-}
-
-bool _looksLikeIp(String s) =>
-    RegExp(r'^(\d{1,3})(\.\d{1,3}){3}$').hasMatch(s) || (s.contains(':') && !s.contains('.'));
-
-bool _validIpMask(List<int> mask) {
-  var seenZero = false;
-  for (final b in mask) {
-    if (seenZero) {
-      if (b != 0) return false;
-      continue;
-    }
-    switch (b) {
-      case 0x00 || 0x80 || 0xc0 || 0xe0 || 0xf0 || 0xf8 || 0xfc || 0xfe:
-        seenZero = true;
-      case 0xff:
-        break;
-      default:
-        return false;
+  var ok = true;
+  final seen = <String>{};
+  for (final (oid, critical, value) in extensions) {
+    if (!seen.add(oid)) ok = false;
+    cert._extensions.add((oid, critical));
+    final v = Der(value);
+    if (oid == _oidKeyUsage && !keyUsage(v) ||
+        oid == _oidBasicConstraints && !basicConstraints(v) ||
+        oid == _oidExtKeyUsage && !extKeyUsage(v)) {
+      ok = false;
     }
   }
-  return true;
+  return ok;
 }

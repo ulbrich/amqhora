@@ -207,7 +207,11 @@ type Verification struct {
 	Status SignatureStatus
 	// Signer is the signer's certificate; Chain the certification path from
 	// it to an anchor (signer first, anchor last), or as far as it was built.
-	// Revocation (OCSP, CRL) is the caller's to check with these.
+	// Revocation (OCSP, CRL) is the caller's to check with these. The
+	// certificates of the SignedData are read by the certificate profile
+	// (README 2.10), not by crypto/x509: only the fields the profile reads
+	// are set (and Subject and Issuer); x509.ParseCertificate(c.Raw) reads
+	// the others, if it accepts the certificate.
 	Signer *x509.Certificate
 	Chain  []*x509.Certificate
 	// SigningTime is the signing-time attribute, zero without one: what the

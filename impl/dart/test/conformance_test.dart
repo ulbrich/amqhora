@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:amqhora/amqhora.dart';
 import 'package:amqhora/src/container.dart' show storeCmsForTesting;
 import 'package:amqhora/src/encryption.dart';
+import 'package:amqhora/src/inflate.dart' show InflateBackend, availableInflateBackends, debugUseInflateBackend;
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
@@ -353,12 +354,21 @@ void main() {
     });
   }
 
-  for (final slice in ['tree', 'content', 'history', 'previews', 'signatures', 'encryption', 'copy', 'exchange']) {
+  // the exchange cases also with the pure-Dart inflater, where the system's
+  // zlib is what usually inflates
+  for (final (slice, inflater) in [
+    for (final s in ['tree', 'content', 'history', 'previews', 'signatures', 'encryption', 'copy', 'exchange'])
+      (s, null),
+    if (availableInflateBackends.first != InflateBackend.dart) ('exchange', InflateBackend.dart),
+  ]) {
     final file = File(conformanceFile('$slice.json'));
     final doc = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
     final cases = (doc['cases'] as List).cast<Map<String, dynamic>>();
 
-    group('$slice (${cases.length} cases from ${doc['generated_by']})', () {
+    group('$slice${inflater == null ? '' : ', inflated by ${inflater.name}'} '
+        '(${cases.length} cases from ${doc['generated_by']})', () {
+      setUp(() => debugUseInflateBackend(inflater));
+      tearDown(() => debugUseInflateBackend(null));
       for (final (caseIndex, c) in cases.indexed) {
         test(c['name'] as String, () async {
           final clock = ScriptedClock(c['created_at'] as int);
@@ -377,7 +387,7 @@ void main() {
             argon2Passes: 1,
           );
 
-          final exchange = _Exchange(Directory.systemTemp.createTempSync('amqhora_exchange'));
+          final exchange = _Exchange(Directory.systemTemp.createTempSync('amqhora_exchange'), db);
           addTearDown(() => exchange.dir.deleteSync(recursive: true));
           final steps = (c['steps'] as List).cast<Map<String, dynamic>>();
           for (final (index, step) in steps.indexed) {
@@ -385,7 +395,7 @@ void main() {
             random.startStep(index + 1);
             // a failing step must change nothing, also nothing a later step would hide
             final before = step['expect'] == 'ok' ? null : container.dump();
-            final actual = _run(container, ids, random, step, exchange);
+            final actual = await _runStreaming(container, ids, step) ?? _run(container, ids, random, step, exchange);
             expect(actual, step['expect'], reason: 'step ${index + 1}: ${_short(step)}');
             if (before != null) {
               expect(container.dump(), before, reason: 'step ${index + 1} failed but changed the state');
@@ -458,6 +468,45 @@ final class _ReplaySigner implements CmsSigner {
   Uint8List signCms(Uint8List signedAttributes) => raw;
 }
 
+/// Runs a step through the streaming API: `read_range`, and `write` with
+/// `pieces`; `null` for any other step. A range outside the content is a
+/// [RangeError], `INVALID_RANGE` in the tests.
+Future<String?> _runStreaming(AmqhoraContainer container, ScriptedIds ids, Map<String, dynamic> step) async {
+  final isRead = step['op'] == 'read_range';
+  if (!isRead && !(step['op'] == 'write' && step['pieces'] != null)) return null;
+  try {
+    if (isRead) {
+      final version = step['version_id'] as String?;
+      final bytes = await container
+          .openRead(
+            NodeId.parse(step['id'] as String),
+            version: version == null ? null : NodeId.parse(version),
+            start: step['start'] as int,
+            end: step['end'] as int?,
+          )
+          .fold(<int>[], (a, b) => a..addAll(b));
+      final got = _hex(Uint8List.fromList(bytes));
+      return got == step['bytes'] ? 'ok' : 'read $got, not ${step['bytes']}';
+    }
+    ids.queue.add(NodeId.parse(step['new_version_id'] as String));
+    await container.writeStream(
+      NodeId.parse(step['id'] as String),
+      Stream.fromIterable([for (final p in (step['pieces'] as List).cast<String>()) utf8.encode(p)]),
+      mediaType: step['media_type'] as String,
+      comment: step['comment'] as String?,
+      createdBy: step['created_by'] as String?,
+      sealed: step['sealed'] == true,
+    );
+    return 'ok';
+  } on AmqhoraException catch (e) {
+    return e.code.value;
+  } on RangeError {
+    return 'INVALID_RANGE';
+  } finally {
+    ids.queue.clear();
+  }
+}
+
 /// Runs one step of cms.json: CMS signing and verifying here, the rest as
 /// [_run] does.
 Future<String> _runCms(
@@ -527,8 +576,11 @@ String _short(Map<String, dynamic> step) {
 /// The archives of an exchange case: where they go, and what the last export
 /// wrote.
 final class _Exchange {
-  _Exchange(this.dir);
+  _Exchange(this.dir, this.db);
   final Directory dir;
+
+  /// The container's database, for `sql` steps.
+  final Database db;
   var _count = 0;
   String? lastExport;
 
@@ -543,6 +595,19 @@ String _import(AmqhoraContainer container, Map<String, dynamic> step, _Exchange?
   final String path;
   if (archive == null) {
     path = exchange!.lastExport!;
+  } else if (step['format'] == 'folder') {
+    path = exchange!.next('folder');
+    Directory(path).createSync();
+    for (final e in (archive as List).cast<Map<String, dynamic>>()) {
+      final at = p.join(path, e['path'] as String);
+      if (e['folder'] == true) {
+        Directory(at).createSync();
+      } else if (e['link'] != null) {
+        Link(at).createSync(e['link'] as String);
+      } else {
+        File(at).writeAsStringSync(e['content'] as String);
+      }
+    }
   } else if (step['format'] == 'zip') {
     path = exchange!.next('zip');
     File(path).writeAsBytesSync(_unhex(archive as String));
@@ -562,6 +627,7 @@ String _import(AmqhoraContainer container, Map<String, dynamic> step, _Exchange?
       path,
       format: _formats[step['format']]!,
       into: NodeId.parse(step['into'] as String),
+      sealed: step['sealed'] == true,
     );
     expect(files, step['files'], reason: 'files imported');
     return 'ok';
@@ -595,10 +661,16 @@ String _export(AmqhoraContainer container, Map<String, dynamic> step, _Exchange?
     exchange.lastExport = path;
     return 'ok';
   } on FileSystemException catch (e) {
-    // a folder export that refuses a name, before it writes anything
-    if (!e.message.startsWith('The name of node')) rethrow;
+    // a folder export that refuses a name, or a ZIP file that would need
+    // ZIP64, before it writes anything
+    final code = e.message.startsWith('The name of node')
+        ? 'UNPORTABLE_NAME'
+        : e.message.startsWith('The export is too large for a ZIP file')
+        ? 'TOO_LARGE_FOR_ZIP'
+        : null;
+    if (code == null) rethrow;
     expect(FileSystemEntity.typeSync(path), FileSystemEntityType.notFound, reason: 'a failed export leaves nothing');
-    return 'UNPORTABLE_NAME';
+    return code;
   } on AmqhoraException {
     expect(FileSystemEntity.typeSync(path), FileSystemEntityType.notFound, reason: 'a failed export leaves nothing');
     rethrow;
@@ -789,6 +861,9 @@ String _run(
         return _import(container, step, exchange);
       case 'export':
         return _export(container, step, exchange);
+      case 'sql':
+        // another program changes the file; here, on the same connection
+        exchange!.db.execute(step['sql'] as String);
       case 'rekey':
         ids.queue.add(id('id'));
         random.queue

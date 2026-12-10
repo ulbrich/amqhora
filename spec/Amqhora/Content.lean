@@ -224,6 +224,42 @@ def revert (file version vid : Id) (comment createdBy : Option String) (now : Ti
   let some blob := s.blobs.find? (·.hash == v.blob) | throw .notFound
   return prune file (addVersion file vid blob v.mediaType comment createdBy now s)
 
+/-! ### Reading content
+
+Reading changes nothing, so it is a query, not an `Op`. -/
+
+/-- The bytes of a file's current version, or of `version`. A file without
+content reads as empty. Sealed content needs the key; a version in the
+version trash, or of a file in the trash, can be read. -/
+def readContent (file : Id) (version : Option Id) (s : State) : Except Error (List UInt8) := do
+  let n ← fileNode file s
+  let some id := (match version with | some v => some v | none => n.head) | return []
+  let v ← versionOf file id s
+  -- cannot fail: every version's blob exists (`State.versionsValid`)
+  let some blob := s.blobs.find? (·.hash == v.blob) | throw .notFound
+  if blob.sealed && !s.unlocked then throw .locked
+  return blob.content.toUTF8.toList
+
+/-- The bytes from `start` up to, not including, `stop` (`none`: the end).
+`none` if the range is not within the content: `start` must be between 0 and
+the size, `stop` between `start` and the size. The libraries report that with
+their invalid-argument error, not with a code of README 3.2; the conformance
+tests call it `INVALID_RANGE`. -/
+def byteRange (bytes : List UInt8) (start : Int) (stop : Option Int) : Option (List UInt8) :=
+  let size : Int := bytes.length
+  let stop := stop.getD size
+  if start < 0 || start > size || stop < start || stop > size then none
+  else some ((bytes.drop start.toNat).take (stop - start).toNat)
+
+/-- A byte range of a file's current version, or of `version`: the checks of
+`readContent` first, then the range (`none` if it is not within the content). -/
+def readRange (file : Id) (version : Option Id) (start : Int) (stop : Option Int) (s : State) :
+    Except Error (Option (List UInt8)) := do
+  return byteRange (← readContent file version s) start stop
+
+theorem byteRange_whole (bytes : List UInt8) : byteRange bytes 0 none = some bytes := by
+  simp [byteRange]
+
 /-! ### App properties
 
 `container_properties` holds the app's own metadata. Setting a key replaces its

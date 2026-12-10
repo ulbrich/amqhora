@@ -104,7 +104,7 @@ public class Signature internal constructor(
 
 /**
  * A key that signs with Ed25519, such as [SigningKey]. Implement it for keys kept elsewhere, e.g. in hardware. An
- * exception of [sign] is passed on, and nothing is written.
+ * exception of [sign], an [java.io.IOException] included, is passed on unchanged, and nothing is written.
  */
 public interface Ed25519Signer {
     /** The 32 bytes of the public key. */
@@ -212,7 +212,7 @@ internal fun Session.signTwice(
 
 /** What signs a payload with an Ed25519 key. */
 internal fun ed25519Sign(key: Ed25519Signer): (ByteArray) -> ByteArray = { payload ->
-    val signature = key.sign(payload)
+    val signature = callerCode { key.sign(payload) }
     if (signature.size != 64) throw InvalidArgumentException("an Ed25519 signature has 64 bytes, not ${signature.size}")
     signature
 }

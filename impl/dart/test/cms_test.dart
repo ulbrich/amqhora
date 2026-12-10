@@ -7,6 +7,7 @@ import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
 import 'package:amqhora/src/container.dart' show storeCmsForTesting;
+import 'package:amqhora/src/der.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
@@ -150,6 +151,21 @@ void main() {
       'RSA algorithm for EC': _FailingSigner(pair, CmsAlgorithm.rsaPssSha256, raw: one),
       '9 certificates': _FailingSigner(nine, CmsAlgorithm.ecdsaSha256, raw: one),
       'a certificate twice': _FailingSigner([leaf, inter, inter], CmsAlgorithm.ecdsaSha256, raw: one),
+      'an intermediate outside the profile': _FailingSigner(
+        [leaf, cert('signer-v1')],
+        CmsAlgorithm.ecdsaSha256,
+        raw: one,
+      ),
+      'a signer outside the profile': _FailingSigner(
+        [cert('signer-serial-negative'), inter],
+        CmsAlgorithm.ecdsaSha256,
+        raw: one,
+      ),
+      'an extra certificate with a P-521 key': _FailingSigner(
+        [leaf, inter, cert('other-p521')],
+        CmsAlgorithm.ecdsaSha256,
+        raw: one,
+      ),
     };
     for (final MapEntry(key: name, value: s) in cases.entries) {
       for (final sign in [() => c.signVersionCms(file, version, s), () => c.signContainerCms(s)]) {
@@ -288,4 +304,263 @@ void main() {
     );
     expect(c.signatures(), hasLength(before));
   });
+
+  group('the certificate profile', () {
+    // root.der taken apart: the elements of tbsCertificate (version, serial,
+    // signature, issuer, validity, subject, key, extensions), the
+    // signatureAlgorithm and the signatureValue
+    final (tbs, alg, sig) = split(root.der);
+    Uint8List withPart(int i, List<int> part) => derSeq([
+      derSeq([...tbs.sublist(0, i), part, ...tbs.sublist(i + 1)]),
+      alg,
+      sig,
+    ]);
+    Uint8List withTbs(List<List<int>> parts) => derSeq([derSeq(parts), alg, sig]);
+    Uint8List validity(int tag1, String t1, [int tag2 = 0x17, String t2 = '400101000000Z']) => derSeq([
+      derTlv(tag1, [t1.codeUnits]),
+      derTlv(tag2, [t2.codeUnits]),
+    ]);
+    Uint8List extensions(List<List<int>> exts) => derTlv(0xa3, [derSeq(exts)]);
+    Uint8List ext(String oid, List<int> value, {bool critical = false}) => derSeq([
+      derOid(oid),
+      if (critical) [0x01, 0x01, 0xff],
+      derOctets(value),
+    ]);
+    final rootExts = Der(tbs[7]).read(0xa3)!.read(Tag.sequence)!;
+    final existing = <Uint8List>[];
+    while (!rootExts.isEmpty) {
+      existing.add(rootExts.readAnyElement()!.$2);
+    }
+    Uint8List withExt(List<int> e) => withPart(7, extensions([...existing, e]));
+
+    void inProfile(Uint8List der, bool expected, String reason) {
+      final c = CmsCertificate.parse(der);
+      expect(c.inProfile, expected, reason: reason);
+    }
+
+    void noDecode(Uint8List der, String reason) =>
+        expect(() => CmsCertificate.parse(der), throwsFormatException, reason: reason);
+
+    test('the fixtures', () {
+      expect(root.inProfile, isTrue);
+      for (final name in ['serial-negative', 'serial-21-octets', 'v1']) {
+        inProfile(fixture('certs/signer-$name.der'), false, name);
+      }
+      for (final name in ['p521', 'ed25519', 'rsa-1024']) {
+        inProfile(fixture('certs/other-$name.der'), false, name);
+      }
+      for (final name in ['signer-serial-20-octets', 'signer-uri-san', 'name-constraints', 'signer-name-constraints']) {
+        inProfile(fixture('certs/$name.der'), true, name);
+      }
+    });
+
+    test('decodes, but outside the profile', () {
+      inProfile(withTbs([...tbs]), true, 'unchanged');
+      inProfile(withPart(0, derTlv(0xa0, [derInt(BigInt.zero)])), false, 'explicit version 0');
+      inProfile(withPart(0, derTlv(0xa0, [derInt(BigInt.one << 80)])), false, 'a huge version');
+      inProfile(withTbs(tbs.sublist(1, 7)), false, 'v1 without version and extensions');
+      inProfile(withPart(1, derInt(BigInt.zero)), false, 'serial 0');
+      inProfile(withPart(1, derInt((BigInt.one << 159) - BigInt.one)), true, 'serial of 20 octets');
+      inProfile(withPart(1, derInt(BigInt.one << 159)), false, 'serial of 21 octets');
+      inProfile(withExt(ext('2.5.29.15', [0x03, 0x02, 0x01, 0x06])), false, 'key usage twice');
+      inProfile(withExt(ext('1.2.3.4', [0xff])), true, 'an unknown extension whose value is not DER');
+      inProfile(withExt(ext('2.5.29.17', [0x30, 0x03, 0x86, 0x01, 0x25])), true, 'an odd URI');
+      inProfile(withExt(ext('2.5.29.30', [0x30, 0x00], critical: true)), true, 'name constraints not read');
+      inProfile(withExt(ext('2.5.29.37', [0x30, 0x00])), false, 'empty extended key usage');
+      inProfile(withExt(ext('2.5.29.37', [0x30, 0x03, 0x06, 0x01, 0x80])), false, 'a bad OID in extended key usage');
+      inProfile(withExt(ext('2.5.29.37', [0x30, 0x03, 0x06, 0x01, 0x01, 0x00])), false, 'after the value');
+      // the root's extensions without basic constraints, then broken ones
+      final noBc = [
+        for (final e in existing)
+          if (!sameBytes(Der(e).read(Tag.sequence)!.readElement(Tag.oid)!, derOid('2.5.29.19'))) e,
+      ];
+      expect(noBc, hasLength(existing.length - 1));
+      Uint8List bc(List<int> value) => withPart(7, extensions([...noBc, ext('2.5.29.19', value)]));
+      inProfile(
+        bc(
+          derSeq([
+            [0x01, 0x01, 0xff],
+            derInt(BigInt.from(0x7fffffff)),
+          ]),
+        ),
+        true,
+        'path length 2^31 - 1',
+      );
+      inProfile(
+        bc(
+          derSeq([
+            [0x01, 0x01, 0xff],
+            derInt(BigInt.from(0x80000000)),
+          ]),
+        ),
+        false,
+        'path length 2^31',
+      );
+      inProfile(
+        bc(
+          derSeq([
+            [0x01, 0x01, 0xff],
+            derInt(-BigInt.one),
+          ]),
+        ),
+        false,
+        'negative path length',
+      );
+      inProfile(
+        bc(
+          derSeq([
+            derInt(BigInt.one),
+            [0x01, 0x01, 0xff],
+          ]),
+        ),
+        false,
+        'the wrong order',
+      );
+      inProfile(bc([0x30, 0x00]), true, 'empty basic constraints');
+      inProfile(bc([0x30, 0x00, 0x00]), false, 'after basic constraints');
+      final otherAlg = derSeq([derOid('1.2.840.10045.4.3.3')]);
+      inProfile(derSeq([derSeq(tbs), otherAlg, sig]), false, 'signatureAlgorithm not the signature of tbs');
+      final unknownKey = derSeq([
+        derSeq([derOid('1.2.3.4')]),
+        derTlv(0x03, [
+          [0x00, 0x01],
+        ]),
+      ]);
+      final c = CmsCertificate.parse(withPart(6, unknownKey));
+      expect(c.inProfile, isFalse);
+      // a time from 1950 to 2049 in UTCTime
+      final t = CmsCertificate.parse(withPart(4, validity(0x17, '491231235959Z', 0x17, '500101000000Z')));
+      expect(t.notBefore, DateTime.utc(2049, 12, 31, 23, 59, 59));
+      expect(t.notAfter, DateTime.utc(1950));
+      final leap = CmsCertificate.parse(withPart(4, validity(0x18, '20240229000000Z', 0x18, '00000229120000Z')));
+      expect(leap.notBefore, DateTime.utc(2024, 2, 29));
+      expect(leap.notAfter, DateTime.utc(0, 2, 29, 12));
+    });
+
+    test('does not decode', () {
+      noDecode(Uint8List.fromList([...root.der, 0]), 'a byte after the end');
+      noDecode(withPart(4, validity(0x17, '230229000000Z')), 'not a leap year');
+      noDecode(withPart(4, validity(0x18, '21000229000000Z')), '2100 is not a leap year');
+      noDecode(withPart(4, validity(0x17, '200101240000Z')), 'hour 24');
+      noDecode(withPart(4, validity(0x17, '200101006000Z')), 'minute 60');
+      noDecode(withPart(4, validity(0x17, '200101000060Z')), 'second 60');
+      noDecode(withPart(4, validity(0x17, '200001000000Z')), 'month 0');
+      noDecode(withPart(4, validity(0x17, '2001010000Z')), 'no seconds');
+      noDecode(withPart(4, validity(0x17, '200101000000+0000')), 'an offset');
+      noDecode(withPart(4, validity(0x18, '20200101000000.5Z')), 'a fraction');
+      noDecode(withPart(4, validity(0x18, '200101000000Z')), 'a two-digit year in GeneralizedTime');
+      noDecode(withPart(4, validity(0x17, '20010100000 Z')), 'not a digit');
+      noDecode(withPart(4, validity(0x04, '200101000000Z')), 'not a time');
+      noDecode(withPart(0, derTlv(0xa0, [derInt(BigInt.two), derInt(BigInt.two)])), 'after the version');
+      noDecode(withPart(7, extensions([])), 'no extensions');
+      noDecode(
+        withExt(
+          derSeq([
+            [0x06, 0x02, 0x80, 0x01],
+            derOctets([0x05, 0x00]),
+          ]),
+        ),
+        'an OID with 0x80',
+      );
+      noDecode(
+        withExt(
+          derSeq([
+            [0x06, 0x01, 0x81],
+            derOctets([0x05, 0x00]),
+          ]),
+        ),
+        'an OID that does not end',
+      );
+      noDecode(withExt(derSeq([derOid('1.2.3.4'), derOctets([]), derOctets([])])), 'after the extension');
+      noDecode(
+        withTbs([
+          ...tbs,
+          derTlv(0x84, [<int>[]]),
+        ]),
+        'after the extensions',
+      );
+      noDecode(
+        withTbs([
+          ...tbs.sublist(0, 7),
+          derTlv(0x81, [
+            [0x00],
+          ]),
+          tbs[7],
+          derTlv(0x82, [
+            [0x00],
+          ]),
+        ]),
+        'unique ID late',
+      );
+      noDecode(
+        withPart(
+          3,
+          derSeq([
+            derSet([
+              derSeq([derOid('2.5.4.3')]),
+            ]),
+          ]),
+        ),
+        'an attribute without a value',
+      );
+    });
+
+    test('a unique ID decodes but is outside the profile', () {
+      inProfile(
+        withTbs([
+          ...tbs.sublist(0, 7),
+          derTlv(0x81, [
+            [0x00],
+          ]),
+          derTlv(0x82, [
+            [0x00],
+          ]),
+          tbs[7],
+        ]),
+        false,
+        'IDs',
+      );
+    });
+
+    test('an anchor needs only decode; of it only subject and key count', () {
+      final (c, file, version) = cmsContainer();
+      final sid = storeCmsForTesting(c, file, version, fixture('signatures/p256.der'));
+      SignatureStatus withAnchor(Uint8List der) =>
+          c.verifyWith(sid, AmqhoraVerifyOptions(anchors: [CmsCertificate.parse(der)], time: fixtureTime)).status;
+      expect(withAnchor(root.der), SignatureStatus.valid);
+      // v1 and a serial of 0: outside the profile, but the key is in it
+      final v1 = withTbs([derInt(BigInt.zero), ...tbs.sublist(2, 7)]);
+      expect(CmsCertificate.parse(v1).inProfile, isFalse);
+      expect(withAnchor(v1), SignatureStatus.valid);
+      // the root's subject with a key outside the profile issues nothing
+      for (final name in ['other-p521', 'other-ed25519', 'other-rsa-1024']) {
+        final (otherTbs, _, _) = split(fixture('certs/$name.der'));
+        final anchor = withPart(6, otherTbs[6]);
+        expect(CmsCertificate.parse(anchor).inProfile, isFalse);
+        expect(withAnchor(anchor), SignatureStatus.untrusted, reason: name);
+      }
+    });
+  });
+}
+
+/// The parts of a certificate: the elements of tbsCertificate, the
+/// signatureAlgorithm and the signatureValue.
+(List<Uint8List>, Uint8List, Uint8List) split(Uint8List der) {
+  final c = Der(der).read(Tag.sequence)!;
+  final tbs = c.read(Tag.sequence)!;
+  final parts = <Uint8List>[];
+  while (!tbs.isEmpty) {
+    parts.add(tbs.readAnyElement()!.$2);
+  }
+  return (parts, c.readAnyElement()!.$2, c.readAnyElement()!.$2);
+}
+
+Uint8List derSet(List<List<int>> parts) => derTlv(Tag.set, parts);
+
+bool sameBytes(List<int> a, List<int> b) {
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) return false;
+  }
+  return true;
 }

@@ -142,15 +142,34 @@ class RobustnessTest {
         assertCode(Code.CORRUPT) { c.versions(f) }
     }
 
-    // Rule R10: the connection is bounded and does not trust the schema.
+    // Rule R10: the connection is bounded and does not trust the schema. sqlite-jdbc cannot set
+    // SQLITE_DBCONFIG_DEFENSIVE; every connection has the settings SQLite recommends for untrusted database files
+    // instead (sqlite.org/security.html, 1.2): no trusted schema, cell_size_check on, no memory-mapped I/O.
     @Test
     fun connectionSettings() {
-        val c = Container.createInMemory()
-        c.locked { s ->
-            assertEquals(1, s.long("PRAGMA foreign_keys"))
-            assertEquals(0, s.long("PRAGMA trusted_schema"))
-            assertEquals(1, s.long("PRAGMA secure_delete"))
-            assertFailsWith<java.sql.SQLException> { s.long("SELECT length(zeroblob(?))", MAX_VALUE_BYTES + 1L) }
+        val path = tempPath("r10.amqhora")
+        Container.create(path).close()
+        for (c in listOf(Container.createInMemory(), open(path))) {
+            c.use {
+                c.locked { s ->
+                    assertEquals(1, s.long("PRAGMA foreign_keys"))
+                    assertEquals(0, s.long("PRAGMA trusted_schema"))
+                    assertEquals(1, s.long("PRAGMA secure_delete"))
+                    assertEquals(1, s.long("PRAGMA cell_size_check"))
+                    assertEquals(0, s.long("PRAGMA mmap_size"))
+                    assertFailsWith<java.sql.SQLException> {
+                        s.long("SELECT length(zeroblob(?))", MAX_VALUE_BYTES + 1L)
+                    }
+                }
+            }
+        }
+        // the connection that reads an SQLite Archive, which is not checked against a schema
+        openSqlite(path, OpenMode.READ_ONLY).use { db ->
+            val one = { sql: String -> db.createStatement().use { st -> st.executeQuery(sql).use { it.getLong(1) } } }
+            assertEquals(0, one("PRAGMA trusted_schema"))
+            assertEquals(1, one("PRAGMA cell_size_check"))
+            assertEquals(0, one("PRAGMA mmap_size"))
+            assertEquals(1, one("PRAGMA query_only"))
         }
     }
 

@@ -1393,6 +1393,7 @@ theorem op_treeInv {op : Op} {s s' : State} (inv : TreeInv s) (h : op.apply s = 
   | signVersion => exact TreeInv.of_nodes (signVersion_ok h).1 inv
   | signContainer => exact TreeInv.of_nodes (signContainer_ok h).1 inv
   | verify => exact verify_ok h ▸ inv
+  | augmentSignature => exact TreeInv.of_nodes (augmentSignature_ok h).1 inv
   | addKey => exact TreeInv.of_nodes (addKey_ok h).1 inv
   | unlock => exact TreeInv.of_nodes (unlock_ok h).1 inv
   | lock => exact TreeInv.of_nodes (lock_ok h).1 inv

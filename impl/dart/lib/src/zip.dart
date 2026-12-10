@@ -516,63 +516,16 @@ final class ZipReader {
 /// Inflates zlib data ([raw]: raw deflate, as in ZIP) that should give
 /// exactly [size] bytes, piece by piece. Throws a [FormatException] as soon as
 /// the output exceeds [size] (a "zip bomb" stops there), and at the end if
-/// the output is shorter or the data is damaged.
-///
-/// With the system's zlib, data that is cut off before the end of the
-/// compressed stream, or goes on after it, is damaged too; [ZLibDecoder],
-/// the fallback, does not notice either.
+/// the output is shorter or the data is damaged: cut off before the end of
+/// the compressed stream, or going on after it, included.
 Iterable<Uint8List> inflate(Iterable<List<int>> input, {required bool raw, required int size}) sync* {
-  final exact = inflateExactly(input, raw: raw, step: _step);
-  if (exact != null) {
-    var total = 0;
-    for (final piece in exact) {
-      total += piece.length;
-      if (total > size) throw const FormatException('Compressed data is longer than declared');
-      yield piece;
-    }
-    if (total != size) throw const FormatException('Compressed data is shorter than declared');
-    return;
-  }
-  final out = _BoundedSink(size);
-  final sink = ZLibDecoder(raw: raw).startChunkedConversion(out);
-  for (final piece in input) {
-    for (var i = 0; i < piece.length; i += _step) {
-      sink.add(
-        piece is Uint8List
-            ? Uint8List.sublistView(piece, i, i + _step < piece.length ? i + _step : piece.length)
-            : piece.sublist(i, i + _step < piece.length ? i + _step : piece.length),
-      );
-      yield* out.take();
-    }
-  }
-  sink.close();
-  yield* out.take();
-  if (out.total != size) throw const FormatException('Compressed data is shorter than declared');
-}
-
-/// Collects the output of a decoder and fails once it exceeds a limit.
-final class _BoundedSink implements Sink<List<int>> {
-  _BoundedSink(this.limit);
-
-  final int limit;
   var total = 0;
-  var _pieces = <Uint8List>[];
-
-  @override
-  void add(List<int> data) {
-    total += data.length;
-    if (total > limit) throw const FormatException('Compressed data is longer than declared');
-    _pieces.add(data is Uint8List ? data : Uint8List.fromList(data));
+  for (final piece in inflateExactly(input, raw: raw, step: _step)) {
+    total += piece.length;
+    if (total > size) throw const FormatException('Compressed data is longer than declared');
+    yield piece;
   }
-
-  List<Uint8List> take() {
-    final taken = _pieces;
-    _pieces = [];
-    return taken;
-  }
-
-  @override
-  void close() {}
+  if (total != size) throw const FormatException('Compressed data is shorter than declared');
 }
 
 /// The CRC-32 of ZIP (and gzip, PNG).

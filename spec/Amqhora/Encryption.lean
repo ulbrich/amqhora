@@ -24,7 +24,7 @@ namespace Amqhora
 key (`dataKey`, `keyId`, from the random source) and unlocks it. A password
 is 1 to 1,024 bytes, a raw key 32 bytes (`INVALID_KEY`); `label`, such as
 "recovery key", at most 1 KiB (`INVALID_TEXT`). -/
-def addKey (wid : Id) (secret : Secret) (label : Option String) (dataKey : List UInt8)
+def addKey (wid : Id) (secret : Secret) (label : Option String) (dataKey : DataKey)
     (keyId : Id) (now : Time) (s : State) : Except Error State := do
   if s.idUsed wid then throw .idTaken
   if s.idBuried wid then throw .hardDeleted
@@ -32,7 +32,7 @@ def addKey (wid : Id) (secret : Secret) (label : Option String) (dataKey : List 
   unless label.all validCreatedBy do throw .invalidText
   let w : KeyWrap := { id := wid, secret, label := nonEmpty label, createdAt := now }
   if s.keys.isEmpty then
-    return { s with keys := [w], dataKey, keyId, unlocked := true }
+    return { s with keys := [w], dataKey := dataKey.bytes, keyId, unlocked := true }
   unless s.unlocked do throw .locked
   return { s with keys := s.keys ++ [w] }
 
@@ -105,7 +105,7 @@ since it wraps the old data key. Everything sealed is sealed again, and
 sealed content is keyed by the new key's MAC, so whoever had the old data key
 cannot read what is sealed from now on. Needs the old key; a signed sealed
 version cannot be sealed again (`SIGNED`). -/
-def rekey (wid : Id) (secret : Secret) (label : Option String) (dataKey : List UInt8) (keyId : Id)
+def rekey (wid : Id) (secret : Secret) (label : Option String) (dataKey : DataKey) (keyId : Id)
     (now : Time) (s : State) : Except Error State := do
   if s.idUsed wid then throw .idTaken
   if s.idBuried wid then throw .hardDeleted
@@ -115,11 +115,11 @@ def rekey (wid : Id) (secret : Secret) (label : Option String) (dataKey : List U
   if s.versions.any (fun v => v.sealed && s.isSigned v.id) then throw .signed
   let resealed := fun (h : Hash) =>
     match s.blobs.find? (·.hash == h) with
-    | some b => if b.sealed then (b.sealWith dataKey).hash else h
+    | some b => if b.sealed then (b.sealWith dataKey.bytes).hash else h
     | none => h
   return { s with
-    keys := [{ id := wid, secret, label := nonEmpty label, createdAt := now }], dataKey, keyId,
+    keys := [{ id := wid, secret, label := nonEmpty label, createdAt := now }], dataKey := dataKey.bytes, keyId,
     versions := s.versions.map fun v => { v with blob := resealed v.blob },
-    blobs := s.blobs.map fun b => if b.sealed then b.sealWith dataKey else b }
+    blobs := s.blobs.map fun b => if b.sealed then b.sealWith dataKey.bytes else b }
 
 end Amqhora

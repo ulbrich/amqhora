@@ -154,6 +154,14 @@ fn signer_failure_changes_nothing() {
             "a certificate twice",
             signer(vec![leaf.clone(), inter.clone(), inter.clone()], CmsAlgorithm::EcdsaSha256, &[1], false),
         ),
+        (
+            "a certificate outside the profile",
+            signer(vec![leaf.clone(), inter.clone(), cert("other-p521")], CmsAlgorithm::EcdsaSha256, &[1], false),
+        ),
+        (
+            "a v1 signer certificate",
+            signer(vec![cert("signer-v1"), inter.clone()], CmsAlgorithm::EcdsaSha256, &[1], false),
+        ),
     ] {
         let e = c.sign_version_cms(file, version, &s, "", CmsSignOptions::new()).unwrap_err();
         assert_eq!(e.code(), None, "{name}: a format error {e}");
@@ -162,6 +170,9 @@ fn signer_failure_changes_nothing() {
             assert!(inner.downcast_ref::<CardRemoved>().is_some(), "{name}: {e}");
         } else {
             assert!(matches!(e, Error::Signing(_)), "{name}: {e}");
+        }
+        if name.contains("outside the profile") || name.contains("v1") {
+            assert!(e.to_string().contains("outside the certificate profile"), "{name}: {e}");
         }
         assert!(c.sign_container_cms(&s, "", CmsSignOptions::new()).is_err(), "{name}");
     }

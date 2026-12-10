@@ -426,6 +426,9 @@ impl<'s, 'o> Builder<'s, 'o> {
                 return Err(refused("a CMS certificate is there twice"));
             }
         }
+        if let Some(i) = certs.iter().position(|c| !c.in_profile()) {
+            return Err(refused(format!("the CMS signer's certificate {i} is outside the certificate profile")));
+        }
         if !certs[0].public_key().fits(algorithm.kind()) {
             return Err(refused(format!("{algorithm} does not fit the signer's key")));
         }
@@ -844,6 +847,7 @@ struct Profiled<'a> {
 fn check_profile<'a>(sd: &SignedData<'a>, token: bool) -> Option<Profiled<'a>> {
     let (want_version, want_type) = if token { (3, OID_TST_INFO) } else { (1, OID_DATA) };
     if sd.version != want_version
+        || sd.certs.iter().any(|c| !c.in_profile())
         || sd.e_content_type != want_type
         || sd.e_content.is_some() != token
         || !sd.has_cert_field
@@ -985,36 +989,7 @@ fn signature_kind(a: AlgorithmId<'_>, h: CmsHash) -> Option<SigKind> {
     if a.oid != OID_RSA_PSS {
         return None;
     }
-    // RSASSA-PSS-params: the hash, MGF1 with the same hash, a salt as long as
-    // the hash, the trailer field 1
-    let mut input = Reader::new(a.params?);
-    let mut seq = Reader::new(input.read(der::SEQUENCE)?);
-    if !input.is_empty() {
-        return None;
-    }
-    let mut e = Reader::new(seq.read(der::context(0))?);
-    if plain_hash(read_algorithm(&mut e)?)? != h || !e.is_empty() {
-        return None;
-    }
-    let mut e = Reader::new(seq.read(der::context(1))?);
-    let mut mgf = Reader::new(e.read(der::SEQUENCE)?);
-    if !e.is_empty() || mgf.read_oid()? != OID_MGF1 {
-        return None;
-    }
-    if plain_hash(read_algorithm(&mut mgf)?)? != h || !mgf.is_empty() {
-        return None;
-    }
-    let mut e = Reader::new(seq.read(der::context(2))?);
-    if e.read_i64()? != h.size() as i64 || !e.is_empty() {
-        return None;
-    }
-    if seq.peek(der::context(3)) {
-        let mut e = Reader::new(seq.read(der::context(3))?);
-        if e.read_i64()? != 1 || !e.is_empty() {
-            return None;
-        }
-    }
-    seq.is_empty().then_some(SigKind::Pss)
+    (x509::pss_hash(a.params?)? == h).then_some(SigKind::Pss)
 }
 
 impl Profiled<'_> {

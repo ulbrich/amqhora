@@ -34,7 +34,8 @@ inductive Op where
   | signVersion (file version sid : Id) (signer : Option String) (key : SigKey) (now : Time)
   | signContainer (sid : Id) (signer : Option String) (key : SigKey) (now : Time)
   | verify (sid : Id) (opts : VerifyOpts)
-  | addKey (wid : Id) (secret : Secret) (label : Option String) (dataKey : List UInt8) (keyId : Id)
+  | augmentSignature (sid : Id) (a : Augment)
+  | addKey (wid : Id) (secret : Secret) (label : Option String) (dataKey : DataKey) (keyId : Id)
       (now : Time)
   | unlock (secret : Secret)
   | lock
@@ -44,7 +45,7 @@ inductive Op where
       (now : Time)
   | copy (id parent : Id) (name : Option String) (ids : List Id) (now : Time)
   | sealNode (id : Id)
-  | rekey (wid : Id) (secret : Secret) (label : Option String) (dataKey : List UInt8) (keyId : Id)
+  | rekey (wid : Id) (secret : Secret) (label : Option String) (dataKey : DataKey) (keyId : Id)
       (now : Time)
   | createFileWithContent (id parent : Id) (name : String) (nameSealed : Bool) (vid : Id)
       (content mediaType : String) (comment createdBy : Option String) (sealed : Bool) (now : Time)
@@ -79,6 +80,7 @@ def Op.apply : Op → State → Except Error State
     Amqhora.signVersion file version sid signer key now
   | .signContainer sid signer key now => Amqhora.signContainer sid signer key now
   | .verify sid opts => Amqhora.verify sid opts
+  | .augmentSignature sid a => Amqhora.augmentSignature sid a
   | .addKey wid secret label dataKey keyId now => Amqhora.addKey wid secret label dataKey keyId now
   | .unlock secret => Amqhora.unlock secret
   | .lock => Amqhora.lock

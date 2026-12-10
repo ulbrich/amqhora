@@ -7,6 +7,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/src/container.dart' show debugBlobChecks;
 import 'package:amqhora/src/hashing.dart';
 import 'package:crypto/crypto.dart' as dart_crypto;
 import 'package:path/path.dart' as p;
@@ -41,6 +42,8 @@ void main() {
           ? HashBackend.commonCrypto
           : (Platform.isLinux || Platform.isAndroid) && _hasLibcrypto()
           ? HashBackend.libcrypto
+          : Platform.isWindows
+          ? HashBackend.bcrypt
           : HashBackend.libsodium;
       expect(hashBackend, expected);
       expect(availableHashBackends, containsAll([expected, HashBackend.libsodium, HashBackend.dart]));
@@ -273,5 +276,97 @@ void main() {
         throwsA(isA<SqliteException>().having((e) => e.message, 'message', contains('trash'))),
       );
     });
+  });
+
+  group('seal and children', () {
+    late Directory dir;
+    setUp(() => dir = Directory.systemTemp.createTempSync('amqhora_internals_'));
+    tearDown(() => dir.deleteSync(recursive: true));
+
+    test('seal checks each blob once, however many versions use it', () {
+      final c = createContainer(p.join(dir.path, 's.amqhora'), chunkSize: 100, argon2MemoryKiB: 8, argon2Passes: 1);
+      addTearDown(c.close);
+      c.addPassword('pw');
+      for (var i = 0; i < 40; i++) {
+        c.write(c.createFile('f$i'), pattern(1000), mediaType: 'text/plain');
+      }
+      c.write(c.createFile('other'), Uint8List.fromList(utf8.encode('other')), mediaType: 'text/plain');
+      final before = debugBlobChecks;
+      c.seal(NodeId.root);
+      expect(debugBlobChecks - before, 2);
+      expect(c.check(), isEmpty);
+      for (final n in c.children(NodeId.root)) {
+        expect(c.read(n.id), n.name == 'other' ? utf8.encode('other') : pattern(1000));
+      }
+    });
+
+    final names = [
+      'b',
+      'a',
+      'B',
+      'A',
+      'ab',
+      'a b',
+      'aa',
+      '',
+      'Ä',
+      'ä',
+      'z',
+      'é',
+      'é',
+      '\u{1F600}',
+      '�',
+      '日本',
+      '~',
+      'a\u0000',
+      '0',
+      '10',
+      '9',
+      'ẞ',
+      'ß',
+      'ﬀ',
+    ].where((n) => n.isNotEmpty && isValidName(n)).toList();
+
+    test('children sort by the bytes of their names', () {
+      final c = createContainer(p.join(dir.path, 'o.amqhora'), chunkSize: 100);
+      addTearDown(c.close);
+      for (final n in names) {
+        c.createFile(n);
+      }
+      int bytes(String a, String b) {
+        final x = utf8.encode(a), y = utf8.encode(b);
+        for (var i = 0; i < x.length && i < y.length; i++) {
+          if (x[i] != y[i]) return x[i] - y[i];
+        }
+        return x.length - y.length;
+      }
+
+      expect([for (final n in c.children(NodeId.root)) n.name], [...names]..sort(bytes));
+    });
+
+    test('children of a folder with 50,000 entries come quickly', () {
+      final path = p.join(dir.path, 'big.amqhora');
+      final db = sqlite3.open(path);
+      final c = AmqhoraContainer.create(db, chunkSize: 100);
+      addTearDown(() {
+        c.close();
+        db.close();
+      });
+      db.execute(
+        'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50000) '
+        "INSERT INTO nodes (id, parent_id, type, name, created_at, updated_at, changed_at) "
+        "SELECT randomblob(16), ?, 'file', 'name ' || (i * 7919 % 50000) || ' é', 0, 0, 0 FROM n",
+        [NodeId.root.bytes],
+      );
+      c.children(NodeId.root); // warm up
+      final watch = Stopwatch()..start();
+      final found = c.children(NodeId.root);
+      final ms = watch.elapsedMilliseconds;
+      expect(found, hasLength(50000));
+      // ignore: avoid_print
+      print('children() of 50,000: $ms ms');
+      // here 190 ms; 290 ms when every comparison encoded both names
+      expect(ms, lessThan(1000));
+    }, tags: ['slow']);
   });
 }

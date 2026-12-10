@@ -98,8 +98,13 @@ def testKeys : List (String × String) := [
   ("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
    "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")]
 
+/-- A public key from its hex digits; the generator's keys are all valid. -/
+def publicKeyOf! (hex : String) : PublicKey :=
+  if h : hex.length = 64 ∧ hex.toList.all isHexLower = true then ⟨hex, h.1, h.2⟩
+  else panic! s!"not an Ed25519 public key: {hex}"
+
 /-- The public key of test key `i`. -/
-def pk (i : Nat) : SigKey := .ed25519 (testKeys[i]!).2
+def pk (i : Nat) : SigKey := .ed25519 (publicKeyOf! (testKeys[i]!).2)
 
 def seedOf (publicKey : String) : String :=
   ((testKeys.find? (·.2 == publicKey)).map (·.1)).getD ""
@@ -158,7 +163,7 @@ def secretJson (pre : String) : Secret → List (String × Json)
 pair, or the CMS SignedData the library stores, and, if the library builds
 it, what the external signer gives it (`build`). -/
 def keyJson' : SigKey → List (String × Json)
-  | .ed25519 publicKey => [("private_key", toJson (seedOf publicKey)), ("public_key", toJson publicKey)]
+  | .ed25519 publicKey => [("private_key", toJson (seedOf publicKey.hex)), ("public_key", toJson publicKey.hex)]
   | .cms c =>
     [("scheme", toJson "cms"), ("signature", toJson c.der)] ++
     match c.build with
@@ -240,9 +245,17 @@ def opJson : Op → List (String × Json)
     [("op", toJson "verify"), ("id", toJson (uuid sid))] ++
     (if o == default then [] else
       [("anchors", Json.arr (o.anchors.map (toJson ·.der)).toArray), ("time", toJson o.time)])
+  | .augmentSignature sid a =>
+    let hexes (l : List String) := Json.arr (l.map toJson).toArray
+    [("op", toJson "augment_signature"), ("id", toJson (uuid sid)),
+     ("certificates", hexes a.certificates), ("crls", hexes a.crls), ("ocsp_responses", hexes a.ocspResponses),
+     ("timestamp_token", toJson a.tokenDer)] ++
+    (if a.tsaAnchors.isEmpty then [] else
+      [("tsa_anchors", hexes (a.tsaAnchors.map (·.der))), ("tsa_time", toJson a.tsaTime)]) ++
+    [("signature", toJson a.result.der)]
   | .addKey wid secret label dataKey keyId now =>
     secretJson "add_" secret ++
-    [("id", toJson (uuid wid)), ("label", optStr label), ("data_key", toJson (hexBytes dataKey)),
+    [("id", toJson (uuid wid)), ("label", optStr label), ("data_key", toJson (hexBytes dataKey.bytes)),
      ("key_id", toJson (uuid keyId)), ("now", toJson now)]
   | .unlock secret => secretJson "" secret |>.map fun (k, v) => if k == "op" then (k, toJson "unlock") else (k, v)
   | .lock => [("op", toJson "lock")]
@@ -267,7 +280,7 @@ def opJson : Op → List (String × Json)
     (if sealed then [("sealed", toJson true)] else []) ++ [("now", toJson now)]
   | .rekey wid secret label dataKey keyId now =>
     [("op", toJson "rekey")] ++ (secretJson "" secret).filter (·.1 != "op") ++
-    [("id", toJson (uuid wid)), ("label", optStr label), ("data_key", toJson (hexBytes dataKey)),
+    [("id", toJson (uuid wid)), ("label", optStr label), ("data_key", toJson (hexBytes dataKey.bytes)),
      ("key_id", toJson (uuid keyId)), ("now", toJson now)]
 
 /-- A step's fields. `data_key` and `key_id` only where the step would create
@@ -690,7 +703,8 @@ def treeCodes : List String :=
 
 def contentCodes : List String :=
   [.notFound, .idTaken, .hardDeleted, .notAFile, .inTrash, .notWritable, .invalidMediaType,
-   .invalidText, .versionTooLong, .invalidName, .notAFolder, .nameTaken, .nestedTooDeep].map Error.code
+   .invalidText, .versionTooLong, .invalidName, .notAFolder, .nameTaken, .nestedTooDeep, .locked].map Error.code ++
+  ["INVALID_RANGE"]
 
 /-! ### The version trash, pruning, emptying the trash -/
 
@@ -947,7 +961,7 @@ def randomSignatureOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
   let (r, x1) := roll x; x := x1
   let signer := if r < 50 then some tooLongAuthor else if r < 500 then none else some "Jane"
   let (_, x1) := roll x; x := x1
-  let key := pick (testKeys.map (SigKey.ed25519 ·.2)) x
+  let key := pick (testKeys.map (SigKey.ed25519 <| publicKeyOf! ·.2)) x
   let (r, x1) := roll x; x := x1
   let toVerify := if r < 100 || s.signatures.isEmpty then maxId + 11 else pick (s.signatures.map (·.id)) x
   let op : Time → Op :=
@@ -963,12 +977,14 @@ def signatureCodes : List String :=
 
 /-- The data key and `key_id` the random source gives the tests. -/
 def testDataKey : List UInt8 := (List.range 32).map (·.toUInt8)
+/-- `testDataKey` as the random source gives it. -/
+def testData : DataKey := ⟨testDataKey, by simp [testDataKey]⟩
 def testKeyId : Id := 0xa1b2c3d4
 
 def pw (wid : Id) (text : String) (label : Option String := none) : Time → Op :=
-  .addKey wid (.password text) label testDataKey testKeyId
+  .addKey wid (.password text) label testData testKeyId
 def rawKey (n : Nat) : List UInt8 := (List.range 32).map fun i => (255 - i - n).toUInt8
-def raw (wid : Id) (key : List UInt8) : Time → Op := .addKey wid (.raw key) none testDataKey testKeyId
+def raw (wid : Id) (key : List UInt8) : Time → Op := .addKey wid (.raw key) none testData testKeyId
 def unlockPw (text : String) : Time → Op := fun _ => .unlock (.password text)
 def unlockRaw (key : List UInt8) : Time → Op := fun _ => .unlock (.raw key)
 def lockAt : Time → Op := fun _ => .lock
@@ -979,7 +995,7 @@ def ws (file vid : Id) (content : String) (comment createdBy : Option String := 
   .writeSealed file vid content txt comment createdBy
 
 /-- The data key and `key_id` of a new data key (`rekey`). -/
-def newDataKey (wid : Id) : List UInt8 := (List.range 32).map fun i => (i + wid).toUInt8
+def newDataKey (wid : Id) : DataKey := ⟨(List.range 32).map fun i => (i + wid).toUInt8, by simp⟩
 def newKeyId (wid : Id) : Id := 0xb2c3d4e5 + wid
 
 def sealAt (id : Id) : Time → Op := fun _ => .sealNode id
@@ -1111,7 +1127,7 @@ def randomEncryptionOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
   let (r, x1) := roll x; x := x1
   let toRemove := if s.keys.isEmpty || r < 100 then maxId + 9 else pick (s.keys.map (·.id)) x
   let op : Time → Op :=
-    if kind < 520 then .addKey newId secret none testDataKey testKeyId
+    if kind < 520 then .addKey newId secret none testData testKeyId
     else if kind < 600 then fun _ => .unlock secret
     else if kind < 660 then lockAt
     else if kind < 700 then removeKeyAt toRemove
@@ -1194,6 +1210,127 @@ def randomCopyOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
 def copyCodes : List String :=
   [.notFound, .isRoot, .notAFolder, .idTaken, .hardDeleted, .invalidName, .inTrash, .nameTaken,
    .nestedTooDeep, .locked].map Error.code
+
+/-! ### Byte ranges and writes in pieces
+
+Reading changes nothing, so a read is a step of the tests but not an `Op`. A
+write in pieces is `write` with its content split: the implementations stream
+it (README 3.1), and the result must be the one `write` gives. -/
+
+inductive Step where
+  | op (o : Op)
+  /-- Bytes `start` up to `stop` (`none`: the end) of the file's current
+  version or of `version` (`State.readRange`). -/
+  | readRange (file : Id) (version : Option Id) (start : Int) (stop : Option Int)
+  /-- `write` (`writeSealed` if `sealed`) of the pieces' concatenation, with
+  no comment and no author. -/
+  | writePieces (sealed : Bool) (file vid : Id) (pieces : List String) (now : Time)
+
+/-- A step that is an operation. -/
+def o (f : Time → Op) : Time → Step := fun t => .op (f t)
+
+def rr (file : Id) (start : Int) (stop : Option Int) (version : Option Id := none) : Time → Step :=
+  fun _ => .readRange file version start stop
+
+/-- The conformance tests' name for a range outside the content. -/
+def invalidRange : String := "INVALID_RANGE"
+
+def intJson (i : Int) : Json := toJson i
+
+/-- Run one step. A write in pieces must succeed: its checks run partly
+before and partly after the pieces (the library documentation says which), so
+the order of the first failing check is not that of `write`. -/
+def Run.runStep (r : Run) (caseName : String) : Step → Except String Run
+  | .op op => r.step caseName op
+  | .writePieces sealed file vid pieces now => do
+    let content := String.join pieces
+    let op := if sealed then Op.writeSealed file vid content txt none none now
+      else Op.write file vid content txt none none now
+    let r' ← r.step caseName op
+    unless r'.errors.length == r.errors.length do
+      throw s!"a write in pieces fails in case '{caseName}'"
+    let last := Json.mkObj (stepJson r.state op ++
+      [("pieces", Json.arr (pieces.map toJson).toArray), ("expect", toJson "ok")])
+    return { r' with steps := r'.steps.pop.push last }
+  | .readRange file version start stop =>
+    let fields := [("op", toJson "read_range"), ("id", toJson (uuid file)), ("version_id", optId version),
+      ("start", intJson start), ("end", match stop with | some e => intJson e | none => Json.null)]
+    match readRange file version start stop r.state with
+    | .ok (some bytes) =>
+      return { r with steps := r.steps.push (Json.mkObj (fields ++
+        [("expect", toJson "ok"), ("bytes", toJson (hexBytes bytes))])) }
+    | .ok none =>
+      return { r with steps := r.steps.push (Json.mkObj (fields ++ [("expect", toJson invalidRange)])),
+                      errors := invalidRange :: r.errors }
+    | .error e =>
+      return { r with steps := r.steps.push (Json.mkObj (fields ++ [("expect", toJson e.code)])),
+                      errors := e.code :: r.errors }
+
+def runSteps (name : String) (steps : List (Time → Step)) (chunkSize := defaultChunkSize) :
+    Except String (Json × List String) := do
+  let mut r : Run := { state := State.empty created chunkSize }
+  let mut now := created
+  for step in steps do
+    now := now + 1000
+    r ← r.runStep name (step now)
+  return (caseJson name chunkSize r, r.errors)
+
+def wp (file vid : Id) (pieces : List String) (sealed := false) : Time → Step :=
+  .writePieces sealed file vid pieces
+
+/-- Byte ranges and writes in pieces, with their chunk size. -/
+def rangeScenarios : List (String × Nat × List (Time → Step)) := [
+  ("read byte ranges", 4, [
+    -- 10 bytes in chunks of 4, 4 and 2
+    o (.createFile 1 0 "a.txt"), o (keepAll 1), o (w 1 101 "abcdefghij"),
+    rr 1 0 none, rr 1 0 (some 10), rr 1 0 (some 4), rr 1 0 (some 1), rr 1 2 (some 7), rr 1 3 (some 9),
+    rr 1 4 (some 8), rr 1 5 (some 6), rr 1 8 (some 10), rr 1 9 none, rr 1 6 none,
+    -- length 0: at the start, in the middle, at a chunk boundary, at the end
+    rr 1 0 (some 0), rr 1 5 (some 5), rr 1 4 (some 4), rr 1 10 none, rr 1 10 (some 10),
+    -- outside the content
+    rr 1 11 none, rr 1 11 (some 11), rr 1 0 (some 11), rr 1 10 (some 11), rr 1 5 (some 4),
+    rr 1 (-1) none, rr 1 (-1) (some 3), rr 1 0 (some (-1)),
+    -- an older version, and a range that splits a character
+    o (w 1 102 "äöü ✓"), rr 1 1 (some 3), rr 1 7 none, rr 1 2 (some 6) (some 101), rr 1 0 none (some 102),
+    rr 1 10 (some 11) (some 101)]),
+  ("read byte ranges: the file and version come first", 4, [
+    o (.createFolder 1 0 "F"), o (.createFile 2 1 "a.txt"), o (.createFile 3 0 "b.txt"),
+    o (keepAll 2), o (w 2 101 "abcdefghij"), o (w 3 102 "xyz"), o (w 2 103 "second"),
+    rr 9 0 none, rr 9 (-1) none, rr 1 0 none, rr 1 (-1) none, rr 0 0 none,
+    rr 2 0 none (some 102), rr 2 0 none (some 999), rr 2 (-1) none (some 999),
+    -- a file without content reads as empty
+    o (.createFile 4 0 "empty"), rr 4 0 none, rr 4 0 (some 0), rr 4 1 none, rr 4 0 (some 1), rr 4 (-1) none,
+    rr 4 0 none (some 101),
+    -- the trash does not stop reading
+    o (.softDeleteVersion 2 101), rr 2 2 (some 5) (some 101), o (.softDelete 1), rr 2 0 none,
+    rr 2 4 (some 8) (some 101),
+    -- a hard-deleted file or version is gone
+    o emptyTrashAt, rr 2 0 none (some 101), o (purgeAt 3), rr 3 0 none, rr 3 0 none (some 102)]),
+  ("read byte ranges of sealed content", 4, [
+    o (pw 10 "pw"), o (sealedFile 1 0 "s.txt"), o (keepAll 1), o (ws 1 101 "abcdefghij"),
+    o (.createFile 2 0 "plain.txt"), o (w 2 102 "abcdefghij"),
+    rr 1 0 none, rr 1 2 (some 7), rr 1 4 (some 8), rr 1 10 none, rr 1 11 none,
+    o (ws 1 103 "klm"), rr 1 1 none, rr 1 3 (some 9) (some 101),
+    o lockAt, rr 1 2 (some 7), rr 1 (-1) none, rr 1 0 none (some 101), rr 1 11 none, rr 2 2 (some 7),
+    rr 9 0 none, o (unlockPw "pw"), rr 1 0 (some 3), rr 1 0 (some 4) (some 101),
+    -- content sealed later reads the same
+    o (sealAt 2), rr 2 3 (some 9), o lockAt, rr 2 3 (some 9)]),
+  ("write in pieces", 4, [
+    o (.createFile 1 0 "a.txt"), o (keepAll 1),
+    wp 1 101 ["ab", "cdefg", "", "hij"], rr 1 0 none, rr 1 3 (some 9),
+    wp 1 102 ["abcd", "efgh"], rr 1 0 none,
+    wp 1 103 ["a", "b", "c", "d", "e", "f", "g", "h", "i"],
+    wp 1 104 ["abcdefghijklmnopq"], rr 1 12 none,
+    wp 1 105 [], rr 1 0 none, wp 1 106 ["", ""],
+    -- the same content as another version is stored once
+    o (.createFile 2 0 "b.txt"), wp 2 107 ["abc", "defghij"], o (w 2 108 "abcdefgh"),
+    wp 2 109 ["ä", "öü ✓"], rr 2 0 none]),
+  ("write sealed content in pieces", 4, [
+    o (pw 10 "pw"), o (.createFile 1 0 "a.txt"), o (keepAll 1),
+    wp 1 101 ["ab", "cdefg", "", "hij"] true, rr 1 0 none, rr 1 3 (some 9),
+    wp 1 102 ["abcd", "efgh"] true, wp 1 103 [] true, o (w 1 104 "abcdefghij"),
+    wp 1 105 ["abcdefghij"] true, o lockAt, rr 1 0 none, rr 1 0 none (some 104)])
+]
 
 /-- Run the cases, check that every expected error code occurs, write the file. -/
 def generate (dir slice : String) (codes : List String)
@@ -1478,6 +1615,7 @@ def Op.mapIds (f : Id → Id) : Op → Op
   | .signVersion fl v sid g k t => .signVersion (f fl) (f v) (f sid) g k t
   | .signContainer sid g k t => .signContainer (f sid) g k t
   | .verify sid o => .verify (f sid) o
+  | .augmentSignature sid a => .augmentSignature (f sid) a
   | .addKey wid sec l d k t => .addKey (f wid) sec l d k t
   | .removeKey wid => .removeKey (f wid)
   | .createSealed k id p n t => .createSealed k (f id) (f p) n t
@@ -1497,7 +1635,7 @@ adds `offset` to every ID above `top`, the largest ID of the base, and below
 `copyOffset` up name what another copy made. -/
 def shiftNew (top offset : Nat) (op : Op) (mask : UInt8 := 0x55) : Op :=
   -- data keys are random too: B's first or new data key differs from A's
-  let other (d : List UInt8) := d.map (· ^^^ mask)
+  let other (d : DataKey) : DataKey := ⟨d.bytes.map (· ^^^ mask), by simp [d.size]⟩
   match Op.mapIds (fun i => if i > top && i < copyOffset then i + offset else i) op with
   | .addKey wid sec l d k t => .addKey wid sec l (other d) (k + offset) t
   | .rekey wid sec l d k t => .rekey wid sec l (other d) (k + offset) t
@@ -1936,7 +2074,7 @@ def mergeCodes : List String :=
 
 /-! ### CMS signatures
 
-The fixtures in `fixtures/cms` (made once by `scripts/cms-fixtures/main.go`)
+The fixtures in `fixtures/cms` (made by `scripts/cms-fixtures/main.go`)
 hold a test PKI and SignedData structures; `manifest.json` gives the facts
 about each that the model needs (`Cert`, `Cms`). -/
 
@@ -2063,6 +2201,10 @@ def cmsScenarios (fx : CmsFixtures) : List (String × List (Time → Op)) :=
   ("CMS limits and profile", cmsBase ++
     eachValid ["size-65536", "size-65537", "certs-8", "certs-9", "truncated", "sha1", "two-signers",
       "no-signed-attributes", "no-signing-certificate", "unparsable-certificate"]),
+  ("CMS certificate profile", cmsBase ++
+    eachValid ["serial-negative", "serial-20-octets", "serial-21-octets", "v1-certificate", "p521-certificate",
+      "ed25519-certificate", "rsa-1024-certificate", "uri-san", "name-constraints"] ++
+    [check 208 anchors ((fx.cert "signer-uri-san").notAfter), check 208 anchors ((fx.cert "signer-uri-san").notAfter + 1)]),
   ("CMS signing with a timestamp (CAdES-T)", cmsBase ++ [
     stamped 201 "timestamp-built", check 201, check 201 [root], check 201 [tsaRoot],
     stamped 202 "timestamp-built" [tsaRoot] cmsTime, check 202,
@@ -2104,9 +2246,10 @@ def main (args : List String) : IO UInt32 := do
     (List.range 200).map fun i => (runRandomCase s!"random {i + 1}" i randomSteps, randomSteps)
   let content :=
     contentScenarios.map (fun (name, chunk, ops) => (runCase name ops chunk, ops.length)) ++
-    (List.range 200).map fun i =>
+    ((List.range 200).map fun i =>
       (runRandomCase s!"random {i + 1}" (1000 + i) randomSteps randomContentOp
-        (if i % 2 == 0 then 4 else defaultChunkSize), randomSteps)
+        (if i % 2 == 0 then 4 else defaultChunkSize), randomSteps)) ++
+    rangeScenarios.map (fun (name, chunk, steps) => (runSteps name steps chunk, steps.length))
   unless ← generate dir "tree" treeCodes tree do return 1
   let history :=
     historyScenarios.map (fun (name, ops) => (runCase name ops, ops.length)) ++

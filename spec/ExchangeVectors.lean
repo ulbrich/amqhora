@@ -226,8 +226,8 @@ def lift (r : Except Error State) : Except String State :=
 /-- Import `items` into `into` as README 2.13 says, taking IDs from `ids`;
 `directory`: the archive's directory is damaged, `whole`: what it declares
 as a whole is. The new state and the number of files, or the code. -/
-def runImport (s0 : State) (into now : Nat) (ids : List Id) (items : List Item) (directory whole : Bool) :
-    Except String (State × Nat) := do
+def runImport (s0 : State) (into now : Nat) (ids : List Id) (items : List Item) (directory whole : Bool)
+    (sealed : Bool := false) : Except String (State × Nat) := do
   if directory then throw damagedCode
   let some top := s0.find? into | throw Error.notFound.code
   if top.kind == .file then throw Error.notAFolder.code
@@ -248,16 +248,16 @@ def runImport (s0 : State) (into now : Nat) (ids : List Id) (items : List Item) 
         | none =>
           let id := ids.head!
           ids := ids.tail
-          s ← lift (createFolder id parent name now s)
+          s ← lift (createNode .folder id parent name sealed now s)
           parent := id
       k := k + 1
     unless item.dir do
       let file := ids.head!
-      s ← lift (createFile file parent parts.getLast! now s)
+      s ← lift (createNode .file file parent parts.getLast! sealed now s)
       if item.damaged then throw damagedCode
       let vid := ids.tail.head!
       ids := ids.tail.tail
-      s ← lift (write file vid item.content mediaType none none now s)
+      s ← lift (writeAs sealed file vid item.content mediaType none none now s)
       files := files + 1
   return (s, files)
 
@@ -268,7 +268,11 @@ structure Exported where
   folder : Bool
   /-- The file's current content; `none` for a folder or a file without content. -/
   content : Option String
-  time : Option Time
+  /-- The current version's time; for a folder or a file without content, the
+  node's `updatedAt` (README 2.13). -/
+  time : Time
+  /-- Whether its name or content is sealed, so that it needs the key. -/
+  sealed : Bool := false
 
 def bytesLt (a b : Bytes) : Bool :=
   match a, b with
@@ -291,9 +295,11 @@ def exportItems (s : State) (id : Id) : Nat → String → List Exported
     if n.kind == .file then
       let head := n.head.bind fun h => s.versions.find? (·.id == h)
       let content := head.bind fun v => (s.blobs.find? (·.hash == v.blob)).map (·.content)
-      [{ path, folder := false, content, time := head.map (·.createdAt) }]
+      [{ path, folder := false, content, time := (head.map (·.createdAt)).getD n.updatedAt,
+         sealed := n.nameSealed || head.any (·.sealed) }]
     else
-      { path, folder := true, content := none, time := none } :: exportItems s n.id fuel (path ++ "/")
+      { path, folder := true, content := none, time := n.updatedAt, sealed := n.nameSealed } ::
+        exportItems s n.id fuel (path ++ "/")
 
 /-- The proleptic Gregorian date of a day count since 1970-01-01. -/
 def civil (days : Nat) : Nat × Nat × Nat :=
@@ -322,17 +328,15 @@ def optNat (n : Option Nat) : Json := match n with | some n => toJson n | none =
 
 def zipEntryJson (e : Exported) : Json :=
   let c := utf8 (e.content.getD "")
-  let (date, time) := match e.time with
-    | some t => (some (dosTime t).1, some (dosTime t).2)
-    | none => (none, none)
+  let (date, time) := dosTime e.time
   Json.mkObj [("name", toJson (if e.folder then e.path ++ "/" else e.path)), ("folder", toJson e.folder),
-    ("size", toJson c.length), ("crc32", toJson (crc32 c)), ("dos_date", optNat date), ("dos_time", optNat time),
-    ("unix_time", optNat (e.time.map fun t => t / 1000 % 2 ^ 32))]
+    ("size", toJson c.length), ("crc32", toJson (crc32 c)), ("dos_date", toJson date), ("dos_time", toJson time),
+    ("unix_time", toJson (e.time / 1000 % 2 ^ 32))]
 
 def sqlarEntryJson (e : Exported) : Json :=
   Json.mkObj [("name", toJson e.path), ("folder", toJson e.folder),
     ("size", if e.folder then Json.null else toJson (utf8 (e.content.getD "")).length),
-    ("mtime", optNat (e.time.map (· / 1000)))]
+    ("mtime", toJson (e.time / 1000))]
 
 /-- What importing an export gives: a folder's in the order README 2.13 gives
 for folders, an SQLite Archive's by name. -/
@@ -351,7 +355,7 @@ def simpleLower (c : Char) : Option Char :=
     | 0x212A => some 'k'
     | 0xC4 => some 'ä'
     | 0xDC => some 'ü'
-    | 0xE4 | 0xEF | 0xFC | 0x3C3 | 0x3C2 | 0x2713 => some c
+    | 0xE4 | 0xE9 | 0xEF | 0xF6 | 0xFC | 0x3C3 | 0x3C2 | 0x2713 => some c
     | 0x3A3 => some 'σ'
     | _ => none
 
@@ -381,17 +385,61 @@ def unportable (es : List Exported) : Except String Bool := do
 
 /-! ### Cases -/
 
+/-- What a hand-made folder for a folder import holds at a path. -/
+inductive FsKind where
+  | file (content : String)
+  | folder
+  /-- A symbolic link to `target`; an import skips it. -/
+  | link (target : String)
+
+structure FsEntry where
+  path : String
+  kind : FsKind
+
+/-- The parent path of a path (`""` at the top). -/
+def parentPath (path : String) : String := "/".intercalate (path.splitOn "/").dropLast
+
+/-- The entries a folder import reads, in its order (README 2.13): each
+folder before what is inside it, a folder's entries by the bytes of their
+names; links are skipped. -/
+def fsItems (es : List FsEntry) : Nat → String → List Item
+  | 0, _ => []
+  | fuel + 1, pre =>
+    let here := (es.filter (parentPath ·.path == pre)).toArray.qsort
+      (fun a b => bytesLt (utf8 a.path) (utf8 b.path)) |>.toList
+    here.flatMap fun e => match e.kind with
+      | .file content => [{ path := e.path, content : Item }]
+      | .folder => { path := e.path, dir := true : Item } :: fsItems es fuel e.path
+      | .link _ => []
+
+def fsEntryJson (e : FsEntry) : Json :=
+  match e.kind with
+  | .file content => Json.mkObj [("path", toJson e.path), ("content", toJson content)]
+  | .folder => Json.mkObj [("path", toJson e.path), ("folder", toJson true)]
+  | .link target => Json.mkObj [("path", toJson e.path), ("link", toJson target)]
+
+/-- The code the runners report when an export would need ZIP64. -/
+def tooLargeCode : String := "TOO_LARGE_FOR_ZIP"
+
+/-- The size a ZIP file cannot hold without ZIP64: 0xFFFFFFFF marks ZIP64. -/
+def zipMaxSize : Nat := 0xFFFFFFFF
+
 inductive Step where
   /-- An operation of the model; it must succeed. -/
   | op (f : Time → Op)
-  /-- Import a ZIP file into `into`. -/
-  | zip (into : Id) (bytes : Bytes) (items : List Item) (directory whole : Bool)
+  /-- Import a ZIP file into `into`; `sealed`: with sealing. -/
+  | zip (into : Id) (bytes : Bytes) (items : List Item) (directory whole : Bool) (sealed : Bool := false)
   /-- Import an SQLite Archive made with these SQL statements. -/
-  | sqlar (into : Id) (sql : List String) (items : List Item) (directory : Bool)
+  | sqlar (into : Id) (sql : List String) (items : List Item) (directory : Bool) (sealed : Bool := false)
+  /-- Import a folder of the file system that holds these entries. -/
+  | folderImport (into : Id) (entries : List FsEntry) (sealed : Bool := false)
   /-- Export `src` to a new archive of this format. -/
   | exp (fmt : String) (src : Id)
   /-- Import what the last export wrote. -/
-  | importLast (into : Id)
+  | importLast (into : Id) (sealed : Bool := false)
+  /-- Change the file behind the library's back, as another program could:
+  every blob claims `size` bytes; `none` sets the true sizes again. -/
+  | claimSize (size : Option Nat)
 
 structure Case where
   name : String
@@ -412,12 +460,12 @@ def idBudget (items : List Item) : Nat :=
   items.foldl (fun n i => n + (i.path.splitOn "/").length + 2) 0
 
 def importStep (s : State) (fmt : String) (archive : Json) (into now : Nat) (items : List Item)
-    (directory whole : Bool) (out : Out) : State × Out :=
+    (directory whole sealed : Bool) (out : Out) : State × Out :=
   let base := s.nodes.foldl (fun m n => max m n.id) (s.versions.foldl (fun m v => max m v.id) 1000) + 1
   let ids := (List.range (idBudget items)).map (base + ·)
   let fields := [("op", toJson "import"), ("format", toJson fmt), ("archive", archive), ("into", toJson (uuid into)),
-    ("new_ids", idsJson ids), ("now", toJson now)]
-  match runImport s into now ids items directory whole with
+    ("new_ids", idsJson ids), ("now", toJson now)] ++ (if sealed then [("sealed", toJson true)] else [])
+  match runImport s into now ids items directory whole sealed with
   | .ok (s', files) =>
     (s', { out with steps := out.steps.push (Json.mkObj (fields ++ [("expect", toJson "ok"), ("files", toJson files)])) })
   | .error code =>
@@ -429,6 +477,7 @@ def runCase (stateJson : State → Json) (opJson : Op → List (String × Json))
   let mut out : Out := {}
   let mut now := created
   let mut last : Option (String × List Exported) := none
+  let mut claimed : Option Nat := none
   for step in c.steps do
     now := now + 1000
     match step with
@@ -440,13 +489,23 @@ def runCase (stateJson : State → Json) (opJson : Op → List (String × Json))
         s := s'
         out := { out with steps := out.steps.push (Json.mkObj (opJson op ++ [("expect", toJson "ok")])) }
       | .error e => throw s!"setup step fails in '{c.name}': {e.code}"
-    | .zip into bytes items directory whole =>
-      (s, out) := importStep s "zip" (toJson (hex bytes)) into now items directory whole out
-    | .sqlar into sql items directory =>
-      (s, out) := importStep s "sqlar" (Json.arr (sql.map toJson).toArray) into now items directory false out
-    | .importLast into =>
+    | .zip into bytes items directory whole sealed =>
+      (s, out) := importStep s "zip" (toJson (hex bytes)) into now items directory whole sealed out
+    | .sqlar into sql items directory sealed =>
+      (s, out) := importStep s "sqlar" (Json.arr (sql.map toJson).toArray) into now items directory false sealed out
+    | .folderImport into entries sealed =>
+      (s, out) := importStep s "folder" (Json.arr (entries.map fsEntryJson).toArray) into now
+        (fsItems entries 300 "") false false sealed out
+    | .importLast into sealed =>
       let some (fmt, es) := last | throw s!"nothing exported before '{c.name}' imports it"
-      (s, out) := importStep s fmt Json.null into now (importedItems fmt es) false false out
+      (s, out) := importStep s fmt Json.null into now (importedItems fmt es) false false sealed out
+    | .claimSize size =>
+      claimed := size
+      let sql := match size with
+        | some n => s!"UPDATE blobs SET size = {n}"
+        | none => "UPDATE blobs SET size = (SELECT coalesce(sum(size), 0) FROM blob_chunks WHERE blob_hash = hash)"
+      out := { out with steps := out.steps.push (Json.mkObj [("op", toJson "sql"), ("sql", toJson sql),
+        ("expect", toJson "ok")]) }
     | .exp fmt fromId =>
       let fields := [("op", toJson "export"), ("format", toJson fmt), ("from", toJson (uuid fromId))]
       let fail (code : String) : Out :=
@@ -458,7 +517,10 @@ def runCase (stateJson : State → Json) (opJson : Op → List (String × Json))
         else if s.inTrash fromId then out := fail Error.inTrash.code
         else
           let es := exportItems s fromId 300 ""
-          if fmt == "folder" && (← unportable es) then out := fail unportableCode
+          let tooLarge := fmt == "zip" && (claimed.getD 0) ≥ zipMaxSize && es.any (·.content.isSome)
+          if !s.unlocked && es.any (·.sealed) then out := fail Error.locked.code
+          else if fmt == "folder" && (← unportable es) then out := fail unportableCode
+          else if tooLarge then out := fail tooLargeCode
           else
             let entries := if fmt == "zip" then Json.arr (es.map zipEntryJson).toArray
               else if fmt == "sqlar" then Json.arr (es.map sqlarEntryJson).toArray else Json.null
@@ -928,10 +990,89 @@ def exportCases : List Case := [
   exportCase "folders that differ only in case" "folder"
     (pre := [folder 1 0 "Docs", folder 2 0 "docs"]) (roundTrip := false)]
 
+/-! #### Sealed exchange, folder import, too large for ZIP -/
+
+def testDataKey : DataKey := ⟨(List.range 32).map (·.toUInt8), by simp⟩
+/-- The first key: the password `pw`. -/
+def addPw : Step := .op (.addKey 50 (.password "pw") none testDataKey 0xa1b2c3d4)
+def lockStep : Step := .op fun _ => .lock
+def unlockStep : Step := .op fun _ => .unlock (.password "pw")
+
+def helloZip : Bytes := zipFile [dirEntry "Empty/", stored "Docs/a.txt" "alpha", stored "b.txt" "beta"]
+def helloZipItems : List Item := [dirItem "Empty", item "Docs/a.txt" "alpha", item "b.txt" "beta"]
+
+/-- Sealed names and content, a plain name in a sealed folder, sealed content
+with a plain name, and a plain folder. -/
+def sealedTree : List Step := [
+  addPw, .op (.createSealed .folder 1 0 "Secret"), file 2 1 "a.txt", put 2 3 "alpha",
+  .op (.createSealed .file 4 0 "s.txt"), .op (.writeSealed 4 5 "sealed content" "text/plain" none none),
+  file 6 0 "plain.txt", .op (.writeSealed 6 7 "sealed, plain name" "text/plain" none none),
+  folder 8 0 "Plain", file 9 8 "p.txt", put 9 10 "plain", file 11 8 "empty.txt"]
+
+/-- A hand-made folder: nested and empty folders, an empty file, names that
+need care, a folder `a` that comes before `a.txt` although `a/` sorts after
+it, and links, which an import skips. -/
+def handMade : List FsEntry := [
+  ⟨"Docs", .folder⟩, ⟨"Docs/a.txt", .file "alpha"⟩, ⟨"Docs/Empty", .folder⟩, ⟨"Docs/Empty/Deeper", .folder⟩,
+  ⟨"b.txt", .file ""⟩, ⟨"C.txt", .file "upper case first"⟩, ⟨"Ünïcödé ✓.txt", .file "unicode"⟩,
+  ⟨".hidden", .file "a leading dot"⟩, ⟨" leading space", .file "space"⟩, ⟨"a", .folder⟩,
+  ⟨"a/inner.txt", .file "in a"⟩, ⟨"a.txt", .file "after the folder a"⟩, ⟨"a-b", .file "dash"⟩,
+  ⟨"link.txt", .link "b.txt"⟩, ⟨"Docs/up", .link ".."⟩]
+
+def folderCase (name : String) (entries : List FsEntry) (pre : List Step := []) (into : Id := rootId)
+    (sealed := false) : Case :=
+  { name, kind := "folder", steps := pre ++ [.folderImport into entries sealed] }
+
+def moreCases : List Case := [
+  { name := "sealed import of a ZIP file", kind := "zip",
+    steps := [addPw, .zip rootId helloZip helloZipItems false false true] },
+  { name := "sealed import of an SQLite Archive", kind := "sqlar",
+    steps := [addPw, .sqlar rootId (sqlarTable :: (sortRows [rowDir "Empty", rowStored "Docs/a.txt" "alpha",
+      rowZlib "b.txt" "beta" (zOf "beta")]).map Row.sql) [item "Docs/a.txt" "alpha", dirItem "Empty",
+      item "b.txt" "beta"] false true] },
+  { name := "sealed import into a sealed folder that exists", kind := "zip",
+    steps := [addPw, .op (.createSealed .folder 1 0 "Docs"), .zip rootId helloZip helloZipItems false false true] },
+  { name := "sealed import while locked: the target first, then the key", kind := "zip",
+    steps := [addPw, lockStep, .zip 99 helloZip helloZipItems false false true,
+      .zip rootId helloZip helloZipItems false false true, unlockStep,
+      .zip rootId helloZip helloZipItems false false true] },
+  { name := "sealed import without a key", kind := "zip",
+    steps := [.zip rootId helloZip helloZipItems false false true, .zip rootId helloZip helloZipItems false false] },
+  folderCase "sealed import of a folder" handMade (pre := [addPw]) (sealed := true),
+  { name := "sealed names and content to ZIP, and back", kind := "export",
+    steps := sealedTree ++ [.exp "zip" rootId, folder 900 0 "Back", .importLast 900, .importLast 1 true] },
+  { name := "sealed names and content to an SQLite Archive, and back", kind := "export",
+    steps := sealedTree ++ [.exp "sqlar" rootId, folder 900 0 "Back", .importLast 900, .importLast 1 true] },
+  { name := "sealed names and content to a folder, and back", kind := "export",
+    steps := sealedTree ++ [.exp "folder" rootId, folder 900 0 "Back", .importLast 900, .importLast 1 true] },
+  { name := "sealed names and content need the key", kind := "export",
+    steps := sealedTree ++ [lockStep, .exp "zip" rootId, .exp "sqlar" rootId, .exp "folder" rootId,
+      -- what is below a sealed name or beside sealed content can go
+      .exp "zip" 1, .exp "sqlar" 8, .exp "folder" 8, .op (.softDelete 4), .op (.softDelete 6), .exp "zip" rootId,
+      -- what is sealed in the trash stays behind
+      .op (.softDelete 1), .exp "zip" rootId] },
+  { name := "a hand-made folder, and back", kind := "folder",
+    steps := [.folderImport rootId handMade, .exp "folder" rootId, folder 900 0 "Back", .importLast 900] },
+  folderCase "into a folder that holds part of it" handMade
+    (pre := [folder 1 0 "T", folder 2 1 "Docs", file 3 2 "old.txt", put 3 4 "old", folder 5 1 "a"]) (into := 1),
+  folderCase "a file whose name is taken" [⟨"0.txt", .file "0"⟩, ⟨"a.txt", .file "a"⟩]
+    (pre := [file 1 0 "a.txt"]),
+  folderCase "an invalid name" [⟨"ok.txt", .file "ok"⟩, ⟨"tab\there.txt", .file "tab"⟩],
+  folderCase "an empty folder" [],
+  folderCase "into a file" handMade (pre := [file 1 0 "f"]) (into := 1),
+  folderCase "into a folder that does not exist" handMade (into := 99),
+  folderCase "into a folder in the trash" handMade (pre := [folder 1 0 "T", at_ (.softDelete 1)]) (into := 1),
+  { name := "content a ZIP file cannot hold", kind := "export",
+    steps := [file 1 0 "big.bin", put 1 2 "x", folder 3 0 "Empty", file 4 3 "empty.txt",
+      -- a crafted file: the blob claims 0xFFFFFFFF bytes, which needs ZIP64
+      .claimSize (some zipMaxSize), .exp "zip" rootId, .exp "zip" 3,
+      .claimSize (some (zipMaxSize + 1)), .exp "zip" rootId,
+      .claimSize none, .exp "zip" rootId, folder 900 0 "Back", .importLast 900] }]
+
 /-- Every code the cases must produce. -/
 def codes : List String :=
-  [damagedCode, unportableCode] ++
-  [.notFound, .notAFolder, .invalidName, .nameTaken, .inTrash, .nestedTooDeep].map Error.code
+  [damagedCode, unportableCode, tooLargeCode] ++
+  [.notFound, .notAFolder, .invalidName, .nameTaken, .inTrash, .nestedTooDeep, .locked, .notEncrypted].map Error.code
 
 /-- Self-checks of the checksums and of the hand-written deflate. -/
 def selfCheck : Except String Unit := do
@@ -949,7 +1090,7 @@ def generate (dir : String) (stateJson : State → Json) (opJson : Op → List (
   let mut out : Array Json := #[]
   let mut seen : List String := []
   let mut steps := 0
-  let all := zipCases ++ sqlarCases ++ exportCases
+  let all := zipCases ++ sqlarCases ++ exportCases ++ moreCases
   for c in all do
     match runCase stateJson opJson c with
     | .error msg =>
@@ -973,7 +1114,8 @@ def generate (dir : String) (stateJson : State → Json) (opJson : Op → List (
   IO.FS.writeFile (dir ++ "/exchange.json") (doc.pretty ++ "\n")
   let count (k : String) := (all.filter (·.kind == k)).length
   IO.println (s!"exchange.json: {out.size} cases ({count "zip"} ZIP imports, {count "sqlar"} SQLite Archive " ++
-    s!"imports, {count "export"} exports), {steps} steps, {seen.length} fail as expected")
+    s!"imports, {count "folder"} folder imports, {count "export"} exports), {steps} steps, " ++
+    s!"{seen.length} fail as expected")
   IO.println s!"  errors: {", ".intercalate (codes.map fun c => s!"{c} {seen.count c}")}"
   return true
 

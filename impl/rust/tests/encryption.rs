@@ -109,7 +109,12 @@ fn sealed_values_are_bound() {
         c.unlock("pw").unwrap();
         c
     };
-    raw_sql(&t.path, "UPDATE blob_chunks SET data = CAST(substr(data, 1, length(data) - 1) || x'00' AS BLOB)");
+    // always a different last byte: with a random key and nonce it is 0x00 about once in 256 runs
+    raw_sql(
+        &t.path,
+        "UPDATE blob_chunks SET data = CAST(substr(data, 1, length(data) - 1) || \
+         CASE WHEN substr(data, -1) = x'00' THEN x'01' ELSE x'00' END AS BLOB)",
+    );
     assert_eq!(code(unlocked().read(a)), Code::Corrupt);
     raw_sql(
         &t.path,

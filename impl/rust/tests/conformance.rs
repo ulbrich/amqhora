@@ -53,10 +53,72 @@ fn queue_data_key(s: &Scripted, step: &Value) {
     }
 }
 
+/// Gives a streaming write the content in the pieces of a step: one piece per
+/// read, if it fits.
+struct Pieces {
+    pieces: std::collections::VecDeque<Vec<u8>>,
+    at: usize,
+}
+
+impl Read for Pieces {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let Some(piece) = self.pieces.front() else { return Ok(0) };
+        if piece.is_empty() {
+            // an empty piece: skip it, as a read of 0 bytes would end the content
+            self.pieces.pop_front();
+            return self.read(buf);
+        }
+        let n = buf.len().min(piece.len() - self.at);
+        buf[..n].copy_from_slice(&piece[self.at..self.at + n]);
+        self.at += n;
+        if self.at == piece.len() {
+            self.pieces.pop_front();
+            self.at = 0;
+        }
+        Ok(n)
+    }
+}
+
+/// Runs a `read_range` step: `ok` if it gives the expected bytes,
+/// `INVALID_RANGE` for [`Error::InvalidArgument`]. `u64` cannot hold a
+/// negative start or end; it reads as `u64::MAX`, which is past the end of
+/// any content, so the file's checks still come first.
+fn read_range(c: &Container, step: &Value) -> String {
+    let offset = |v: &Value| u64::try_from(v.as_i64().expect("an offset")).unwrap_or(u64::MAX);
+    let start = offset(&step["start"]);
+    let end = (!step["end"].is_null()).then(|| offset(&step["end"]));
+    let mut options = match end {
+        Some(end) => ReadOptions::new().range(start, end),
+        None => ReadOptions::new().start_at(start),
+    };
+    if let Some(version) = step["version_id"].as_str() {
+        options = options.version(Id::parse(version).expect("a valid ID"));
+    }
+    let mut reader = match c.open_reader(id(&step["id"]), options) {
+        Ok(r) => r,
+        Err(Error::InvalidArgument(_)) => return "INVALID_RANGE".into(),
+        Err(e) => return e.code().map_or_else(|| format!("unexpected error: {e}"), |c| c.as_str().to_owned()),
+    };
+    let mut got = Vec::new();
+    if let Err(e) = reader.read_to_end(&mut got) {
+        return format!("unexpected error: {e}");
+    }
+    if hex(&got) != string(&step["bytes"]) {
+        return format!("read {}, not {}", hex(&got), string(&step["bytes"]));
+    }
+    "ok".into()
+}
+
 /// Runs one step and returns `ok` or the error code; `x` holds the archives of
 /// an exchange case.
 fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> String {
     let op = string(&step["op"]);
+    if op == "sql" {
+        let x = x.expect("an exchange case");
+        let db = rusqlite::Connection::open(x.container.as_ref().expect("a file")).unwrap();
+        db.execute_batch(string(&step["sql"])).unwrap();
+        return "ok".into();
+    }
     if op == "import" || op == "export" {
         let x = x.expect("an exchange case");
         let result = if op == "import" {
@@ -74,6 +136,7 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
             Ok(Ok(())) => "ok".into(),
             Ok(Err(Error::DamagedArchive(_))) => "DAMAGED_ARCHIVE".into(),
             Ok(Err(Error::UnportableName(_))) => "UNPORTABLE_NAME".into(),
+            Ok(Err(Error::TooLargeForZip(_))) => "TOO_LARGE_FOR_ZIP".into(),
             Ok(Err(e)) => e.code().map_or_else(|| format!("unexpected error: {e}"), |c| c.as_str().to_owned()),
         };
     }
@@ -87,6 +150,9 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
         }
         o
     };
+    if op == "read_range" {
+        return read_range(c, step);
+    }
     let result = match op {
         "create_folder" | "create_file" => {
             s.ids.push(id(&step["id"]));
@@ -113,8 +179,16 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
         "write" => {
             s.ids.push(id(&step["new_version_id"]));
             let options = notes().sealed(step["sealed"].as_bool().unwrap_or(false));
-            c.write(id(&step["id"]), string(&step["content"]).as_bytes(), string(&step["media_type"]), options)
-                .map(drop)
+            match step["pieces"].as_array() {
+                Some(pieces) => {
+                    let pieces = pieces.iter().map(|p| string(p).as_bytes().to_vec()).collect();
+                    c.write_from(id(&step["id"]), Pieces { pieces, at: 0 }, string(&step["media_type"]), options)
+                        .map(drop)
+                }
+                None => c
+                    .write(id(&step["id"]), string(&step["content"]).as_bytes(), string(&step["media_type"]), options)
+                    .map(drop),
+            }
         }
         "create_file_with_content" => {
             s.ids.push(id(&step["id"]));
@@ -325,13 +399,17 @@ fn conformance_file(name: &str) -> Value {
 fn run_case(case: &Value, raw: Option<PathBuf>) -> Result<(), String> {
     let dir = tempfile::tempdir().expect("tempdir");
     let file = dir.path().join("case.amqhora");
+    // a case with an sql step keeps its container in a file, which the
+    // statement changes on a connection of its own
+    let sql = case["steps"].as_array().expect("steps").iter().any(|s| s["op"] == "sql");
     let (c, s) = new_container_at(
         case,
         Id::parse("ffffffffffffffffffffffffffffffff").unwrap(),
-        raw.as_ref().map(|_| file.as_path()),
+        (raw.is_some() || sql).then_some(file.as_path()),
     );
     s.random.start_step(0);
-    let x = Exchange::new();
+    let mut x = Exchange::new();
+    x.container = Some(file.clone());
     for (n, step) in case["steps"].as_array().expect("steps").iter().enumerate() {
         if let Some(now) = step["now"].as_i64() {
             s.clock.0.store(now, Ordering::SeqCst);
@@ -514,6 +592,8 @@ struct Exchange {
     dir: tempfile::TempDir,
     count: std::cell::Cell<usize>,
     last_export: std::cell::RefCell<Option<PathBuf>>,
+    /// The container's file, for `sql` steps.
+    container: Option<PathBuf>,
 }
 
 /// The result of an import or export step, or how the archive differs from
@@ -529,9 +609,28 @@ fn archive_format(step: &Value) -> Archive {
     }
 }
 
+/// Makes the folder an import step describes: its entries in order, each a
+/// folder, a file with content or a symbolic link.
+fn make_folder(path: &Path, entries: &[Value]) {
+    std::fs::create_dir(path).unwrap();
+    for e in entries {
+        let at = path.join(string(&e["path"]));
+        if e["folder"] == true {
+            std::fs::create_dir(&at).unwrap();
+        } else if let Some(target) = e["link"].as_str() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &at).unwrap();
+            #[cfg(windows)]
+            std::os::windows::fs::symlink_file(target, &at).unwrap();
+        } else {
+            std::fs::write(&at, string(&e["content"])).unwrap();
+        }
+    }
+}
+
 impl Exchange {
     fn new() -> Self {
-        Exchange { dir: tempfile::tempdir().unwrap(), count: 0.into(), last_export: None.into() }
+        Exchange { dir: tempfile::tempdir().unwrap(), count: 0.into(), last_export: None.into(), container: None }
     }
 
     fn next(&self, format: &str) -> PathBuf {
@@ -544,6 +643,11 @@ impl Exchange {
     fn import(&self, c: &Container, step: &Value) -> ExchangeResult {
         let path = match &step["archive"] {
             Value::Null => self.last_export.borrow().clone().expect("an export before"),
+            Value::Array(entries) if step["format"] == "folder" => {
+                let path = self.next("folder");
+                make_folder(&path, entries);
+                path
+            }
             Value::String(archive) => {
                 let path = self.next("zip");
                 std::fs::write(&path, unhex(archive)).unwrap();
@@ -558,7 +662,8 @@ impl Exchange {
                 path
             }
         };
-        Ok(match c.import(&path, archive_format(step), id(&step["into"]), ImportOptions::new()) {
+        let options = ImportOptions::new().sealed(step["sealed"].as_bool().unwrap_or(false));
+        Ok(match c.import(&path, archive_format(step), id(&step["into"]), options) {
             Ok(files) if Some(files) != step["files"].as_u64() => {
                 return Err(format!("imported {files} files, want {}", step["files"]));
             }

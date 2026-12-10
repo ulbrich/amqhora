@@ -458,6 +458,7 @@ public class Container private constructor(
      * most 1 KiB, `INVALID_TEXT`; empty means none). A version in the trash cannot be signed (`IN_TRASH`); the
      * comment or author of a sealed version is covered by its MAC, which needs the container unlocked. A signed
      * version is never pruned. The key signs outside any transaction: the checks run before it and again after it.
+     * Any exception of the key is passed on unchanged, an [IOException] too (not as a [StorageException]).
      */
     @JvmOverloads
     public fun signVersion(file: Id, version: Id, key: Ed25519Signer, signer: String = ""): Id {
@@ -484,8 +485,8 @@ public class Container private constructor(
      * Signs one version of a file with CMS (README 2.10): the library builds a detached SignedData whose signature the
      * external signer [cms] makes, and returns the signature's ID. The checks and codes are those of [signVersion],
      * then, with a timestamper, `INVALID_TIMESTAMP`. A signer that does not fit the profile, or returns a signature
-     * that does not verify with its certificate, is an [InvalidArgumentException]; an exception of the signer or the
-     * timestamper is passed on. Either way nothing changes. Neither runs inside a transaction of the file.
+     * that does not verify with its certificate, is an [InvalidArgumentException]; any exception of the signer or the
+     * timestamper is passed on unchanged, an [IOException] too (not as a [StorageException]). Either way nothing changes. Neither runs inside a transaction of the file.
      */
     @JvmOverloads
     public fun signVersionCms(
@@ -533,7 +534,7 @@ public class Container private constructor(
         public: ByteArray?,
         sign: (ByteArray) -> ByteArray,
         checks: (Session, Long) -> ByteArray,
-    ): Id = locked { it.signTwice(version, signer, scheme, public, sign, checks) }
+    ): Id = passCallerErrors { locked { it.signTwice(version, signer, scheme, public, sign, checks) } }
 
     /**
      * Checks a signature and compares what it covers with the container as it is now. A signature of a sealed version

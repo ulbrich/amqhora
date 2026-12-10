@@ -15,3 +15,10 @@ import Amqhora.Proofs
 import Amqhora.ProofsTree
 import Amqhora.ProofsContent
 import Amqhora.ProofsVersions
+import Amqhora.ProofsParents
+import Amqhora.ProofsBlobs
+import Amqhora.ProofsDepth
+import Amqhora.ProofsPreviews
+import Amqhora.ProofsSignatures
+import Amqhora.ProofsEncryption
+import Amqhora.ProofsVersionStrings

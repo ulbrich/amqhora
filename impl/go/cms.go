@@ -3,7 +3,8 @@ package amqhora
 // CMS signatures (README 2.10): building a detached SignedData with an
 // external signer, and verifying one against trust anchors and a time the
 // caller gives. Parsing uses golang.org/x/crypto/cryptobyte, which reads DER
-// strictly (definite, minimal lengths); certificates crypto/x509.
+// strictly (definite, minimal lengths); certificates are read by the
+// certificate profile (x509profile.go), not by crypto/x509.
 
 import (
 	"bytes"
@@ -204,6 +205,9 @@ func cmsBuilder(s CMSSigner, opts CMSSignOptions) (signFunc, error) {
 	for i, cert := range certs {
 		if cert == nil {
 			return nil, errors.New("amqhora: a CMS certificate is nil")
+		}
+		if _, err := parseCMSCertificate(cert.Raw); err != nil {
+			return nil, fmt.Errorf("amqhora: CMS certificate %d is outside the certificate profile", i+1)
 		}
 		for _, other := range certs[:i] {
 			if bytes.Equal(other.Raw, cert.Raw) {
@@ -487,6 +491,7 @@ type signedData struct {
 	hasCertField bool
 	certs        []*x509.Certificate
 	otherChoices bool // certificate choices other than plain certificates
+	certOutside  bool // a certificate outside the certificate profile
 	nCerts       int
 	hasCRLs      bool
 	signers      []signerInfo
@@ -551,18 +556,21 @@ func decodeContentInfo(der []byte, token bool) (*signedData, error) {
 		sd.hasCertField = true
 		for !certs.Empty() {
 			var elem cryptobyte.String
-			var tag cbasn1.Tag
-			if !certs.ReadAnyASN1Element(&elem, &tag) {
+			if !readAnyElement(&certs, &elem) {
 				return nil, errDecode
 			}
 			sd.nCerts++
-			if tag != cbasn1.SEQUENCE {
+			if elem[0] != byte(cbasn1.SEQUENCE) {
 				sd.otherChoices = true
 				continue
 			}
-			cert, err := x509.ParseCertificate(elem)
-			if err != nil {
+			cert, err := parseCMSCertificate(elem)
+			switch {
+			case errors.Is(err, errDecode):
 				return nil, errDecode
+			case err != nil:
+				sd.certOutside = true
+				continue
 			}
 			sd.certs = append(sd.certs, cert)
 		}
@@ -620,7 +628,7 @@ func readAlgorithm(in *cryptobyte.String) (algorithmID, bool) {
 	}
 	if !seq.Empty() {
 		var params cryptobyte.String
-		if !seq.ReadAnyASN1Element(&params, new(cbasn1.Tag)) || !seq.Empty() {
+		if !readAnyElement(&seq, &params) || !seq.Empty() {
 			return a, false
 		}
 		a.params = params
@@ -703,7 +711,7 @@ func decodeAttributes(raw []byte, tag cbasn1.Tag) ([]cmsAttribute, bool) {
 		}
 		for !values.Empty() {
 			var v cryptobyte.String
-			if !values.ReadAnyASN1Element(&v, new(cbasn1.Tag)) {
+			if !readAnyElement(&values, &v) {
 				return nil, false
 			}
 			a.values = append(a.values, v)
@@ -790,7 +798,7 @@ func checkProfile(sd *signedData, token bool) (*profiled, error) {
 		wantVersion, wantType = 3, oidTSTInfo
 	}
 	if sd.version != wantVersion || !sd.eContentType.Equal(wantType) || sd.hasEContent != token ||
-		!sd.hasCertField || sd.otherChoices || sd.hasCRLs || len(sd.signers) != 1 || len(sd.digestAlgs) != 1 {
+		!sd.hasCertField || sd.otherChoices || sd.certOutside || sd.hasCRLs || len(sd.signers) != 1 || len(sd.digestAlgs) != 1 {
 		return nil, errProfile
 	}
 	si := sd.signers[0]
@@ -1019,21 +1027,17 @@ func (p *profiled) verifies(content []byte) bool {
 // ---------------------------------------------------------------------------
 // Certification paths
 
-// certSignatureOK: certificate signatures in the profile.
-var certSignatureOK = []x509.SignatureAlgorithm{x509.ECDSAWithSHA256, x509.ECDSAWithSHA384, x509.ECDSAWithSHA512,
-	x509.SHA256WithRSA, x509.SHA384WithRSA, x509.SHA512WithRSA, x509.SHA256WithRSAPSS, x509.SHA384WithRSAPSS,
-	x509.SHA512WithRSAPSS}
-
 // issuedBy: p's subject is c's issuer and p's key verifies c's signature.
 func issuedBy(c, p *x509.Certificate) bool {
-	if !bytes.Equal(p.RawSubject, c.RawIssuer) || !slices.Contains(certSignatureOK, c.SignatureAlgorithm) {
+	alg, ok := certAlg(c.SignatureAlgorithm)
+	if !ok || !bytes.Equal(p.RawSubject, c.RawIssuer) {
 		return false
 	}
 	kind := kindECDSA
 	if _, ok := p.PublicKey.(*rsa.PublicKey); ok {
 		kind = kindPKCS1
 	}
-	return keyFits(kind, p.PublicKey) && p.CheckSignature(c.SignatureAlgorithm, c.RawTBSCertificate, c.Signature) == nil
+	return keyFits(kind, p.PublicKey) && verifyRaw(p.PublicKey, alg, c.RawTBSCertificate, c.Signature)
 }
 
 // buildPath builds a path greedily, without backtracking: from the last

@@ -33,6 +33,9 @@ class ConformanceTest {
     /** The scripted sources of one container, and the archives of an exchange case. */
     private class Scripted(val clock: ScriptedClock, val ids: ScriptedIds, val random: ScriptedRandom) {
         val exchange = ExchangeFiles()
+
+        /** The container's file, for `sql` steps. */
+        var file: Path? = null
     }
 
     /** Where the archives of an exchange case go, and what its last export wrote. */
@@ -63,6 +66,7 @@ class ConformanceTest {
                 archive is JsonNull -> s.exchange.lastExport ?: error("no export before")
                 archive is JsonPrimitive ->
                     s.exchange.next("zip").also { Files.write(it, unhex(archive.content)) }
+                step.str("format") == "folder" -> s.exchange.next("folder").also { makeFolder(it, archive.jsonArray) }
                 else ->
                     s.exchange.next("sqlar").also { path ->
                         DriverManager.getConnection("jdbc:sqlite:$path").use { db ->
@@ -72,11 +76,32 @@ class ConformanceTest {
                         }
                     }
             }
-        val files = c.import(path, archiveFormat(step), step.id("into"))
+        val files = c.import(path, archiveFormat(step), step.id("into"), ImportOptions(sealed = step.flag("sealed")))
         if (files !=
             step.getValue("files").jsonPrimitive.long
         ) {
             throw WrongResult("imported $files files, want ${step["files"]}")
+        }
+    }
+
+    /** Makes the folder an import step describes: its entries in order, each a folder, a file or a symbolic link. */
+    private fun makeFolder(path: Path, entries: JsonArray) {
+        Files.createDirectory(path)
+        for (e in entries) {
+            val entry = e.jsonObject
+            val at = path.resolve(entry.str("path"))
+            when {
+                entry.flag("folder") -> Files.createDirectory(at)
+                entry["link"] != null -> Files.createSymbolicLink(at, Paths.get(entry.str("link")))
+                else -> Files.write(at, entry.str("content").toByteArray(Charsets.UTF_8))
+            }
+        }
+    }
+
+    /** An `sql` step: the statement, run on a connection of its own to the container's file. */
+    private fun sql(s: Scripted, step: JsonObject) {
+        DriverManager.getConnection("jdbc:sqlite:${s.file ?: error("the container is not in a file")}").use { db ->
+            db.createStatement().use { it.execute(step.str("sql")) }
         }
     }
 
@@ -204,8 +229,30 @@ class ConformanceTest {
             "remove_property" to { c, _, step -> c.removeProperty(step.str("key")) },
             "write" to { c, s, step ->
                 s.ids.push(step.id("new_version_id"))
-                val content = step.str("content").toByteArray(Charsets.UTF_8)
-                c.write(step.id("id"), content, step.str("media_type"), notes(step).copy(sealed = step.flag("sealed")))
+                val options = notes(step).copy(sealed = step.flag("sealed"))
+                val pieces = step["pieces"]?.jsonArray
+                if (pieces == null) {
+                    val content = step.str("content").toByteArray(Charsets.UTF_8)
+                    c.write(step.id("id"), content, step.str("media_type"), options)
+                } else {
+                    // one stream per piece: a read returns at most one piece
+                    val streams = pieces.map { it.jsonPrimitive.content.toByteArray(Charsets.UTF_8).inputStream() }
+                    val input = java.io.SequenceInputStream(java.util.Collections.enumeration(streams))
+                    c.writeFrom(step.id("id"), input, step.str("media_type"), options)
+                }
+            },
+            "read_range" to { c, _, step ->
+                val version = if (step["version_id"] is JsonNull) null else step.id("version_id")
+                val start = step.getValue("start").jsonPrimitive.long
+                val end = step.getValue("end").jsonPrimitive.longOrNull
+                val reader =
+                    try {
+                        c.openReader(step.id("id"), ReadOptions(version, start, end))
+                    } catch (_: InvalidArgumentException) {
+                        throw WrongResult("INVALID_RANGE")
+                    }
+                val got = hex(reader.use { it.readBytes() })
+                if (got != step.str("bytes")) throw WrongResult("read $got, not ${step.str("bytes")}")
             },
             "create_file_with_content" to { c, s, step ->
                 s.ids.push(step.id("id"))
@@ -258,6 +305,7 @@ class ConformanceTest {
             },
             "import" to { c, s, step -> import(c, s, step) },
             "export" to { c, s, step -> export(c, s, step) },
+            "sql" to { _, s, step -> sql(s, step) },
             "rekey" to { c, s, step ->
                 s.ids.push(step.id("id"))
                 queueDataKey(s, step)
@@ -373,6 +421,8 @@ class ConformanceTest {
                 "DAMAGED_ARCHIVE"
             } catch (_: UnportableNameException) {
                 "UNPORTABLE_NAME"
+            } catch (_: TooLargeForZipException) {
+                "TOO_LARGE_FOR_ZIP"
             } catch (e: AmqhoraException) {
                 "unexpected error: $e"
             }
@@ -409,9 +459,12 @@ class ConformanceTest {
      * canonical raw dump goes to [raw].
      */
     private fun runCase(case: JsonObject, raw: Path?): String? {
-        val dir = raw?.let { Files.createTempDirectory("amqhora-raw") }
+        // a case with an sql step keeps its container in a file, which the statement changes on a connection of its own
+        val sql = case.getValue("steps").jsonArray.any { it.jsonObject.str("op") == "sql" }
+        val dir = if (raw != null || sql) Files.createTempDirectory("amqhora-raw") else null
         val file = dir?.resolve("case.amqhora")
         val (c, s) = newContainer(case, Id.parse("ffffffffffffffffffffffffffffffff"), file)
+        s.file = file
         try {
             s.random.startStep(0)
             runSteps(c, s, case)?.let { return it }

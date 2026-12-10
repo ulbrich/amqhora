@@ -9,7 +9,7 @@ import 'dart:typed_data';
 import 'package:amqhora/amqhora.dart';
 import 'package:amqhora/src/connection.dart' show connectionLimit;
 import 'package:amqhora/src/encryption.dart' show DataKey, openWith, sealContext, sealWith;
-import 'package:amqhora/src/inflate.dart' show hasZlib;
+import 'package:amqhora/src/inflate.dart' show InflateBackend, availableInflateBackends, debugUseInflateBackend;
 import 'package:amqhora/src/safe_files.dart';
 import 'package:amqhora/src/zip.dart';
 import 'package:path/path.dart' as p;
@@ -734,6 +734,44 @@ void main() {
       expect(() => listFile(at('fifo')), throwsFormatException);
     }, testOn: '!windows');
 
+    test('every folder on the way to a listed file must be the one listed', () {
+      final root = Directory(at('root'))..createSync();
+      Directory(p.join(root.path, 'a', 'b')).createSync(recursive: true);
+      final path = p.join(root.path, 'a', 'b', 'f');
+      File(path).writeAsBytesSync(List.filled(10, 1));
+      final folders = [
+        (path: root.path, key: listFolder(root.path, root: true)!),
+        for (final f in [p.join(root.path, 'a'), p.join(root.path, 'a', 'b')]) (path: f, key: listFolder(f)!),
+      ];
+      final key = listFile(path)!.key;
+      expect(readListedFile(path, key, 4, folders: folders).map((p) => p.length), [4, 4, 2]);
+      // the root may be named by a link; a folder inside may not
+      Link(at('rootlink')).createSync(root.path);
+      expect(listFolder(at('rootlink'), root: true), folders.first.key);
+      expect(() => listFolder(at('rootlink')), throwsFormatException);
+      // the middle folder swapped for a link to itself, moved: the file at the
+      // end is the same file
+      Directory(p.join(root.path, 'a')).renameSync(at('moved'));
+      Link(p.join(root.path, 'a')).createSync(at('moved'));
+      expect(listFile(path)!.key, key);
+      expect(() => readListedFile(path, key, 4, folders: folders).toList(), throwsFormatException);
+      // another folder put there, with the file moved into it
+      Link(p.join(root.path, 'a')).deleteSync();
+      Directory(p.join(root.path, 'a')).createSync();
+      Directory(p.join(at('moved'), 'b')).renameSync(p.join(root.path, 'a', 'b'));
+      expect(listFile(path)!.key, key);
+      expect(() => readListedFile(path, key, 4, folders: folders).toList(), throwsFormatException);
+      // a file where a folder was listed
+      Directory(p.join(root.path, 'a')).renameSync(at('moved2'));
+      File(p.join(root.path, 'a')).writeAsStringSync('x');
+      expect(() => readListedFile(path, key, 4, folders: folders).toList(), throwsFormatException);
+      // the listed folders back in place
+      File(p.join(root.path, 'a')).deleteSync();
+      Directory(at('moved')).renameSync(p.join(root.path, 'a'));
+      Directory(p.join(at('moved2'), 'b')).renameSync(p.join(root.path, 'a', 'b'));
+      expect(readListedFile(path, key, 4, folders: folders).map((p) => p.length), [4, 4, 2]);
+    }, testOn: 'linux || mac-os');
+
     test('a folder import still reads its files and leaves links out', () {
       final src = Directory(at('src'))..createSync();
       File(p.join(src.path, 'a.txt')).writeAsStringSync('hello' * 1000000);
@@ -743,6 +781,14 @@ void main() {
       c.importFrom(src.path, format: AmqhoraArchive.folder);
       expect(c.children(NodeId.root).map((n) => n.name), ['a.txt']);
       expect(c.read(c.nodeAt('a.txt')!.id)!.length, 5000000);
+      // in a subfolder, and from a root named by a link
+      Directory(p.join(src.path, 'sub')).createSync();
+      File(p.join(src.path, 'sub', 'b.txt')).writeAsStringSync('b');
+      Link(at('srclink')).createSync(src.path);
+      final d = create('j.amqhora');
+      addTearDown(d.close);
+      d.importFrom(at('srclink'), format: AmqhoraArchive.folder);
+      expect(d.read(d.nodeAt('sub/b.txt')!.id), utf8.encode('b'));
     }, testOn: '!windows');
   });
 
@@ -1637,92 +1683,94 @@ void main() {
       return at(name);
     }
 
-    test('is damaged in a ZIP file, even when it gives all the content', () {
-      if (!hasZlib) {
-        markTestSkipped('No system zlib: ZLibDecoder cannot tell');
-        return;
-      }
-      // the last byte only ends the stream: without it, all the content is there
-      final cut = deflated.sublist(0, deflated.length - 1);
-      expect(ZLibDecoder(raw: true).convert(cut), content);
-      for (final (name, data) in [
-        ('cut.zip', cut),
-        ('trailing.zip', [...deflated, 0]),
-        ('cut-more.zip', deflated.sublist(0, deflated.length - 10)),
-      ]) {
-        final zip = ZipReader(zipOf(name, data));
+    void tests() {
+      test('is damaged in a ZIP file, even when it gives all the content', () {
+        // the last byte only ends the stream: without it, all the content is there
+        final cut = deflated.sublist(0, deflated.length - 1);
+        expect(ZLibDecoder(raw: true).convert(cut), content);
+        for (final (name, data) in [
+          ('cut.zip', cut),
+          ('trailing.zip', [...deflated, 0]),
+          ('cut-more.zip', deflated.sublist(0, deflated.length - 10)),
+        ]) {
+          final zip = ZipReader(zipOf(name, data));
+          addTearDown(zip.close);
+          expect(() => zip.read(zip.entries.single).toList(), throwsFormatException, reason: name);
+          final c = create('$name.amqhora');
+          addTearDown(c.close);
+          expect(() => c.importFrom(at(name), format: AmqhoraArchive.zip), throwsFormatException, reason: name);
+          expect(c.children(NodeId.root), isEmpty);
+        }
+        final zip = ZipReader(zipOf('ok.zip', deflated));
         addTearDown(zip.close);
-        expect(() => zip.read(zip.entries.single).toList(), throwsFormatException, reason: name);
-        final c = create('$name.amqhora');
-        addTearDown(c.close);
-        expect(() => c.importFrom(at(name), format: AmqhoraArchive.zip), throwsFormatException, reason: name);
-        expect(c.children(NodeId.root), isEmpty);
-      }
-      final zip = ZipReader(zipOf('ok.zip', deflated));
-      addTearDown(zip.close);
-      expect(zip.read(zip.entries.single).expand((p) => p).length, content.length);
-    });
+        expect(zip.read(zip.entries.single).expand((p) => p).length, content.length);
+      });
 
-    test('raw and zlib streams: the end must be where the data ends', () {
-      if (!hasZlib) {
-        markTestSkipped('No system zlib');
-        return;
-      }
-      final z = ZLibCodec().encode(content);
-      expect(inflate([z], raw: false, size: content.length).expand((p) => p).length, content.length);
-      expect(
-        () => inflate([z.sublist(0, z.length - 1)], raw: false, size: content.length).toList(),
-        throwsFormatException,
-      );
-      expect(
-        () => inflate(
-          [
-            z,
-            [1],
-          ],
-          raw: false,
-          size: content.length,
-        ).toList(),
-        throwsFormatException,
-      );
-      // in pieces of any size, also empty ones
-      final pieces = [
-        for (var i = 0; i < deflated.length; i += 333) deflated.sublist(i, min(i + 333, deflated.length)),
-        <int>[],
-      ];
-      expect(inflate(pieces, raw: true, size: content.length).expand((p) => p), content);
-      // empty content: one final, empty block; one that is not final is cut off
-      expect(
-        inflate(
-          [
-            [0x03, 0x00],
-          ],
-          raw: true,
-          size: 0,
-        ).toList(),
-        isEmpty,
-      );
-      expect(
-        () => inflate(
-          [
-            [0x02, 0x00],
-          ],
-          raw: true,
-          size: 0,
-        ).toList(),
-        throwsFormatException,
-      );
-      expect(
-        () => inflate(
-          [
-            [0xff, 0xff, 0xff],
-          ],
-          raw: true,
-          size: 10,
-        ).toList(),
-        throwsFormatException,
-      );
-    });
+      test('raw and zlib streams: the end must be where the data ends', () {
+        final z = ZLibCodec().encode(content);
+        expect(inflate([z], raw: false, size: content.length).expand((p) => p).length, content.length);
+        expect(
+          () => inflate([z.sublist(0, z.length - 1)], raw: false, size: content.length).toList(),
+          throwsFormatException,
+        );
+        expect(
+          () => inflate(
+            [
+              z,
+              [1],
+            ],
+            raw: false,
+            size: content.length,
+          ).toList(),
+          throwsFormatException,
+        );
+        // in pieces of any size, also empty ones
+        final pieces = [
+          for (var i = 0; i < deflated.length; i += 333) deflated.sublist(i, min(i + 333, deflated.length)),
+          <int>[],
+        ];
+        expect(inflate(pieces, raw: true, size: content.length).expand((p) => p), content);
+        // empty content: one final, empty block; one that is not final is cut off
+        expect(
+          inflate(
+            [
+              [0x03, 0x00],
+            ],
+            raw: true,
+            size: 0,
+          ).toList(),
+          isEmpty,
+        );
+        expect(
+          () => inflate(
+            [
+              [0x02, 0x00],
+            ],
+            raw: true,
+            size: 0,
+          ).toList(),
+          throwsFormatException,
+        );
+        expect(
+          () => inflate(
+            [
+              [0xff, 0xff, 0xff],
+            ],
+            raw: true,
+            size: 10,
+          ).toList(),
+          throwsFormatException,
+        );
+      });
+    }
+
+    for (final backend in InflateBackend.values) {
+      group('inflating with ${backend.name}', () {
+        setUp(() => debugUseInflateBackend(backend));
+        tearDown(() => debugUseInflateBackend(null));
+        tests();
+      }, skip: availableInflateBackends.contains(backend) ? false : '${backend.name} is not available here');
+    }
   });
 
   group('ZIP files this reader does not support', () {

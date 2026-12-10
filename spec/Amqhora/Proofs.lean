@@ -386,6 +386,23 @@ theorem verify_ok {sid o s s'} (h : verify sid o s = .ok s') : s' = s := by
   simp only [verify] at h
   op_cases h
 
+theorem augmentSignature_shape {sid a s s'} (h : augmentSignature sid a s = .ok s') :
+    s' = { s with signatures := s.signatures.map (·.augmented sid a.result) } := by
+  simp only [augmentSignature] at h
+  op_cases h
+  all_goals (subst h; rfl)
+
+theorem augmentSignature_ok {sid a s s'} (h : augmentSignature sid a s = .ok s') : KeepsNodes s s' := by
+  rw [augmentSignature_shape h]; exact ⟨rfl, rfl, VersionsKept.refl _⟩
+
+theorem Signature.augmented_fields (sid : Id) (r : Cms) (g : Signature) :
+    (g.augmented sid r).id = g.id ∧ (g.augmented sid r).version = g.version ∧
+      (g.augmented sid r).signer = g.signer ∧ (g.augmented sid r).publicKey = g.publicKey ∧
+      (g.augmented sid r).cms.isSome = g.cms.isSome := by
+  unfold Signature.augmented; split
+  · rename_i hc; simp only [Bool.and_eq_true] at hc; simp [hc.2]
+  · exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 /-- Ed25519 verification never fails with `CORRUPT` or `UNSUPPORTED_VERSION`:
 those come only from a CMS signature's bytes. -/
 theorem verifyStatus_ed25519 {s : State} {g : Signature} {o : VerifyOpts} (h : g.cms = none) :
@@ -395,7 +412,7 @@ theorem verifyStatus_ed25519 {s : State} {g : Signature} {o : VerifyOpts} (h : g
 /-- A CMS signature over the size limit is `CORRUPT`, whatever else holds. -/
 theorem cmsStatus_too_large {s : State} {g : Signature} {c : Cms} {o : VerifyOpts}
     (h : c.size > maxCmsBytes) : s.cmsStatus g c o = .error .corrupt := by
-  simp [State.cmsStatus, h, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
+  simp [State.cmsStatus, Cms.corrupt, h, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
 
 /-- A path the greedy search finds never has more than `maxChainCerts`
 certificates. -/
@@ -640,6 +657,7 @@ theorem outcome {op : Op} {s s' : State} (h : op.apply s = .ok s') : Outcome s s
   | signVersion file version sid signer publicKey now => exact .keeps (signVersion_ok h)
   | signContainer sid signer publicKey now => exact .keeps (signContainer_ok h)
   | verify sid o => exact .same (verify_ok h)
+  | augmentSignature sid a => exact .keeps (augmentSignature_ok h)
   | addKey wid secret label dataKey keyId now => exact .keeps (addKey_ok h)
   | unlock secret => exact .keeps (unlock_ok h)
   | lock => exact .keeps (lock_ok h)

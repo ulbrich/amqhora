@@ -511,11 +511,15 @@ _ImportSource _folderSource(String root) {
   if (!Directory(root).existsSync()) throw FileSystemException('No such folder', root);
   final items = <_ImportItem>[];
   final sep = Platform.pathSeparator;
-  // per folder on the way down: its path in the archive and the entries
-  // still to go
-  final stack = [('', _sortedEntries(root))];
+  // per folder on the way down: its path in the archive, the entries still
+  // to go, and the folders from the root to it as listed (`null` where
+  // folders cannot be opened without following links)
+  final rootKey = listFolder(root, root: true);
+  final stack = [
+    ('', _sortedEntries(root), rootKey == null ? null : <ListedFolder>[(path: root, key: rootKey)]),
+  ];
   while (stack.isNotEmpty) {
-    final (prefix, rest) = stack.last;
+    final (prefix, rest, folders) = stack.last;
     if (!rest.moveNext()) {
       stack.removeLast();
       continue;
@@ -535,13 +539,16 @@ _ImportSource _folderSource(String root) {
           items.add((
             path: path,
             size: listed?.size ?? e.lengthSync(),
-            pieces: () => readListedFile(e.path, key, defaultChunkSize),
+            pieces: () => readListedFile(e.path, key, defaultChunkSize, folders: folders ?? const []),
           ));
         }
       case Directory():
         items.add((path: path, size: 0, pieces: null));
         // what is inside cannot be listed, and the import fails at the folder
-        if (!notUtf8) stack.add(('$path/', _sortedEntries(e.path)));
+        if (!notUtf8) {
+          final key = folders == null ? null : listFolder(e.path);
+          stack.add(('$path/', _sortedEntries(e.path), key == null ? null : [...folders!, (path: e.path, key: key)]));
+        }
       default: // links
     }
   }

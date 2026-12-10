@@ -126,6 +126,13 @@ inductive Error where
   /-- The RFC 3161 token a timestamper returned while signing is not one
   `verify` would accept (README 2.10). -/
   | invalidTimestamp
+  /-- Augmenting needs a CMS signature with a signature timestamp. -/
+  | notTimestamped
+  /-- A certificate, CRL or OCSP response given to augment a signature does
+  not decode or is outside the profile (README 2.10). -/
+  | invalidValidationData
+  /-- Augmenting would take a signature over a limit of README 2.10. -/
+  | signatureFull
   deriving DecidableEq, Repr
 
 def Error.code : Error → String
@@ -159,6 +166,9 @@ def Error.code : Error → String
   | .corrupt => "CORRUPT"
   | .unsupportedVersion => "UNSUPPORTED_VERSION"
   | .invalidTimestamp => "INVALID_TIMESTAMP"
+  | .notTimestamped => "NOT_TIMESTAMPED"
+  | .invalidValidationData => "INVALID_VALIDATION_DATA"
+  | .signatureFull => "SIGNATURE_FULL"
 
 /-- A SHA-256 hash as 64 lowercase hex digits. -/
 abbrev Hash := String
@@ -260,6 +270,15 @@ structure Cert where
   /-- The validity period, Unix milliseconds, both ends included. -/
   notBefore : Time
   notAfter : Time
+  /-- The serial number (only compared, by CRLs and OCSP responses). -/
+  serial : Nat := 0
+  /-- Key usage absent, or with `cRLSign`. -/
+  crlSign : Bool := true
+  /-- Extended key usage present, with `id-kp-OCSPSigning`. -/
+  ocspSigning : Bool := false
+  /-- The `distributionPoint` names of its CRL distribution points, DER as
+  hex, compared byte for byte with a CRL's issuing distribution point. -/
+  crldp : List String := []
   deriving DecidableEq, Repr, Inhabited
 
 /-- An RFC 3161 timestamp token over the signature value. -/
@@ -278,6 +297,69 @@ structure Timestamp where
   profile. -/
   decodes : Bool := true
   inProfile : Bool := true
+  deriving DecidableEq, Repr, Inhabited
+
+/-- What one CRL entry or OCSP `SingleResponse` says about a certificate. -/
+inductive RevStatus where
+  | good
+  | revoked (time : Time)
+  | unknown
+  deriving DecidableEq, Repr, Inhabited
+
+/-- One certificate a CRL lists or an OCSP response answers for: the
+issuer's name and key (an OCSP `CertID` holds their hashes; for a CRL they
+are the CRL's), the serial number, the status and, for OCSP, `thisUpdate`. -/
+structure RevEntry where
+  issuer : String := ""
+  issuerKey : Nat := 0
+  serial : Nat
+  status : RevStatus
+  thisUpdate : Time := 0
+  deriving DecidableEq, Repr, Inhabited
+
+/-- A CRL or an OCSP response in the `crls` of a SignedData (README 2.10),
+as the facts found in its bytes. -/
+structure RevInfo where
+  der : String := ""
+  /-- An OCSP response (`id-ri-ocsp-response`), else a CRL. -/
+  ocsp : Bool := false
+  decodes : Bool := true
+  inProfile : Bool := true
+  /-- Certificates in an OCSP response. -/
+  certCount : Nat := 0
+  /-- A CRL's issuer name. -/
+  issuer : String := ""
+  /-- The key whose signature verifies (none: `0`). -/
+  signedBy : Nat
+  /-- A CRL's `thisUpdate`. -/
+  thisUpdate : Time := 0
+  /-- An OCSP response's `producedAt` and `responderID`: by name (a
+  subject) or by key (`responderKey`). -/
+  producedAt : Time := 0
+  responderName : String := ""
+  responderByKey : Bool := false
+  responderKey : Nat := 0
+  /-- The first certificate, of the response's and then the SignedData's,
+  that `responderID` names: a delegated responder, if it is not the issuer. -/
+  responder : Option Cert := none
+  /-- A CRL's issuing distribution point: its `distributionPoint` (DER as
+  hex), `onlyContainsUserCerts`, `onlyContainsCACerts`. -/
+  idpPoint : Option String := none
+  onlyUser : Bool := false
+  onlyCA : Bool := false
+  /-- A CRL's revoked certificates (only `revoked`), an OCSP response's
+  `SingleResponse`s. -/
+  entries : List RevEntry := []
+  deriving DecidableEq, Repr, Inhabited
+
+/-- An `archive-time-stamp-v3` (CAdES-LTA): the token, and whether its
+`ats-hash-index-v3` and message imprint hold: the imprint is the hash the
+library computes, every hash in the index is that of an element still
+there, and the index covers the signature timestamp and every earlier
+archive timestamp. -/
+structure Archive where
+  ts : Timestamp
+  indexOk : Bool := true
   deriving DecidableEq, Repr, Inhabited
 
 /-- How the library built a SignedData with an external signer: what the
@@ -312,7 +394,7 @@ structure Cms where
   decodes : Bool := true
   /-- Everything is in the profile of README 2.10 (versions, algorithms,
   keys, one SignerInfo, the signed attributes it needs, the signer's
-  certificate inside). -/
+  certificate inside, every certificate in the certificate profile). -/
   inProfile : Bool := true
   /-- The `certificates`, in stored order. -/
   certs : List Cert := []
@@ -325,14 +407,59 @@ structure Cms where
   key, and `signing-certificate-v2` names the signer's certificate. -/
   sigOk : Bool := true
   timestamp : Option Timestamp := none
+  /-- The CRLs and OCSP responses of `crls`, in stored order. -/
+  revs : List RevInfo := []
+  /-- The archive timestamps, oldest first. -/
+  archives : List Archive := []
   /-- How the library built it, if it did. -/
   build : Option CmsBuild := none
   deriving DecidableEq, Repr, Inhabited
 
+/-- What `augment_signature` is given and stores, as facts: the caller's
+certificates, CRLs and OCSP responses (DER as hex) and whether each decodes
+and is in the profile; what the timestamper returns; the TSA anchors and the
+time to check its path at (none: no path check); and the SignedData that
+results, with its size before the archive timestamp is added. -/
+structure Augment where
+  certificates : List String := []
+  crls : List String := []
+  ocspResponses : List String := []
+  dataOk : Bool := true
+  tokenDer : String := ""
+  token : Timestamp
+  tsaAnchors : List Cert := []
+  tsaTime : Time := 0
+  result : Cms
+  sizeBefore : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+/-- A lowercase hex digit. -/
+def isHexLower (c : Char) : Bool := c.isDigit || ('a' ≤ c && c ≤ 'f')
+
+/-- An Ed25519 public key: 32 bytes as 64 lowercase hex digits. The
+libraries derive it from the private key, so no other value reaches them; the
+type keeps the model to the same values. -/
+structure PublicKey where
+  hex : String
+  size : hex.length = 64
+  digits : hex.toList.all isHexLower = true
+  deriving DecidableEq, Repr
+
+instance : Inhabited PublicKey :=
+  ⟨⟨"0000000000000000000000000000000000000000000000000000000000000000", by decide, by decide⟩⟩
+
+/-- A data key: 32 bytes. The libraries draw it from the random source with
+that size; the type keeps the model to the same values. -/
+structure DataKey where
+  bytes : List UInt8
+  size : bytes.length = 32
+  deriving DecidableEq, Repr
+
+instance : Inhabited DataKey := ⟨⟨List.replicate 32 0, by simp⟩⟩
+
 /-- The two schemes, and what a signature stores besides its payload. -/
 inductive SigKey where
-  /-- The Ed25519 public key as 64 hex digits. -/
-  | ed25519 (publicKey : String)
+  | ed25519 (publicKey : PublicKey)
   | cms (c : Cms)
   deriving DecidableEq, Repr, Inhabited
 
@@ -354,7 +481,7 @@ structure Signature where
   deriving DecidableEq, Repr, Inhabited
 
 def SigKey.publicKey : SigKey → String
-  | .ed25519 k => k
+  | .ed25519 k => k.hex
   | .cms _ => ""
 
 def SigKey.cms? : SigKey → Option Cms
@@ -388,10 +515,15 @@ def maxCommentBytes : Nat := 65536
 def maxCreatedByBytes : Nat := 1024
 
 /-- Limits of a CMS signature (README 2.10, R13): its DER, the certificates
-in it (and in its timestamp token), and a certification path, signer and
+in it, in a timestamp token and in an OCSP response, the CRLs and OCSP
+responses, the archive timestamps, and a certification path, signer and
 anchor included. -/
-def maxCmsBytes : Nat := 65536
-def maxCmsCerts : Nat := 8
+def maxCmsBytes : Nat := 1048576
+def maxCmsCerts : Nat := 32
+def maxTokenCerts : Nat := 8
+def maxOcspCerts : Nat := 4
+def maxRevInfos : Nat := 32
+def maxArchives : Nat := 16
 def maxChainCerts : Nat := 6
 
 /-- What unlocks the data key: a password (`kdf = 'argon2id'`) or a 256-bit

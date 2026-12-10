@@ -22,6 +22,7 @@ type exchangeState struct {
 	dir        string
 	count      int
 	lastExport string
+	container  string // the container's file, for sql steps
 }
 
 var archiveFormats = map[string]amqhora.Archive{
@@ -41,6 +42,9 @@ func (x *exchangeState) importStep(ctx context.Context, c *amqhora.Container, s 
 	switch {
 	case string(s.Archive) == "null":
 		path = x.lastExport
+	case s.Format == "folder":
+		path = x.next("folder")
+		x.makeFolder(path, s.Archive)
 	case s.Format == "zip":
 		var archive string
 		check(t, json.Unmarshal(s.Archive, &archive))
@@ -57,11 +61,49 @@ func (x *exchangeState) importStep(ctx context.Context, c *amqhora.Container, s 
 		}
 		check(t, db.Close())
 	}
-	files, err := c.Import(ctx, path, archiveFormats[s.Format], amqhora.MustParseID(s.Into))
+	var opts []amqhora.ImportOption
+	if s.Sealed {
+		opts = append(opts, amqhora.ImportSealed())
+	}
+	files, err := c.Import(ctx, path, archiveFormats[s.Format], amqhora.MustParseID(s.Into), opts...)
 	if err == nil && (s.Files == nil || files != *s.Files) {
 		t.Fatalf("imported %d files, want %v", files, s.Files)
 	}
 	return err
+}
+
+// makeFolder makes the folder an import step describes: its entries in
+// order, each a folder, a file with content or a symbolic link.
+func (x *exchangeState) makeFolder(path string, archive json.RawMessage) {
+	t := x.t
+	var entries []struct {
+		Path    string  `json:"path"`
+		Folder  bool    `json:"folder"`
+		Content *string `json:"content"`
+		Link    *string `json:"link"`
+	}
+	check(t, json.Unmarshal(archive, &entries))
+	check(t, os.Mkdir(path, 0o755))
+	for _, e := range entries {
+		at := filepath.Join(path, filepath.FromSlash(e.Path))
+		switch {
+		case e.Folder:
+			check(t, os.Mkdir(at, 0o755))
+		case e.Link != nil:
+			check(t, os.Symlink(*e.Link, at))
+		default:
+			check(t, os.WriteFile(at, []byte(*e.Content), 0o644))
+		}
+	}
+}
+
+// sqlStep runs the step's statement on a connection of its own to the
+// container's file, as another program could.
+func (x *exchangeState) sqlStep(s step) {
+	db := must[*sql.DB](x.t)(sql.Open("sqlite", x.container))
+	defer db.Close()
+	_, err := db.Exec(s.SQL)
+	check(x.t, err)
 }
 
 // exportStep exports, compares the entries of the archive with the step's,

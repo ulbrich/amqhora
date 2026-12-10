@@ -272,7 +272,28 @@ struct FolderSource {
     items: Vec<ImportItem>,
     /// Where each file of `items` is and which file it was when it was
     /// listed; `None` for a folder.
-    paths: Vec<Option<(PathBuf, Option<FileKey>)>>,
+    paths: Vec<Option<ListedFile>>,
+    /// The folders listed, the root first; a file is opened through them.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    folders: Vec<ListedFolder>,
+}
+
+/// A file as it was listed.
+struct ListedFile {
+    path: PathBuf,
+    /// Its folder in [`FolderSource::folders`].
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+    folder: usize,
+    key: Option<FileKey>,
+}
+
+/// A folder as it was listed.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+struct ListedFolder {
+    path: PathBuf,
+    /// The folder it is in, in [`FolderSource::folders`]; `None` for the root.
+    parent: Option<usize>,
+    key: Option<FileKey>,
 }
 
 /// Which file a path leads to: device and inode on Unix.
@@ -303,10 +324,12 @@ impl FolderSource {
         // the root itself may be a link
         let base = fs::canonicalize(root)?;
         let (mut items, mut paths) = (Vec::new(), Vec::new());
-        // per folder on the way down: its path and the entries still to go,
-        // a stack of its own rather than recursion
-        let mut stack = vec![(Vec::new(), sorted_entries(&base)?)];
-        while let Some((prefix, entries)) = stack.last_mut() {
+        let mut folders = vec![ListedFolder { path: base.clone(), parent: None, key: file_key(&fs::metadata(&base)?) }];
+        // per folder on the way down: its path, its index in `folders` and
+        // the entries still to go, a stack of its own rather than recursion
+        let mut stack = vec![(Vec::new(), 0, sorted_entries(&base)?)];
+        while let Some((prefix, folder, entries)) = stack.last_mut() {
+            let folder = *folder;
             let Some(e) = entries.next() else {
                 stack.pop();
                 continue;
@@ -318,15 +341,16 @@ impl FolderSource {
                 items.push(ImportItem { path: path.clone(), size: None });
                 paths.push(None);
                 path.push(b'/');
-                stack.push((path, sorted_entries(&e.path())?));
-            } else if kind.is_file() {
                 // of the entry itself, not of what a link leads to
+                folders.push(ListedFolder { path: e.path(), parent: Some(folder), key: file_key(&e.metadata()?) });
+                stack.push((path, folders.len() - 1, sorted_entries(&e.path())?));
+            } else if kind.is_file() {
                 let m = e.metadata()?;
                 items.push(ImportItem { path, size: Some(m.len()) });
-                paths.push(Some((e.path(), file_key(&m))));
+                paths.push(Some(ListedFile { path: e.path(), folder, key: file_key(&m) }));
             } // links and special files are skipped
         }
-        Ok(FolderSource { items, paths })
+        Ok(FolderSource { items, paths, folders })
     }
 }
 
@@ -343,23 +367,102 @@ impl Source for FolderSource {
     }
 
     fn open(&self, k: usize) -> Result<Box<dyn Read + '_>> {
-        let (path, key) = self.paths[k].as_ref().ok_or_else(|| Error::Internal("a folder has no content".into()))?;
-        // the file listed, not a link or another file put there since
-        let changed = || damaged("a file was replaced since the folder was listed");
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-        let f = match options.open(path) {
-            #[cfg(unix)]
-            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => return Err(changed()),
-            r => r?,
+        let file = self.paths[k].as_ref().ok_or_else(|| Error::Internal("a folder has no content".into()))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.open_listed(file)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            open_last_part(file)
+        }
+    }
+}
+
+/// A file or folder replaced since the folder was listed.
+fn changed() -> Error {
+    damaged("a file or folder was replaced since the folder was listed")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl FolderSource {
+    /// Opens `file` from the root of the import, part by part: each folder
+    /// without following a link and checked to be the folder listed (device
+    /// and inode), then the file the same way. A link or another folder put
+    /// anywhere on the way since the listing is content that changed.
+    fn open_listed(&self, file: &ListedFile) -> Result<Box<dyn Read + '_>> {
+        use rustix::fs::{CWD, FileType, Mode, OFlags};
+        use rustix::io::Errno;
+        let open_error = |path: &Path, e: Errno| -> Error {
+            if e == Errno::LOOP || e == Errno::NOTDIR {
+                changed()
+            } else {
+                Error::Io(io::Error::new(io::Error::from(e).kind(), format!("{}: {e}", path.display())))
+            }
         };
-        if key.is_some() && file_key(&f.metadata()?) != *key {
+        let mut chain = Vec::new();
+        let mut at = Some(file.folder);
+        while let Some(i) = at {
+            chain.push(&self.folders[i]);
+            at = self.folders[i].parent;
+        }
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut fd: Option<std::os::fd::OwnedFd> = None;
+        for f in chain.iter().rev() {
+            let next = match &fd {
+                None => rustix::fs::openat(CWD, &f.path, dir_flags, Mode::empty()),
+                Some(fd) => rustix::fs::openat(fd, last_part(&f.path), dir_flags, Mode::empty()),
+            }
+            .map_err(|e| open_error(&f.path, e))?;
+            let st = rustix::fs::fstat(&next).map_err(io::Error::from)?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+                || f.key.is_some_and(|key| key != (st.st_dev as u64, st.st_ino as u64))
+            {
+                return Err(changed());
+            }
+            fd = Some(next);
+        }
+        let fd = fd.ok_or_else(|| Error::Internal("a file outside every folder".into()))?;
+        let f = rustix::fs::openat(
+            &fd,
+            last_part(&file.path),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| open_error(&file.path, e))?;
+        let f = fs::File::from(f);
+        let m = f.metadata()?;
+        if !m.is_file() || (file.key.is_some() && file_key(&m) != file.key) {
             return Err(changed());
         }
         Ok(Box::new(f))
     }
+}
+
+/// The last part of a listed path.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn last_part(path: &Path) -> &std::ffi::OsStr {
+    path.file_name().unwrap_or(path.as_os_str())
+}
+
+/// Opens `file` by its path, checking only its last part: elsewhere than on
+/// Linux and macOS.
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+fn open_last_part(file: &ListedFile) -> Result<Box<dyn Read + 'static>> {
+    let (path, key) = (&file.path, &file.key);
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let f = match options.open(path) {
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => return Err(changed()),
+        r => r?,
+    };
+    if key.is_some() && file_key(&f.metadata()?) != *key {
+        return Err(changed());
+    }
+    Ok(Box::new(f))
 }
 
 /// A ZIP file; content is checked against its size and CRC-32 while it is
@@ -637,5 +740,40 @@ mod tests {
         let mut content = String::new();
         source.open(2).unwrap().read_to_string(&mut content).unwrap();
         assert_eq!(content, "mine");
+    }
+
+    // A folder on the way to a listed file swapped after the listing, for a
+    // link (even one to the moved original, so that the file at the end is
+    // the same file) or for another folder, is not followed: the import fails
+    // as for content that changed.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn folder_import_refuses_a_folder_swapped_after_the_listing() {
+        for swap in ["link to the moved folder", "link elsewhere", "other folder"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("in");
+            let middle = root.join("a").join("b");
+            fs::create_dir_all(&middle).unwrap();
+            fs::write(middle.join("f"), "plain").unwrap();
+            let outside = dir.path().join("outside").join("b");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("f"), "secret").unwrap();
+            let source = FolderSource::open(&root).unwrap();
+            let k = source.items().iter().position(|i| i.path == b"a/b/f").unwrap();
+            drop(source.open(k).unwrap());
+            let a = root.join("a");
+            let moved = dir.path().join("moved");
+            fs::rename(&a, &moved).unwrap();
+            match swap {
+                "link to the moved folder" => std::os::unix::fs::symlink(&moved, &a).unwrap(),
+                "link elsewhere" => std::os::unix::fs::symlink(dir.path().join("outside"), &a).unwrap(),
+                _ => fs::rename(dir.path().join("outside"), &a).unwrap(),
+            }
+            match source.open(k) {
+                Err(Error::DamagedArchive(_)) => {}
+                Err(e) => panic!("{swap}: {e}"),
+                Ok(_) => panic!("{swap}: opened"),
+            }
+        }
     }
 }

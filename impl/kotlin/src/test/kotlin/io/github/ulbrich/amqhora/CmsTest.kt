@@ -10,6 +10,8 @@ import java.security.spec.PKCS8EncodedKeySpec
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -106,6 +108,8 @@ class CmsTest {
             val inter = cert("intermediate")
             val pair = listOf(leaf, inter)
             val refused = IllegalStateException("the card was removed")
+            // an I/O error of the signer is passed on unchanged too, not as a StorageException
+            val unplugged = IOException("the card reader was unplugged")
             val nine =
                 listOf(leaf, inter) +
                     listOf("root", "tsa", "tsa-root", "long-1", "long-2", "long-3", "long-4").map { cert(it) }
@@ -113,12 +117,15 @@ class CmsTest {
             val cases =
                 mapOf(
                     "signer fails" to FailingSigner(pair, CmsAlgorithm.ECDSA_SHA256, error = refused),
+                    "signer fails with I/O" to FailingSigner(pair, CmsAlgorithm.ECDSA_SHA256, error = unplugged),
                     "wrong signature" to
                         FailingSigner(pair, CmsAlgorithm.ECDSA_SHA256, unhex("3006020101020101")),
                     "no certificates" to FailingSigner(emptyList(), CmsAlgorithm.ECDSA_SHA256),
                     "RSA algorithm for EC" to FailingSigner(pair, CmsAlgorithm.RSA_PSS_SHA256),
                     "9 certificates" to FailingSigner(nine, CmsAlgorithm.ECDSA_SHA256),
                     "a certificate twice" to FailingSigner(listOf(leaf, inter, inter), CmsAlgorithm.ECDSA_SHA256),
+                    "a certificate outside the profile" to
+                        FailingSigner(listOf(leaf, inter, cert("other-p521")), CmsAlgorithm.ECDSA_SHA256),
                 )
             for ((name, s) in cases) {
                 for (sign in listOf({ c.signVersionCms(file, version, s) }, { c.signContainerCms(s) })) {
@@ -129,10 +136,10 @@ class CmsTest {
                         } catch (e: Exception) {
                             e
                         }
-                    if (name ==
-                        "signer fails"
-                    ) {
+                    if (name == "signer fails") {
                         assertSame(refused, e, name)
+                    } else if (name == "signer fails with I/O") {
+                        assertSame(unplugged, e, name)
                     } else {
                         assertTrue(e is InvalidArgumentException, "$name: $e")
                     }
@@ -293,9 +300,9 @@ class CmsTest {
                     c.signVersionCms(file, version, signer("signer-p256"), "", options)
                 }
             assertSame(down, e)
-            // an I/O error is a StorageException, as everywhere in this library
+            // an I/O error of the caller's timestamper is passed on unchanged too
             val io = IOException("no network")
-            val e2 = assertFailsWith<StorageException> {
+            val e2 = assertFailsWith<IOException> {
                 c.signVersionCms(
                     file,
                     version,
@@ -309,7 +316,7 @@ class CmsTest {
                     }),
                 )
             }
-            assertSame(io, e2.cause)
+            assertSame(io, e2)
             assertEquals(32, asked?.size)
             assertEquals(before, c.dump(), "a failed timestamp changed the container")
             // a token that is not one: INVALID_TIMESTAMP, and nothing changes
@@ -348,5 +355,169 @@ class CmsTest {
             assertNull(gen(bad), bad)
         }
         assertNull(utc("260101000060Z"))
+    }
+
+    /** The elements of a certificate's tbsCertificate, its signatureAlgorithm and its signatureValue. */
+    private fun split(cert: ByteArray): Triple<MutableList<ByteArray>, ByteArray, ByteArray> {
+        val c = Der(cert).read(0x30)!!
+        val tbs = c.read(0x30)!!
+        val parts = ArrayList<ByteArray>()
+        while (!tbs.isEmpty) parts.add(tbs.readAnyElement()!!.bytes())
+        return Triple(parts, c.readAnyElement()!!.bytes(), c.readAnyElement()!!.bytes())
+    }
+
+    /** [cert] with its tbsCertificate edited; the signature is not made again. */
+    private fun edited(cert: ByteArray, edit: (MutableList<ByteArray>) -> Unit): ByteArray {
+        val (parts, alg, sig) = split(cert)
+        edit(parts)
+        return derSeq(derSeq(*parts.toTypedArray()), alg, sig)
+    }
+
+    private fun utc(s: String) = derTlv(0x17, s.toByteArray())
+
+    private fun gen(s: String) = derTlv(0x18, s.toByteArray())
+
+    private fun ext(oid: Oid, value: ByteArray, critical: Boolean = false): ByteArray =
+        derSeq(oid.der(), if (critical) byteArrayOf(1, 1, -1) else ByteArray(0), derOctets(value))
+
+    private fun withExtensions(vararg e: ByteArray): (MutableList<ByteArray>) -> Unit = {
+        it[7] =
+            derTlv(0xa3, derSeq(*e))
+    }
+
+    // The certificate profile (README 2.10): what does not decode, and what decodes but is outside the profile.
+    @Test
+    fun certificateProfile() {
+        val root = fixture("certs/root.der")
+        val p = parseCertificate(root)
+        assertNotNull(p)
+        assertTrue(p.inProfile)
+        assertEquals(1577836800000L, p.notBefore)
+        assertEquals(2208988800000L, p.notAfter)
+        val bc = Oid(2, 5, 29, 19)
+        val hugeArc = byteArrayOf(0x2a) + ByteArray(9) { -1 } + byteArrayOf(0x7f)
+        val doesNotDecode =
+            mapOf(
+                "trailing byte" to root + byteArrayOf(0),
+                "trailing in the version" to edited(root) { it[0] = derTlv(0xa0, derInt(2), derInt(2)) },
+                "UTCTime without seconds" to edited(root) { it[4] = derSeq(utc("2001010000Z"), utc("400101000000Z")) },
+                "UTCTime with an offset" to
+                    edited(root) { it[4] = derSeq(utc("200101000000+0100"), utc("400101000000Z")) },
+                "GeneralizedTime with a fraction" to
+                    edited(root) { it[4] = derSeq(gen("20200101000000.5Z"), utc("400101000000Z")) },
+                "GeneralizedTime with an offset" to
+                    edited(root) { it[4] = derSeq(gen("20200101000000+0100"), utc("400101000000Z")) },
+                "30 February" to edited(root) { it[4] = derSeq(utc("200230000000Z"), utc("400101000000Z")) },
+                "29 February 2100" to edited(root) { it[4] = derSeq(gen("21000229000000Z"), utc("400101000000Z")) },
+                "hour 24" to edited(root) { it[4] = derSeq(utc("200101240000Z"), utc("400101000000Z")) },
+                "second 60" to edited(root) { it[4] = derSeq(utc("200101000060Z"), utc("400101000000Z")) },
+                "a third time" to
+                    edited(root) { it[4] = derSeq(utc("200101000000Z"), utc("400101000000Z"), utc("400101000000Z")) },
+                "no extension" to edited(root) { it[7] = derTlv(0xa3, derSeq()) },
+                "an OID with 0x80" to
+                    edited(
+                        root,
+                        withExtensions(derSeq(derTlv(6, byteArrayOf(0x80.toByte(), 1)), derOctets(ByteArray(0)))),
+                    ),
+                "an OID cut" to
+                    edited(
+                        root,
+                        withExtensions(derSeq(derTlv(6, byteArrayOf(0x55, 0x81.toByte())), derOctets(ByteArray(0)))),
+                    ),
+                "two parameters" to
+                    edited(root) { it[2] = derSeq(Oid(1, 2, 840, 10045, 4, 3, 2).der(), DER_NULL, DER_NULL) },
+                "something after the extensions" to edited(root) { it.add(derInt(1)) },
+                "a constructed issuerUniqueID" to edited(root) { it.add(7, derTlv(0xa1, derInt(1))) },
+            )
+        for ((name, der) in doesNotDecode) assertNull(parseCertificate(der), name)
+        val outside =
+            mapOf(
+                "explicit version 0 (v1)" to edited(root) { it[0] = derTlv(0xa0, derInt(0)) },
+                "no version (v1)" to edited(root) { it.removeAt(0) },
+                "version 3 (v4)" to edited(root) { it[0] = derTlv(0xa0, derInt(3)) },
+                "serial 0" to edited(root) { it[1] = derInt(0) },
+                "serial of 21 octets" to edited(root) { it[1] = derTlv(2, ByteArray(21) { 1 }) },
+                "issuerUniqueID" to edited(root) { it.add(7, derTlv(0x81, byteArrayOf(0))) },
+                "subjectUniqueID" to edited(root) { it.add(7, derTlv(0x82, byteArrayOf(0))) },
+                "an extension twice" to
+                    edited(
+                        root,
+                        withExtensions(ext(bc, derSeq(byteArrayOf(1, 1, -1))), ext(bc, derSeq(byteArrayOf(1, 1, -1)))),
+                    ),
+                "negative path length" to
+                    edited(root, withExtensions(ext(bc, derSeq(byteArrayOf(1, 1, -1), derInt(-1))))),
+                "path length 2^31" to edited(root, withExtensions(ext(bc, derSeq(derInt(1L shl 31))))),
+                "basic constraints with something after" to
+                    edited(root, withExtensions(ext(bc, derSeq(byteArrayOf(1, 1, -1)) + byteArrayOf(5, 0)))),
+                "key usage not a BIT STRING" to
+                    edited(root, withExtensions(ext(Oid(2, 5, 29, 15), derOctets(byteArrayOf(1))))),
+                "empty extended key usage" to edited(root, withExtensions(ext(Oid(2, 5, 29, 37), derSeq()))),
+                "another signatureAlgorithm" to
+                    edited(root) { it[2] = derSeq(Oid(1, 2, 840, 10045, 4, 3, 3).der()) },
+                "ECDSA with parameters" to
+                    edited(root) { it[2] = derSeq(Oid(1, 2, 840, 10045, 4, 3, 2).der(), DER_NULL) },
+                "SHA-1" to edited(root) { it[2] = derSeq(Oid(1, 2, 840, 10045, 4, 1).der()) },
+                "a P-521 key" to fixture("certs/other-p521.der"),
+                "an Ed25519 key" to fixture("certs/other-ed25519.der"),
+                "an RSA-1024 key" to fixture("certs/other-rsa-1024.der"),
+                "version 1 (v2)" to edited(root) { it[0] = derTlv(0xa0, derInt(1)) },
+            )
+        for ((name, der) in outside) {
+            val c = parseCertificate(der)
+            assertNotNull(c, name)
+            assertFalse(c.inProfile, name)
+        }
+        for (name in listOf("other-p521", "other-ed25519", "other-rsa-1024")) {
+            assertNull(parseCertificate(fixture("certs/$name.der"))!!.publicKey, name)
+        }
+        val inside =
+            mapOf(
+                "an unknown extension that is not DER" to
+                    edited(root, withExtensions(ext(Oid(1, 2, 3), byteArrayOf(0x30, 0x80.toByte())))),
+                "a SAN that is not DER" to edited(root, withExtensions(ext(Oid(2, 5, 29, 17), byteArrayOf(0x30)))),
+                "an empty key usage" to edited(root, withExtensions(ext(Oid(2, 5, 29, 15), byteArrayOf(3, 1, 0)))),
+                "an OID with an arc of 70 bits" to
+                    edited(root, withExtensions(derSeq(derTlv(6, hugeArc), derOctets(ByteArray(0))))),
+                "serial of 20 octets" to edited(root) { it[1] = derTlv(2, ByteArray(20) { 1 }) },
+                "leap days" to edited(root) { it[4] = derSeq(utc("520229000000Z"), gen("20000229235959Z")) },
+            )
+        for ((name, der) in inside) {
+            val c = parseCertificate(der)
+            assertNotNull(c, name)
+            assertTrue(c.inProfile, name)
+        }
+        val leap = parseCertificate(edited(root) { it[4] = derSeq(utc("491231235959Z"), gen("20000229235959Z")) })!!
+        assertEquals(2524607999000L, leap.notBefore, "49 is 2049")
+        assertEquals(951868799000L, leap.notAfter)
+        assertEquals(
+            -631152000000L,
+            parseCertificate(
+                edited(root) {
+                    it[4] =
+                        derSeq(utc("500101000000Z"), utc("500101000000Z"))
+                },
+            )!!.notBefore,
+        )
+    }
+
+    // The caller's anchors need only decode: of an anchor only subject and key count, and one whose key is outside the
+    // profile issues nothing.
+    @Test
+    fun anchorsOutsideTheProfile() {
+        cmsContainer().use { c ->
+            val sid = c.storeCms(file, version, fixture("signatures/p256.der"), "")
+            val root = fixture("certs/root.der")
+            val negative = certificate(hex(edited(root) { it[1] = derInt(-1) }))
+            assertFalse(parseCertificate(negative.encoded)!!.inProfile)
+            assertEquals(SignatureStatus.VALID, c.verifyWith(sid, VerifyOptions(listOf(negative), fixtureTime)).status)
+            val p521Key = split(fixture("certs/other-p521.der")).first[6]
+            val weak = certificate(hex(edited(root) { it[6] = p521Key }))
+            assertNull(parseCertificate(weak.encoded)!!.publicKey)
+            assertEquals(SignatureStatus.UNTRUSTED, c.verifyWith(sid, VerifyOptions(listOf(weak), fixtureTime)).status)
+            assertEquals(
+                SignatureStatus.VALID,
+                c.verifyWith(sid, VerifyOptions(listOf(weak, cert("root")), fixtureTime)).status,
+            )
+        }
     }
 }

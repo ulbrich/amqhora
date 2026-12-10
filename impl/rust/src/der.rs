@@ -223,21 +223,6 @@ impl BitString<'_> {
     pub(crate) fn at(&self, i: usize) -> bool {
         i < self.bit_length && self.bytes[i / 8] & (0x80 >> (i % 8)) != 0
     }
-
-    /// The bits shifted right so that the padding is at the start, as Go's
-    /// `BitString.RightAlign`.
-    pub(crate) fn right_align(&self) -> Vec<u8> {
-        let shift = (8 - self.bit_length % 8) % 8;
-        if shift == 0 || self.bytes.is_empty() {
-            return self.bytes.to_vec();
-        }
-        let mut out = vec![0u8; self.bytes.len()];
-        out[0] = self.bytes[0] >> shift;
-        for i in 1..self.bytes.len() {
-            out[i] = (self.bytes[i - 1] << (8 - shift)) | (self.bytes[i] >> shift);
-        }
-        out
-    }
 }
 
 /// An OID's content as Go reads it: not empty, each arc minimal, at most

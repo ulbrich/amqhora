@@ -72,8 +72,8 @@ class SignaturesTest {
         val (c, _) = testContainer()
         c.use {
             val before = c.dump()
-            val e = assertFailsWith<StorageException> { c.signContainer(Unplugged) }
-            assertEquals("unplugged", e.cause?.message)
+            val e = assertFailsWith<IOException> { c.signContainer(Unplugged) }
+            assertEquals("unplugged", e.message)
             assertEquals(before, c.dump())
         }
     }

@@ -395,17 +395,18 @@ final class AmqhoraContainer {
   /// [includeDeleted]. Throws `NOT_FOUND` for an unknown [parent].
   List<AmqhoraNode> children(NodeId parent, {bool includeDeleted = false}) => _transaction(write: false, () {
     _existing(parent);
+    // each name encoded once, not in every comparison
     final found = [
       for (final row in _exact('$_nodeSelect WHERE parent_id = ? ${includeDeleted ? '' : 'AND deleted_at IS NULL'}', [
         parent.bytes,
       ]))
         _nodeFromRow(row),
-    ];
+    ].map((n) => (key: utf8.encode(n.name), node: n)).toList();
     found.sort((a, b) {
-      final byName = _compareBytes(utf8.encode(a.name), utf8.encode(b.name));
-      return byName != 0 ? byName : a.id.compareTo(b.id);
+      final byName = _compareBytes(a.key, b.key);
+      return byName != 0 ? byName : a.node.id.compareTo(b.node.id);
     });
-    return found;
+    return [for (final f in found) f.node];
   });
 
   /// Whether a node is in the trash: soft-deleted itself, or inside a

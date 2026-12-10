@@ -140,12 +140,17 @@ first); the rest of the row is the same in copies made by operations. -/
 def pickKey (x y : KeyWrap) : KeyWrap := if cmpOptStr x.label y.label == .lt then y else x
 
 /-- Of two rows of one signature: the one whose payload matches its merged
-version (`fits`), if only one does; then the larger by payload, public
-key, signer (none first) and time. (The signature bytes, which come between
-payload and public key in the implementations, are not modelled.) -/
+version (`fits`), if only one does; then the one with more archive
+timestamps (a CMS signature augmented in one copy, README 2.10); then the
+larger by payload, signature bytes (a CMS signature's DER; those of Ed25519
+are not modelled: equal keys and payloads give equal signatures), public
+key, signer (none first) and time. -/
 def pickSignature (fits : Signature → Bool) (x y : Signature) : Signature :=
   if fits x != fits y then (if fits x then x else y) else
-  let o := (cmpStr x.payload y.payload).then <| (cmpStr x.publicKey y.publicKey).then <|
+  let archives (g : Signature) : Nat := (g.cms.map (·.archives.length)).getD 0
+  let der (g : Signature) : String := (g.cms.map (·.der)).getD ""
+  let o := (compare (archives x) (archives y)).then <| (cmpStr x.payload y.payload).then <|
+    (cmpStr (der x) (der y)).then <| (cmpStr x.publicKey y.publicKey).then <|
     (cmpOptStr x.signer y.signer).then (compare x.createdAt y.createdAt)
   if o == .lt then y else x
 

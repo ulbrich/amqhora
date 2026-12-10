@@ -119,6 +119,11 @@ type step struct {
 	KeyID        string          `json:"key_id"`
 	Now          *int64          `json:"now"`
 	Expect       string          `json:"expect"`
+	// read_range: the range and the bytes it gives; write: the content in pieces
+	Start  *int64   `json:"start"`
+	End    *int64   `json:"end"`
+	Bytes  string   `json:"bytes"`
+	Pieces []string `json:"pieces"`
 	// exchange (conformance_exchange_test.go)
 	Format  string          `json:"format"`
 	Archive json.RawMessage `json:"archive"`
@@ -126,6 +131,7 @@ type step struct {
 	From    string          `json:"from"`
 	Files   *int            `json:"files"`
 	Entries json.RawMessage `json:"entries"`
+	SQL     string          `json:"sql"` // a statement another program runs on the container's file
 }
 
 type testCase struct {
@@ -222,14 +228,22 @@ func runCase(t *testing.T, tc testCase, rawPath string) {
 	clock := &scriptedClock{ms: tc.CreatedAt}
 	ids := &scriptedIDs{queue: []amqhora.ID{amqhora.MustParseID("ffffffffffffffffffffffffffffffff")}}
 	random := &scriptedRandom{}
-	c, err := amqhora.Create(ctx, amqhora.Memory, amqhora.WithClock(clock), amqhora.WithIDSource(ids),
+	// a case with an sql step keeps its container in a file, which the
+	// statement changes on a connection of its own
+	path := amqhora.Memory
+	for _, s := range tc.Steps {
+		if s.Op == "sql" {
+			path = filepath.Join(t.TempDir(), "case.amqhora")
+		}
+	}
+	c, err := amqhora.Create(ctx, path, amqhora.WithClock(clock), amqhora.WithIDSource(ids),
 		amqhora.WithChunkSize(tc.ChunkSize), amqhora.WithRandom(random), amqhora.WithArgon2(8, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
 
-	x := &exchangeState{t: t, dir: t.TempDir()}
+	x := &exchangeState{t: t, dir: t.TempDir(), container: path}
 	for i, s := range tc.Steps {
 		if s.Now != nil {
 			clock.ms = *s.Now
@@ -370,7 +384,13 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 		if s.Sealed {
 			opts = append(opts, amqhora.Sealed())
 		}
-		_, err = c.Write(ctx, id(s.ID), []byte(s.Content), s.MediaType, opts...)
+		if s.Pieces != nil {
+			_, err = c.WriteFrom(ctx, id(s.ID), &piecesReader{pieces: s.Pieces}, s.MediaType, opts...)
+		} else {
+			_, err = c.Write(ctx, id(s.ID), []byte(s.Content), s.MediaType, opts...)
+		}
+	case "read_range":
+		return readRange(ctx, c, s)
 	case "create_file_with_content":
 		ids.queue = append(ids.queue, id(s.ID), id(s.NewVersionID))
 		var opts []amqhora.FileOption
@@ -475,6 +495,8 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 		err = x.importStep(ctx, c, s)
 	case "export":
 		err = x.exportStep(ctx, c, s)
+	case "sql":
+		x.sqlStep(s)
 	case "rekey":
 		ids.queue = append(ids.queue, id(s.ID))
 		keyID := id(s.KeyID)
@@ -497,9 +519,65 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 		return "DAMAGED_ARCHIVE"
 	case errors.Is(err, amqhora.ErrUnportableName):
 		return "UNPORTABLE_NAME"
+	case errors.Is(err, amqhora.ErrTooLargeForZIP):
+		return "TOO_LARGE_FOR_ZIP"
 	default:
 		return "unexpected error: " + err.Error()
 	}
+}
+
+// piecesReader returns one piece per Read (if it fits), so that a streaming
+// write gets the content in the pieces the step gives.
+type piecesReader struct {
+	pieces []string
+	rest   []byte
+}
+
+func (r *piecesReader) Read(p []byte) (int, error) {
+	for len(r.rest) == 0 {
+		if len(r.pieces) == 0 {
+			return 0, io.EOF
+		}
+		r.rest, r.pieces = []byte(r.pieces[0]), r.pieces[1:]
+		if len(r.rest) == 0 {
+			return 0, nil // an empty piece: an empty read
+		}
+	}
+	n := copy(p, r.rest)
+	r.rest = r.rest[n:]
+	return n, nil
+}
+
+// readRange runs a read_range step: "ok" if it gives the expected bytes,
+// INVALID_RANGE for the plain error of a range outside the content.
+func readRange(ctx context.Context, c *amqhora.Container, s step) string {
+	file := amqhora.MustParseID(s.ID)
+	var opts []amqhora.ReadOption
+	if s.VersionID != "" {
+		opts = append(opts, amqhora.OfVersion(amqhora.MustParseID(s.VersionID)))
+	}
+	if s.End != nil {
+		opts = append(opts, amqhora.ByteRange(*s.Start, *s.End))
+	} else {
+		opts = append(opts, amqhora.StartAt(*s.Start))
+	}
+	r, err := c.OpenReader(ctx, file, opts...)
+	var e *amqhora.Error
+	switch {
+	case errors.As(err, &e):
+		return string(e.Code)
+	case err != nil:
+		return "INVALID_RANGE"
+	}
+	defer r.Close()
+	got, err := io.ReadAll(r)
+	if err != nil {
+		return "unexpected error: " + err.Error()
+	}
+	if hex.EncodeToString(got) != s.Bytes {
+		return fmt.Sprintf("read %x, not %s", got, s.Bytes)
+	}
+	return "ok"
 }
 
 // testKey is the step's Ed25519 key; its public key must be the one the

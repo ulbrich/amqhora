@@ -174,6 +174,23 @@ public class UnportableNameException(message: String) : AmqhoraException("amqhor
 public class TooLargeForZipException(message: String) :
     AmqhoraException("amqhora: the export is too large for a ZIP file without ZIP64: $message")
 
+/** An exception of the caller's code (a signer, a timestamper), carried past [translate] to be thrown unchanged. */
+internal class CallerException(override val cause: Exception) : RuntimeException(null, cause, false, false)
+
+/** Runs the caller's [body]; an exception it throws becomes a [CallerException], which [passCallerErrors] unwraps. */
+internal inline fun <T> callerCode(body: () -> T): T = try {
+    body()
+} catch (e: Exception) {
+    throw CallerException(e)
+}
+
+/** Runs [body]; an exception of the caller's code in it is thrown as it was, not translated. */
+internal inline fun <T> passCallerErrors(body: () -> T): T = try {
+    body()
+} catch (e: CallerException) {
+    throw e.cause
+}
+
 /** A broken rule of the format. */
 internal fun fail(code: Code, message: String): FormatException = FormatException(code, message)
 

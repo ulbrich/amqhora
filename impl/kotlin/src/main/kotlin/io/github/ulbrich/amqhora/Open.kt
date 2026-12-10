@@ -96,6 +96,15 @@ internal enum class OpenMode {
  * connection of this library needs (rule R10: bounded, no trusted schema); SQLite does not store them in the file.
  * The path is passed as a `file:` URI ([sqliteUri]).
  *
+ * sqlite-jdbc has no call for `SQLITE_DBCONFIG_DEFENSIVE`, and its native library exports no `sqlite3_*` symbol
+ * that FFM or JNI of our own could call. DEFENSIVE only disables statements: `PRAGMA writable_schema = ON`,
+ * `journal_mode = OFF` and `schema_version = N`, and writes to `sqlite_dbpage` and to shadow tables. This library
+ * runs only its own fixed SQL, which contains none of them, gives callers no access to the connection, and a file
+ * cannot run any of them either: a trigger or view cannot hold a `PRAGMA`, unknown triggers and views are refused
+ * (R9), and with `trusted_schema` off the schema can use only innocuous functions and virtual tables
+ * (sqlite-jdbc does not compile in `sqlite_dbpage` at all). What SQLite recommends for untrusted database files is set instead:
+ * `trusted_schema` off, `cell_size_check` on, no memory-mapped I/O, and `quick_check` before use.
+ *
  * sqlite-jdbc's generated keys are off: with them, every `INSERT` runs `SELECT last_insert_rowid()` and leaves its
  * result open until the statement runs again, and an open statement makes `VACUUM` fail.
  */
@@ -112,6 +121,10 @@ internal fun openSqlite(path: Path?, mode: OpenMode): SQLiteConnection {
         conn.setLimit(SQLiteLimits.SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)
         conn.setLimit(SQLiteLimits.SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES)
         conn.exec("PRAGMA trusted_schema = OFF")
+        // In place of SQLITE_DBCONFIG_DEFENSIVE, which sqlite-jdbc cannot set: the further settings SQLite recommends
+        // for untrusted database files (sqlite.org/security.html, 1.2).
+        conn.exec("PRAGMA cell_size_check = ON")
+        conn.exec("PRAGMA mmap_size = 0")
         if (mode == OpenMode.READ_ONLY) conn.exec("PRAGMA query_only = ON")
     } catch (e: Throwable) {
         runCatching { conn.close() }

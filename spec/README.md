@@ -23,6 +23,13 @@ library. License: CC0 1.0.
 | `Amqhora/ProofsTree.lean` | `TreeInv`: every operation keeps the folder tree valid (`op_treeInv`, `reachable_tree_wellFormed`) |
 | `Amqhora/ProofsContent.lean` | `sealNode` and `rekey` keep every version's plain content |
 | `Amqhora/ProofsVersions.lean` | `VersionInv`: every operation keeps IDs, versions' files and heads valid (`op_versionInv`, `reachable_versions_wellFormed`); the chunk size never changes |
+| `Amqhora/ProofsParents.lean` | `ShapeInv`: every operation keeps version parents in their own file, ranked below their children, and media types, comments and authors valid (`op_shapeInv`); `FlagsInv`: folders stay writable with `keep_copies = 0` (`op_flagsInv`); both for every container (`reachable_parents_wellFormed`) |
+| `Amqhora/ProofsBlobs.lean` | `BlobInv`: every operation keeps every version's blob and the chunks of every blob (`op_blobInv`, `reachable_blobs_wellFormed`) |
+| `Amqhora/ProofsDepth.lean` | `DepthInv`: no node deeper than 255 levels; `move` and `copy` shift a whole subtree by the same amount (`op_depthInv`, `reachable_depthValid`) |
+| `Amqhora/ProofsPreviews.lean` | `PreviewInv`: previews of existing nodes, one per node and size, valid sizes and media types (`op_previewInv`, `reachable_previewsValid`) |
+| `Amqhora/ProofsSignatures.lean` | `SigInv`: signature IDs, signers, public keys and signed versions (`op_sigInv`, `reachable_signatures`) |
+| `Amqhora/ProofsEncryption.lean` | `EncInv`: key records, nothing sealed or unlocked without a key, the root's name, sealed previews (`op_encInv`, `reachable_encryption`); `DataKeyInv`: a 32-byte data key once there is a key (`op_dataKeyInv`, `reachable_dataKey`) |
+| `Amqhora/ProofsVersionStrings.lean` | `VStrInv`: version strings unique per file; a new version's string is never used (`nextVersion_fresh`, with the pigeonhole behind its `getD`), `op_vstrInv`, `reachable_versionStrings_unique` |
 | `Vectors.lean` | Writes `conformance/*.json` and checks `wellFormed` after every generated step; checks `Hmac.lean` against RFC 4231 |
 | `ExchangeVectors.lean` | Writes `conformance/exchange.json` (called by `Vectors.lean`): ZIP files and SQLite Archives built byte by byte, with CRC-32, Adler-32 and hand-written deflate; imports run as `createFolder`, `createFile` and `write` |
 
@@ -110,18 +117,20 @@ hold them (`Vectors.mergeSelfCheck` checks the merge's answer instead):
 | No cycles (`acyclic`) | Proven for every container |
 | Names unique per folder among nodes not soft-deleted (`namesUnique`) | Proven for every container |
 | Names valid (`namesValid`) | Proven for every container |
-| No node deeper than 255 levels | Checked after every generated step |
+| No node deeper than 255 levels | Proven for every container (`reachable_depthValid`) |
 | Property and preview operations change neither nodes nor versions (`KeepsNodes`, a case of `outcome`) | Proven |
-| Previews belong to existing nodes, one per node and size; sizes and media types valid | Checked after every generated step |
+| Previews belong to existing nodes, one per node and size; sizes and media types valid | Proven for every container (`reachable_previewsValid`) |
 | Signing changes neither nodes nor versions; verifying changes nothing | Proven |
 | CMS: a path never has more than 6 certificates (`pathTo_length`); a SignedData over 64 KiB is `CORRUPT` whatever else holds (`cmsStatus_too_large`); Ed25519 never gives `CORRUPT` or `UNSUPPORTED_VERSION` (`verifyStatus_ed25519`) | Proven |
-| An Ed25519 signature has a public key, a CMS signature none | Checked after every generated step |
-| Signature IDs unique and unlike node and version IDs; a version's signature belongs to an existing version and matches its payload | Checked after every generated step |
+| Signature IDs unique and unlike node and version IDs; signers non-empty and within their limit; an Ed25519 signature has a public key, a CMS signature none (the type `PublicKey` holds 64 hex digits); a version's signature belongs to an existing version | Proven for every container (`reachable_signatures`) |
+| A version's signature matches the version's payload | Checked after every generated step. After `rekey` it rests on keyed MACs not colliding with other hashes |
 | Key operations change neither nodes nor versions (`KeepsNodes`) | Proven |
 | `copy` only adds nodes, with fresh IDs that were never hard-deleted, and only adds versions (`copy_ok`, outcome `adds`) | Proven |
 | `seal` keeps every node's ID and every version's description (`sealNode_ok`, outcome `maps`); `rekey` changes neither nodes nor versions' descriptions (`rekey_ok`) | Proven |
 | `seal` and `rekey` keep every version's plain content (`sealNode_keeps_plain`, `rekey_keeps_plain`) | Proven, assuming no hash collision: every version's blob exists before, blob hashes are unique after, and for `seal` no blob already carries the MAC of another blob's content |
-| Key IDs unique and unlike other IDs; passwords and labels valid; a data key of 32 bytes whenever there are keys; nothing sealed and never unlocked without a key; the root's name never sealed; a version is sealed exactly when its blob is; a file with sealed content has only sealed previews (`encryptionValid`) | Checked after every generated step |
+| Key IDs unique and unlike node, version and signature IDs; passwords and labels valid; nothing sealed and never unlocked without a key; the root's name never sealed; a file with sealed content has only sealed previews | Proven for every container (`reachable_encryption`) |
+| A data key of 32 bytes whenever there are keys (the type `DataKey` holds 32 bytes) | Proven for every container (`reachable_dataKey`) |
+| A version is sealed exactly when its blob is | Checked after every generated step. It rests on keyed MACs and content hashes never colliding |
 | `emptyTrash` removes only deletable nodes (`emptyTrash_ok`, so `reachable_non_deletable_survives` covers it) | Proven |
 | App property keys unique; keys and values within their limits | Checked after every generated step |
 
@@ -134,13 +143,16 @@ hold them (`Vectors.mergeSelfCheck` checks the merge's answer instead):
 | `create_file_with_content` is `create_file`, then `write`: it succeeds exactly when both do, fails with the first one's error (`createFileWithContent_ok_iff`, `_error_iff`, `_plain`), adds just the new file, whose head is the new version (`createFileWithContent_ok`, `_head`) | Proven |
 | Node and version IDs unique across both (`idsUnique`); no tombstoned version (`noTombstonedVersions`) | Proven for every container (`reachable_versions_wellFormed`) |
 | Versions belong to files | Proven for every container |
-| Parents are versions of the same file | Checked after every generated step |
-| Version strings unique per file, also against the strings of hard-deleted versions; digits and dots only, at most 255 bytes, and descending from their parent's | Checked after every generated step |
+| Parents are versions of the same file; a rank falls from each version to its parent, so parent chains have no cycles and pruning's walk (`survivingParent`) always reaches the nearest ancestor that stays (`survivingParent_spec`) | Proven for every container (`reachable_parents_wellFormed`) |
+| Version strings unique per file, also against the strings of hard-deleted versions | Proven for every container (`reachable_versionStrings_unique`) |
+| Version strings of digits and dots only, at most 255 bytes, an odd number of parts, and descending from their parent's | Checked after every generated step |
 | Heads point to a version of their own file that is not in the trash; files with versions have a head (`headsValid`) | Proven for every container |
-| Blobs unique; split into chunks of exactly `chunk_size` | Checked after every generated step |
-| A version's media type is valid and its blob exists | Checked after every generated step |
-| Comments and authors are non-empty and within their limits | Checked after every generated step |
-| Folders and the root are always writable and keep `keep_copies = 0` | Checked after every generated step |
+| Blobs split into chunks of exactly `chunk_size` | Proven for every container (`reachable_blobs_wellFormed`) |
+| Blob hashes unique | Checked after every generated step. After `seal` and `rekey` it rests on keyed MACs of different content being different, which no proof here can show |
+| A version's blob exists | Proven for every container (`reachable_blobs_wellFormed`) |
+| A version's media type is valid | Proven for every container (`reachable_parents_wellFormed`) |
+| Comments and authors are non-empty and within their limits | Proven for every container (`reachable_parents_wellFormed`) |
+| Folders and the root are always writable and keep `keep_copies = 0` | Proven for every container (`reachable_parents_wellFormed`) |
 | `chunk_size` is 1 byte to 64 MiB (`reachable_validChunkSize`) | Proven for every container |
 
 `merge` is not an operation of one container, so the theorems about

@@ -18,6 +18,8 @@ typedef _Renamex = int Function(Pointer<Utf8>, Pointer<Utf8>, int);
 // fixed arguments are passed alike
 typedef _OpenC = Int32 Function(Pointer<Utf8>, Int32);
 typedef _Open = int Function(Pointer<Utf8>, int);
+typedef _OpenAtC = Int32 Function(Int32, Pointer<Utf8>, Int32);
+typedef _OpenAt = int Function(int, Pointer<Utf8>, int);
 typedef _FstatC = Int32 Function(Int32, Pointer<Uint8>);
 typedef _Fstat = int Function(int, Pointer<Uint8>);
 typedef _FxstatC = Int32 Function(Int32, Int32, Pointer<Uint8>);
@@ -90,25 +92,48 @@ typedef FileKey = ({int device, int inode});
 /// size.
 typedef ListedFile = ({FileKey key, int size});
 
+/// A folder as listed: its path and key.
+typedef ListedFolder = ({String path, FileKey key});
+
 /// The calls and the layout of `struct stat` for this platform; `null`
 /// where they are not known (Windows, 32-bit systems).
 final class _Posix {
-  _Posix._(this.open, this.fstat, this.pread, this.close, this.flags, this.modeAt, this.sizeAt);
+  _Posix._(
+    this.open,
+    this.openat,
+    this.fstat,
+    this.pread,
+    this.close,
+    this.flags,
+    this.rootFlags,
+    this.dirFlags,
+    this.modeAt,
+    this.sizeAt,
+  );
 
   static final _Posix? instance = () {
     final abi = Abi.current();
-    // O_RDONLY | O_NOFOLLOW | O_NONBLOCK (a FIFO put there must not block) |
+    // files: O_RDONLY | O_NOFOLLOW | O_NONBLOCK (a FIFO put there must not
+    // block) | O_CLOEXEC; folders: O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
     // O_CLOEXEC; offsets of st_mode and st_size; st_dev at 0, st_ino at 8
-    final (int flags, int modeAt, int sizeAt, String fstat) = switch (abi) {
-      Abi.linuxX64 || Abi.androidX64 => (0x20000 | 0x800 | 0x80000, 24, 48, 'fstat'),
-      Abi.linuxArm64 || Abi.androidArm64 => (0x8000 | 0x800 | 0x80000, 16, 48, 'fstat'),
-      Abi.linuxRiscv64 => (0x20000 | 0x800 | 0x80000, 16, 48, 'fstat'),
-      Abi.macosArm64 || Abi.iosArm64 => (0x100 | 0x4 | 0x1000000, 4, 96, 'fstat'),
-      Abi.macosX64 || Abi.iosX64 => (0x100 | 0x4 | 0x1000000, 4, 96, r'fstat$INODE64'),
-      _ => (0, 0, 0, ''),
+    final (int flags, int dirFlags, int modeAt, int sizeAt, String fstat) = switch (abi) {
+      Abi.linuxX64 || Abi.androidX64 => (0x20000 | 0x800 | 0x80000, 0x10000 | 0x20000 | 0x80000, 24, 48, 'fstat'),
+      Abi.linuxArm64 || Abi.androidArm64 => (0x8000 | 0x800 | 0x80000, 0x4000 | 0x8000 | 0x80000, 16, 48, 'fstat'),
+      Abi.linuxRiscv64 => (0x20000 | 0x800 | 0x80000, 0x10000 | 0x20000 | 0x80000, 16, 48, 'fstat'),
+      Abi.macosArm64 || Abi.iosArm64 => (0x100 | 0x4 | 0x1000000, 0x100000 | 0x100 | 0x1000000, 4, 96, 'fstat'),
+      Abi.macosX64 || Abi.iosX64 => (0x100 | 0x4 | 0x1000000, 0x100000 | 0x100 | 0x1000000, 4, 96, r'fstat$INODE64'),
+      _ => (0, 0, 0, 0, ''),
     };
     if (fstat.isEmpty) return null;
+    // the root of an import is opened following a link: without O_NOFOLLOW
+    final noFollow = switch (abi) {
+      Abi.linuxArm64 || Abi.androidArm64 => 0x8000,
+      Abi.macosArm64 || Abi.iosArm64 || Abi.macosX64 || Abi.iosX64 => 0x100,
+      _ => 0x20000,
+    };
+    final rootFlags = dirFlags & ~noFollow;
     final open = _lookup((c) => c.lookupFunction<_OpenC, _Open>('open'));
+    final openat = _lookup((c) => c.lookupFunction<_OpenAtC, _OpenAt>('openat'));
     final pread = _lookup((c) => c.lookupFunction<_PreadC, _Pread>('pread'));
     final close = _lookup((c) => c.lookupFunction<_CloseC, _Close>('close'));
     var stat = _lookup((c) => c.lookupFunction<_FstatC, _Fstat>(fstat));
@@ -118,46 +143,121 @@ final class _Posix {
       final version = abi == Abi.linuxX64 ? 1 : 0;
       if (fxstat != null) stat = (fd, buffer) => fxstat(version, fd, buffer);
     }
-    if (open == null || pread == null || close == null || stat == null) return null;
-    return _Posix._(open, stat, pread, close, flags, modeAt, sizeAt);
+    if (open == null || openat == null || pread == null || close == null || stat == null) return null;
+    return _Posix._(open, openat, stat, pread, close, flags, rootFlags, dirFlags, modeAt, sizeAt);
   }();
 
   final _Open open;
+  final _OpenAt openat;
   final _Fstat fstat;
   final _Pread pread;
   final _Close close;
-  final int flags, modeAt, sizeAt;
 
-  /// Opens [path] without following a link and checks that it is a regular
-  /// file; runs [body] with the descriptor, key and size, then closes it.
-  T withFile<T>(String path, T Function(int fd, FileKey key, int size) body) {
-    return using((arena) {
-      final fd = open(path.toNativeUtf8(allocator: arena), flags);
-      if (fd < 0) {
-        // a link put where a file was listed (ELOOP) is a changed archive,
-        // like content that changes while it is imported
-        if (FileSystemEntity.typeSync(path, followLinks: false) == FileSystemEntityType.link) {
-          throw FormatException('A symbolic link replaced the file $path');
-        }
-        throw FileSystemException('Cannot open the file', path);
-      }
+  /// Opening files, the root of an import (a link to it is followed, as
+  /// the caller named it), and the folders inside it.
+  final int flags, rootFlags, dirFlags;
+  final int modeAt, sizeAt;
+
+  /// The type bits of `st_mode`, the key and the size of the open [fd].
+  (int, FileKey, int) _stat(int fd, String path, Arena arena) {
+    final stat = arena<Uint8>(256);
+    if (fstat(fd, stat) != 0) throw FileSystemException('Cannot read what the file is', path);
+    final bytes = ByteData.sublistView(stat.asTypedList(256));
+    final apple = _apple;
+    final mode = apple ? bytes.getUint16(modeAt, Endian.host) : bytes.getUint32(modeAt, Endian.host);
+    final key = (
+      device: apple ? bytes.getInt32(0, Endian.host) : bytes.getUint64(0, Endian.host),
+      inode: bytes.getUint64(8, Endian.host),
+    );
+    return (mode & 0xf000, key, bytes.getInt64(sizeAt, Endian.host));
+  }
+
+  /// Why [path] did not open: a link (ELOOP) or, for a folder, something
+  /// else (ENOTDIR) where it was listed is a changed archive, like content
+  /// that changes while it is imported; anything else is the platform's
+  /// error.
+  Never _openFailed(String path, {required bool folder}) {
+    final type = FileSystemEntity.typeSync(path, followLinks: false);
+    if (type == FileSystemEntityType.link) throw FormatException('A symbolic link replaced $path');
+    if (folder && type != FileSystemEntityType.notFound && type != FileSystemEntityType.directory) {
+      throw FormatException('Something else than a folder replaced $path');
+    }
+    throw FileSystemException(folder ? 'Cannot open the folder' : 'Cannot open the file', path);
+  }
+
+  /// Opens the folders [folders] one inside the other, from the first, which
+  /// is opened by its path (following a link), the others without following
+  /// a link; each is checked to be the folder listed; then [path] in the last. Gives the descriptor of the
+  /// folder [path] is in, or -100 (`AT_FDCWD`) without [folders].
+  int _openFolders(List<ListedFolder> folders, Arena arena) {
+    var fd = -100;
+    for (final (i, folder) in folders.indexed) {
+      final next = i == 0
+          ? open(folder.path.toNativeUtf8(allocator: arena), rootFlags)
+          : openat(fd, _baseName(folder.path).toNativeUtf8(allocator: arena), dirFlags);
+      if (fd >= 0) close(fd);
+      if (next < 0) _openFailed(folder.path, folder: true);
+      fd = next;
       try {
-        final stat = arena<Uint8>(256);
-        if (fstat(fd, stat) != 0) throw FileSystemException('Cannot read what the file is', path);
-        final bytes = ByteData.sublistView(stat.asTypedList(256));
-        final apple = _apple;
-        final mode = apple ? bytes.getUint16(modeAt, Endian.host) : bytes.getUint32(modeAt, Endian.host);
-        if (mode & 0xf000 != 0x8000) throw FormatException('Something else than a regular file replaced $path');
-        final key = (
-          device: apple ? bytes.getInt32(0, Endian.host) : bytes.getUint64(0, Endian.host),
-          inode: bytes.getUint64(8, Endian.host),
-        );
-        return body(fd, key, bytes.getInt64(sizeAt, Endian.host));
+        final (type, key, _) = _stat(fd, folder.path, arena);
+        if (type != 0x4000 || key != folder.key) {
+          throw FormatException('Another folder replaced ${folder.path} while it was imported');
+        }
+      } catch (_) {
+        close(fd);
+        rethrow;
+      }
+    }
+    return fd;
+  }
+
+  /// Opens [path] without following a link, by way of [folders] (see
+  /// [_openFolders]), and checks that it is a regular file; runs [body] with
+  /// the descriptor, key and size, then closes it.
+  T withFile<T>(String path, T Function(int fd, FileKey key, int size) body, {List<ListedFolder> folders = const []}) {
+    return using((arena) {
+      final dir = _openFolders(folders, arena);
+      final int fd;
+      try {
+        fd = dir == -100
+            ? open(path.toNativeUtf8(allocator: arena), flags)
+            : openat(dir, _baseName(path).toNativeUtf8(allocator: arena), flags);
+      } finally {
+        if (dir >= 0) close(dir);
+      }
+      if (fd < 0) _openFailed(path, folder: false);
+      try {
+        final (type, key, size) = _stat(fd, path, arena);
+        if (type != 0x8000) throw FormatException('Something else than a regular file replaced $path');
+        return body(fd, key, size);
       } finally {
         close(fd);
       }
     });
   }
+}
+
+/// The last part of [path].
+String _baseName(String path) => path.substring(path.lastIndexOf(Platform.pathSeparator) + 1);
+
+/// Opens the folder at [path] and gives its key; `null` where this is not
+/// supported. A [root] (of an import) may be a symbolic link to a folder;
+/// for any other folder, a link or anything but a folder there is a
+/// [FormatException].
+FileKey? listFolder(String path, {bool root = false}) {
+  final posix = _Posix.instance;
+  if (posix == null) return null;
+  return using((arena) {
+    final dir = posix.open(path.toNativeUtf8(allocator: arena), root ? posix.rootFlags : posix.dirFlags);
+    if (dir < 0) posix._openFailed(path, folder: true);
+    try {
+      final (type, key, _) = posix._stat(dir, path, arena);
+      if (type != 0x4000) throw FormatException('Something else than a folder replaced $path');
+      return key;
+    } finally {
+      posix.close(dir);
+    }
+  });
 }
 
 /// Opens [path] without following a symbolic link and gives its key and
@@ -170,9 +270,18 @@ ListedFile? listFile(String path) => _Posix.instance?.withFile(path, (_, key, si
 /// is open only while a piece is read, so stopping early leaves nothing
 /// open; each time it is opened without following a symbolic link, and it
 /// must be the file [key] identifies (a [FormatException] otherwise, as for
-/// content that changes while it is imported).
+/// content that changes while it is imported). With [folders], the folders
+/// from the root of the import to the one [path] is in, as listed, it is
+/// opened from the first of them down, each folder on the way without
+/// following a link and checked to be the folder listed, so that no folder
+/// swapped for a link or another folder since is followed.
 /// Without [key] (where [listFile] gives `null`) it reads with `dart:io`.
-Iterable<Uint8List> readListedFile(String path, FileKey? key, int pieceSize) sync* {
+Iterable<Uint8List> readListedFile(
+  String path,
+  FileKey? key,
+  int pieceSize, {
+  List<ListedFolder> folders = const [],
+}) sync* {
   final posix = _Posix.instance;
   for (var at = 0; ;) {
     final Uint8List piece;
@@ -185,7 +294,7 @@ Iterable<Uint8List> readListedFile(String path, FileKey? key, int pieceSize) syn
         file.closeSync();
       }
     } else {
-      piece = posix.withFile(path, (fd, found, _) {
+      piece = posix.withFile(path, folders: folders, (fd, found, _) {
         if (found != key) throw FormatException('Another file replaced $path while it was imported');
         return using((arena) {
           final buffer = arena<Uint8>(pieceSize);

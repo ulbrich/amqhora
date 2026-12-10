@@ -17,16 +17,14 @@ import java.security.spec.PSSParameterSpec
 import java.security.Signature as JcaSignature
 
 // CMS signatures (README 2.10): a detached SignedData built around a signature an external signer makes, and verified
-// against trust anchors and a time the caller gives. The reference is Go's impl/go/cms.go; decoding, the profile, the
-// path rules and the bytes written follow it rule for rule (spec/Amqhora/Signatures.lean, State.cmsStatus, holds the
-// order of the checks).
+// against trust anchors and a time the caller gives. Decoding, the profile, the certificate profile (X509.kt), the path
+// rules and the bytes written follow README 2.10 rule for rule (spec/Amqhora/Signatures.lean, State.cmsStatus, holds
+// the order of the checks).
 
 /** Limits of a CMS signature (README 2.10 and R13). */
 internal const val MAX_CMS_BYTES = 65536
 internal const val MAX_CMS_CERTS = 8
 internal const val MAX_CHAIN_CERTS = 6
-private const val MIN_RSA_BITS = 2048
-private const val MAX_RSA_BITS = 8192
 
 /** A hash of the CMS profile: the digest algorithm of a signature, and of a timestamp's message imprint. */
 public enum class CmsHash(
@@ -95,8 +93,9 @@ public interface CmsSigner {
     /**
      * The signature over [signedAttributes], the DER of the signed attributes (a `SET OF`), as the algorithm defines
      * it: the signer hashes them. ECDSA signatures are DER (`Ecdsa-Sig-Value`). It runs outside any transaction of the
-     * file (the checks of signing run before it and again after it); the container waits for it. An exception it
-     * throws is passed on, and nothing changes.
+     * file (the checks of signing run before it and again after it); the container waits for it. Any exception it
+     * throws, an [java.io.IOException] included, is passed on unchanged (not as a [StorageException]), and nothing
+     * changes.
      */
     public fun signCms(signedAttributes: ByteArray): ByteArray
 }
@@ -104,8 +103,9 @@ public interface CmsSigner {
 /** Asks a timestamp authority (TSA) for an RFC 3161 timestamp token: the network is the app's. */
 public fun interface CmsTimestamper {
     /**
-     * A timestamp token over [imprint], the hash of the signature value with [hash]. An exception it throws fails the
-     * signing, and nothing changes.
+     * A timestamp token over [imprint], the hash of the signature value with [hash]. Any exception it throws, an
+     * [java.io.IOException] included, fails the signing and is passed on unchanged (not as a [StorageException]); nothing
+     * changes.
      */
     public fun timestamp(imprint: ByteArray, hash: CmsHash): ByteArray
 }
@@ -234,7 +234,6 @@ private val OID_SIGNING_TIME = Oid(1, 2, 840, 113549, 1, 9, 5)
 private val OID_SIGNING_CERT_V2 = Oid(1, 2, 840, 113549, 1, 9, 16, 2, 47)
 private val OID_TIME_STAMP_TOKEN = Oid(1, 2, 840, 113549, 1, 9, 16, 2, 14)
 private val OID_TST_INFO = Oid(1, 2, 840, 113549, 1, 9, 16, 1, 4)
-private val OID_KEY_USAGE = Oid(2, 5, 29, 15)
 
 private val ECDSA_OIDS =
     mapOf(
@@ -250,8 +249,7 @@ private val RSA_OIDS =
     )
 
 /** The extensions a certificate may mark critical: key usage, SAN, basic constraints, policies, extended key usage. */
-private val KNOWN_CRITICAL =
-    listOf(Oid(2, 5, 29, 15), Oid(2, 5, 29, 17), Oid(2, 5, 29, 19), Oid(2, 5, 29, 32), Oid(2, 5, 29, 37))
+private val KNOWN_CRITICAL = listOf(EXT_KEY_USAGE, EXT_SAN, EXT_BASIC_CONSTRAINTS, EXT_POLICIES, EXT_EXT_KEY_USAGE)
 
 private fun hashOf(oid: Oid, table: Map<CmsHash, Oid>): CmsHash? = table.entries.firstOrNull { it.value == oid }?.key
 
@@ -260,9 +258,18 @@ private fun hashOf(oid: Oid, table: Map<CmsHash, Oid>): CmsHash? = table.entries
 
 private fun attribute(oid: Oid, vararg values: ByteArray): ByteArray = derSeq(oid.der(), derSetOf(*values))
 
-/** A certificate as the caller gives it, parsed as Go would; [InvalidArgumentException] if Go could not parse it. */
-private fun strictCertificate(c: X509Certificate, what: String): Cert =
-    parseCertificate(c.encoded) ?: throw InvalidArgumentException("$what is not a certificate this library accepts")
+/**
+ * A certificate as the caller gives it, read by the certificate profile: [InvalidArgumentException] if it does not
+ * decode, or, with [inProfile], if it is outside the profile.
+ */
+private fun strictCertificate(c: X509Certificate, what: String, inProfile: Boolean): Cert {
+    val cert =
+        parseCertificate(c.encoded) ?: throw InvalidArgumentException("$what is not a certificate this library accepts")
+    if (inProfile && !cert.inProfile) {
+        throw InvalidArgumentException("$what is outside the certificate profile this library supports")
+    }
+    return cert
+}
 
 /** A signer checked against the profile, before anything is signed. */
 internal class CmsBuilder(private val s: CmsSigner, private val opts: CmsSignOptions) {
@@ -275,7 +282,7 @@ internal class CmsBuilder(private val s: CmsSigner, private val opts: CmsSignOpt
         if (given.isEmpty() || given.size > MAX_CMS_CERTS) {
             throw InvalidArgumentException("a CMS signer needs 1 to $MAX_CMS_CERTS certificates")
         }
-        certs = given.map { strictCertificate(it, "a CMS signer's certificate") }
+        certs = given.map { strictCertificate(it, "a CMS signer's certificate", true) }
         for ((i, c) in certs.withIndex()) {
             if (certs.subList(0, i).any { it.sameAs(c) }) {
                 throw InvalidArgumentException("a CMS certificate is there twice")
@@ -287,7 +294,7 @@ internal class CmsBuilder(private val s: CmsSigner, private val opts: CmsSignOpt
         if (opts.tsaAnchors.isNotEmpty() && opts.time == null) {
             throw InvalidArgumentException("CMS sign options with TSA anchors need a time")
         }
-        tsaAnchors = opts.tsaAnchors.map { strictCertificate(it, "a TSA anchor") }
+        tsaAnchors = opts.tsaAnchors.map { strictCertificate(it, "a TSA anchor", false) }
     }
 
     /** The SignedData over [payload]; runs outside any transaction. */
@@ -301,14 +308,14 @@ internal class CmsBuilder(private val s: CmsSigner, private val opts: CmsSignOpt
             )
         opts.signingTime?.let { attrs.add(attribute(OID_SIGNING_TIME, derTime(it))) }
         val signed = derSetOf(*attrs.toTypedArray())
-        val raw = s.signCms(signed.copyOf())
+        val raw = callerCode { s.signCms(signed.copyOf()) }
         if (!verifyRaw(leaf.publicKey, alg.kind, alg.hash, signed, raw)) {
             throw InvalidArgumentException("the CMS signer's signature does not verify with its certificate")
         }
         var unsigned = ByteArray(0)
         val timestamper = opts.timestamper
         if (timestamper != null) {
-            val token = timestamper.timestamp(alg.hash.digest(raw), alg.hash)
+            val token = callerCode { timestamper.timestamp(alg.hash.digest(raw), alg.hash) }
             checkToken(token, raw)
             unsigned = derTlv(0xa1, attribute(OID_TIME_STAMP_TOKEN, token))
         }
@@ -666,7 +673,8 @@ private fun checkProfile(sd: SignedData, token: Boolean): Profiled? {
     val wantVersion = if (token) 3L else 1L
     val wantType = if (token) OID_TST_INFO else OID_DATA
     if (sd.version != wantVersion || sd.eContentType != wantType || (sd.eContent != null) != token ||
-        !sd.hasCertField || sd.otherChoices || sd.hasCrls || sd.signers.size != 1 || sd.digestAlgs.size != 1
+        sd.certs.any { !it.inProfile } || !sd.hasCertField || sd.otherChoices || sd.hasCrls || sd.signers.size != 1 ||
+        sd.digestAlgs.size != 1
     ) {
         return null
     }
@@ -736,35 +744,41 @@ private fun signatureKind(a: AlgorithmId, h: CmsHash): SigKind? {
     hashOf(a.oid, RSA_OIDS)?.let { return if (it == h && nullOrAbsent(a.params)) SigKind.PKCS1 else null }
     if (a.oid == OID_RSA) return if (nullOrAbsent(a.params)) SigKind.PKCS1 else null
     if (a.oid != OID_RSA_PSS || a.params == null) return null
-    // RSASSA-PSS-params: the hash, MGF1 with the same hash, a salt as long as the hash, the trailer field 1
-    return try {
-        val input = Der(a.params)
-        val seq = input.read(Der.TAG_SEQUENCE).orBad()
-        need(input.isEmpty)
-        var e = seq.read(Der.context(0)).orBad()
-        need(plainHash(readAlgorithm(e)) == h && e.isEmpty)
-        e = seq.read(Der.context(1)).orBad()
-        val mgf = e.read(Der.TAG_SEQUENCE).orBad()
-        need(e.isEmpty && mgf.readOid() == OID_MGF1)
-        need(plainHash(readAlgorithm(mgf)) == h && mgf.isEmpty)
-        e = seq.read(Der.context(2)).orBad()
-        need(e.readInt64() == h.size.toLong() && e.isEmpty)
-        if (seq.peek(Der.context(3))) {
-            e = seq.read(Der.context(3)).orBad()
-            need(e.readInt64() == 1L && e.isEmpty)
-        }
-        if (seq.isEmpty) SigKind.PSS else null
-    } catch (_: Malformed) {
-        null
-    }
+    return if (pssHash(a.params) == h) SigKind.PSS else null
 }
 
-/** Whether a public key is in the profile for an algorithm: ECDSA on P-256 or P-384, RSA of 2,048 to 8,192 bits. */
+/**
+ * The hash of RSASSA-PSS-params in the profile, of a SignerInfo and of a certificate alike: the hash, MGF1 with the
+ * same hash, a salt as long as the hash, the trailer field 1; `null` for other parameters.
+ */
+internal fun pssHash(params: ByteArray): CmsHash? = try {
+    val input = Der(params)
+    val seq = input.read(Der.TAG_SEQUENCE).orBad()
+    need(input.isEmpty)
+    var e = seq.read(Der.context(0)).orBad()
+    val h = plainHash(readAlgorithm(e)).orBad()
+    need(e.isEmpty)
+    e = seq.read(Der.context(1)).orBad()
+    val mgf = e.read(Der.TAG_SEQUENCE).orBad()
+    need(e.isEmpty && mgf.readOid() == OID_MGF1)
+    need(plainHash(readAlgorithm(mgf)) == h && mgf.isEmpty)
+    e = seq.read(Der.context(2)).orBad()
+    need(e.readInt64() == h.size.toLong() && e.isEmpty)
+    if (seq.peek(Der.context(3))) {
+        e = seq.read(Der.context(3)).orBad()
+        need(e.readInt64() == 1L && e.isEmpty)
+    }
+    need(seq.isEmpty)
+    h
+} catch (_: Malformed) {
+    null
+}
+
+/** Whether a public key (in the profile, or `null`) fits an algorithm: ECDSA for EC keys, PKCS #1 or PSS for RSA. */
 private fun keyFits(kind: SigKind, pub: PublicKey?): Boolean = when (pub) {
-    is PublicKey.Ec -> kind == SigKind.ECDSA && (pub.curve == "P-256" || pub.curve == "P-384")
-    is PublicKey.Rsa -> (kind == SigKind.PKCS1 || kind == SigKind.PSS) &&
-        pub.n.bitLength() in MIN_RSA_BITS..MAX_RSA_BITS
-    else -> false
+    is PublicKey.Ec -> kind == SigKind.ECDSA
+    is PublicKey.Rsa -> kind == SigKind.PKCS1 || kind == SigKind.PSS
+    null -> false
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -781,7 +795,7 @@ private fun verifyRaw(pub: PublicKey?, kind: SigKind, hash: CmsHash, message: By
                 SigKind.PSS -> verifyPss(pub, hash, d, sig)
                 SigKind.ECDSA -> false
             }
-        else -> false
+        null -> false
     }
 }
 
@@ -908,9 +922,7 @@ private fun verifyPss(pub: PublicKey.Rsa, hash: CmsHash, digest: ByteArray, sig:
 private fun issuedBy(c: Cert, p: Cert): Boolean {
     val alg = c.signatureAlgorithm ?: return false
     if (!p.rawSubject.contentEquals(c.rawIssuer)) return false
-    val key = p.publicKey
-    val kind = if (key is PublicKey.Rsa) SigKind.PKCS1 else SigKind.ECDSA
-    if (!keyFits(kind, key)) return false
+    val key = p.publicKey ?: return false
     val d = alg.hash.digest(c.rawTbs)
     return when (key) {
         is PublicKey.Ec -> alg.ecdsa && verifyEcdsa(key, d, c.signature)
@@ -920,7 +932,6 @@ private fun issuedBy(c: Cert, p: Cert): Boolean {
                 alg.pss -> verifyPss(key, alg.hash, d, c.signature)
                 else -> verifyPkcs1(key, alg.hash, d, c.signature)
             }
-        else -> false
     }
 }
 
@@ -943,21 +954,22 @@ private fun buildPath(anchors: List<Cert>, pool: List<Cert>, leaf: Cert): Pair<L
     return path to false
 }
 
-private fun unknownCritical(c: Cert): Boolean = c.extensions.any { it.critical && it.id !in KNOWN_CRITICAL }
+private fun unknownCritical(c: Cert): Boolean =
+    c.extensions.any { e -> e.critical && KNOWN_CRITICAL.none { it.contentEquals(e.id) } }
 
 /** The constraints of a path, anchor last (of which only name and key count). */
 private fun pathAllowed(path: List<Cert>, tsa: Boolean): Boolean {
     val leaf = path[0]
     val usage =
         if (tsa) {
-            OID_TIME_STAMPING in leaf.extKeyUsage
+            leaf.extKeyUsage.any { it.contentEquals(OID_TIME_STAMPING) }
         } else {
-            !leaf.hasExtension(OID_KEY_USAGE) || leaf.keyUsage and 0b11 != 0
+            !leaf.hasExtension(EXT_KEY_USAGE) || leaf.keyUsage and 0b11 != 0
         }
     if (!usage || unknownCritical(leaf)) return false
     for ((i, c) in path.subList(1, path.size - 1).withIndex()) {
         val limited = c.maxPathLen >= 0
-        val certSign = !c.hasExtension(OID_KEY_USAGE) || c.keyUsage and (1 shl 5) != 0
+        val certSign = !c.hasExtension(EXT_KEY_USAGE) || c.keyUsage and (1 shl 5) != 0
         if (!c.basicConstraintsValid || !c.isCA || !certSign || unknownCritical(c) || limited && i > c.maxPathLen) {
             return false
         }
@@ -982,7 +994,7 @@ private fun pathTimeStatus(path: List<Cert>, t: Long): SignatureStatus? {
 
 /** Trust anchors as the caller gives them, and their parsed form. */
 internal class Anchors(val given: List<X509Certificate>) {
-    val parsed: List<Cert> = given.map { strictCertificate(it, "a trust anchor") }
+    val parsed: List<Cert> = given.map { strictCertificate(it, "a trust anchor", false) }
 
     /** The caller's certificate for [c] if it is an anchor, else one made from its DER. */
     fun certificate(c: Cert): X509Certificate {

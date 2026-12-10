@@ -123,7 +123,12 @@ class EncryptionTest {
             }
 
         fun unlocked(): Container = openCheap(path).also { it.unlock("pw") }
-        rawSql(path, "UPDATE blob_chunks SET data = CAST(substr(data, 1, length(data) - 1) || x'00' AS BLOB)")
+        // always a different last byte: with a random key and nonce it is 0x00 about once in 256 runs
+        rawSql(
+            path,
+            "UPDATE blob_chunks SET data = CAST(substr(data, 1, length(data) - 1) || " +
+                "CASE WHEN substr(data, -1) = x'00' THEN x'01' ELSE x'00' END AS BLOB)",
+        )
         unlocked().use { c -> assertCode(Code.CORRUPT) { c.read(a) } }
         rawSql(
             path,

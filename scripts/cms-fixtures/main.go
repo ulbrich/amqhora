@@ -3,10 +3,12 @@
 //
 //	go run scripts/cms-fixtures/main.go spec/fixtures/cms
 //
-// Run it once; its output is committed. Keys and ECDSA signatures are random,
-// so every run gives other bytes (and other conformance tests); nothing else
-// changes. It uses only the standard library and builds the DER itself, apart
-// from the library it checks (impl/go), so both are written independently.
+// Its output is committed. Every run gives the same bytes: keys come from a
+// seeded stream (seeded), ECDSA signatures are deterministic (RFC 6979), the
+// salt of RSA-PSS is derived from the message, and times are fixed. So a
+// change to one fixture changes only its own files. It uses only the
+// standard library and builds the DER itself, apart from the library it
+// checks (impl/go), so both are written independently.
 //
 // manifest.json describes every certificate and signature with the facts the
 // Lean model needs (Cert and Cms in spec/Amqhora/Basic.lean).
@@ -16,8 +18,8 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -27,6 +29,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -66,6 +69,7 @@ var (
 	oidMGF1           = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 8}
 	oidPadding        = asn1.ObjectIdentifier{2, 999, 1} // an attribute verifiers ignore
 	oidTSAPolicy      = asn1.ObjectIdentifier{2, 999, 2}
+	oidSAN            = asn1.ObjectIdentifier{2, 5, 29, 17}
 )
 
 func must[T any](v T, err error) T {
@@ -136,23 +140,163 @@ func attr(o asn1.ObjectIdentifier, values ...[]byte) []byte {
 }
 
 // ---------------------------------------------------------------------------
+// Deterministic keys and signatures
+
+// seeded is an endless stream of bytes for label: SHA-256 of the label and a
+// counter.
+func seeded(label string) io.Reader { return &stream{label: label} }
+
+type stream struct {
+	label string
+	n     uint64
+	buf   []byte
+}
+
+func (s *stream) Read(p []byte) (int, error) {
+	for len(s.buf) < len(p) {
+		sum := sha256.Sum256(fmt.Appendf(nil, "amqhora cms fixtures/%s/%d", s.label, s.n))
+		s.n++
+		s.buf = append(s.buf, sum[:]...)
+	}
+	n := copy(p, s.buf)
+	s.buf = s.buf[n:]
+	return n, nil
+}
+
+func ecKey(curve elliptic.Curve, label string) *ecdsa.PrivateKey {
+	n := curve.Params().N
+	b := make([]byte, (n.BitLen()+7)/8+8)
+	must(io.ReadFull(seeded(label), b))
+	k := new(big.Int).Mod(new(big.Int).SetBytes(b), new(big.Int).Sub(n, big.NewInt(1)))
+	k.Add(k, big.NewInt(1))
+	return must(ecdsa.ParseRawPrivateKey(curve, k.FillBytes(make([]byte, (n.BitLen()+7)/8))))
+}
+
+// rsaKey makes an RSA key of bits bits with e = 65537 from two primes found
+// by counting up from seeded odd numbers (ProbablyPrime is deterministic).
+func rsaKey(bits int, label string) *rsa.PrivateKey {
+	e := big.NewInt(65537)
+	r := seeded(label)
+	prime := func() *big.Int {
+		b := make([]byte, bits/16)
+		must(io.ReadFull(r, b))
+		b[0] |= 0xc0
+		b[len(b)-1] |= 1
+		p := new(big.Int).SetBytes(b)
+		for !p.ProbablyPrime(32) || new(big.Int).GCD(nil, nil, e, new(big.Int).Sub(p, big.NewInt(1))).Cmp(big.NewInt(1)) != 0 {
+			p.Add(p, big.NewInt(2))
+		}
+		return p
+	}
+	p, q := prime(), prime()
+	n := new(big.Int).Mul(p, q)
+	phi := new(big.Int).Mul(new(big.Int).Sub(p, big.NewInt(1)), new(big.Int).Sub(q, big.NewInt(1)))
+	key := &rsa.PrivateKey{PublicKey: rsa.PublicKey{N: n, E: 65537}, D: new(big.Int).ModInverse(e, phi),
+		Primes: []*big.Int{p, q}}
+	if n.BitLen() != bits || key.Validate() != nil {
+		panic("rsaKey: " + label)
+	}
+	key.Precompute()
+	return key
+}
+
+// detSigner signs deterministically: ECDSA as RFC 6979, RSA with PKCS #1
+// v1.5 (x509.CreateCertificate passes a random source it would use).
+type detSigner struct{ crypto.Signer }
+
+func (d detSigner) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	switch k := d.Signer.(type) {
+	case *ecdsa.PrivateKey:
+		return k.Sign(nil, digest, opts)
+	case *rsa.PrivateKey:
+		return rsa.SignPKCS1v15(nil, k, opts.HashFunc(), digest)
+	}
+	panic("detSigner")
+}
+
+// signPSS is RSASSA-PSS (RFC 8017 9.1) with MGF1 and a salt as long as the
+// hash, the salt derived from the digest so that the signature is fixed.
+func signPSS(k *rsa.PrivateKey, h crypto.Hash, mHash []byte) []byte {
+	hLen := h.Size()
+	saltSum := sha256.Sum256(append([]byte("pss salt"), mHash...))
+	salt := saltSum[:hLen]
+	emBits := k.N.BitLen() - 1
+	emLen := (emBits + 7) / 8
+	mPrime := append(append(make([]byte, 8), mHash...), salt...)
+	hh := digest(h, mPrime)
+	db := make([]byte, emLen-hLen-1)
+	db[emLen-2*hLen-2] = 1
+	copy(db[emLen-2*hLen-1:], salt)
+	var mask []byte
+	for c := uint32(0); len(mask) < len(db); c++ {
+		mask = append(mask, digest(h, append(append([]byte(nil), hh...), byte(c>>24), byte(c>>16), byte(c>>8), byte(c)))...)
+	}
+	for i := range db {
+		db[i] ^= mask[i]
+	}
+	db[0] &= 0xff >> (8*emLen - emBits)
+	em := append(append(db, hh...), 0xbc)
+	s := new(big.Int).Exp(new(big.Int).SetBytes(em), k.D, k.N)
+	sig := s.FillBytes(make([]byte, (k.N.BitLen()+7)/8))
+	if rsa.VerifyPSS(&k.PublicKey, h, mHash, sig, &rsa.PSSOptions{SaltLength: hLen}) != nil {
+		panic("signPSS")
+	}
+	return sig
+}
+
+// elements splits DER content into its elements.
+func elements(b []byte) [][]byte {
+	var out [][]byte
+	for len(b) > 0 {
+		n, hdr := int(b[1]), 2
+		if n >= 0x80 {
+			l := n & 0x7f
+			n = 0
+			for _, c := range b[2 : 2+l] {
+				n = n<<8 | int(c)
+			}
+			hdr += l
+		}
+		out = append(out, b[:hdr+n])
+		b = b[hdr+n:]
+	}
+	return out
+}
+
+// inner is the content of one DER element.
+func inner(elem []byte) []byte {
+	e := elements(elem)[0]
+	return e[len(e)-len(contentOf(e)):]
+}
+
+func contentOf(e []byte) []byte {
+	if e[1] < 0x80 {
+		return e[2:]
+	}
+	return e[2+int(e[1]&0x7f):]
+}
+
+// ---------------------------------------------------------------------------
 // The PKI
 
 type certInfo struct {
-	Name         string `json:"name"`
-	Subject      string `json:"subject"`
-	Issuer       string `json:"issuer"`
-	Key          int    `json:"key"`
-	SignedBy     int    `json:"signed_by"`
-	CA           bool   `json:"ca"`
-	PathLen      *int   `json:"path_len"`
-	CertSign     bool   `json:"cert_sign"`
-	DocSign      bool   `json:"doc_sign"`
-	TimeStamping bool   `json:"time_stamping"`
-	UnknownCrit  bool   `json:"unknown_critical"`
-	NotBefore    int64  `json:"not_before"`
-	NotAfter     int64  `json:"not_after"`
-	cert         *x509.Certificate
+	Name         string            `json:"name"`
+	Subject      string            `json:"subject"`
+	Issuer       string            `json:"issuer"`
+	Key          int               `json:"key"`
+	SignedBy     int               `json:"signed_by"`
+	CA           bool              `json:"ca"`
+	PathLen      *int              `json:"path_len"`
+	CertSign     bool              `json:"cert_sign"`
+	DocSign      bool              `json:"doc_sign"`
+	TimeStamping bool              `json:"time_stamping"`
+	UnknownCrit  bool              `json:"unknown_critical"`
+	NotBefore    int64             `json:"not_before"`
+	NotAfter     int64             `json:"not_after"`
+	cert         *x509.Certificate // as made, before any change to its DER
+	raw          []byte            // the DER in the fixtures
+	rawIssuer    []byte
+	serial       []byte // the DER of the serial number
 	key          crypto.Signer
 	keyNumber    int
 }
@@ -168,24 +312,39 @@ func day(y, m, d int) time.Time { return time.Date(y, time.Month(m), d, 0, 0, 0,
 
 type certSpec struct {
 	name, issuer string // issuer "" for a self-signed root
-	key          string // "p256", "p384", "rsa"
+	key          string // "p256", "p384", "p521", "rsa", "rsa1024", "ed25519"
 	ca           bool
 	pathLen      int // -1: none
 	usage        x509.KeyUsage
 	ext          []x509.ExtKeyUsage
 	from, to     time.Time
 	critical     bool // a critical extension verifiers do not know
+	// changes no X.509 library would make: the serial number's content
+	// octets, version 1 (no version, no extensions)
+	serial []byte
+	v1     bool
+	// critical name constraints; a subject alternative name with this URI
+	nameConstraints bool
+	uri             string
 }
 
 func (p *pki) add(s certSpec) *certInfo {
 	var key crypto.Signer
 	switch s.key {
 	case "p256":
-		key = must(ecdsa.GenerateKey(elliptic.P256(), rand.Reader))
+		key = ecKey(elliptic.P256(), s.name)
 	case "p384":
-		key = must(ecdsa.GenerateKey(elliptic.P384(), rand.Reader))
+		key = ecKey(elliptic.P384(), s.name)
+	case "p521":
+		key = ecKey(elliptic.P521(), s.name)
 	case "rsa":
-		key = must(rsa.GenerateKey(rand.Reader, 2048))
+		key = rsaKey(2048, s.name)
+	case "rsa1024":
+		key = rsaKey(1024, s.name)
+	case "ed25519":
+		seed := make([]byte, ed25519.SeedSize)
+		must(io.ReadFull(seeded(s.name), seed))
+		key = ed25519.NewKeyFromSeed(seed)
 	}
 	p.serial++
 	tmpl := &x509.Certificate{
@@ -201,6 +360,12 @@ func (p *pki) add(s certSpec) *certInfo {
 	if s.critical {
 		tmpl.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{2, 999, 3}, Critical: true, Value: []byte{0x05, 0x00}}}
 	}
+	if s.nameConstraints {
+		tmpl.PermittedDNSDomainsCritical, tmpl.PermittedDNSDomains = true, []string{"example.com"}
+	}
+	if s.uri != "" {
+		tmpl.ExtraExtensions = append(tmpl.ExtraExtensions, pkix.Extension{Id: oidSAN, Value: seq(tlv(0x86, []byte(s.uri)))})
+	}
 	if s.ca && s.pathLen >= 0 {
 		tmpl.MaxPathLen, tmpl.MaxPathLenZero = s.pathLen, s.pathLen == 0
 	} else if s.ca {
@@ -215,10 +380,32 @@ func (p *pki) add(s certSpec) *certInfo {
 	} else {
 		info.SignedBy = info.keyNumber
 	}
-	der := must(x509.CreateCertificate(rand.Reader, tmpl, parent, key.Public(), signer))
-	info.cert = must(x509.ParseCertificate(der))
-	info.Subject = info.cert.Subject.CommonName
-	info.Issuer = info.cert.Issuer.CommonName
+	der := must(x509.CreateCertificate(nil, tmpl, parent, key.Public(), detSigner{signer}))
+	// the parts a SignerInfo needs, read from the DER: Go's parser rejects
+	// some of the certificates on purpose
+	tbs := elements(inner(der))[0]
+	fields := elements(inner(tbs))
+	info.serial, info.rawIssuer = fields[1], fields[3]
+	if s.serial != nil || s.v1 {
+		if s.serial != nil {
+			fields[1] = tlv(0x02, s.serial)
+		}
+		if s.v1 {
+			fields = fields[1:7]
+		}
+		info.serial = tlv(0x02, s.serial)
+		if s.serial == nil {
+			info.serial = fields[0]
+		}
+		tbs = seq(fields...)
+		sum := sha256.Sum256(tbs)
+		sig := must(detSigner{signer}.Sign(nil, sum[:], crypto.SHA256))
+		der = seq(tbs, algID(oidECDSASHA256), tlv(0x03, append([]byte{0}, sig...)))
+	}
+	info.raw = der
+	info.cert, _ = x509.ParseCertificate(der) // nil for some; they issue nothing
+	info.Subject = "Amqhora Test " + s.name
+	info.Issuer = parent.Subject.CommonName
 	info.Key = info.keyNumber
 	info.CA = s.ca
 	if s.ca && s.pathLen >= 0 {
@@ -230,7 +417,7 @@ func (p *pki) add(s certSpec) *certInfo {
 	for _, e := range s.ext {
 		info.TimeStamping = info.TimeStamping || e == x509.ExtKeyUsageTimeStamping
 	}
-	info.UnknownCrit = s.critical
+	info.UnknownCrit = s.critical || s.nameConstraints
 	info.NotBefore, info.NotAfter = s.from.UnixMilli(), s.to.UnixMilli()
 	p.certs = append(p.certs, info)
 	p.byName[s.name] = info
@@ -279,7 +466,8 @@ type signerSpec struct {
 	noESS       bool   // leave out signing-certificate-v2
 	digest      []byte // replaces the message digest
 	essCert     *certInfo
-	padding     int // an extra signed attribute with this many bytes
+	padding     int  // an extra signed attribute with this many bytes
+	paddingByte byte // of this value
 	flipSig     bool
 	timestamp   func(sig []byte) []byte // the unsigned attribute's token
 }
@@ -316,16 +504,16 @@ func rawSign(key crypto.Signer, alg string, h crypto.Hash, msg []byte) []byte {
 	d := digest(h, msg)
 	switch alg {
 	case "rsa-pss":
-		return must(rsa.SignPSS(rand.Reader, key.(*rsa.PrivateKey), h, d, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}))
+		return signPSS(key.(*rsa.PrivateKey), h, d)
 	case "rsa-pkcs1":
-		return must(rsa.SignPKCS1v15(rand.Reader, key.(*rsa.PrivateKey), h, d))
+		return must(rsa.SignPKCS1v15(nil, key.(*rsa.PrivateKey), h, d))
 	default:
-		return must(ecdsa.SignASN1(rand.Reader, key.(*ecdsa.PrivateKey), d))
+		return must(key.(*ecdsa.PrivateKey).Sign(nil, d, h))
 	}
 }
 
 func essCertV2(c *certInfo) []byte {
-	sum := sha256.Sum256(c.cert.Raw)
+	sum := sha256.Sum256(c.raw)
 	return seq(seq(seq(octets(sum[:]))))
 }
 
@@ -349,19 +537,17 @@ func signedAttrs(s signerSpec, contentType asn1.ObjectIdentifier, content []byte
 		attrs = append(attrs, attr(oidSigningTime, must(asn1.Marshal(s.signingTime.UTC()))))
 	}
 	if s.padding > 0 {
-		attrs = append(attrs, attr(oidPadding, octets(make([]byte, s.padding))))
+		attrs = append(attrs, attr(oidPadding, octets(bytes.Repeat([]byte{s.paddingByte}, s.padding))))
 	}
 	return setOf(attrs...)
 }
 
-func issuerAndSerial(c *x509.Certificate) []byte {
-	return seq(c.RawIssuer, must(asn1.Marshal(c.SerialNumber)))
-}
+func issuerAndSerial(c *certInfo) []byte { return seq(c.rawIssuer, c.serial) }
 
 func buildSignerInfo(s signerSpec, contentType asn1.ObjectIdentifier, content []byte) built {
 	var b built
 	var parts [][]byte
-	parts = append(parts, integer(1), issuerAndSerial(s.signer.cert), algID(s.hash.oid))
+	parts = append(parts, integer(1), issuerAndSerial(s.signer), algID(s.hash.oid))
 	if s.noAttrs {
 		b.raw = rawSign(s.signer.key, s.alg, s.hash.h, content)
 	} else {
@@ -387,7 +573,7 @@ func buildSignerInfo(s signerSpec, contentType asn1.ObjectIdentifier, content []
 func certDERs(certs []*certInfo) [][]byte {
 	ders := make([][]byte, len(certs))
 	for i, c := range certs {
-		ders[i] = c.cert.Raw
+		ders[i] = c.raw
 	}
 	return ders
 }
@@ -395,13 +581,13 @@ func certDERs(certs []*certInfo) [][]byte {
 func certSet(certs []*certInfo) ([]byte, []string) {
 	ders := make([][]byte, len(certs))
 	for i, c := range certs {
-		ders[i] = c.cert.Raw
+		ders[i] = c.raw
 	}
 	sorted := sortDER(ders)
 	var names []string
 	for _, d := range sorted {
 		for _, c := range certs {
-			if bytes.Equal(c.cert.Raw, d) {
+			if bytes.Equal(c.raw, d) {
 				names = append(names, c.Name)
 				break
 			}
@@ -528,6 +714,33 @@ func main() {
 	tsa := p.add(certSpec{name: "tsa", issuer: "tsa-root", key: "p256", pathLen: -1, usage: x509.KeyUsageDigitalSignature,
 		ext: []x509.ExtKeyUsage{x509.ExtKeyUsageTimeStamping}, from: y2020, to: y2040})
 	p.add(certSpec{name: "other-root", key: "p256", ca: true, pathLen: -1, usage: caUsage, from: y2020, to: y2040})
+	// the certificate profile (README 2.10)
+	serial20 := append([]byte{0x7f}, make([]byte, 19)...)
+	serial20[19] = 0x20
+	serial21 := append([]byte{0x00, 0x80}, make([]byte, 19)...)
+	serial21[20] = 0x21
+	special := func(name string, s certSpec) *certInfo {
+		s.name, s.issuer, s.pathLen, s.usage = name, "intermediate", -1, docUsage
+		if s.to.IsZero() {
+			s.from, s.to = y2023, y2030
+		}
+		if s.key == "" {
+			s.key = "p256"
+		}
+		return p.add(s)
+	}
+	negative := special("signer-serial-negative", certSpec{serial: []byte{0xff, 0x7f}})
+	octets20 := special("signer-serial-20-octets", certSpec{serial: serial20})
+	octets21 := special("signer-serial-21-octets", certSpec{serial: serial21})
+	v1 := special("signer-v1", certSpec{v1: true})
+	special("other-p521", certSpec{key: "p521"})
+	special("other-ed25519", certSpec{key: "ed25519"})
+	special("other-rsa-1024", certSpec{key: "rsa1024"})
+	// valid until 2050, so notAfter is a GeneralizedTime
+	uri := special("signer-uri-san", certSpec{uri: "http://[::1", from: y2023, to: day(2050, 6, 1)})
+	p.add(certSpec{name: "name-constraints", issuer: "root", key: "p256", ca: true, pathLen: -1, usage: caUsage,
+		from: y2020, to: y2040, nameConstraints: true})
+	nameConstrained := leaf("signer-name-constraints", "name-constraints", "p256", docUsage, y2023, y2030)
 	c := p.byName
 	inter := c["intermediate"]
 	longs := []*certInfo{c["long-1"], c["long-2"], c["long-3"], c["long-4"], c["long-5"]}
@@ -644,6 +857,24 @@ func main() {
 			spec:  func() signerSpec { s := v(ec); s.timestamp = tsWith(genLate, nil, tsaOnly, 10); return s }(),
 			certs: pair, ts: &tsInfo{Signer: "tsa", Certs: []string{}, GenTime: genLate.UnixMilli()},
 			build: &buildInfo{Algorithm: "ecdsa-sha256"}}),
+		ok(fixture{name: "serial-negative", what: "The signer's certificate has the serial number -129",
+			spec: v(negative), certs: []*certInfo{negative, inter}}),
+		ok(fixture{name: "serial-20-octets", what: "The signer's certificate has a serial number of 20 octets, the most allowed",
+			spec: v(octets20), certs: []*certInfo{octets20, inter}}),
+		ok(fixture{name: "serial-21-octets", what: "The signer's certificate has a serial number of 21 octets, one too many",
+			spec: v(octets21), certs: []*certInfo{octets21, inter}}),
+		ok(fixture{name: "v1-certificate", what: "The signer's certificate is version 1, without extensions",
+			spec: v(v1), certs: []*certInfo{v1, inter}}),
+		ok(fixture{name: "p521-certificate", what: "Next to the signer's, a certificate with a P-521 key",
+			spec: v(ec), certs: []*certInfo{ec, inter, c["other-p521"]}}),
+		ok(fixture{name: "ed25519-certificate", what: "Next to the signer's, a certificate with an Ed25519 key",
+			spec: v(ec), certs: []*certInfo{ec, inter, c["other-ed25519"]}}),
+		ok(fixture{name: "rsa-1024-certificate", what: "Next to the signer's, a certificate with an RSA key of 1,024 bits",
+			spec: v(ec), certs: []*certInfo{ec, inter, c["other-rsa-1024"]}}),
+		ok(fixture{name: "uri-san", what: "The signer's certificate has the URI http://[::1 as its subject alternative name and is valid until 2050 (GeneralizedTime)",
+			spec: v(uri), certs: []*certInfo{uri, inter}}),
+		ok(fixture{name: "name-constraints", what: "The intermediate has critical name constraints",
+			spec: v(nameConstrained), certs: []*certInfo{nameConstrained, c["name-constraints"]}}),
 	}
 	_ = sha1.New
 	var infos []sigInfo
@@ -656,7 +887,8 @@ func main() {
 		switch f.name {
 		case "bad-signature", "wrong-signing-certificate":
 			info.SigOK = false
-		case "sha1", "two-signers", "no-signed-attributes", "no-signing-certificate":
+		case "sha1", "two-signers", "no-signed-attributes", "no-signing-certificate", "serial-negative",
+			"serial-21-octets", "v1-certificate", "p521-certificate", "ed25519-certificate", "rsa-1024-certificate":
 			info.InProfile = false
 		case "truncated", "unparsable-certificate", "timestamp-built-truncated":
 			info.Decodes = false
@@ -694,13 +926,25 @@ func main() {
 		}
 		mk()
 		if want := map[string]int{"size-65536": 65536, "size-65537": 65537}[f.name]; want != 0 {
-			// grow the padding attribute until the DER has exactly the size
-			for f.spec.padding = want - len(der); ; {
+			// grow the padding attribute until the DER has exactly the size;
+			// the ECDSA signature's length changes with the attributes, so
+			// try paddings near the estimate, and other bytes to pad with
+			f.spec.padding = want - len(der)
+			for range 4 {
 				mk()
-				if len(der) == want {
-					break
-				}
 				f.spec.padding += want - len(der)
+			}
+			estimate := f.spec.padding
+		search:
+			for f.spec.padding = estimate + 4; ; f.spec.padding-- {
+				if f.spec.padding < estimate-4 {
+					panic("no padding gives " + f.name)
+				}
+				for f.spec.paddingByte = 0; f.spec.paddingByte < 16; f.spec.paddingByte++ {
+					if mk(); len(der) == want {
+						break search
+					}
+				}
 			}
 		}
 		if f.mutate != nil {

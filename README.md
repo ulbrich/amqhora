@@ -290,6 +290,16 @@ flowchart LR
 - Blobs no longer used by any version, also not by one in the trash, are
   removed by `gc_blobs`, not by cascade: purging and pruning are quick, and the
   content of a purged file can be collected later in one go.
+- **Reading a byte range** of a version (the head by default) streams it
+  chunk by chunk: the bytes from `start` up to, not including, `end` (by
+  default the end). `start` must lie between 0 and the size, `end` between
+  `start` and the size; an empty range is fine, also at the end. A range
+  outside the content is the language's invalid-argument error, not a code of
+  3.2, and it is checked last: a missing file or version (`NOT_FOUND`), a
+  folder (`NOT_A_FILE`) and sealed content while locked (`LOCKED`) come
+  first. A file without content reads as empty, and the trash does not stop
+  a read. A **streaming write** takes the content in pieces of any size and
+  stores exactly what `write` stores for their concatenation.
 
 ### 2.5 Trash and hard delete
 
@@ -570,15 +580,49 @@ implementation writes the same bytes for the same signature value:
 
 | Part | Accepted |
 |---|---|
-| Structure | `ContentInfo` with `id-signedData`; strict DER (definite, minimal lengths, nothing after the end); `version` 1 |
+| Structure | `ContentInfo` with `id-signedData`; strict DER (definite, minimal lengths, tags of one octet, nothing after the end); `version` 1 |
 | Content | Detached: `encapContentInfo` is `id-data` without `eContent` |
 | Digest | SHA-256, SHA-384 or SHA-512, parameters absent or `NULL`; one entry in `digestAlgorithms`, the same as the SignerInfo's |
 | Signature | ECDSA with a P-256 or P-384 key (`ecdsa-with-SHA*` matching the digest); RSA of 2,048 to 8,192 bits with PKCS #1 v1.5 (`sha*WithRSAEncryption` matching the digest, or `rsaEncryption`) or PSS (hash and MGF1 hash equal to the digest, salt length the hash length, trailer field 1). Not Ed25519 in CMS: the `ed25519` scheme covers it, and qualified certificates use ECDSA or RSA |
 | Signers | Exactly one SignerInfo, `version` 1, identified by issuer and serial number |
 | Signed attributes | Required. `content-type` (`id-data`), `message-digest` and `signing-certificate-v2` exactly once with one value each; `signing-time` at most once; other attributes are ignored; no attribute type twice |
-| Certificates | Present, plain X.509 certificates only (no other `CertificateChoices`), the signer's among them; no `crls` |
+| Certificates | Present, plain X.509 certificates only (no other `CertificateChoices`), each in the certificate profile below, the signer's among them; no `crls` |
 | Unsigned attributes | None, or one `signature-time-stamp` (`id-aa-timeStampToken`) with one value: an RFC 3161 token |
 | Timestamp token | A SignedData of `version` 3 with `eContent` of type `id-ct-TSTInfo`, the same rules for digest, signature, signer and certificates; signed attributes `content-type` (`id-ct-TSTInfo`) and `message-digest`; a `TSTInfo` of version 1 whose message imprint uses SHA-256, SHA-384 or SHA-512 |
+
+**The certificate profile.** The library reads X.509 certificates (RFC
+5280) by its own rules, not by those of an X.509 library, whose defaults
+change between versions and settings. The rules apply to every certificate
+of a SignedData or its timestamp token, on the certification path or not. One
+that does not decode makes the signature `CORRUPT`; one that decodes but is
+outside the profile makes it `UNSUPPORTED_VERSION`:
+
+| Part | Decodes | In the profile |
+|---|---|---|
+| `Certificate` | A `SEQUENCE` of `tbsCertificate`, `signatureAlgorithm` and `signatureValue` (a `BIT STRING`), nothing after; strict DER as above | `signatureAlgorithm` byte for byte the `signature` of `tbsCertificate`; `signatureValue` without unused bits |
+| `version` | `[0]` with an `INTEGER`, optional | Present and 2 (v3) |
+| `serialNumber` | An `INTEGER` | Positive, at most 20 octets (RFC 5280 4.1.2.2) |
+| `signature` | An `AlgorithmIdentifier`: an `OBJECT IDENTIFIER` and at most one element of parameters | `ecdsa-with-SHA256/384/512` without parameters; `sha256/384/512WithRSAEncryption` with `NULL` or none; `id-RSASSA-PSS` with the parameters of the SignerInfo's (hash SHA-256, SHA-384 or SHA-512, MGF1 with the same hash, salt length the hash length, trailer field 1) |
+| `issuer`, `subject` | A `Name`: a `SEQUENCE OF SET OF SEQUENCE` of an `OBJECT IDENTIFIER` and one element | Any: compared byte for byte, never interpreted |
+| `validity` | Two times, each a `UTCTime` `YYMMDDHHMMSSZ` (`YY` below 50 is 20YY, else 19YY) or a `GeneralizedTime` `YYYYMMDDHHMMSSZ`: a real date, hours 00 to 23, minutes and seconds 00 to 59, no fractions, no other zone | Any (a certificate whose `notBefore` is after its `notAfter` is never valid) |
+| `subjectPublicKeyInfo` | A `SEQUENCE` of an `AlgorithmIdentifier` and a `BIT STRING` | `id-ecPublicKey` with the `namedCurve` P-256 or P-384 and an uncompressed point on that curve; or `rsaEncryption` with `NULL` and an `RSAPublicKey` (two `INTEGER`s, nothing after) whose modulus is odd and of 2,048 to 8,192 bits and whose exponent is odd, from 3 to 2^31 − 1; no unused bits. Nothing else: not P-224, P-521, Ed25519, ML-DSA, DSA |
+| `issuerUniqueID`, `subjectUniqueID` | `[1]`, `[2]`, optional | Absent |
+| `extensions` | `[3]` with a `SEQUENCE` of at least one `Extension`: an `OBJECT IDENTIFIER`, `critical` (a `BOOLEAN`, optional) and an `OCTET STRING` | No extension twice. Key usage: a `BIT STRING`. Basic constraints: a `SEQUENCE` of `cA` (a `BOOLEAN`, optional) and `pathLenConstraint` (an `INTEGER` from 0 to 2^31 − 1, optional). Extended key usage: a `SEQUENCE` of at least one `OBJECT IDENTIFIER`. Each value nothing after. The values of other extensions are not read |
+
+An `OBJECT IDENTIFIER` is compared as its DER; it must have at least one
+octet, end with an octet below 0x80, and no subidentifier may start with
+0x80. Two departures from strict DER that some CAs write are accepted:
+`critical` written out as `FALSE`, and an empty `SET` in a `Name`. Subject alternative names, certificate policies, name constraints,
+key identifiers and access information are not read, so their syntax does
+not matter (an odd URI in a subject alternative name is accepted). Name
+constraints are not enforced: RFC 5280 requires them to be critical, and
+a critical extension the paths do not know makes a path **untrusted**
+(below); a non-critical one is ignored like any other extension that is not
+read.
+
+The caller's anchors need only decode by these rules (in Go,
+`crypto/x509` decodes them): of an anchor only its subject and key count,
+and one whose key is outside the profile issues nothing.
 
 **Limits** (R13), so that a hostile file cannot cost unbounded work: the DER
 is at most 65,536 bytes, timestamp included; a SignedData and its timestamp
@@ -613,8 +657,8 @@ the only anchor gives **untrusted** (unless it is self-issued). Then:
 and `LOCKED` (as for Ed25519). The first that applies decides:
 
 1. `CORRUPT`: the DER is longer than 65,536 bytes; it does not decode
-   (ContentInfo, SignedData, SignerInfos, attributes, certificates with
-   X.509 syntax, the timestamp token and its `TSTInfo`); or a SignedData or
+   (ContentInfo, SignedData, SignerInfos, attributes, certificates as the
+   certificate profile says, the timestamp token and its `TSTInfo`); or a SignedData or
    its token holds more than 8 certificates.
 2. `UNSUPPORTED_VERSION`: outside the profile.
 3. **invalid**: the message digest is not the hash of the stored payload,
@@ -853,7 +897,8 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
 - `export(path, format, from)` writes the current content of a folder (the
   root by default) and everything in it that is not in the trash. A file
   without content becomes an empty file; a file's time is that of its current
-  version. Sealed names and content need the key. `path` must not exist, and
+  version. Sealed names and content need the key (`LOCKED`); what is sealed
+  only in the trash does not. `path` must not exist, and
   a failed export leaves nothing behind. A folder in the trash fails with
   `IN_TRASH`. To a folder of the file system, names must be portable: none
   of `\ : * ? " < > |`, no dot or space at the end, no name Windows reserves
@@ -871,9 +916,12 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   anything is written: a name that is not valid (2.2), and a node more than
   255 levels below the root (2.1). An export never writes outside `path`,
   even if a name slipped through.
-- **Times on export.** A file keeps its time to the millisecond where the file
-  system can hold it. An SQLite Archive holds whole seconds, rounded down
-  (also before 1970). A ZIP entry holds the MS-DOS time in UTC, which covers
+- **Times on export.** A file with content gets the time of its current
+  version; a file without content and a folder get their node's
+  `updated_at`. To a folder of the file system only files get a time; a
+  folder keeps the one the file system gives it. A file keeps its time to the
+  millisecond where the file system can hold it. An SQLite Archive holds
+  whole seconds, rounded down (also before 1970). A ZIP entry holds the MS-DOS time in UTC, which covers
   1980 to 2107 (earlier times become its first moment, later ones its last),
   and the extended timestamp field (0x5455) with the Unix seconds, rounded
   down, of which it keeps the low 32 bits.
@@ -894,9 +942,10 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
 - ZIP files are read and written with stored or deflated entries and UTF-8
   names; ZIP64 and encrypted entries are not supported. A writer sets the
   UTF-8 flag (0x800) for every name that is not plain ASCII. A name longer
-  than 65,535 bytes, content of 4 GiB or more, 65,535 entries or more, or a
-  directory of 4 GiB or more fail an export to ZIP with the too-large-for-ZIP
-  error before anything is written. A name without the UTF-8 flag is read as
+  than 65,535 bytes, content or a directory of 0xFFFFFFFF bytes (4 GiB less
+  one byte, the value that marks ZIP64) or more, or 65,535 entries or more
+  fail an export to ZIP with the too-large-for-ZIP error before anything is
+  written. A name without the UTF-8 flag is read as
   UTF-8 if it is valid, else as Latin-1. Only one layout is accepted, so that
   every reader sees the same entries: the first entry starts the file (no
   data in front, as in self-extracting archives), the directory ends where
@@ -955,9 +1004,9 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
 Exchange is outside the Lean model's operations, but an import is a sequence
 of them: `create_folder` and `create_file` for each entry, then `write`.
 `conformance/exchange.json` imports ZIP files and SQLite Archives built byte
-by byte from these rules, damaged ones included, and checks what an export
-writes (8.4). Folder import, sealed exchange and the too-large-for-ZIP error
-are unit-tested.
+by byte from these rules, damaged ones included, and folders it describes,
+with and without sealing, and checks what an export writes, also of sealed
+content and of a crafted file too large for ZIP (8.4).
 
 ## 3. Operations and errors
 
@@ -978,7 +1027,7 @@ the row says so, by unit tests); 📐 designed in this README, not implemented.
 | Flags | `set_writable`, `set_deletable` | ✅ |
 | Content | `write`, `read` (head or any version), `version`, `versions` | ✅ |
 | Content | `create_file_with_content`: `create_file` and its first `write` in one transaction | ✅ |
-| Content | Streaming reads (a byte range) and writes; unit-tested | ✅ |
+| Content | Streaming reads (a byte range) and writes (2.4) | ✅ |
 | Content | `copy` (a file, or a folder with what is inside) | ✅ |
 | Versions | `set_head`, `revert` | ✅ |
 | Versions | `soft_delete_version`, `restore_version`, `set_keep_copies` (pruning) | ✅ |
@@ -989,7 +1038,8 @@ the row says so, by unit tests); 📐 designed in this README, not implemented.
 | Signatures | `sign_version`, `sign_container`, `verify`, `list_signatures` (Ed25519) | ✅ |
 | Signatures | `sign_version_cms`, `sign_container_cms` with an external signer, `verify` with trust anchors and a time (CMS, 2.10) | ✅ |
 | Exchange | `export` and `import` (folder, ZIP, `sqlar`) (2.13) | ✅ |
-| Exchange | `export_clean_copy`; sealed import and export; unit-tested | ✅ |
+| Exchange | Sealed import and export (2.13) | ✅ |
+| Exchange | `export_clean_copy`; unit-tested | ✅ |
 
 Every implementation also has a canonical **dump** of a container's state as
 JSON, which the conformance tests compare.
@@ -1257,7 +1307,13 @@ What `open` does in the libraries today. Rust and Go apply both
 `SQLITE_DBCONFIG_DEFENSIVE`, and the limits only with a SQLite library that
 exports `sqlite3_limit` (the system's; the one package:sqlite3 downloads does
 not). Kotlin sets the limits but not `SQLITE_DBCONFIG_DEFENSIVE`, which
-sqlite-jdbc cannot set. See `TODO.md`:
+sqlite-jdbc cannot set (its native library exports no `sqlite3_*` function).
+It sets what SQLite's security guide recommends for untrusted database files
+instead: `trusted_schema = OFF`, `cell_size_check = ON`, `mmap_size = 0` and
+`quick_check` first. Defensive mode only refuses statements (such as
+`writable_schema = ON`) that the library never runs and that a file cannot
+run, because R9 refuses unknown triggers and views. What is lost is a second
+line of defence against a bug in the library's own SQL. See `TODO.md`:
 
 ```mermaid
 flowchart TD
@@ -1588,10 +1644,10 @@ The specification is versioned (`meta.format_version`, `PRAGMA user_version`);
 
 | Language | Notes |
 |---|---|
-| Dart | For Flutter on mobile and desktop and for the command line, not the web. Synchronous like `package:sqlite3`. Signatures and encryption use libsodium (Ed25519, XChaCha20-Poly1305, Argon2id) through `dart:ffi`, loaded on first use. SHA-256, HMAC and HKDF use libsodium too when it loads, else `package:crypto`, so plain content needs no libsodium. CMS signatures: hand-written strict DER and X.509 parsing (ported from Go), `pointycastle` for ECDSA |
-| Go | The second independent implementation, which shows where the specification is vague. Uses `modernc.org/sqlite` (pure Go, no C compiler), the standard library's `crypto/ed25519`, `crypto/hkdf`, `crypto/hmac`, `crypto/x509`, `crypto/ecdsa` and `crypto/rsa`, and `golang.org/x/crypto` for XChaCha20-Poly1305, Argon2id and the DER parser of CMS signatures (`cryptobyte`). The reference for CMS signatures |
+| Dart | For Flutter on mobile and desktop and for the command line, not the web. Synchronous like `package:sqlite3`. Signatures and encryption use libsodium (Ed25519, XChaCha20-Poly1305, Argon2id) through `dart:ffi`, loaded on first use. SHA-256, HMAC and HKDF use libsodium too when it loads, else `package:crypto`, so plain content needs no libsodium. CMS signatures: hand-written strict DER and X.509 parsing (the certificate profile of 2.10), `pointycastle` for ECDSA |
+| Go | The second independent implementation, which shows where the specification is vague. Uses `modernc.org/sqlite` (pure Go, no C compiler), the standard library's `crypto/ed25519`, `crypto/hkdf`, `crypto/hmac`, `crypto/x509`, `crypto/ecdsa` and `crypto/rsa`, and `golang.org/x/crypto` for XChaCha20-Poly1305, Argon2id and the DER parser of CMS signatures and their certificates (`cryptobyte`; `crypto/x509` only for the caller's anchors). The reference for CMS signatures |
 | Rust | Uses `rusqlite` with SQLite bundled (compiled into the crate), the RustCrypto crates for Ed25519, XChaCha20-Poly1305, Argon2id, HKDF and HMAC, and `flate2` for ZIP files. Synchronous |
-| Kotlin | A library for the JVM (built with JDK 21, runs on Java 17, so Android can use it). Uses `org.xerial:sqlite-jdbc` through plain JDBC with the SQLite it bundles, Bouncy Castle for Argon2id, Ed25519 signing, ChaCha20-Poly1305, HMAC and HKDF, plus hand-written HChaCha20 (for XChaCha20-Poly1305) and Ed25519 verification. Synchronous. Sets the `sqlite3_limit()` values of R10 but not `SQLITE_DBCONFIG_DEFENSIVE`, which sqlite-jdbc cannot set (see `TODO.md`) |
+| Kotlin | A library for the JVM (built with JDK 21, runs on Java 17, so Android can use it). Uses `org.xerial:sqlite-jdbc` through plain JDBC with the SQLite it bundles, Bouncy Castle for Argon2id, Ed25519 signing, ChaCha20-Poly1305, HMAC and HKDF, plus hand-written HChaCha20 (for XChaCha20-Poly1305) and Ed25519 verification. Synchronous. Sets the `sqlite3_limit()` values of R10 and, in place of `SQLITE_DBCONFIG_DEFENSIVE`, which sqlite-jdbc cannot set, `cell_size_check` and `mmap_size = 0` (see R10) |
 | TypeScript | After the specification is stable (📐) |
 
 Work proceeds in vertical slices, each complete in Lean, tests and every
@@ -1600,15 +1656,15 @@ implementation before the next.
 | Slice | Lean model | Proofs | Conformance tests | Dart | Go | Rust | Kotlin |
 |---|---|---|---|---|---|---|---|
 | Folder tree and app properties | ✅ | Partly | 220 cases, 8,693 steps | ✅ | ✅ | ✅ | ✅ |
-| Versions and content | ✅ | Partly | 222 cases, 8,680 steps | ✅ | ✅ | ✅ | ✅ |
+| Versions and content | ✅ | Partly | 227 cases, 8,804 steps | ✅ | ✅ | ✅ | ✅ |
 | Version trash, pruning, emptying the trash | ✅ | Partly | 214 cases, 8,240 steps | ✅ | ✅ | ✅ | ✅ |
 | Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 154 cases, 8,439 steps | ✅ | ✅ | ✅ | ✅ |
 | Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ | ✅ | ✅ |
 | Field encryption, sealing what is stored, a new data key | ✅ | Partly | 111 cases, 4,255 steps | ✅ | ✅ | ✅ | ✅ |
 | Copies | ✅ | Partly | 105 cases, 4,330 steps | ✅ | ✅ | ✅ | ✅ |
 | Signatures (Ed25519) | ✅ | Partly | 106 cases, 4,090 steps | ✅ | ✅ | ✅ | ✅ |
-| CMS signatures (2.10) | ✅ (cryptography and X.509 as facts from fixtures) | Partly | 9 cases, 138 steps (`cms.json`) | ✅ | ✅ | ✅ | ✅ |
-| Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 195 cases, 489 steps (123 ZIP imports, 48 SQLite Archive imports, 24 exports) | ✅ | ✅ | ✅ | ✅ |
+| CMS signatures (2.10) | ✅ (cryptography and X.509 as facts from fixtures) | Partly | 10 cases, 160 steps (`cms.json`) | ✅ | ✅ | ✅ | ✅ |
+| Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 214 cases, 611 steps (127 ZIP imports, 49 SQLite Archive imports, 9 folder imports, 29 exports) | ✅ | ✅ | ✅ | ✅ |
 | Cryptographic vectors (`crypto.json`) | | | 3 Ed25519, 27 Ed25519 verification, 2 HMAC, 1 HKDF, 1 XChaCha20-Poly1305, 2 Argon2id | ✅ | ✅ | ✅ | ✅ |
 
 The web is not supported: a browser cannot edit a user's file in place, and

@@ -1,8 +1,8 @@
 // CMS signatures (README 2.10): building a detached SignedData with an
 // external signer, and verifying one against trust anchors and a time the
 // caller gives. A port of the Go implementation (impl/go/cms.go), rule by
-// rule: the DER is read strictly (der.dart), certificates as Go's
-// crypto/x509 reads them (x509.dart).
+// rule: the DER is read strictly (der.dart), certificates by the certificate
+// profile of README 2.10 (x509.dart).
 import 'dart:async';
 import 'dart:math' show Random;
 import 'dart:typed_data';
@@ -276,6 +276,7 @@ SignFunction cmsBuilder(CmsSigner signer, CmsSignOptions options) {
     for (var j = 0; j < i; j++) {
       if (sameBytes(certs[i].der, certs[j].der)) throw ArgumentError('A CMS certificate is there twice');
     }
+    if (!certs[i].inProfile) throw ArgumentError('A CMS certificate is outside the certificate profile: ${certs[i]}');
   }
   if (!_keyFits(alg._kind, certs.first.publicKey)) {
     throw ArgumentError("${alg.value} does not fit the signer's key");
@@ -707,7 +708,8 @@ _Profiled? _checkProfile(_SignedData sd, bool token) {
       sd.otherChoices ||
       sd.hasCrls ||
       sd.signers.length != 1 ||
-      sd.digestAlgs.length != 1) {
+      sd.digestAlgs.length != 1 ||
+      sd.certs.any((c) => !c.inProfile)) {
     return null;
   }
   final si = sd.signers.first;
@@ -795,29 +797,7 @@ SigKind? _signatureKind(_AlgorithmId a, CmsHash h) {
   }
   if (oid == oidRsa) return _nullOrAbsent(params) ? SigKind.pkcs1 : null;
   if (oid != oidRsaPss || params == null) return null;
-  // RSASSA-PSS-params: the hash, MGF1 with the same hash, a salt as long as
-  // the hash, the trailer field 1
-  final input = Der(params);
-  final seq = input.read(Tag.sequence);
-  if (seq == null || !input.isEmpty) return null;
-  var e = seq.read(Tag.context(0));
-  if (e == null) return null;
-  final hashAlg = _readAlgorithm(e);
-  if (hashAlg == null || _plainHash(hashAlg) != h || !e.isEmpty) return null;
-  e = seq.read(Tag.context(1));
-  final mgf = e?.read(Tag.sequence);
-  if (mgf == null || !e!.isEmpty || mgf.readOid() != oidMgf1) return null;
-  final mgfHash = _readAlgorithm(mgf);
-  if (mgfHash == null || _plainHash(mgfHash) != h || !mgf.isEmpty) return null;
-  e = seq.read(Tag.context(2));
-  final salt = e?.readInt64();
-  if (salt == null || !e!.isEmpty || salt != h.size) return null;
-  if (seq.peek(Tag.context(3))) {
-    e = seq.read(Tag.context(3));
-    final trailer = e?.readInt64();
-    if (trailer == null || !e!.isEmpty || trailer != 1) return null;
-  }
-  return seq.isEmpty ? SigKind.pss : null;
+  return pssHash(params) == h ? SigKind.pss : null;
 }
 
 /// Whether a public key is in the profile for an algorithm: ECDSA on P-256
@@ -844,9 +824,7 @@ bool _verifyRaw(Object? pub, SigKind kind, CmsHash h, Uint8List message, Uint8Li
 
 /// [p]'s subject is [c]'s issuer and [p]'s key verifies [c]'s signature.
 bool _issuedBy(CmsCertificate c, CmsCertificate p) {
-  if (!sameBytes(p.rawSubject, c.rawIssuer) || !c.signatureInProfile) return false;
-  final kind = p.publicKey is RsaKey ? SigKind.pkcs1 : SigKind.ecdsa;
-  return _keyFits(kind, p.publicKey) && c.signedBy(p);
+  return sameBytes(p.rawSubject, c.rawIssuer) && c.signedBy(p);
 }
 
 /// Builds a path greedily, without backtracking: from the last certificate,
@@ -878,15 +856,14 @@ bool _issuedBy(CmsCertificate c, CmsCertificate p) {
 /// count).
 bool _pathAllowed(List<CmsCertificate> path, bool tsa) {
   final leaf = path.first;
-  var usage =
-      !leaf.hasExtension(oidKeyUsage) || leaf.keyUsage & (keyUsageDigitalSignature | keyUsageContentCommitment) != 0;
-  if (tsa) usage = leaf.extKeyUsage.contains(oidExtKeyUsageTimeStamping);
+  var usage = !leaf.hasKeyUsage || leaf.keyUsage & (keyUsageDigitalSignature | keyUsageContentCommitment) != 0;
+  if (tsa) usage = leaf.timeStamping;
   if (!usage || leaf.unknownCritical) return false;
   for (var i = 0; i < path.length - 2; i++) {
     final c = path[i + 1];
-    final limited = c.maxPathLen > 0 || (c.maxPathLen == 0 && c.maxPathLenZero);
-    final certSign = !c.hasExtension(oidKeyUsage) || c.keyUsage & keyUsageCertSign != 0;
-    if (!c.basicConstraintsValid || !c.isCA || !certSign || c.unknownCritical || (limited && i > c.maxPathLen)) {
+    final pathLen = c.pathLen;
+    final certSign = !c.hasKeyUsage || c.keyUsage & keyUsageCertSign != 0;
+    if (!c.basicConstraintsValid || !c.isCA || !certSign || c.unknownCritical || (pathLen != null && i > pathLen)) {
       return false;
     }
   }

@@ -1014,6 +1014,12 @@ func folderSource(root string) ([]importItem, error) {
 	if err != nil {
 		return nil, err
 	}
+	baseInfo, err := os.Lstat(base)
+	if err != nil {
+		return nil, err
+	}
+	// the folders listed, by path, to open each file through them
+	folders := map[string]*listedFolder{base: {path: base, info: baseInfo}}
 	var items []importItem
 	err = filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -1027,15 +1033,21 @@ func folderSource(root string) ([]importItem, error) {
 			return err
 		}
 		item := importItem{path: filepath.ToSlash(rel)}
+		parent := folders[filepath.Dir(p)]
 		switch {
 		case d.IsDir():
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			folders[p] = &listedFolder{parent: parent, path: p, info: info}
 		case d.Type().IsRegular():
 			info, err := d.Info()
 			if err != nil {
 				return err
 			}
 			item.size = info.Size()
-			item.open = func() (io.ReadCloser, error) { return openListed(p, info) }
+			item.open = func() (io.ReadCloser, error) { return openListedIn(parent, p, info) }
 		default: // links and special files
 			return nil
 		}
@@ -1043,6 +1055,14 @@ func folderSource(root string) ([]importItem, error) {
 		return nil
 	})
 	return items, err
+}
+
+// listedFolder is a folder that a folder import listed: the root (parent nil)
+// or a folder in it.
+type listedFolder struct {
+	parent *listedFolder
+	path   string
+	info   fs.FileInfo
 }
 
 // openListed opens the file at path that a folder import listed as listed.
@@ -1664,6 +1684,9 @@ func sqlarItem(ctx context.Context, conn *dbConn, rawName, rawMode, rawMtime, ra
 		return importItem{}, false, nil
 	}
 	return importItem{path: name, size: size, open: func() (io.ReadCloser, error) {
+		if r, ok, err := sqlarStream(ctx, conn, name, size, key); ok {
+			return r, err
+		}
 		data, err := sqlarData(ctx, conn, name, key)
 		if err != nil {
 			return nil, err
@@ -1684,6 +1707,48 @@ func sqlarItem(ctx context.Context, conn *dbConn, rawName, rawMode, rawMtime, ra
 		return damaged{&wholeStream{ReadCloser: zr, src: src}}, nil
 	}}, true, nil
 }
+
+// sqlarStream opens the data of an archive entry found by rowid for reading
+// piece by piece: stored data as it is, zlib data through the inflater with
+// the same checks of the stream's end. Not ok when it cannot (a table without
+// rowid, a value that is not a BLOB), and the caller reads the data whole.
+func sqlarStream(ctx context.Context, conn *dbConn, name string, size int64, key sqlarKey) (io.ReadCloser, bool,
+	error) {
+	if key.column == "" {
+		return nil, false, nil
+	}
+	blob := openSQLarBlob(conn.Conn, key.rowid)
+	if blob == nil {
+		return nil, false, nil
+	}
+	// the open BLOB holds the read transaction: the row's type cannot change
+	var dataType string
+	err := conn.QueryRowContext(ctx, "SELECT typeof(data) FROM sqlar WHERE "+key.column+" = ?", key.rowid).
+		Scan(&dataType)
+	if err != nil || dataType != "blob" {
+		blob.Close()
+		return nil, false, nil
+	}
+	// zlib-compressed unless it is as long as the file
+	if blob.size == size {
+		return damaged{blob}, true, nil
+	}
+	src := bufio.NewReaderSize(blob, sqlarChunk) // an io.ByteReader: zlib reads no further than the stream
+	zr, err := zlib.NewReader(src)
+	if err != nil {
+		blob.Close()
+		return nil, true, fmt.Errorf("%w: the archive entry %q is damaged: %w", ErrDamagedArchive, name, err)
+	}
+	return damaged{&wholeStream{ReadCloser: closeBoth{zr, blob}, src: src}}, true, nil
+}
+
+// closeBoth reads from a ReadCloser and closes it and then a second one.
+type closeBoth struct {
+	io.ReadCloser
+	then io.Closer
+}
+
+func (c closeBoth) Close() error { return errors.Join(c.ReadCloser.Close(), c.then.Close()) }
 
 // openSQLite opens a plain SQLite database (not a container) on one
 // connection; mode is "rw" or "ro".

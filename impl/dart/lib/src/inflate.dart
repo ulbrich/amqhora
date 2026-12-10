@@ -1,6 +1,7 @@
-/// Inflating with zlib's own `inflate` from the system's zlib, which reports
-/// where the compressed data ends: `dart:io`'s [ZLibDecoder] accepts data
-/// that is cut off, or that goes on after its end, without a word.
+/// Inflating that reports where the compressed data ends: `dart:io`'s
+/// [ZLibDecoder] accepts data that is cut off, or that goes on after its
+/// end, without a word. zlib's own `inflate` from the system's zlib where
+/// there is one, else an inflater in Dart (RFC 1950, 1951).
 library;
 
 import 'dart:ffi';
@@ -8,6 +9,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
+
+part 'inflate_dart.dart';
 
 /// `z_stream` of zlib.h; `uLong` is [UnsignedLong], so the layout holds on
 /// every ABI.
@@ -53,13 +56,11 @@ final class _Zlib {
     : init = lib.lookupFunction<_InitC, _Init>('inflateInit2_'),
       inflate = lib.lookupFunction<_InflateC, _Inflate>('inflate'),
       end = lib.lookupFunction<_EndC, _End>('inflateEnd'),
-      finalizer = NativeFinalizer(lib.lookup<NativeFunction<Void Function(Pointer<Void>)>>('inflateEnd')),
       version = lib.lookupFunction<_VersionC, _VersionC>('zlibVersion')();
 
   final _Init init;
   final _Inflate inflate;
   final _End end;
-  final NativeFinalizer finalizer;
   final Pointer<Utf8> version;
 
   /// The system's zlib; `null` if there is none (Windows has none by
@@ -81,54 +82,94 @@ final class _Zlib {
   }();
 }
 
-/// A zlib stream and its buffers in one block. If its reader gives up on
-/// it (an error further up, or a caller that stops reading), the finalizer
-/// ends the stream, which frees zlib's state and window; the block itself,
-/// the `z_stream` and two pieces, stays allocated then.
+/// Who inflates: the system's [zlib] where there is one, else [dart].
+enum InflateBackend { zlib, dart }
+
+/// The backends this machine has, the one chosen first.
+List<InflateBackend> get availableInflateBackends => [
+  if (_Zlib.instance != null) InflateBackend.zlib,
+  InflateBackend.dart,
+];
+
+/// The backend that inflates here.
+InflateBackend get inflateBackend => _forced ?? availableInflateBackends.first;
+
+InflateBackend? _forced;
+
+/// For tests: inflate with [backend] from now on, or with the usual one
+/// again (`null`). Throws a [StateError] for a backend that is not
+/// available.
+void debugUseInflateBackend(InflateBackend? backend) {
+  if (backend != null && !availableInflateBackends.contains(backend)) {
+    throw StateError('${backend.name} is not available here');
+  }
+  _forced = backend;
+}
+
+/// For tests: how many zlib streams are open. Reading to the end, or
+/// failing, frees a stream at once; one whose reader stops partway is freed
+/// once the reader is collected.
+int get debugOpenInflateContexts => _openStreams;
+int _openStreams = 0;
+
+/// A zlib stream and its buffers in one native block. If its reader gives
+/// up on it (an error further up, or a caller that stops reading), the
+/// finalizer ends the stream, which frees zlib's state and window, and then
+/// frees the block. A [NativeFinalizer] could do only one of the two, in no
+/// order with a second one.
 final class _Stream implements Finalizable {
   _Stream(this.zlib, int step) : block = calloc<Uint8>(sizeOf<_ZStream>() + step + _outStep) {
     z = block.cast();
     input = block + sizeOf<_ZStream>();
     output = input + step;
+    _openStreams++;
+    _finalizer.attach(this, (zlib, block, started), detach: this);
+  }
+
+  static final _finalizer = Finalizer<(_Zlib, Pointer<Uint8>, _Started)>((token) {
+    final (zlib, block, started) = token;
+    _release(zlib, block, started);
+  });
+
+  static void _release(_Zlib zlib, Pointer<Uint8> block, _Started started) {
+    if (started.value) zlib.end(block.cast());
+    calloc.free(block);
+    _openStreams--;
   }
 
   final _Zlib zlib;
   final Pointer<Uint8> block;
   late final Pointer<_ZStream> z;
   late final Pointer<Uint8> input, output;
-  var _started = false;
+  final started = _Started();
 
   void start(bool raw) {
     if (zlib.init(z, raw ? -15 : 15, zlib.version, sizeOf<_ZStream>()) != _zOk) {
       throw StateError('zlib could not start inflating (out of memory?)');
     }
-    _started = true;
-    zlib.finalizer.attach(this, z.cast(), detach: this);
+    started.value = true;
   }
 
   void close() {
-    if (_started) {
-      zlib.finalizer.detach(this);
-      zlib.end(z);
-    }
-    calloc.free(block);
+    _finalizer.detach(this);
+    _release(zlib, block, started);
   }
 }
 
-/// Whether [inflateExactly] uses zlib's `inflate` here (else [ZLibDecoder]).
-bool get hasZlib => _Zlib.instance != null;
-
-/// Inflates [input] (raw deflate if [raw], else the zlib format), [step]
-/// bytes of it at a time, in pieces of at most 64 KiB. Throws a
-/// [FormatException] for damaged data, data that ends before the end of the
-/// compressed stream, and data after its end. `null` without the system's
-/// zlib.
-Iterable<Uint8List>? inflateExactly(Iterable<List<int>> input, {required bool raw, required int step}) {
-  final zlib = _Zlib.instance;
-  if (zlib == null) return null;
-  return _inflate(zlib, input, raw: raw, step: step);
+/// Whether `inflateInit2_` succeeded, shared by a stream and its finalizer.
+final class _Started {
+  var value = false;
 }
 
+/// Inflates [input] (raw deflate if [raw], else the zlib format), [step]
+/// bytes of it at a time, in pieces of at most 64 KiB, with
+/// [inflateBackend]. Throws a [FormatException] for damaged data, data that
+/// ends before the end of the compressed stream, and data after its end.
+Iterable<Uint8List> inflateExactly(Iterable<List<int>> input, {required bool raw, required int step}) =>
+    switch (inflateBackend) {
+      InflateBackend.zlib => _inflate(_Zlib.instance!, input, raw: raw, step: step),
+      InflateBackend.dart => _DartInflater(input, raw).run(),
+    };
 Iterable<Uint8List> _inflate(_Zlib zlib, Iterable<List<int>> input, {required bool raw, required int step}) sync* {
   final stream = _Stream(zlib, step);
   final z = stream.z, inBuffer = stream.input, outBuffer = stream.output;

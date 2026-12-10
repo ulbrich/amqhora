@@ -462,6 +462,8 @@ theorem signVersion_same {file version sid signer publicKey now s s'}
 theorem signContainer_same {sid signer publicKey now s s'}
     (h : signContainer sid signer publicKey now s = .ok s') : SameTree s s' := by
   simp only [signContainer] at h; same_tree h
+theorem augmentSignature_same {sid a s s'} (h : augmentSignature sid a s = .ok s') : SameTree s s' := by
+  rw [augmentSignature_shape h]; exact ⟨rfl, rfl, rfl, rfl⟩
 theorem addKey_same {wid secret label dataKey keyId now s s'}
     (h : addKey wid secret label dataKey keyId now s = .ok s') : SameTree s s' := by
   simp only [addKey] at h; same_tree h
@@ -850,6 +852,7 @@ theorem op_versionInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : Version
   | signVersion => exact (signVersion_same h).inv vinv
   | signContainer => exact (signContainer_same h).inv vinv
   | verify => exact verify_ok h ▸ vinv
+  | augmentSignature => exact (augmentSignature_same h).inv vinv
   | addKey => exact (addKey_same h).inv vinv
   | unlock => exact (unlock_same h).inv vinv
   | lock => exact (lock_same h).inv vinv
@@ -919,6 +922,9 @@ theorem signVersion_chunk {file version sid signer publicKey now s s'}
 theorem signContainer_chunk {sid signer publicKey now s s'}
     (h : signContainer sid signer publicKey now s = .ok s') : s'.chunkSize = s.chunkSize := by
   simp only [signContainer] at h; chunk_same h
+theorem augmentSignature_chunk {sid a s s'} (h : augmentSignature sid a s = .ok s') :
+    s'.chunkSize = s.chunkSize := by
+  rw [augmentSignature_shape h]
 theorem addKey_chunk {wid secret label dataKey keyId now s s'}
     (h : addKey wid secret label dataKey keyId now s = .ok s') : s'.chunkSize = s.chunkSize := by
   simp only [addKey] at h; chunk_same h
@@ -966,6 +972,7 @@ theorem op_chunkSize {op : Op} {s s' : State} (h : op.apply s = .ok s') : s'.chu
   | signVersion => exact signVersion_chunk h
   | signContainer => exact signContainer_chunk h
   | verify => rw [verify_ok h]
+  | augmentSignature => exact augmentSignature_chunk h
   | addKey => exact addKey_chunk h
   | unlock => exact unlock_chunk h
   | lock => exact lock_chunk h

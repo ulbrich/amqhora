@@ -103,7 +103,8 @@ func TestSealedValuesAreBound(t *testing.T) {
 		check(t, c.Unlock(ctx, "pw"))
 		return c
 	}
-	rawSQL(t, path, "UPDATE blob_chunks SET data = CAST(substr(data, 1, length(data) - 1) || x'00' AS BLOB)")
+	// always a different last byte: with a random key and nonce it is 0x00 about once in 256 runs
+	rawSQL(t, path, "UPDATE blob_chunks SET data = CAST(substr(data, 1, length(data) - 1) || CASE WHEN substr(data, -1) = x'00' THEN x'01' ELSE x'00' END AS BLOB)")
 	if _, err := open().Read(ctx, a); !errors.Is(err, amqhora.ErrCorrupt) {
 		t.Fatalf("changed chunk: %v", err)
 	}
