@@ -780,9 +780,9 @@ public class Container private constructor(
 
     /**
      * Merges [other], another copy of this container, into this one, in one transaction, and returns the conflicts
-     * it fixed, sorted by kind name and ID. [other] does not change. The result does not depend on which copy merges
-     * which: `a.merge(b)` leaves `a` as `b.merge(a)` leaves `b`, and merging again changes nothing. Only what differs
-     * is written.
+     * it fixed that changed this copy, sorted by kind name and ID. [other] does not change. The result does not depend
+     * on which copy merges which: `a.merge(b)` leaves `a` as `b.merge(a)` leaves `b`, and merging again changes nothing
+     * and reports nothing. Only what differs is written.
      *
      * It fails with `OTHER_CONTAINER` for a copy of another container, `WRONG_KEY` if the copies have different data
      * keys, and `LOCKED` if either has keys but neither is unlocked. Afterwards this container is unlocked if either

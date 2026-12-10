@@ -304,6 +304,10 @@ pub(crate) struct ZipEntry {
     crc: u32,
     compressed: u64,
     offset: u64,
+    /// The flags and name bytes of the directory, which the local header
+    /// must repeat.
+    flags: u16,
+    raw_name: Vec<u8>,
 }
 
 impl ZipEntry {
@@ -324,7 +328,69 @@ impl ZipEntry {
         let start = extra + extra_length;
         Ok((extra, start, start + self.compressed))
     }
+
+    /// Where the entry ends: its local header, data and data descriptor.
+    /// `DamagedArchive` unless the local header repeats what the directory
+    /// says (name, method, the flags of `SAME_FLAGS` and, without a data
+    /// descriptor, CRC-32 and sizes), and so does the data descriptor, with
+    /// or without its signature. Reads no further than `limit`.
+    fn local_end(&self, file: &File, limit: u64) -> Result<u64> {
+        let differs = || damaged(format!("the local header of the ZIP entry {:?} differs", self.name));
+        let header = read_at(file, self.offset, LOCAL_RECORD as usize)?;
+        let mut h = Cursor { data: &header, at: 0 };
+        if h.u32() != Some(LOCAL_HEADER) {
+            return Err(damaged("the local header of a ZIP entry was not found"));
+        }
+        let fields = (|| {
+            h.bytes(2)?;
+            let (flags, method) = (h.u16()?, h.u16()?);
+            h.bytes(4)?;
+            let (crc, compressed, size) = (h.u32()?, h.u32()?, h.u32()?);
+            Some((flags, method, crc, u64::from(compressed), u64::from(size), h.u16()?, h.u16()?))
+        })();
+        let Some((flags, method, crc, compressed, size, name_length, extra_length)) = fields else {
+            return Err(differs());
+        };
+        if flags & SAME_FLAGS != self.flags & SAME_FLAGS || method != self.method {
+            return Err(differs());
+        }
+        if read_at(file, self.offset + LOCAL_RECORD, usize::from(name_length))? != self.raw_name {
+            return Err(differs());
+        }
+        let end = self.offset + LOCAL_RECORD + u64::from(name_length) + u64::from(extra_length) + self.compressed;
+        if flags & DESCRIPTOR_FLAG == 0 {
+            if crc != self.crc || compressed != self.compressed || size != self.size {
+                return Err(differs());
+            }
+            return Ok(end);
+        }
+        // the descriptor, with or without its signature, repeats the directory
+        if end >= limit {
+            return Err(differs());
+        }
+        let d = read_at(file, end, (limit - end).min(16) as usize)?;
+        let repeats = |at: usize| {
+            let mut c = Cursor { data: &d, at };
+            c.u32() == Some(self.crc)
+                && c.u32().map(u64::from) == Some(self.compressed)
+                && c.u32().map(u64::from) == Some(self.size)
+        };
+        if d.len() >= 16 && d[..4] == DESCRIPTOR.to_le_bytes() && repeats(4) {
+            return Ok(end + 16);
+        }
+        if repeats(0) {
+            return Ok(end + 12);
+        }
+        Err(differs())
+    }
 }
+
+/// The signature of a data descriptor, which may precede it.
+const DESCRIPTOR: u32 = 0x0807_4b50;
+/// The flag of a data descriptor after the data.
+const DESCRIPTOR_FLAG: u16 = 8;
+/// The flags a local header must repeat: encrypted, data descriptor, UTF-8.
+const SAME_FLAGS: u16 = 1 | DESCRIPTOR_FLAG | UTF8_FLAG;
 
 /// Reads a ZIP file: the directory at once, the content of each entry on
 /// demand and piece by piece.
@@ -420,9 +486,10 @@ impl ZipReader {
             first = first.min(entry.offset);
             entries.push(entry);
         }
-        // a reader that goes by the directory would see other entries
-        if c.u32() == Some(CENTRAL_HEADER) {
-            return Err(damaged("the ZIP end record counts fewer entries than the directory holds"));
+        // the directory holds exactly the entries the end record counts: a
+        // reader that goes by the directory would see other entries
+        if c.at != directory.len() {
+            return Err(damaged("the ZIP directory holds more than its entries"));
         }
         // nothing in front of the first entry: no prepended data whose
         // offsets other readers would shift
@@ -436,8 +503,9 @@ impl ZipReader {
     /// writes anything and after it checked its target: a stored entry as
     /// long as its content, data inside the file and before the directory,
     /// a CRC-32 of 0 only for empty content (no other CRC-32 is 0 so
-    /// rarely), and no entry's data reaching into the next entry.
-    /// `DamagedArchive` otherwise.
+    /// rarely), local headers and data descriptors that repeat the
+    /// directory, and no entry (its local header, data and data descriptor)
+    /// reaching into the next entry. `DamagedArchive` otherwise.
     pub(crate) fn check(&self) -> Result<()> {
         for e in self.entries.iter().filter(|e| !e.is_dir) {
             if e.method == STORED && e.compressed != e.size {
@@ -455,8 +523,7 @@ impl ZipReader {
         order.sort_by_key(|e| e.offset);
         for (k, e) in order.iter().enumerate() {
             let next = order.get(k + 1).map_or(self.directory, |n| n.offset);
-            let (_, _, end) = e.data_range(&self.file)?;
-            if end > next {
+            if e.local_end(&self.file, next)? > next {
                 return Err(damaged(format!("the ZIP entry {:?} overlaps another", e.name)));
             }
         }
@@ -526,14 +593,20 @@ fn read_central(c: &mut Cursor<'_>) -> Result<Option<ZipEntry>> {
         Err(_) => raw_name.iter().map(|&b| char::from(b)).collect(),
     };
     if let Some(dir) = name.strip_suffix('/') {
+        // a folder holds no data, and no reader may see a method it lacks
+        if method != STORED && method != DEFLATED || compressed != 0 || uncompressed != 0 {
+            return Err(damaged("a ZIP folder entry has data"));
+        }
         return Ok(Some(ZipEntry {
             name: dir.to_owned(),
             is_dir: true,
             size: 0,
-            method: STORED,
-            crc: 0,
+            method,
+            crc,
             compressed: 0,
             offset,
+            flags,
+            raw_name: raw_name.to_vec(),
         }));
     }
     // what the entry declares is checked before anything is read; its
@@ -541,7 +614,17 @@ fn read_central(c: &mut Cursor<'_>) -> Result<Option<ZipEntry>> {
     if method != STORED && method != DEFLATED {
         return Err(damaged(format!("ZIP compression method {method} is not supported")));
     }
-    Ok(Some(ZipEntry { name, is_dir: false, size: uncompressed, method, crc, compressed, offset }))
+    Ok(Some(ZipEntry {
+        name,
+        is_dir: false,
+        size: uncompressed,
+        method,
+        crc,
+        compressed,
+        offset,
+        flags,
+        raw_name: raw_name.to_vec(),
+    }))
 }
 
 /// `left` bytes of a file from `at`.

@@ -960,8 +960,11 @@ void main() {
       addTearDown(b.close);
       final sid = b.signVersion(f, v, AmqhoraSigningKey(Uint8List(32)));
       bdb.execute("UPDATE signatures SET payload = x'ff'");
-      expect(a.merge(b), [AmqhoraConflict(AmqhoraConflictKind.unsigned, sid)]);
+      // a never had the signature: nothing to report there; b loses it
+      expect(a.merge(b), isEmpty);
       expect(a.signatures(), isEmpty);
+      expect(b.merge(a), [AmqhoraConflict(AmqhoraConflictKind.unsigned, sid)]);
+      expect(b.signatures(), isEmpty);
     });
 
     test('version strings with numbers of any size', () {

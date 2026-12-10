@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -27,10 +28,13 @@ func (c *Container) Seal(ctx context.Context, id ID) error {
 		if err := c.requireKey(ctx); err != nil {
 			return err
 		}
+		// the order of the random draws (conformance/README.md): nodes,
+		// versions and content by ID or hash, previews by node and size
 		sub, err := c.subtreeIDs(ctx, id)
 		if err != nil {
 			return err
 		}
+		slices.SortFunc(sub, cmpID)
 		type plainVersion struct {
 			id, node ID
 			hash     []byte
@@ -51,6 +55,7 @@ func (c *Container) Seal(ctx context.Context, id ID) error {
 				return err
 			}
 		}
+		slices.SortFunc(plain, func(x, y plainVersion) int { return cmpID(x.id, y.id) })
 		for _, v := range plain {
 			if signed, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM signatures WHERE version_id = ?)", v.id[:]); err != nil || signed {
 				return or(err, fail(CodeSigned, "version %s is signed", v.id))
@@ -70,6 +75,7 @@ func (c *Container) Seal(ctx context.Context, id ID) error {
 				oldHashes = append(oldHashes, v.hash)
 			}
 		}
+		slices.SortFunc(oldHashes, bytes.Compare)
 		type sealedTexts struct{ comment, createdBy any }
 		texts := make([]sealedTexts, len(plain))
 		for i, v := range plain {
@@ -103,17 +109,14 @@ func (c *Container) Seal(ctx context.Context, id ID) error {
 			}
 			changed[id] = true
 		}
-		stored := map[string]bool{}
-		for i, v := range plain {
-			b := checked[string(v.hash)]
-			if !stored[string(v.hash)] {
-				if err := c.storeResealed(ctx, b); err != nil {
-					return err
-				}
-				stored[string(v.hash)] = true
+		for _, old := range oldHashes {
+			if err := c.storeResealed(ctx, checked[string(old)]); err != nil {
+				return err
 			}
+		}
+		for i, v := range plain {
 			if _, err := c.conn.ExecContext(ctx, "UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?",
-				b.newHash, texts[i].comment, texts[i].createdBy, v.id[:]); err != nil {
+				checked[string(v.hash)].newHash, texts[i].comment, texts[i].createdBy, v.id[:]); err != nil {
 				return err
 			}
 			changed[v.node] = true
@@ -267,7 +270,7 @@ func (c *Container) reseal(from *dataKey, place, value []byte, text bool) ([]byt
 func (c *Container) resealNames(ctx context.Context, from *dataKey) error {
 	type sealedName struct{ id, value []byte }
 	var names []sealedName
-	if err := c.eachRow(ctx, "SELECT id, name FROM nodes WHERE typeof(name) = 'blob'", nil, func(rows *sql.Rows) error {
+	if err := c.eachRow(ctx, "SELECT id, name FROM nodes WHERE typeof(name) = 'blob' ORDER BY id", nil, func(rows *sql.Rows) error {
 		var n sealedName
 		err := rows.Scan(&n.id, &n.value)
 		names = append(names, n)
@@ -300,7 +303,7 @@ func (c *Container) resealTexts(ctx context.Context, from *dataKey) error {
 		comment, createdBy any
 	}
 	var texts []sealedText
-	if err := c.eachRow(ctx, "SELECT id, comment, created_by FROM versions WHERE typeof(comment) = 'blob' OR typeof(created_by) = 'blob'",
+	if err := c.eachRow(ctx, "SELECT id, comment, created_by FROM versions WHERE typeof(comment) = 'blob' OR typeof(created_by) = 'blob' ORDER BY id",
 		nil, func(rows *sql.Rows) error {
 			var t sealedText
 			err := rows.Scan(&t.id, &t.comment, &t.createdBy)
@@ -334,7 +337,7 @@ func (c *Container) resealTexts(ctx context.Context, from *dataKey) error {
 // checkBlob does.
 func (c *Container) checkSealedBlobs(ctx context.Context, from *dataKey) ([]*checkedBlob, error) {
 	var hashes [][]byte
-	if err := c.eachRow(ctx, "SELECT hash FROM blobs WHERE encryption IS NOT NULL", nil, func(rows *sql.Rows) error {
+	if err := c.eachRow(ctx, "SELECT hash FROM blobs WHERE encryption IS NOT NULL ORDER BY hash", nil, func(rows *sql.Rows) error {
 		var h []byte
 		err := rows.Scan(&h)
 		hashes = append(hashes, h)
@@ -381,7 +384,7 @@ func (c *Container) resealPreviews(ctx context.Context, from *dataKey) error {
 		data  []byte
 	}
 	var previews []sealedPreview
-	if err := c.eachRow(ctx, "SELECT node_id, max_px, data FROM previews WHERE encryption IS NOT NULL", nil,
+	if err := c.eachRow(ctx, "SELECT node_id, max_px, data FROM previews WHERE encryption IS NOT NULL ORDER BY node_id, max_px", nil,
 		func(rows *sql.Rows) error {
 			var p sealedPreview
 			err := rows.Scan(&p.node, &p.maxPx, &p.data)

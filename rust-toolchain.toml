@@ -1,0 +1,6 @@
+# The Rust toolchain of impl/rust and bench/rust, as .tool-versions pins Dart, Go and Flutter.
+# rustup reads this file and installs the toolchain on first use (or with `make setup`).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

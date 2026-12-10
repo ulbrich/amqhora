@@ -995,11 +995,11 @@ class ExchangeTest {
                 assertEquals(before, c.dump(), "$what: the failed import changed something")
             }
         }
-        // the data-descriptor flag with the right sizes in the directory
+        // the data-descriptor flag without a descriptor is damaged (README 2.13)
         testContainer(dir.resolve("descriptor.amqhora"), chunkSize = 4).first.use { c ->
             val path = dir.resolve("a.zip")
             Files.write(path, rawZip(listOf(entry("a.txt", "hello").copy(flags = 8))))
-            assertEquals(1, c.import(path, Archive.ZIP))
+            assertFailsWith<DamagedArchiveException> { c.import(path, Archive.ZIP) }
             // a CRC-32 of 0 for empty content is the right one
             val empty = dir.resolve("b.zip")
             Files.write(empty, rawZip(listOf(entry("empty.txt", ""))))

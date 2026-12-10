@@ -11,6 +11,7 @@ broken, so generating the tests also tests the model.
 -/
 import Amqhora
 import Lean.Data.Json
+import ExchangeVectors
 
 open Lean (Json ToJson toJson)
 open Amqhora
@@ -976,6 +977,24 @@ def encryptionScenarios : List (String × List (Time → Op)) := [
     unlockPw "newer", rekeyPw 21 "again", rekeyPw 22 "again"])
 ]
 
+/-- Scenarios of the encryption slice with their chunk size. The order of the
+random draws (conformance/README.md) shows only in the stored bytes, which
+`make conformance-cross` compares across the implementations: rows are created
+in another order than that of their IDs, content has several chunks, and
+nodes and versions several previews, comments and authors. -/
+def encryptionChunkScenarios : List (String × Nat × List (Time → Op)) := [
+  ("the order of random draws", 4, [
+    pw 10 "pw", .createFolder 7 0 "B", .createFolder 5 0 "A", .createFile 9 7 "z", .createFile 3 5 "y",
+    .createFile 4 7 "x", keepAll 9, keepAll 3, .write 9 109 "content of nine" txt (some "c9") (some "a9"),
+    .write 3 103 "three" txt (some "c3") none, .write 9 108 "nine again" txt none (some "b9"),
+    w 4 104 "four", .setPreview 9 (png 1) 128, .setPreview 9 (png 2) 32, .setPreview 3 (png 3) 64,
+    .setPreview 7 (png 4) 16, .setPreview 0 (png 5) 256, sealAt 7, sealAt 0, .createFile 2 0 "q",
+    .setPreview 2 (png 6) 64, .setPreview 2 (png 7) 16, ws 2 102 "sealed two" (some "c2") (some "a2"),
+    sealedFile 1 0 "p", .setPreview 2 (png 8) 32, .revert 9 109 110 (some "rc") (some "ra"),
+    .copy 7 0 (some "B2") [20, 21, 121, 22, 122], .useAsContainerPreview 9, .rename 1 "p2",
+    .softDelete 1, .restore 1 (some "p3"), rekeyPw 30 "new", raw 31 (rawKey 0), rekeyPw 32 "newer"])
+]
+
 def passwords : List Secret := [.password "pw", .password "other", .password "", .raw (rawKey 0), .raw [1, 2]]
 
 /-- Random step of the encryption slice: keys, locking, sealed names and
@@ -1379,63 +1398,113 @@ def Op.mapIds (f : Id → Id) : Op → Op
   | .rekey wid sec l d k t => .rekey (f wid) sec l d k t
   | op => op
 
+/-- The other copy's ID offset in the tests. -/
+def copyOffset : Nat := 1000000
+
 /-- IDs a copy creates are unique in practice (UUIDv7); in the tests, copy B
-adds `offset` to every ID above `top`, the largest ID of the base, so the
-copies never invent the same one. -/
-def shiftNew (top offset : Nat) (op : Op) : Op :=
+adds `offset` to every ID above `top`, the largest ID of the base, and below
+`copyOffset`, so the copies never invent the same one; IDs from
+`copyOffset` up name what another copy made. -/
+def shiftNew (top offset : Nat) (op : Op) (mask : UInt8 := 0x55) : Op :=
   -- data keys are random too: B's first or new data key differs from A's
-  let other (d : List UInt8) := d.map (· ^^^ 0x55)
-  match Op.mapIds (fun i => if i > top then i + offset else i) op with
+  let other (d : List UInt8) := d.map (· ^^^ mask)
+  match Op.mapIds (fun i => if i > top && i < copyOffset then i + offset else i) op with
   | .addKey wid sec l d k t => .addKey wid sec l (other d) (k + offset) t
   | .rekey wid sec l d k t => .rekey wid sec l (other d) (k + offset) t
   | op => op
 
-/-- The other copy's ID offset in the tests. -/
-def copyOffset : Nat := 1000000
+/-- A step of a merge case before the steps of `a` and `b`: an operation on
+copy A (0), B (1) or C (2), or a merge of copy `source` into copy `into`. -/
+inductive MergeStep where
+  | on (copy : Nat) (op : Time → Op)
+  | mergeInto (into source : Nat)
 
-/-- A merge case: `base` steps on a new container, then copy A takes `as`
-and copy B, a copy of the file opened anew (so locked), takes `bs`, a step
-every second, B half a second after A unless `tie`. Then A and B are
+def copyName (i : Nat) : String := (["a", "b", "c"].getD i "?")
+
+instance : Inhabited State := ⟨State.empty created⟩
+
+/-- The data keys copy `i` makes in `between`. IDs there are written as they
+are: those B and C make from `copyOffset` and twice that (`ofB`, `ofC`). -/
+def copyShift (i : Nat) (op : Op) : Op :=
+  if i == 0 then op else shiftNew (2 ^ 128) (i * copyOffset) op (if i == 1 then 0x55 else 0xAA)
+
+/-- When a step of copy `i` runs in `between`, after the second it starts:
+B half a second, C a quarter after A, unless `tie`. -/
+def copyDelay (i : Nat) (tie : Bool) : Nat := if tie then 0 else ([0, 500, 250].getD i 0)
+
+/-- A merge case: `base` steps on a new container. Copy B, and copy C if
+`between` uses it, are copies of the file opened anew (so locked). Then the
+steps of `between` run in order, one a second, each on its copy or a merge
+of one copy into another. Then copy A takes `as` and copy B takes `bs`, a
+step every second, B half a second after A unless `tie`. Then A and B are
 merged both ways, and the result merged again with A, with B and with
-itself; all must agree. With `other`, B is a different container. -/
+itself: the same state, and an empty report. With `other`, B is a
+different container. -/
 def runMergeCase (name : String) (base as bs : List (Time → Op)) (chunkSize := defaultChunkSize)
-    (tie := false) (other := false) : Except String (Json × List String) := do
+    (tie := false) (other := false) (between : List MergeStep := []) : Except String (Json × List String) := do
   let mut r : Run := { state := State.empty created chunkSize }
   let mut now := created
   for op in base do
     now := now + 1000
     r ← r.step name (op now)
   let top := r.state.maxId
-  let mut ra : Run := { state := r.state }
+  let dumpOf (s : State) := (stateJson s).compress
+  let bStart : State :=
+    if other then { State.empty created chunkSize with containerId := 2 ^ 128 - 2 }
+    else { r.state with unlocked := false }
+  let mut copies : Array State := #[r.state, bStart, { r.state with unlocked := false }]
+  let mut mid : Array Json := #[]
+  let mut midCodes : List String := []
+  for st in between do
+    match st with
+    | .on i op =>
+      now := now + 1000
+      let one ← ({ state := copies[i]! } : Run).step name (copyShift i (op (now + copyDelay i tie)))
+      copies := copies.set! i one.state
+      mid := mid.push ((one.steps[0]!).setObjVal! "copy" (toJson (copyName i)))
+      midCodes := one.errors ++ midCodes
+    | .mergeInto i k =>
+      let head := [("copy", toJson (copyName i)), ("op", toJson "merge"), ("from", toJson (copyName k))]
+      match merge copies[i]! copies[k]!, merge copies[k]! copies[i]! with
+      | .ok (m, cs), .ok (m', _) =>
+        unless m.wellFormed do throw s!"invariant broken by a merge between in case '{name}'"
+        unless dumpOf m == dumpOf m' do throw s!"merge between not symmetric in case '{name}'"
+        copies := copies.set! i m
+        mid := mid.push (Json.mkObj (head ++ [("expect", toJson "ok"),
+          ("conflicts", Json.arr (cs.map conflictJson).toArray), ("merged", stateJson m)]))
+        midCodes := cs.map (s!"conflict {·.kind}") ++ midCodes
+      | .error e, .error _ =>
+        mid := mid.push (Json.mkObj (head ++ [("expect", toJson e.code)]))
+        midCodes := e.code :: midCodes
+      | _, _ => throw s!"a merge between fails in one direction only in case '{name}'"
+  let mut ra : Run := { state := copies[0]! }
   let mut t := now
   for op in as do
     t := t + 1000
     ra ← ra.step name (op t)
-  let bStart : State :=
-    if other then { State.empty created chunkSize with containerId := 2 ^ 128 - 2 }
-    else { r.state with unlocked := false }
-  let mut rb : Run := { state := bStart }
+  let mut rb : Run := { state := copies[1]! }
   t := now + (if tie then 0 else 500)
   for op in bs do
     t := t + 1000
     rb ← rb.step name (shiftNew top copyOffset (op t))
-  let dumpOf (s : State) := (stateJson s).compress
   let common := [("name", toJson name), ("created_at", toJson created), ("chunk_size", toJson chunkSize),
     ("other_container", toJson other), ("base", Json.arr r.steps), ("a", Json.arr ra.steps),
-    ("b", Json.arr rb.steps)]
-  let errors := r.errors ++ ra.errors ++ rb.errors
+    ("b", Json.arr rb.steps)] ++ (if mid.isEmpty then [] else [("between", Json.arr mid)])
+  let errors := r.errors ++ midCodes ++ ra.errors ++ rb.errors
   match merge ra.state rb.state, merge rb.state ra.state with
   | .ok (m, cs), .ok (m', cs') =>
     unless m.wellFormed do throw s!"invariant broken by the merge in case '{name}'"
     unless dumpOf m == dumpOf m' do throw s!"merge not symmetric in case '{name}'"
-    unless cs == cs' do throw s!"conflicts not symmetric in case '{name}'"
     for (label, other) in [("A", ra.state), ("B", rb.state), ("itself", m)] do
       match merge m other with
-      | .ok (m2, _) =>
+      | .ok (m2, cs2) =>
         unless dumpOf m2 == dumpOf m do throw s!"merging again with {label} changes the result in case '{name}'"
+        unless cs2.isEmpty do throw s!"merging again with {label} reports conflicts in case '{name}'"
       | .error e => throw s!"merging again with {label} fails with {e.code} in case '{name}'"
     return (Json.mkObj (common ++ [("expect", toJson "ok"), ("merged", stateJson m),
-      ("conflicts", Json.arr (cs.map conflictJson).toArray)]), cs.map (s!"conflict {·.kind}") ++ errors)
+      ("conflicts", Json.arr (cs.map conflictJson).toArray),
+      ("conflicts_b", Json.arr (cs'.map conflictJson).toArray)]),
+      (cs ++ cs').eraseDups.map (s!"conflict {·.kind}") ++ errors)
   | .error e, .error e' =>
     unless e == e' do throw s!"merge errors differ in case '{name}'"
     return (Json.mkObj (common ++ [("expect", toJson e.code)]), e.code :: errors)
@@ -1574,6 +1643,106 @@ def mergeScenarios : List (String × List (Time → Op) × List (Time → Op) ×
   ("a locked merge", [pw 90 "pw", lockAt], [], [], false, false),
   ("different data keys", [pw 90 "pw"], [rekeyPw 91 "new"], [], false, false),
   ("another container", [.createFile 1 0 "a"], [], [], false, true)
+]
+
+/-- File 1 with a head whose version string is 251 bytes long and ends in 99,
+`"10" ++ ".1.1" * 61 ++ ".1.99"` (ID 5098), a first child `….100` (ID
+5099) and branches `….99.1.1` to `….99.8.1` (IDs 5101 to 5108). The next
+branch, `….99.9.1`, is 255 bytes; `….99.10.1` would be 256, and the smallest
+free string at the head's level, `….101`, is a byte longer than the head. -/
+def versionEndingIn99 : List (Time → Op) :=
+  [.createFile 1 0 "a.txt", keepAll 1, w 1 991 "1"] ++ writes 1 992 8 "up to 9" ++ [w 1 1000 "10"] ++
+  ((List.range 62).map fun k =>
+    [w 1 (1001 + 2 * k) "sibling", .setHead 1 (1000 + 2 * k), w 1 (1002 + 2 * k) "deeper"]).flatten ++
+  writes 1 5001 98 "chain" ++ [w 1 5099 "first child"] ++
+  ((List.range 8).map fun b => [.setHead 1 5098, w 1 (5101 + b) "branch"]).flatten
+
+def onA (op : Time → Op) : MergeStep := .on 0 op
+def onB (op : Time → Op) : MergeStep := .on 1 op
+def onC (op : Time → Op) : MergeStep := .on 2 op
+
+/-- `op` at time `t`, whenever it runs: for steps of two copies at the same instant. -/
+def atTime (t : Time) (op : Time → Op) : Time → Op := fun _ => op t
+
+/-- An instant after every step of a case. -/
+def sameInstant : Time := created + 900000
+
+/-- IDs that copies B and C make, as the other copies name them. -/
+def ofB (i : Id) : Id := i + copyOffset
+def ofC (i : Id) : Id := i + 2 * copyOffset
+
+/-- Merge cases with up to three copies and merges between them, before the
+steps of `a` and `b` and the final merge of A and B: name, base, steps
+between, `a`, `b`, `tie`. -/
+def threeCopyScenarios :
+    List (String × List (Time → Op) × List MergeStep × List (Time → Op) × List (Time → Op) × Bool) := [
+  ("three copies: A merges B, then C", [.createFile 1 0 "a", keepAll 1, w 1 101 "1"],
+    [onB (w 1 (ofB 120) "B"), onC (w 1 (ofC 130) "C"), onC (.rename 1 "c"), .mergeInto 0 1, .mergeInto 0 2, .mergeInto 0 2],
+    [w 1 140 "A"], [], false),
+  ("three copies: B merges A after A merged C",
+    [.createFolder 1 0 "F", .createFile 2 1 "a", keepAll 2, w 2 102 "1"],
+    [onC (.createFile (ofC 30) 1 "c.txt"), onC (w (ofC 30) (ofC 131) "c"), onA (w 2 110 "A"), .mergeInto 0 2,
+     .mergeInto 1 0, onB (w 2 (ofB 120) "B"), onB (w (ofC 30) (ofB 121) "B on C's file")],
+    [w 2 111 "A2"], [.rename 2 "b"], false),
+  -- the second merge of a pair reports nothing and changes nothing
+  ("three copies: the same pair merged again and again", [.createFile 1 0 "a", keepAll 1, w 1 101 "1"],
+    [onA (w 1 110 "A"), onA (.createFile 10 0 "n.md"), onB (w 1 (ofB 120) "B"), onB (.createFile (ofB 20) 0 "n.md"),
+     .mergeInto 0 1, .mergeInto 0 1, .mergeInto 1 0, .mergeInto 1 0, .mergeInto 0 1,
+     onA (w 1 111 "A2"), .mergeInto 1 0, onB (.rename 1 "x"), .mergeInto 0 1, .mergeInto 0 1],
+    [], [], false),
+  ("three copies: tombstones travel",
+    [.createFolder 1 0 "F", .createFile 2 1 "x", w 2 102 "x", .createFile 3 0 "y", keepAll 3, w 3 103 "1",
+     w 3 104 "2", w 3 105 "3"],
+    [onC (.softDelete 1), onC (purgeAt 1), onC (.setKeepCopies 3 (some 0)), .mergeInto 0 2,
+     onB (w 2 (ofB 120) "B edits a purged file"), onB (.createFile (ofB 21) 1 "new in F"),
+     onB (w 3 (ofB 121) "4")],
+    [w 3 106 "A"], [], false),
+  -- the pruned version has the string 1.1.1 in A (renumbered there) and 2 in B
+  ("three copies: a version pruned under two strings", [.createFile 1 0 "a", keepAll 1, w 1 101 "1"],
+    [onA (w 1 110 "A"), onB (w 1 (ofB 120) "B"), .mergeInto 0 1, onA (.setKeepCopies 1 (some 0)),
+     onA (w 1 111 "A2"), onB (.setKeepCopies 1 (some 0)), onB (w 1 (ofB 121) "B2")],
+    [], [], false),
+  ("three copies: renamed in two, moved in the third",
+    [.createFolder 1 0 "F", .createFolder 2 0 "G", .createFile 3 1 "x"],
+    [onA (.rename 3 "y"), onA (.createFile 4 2 "x"), onB (.rename 3 "z"), onC (.move 3 2), .mergeInto 2 0,
+     .mergeInto 1 2, onA (.rename 3 "w")],
+    [], [], false),
+  ("three copies: one version string in each", [.createFile 1 0 "a", keepAll 1, w 1 101 "1"],
+    [onA (w 1 110 "A"), onC (w 1 (ofC 130) "C"), onB (w 1 (ofB 120) "B"), .mergeInto 2 1, .mergeInto 0 2],
+    [w 1 111 "A2"], [w 1 122 "B2"], false),
+  ("three copies: too long after repeated merges", versionEndingIn99,
+    [onA (.setHead 1 5098), onA (w 1 6001 "A"), onB (.setHead 1 5098), onB (w 1 (ofB 6002) "B"),
+     onC (.setHead 1 5098), onC (w 1 (ofC 6003) "C"), .mergeInto 0 1, .mergeInto 1 2, .mergeInto 0 2, .mergeInto 0 1],
+    [], [], false),
+  -- each copy's head is hard-deleted in the other: file 1 falls back to the
+  -- latest version, in the trash, so restored; file 2 to the latest live one
+  ("three copies: both heads hard-deleted",
+    [.createFile 1 0 "a", keepAll 1, w 1 101 "1", .createFile 2 0 "b", keepAll 2, w 2 102 "1"],
+    [onA (w 1 110 "A"), onA (w 2 111 "A"), onB (w 1 (ofB 120) "B"), onB (w 2 (ofB 121) "B"), .mergeInto 0 1,
+     .mergeInto 2 0,
+     onA (.setHead 1 110), onA (.setHead 2 111), onA (.softDeleteVersion 1 (ofB 120)),
+     onA (.softDeleteVersion 2 (ofB 121)), onA emptyTrashOp, onA (.softDeleteVersion 1 101),
+     onC (.setHead 1 (ofB 120)), onC (.setHead 2 (ofB 121)), onC (.softDeleteVersion 1 110),
+     onC (.softDeleteVersion 2 111), onC emptyTrashOp, .mergeInto 1 2],
+    [], [], false),
+  -- every version of the base made at one instant: A takes B's version with a
+  -- string at an ancestor's level and that ancestor as its parent; B keeps
+  -- the old parent, which is as old, so the larger ID decides between them
+  ("three copies: too long, then two parents of the same age", versionAt255.map (atTime (created + 1000)),
+    [onA (w 1 8001 "A"), onB (w 1 (ofB 8002) "B"), .mergeInto 0 1], [], [], false),
+  ("two copies at the same instant: the rest of the node order",
+    [.createFolder 1 0 "G", .createFile 2 0 "d", .createFile 3 0 "p", .createFile 4 0 "del", .createFile 5 0 "wr",
+     .createFile 6 0 "k"],
+    [onA (atTime sameInstant (.softDelete 2)), onB (atTime sameInstant (.setDeletable 2 false)),
+     onA (atTime sameInstant (.move 3 1)), onB (atTime sameInstant (.setDeletable 3 false)),
+     onA (atTime sameInstant (.setDeletable 4 false)), onB (atTime sameInstant (.setWritable 4 false)),
+     onA (atTime sameInstant (.setWritable 5 false)), onB (atTime sameInstant (.setKeepCopies 5 (some 3))),
+     onA (atTime sameInstant (.setKeepCopies 6 (some 3))), onB (atTime sameInstant (.setKeepCopies 6 (some 4)))],
+    [], [], false),
+  ("two copies write at the same instant", [.createFile 1 0 "a", keepAll 1, w 1 101 "1"],
+    [onA (atTime sameInstant (w 1 110 "A")), onB (atTime sameInstant (w 1 (ofB 120) "B")),
+     onA (atTime sameInstant (.setPreview 1 (png 1) 64)), onB (atTime sameInstant (.setPreview 1 (png 2) 64))],
+    [], [], false)
 ]
 
 /-- Random steps for one copy: tree, content, history, previews,
@@ -1715,8 +1884,10 @@ def main (args : List String) : IO UInt32 := do
   unless ← generate dir "signatures" signatureCodes signatures do return 1
   let encryption :=
     encryptionScenarios.map (fun (name, ops) => (runCase name ops, ops.length)) ++
+    encryptionChunkScenarios.map (fun (name, chunk, ops) => (runCase name ops chunk, ops.length)) ++
     (List.range 100).map fun i =>
-      (runRandomCase s!"random {i + 1}" (5000 + i) randomSteps randomEncryptionOp, randomSteps)
+      (runRandomCase s!"random {i + 1}" (5000 + i) randomSteps randomEncryptionOp
+        (if i % 2 == 0 then 4 else defaultChunkSize), randomSteps)
   unless ← generate dir "encryption" encryptionCodes encryption do return 1
   let copies :=
     copyScenarios.map (fun (name, ops) => (runCase name ops, ops.length)) ++
@@ -1727,8 +1898,12 @@ def main (args : List String) : IO UInt32 := do
   let merges :=
     mergeScenarios.map (fun (name, base, as, bs, tie, other) =>
       (runMergeCase name base as bs (tie := tie) (other := other), base.length + as.length + bs.length)) ++
+    threeCopyScenarios.map (fun (name, base, between, as, bs, tie) =>
+      (runMergeCase name base as bs (tie := tie) (between := between),
+        base.length + between.length + as.length + bs.length)) ++
     (List.range 100).map fun i =>
       (runRandomMergeCase s!"random {i + 1}" (7000 + i) (if i % 2 == 0 then 4 else defaultChunkSize), 50)
   unless ← generate dir "merge" mergeCodes merges do return 1
+  unless ← ExchangeVectors.generate dir stateJson opJson do return 1
   writeCrypto dir
   return 0

@@ -315,11 +315,18 @@ func TestMergeDropsASignatureWhosePayloadIsNotUTF8(t *testing.T) {
 	sid := get[ID](t)(b.SignVersion(ctx, f, v, ed25519.NewKeyFromSeed(make([]byte, 32)), ""))
 	_, err := b.conn.ExecContext(ctx, "UPDATE signatures SET payload = x'ff'")
 	ok(t, err)
-	conflicts := get[[]Conflict](t)(a.Merge(ctx, b))
+	// a never had the signature: nothing to report there; b loses it
+	if conflicts := get[[]Conflict](t)(a.Merge(ctx, b)); len(conflicts) != 0 {
+		t.Fatalf("conflicts %v, want none", conflicts)
+	}
+	if sigs := get[[]Signature](t)(a.Signatures(ctx)); len(sigs) != 0 {
+		t.Fatalf("signatures: %v", sigs)
+	}
+	conflicts := get[[]Conflict](t)(b.Merge(ctx, a))
 	if want := []Conflict{{ConflictUnsigned, sid}}; !reflect.DeepEqual(conflicts, want) {
 		t.Fatalf("conflicts %v, want %v", conflicts, want)
 	}
-	if sigs := get[[]Signature](t)(a.Signatures(ctx)); len(sigs) != 0 {
+	if sigs := get[[]Signature](t)(b.Signatures(ctx)); len(sigs) != 0 {
 		t.Fatalf("signatures: %v", sigs)
 	}
 }

@@ -68,10 +68,11 @@ type Conflict struct {
 func (c Conflict) String() string { return c.Kind.String() + " " + c.ID.String() }
 
 // Merge merges other, another copy of this container, into this one, in one
-// transaction, and returns the conflicts it fixed, sorted by kind and ID.
-// other does not change. The result does not depend on which copy merges
-// which: a.Merge(b) leaves a as b.Merge(a) leaves b, and merging again changes
-// nothing. Only what differs is written.
+// transaction, and returns the conflicts it fixed that changed this copy,
+// sorted by kind and ID. other does not change. The result does not depend on
+// which copy merges which: a.Merge(b) leaves a as b.Merge(a) leaves b, and
+// merging again changes nothing and reports nothing. Only what differs is
+// written.
 //
 // It returns, in this order, ErrOtherContainer for a copy of another
 // container, ErrCorrupt if in either copy the node with the root's ID is
@@ -620,6 +621,7 @@ func (m *mergeResult) run() {
 	m.mergeVersions()
 	m.fixVersionStrings()
 	m.chooseHeads()
+	m.conflicts = slices.DeleteFunc(m.conflicts, func(x Conflict) bool { return !m.isNew(x) })
 	m.prune()
 	m.mergePreviews()
 	m.mergeSignatures()
@@ -635,6 +637,48 @@ func (m *mergeResult) run() {
 		}
 		return cmpID(x.ID, y.ID)
 	})
+}
+
+// isNew reports whether x, which the fix-ups of steps 4 to 7 found, is new to
+// a, the copy merged into (Merge.isNew): a merge reports only what it changed
+// in a, so merging again reports nothing. Called after step 7, before pruning.
+func (m *mergeResult) isNew(x Conflict) bool {
+	switch x.Kind {
+	case ConflictRenamed, ConflictCycle, ConflictTooDeep, ConflictOrphaned:
+		old := m.a.nodes[x.ID]
+		if old == nil {
+			return true
+		}
+		n := m.nodes[x.ID]
+		if x.Kind == ConflictRenamed {
+			return n != nil && n.name != old.name
+		}
+		return n != nil && !sameID(n.parent, old.parent)
+	case ConflictRenumbered, ConflictTooLong:
+		old := m.a.versions[x.ID]
+		if old == nil {
+			return true
+		}
+		v := m.versions[x.ID]
+		return v != nil && (v.version != old.version || !sameID(v.parent, old.parent))
+	case ConflictRestored:
+		old := m.a.versions[x.ID]
+		return old == nil || old.deletedAt != nil
+	case ConflictBranch:
+		var mine, theirs, head *ID
+		if r := m.a.nodes[x.ID]; r != nil {
+			mine = r.head
+		}
+		if r := m.b.nodes[x.ID]; r != nil {
+			theirs = r.head
+		}
+		if n := m.nodes[x.ID]; n != nil {
+			head = n.head
+		}
+		// the merge added the second tip, or made a's head one
+		return !sameID(mine, head) || theirs != nil && m.a.versions[*theirs] == nil
+	}
+	return true
 }
 
 func (m *mergeResult) conflict(kind ConflictKind, id ID) {
@@ -1579,7 +1623,9 @@ func (m *mergeResult) mergeSignatures() {
 			delete(m.signatures, id)
 		} else if g.payload == nil || m.payload(v) != *g.payload {
 			delete(m.signatures, id)
-			m.conflict(ConflictUnsigned, id)
+			if m.a.signatures[id] != nil { // only what this merge changed in a (isNew)
+				m.conflict(ConflictUnsigned, id)
+			}
 		}
 	}
 }

@@ -677,6 +677,9 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   1980 to 2107 (earlier times become its first moment, later ones its last),
   and the extended timestamp field (0x5455) with the Unix seconds, rounded
   down, of which it keeps the low 32 bits.
+- **Order on export.** A ZIP file and an SQLite Archive list each folder
+  before what it holds, and the entries of one folder by their names'
+  bytes, as a depth-first walk. The conformance tests rely on this order.
 - `import(path, format, into)` adds what the folder or archive holds to a
   folder of the container, in one transaction: all of it or nothing. Folders
   that exist are reused. Every file gets one version, with a media type the
@@ -698,24 +701,42 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   every reader sees the same entries: the first entry starts the file (no
   data in front, as in self-extracting archives), the directory ends where
   the end record starts, and the end record's comment reaches the end of the
-  file. The data-descriptor flag (bit 3) is accepted when the directory's
-  sizes and CRC-32 are right. Archives are untrusted (R8): a damaged archive
-  is one whose entries overlap (from the local header to the end of the data,
-  also two entries that share one local header), whose CRC-32 is 0 for
-  content that is not empty, or whose content does not inflate to exactly
-  its declared size and CRC-32. No reader may fail in any other way on huge
+  file. The directory holds exactly the entries the end record counts, one
+  after the other, and nothing else. Each local header repeats its directory
+  entry: the name's bytes, the method, the flags for encryption (bit 0), a
+  data descriptor (bit 3) and UTF-8 (bit 11), and, without bit 3, the CRC-32
+  and both sizes. With bit 3 the local header's CRC-32 and sizes are not
+  read; a data descriptor (12 bytes, or 16 with its signature 0x08074b50)
+  follows the data and repeats the directory's. A folder entry (a name
+  ending with `/`) has both sizes 0 and the method stored or deflate.
+  Archives are untrusted (R8): a damaged archive is one that breaks any of
+  these rules, whose entries overlap (from the local header to the end of the
+  data and its data descriptor, also two entries that share one local
+  header), whose CRC-32 is 0 for content that is not empty, or whose content
+  does not inflate to exactly its declared size and CRC-32. No reader may fail in any other way on huge
   declared sizes, and an import holds one chunk at a time in memory.
 - In an SQLite Archive or a folder, a name that is not valid UTF-8 fails
   with `INVALID_NAME` at its entry, like any other invalid name; an `mtime`
   outside ±8.64 × 10^12 seconds makes the archive damaged.
+- An SQLite Archive marks a folder by its `mode` (`0o040000`), not by a
+  trailing `/`, which is ZIP's rule: a row whose name ends with `/` has an
+  empty last part and fails with `INVALID_NAME`, whatever its mode. Rows of
+  other modes than folder (`0o040000`), regular file (`0o100000`) and
+  symbolic link are skipped like links: no type bits (mode 0), FIFOs,
+  devices and sockets.
 - **Check order of an import.** First the archive is opened and its directory
   read: a folder that does not exist or is not a folder; for a ZIP file the
   end record and directory (ZIP64, encrypted entries, a name not UTF-8
-  despite its flag, an unsupported compression method); for an SQLite
+  despite its flag, an unsupported compression method, bytes in the
+  directory that are not one of the entries the end record counts, a folder
+  entry with a size or another method); for an SQLite
   Archive a file that is not one, no `sqlar` table, a `mode`, `mtime` or `sz`
   of the wrong type (all damaged). Then the target: `NOT_FOUND`,
   `NOT_A_FOLDER`. Then what the archive declares as a whole: sizes, ranges,
-  overlaps and a CRC-32 of 0 on content (damaged). Then the entries one by
+  overlaps, a CRC-32 of 0 on content, and local headers and data descriptors
+  that do not repeat the directory (damaged). What the directory and end
+  record hold on their own is checked in the first step; what needs the
+  local headers and the bytes around the data, in this one. Then the entries one by
   one in archive order (the directory's order for ZIP, by name for an SQLite
   Archive; in a folder each folder before what is inside it, a folder's
   entries by the bytes of their names), each with the checks of
@@ -731,8 +752,12 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   merge with (section 6). Deleted data is overwritten and the copy is vacuumed, so
   its free pages hold nothing. Sealed values stay sealed with the same keys.
 
-Exchange is outside the Lean model; every implementation tests it with unit
-tests.
+Exchange is outside the Lean model's operations, but an import is a sequence
+of them: `create_folder` and `create_file` for each entry, then `write`.
+`conformance/exchange.json` imports ZIP files and SQLite Archives built byte
+by byte from these rules, damaged ones included, and checks what an export
+writes (8.4). Folder import, sealed exchange and the too-large-for-ZIP error
+are unit-tested.
 
 ## 3. Operations and errors
 
@@ -762,7 +787,8 @@ the row says so, by unit tests); 📐 designed in this README, not implemented.
 | Encryption | `seal` (what is already stored), `rekey` (a new data key) (2.11) | ✅ |
 | Signatures | `sign_version`, `sign_container`, `verify`, `list_signatures` (Ed25519) | ✅ |
 | Signatures | CMS signatures (2.10) | 📐 |
-| Exchange | `export_clean_copy`, `export` and `import` (folder, ZIP, `sqlar`) (2.13); unit-tested | ✅ |
+| Exchange | `export` and `import` (folder, ZIP, `sqlar`) (2.13) | ✅ |
+| Exchange | `export_clean_copy`; sealed import and export; unit-tested | ✅ |
 
 Every implementation also has a canonical **dump** of a container's state as
 JSON, which the conformance tests compare.
@@ -1085,7 +1111,8 @@ small files are the format's best case.
 Two copies with the same `meta.container_id` can be merged, for example after
 a file went back and forth by email or was edited on two devices:
 `merge(other_copy)` merges another copy into this one, in one transaction,
-and returns the conflicts it fixed. The other copy does not change.
+and returns the conflicts it fixed that changed this copy (below). The other
+copy does not change.
 Containers with different IDs are not merged (`OTHER_CONTAINER`); import their
 files instead (2.13).
 
@@ -1093,7 +1120,8 @@ Merging works because IDs are globally unique and versions never change: the
 result is essentially the union of both copies. **Merging is symmetric and
 idempotent**: A with B equals B with A, and merging again changes nothing, so
 every tie is broken by data, never by which copy came first. The generator
-checks both for every merge case. The model is `spec/Amqhora/Merge.lean`.
+checks both for every merge case, also after merges between three copies. The
+model is `spec/Amqhora/Merge.lean`.
 
 ```mermaid
 flowchart LR
@@ -1198,6 +1226,20 @@ flowchart LR
 | Both heads in the trash | The latest version not in the trash becomes the head; if there is none, the winning head is restored (`restored`) |
 | A signature that no longer matches its version | It is removed (`unsigned`) |
 
+**The report holds only what this merge changed in this copy**, so a merge
+that changes nothing reports nothing, and merging the same copies again
+reports nothing. The merged copy does not depend on the direction; the report
+does. A fix is reported if:
+
+| Conflict | Reported if, in the copy merged into, |
+|---|---|
+| `renamed` | the node is new, or had another name |
+| `cycle`, `too_deep`, `orphaned` | the node is new, or had another parent |
+| `renumbered`, `too_long` | the version is new, or had another string or parent |
+| `restored` | the version is new, or was in the trash |
+| `branch` | its head is no longer the head, or the other copy's head is a new version: the merge added the second tip or made this copy's head one |
+| `unsigned` | it had the signature |
+
 Winners are chosen by device clocks, so a device with a wrong clock can win
 where it should not; hybrid logical clocks would fix this without a format
 change. With `keep_copies = 0`, the common ancestor of two edits is usually
@@ -1251,7 +1293,7 @@ them at once.
 flowchart LR
   schema["schema/amqhora-1.sql"] -- "make schema-sync" --> copies["README appendix<br/>impl/dart/lib/src/schema.dart<br/>impl/go/schema.sql<br/>impl/rust/schema.sql<br/>impl/kotlin/…/schema.sql"]
   lean["spec/Amqhora/*.lean<br/>model + invariants"] --> proofs["Proofs.lean<br/>(lake build)"]
-  lean --> gen["spec/Vectors.lean<br/>checks wellFormed after every step"]
+  lean --> gen["spec/Vectors.lean, ExchangeVectors.lean<br/>check wellFormed after every step"]
   gen -- "make conformance" --> json["conformance/*.json"]
   json --> dart["Dart runner"]
   json --> go["Go runner"]
@@ -1290,7 +1332,11 @@ vectors) and byte layouts (defined here).
   behaviour for invalid files (today: the checks of `open`; `check` follows).
 - **I2. The error codes** of 3.2, identical in every language, in the check
   order of 3.3.
-- **I3. Replaceable clock and ID source**, so tests can expect exact results.
+- **I3. Replaceable clock, ID source and random source**, so tests can
+  expect exact results. Which random bytes each operation draws and in which
+  order (data keys, key IDs, salts, nonces; rows by ID, chunks by `seq`) is
+  part of the contract, listed in `conformance/README.md` ("Random bytes"):
+  the same sources give the same stored bytes in every language.
 - **I4. A canonical dump** of the state as JSON (`conformance/README.md`).
 - **I5. A bundled SQLite** of version 3.38 or later; system SQLite on mobile
   platforms can be older.
@@ -1306,9 +1352,11 @@ vectors) and byte layouts (defined here).
 |---|---|
 | Operation sequences: steps, expected codes, final dump, content read-back | ✅ `tree.json`, `content.json`, `history.json`, `previews.json`, `signatures.json`, `encryption.json` |
 | Sample files every implementation must accept or reject | 📐 (open checks are unit-tested in each implementation) |
-| Merge cases, checked in both directions and merged twice | ✅ `merge.json` |
+| Import of ZIP files and SQLite Archives (damaged ones too) and export to ZIP, SQLite Archive and a folder: expected codes, entries, round trips | ✅ `exchange.json` |
+| Merge cases, with up to three copies and merges between them, checked in both directions and merged twice | ✅ `merge.json` |
 | Crypto vectors: Ed25519 (RFC 8032) | ✅ `crypto.json` |
 | Crypto vectors: HMAC-SHA-256 (RFC 4231), HKDF (RFC 5869), XChaCha20-Poly1305, Argon2id, Amqhora's derived keys, MACs and sealed values | ✅ `crypto.json` |
+| The bytes stored, salts, nonces and ciphertexts included, with the same random source: compared across the implementations, as the model has no XChaCha20 or Argon2id (`make conformance-cross`) | ✅ raw dumps of `tree.json` to `copy.json` |
 
 ### 8.5 How the specification changes
 
@@ -1338,11 +1386,12 @@ implementation before the next.
 | Folder tree and app properties | ✅ | Partly | 220 cases, 8,693 steps | ✅ | ✅ | ✅ | ✅ |
 | Versions and content | ✅ | Partly | 217 cases, 8,374 steps | ✅ | ✅ | ✅ | ✅ |
 | Version trash, pruning, emptying the trash | ✅ | Partly | 214 cases, 8,240 steps | ✅ | ✅ | ✅ | ✅ |
-| Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 142 cases, 7,682 steps | ✅ | ✅ | ✅ | ✅ |
+| Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 154 cases, 8,439 steps | ✅ | ✅ | ✅ | ✅ |
 | Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ | ✅ | ✅ |
-| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 109 cases, 4,201 steps | ✅ | ✅ | ✅ | ✅ |
+| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 110 cases, 4,235 steps | ✅ | ✅ | ✅ | ✅ |
 | Copies | ✅ | Partly | 105 cases, 4,330 steps | ✅ | ✅ | ✅ | ✅ |
 | Signatures (Ed25519) | ✅ | Partly | 106 cases, 4,090 steps | ✅ | ✅ | ✅ | ✅ |
+| Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 195 cases, 489 steps (123 ZIP imports, 48 SQLite Archive imports, 24 exports) | ✅ | ✅ | ✅ | ✅ |
 | Cryptographic vectors (`crypto.json`) | | | 3 Ed25519, 27 Ed25519 verification, 2 HMAC, 1 HKDF, 1 XChaCha20-Poly1305, 2 Argon2id | ✅ | ✅ | ✅ | ✅ |
 
 The web is not supported: a browser cannot edit a user's file in place, and

@@ -233,8 +233,11 @@ class MergeTest {
         val b = copyOf(c, dir.resolve("b.amqhora"))
         val sid = b.signVersion(f, v, SigningKey.fromSeed(ByteArray(32)))
         b.sql("UPDATE signatures SET payload = x'ff'")
-        assertEquals(listOf(Conflict(ConflictKind.UNSIGNED, sid)), a.merge(b))
+        // a never had the signature: nothing to report there; b loses it
+        assertEquals(emptyList(), a.merge(b))
         assertTrue(a.signatures().isEmpty(), "signatures left")
+        assertEquals(listOf(Conflict(ConflictKind.UNSIGNED, sid)), b.merge(a))
+        assertTrue(b.signatures().isEmpty(), "signatures left")
         listOf(a, b, c).forEach { it.close() }
     }
 

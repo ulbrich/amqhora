@@ -97,6 +97,8 @@ impl<'a> MergeResult<'a> {
         self.merge_versions()?;
         self.fix_version_strings();
         self.choose_heads();
+        let conflicts = std::mem::take(&mut self.conflicts);
+        self.conflicts = conflicts.into_iter().filter(|x| self.is_new(x)).collect();
         self.prune();
         self.merge_previews();
         self.merge_signatures()?;
@@ -108,6 +110,39 @@ impl<'a> MergeResult<'a> {
         self.tombstones.extend(self.version_tombstones.iter().cloned());
         self.conflicts.sort_by(|x, y| x.kind.as_str().cmp(y.kind.as_str()).then(x.id.cmp(&y.id)));
         Ok(())
+    }
+
+    /// Whether `x`, which the fix-ups of steps 4 to 7 found, is new to `a`,
+    /// the copy merged into (`Merge.isNew`): a merge reports only what it
+    /// changed in `a`, so merging again reports nothing. Called after step 7,
+    /// before pruning.
+    fn is_new(&self, x: &Conflict) -> bool {
+        match x.kind {
+            ConflictKind::Renamed | ConflictKind::Cycle | ConflictKind::TooDeep | ConflictKind::Orphaned => {
+                let Some(old) = self.a.nodes.get(&x.id) else {
+                    return true;
+                };
+                let Some(n) = self.nodes.get(&x.id) else {
+                    return false;
+                };
+                if x.kind == ConflictKind::Renamed { n.name != old.name } else { n.parent != old.parent }
+            }
+            ConflictKind::Renumbered | ConflictKind::TooLong => {
+                let Some(old) = self.a.versions.get(&x.id) else {
+                    return true;
+                };
+                self.versions.get(&x.id).is_some_and(|v| v.version != old.version || v.parent != old.parent)
+            }
+            ConflictKind::Restored => self.a.versions.get(&x.id).is_none_or(|old| old.deleted_at.is_some()),
+            ConflictKind::Branch => {
+                let mine = self.a.nodes.get(&x.id).and_then(|r| r.head);
+                let theirs = self.b.nodes.get(&x.id).and_then(|r| r.head);
+                let head = self.nodes.get(&x.id).and_then(|n| n.head);
+                // the merge added the second tip, or made a's head one
+                mine != head || theirs.is_some_and(|t| !self.a.versions.contains_key(&t))
+            }
+            _ => true,
+        }
     }
 
     fn conflict(&mut self, kind: ConflictKind, id: Id) {
@@ -763,7 +798,10 @@ impl<'a> MergeResult<'a> {
             };
             if !matches {
                 self.signatures.remove(&id);
-                self.conflict(ConflictKind::Unsigned, id);
+                // only what this merge changed in a (Merge.isNew)
+                if self.a.signatures.contains_key(&id) {
+                    self.conflict(ConflictKind::Unsigned, id);
+                }
             }
         }
         Ok(())

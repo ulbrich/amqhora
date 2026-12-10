@@ -19,6 +19,7 @@ results.
 | `signatures.json` | Signing and verifying (with content and tree operations in between) |
 | `encryption.json` | Field encryption: keys, sealed names, content and previews, sealing what is stored, a new data key (with content, tree, preview and signature operations in between) |
 | `copy.json` | Copies of files and folders (with content, tree and version operations in between) |
+| `exchange.json` | Import of ZIP files and SQLite Archives, export to ZIP, SQLite Archive and a folder (below) |
 | `merge.json` | Merging two copies of a container (below) |
 | `crypto.json` | Test vectors of the cryptography (below) |
 
@@ -58,8 +59,10 @@ To run a case:
    `data_key`, then `key_id`; for `copy`, the IDs of `new_ids` in order and,
    when they run out, the root's ID (which is taken). If an `add_password` or
    `add_key` step has `data_key` and `key_id`, the container's random source
-   must return those bytes first (the data key, then its `key_id`); other random bytes (salts, nonces) never
-   show in the dump. Passwords cost 8 KiB and 1 pass of Argon2id in the tests.
+   must return those bytes first (the data key, then its `key_id`). All other
+   random bytes (salts, nonces) come from the step's deterministic stream
+   ([Random bytes](#random-bytes)); they never show in the dump, but in the
+   raw dump. Passwords cost 8 KiB and 1 pass of Argon2id in the tests.
 3. Compare the result with `expect`: `"ok"`, or the error code
    (`NOT_FOUND`, `ID_TAKEN`, `HARD_DELETED`, `INVALID_NAME`, `NOT_A_FOLDER`,
    `IS_ROOT`, `NAME_TAKEN`, `CYCLE`, `IN_TRASH`, `NOT_IN_TRASH`,
@@ -157,6 +160,103 @@ A sealed blob's `hash` (and the `blob` of its versions) is HMAC-SHA-256 with
 the content key, `name_mac` HMAC-SHA-256 of the plain name with the name MAC
 key. `unlocked` says whether the connection holds the data key.
 
+### Random bytes
+
+Which random bytes an operation draws, and in which order, is part of the
+format's contract (README I3): the same random source gives the same stored
+bytes in every implementation. Each draw takes the next bytes of the source:
+a data key 32, a `key_id` 16, a salt 16, a nonce 24 (one per sealed value,
+README 2.11). Only successful operations are covered: a failing operation
+may have drawn bytes before it failed. Nothing else draws: unlocking,
+signing (Ed25519 is deterministic), exports and clean copies, and every
+operation on plain values.
+
+| Operation | Draws, in this order |
+|---|---|
+| `add_password`, `add_key` | The first wrapping only: the data key, then its `key_id`. A password: the salt. The nonce of `wrapped_key` |
+| `rekey` | The data key, its `key_id`; a password: the salt; the nonce of `wrapped_key`. Then, sealed again: the names of `nodes` by ID; `comment`, then `created_by`, of `versions` by ID (only those sealed); the chunks of the sealed blobs by their stored hash, each by `seq` (none if the new hash is the old one); `previews` by node ID and `max_px` |
+| `seal` | Of the node and everything below it, trash included: `comment`, then `created_by`, of the plain versions by ID (only those that are not null); the plain names by node ID (never the root's); the chunks of the plain blobs of those versions by their plain hash, each by `seq` (none if the sealed blob exists already); the plain previews by node ID and `max_px` |
+| `write`, sealed | The chunks by `seq` (none if the sealed blob exists already); `comment`; `created_by` (each only if not empty); then the file's plain previews by `max_px` |
+| `revert` to a sealed version | `comment`; `created_by` (each only if not empty); the file's plain previews by `max_px` |
+| `create_folder`, `create_file` with `sealed: true`; `rename` of a sealed name to another name; `restore` of a sealed name with a new name (also the same one) | The name |
+| `set_preview` of a file with a sealed version | The image (none if the same preview is stored already) |
+| `use_as_container_preview` | The node's sealed previews by `max_px` |
+| `copy` | Node by node, the node before what is inside it, children by ID: the sealed name, then the sealed previews by `max_px` |
+| `merge` | The names written anew (a row that changed and was or becomes sealed) by node ID, then the previews sealed anew (plain in the stored row, sealed in the result) by node ID and `max_px` |
+| `import` with sealing (README 2.13) | Entry by entry, in the order of the archive: the name of each folder it creates, from the top; the file's name; its chunks by `seq` |
+
+"By ID" and "by hash" mean byte order, as in the dump. A test sets the
+deterministic stream of step *n* (counted from 1; 0 before the first step)
+after the bytes it queues: SHA-256 of *n* and a block counter, both 8 bytes
+big-endian, for the blocks 0, 1, 2, …, one after the other. The stream starts
+anew at every step, so bytes a failing step drew do not shift later ones.
+
+### Raw dump
+
+The Lean model has neither XChaCha20 nor Argon2id, so the files cannot give
+the expected salts, nonces and ciphertexts. Instead, `make
+conformance-cross` runs every implementation's runner with the environment
+variable `AMQHORA_RAW_DUMP_DIR` set and compares what they write byte by
+byte; no implementation is the reference. For case *i* (from 1) of
+`tree.json`, `content.json`, `history.json`, `previews.json`,
+`signatures.json`, `encryption.json` and `copy.json`, a runner writes
+`<slice>-<i, three digits>.txt` to that directory after the last step,
+the container closed: the case's name and a line break, then for each table
+(`sqlite_schema` of type `table`, names not starting with `sqlite_`, by name)
+its name and a line break, then for each row a space, the columns in schema
+order (`pragma_table_info`, by `cid`), each as SQLite's `quote()` gives it,
+separated by commas, and a line break. Rows are sorted by those quoted values,
+column by column. The row `created_by` of `meta` is left out: it names the
+library that wrote the file.
+
+## `exchange.json`
+
+The cases have the format above, generated by `spec/ExchangeVectors.lean`.
+Besides operations of the other files, their steps import and export
+(README 2.13). Each case has a `kind`: `zip` or `sqlar` (an import) or
+`export`.
+
+| Operation | Fields |
+|---|---|
+| `import` | `format` (`zip`, `sqlar` or `folder`), `archive`, `into` (the target folder), `new_ids`, `now`; a successful step also has `files`, the number of files `import` returns |
+| `export` | `format`, `from` (the folder to export); a successful step also has `files` and `entries` |
+
+An `import` step's `archive` is the ZIP file as hex; for an SQLite Archive, a
+list of SQL statements that make it in a new, empty database file (the
+`CREATE TABLE` of `sqlar` or something else, then an `INSERT` per row); or
+`null` for the file or folder the last `export` step of the case wrote. The
+runner writes it to a file and imports it with the default media type,
+`application/octet-stream`, not sealed. The container's ID source gives the IDs
+of `new_ids` in order (folders, then each file and its version, entry by
+entry) and, when they run out, the root's ID, as for `copy`; an import may
+leave some unused.
+
+An `export` step writes to a new path. Its `entries` list what the archive
+holds, in order: for ZIP the records of the central directory, for an SQLite
+Archive the rows by name; `null` for a folder. A runner compares every field
+whose expected value is not `null`:
+
+| Field | ZIP | SQLite Archive |
+|---|---|---|
+| `name` | The name in the directory, with `/` at the end of a folder | `name` |
+| `folder` | Whether the name ends with `/` | Whether `mode & 0xF000` is `0x4000` |
+| `size` | The uncompressed size | `sz` (`null` for a folder) |
+| `crc32` | The CRC-32 | |
+| `dos_date`, `dos_time` | The MS-DOS date and time (`null` for a folder or a file without content) | |
+| `unix_time` | The time of the extended timestamp field 0x5455 (`null` as above) | |
+| `mtime` | | `mtime` (`null` as above) |
+
+A name in a ZIP file that is not plain ASCII must have the UTF-8 flag. After a
+failed export, nothing may exist at its path.
+
+Two codes in `expect` are not error codes of README 3.2, because the libraries
+report these cases with errors of their own: `DAMAGED_ARCHIVE`, a damaged or
+unsupported archive (Go `ErrDamagedArchive`, Rust `Error::DamagedArchive`,
+Kotlin `DamagedArchiveException`, Dart `FormatException`), and
+`UNPORTABLE_NAME`, a name a folder export refuses (Go `ErrUnportableName`, Rust
+`Error::UnportableName`, Kotlin `UnportableNameException`, Dart a
+`FileSystemException`).
+
 ## `merge.json`
 
 A merge case has no `steps` and no `final`; instead:
@@ -164,13 +264,23 @@ A merge case has no `steps` and no `final`; instead:
 1. Create container A as above and run the steps of `base`.
 2. Make copy B: a copy of A's file, opened anew, so locked (`VACUUM INTO`
    will do). With `"other_container": true`, B is instead a new container
-   whose ID is `ffffffff-ffff-ffff-ffff-fffffffffffe`.
-3. Run the steps of `a` on A and those of `b` on B, as above.
-4. Merge B into A and compare with `expect`. If it is `"ok"`, A's dump must
+   whose ID is `ffffffff-ffff-ffff-ffff-fffffffffffe`. If a step of
+   `between` names copy `c`, make copy C the same way as B.
+3. Run the steps of `between`, if there are any, in order. Each has `copy`
+   (`"a"`, `"b"` or `"c"`) and is either a step as above, run on that copy,
+   or a merge: `{"op": "merge", "copy": "a", "from": "c", "expect": "ok",
+   "conflicts": […], "merged": {…}}` merges copy `from` into copy `copy` and
+   is checked like the merge of step 5.
+4. Run the steps of `a` on A and those of `b` on B, as above.
+5. Merge B into A and compare with `expect`. If it is `"ok"`, A's dump must
    be `merged` and the conflicts, in order, `conflicts` (each `kind` and
-   `id`); merging B into A again must change nothing. Otherwise A must not
-   have changed. B never changes.
-5. Do it all again the other way: merge A into B; B's dump must be `merged`.
+   `id`); merging B into A again, or merging a copy of A into A, must change
+   nothing and report no conflict. Otherwise A must not have changed. B never
+   changes.
+6. Do it all again the other way: merge A into B; B's dump must be `merged`
+   and the conflicts `conflicts_b`. The merged copy is the same either way;
+   the report is not, as it holds only what the merge changed in the copy
+   merged into.
 
 ## `crypto.json`
 

@@ -1,4 +1,4 @@
-.PHONY: help setup doctor check schema-sync schema-check spec spec-axioms conformance conformance-check dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
+.PHONY: help setup doctor check schema-sync schema-check spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
 
 default: help
 
@@ -6,7 +6,7 @@ help:
 	@echo "Amqhora"
 	@perl -nle'print $& if m{^[a-zA-Z0-9_-]+:.*?## .*$$}' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
 
-setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-versions), Lean via elan (spec/lean-toolchain); checks for Rust (rustup), a JDK 21 (Kotlin) and libsodium
+setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-versions), Lean via elan (spec/lean-toolchain); Rust via rustup (rust-toolchain.toml); checks for a JDK 21 (Kotlin) and libsodium
 	@command -v asdf >/dev/null 2>&1 || { echo "asdf is missing: https://asdf-vm.com/guide/getting-started.html"; exit 1; }
 	asdf plugin add dart >/dev/null 2>&1 || true
 	asdf install dart
@@ -20,7 +20,13 @@ setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-ve
 	fi
 	@command -v elan >/dev/null 2>&1 || { echo "\nelan (the Lean version manager) is missing. Install it from\n  https://github.com/leanprover/elan\nthen run 'make setup' again."; exit 1; }
 	elan toolchain install `cat spec/lean-toolchain`
-	@command -v cargo >/dev/null 2>&1 || echo "\nRust (cargo) is missing, needed for impl/rust. Install it with rustup: https://rustup.rs"
+	@if command -v rustup >/dev/null 2>&1; then \
+	  rustup toolchain install; \
+	elif command -v cargo >/dev/null 2>&1; then \
+	  echo "\ncargo is not managed by rustup, so the version pinned in rust-toolchain.toml is not used.\nimpl/rust needs Rust 1.88 or newer; install rustup from https://rustup.rs"; \
+	else \
+	  echo "\nRust is missing, needed for impl/rust. Install it with rustup: https://rustup.rs"; \
+	fi
 	@command -v java >/dev/null 2>&1 || echo "\nA JDK 21 is missing, needed for impl/kotlin (Gradle comes with ./gradlew). Install one, e.g. from https://adoptium.net"
 	@if pkg-config --exists libsodium 2>/dev/null || ls /opt/homebrew/lib/libsodium.* /usr/local/lib/libsodium.* /usr/lib/*/libsodium.* >/dev/null 2>&1; then \
 	  echo "libsodium found"; \
@@ -46,8 +52,9 @@ doctor: ## Show the versions of all tools this repository uses
 	@printf "%-10s %s (pinned: %s)\n" "dart pin" "`sed -n 's/^dart //p' .tool-versions`" ".tool-versions"
 	@printf "%-10s %s (pinned: %s)\n" "go pin" "`sed -n 's/^golang //p' .tool-versions`" ".tool-versions"
 	@printf "%-10s %s (pinned: %s)\n" "flutter pin" "`sed -n 's/^flutter //p' .tool-versions`" ".tool-versions"
+	@printf "%-10s %s (pinned: %s)\n" "rust pin" "`sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml`" "rust-toolchain.toml"
 
-check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test kotlin-lint kotlin-test example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin and the example app
+check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test kotlin-lint kotlin-test conformance-cross example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin and the example app
 
 schema-sync: ## Copy schema/amqhora-1.sql into README.md and the implementations
 	scripts/schema-sync.sh
@@ -70,8 +77,11 @@ conformance-check: spec ## Fail if conformance/ is not what the specification ge
 	  for f in $$tmp/*.json; do cmp -s $$f conformance/`basename $$f` || { echo "conformance/`basename $$f` is outdated (run 'make conformance')"; rm -rf $$tmp; exit 1; }; done; \
 	  rm -rf $$tmp; echo "conformance/ matches the specification"
 
-dart-get: ## Fetch the Dart package's dependencies
-	cd impl/dart && dart pub get
+conformance-cross: dart-get ## Run every implementation's conformance tests and compare the bytes they store (salts, nonces, ciphertexts) across the four
+	sh scripts/conformance-cross.sh
+
+dart-get: ## Fetch the Dart package's dependencies (flutter pub get, else dart pub get without the example app)
+	cd impl/dart && { command -v flutter >/dev/null 2>&1 && flutter pub get; } || dart pub get --no-example
 
 dart-analyze: dart-get ## Analyze the Dart package
 	cd impl/dart && dart analyze --fatal-infos

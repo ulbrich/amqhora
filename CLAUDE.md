@@ -15,6 +15,7 @@ implementations that must behave identically:
 | `schema/amqhora-1.sql` | The canonical schema | Yes, the only place to change the schema |
 | `spec/Amqhora/*.lean` | Executable Lean 4 model of every operation, invariants, proofs | Yes |
 | `spec/Vectors.lean` | Generator of the conformance tests | Yes |
+| `spec/ExchangeVectors.lean` | Generator of `conformance/exchange.json`: archives built byte by byte, imports as model operations | Yes |
 | `conformance/*.json` | Generated tests | **No**: `make conformance` |
 | `README.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql`, `impl/rust/schema.sql`, `impl/kotlin/src/main/resources/io/github/ulbrich/amqhora/schema.sql` | Copies of the schema | **No**: `make schema-sync` |
 | `impl/dart/` | Dart package (synchronous API on `package:sqlite3`) | Yes |
@@ -33,7 +34,7 @@ change together.
 ## Commands
 
 Run from the repository root. The toolchains (Dart, Go and Flutter via
-asdf; Rust via rustup; a JDK 21 for Kotlin; Lean via elan) must be on `PATH`; `make setup` installs them and `make doctor` shows
+asdf; Rust via rustup, pinned in `rust-toolchain.toml`; a JDK 21 for Kotlin; Lean via elan) must be on `PATH`; `make setup` installs them and `make doctor` shows
 what is found.
 
 | Command | Use |
@@ -42,6 +43,7 @@ what is found.
 | `make spec` | Build the Lean model and check all proofs (`cd spec && lake build`) |
 | `make spec-axioms` | Fails if a proof uses `sorry` |
 | `make conformance` | Regenerate `conformance/` after changing the model or the generator; prints case and error-code counts |
+| `make conformance-cross` | Run the four runners and compare the bytes they store (salts, nonces, ciphertexts), which the model cannot compute; part of `make check` |
 | `make schema-sync` | Copy the schema into the README and the implementations |
 | `make dart-test`, `make go-test`, `make rust-test`, `make kotlin-test` | One implementation's tests, conformance included |
 | `make dart-analyze`, `make go-vet`, `make rust-lint`, `make kotlin-lint` | Formatting and static checks (`rust-lint`: `cargo fmt --check` and clippy; `kotlin-lint`: ktlint) |
@@ -95,8 +97,11 @@ before):
   timestamp, no `change_count`.
 - **Error codes are identical across languages**; messages are free.
 - **Names are bytes**: never normalise, trim or case-fold them.
-- **No hidden clocks or randomness**: time and IDs come only from the
-  replaceable clock and ID source; the triggers read neither.
+- **No hidden clocks or randomness**: time, IDs and random bytes come only
+  from the replaceable clock, ID source and random source; the triggers read
+  none. The order of the random draws is part of the contract
+  (`conformance/README.md`, "Random bytes"): rows by ID or hash, never in an
+  order a query happens to give.
 - **Triggers and CHECK constraints are the second line of defence.** The
   libraries check first so that callers get an error code. `PRAGMA
   quick_check` on open also reports broken CHECK constraints as `CORRUPT`.

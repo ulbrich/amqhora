@@ -442,9 +442,16 @@ void main() {
         if (clash) {
           expect(() => c.exportTo(at('out'), format: AmqhoraArchive.folder), throwsA(isA<FileSystemException>()));
         } else {
-          expect(c.exportTo(at('out'), format: AmqhoraArchive.folder), 2);
-          Directory(at('out')).deleteSync(recursive: true);
+          // the simple mapping lets the pair through; a file system that folds more (APFS on macOS treats `ς` and
+          // `σ` as one name) refuses it, and the export fails without leaving anything behind
+          try {
+            expect(c.exportTo(at('out'), format: AmqhoraArchive.folder), 2);
+            Directory(at('out')).deleteSync(recursive: true);
+          } on FileSystemException catch (e) {
+            expect(e.message, contains('clashes with another in the file system'), reason: '$a and $b');
+          }
         }
+        expect(FileSystemEntity.typeSync(at('out')), FileSystemEntityType.notFound);
         c.close();
         File(at('c.amqhora')).deleteSync();
       }

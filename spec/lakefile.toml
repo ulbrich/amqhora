@@ -6,6 +6,10 @@ defaultTargets = ["Amqhora", "vectors"]
 [[lean_lib]]
 name = "Amqhora"
 
+# The generator of conformance/exchange.json (README 2.13), which `vectors` calls.
+[[lean_lib]]
+name = "ExchangeVectors"
+
 # Generates the conformance tests from the model: `lake exe vectors <output directory>`.
 [[lean_exe]]
 name = "vectors"

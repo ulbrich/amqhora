@@ -29,8 +29,154 @@ import kotlin.test.assertTrue
  * and merges again with the other copy and with a copy of itself.
  */
 class ConformanceTest {
-    /** The scripted sources of one container. */
-    private class Scripted(val clock: ScriptedClock, val ids: ScriptedIds, val random: ScriptedRandom)
+    /** The scripted sources of one container, and the archives of an exchange case. */
+    private class Scripted(val clock: ScriptedClock, val ids: ScriptedIds, val random: ScriptedRandom) {
+        val exchange = ExchangeFiles()
+    }
+
+    /** Where the archives of an exchange case go, and what its last export wrote. */
+    private class ExchangeFiles {
+        private var dir: Path? = null
+        private var count = 0
+        var lastExport: Path? = null
+
+        fun next(format: String): Path {
+            val d = dir ?: Files.createTempDirectory("amqhora-exchange").also { dir = it }
+            return d.resolve("archive-${++count}.$format")
+        }
+
+        fun close() {
+            dir?.toFile()?.deleteRecursively()
+        }
+    }
+
+    private fun archiveFormat(step: JsonObject): Archive = Archive.entries.first { it.text == step.str("format") }
+
+    /** An `import` step: the archive written to a file, or the last export. */
+    private fun import(c: Container, s: Scripted, step: JsonObject) {
+        for (i in step.getValue("new_ids").jsonArray) s.ids.push(Id.parse(i.jsonPrimitive.content))
+        s.ids.rootWhenEmpty = true
+        val archive = step.getValue("archive")
+        val path =
+            when {
+                archive is JsonNull -> s.exchange.lastExport ?: error("no export before")
+                archive is JsonPrimitive ->
+                    s.exchange.next("zip").also { Files.write(it, unhex(archive.content)) }
+                else ->
+                    s.exchange.next("sqlar").also { path ->
+                        DriverManager.getConnection("jdbc:sqlite:$path").use { db ->
+                            db.createStatement().use { q ->
+                                archive.jsonArray.forEach { q.execute(it.jsonPrimitive.content) }
+                            }
+                        }
+                    }
+            }
+        val files = c.import(path, archiveFormat(step), step.id("into"))
+        if (files !=
+            step.getValue("files").jsonPrimitive.long
+        ) {
+            throw WrongResult("imported $files files, want ${step["files"]}")
+        }
+    }
+
+    /** An `export` step: the export, the entries of the archive it wrote, and nothing left behind on failure. */
+    private fun export(c: Container, s: Scripted, step: JsonObject) {
+        val format = step.str("format")
+        val path = s.exchange.next(format)
+        val files =
+            try {
+                c.export(path, archiveFormat(step), step.id("from"))
+            } catch (e: AmqhoraException) {
+                if (Files.exists(
+                        path,
+                        java.nio.file.LinkOption.NOFOLLOW_LINKS,
+                    )
+                ) {
+                    throw WrongResult("a failed export left $path")
+                }
+                throw e
+            }
+        if (files !=
+            step.getValue("files").jsonPrimitive.long
+        ) {
+            throw WrongResult("exported $files files, want ${step["files"]}")
+        }
+        val want = step["entries"] as? JsonArray
+        if (want != null) {
+            val got = if (format == "zip") zipEntries(Files.readAllBytes(path)) else sqlarEntries(path)
+            if (got.size != want.size) throw WrongResult("${got.size} entries, want ${want.size}: $got")
+            for ((i, w) in want.withIndex()) {
+                for ((k, v) in w.jsonObject) {
+                    if (v !is JsonNull && got[i][k] != v) {
+                        throw WrongResult("entry ${i + 1} (${got[i]["name"]}): $k is ${got[i][k]}, want $v")
+                    }
+                }
+            }
+        }
+        s.exchange.lastExport = path
+    }
+
+    /** The entries of a ZIP file's central directory (no comment, no ZIP64); a name that is not ASCII needs the UTF-8 flag. */
+    private fun zipEntries(zip: ByteArray): List<JsonObject> {
+        fun le16(at: Int) = (zip[at].toInt() and 0xff) or ((zip[at + 1].toInt() and 0xff) shl 8)
+
+        fun le32(at: Int) = le16(at).toLong() or (le16(at + 2).toLong() shl 16)
+        val end = zip.size - 22
+        if (le32(end) != 0x06054b50L) throw WrongResult("the end record does not end the file")
+        var at = le32(end + 16).toInt()
+        return List(le16(end + 10)) {
+            if (le32(at) != 0x02014b50L) throw WrongResult("damaged directory")
+            val nameLength = le16(at + 28)
+            val extraLength = le16(at + 30)
+            val name = zip.copyOfRange(at + 46, at + 46 + nameLength)
+            if (name.any { it < 0 } && le16(at + 8) and 0x800 == 0) throw WrongResult("a name lacks the UTF-8 flag")
+            var unix: JsonPrimitive = JsonNull
+            var x = at + 46 + nameLength
+            while (x + 4 <= at + 46 + nameLength + extraLength) {
+                val size = le16(x + 2)
+                if (le16(x) == 0x5455 && size >= 5) unix = JsonPrimitive(le32(x + 5))
+                x += 4 + size
+            }
+            val text = String(name, Charsets.UTF_8)
+            val entry =
+                JsonObject(
+                    mapOf(
+                        "name" to JsonPrimitive(text),
+                        "folder" to JsonPrimitive(text.endsWith("/")),
+                        "size" to JsonPrimitive(le32(at + 24)),
+                        "crc32" to JsonPrimitive(le32(at + 16)),
+                        "dos_date" to JsonPrimitive(le16(at + 14)),
+                        "dos_time" to JsonPrimitive(le16(at + 12)),
+                        "unix_time" to unix,
+                    ),
+                )
+            at += 46 + nameLength + extraLength + le16(at + 32)
+            entry
+        }
+    }
+
+    /** The rows of an SQLite Archive by name. */
+    private fun sqlarEntries(path: Path): List<JsonObject> =
+        DriverManager.getConnection("jdbc:sqlite:$path").use { db ->
+            db.createStatement().use { q ->
+                q.executeQuery("SELECT name, mode, mtime, sz FROM sqlar ORDER BY name").use { r ->
+                    buildList {
+                        while (r.next()) {
+                            add(
+                                JsonObject(
+                                    mapOf(
+                                        "name" to JsonPrimitive(r.getString(1)),
+                                        "folder" to JsonPrimitive(r.getLong(2) and 0xf000L == 0x4000L),
+                                        "size" to JsonPrimitive(r.getLong(4)),
+                                        "mtime" to JsonPrimitive(r.getLong(3)),
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
 
     private fun notes(step: JsonObject): VersionOptions =
         VersionOptions(comment = step.strOrNull("comment") ?: "", author = step.strOrNull("created_by") ?: "")
@@ -103,6 +249,8 @@ class ConformanceTest {
                 s.ids.rootWhenEmpty = true
                 c.copy(step.id("id"), step.id("parent"), step.strOrNull("name"))
             },
+            "import" to { c, s, step -> import(c, s, step) },
+            "export" to { c, s, step -> export(c, s, step) },
             "rekey" to { c, s, step ->
                 s.ids.push(step.id("id"))
                 queueDataKey(s, step)
@@ -153,6 +301,10 @@ class ConformanceTest {
                 e.code
             } catch (e: WrongResult) {
                 e.message ?: ""
+            } catch (_: DamagedArchiveException) {
+                "DAMAGED_ARCHIVE"
+            } catch (_: UnportableNameException) {
+                "UNPORTABLE_NAME"
             } catch (e: AmqhoraException) {
                 "unexpected error: $e"
             }
@@ -184,13 +336,79 @@ class ConformanceTest {
         return doc
     }
 
-    /** Runs one case; returns the first difference, or `null`. */
-    private fun runCase(case: JsonObject): String? {
-        val (c, s) = newContainer(case, Id.parse("ffffffffffffffffffffffffffffffff"))
+    /**
+     * Runs one case; returns the first difference, or `null`. With [raw], the container lives in a file, and its
+     * canonical raw dump goes to [raw].
+     */
+    private fun runCase(case: JsonObject, raw: Path?): String? {
+        val dir = raw?.let { Files.createTempDirectory("amqhora-raw") }
+        val file = dir?.resolve("case.amqhora")
+        val (c, s) = newContainer(case, Id.parse("ffffffffffffffffffffffffffffffff"), file)
+        try {
+            s.random.startStep(0)
+            runSteps(c, s, case)?.let { return it }
+            if (raw != null && file != null) {
+                Files.createDirectories(raw.parent)
+                Files.writeString(raw, case.str("name") + "\n" + rawDump(file))
+            }
+            return null
+        } finally {
+            s.exchange.close()
+            dir?.toFile()?.deleteRecursively()
+        }
+    }
+
+    /**
+     * The canonical raw dump of conformance/README.md: every row of every table, every column in schema order as
+     * SQLite's quote() gives it; meta.created_by, which names the library, left out.
+     */
+    private fun rawDump(path: Path): String {
+        val out = StringBuilder()
+        rawDb(path) { db ->
+            fun strings(sql: String, vararg args: String): List<String> {
+                val found = ArrayList<String>()
+                db.prepareStatement(sql).use { st ->
+                    args.forEachIndexed { i, a -> st.setString(i + 1, a) }
+                    st.executeQuery().use { rs -> while (rs.next()) found.add(rs.getString(1)) }
+                }
+                return found
+            }
+            val tables =
+                strings(
+                    "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' " +
+                        "ORDER BY name",
+                )
+            for (table in tables) {
+                val quoted =
+                    strings("SELECT name FROM pragma_table_info(?) ORDER BY cid", table).map { "quote(\"$it\")" }
+                val where = if (table == "meta") " WHERE key <> 'created_by'" else ""
+                out.append(table).append('\n')
+                val sql =
+                    "SELECT ${quoted.joinToString(" || ',' || ")} FROM \"$table\"$where " +
+                        "ORDER BY ${quoted.joinToString(", ")}"
+                for (row in strings(sql)) out.append(' ').append(row).append('\n')
+            }
+        }
+        return out.toString()
+    }
+
+    /**
+     * Where case [i] of [file] writes its canonical raw dump: below the directory AMQHORA_RAW_DUMP_DIR names, if it is
+     * set, and only for the slices make conformance-cross compares.
+     */
+    private fun rawDumpPath(file: String, i: Int): Path? {
+        val dir = System.getenv("AMQHORA_RAW_DUMP_DIR")?.takeIf { it.isNotEmpty() } ?: return null
+        val slice = file.removeSuffix(".json")
+        if (slice !in listOf("tree", "content", "history", "previews", "signatures", "encryption", "copy")) return null
+        return Paths.get(dir, "$slice-${(i + 1).toString().padStart(3, '0')}.txt")
+    }
+
+    private fun runSteps(c: Container, s: Scripted, case: JsonObject): String? {
         c.use {
             for ((n, element) in case.getValue("steps").jsonArray.withIndex()) {
                 val step = element.jsonObject
                 (step["now"] as? JsonPrimitive)?.let { s.clock.now = it.long }
+                s.random.startStep(n + 1L)
                 val expect = step.str("expect")
                 // a failing step must change nothing, also nothing a later step would hide
                 val before = if (expect != "ok") c.dump() else null
@@ -243,10 +461,10 @@ class ConformanceTest {
     private fun runFile(name: String) {
         val cases = conformanceFile(name).getValue("cases").jsonArray.map { it.jsonObject }
         val failures = ArrayList<String>()
-        for (case in cases) {
+        for ((i, case) in cases.withIndex()) {
             val error =
                 try {
-                    runCase(case)
+                    runCase(case, rawDumpPath(name, i))
                 } catch (e: Exception) {
                     "unexpected exception: $e"
                 }
@@ -279,6 +497,9 @@ class ConformanceTest {
 
     @Test
     fun copy() = runFile("copy.json")
+
+    @Test
+    fun exchange() = runFile("exchange.json")
 
     /** One copy in a merge case, in a file, with its scripted sources. */
     private inner class Side(val c: Container, val s: Scripted, val path: Path) {
@@ -316,6 +537,48 @@ class ConformanceTest {
     private fun sameJson(what: String, got: JsonElement, want: JsonElement?): String? =
         if (got == want) null else "$what: differs\ngot:  $got\nwant: $want"
 
+    private fun conflictList(conflicts: List<Conflict>): JsonArray = JsonArray(
+        conflicts.map {
+            JsonObject(mapOf("kind" to JsonPrimitive(it.kind.text), "id" to JsonPrimitive(it.id.hex())))
+        },
+    )
+
+    /** Merges [from] into [into]; returns "ok" and the conflicts, or the error code and `null`. */
+    private fun mergeCode(into: Side, from: Side): Pair<String, List<Conflict>?> = try {
+        "ok" to into.c.merge(from.c)
+    } catch (e: FormatException) {
+        e.code to null
+    }
+
+    /**
+     * The `between` steps of a merge case: steps on copy a, b or c, and merges of one copy into another. Returns the
+     * first difference, or `null`.
+     */
+    private fun runBetween(steps: JsonArray, sides: Map<String, Side>): String? {
+        for ((n, element) in steps.withIndex()) {
+            val step = element.jsonObject
+            val label = "between, step ${n + 1} (${step.str("copy")}: ${step.str("op")})"
+            val into = sides.getValue(step.str("copy"))
+            if (step.str("op") != "merge") {
+                into.runAll(JsonArray(listOf(step)), label)?.let { return it }
+                continue
+            }
+            val from = sides.getValue(step.str("from"))
+            val fromBefore = dumpJson(from.c)
+            val before = dumpJson(into.c)
+            val (got, conflicts) = mergeCode(into, from)
+            if (got != step.str("expect")) return "$label: got $got, want ${step.str("expect")}"
+            if (conflicts != null) {
+                sameJson(label, dumpJson(into.c), step["merged"])?.let { return it }
+                sameJson("$label: conflicts", conflictList(conflicts), step["conflicts"])?.let { return it }
+            } else if (dumpJson(into.c) != before) {
+                return "$label: a failed merge changed the state"
+            }
+            if (dumpJson(from.c) != fromBefore) return "$label: the other copy changed"
+        }
+        return null
+    }
+
     /** Runs a merge case in one direction, from scratch; returns the first difference, or `null`. */
     private fun runMergeCase(case: JsonObject, aFirst: Boolean): String? {
         val dir = tempDir()
@@ -323,6 +586,7 @@ class ConformanceTest {
         val (ac, asrc) = newContainer(case, Id.parse("ffffffffffffffffffffffffffffffff"), aPath)
         val a = Side(ac, asrc, aPath)
         var b: Side? = null
+        var c: Side? = null
         try {
             a.runAll(case.getValue("base"), "base")?.let { return it }
             b =
@@ -333,37 +597,36 @@ class ConformanceTest {
                 } else {
                     a.copyTo(dir.resolve("b.amqhora"))
                 }
+            val between = case["between"]?.jsonArray ?: JsonArray(emptyList())
+            if (between.any {
+                    val x = it.jsonObject
+                    x["copy"]?.jsonPrimitive?.content == "c" ||
+                        x["from"]?.jsonPrimitive?.content == "c"
+                }
+            ) {
+                c = a.copyTo(dir.resolve("c.amqhora"))
+            }
+            runBetween(between, listOfNotNull("a" to a, "b" to b, c?.let { "c" to it }).toMap())?.let { return it }
             a.runAll(case.getValue("a"), "A")?.let { return it }
             b.runAll(case.getValue("b"), "B")?.let { return it }
             val (into, from, direction) = if (aFirst) Triple(a, b, "A merges B") else Triple(b, a, "B merges A")
+            val want = if (aFirst) case["conflicts"] else case["conflicts_b"]
             val before = dumpJson(into.c)
             val fromBefore = dumpJson(from.c)
-            var conflicts: List<Conflict>? = null
-            val got =
-                try {
-                    conflicts = into.c.merge(from.c)
-                    "ok"
-                } catch (e: FormatException) {
-                    e.code
-                } catch (e: AmqhoraException) {
-                    return "$direction: unexpected error $e"
-                }
+            val (got, conflicts) = mergeCode(into, from)
             if (got != case.str("expect")) return "$direction: got $got, want ${case.str("expect")}"
             val after = dumpJson(into.c)
             if (conflicts != null) {
                 sameJson(direction, after, case["merged"])?.let { return it }
-                val reported =
-                    JsonArray(
-                        conflicts.map {
-                            JsonObject(mapOf("kind" to JsonPrimitive(it.kind.text), "id" to JsonPrimitive(it.id.hex())))
-                        },
-                    )
-                sameJson("$direction: conflicts", reported, case["conflicts"])?.let { return it }
+                sameJson("$direction: conflicts", conflictList(conflicts), want)?.let { return it }
                 if (aFirst) {
-                    into.c.merge(from.c)
+                    // a merge that changes nothing reports nothing
+                    val again = into.c.merge(from.c)
+                    if (again.isNotEmpty()) return "merging again reports $again"
                     sameJson("merging again changes nothing", dumpJson(into.c), case["merged"])?.let { return it }
                     val itself = into.copyTo(dir.resolve("itself.amqhora"))
-                    itself.c.use { into.c.merge(it) }
+                    val self = itself.c.use { into.c.merge(it) }
+                    if (self.isNotEmpty()) return "merging with itself reports $self"
                     sameJson("merging with itself changes nothing", dumpJson(into.c), case["merged"])?.let { return it }
                 }
             } else if (after != before) {
@@ -374,6 +637,7 @@ class ConformanceTest {
         } finally {
             a.c.close()
             b?.c?.close()
+            c?.c?.close()
         }
     }
 

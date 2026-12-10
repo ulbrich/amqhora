@@ -35,14 +35,68 @@ final class ScriptedIds implements IdSource {
   }
 }
 
-/// Hands out the bytes the test queues first, then a fixed pattern: nonces
-/// and salts do not show in the dump.
+/// Hands out the bytes the test queues first, then those of the
+/// deterministic stream of the step (conformance/README.md): SHA-256 of the
+/// step's number and a block counter, 8 bytes big-endian each.
 final class ScriptedRandom implements RandomSource {
   final List<int> queue = [];
-  var _counter = 0;
+  var _step = 0;
+  var _block = 0;
+  var _stream = <int>[];
+
+  /// Restarts the stream for step [n] (0 before the first step).
+  void startStep(int n) {
+    _step = n;
+    _block = 0;
+    _stream = [];
+  }
+
+  int _next() {
+    if (_stream.isEmpty) {
+      final seed = ByteData(16)
+        ..setUint64(0, _step)
+        ..setUint64(8, _block++);
+      _stream = sha256.convert(seed.buffer.asUint8List()).bytes.toList();
+    }
+    return _stream.removeAt(0);
+  }
+
   @override
   Uint8List bytes(int length) =>
-      Uint8List.fromList([for (var i = 0; i < length; i++) queue.isNotEmpty ? queue.removeAt(0) : (_counter++ & 0xff)]);
+      Uint8List.fromList([for (var i = 0; i < length; i++) queue.isNotEmpty ? queue.removeAt(0) : _next()]);
+}
+
+/// The canonical raw dump of conformance/README.md: every row of every table,
+/// every column in schema order as SQLite's quote() gives it; meta.created_by,
+/// which names the library, left out.
+String rawDump(Database db) {
+  final out = StringBuffer();
+  final tables = db.select(
+    r"SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name",
+  );
+  for (final t in tables) {
+    final table = t['name'] as String;
+    final columns = db.select('SELECT name FROM pragma_table_info(?) ORDER BY cid', [table]);
+    final quoted = [for (final c in columns) 'quote("${c['name']}")'];
+    final where = table == 'meta' ? " WHERE key <> 'created_by'" : '';
+    out.writeln(table);
+    for (final r in db.select(
+      'SELECT ${quoted.join(" || ',' || ")} FROM "$table"$where ORDER BY ${quoted.join(', ')}',
+    )) {
+      out.writeln(' ${r.values.first}');
+    }
+  }
+  return out.toString();
+}
+
+/// Where case [index] of [slice] writes its canonical raw dump: below the
+/// directory AMQHORA_RAW_DUMP_DIR names, if it is set, and only for the slices
+/// make conformance-cross compares; else null.
+String? rawDumpPath(String slice, int index) {
+  final dir = Platform.environment['AMQHORA_RAW_DUMP_DIR'];
+  const compared = {'tree', 'content', 'history', 'previews', 'signatures', 'encryption', 'copy'};
+  if (dir == null || dir.isEmpty || !compared.contains(slice)) return null;
+  return p.join(dir, '$slice-${(index + 1).toString().padLeft(3, '0')}.txt');
 }
 
 final sodium = Sodium.open();
@@ -189,6 +243,32 @@ void main() {
             final b = c['other_container'] == true
                 ? _MergeSide.create(c, sodium, NodeId.parse('fffffffffffffffffffffffffffffffe'))
                 : a.copyTo('${dir.path}/b.amqhora', sodium);
+            final sides = {'a': a, 'b': b};
+            final between = (c['between'] as List? ?? const []).cast<Map<String, dynamic>>();
+            if (between.any((st) => st['copy'] == 'c' || st['from'] == 'c')) {
+              sides['c'] = a.copyTo('${dir.path}/c.amqhora', sodium);
+            }
+            for (final (i, st) in between.indexed) {
+              final label = 'between, step ${i + 1} (${st['copy']}: ${st['op']})';
+              final side = sides[st['copy']]!;
+              if (st['op'] != 'merge') {
+                _runAll(side, [st], label);
+                continue;
+              }
+              final other = sides[st['from']]!;
+              final before = side.container.dump();
+              final otherBefore = other.container.dump();
+              try {
+                final conflicts = side.container.merge(other.container);
+                expect('ok', st['expect'], reason: label);
+                expect(side.container.dump(), st['merged'], reason: label);
+                expect(_conflictList(conflicts), st['conflicts'], reason: '$label: conflicts');
+              } on AmqhoraException catch (e) {
+                expect(e.code.value, st['expect'], reason: label);
+                expect(side.container.dump(), before, reason: '$label: a failed merge changes nothing');
+              }
+              expect(other.container.dump(), otherBefore, reason: '$label: the other copy does not change');
+            }
             _runAll(a, c['a'] as List, 'A');
             _runAll(b, c['b'] as List, 'B');
             final (into, from) = aFirst ? (a, b) : (b, a);
@@ -198,14 +278,13 @@ void main() {
               final conflicts = into.container.merge(from.container);
               expect('ok', c['expect']);
               expect(into.container.dump(), c['merged'], reason: aFirst ? 'A merges B' : 'B merges A');
-              expect([
-                for (final x in conflicts) {'kind': x.kind.value, 'id': x.id.hex},
-              ], c['conflicts']);
+              expect(_conflictList(conflicts), c[aFirst ? 'conflicts' : 'conflicts_b']);
               if (aFirst) {
-                into.container.merge(from.container);
+                // a merge that changes nothing reports nothing
+                expect(into.container.merge(from.container), isEmpty, reason: 'merging again reports nothing');
                 expect(into.container.dump(), c['merged'], reason: 'merging again changes nothing');
                 final itself = into.copyTo('${dir.path}/itself.amqhora', sodium);
-                into.container.merge(itself.container);
+                expect(into.container.merge(itself.container), isEmpty, reason: 'merging with itself reports nothing');
                 itself.close();
                 expect(into.container.dump(), c['merged'], reason: 'merging with itself changes nothing');
               }
@@ -216,19 +295,20 @@ void main() {
             expect(from.container.dump(), fromBefore, reason: 'the other copy does not change');
             a.close();
             b.close();
+            sides['c']?.close();
           }
         });
       }
     });
   }
 
-  for (final slice in ['tree', 'content', 'history', 'previews', 'signatures', 'encryption', 'copy']) {
+  for (final slice in ['tree', 'content', 'history', 'previews', 'signatures', 'encryption', 'copy', 'exchange']) {
     final file = File(conformanceFile('$slice.json'));
     final doc = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
     final cases = (doc['cases'] as List).cast<Map<String, dynamic>>();
 
     group('$slice (${cases.length} cases from ${doc['generated_by']})', () {
-      for (final c in cases) {
+      for (final (caseIndex, c) in cases.indexed) {
         test(c['name'] as String, () async {
           final clock = ScriptedClock(c['created_at'] as int);
           final ids = ScriptedIds()..queue.add(containerId);
@@ -246,12 +326,15 @@ void main() {
             argon2Passes: 1,
           );
 
+          final exchange = _Exchange(Directory.systemTemp.createTempSync('amqhora_exchange'));
+          addTearDown(() => exchange.dir.deleteSync(recursive: true));
           final steps = (c['steps'] as List).cast<Map<String, dynamic>>();
           for (final (index, step) in steps.indexed) {
             if (step['now'] != null) clock.ms = step['now'] as int;
+            random.startStep(index + 1);
             // a failing step must change nothing, also nothing a later step would hide
             final before = step['expect'] == 'ok' ? null : container.dump();
-            final actual = _run(container, ids, random, step);
+            final actual = _run(container, ids, random, step, exchange);
             expect(actual, step['expect'], reason: 'step ${index + 1}: ${_short(step)}');
             if (before != null) {
               expect(container.dump(), before, reason: 'step ${index + 1} failed but changed the state');
@@ -282,6 +365,12 @@ void main() {
                 .fold(<int>[], (a, b) => a..addAll(b));
             expect(streamed, content);
           }
+          final rawPath = rawDumpPath(slice, caseIndex);
+          if (rawPath != null) {
+            File(rawPath)
+              ..parent.createSync(recursive: true)
+              ..writeAsStringSync('${c['name']}\n${rawDump(db)}');
+          }
         });
       }
     });
@@ -304,8 +393,150 @@ String _short(Map<String, dynamic> step) {
   return text.length > 300 ? '${text.substring(0, 300)}…' : text;
 }
 
+/// The archives of an exchange case: where they go, and what the last export
+/// wrote.
+final class _Exchange {
+  _Exchange(this.dir);
+  final Directory dir;
+  var _count = 0;
+  String? lastExport;
+
+  String next(String format) => p.join(dir.path, 'archive-${++_count}.$format');
+}
+
+const _formats = {'zip': AmqhoraArchive.zip, 'sqlar': AmqhoraArchive.sqlar, 'folder': AmqhoraArchive.folder};
+
+/// An `import` step: the archive written to a file, or the last export.
+String _import(AmqhoraContainer container, Map<String, dynamic> step, _Exchange? exchange) {
+  final archive = step['archive'];
+  final String path;
+  if (archive == null) {
+    path = exchange!.lastExport!;
+  } else if (step['format'] == 'zip') {
+    path = exchange!.next('zip');
+    File(path).writeAsBytesSync(_unhex(archive as String));
+  } else {
+    path = exchange!.next('sqlar');
+    final db = sqlite3.open(path);
+    try {
+      for (final sql in (archive as List).cast<String>()) {
+        db.execute(sql);
+      }
+    } finally {
+      db.close();
+    }
+  }
+  try {
+    final files = container.importFrom(
+      path,
+      format: _formats[step['format']]!,
+      into: NodeId.parse(step['into'] as String),
+    );
+    expect(files, step['files'], reason: 'files imported');
+    return 'ok';
+  } on FormatException {
+    return 'DAMAGED_ARCHIVE';
+  }
+}
+
+/// An `export` step: the export, the entries of the archive it wrote, and
+/// nothing left behind on failure.
+String _export(AmqhoraContainer container, Map<String, dynamic> step, _Exchange? exchange) {
+  final format = step['format'] as String;
+  final path = exchange!.next(format);
+  try {
+    final files = container.exportTo(path, format: _formats[format]!, from: NodeId.parse(step['from'] as String));
+    expect(files, step['files'], reason: 'files exported');
+    final entries = switch (format) {
+      'zip' => _zipEntries(File(path).readAsBytesSync()),
+      'sqlar' => _sqlarEntries(path),
+      _ => null,
+    };
+    final expected = step['entries'] as List?;
+    if (expected != null) {
+      expect(entries!.length, expected.length, reason: 'entries: $entries');
+      for (final (i, e) in expected.cast<Map<String, dynamic>>().indexed) {
+        for (final MapEntry(:key, :value) in e.entries) {
+          if (value != null) expect(entries[i][key], value, reason: 'entry ${i + 1} ($key)');
+        }
+      }
+    }
+    exchange.lastExport = path;
+    return 'ok';
+  } on FileSystemException catch (e) {
+    // a folder export that refuses a name, before it writes anything
+    if (!e.message.startsWith('The name of node')) rethrow;
+    expect(FileSystemEntity.typeSync(path), FileSystemEntityType.notFound, reason: 'a failed export leaves nothing');
+    return 'UNPORTABLE_NAME';
+  } on AmqhoraException {
+    expect(FileSystemEntity.typeSync(path), FileSystemEntityType.notFound, reason: 'a failed export leaves nothing');
+    rethrow;
+  }
+}
+
+/// The entries of a ZIP file's central directory (no comment, no ZIP64), in
+/// order; a name that is not plain ASCII must have the UTF-8 flag.
+List<Map<String, Object?>> _zipEntries(Uint8List zip) {
+  final b = ByteData.sublistView(zip);
+  final end = zip.length - 22;
+  expect(b.getUint32(end, Endian.little), 0x06054b50, reason: 'the end record ends the file');
+  var at = b.getUint32(end + 16, Endian.little);
+  return [
+    for (var i = 0; i < b.getUint16(end + 10, Endian.little); i++)
+      () {
+        expect(b.getUint32(at, Endian.little), 0x02014b50);
+        final flags = b.getUint16(at + 8, Endian.little);
+        final nameLength = b.getUint16(at + 28, Endian.little), extraLength = b.getUint16(at + 30, Endian.little);
+        final nameBytes = zip.sublist(at + 46, at + 46 + nameLength);
+        if (nameBytes.any((c) => c >= 0x80)) expect(flags & 0x800, 0x800, reason: 'the UTF-8 flag');
+        int? unix;
+        for (var x = at + 46 + nameLength; x + 4 <= at + 46 + nameLength + extraLength;) {
+          final tag = b.getUint16(x, Endian.little), size = b.getUint16(x + 2, Endian.little);
+          if (tag == 0x5455 && size >= 5) unix = b.getUint32(x + 5, Endian.little);
+          x += 4 + size;
+        }
+        final name = utf8.decode(nameBytes);
+        final entry = <String, Object?>{
+          'name': name,
+          'folder': name.endsWith('/'),
+          'size': b.getUint32(at + 24, Endian.little),
+          'crc32': b.getUint32(at + 16, Endian.little),
+          'dos_date': b.getUint16(at + 14, Endian.little),
+          'dos_time': b.getUint16(at + 12, Endian.little),
+          'unix_time': unix,
+        };
+        at += 46 + nameLength + extraLength + b.getUint16(at + 32, Endian.little);
+        return entry;
+      }(),
+  ];
+}
+
+/// The rows of an SQLite Archive by name.
+List<Map<String, Object?>> _sqlarEntries(String path) {
+  final db = sqlite3.open(path, mode: OpenMode.readOnly);
+  try {
+    return [
+      for (final row in db.select('SELECT name, mode, mtime, sz FROM sqlar ORDER BY name'))
+        {
+          'name': row['name'],
+          'folder': (row['mode'] as int) & 0xf000 == 0x4000,
+          'size': row['sz'],
+          'mtime': row['mtime'],
+        },
+    ];
+  } finally {
+    db.close();
+  }
+}
+
 /// Runs one step and returns `ok` or the error code.
-String _run(AmqhoraContainer container, ScriptedIds ids, ScriptedRandom random, Map<String, dynamic> step) {
+String _run(
+  AmqhoraContainer container,
+  ScriptedIds ids,
+  ScriptedRandom random,
+  Map<String, dynamic> step, [
+  _Exchange? exchange,
+]) {
   NodeId id(String key) => NodeId.parse(step[key] as String);
   final sealed = step['sealed'] == true;
   try {
@@ -408,6 +639,13 @@ String _run(AmqhoraContainer container, ScriptedIds ids, ScriptedRandom random, 
         container.copy(id('id'), into: id('parent'), name: step['name'] as String?);
       case 'seal':
         container.seal(id('id'));
+      case 'import':
+        ids
+          ..queue.addAll([for (final i in step['new_ids'] as List) NodeId.parse(i as String)])
+          ..rootWhenEmpty = true;
+        return _import(container, step, exchange);
+      case 'export':
+        return _export(container, step, exchange);
       case 'rekey':
         ids.queue.add(id('id'));
         random.queue
@@ -489,6 +727,10 @@ final class _MergeSide {
     db.close();
   }
 }
+
+List<Map<String, String>> _conflictList(List<AmqhoraConflict> conflicts) => [
+  for (final x in conflicts) {'kind': x.kind.value, 'id': x.id.hex},
+];
 
 void _runAll(_MergeSide side, List<dynamic> steps, String label) {
   for (final (index, step) in steps.cast<Map<String, dynamic>>().indexed) {

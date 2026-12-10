@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use amqhora::{
-    Code, Container, CreateOptions, Id, OpenOptions, ReadOptions, SignatureStatus, SigningKey, VersionOptions,
+    Archive, Code, Container, CreateOptions, Error, Id, ImportOptions, OpenOptions, ReadOptions, SignatureStatus,
+    SigningKey, VersionOptions,
 };
 use common::{ScriptedClock, ScriptedIds, ScriptedRandom, hex, unhex};
 use serde_json::Value;
@@ -51,9 +52,30 @@ fn queue_data_key(s: &Scripted, step: &Value) {
     }
 }
 
-/// Runs one step and returns `ok` or the error code.
-fn run_step(c: &Container, s: &Scripted, step: &Value) -> String {
+/// Runs one step and returns `ok` or the error code; `x` holds the archives of
+/// an exchange case.
+fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> String {
     let op = string(&step["op"]);
+    if op == "import" || op == "export" {
+        let x = x.expect("an exchange case");
+        let result = if op == "import" {
+            for i in step["new_ids"].as_array().expect("new_ids") {
+                s.ids.push(id(i));
+            }
+            s.ids.root_when_empty.store(true, Ordering::SeqCst);
+            x.import(c, step)
+        } else {
+            x.export(c, step)
+        };
+        s.ids.reset();
+        return match result {
+            Err(mismatch) => mismatch,
+            Ok(Ok(())) => "ok".into(),
+            Ok(Err(Error::DamagedArchive(_))) => "DAMAGED_ARCHIVE".into(),
+            Ok(Err(Error::UnportableName(_))) => "UNPORTABLE_NAME".into(),
+            Ok(Err(e)) => e.code().map_or_else(|| format!("unexpected error: {e}"), |c| c.as_str().to_owned()),
+        };
+    }
     let notes = || {
         let mut o = VersionOptions::new();
         if let Some(comment) = step["comment"].as_str() {
@@ -197,10 +219,6 @@ fn new_container_at(case: &Value, container_id: Id, path: Option<&Path>) -> (Con
     (c.expect("create"), s)
 }
 
-fn new_container(case: &Value, container_id: Id) -> (Container, Scripted) {
-    new_container_at(case, container_id, None)
-}
-
 fn conformance_file(name: &str) -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../conformance").join(name);
     let doc: Value = serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("JSON");
@@ -209,17 +227,27 @@ fn conformance_file(name: &str) -> Value {
     doc
 }
 
-/// Runs one case; an error describes the first difference.
-fn run_case(case: &Value) -> Result<(), String> {
-    let (c, s) = new_container(case, Id::parse("ffffffffffffffffffffffffffffffff").unwrap());
+/// Runs one case; an error describes the first difference. With `raw`, the
+/// container lives in a file, and its canonical raw dump goes to `raw`.
+fn run_case(case: &Value, raw: Option<PathBuf>) -> Result<(), String> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("case.amqhora");
+    let (c, s) = new_container_at(
+        case,
+        Id::parse("ffffffffffffffffffffffffffffffff").unwrap(),
+        raw.as_ref().map(|_| file.as_path()),
+    );
+    s.random.start_step(0);
+    let x = Exchange::new();
     for (n, step) in case["steps"].as_array().expect("steps").iter().enumerate() {
         if let Some(now) = step["now"].as_i64() {
             s.clock.0.store(now, Ordering::SeqCst);
         }
+        s.random.start_step(n as u64 + 1);
         let expect = string(&step["expect"]);
         // a failing step must change nothing, also nothing a later step would hide
         let before = (expect != "ok").then(|| c.dump().expect("dump"));
-        let got = run_step(&c, &s, step);
+        let got = run_step(&c, &s, step, Some(&x));
         let what = format!("step {} ({} {})", n + 1, step["op"], step["id"]);
         if got != expect {
             return Err(format!("{what}: got {got}, want {expect}"));
@@ -268,7 +296,52 @@ fn run_case(case: &Value) -> Result<(), String> {
             return Err(format!("version {} streams other content", v.id));
         }
     }
-    c.close().map_err(|e| e.to_string())
+    c.close().map_err(|e| e.to_string())?;
+    if let Some(raw) = raw {
+        std::fs::create_dir_all(raw.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&raw, format!("{}\n{}", string(&case["name"]), raw_dump(&file))).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The canonical raw dump of conformance/README.md: every row of every table,
+/// every column in schema order as SQLite's quote() gives it; meta.created_by,
+/// which names the library, left out.
+fn raw_dump(path: &Path) -> String {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let strings = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+        db.prepare(sql).unwrap().query_map(args, |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    };
+    let mut out = String::new();
+    for table in strings(
+        r"SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name",
+        &[],
+    ) {
+        let quoted: Vec<String> = strings("SELECT name FROM pragma_table_info(?) ORDER BY cid", &[&table])
+            .iter()
+            .map(|c| format!("quote(\"{c}\")"))
+            .collect();
+        let filter = if table == "meta" { " WHERE key <> 'created_by'" } else { "" };
+        out += &format!("{table}\n");
+        for row in strings(
+            &format!("SELECT {} FROM \"{table}\"{filter} ORDER BY {}", quoted.join(" || ',' || "), quoted.join(", ")),
+            &[],
+        ) {
+            out += &format!(" {row}\n");
+        }
+    }
+    out
+}
+
+/// Where case `i` of `file` writes its canonical raw dump: below the
+/// directory AMQHORA_RAW_DUMP_DIR names, if it is set, and only for the
+/// slices make conformance-cross compares.
+fn raw_dump_path(file: &str, i: usize) -> Option<PathBuf> {
+    let dir = std::env::var("AMQHORA_RAW_DUMP_DIR").ok().filter(|d| !d.is_empty())?;
+    let slice = file.strip_suffix(".json").unwrap_or(file);
+    ["tree", "content", "history", "previews", "signatures", "encryption", "copy"]
+        .contains(&slice)
+        .then(|| PathBuf::from(dir).join(format!("{slice}-{:03}.txt", i + 1)))
 }
 
 /// Runs every case of a file.
@@ -276,8 +349,8 @@ fn run_file(name: &str) {
     let doc = conformance_file(name);
     let cases = doc["cases"].as_array().unwrap();
     let mut failures = Vec::new();
-    for case in cases {
-        if let Err(e) = run_case(case) {
+    for (i, case) in cases.iter().enumerate() {
+        if let Err(e) = run_case(case, raw_dump_path(name, i)) {
             failures.push(format!("{name}: {}: {e}", string(&case["name"])));
         }
     }
@@ -320,6 +393,159 @@ fn conformance_copy() {
     run_file("copy.json");
 }
 
+#[test]
+fn conformance_exchange() {
+    run_file("exchange.json");
+}
+
+/// Where the archives of an exchange case go, and what its last export wrote.
+struct Exchange {
+    dir: tempfile::TempDir,
+    count: std::cell::Cell<usize>,
+    last_export: std::cell::RefCell<Option<PathBuf>>,
+}
+
+/// The result of an import or export step, or how the archive differs from
+/// what the step expects.
+type ExchangeResult = Result<amqhora::Result<()>, String>;
+
+fn archive_format(step: &Value) -> Archive {
+    match string(&step["format"]) {
+        "zip" => Archive::Zip,
+        "sqlar" => Archive::Sqlar,
+        "folder" => Archive::Folder,
+        other => panic!("unknown archive format {other}"),
+    }
+}
+
+impl Exchange {
+    fn new() -> Self {
+        Exchange { dir: tempfile::tempdir().unwrap(), count: 0.into(), last_export: None.into() }
+    }
+
+    fn next(&self, format: &str) -> PathBuf {
+        self.count.set(self.count.get() + 1);
+        self.dir.path().join(format!("archive-{}.{format}", self.count.get()))
+    }
+
+    /// Writes the step's archive to a file (or takes the last export) and
+    /// imports it.
+    fn import(&self, c: &Container, step: &Value) -> ExchangeResult {
+        let path = match &step["archive"] {
+            Value::Null => self.last_export.borrow().clone().expect("an export before"),
+            Value::String(archive) => {
+                let path = self.next("zip");
+                std::fs::write(&path, unhex(archive)).unwrap();
+                path
+            }
+            statements => {
+                let path = self.next("sqlar");
+                let db = rusqlite::Connection::open(&path).unwrap();
+                for q in statements.as_array().expect("SQL statements") {
+                    db.execute_batch(string(q)).unwrap();
+                }
+                path
+            }
+        };
+        Ok(match c.import(&path, archive_format(step), id(&step["into"]), ImportOptions::new()) {
+            Ok(files) if Some(files) != step["files"].as_u64() => {
+                return Err(format!("imported {files} files, want {}", step["files"]));
+            }
+            result => result.map(drop),
+        })
+    }
+
+    /// Exports, compares the entries of the archive with the step's, and
+    /// checks that a failed export leaves nothing behind.
+    fn export(&self, c: &Container, step: &Value) -> ExchangeResult {
+        let format = string(&step["format"]);
+        let path = self.next(format);
+        let files = match c.export(&path, archive_format(step), id(&step["from"])) {
+            Err(e) => {
+                if path.symlink_metadata().is_ok() {
+                    return Err(format!("a failed export left {} behind", path.display()));
+                }
+                return Ok(Err(e));
+            }
+            Ok(files) => files,
+        };
+        if Some(files) != step["files"].as_u64() {
+            return Err(format!("exported {files} files, want {}", step["files"]));
+        }
+        if let Some(want) = step["entries"].as_array() {
+            let got = match format {
+                "zip" => zip_entries(&std::fs::read(&path).unwrap())?,
+                _ => sqlar_entries(&path),
+            };
+            if got.len() != want.len() {
+                return Err(format!("{} entries, want {}: {got:?}", got.len(), want.len()));
+            }
+            for (i, (g, w)) in got.iter().zip(want).enumerate() {
+                for (k, v) in w.as_object().unwrap() {
+                    if !v.is_null() && g[k] != *v {
+                        return Err(format!("entry {} ({}): {k} is {}, want {v}", i + 1, g["name"], g[k]));
+                    }
+                }
+            }
+        }
+        *self.last_export.borrow_mut() = Some(path);
+        Ok(Ok(()))
+    }
+}
+
+/// The entries of a ZIP file's central directory (no comment, no ZIP64); a
+/// name that is not plain ASCII must have the UTF-8 flag.
+fn zip_entries(zip: &[u8]) -> Result<Vec<Value>, String> {
+    let le16 = |at: usize| usize::from(u16::from_le_bytes([zip[at], zip[at + 1]]));
+    let le32 = |at: usize| u32::from_le_bytes(zip[at..at + 4].try_into().unwrap());
+    let end = zip.len() - 22;
+    if le32(end) != 0x0605_4b50 {
+        return Err("the end record does not end the file".into());
+    }
+    let mut at = le32(end + 16) as usize;
+    let mut entries = Vec::new();
+    for _ in 0..le16(end + 10) {
+        if le32(at) != 0x0201_4b50 {
+            return Err("damaged directory".into());
+        }
+        let (name_length, extra_length) = (le16(at + 28), le16(at + 30));
+        let name = &zip[at + 46..at + 46 + name_length];
+        if !name.is_ascii() && le16(at + 8) & 0x800 == 0 {
+            return Err(format!("{} lacks the UTF-8 flag", String::from_utf8_lossy(name)));
+        }
+        let mut unix = Value::Null;
+        let mut extra = &zip[at + 46 + name_length..at + 46 + name_length + extra_length];
+        while extra.len() >= 4 {
+            let (tag, size) =
+                (u16::from_le_bytes([extra[0], extra[1]]), usize::from(u16::from_le_bytes([extra[2], extra[3]])));
+            if tag == 0x5455 && size >= 5 {
+                unix = u32::from_le_bytes(extra[5..9].try_into().unwrap()).into();
+            }
+            extra = &extra[(4 + size).min(extra.len())..];
+        }
+        let name = String::from_utf8(name.to_vec()).map_err(|e| e.to_string())?;
+        entries.push(serde_json::json!({
+            "folder": name.ends_with('/'), "name": name, "size": le32(at + 24), "crc32": le32(at + 16),
+            "dos_date": le16(at + 14), "dos_time": le16(at + 12), "unix_time": unix,
+        }));
+        at += 46 + name_length + extra_length + le16(at + 32);
+    }
+    Ok(entries)
+}
+
+/// The rows of an SQLite Archive by name.
+fn sqlar_entries(path: &Path) -> Vec<Value> {
+    let db = rusqlite::Connection::open(path).unwrap();
+    let mut q = db.prepare("SELECT name, mode, mtime, sz FROM sqlar ORDER BY name").unwrap();
+    q.query_map([], |r| {
+        let (name, mode, mtime, size): (String, i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        Ok(serde_json::json!({ "name": name, "folder": mode & 0xf000 == 0x4000, "size": size, "mtime": mtime }))
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
 // ---------------------------------------------------------------------------
 // Merging
 
@@ -346,7 +572,7 @@ impl Side {
             if let Some(now) = step["now"].as_i64() {
                 self.s.clock.0.store(now, Ordering::SeqCst);
             }
-            let got = run_step(&self.c, &self.s, step);
+            let got = run_step(&self.c, &self.s, step, None);
             if got != string(&step["expect"]) {
                 return Err(format!(
                     "{label} step {} ({} {}): got {got}, want {}",
@@ -383,6 +609,49 @@ fn dump_json(c: &Container) -> Value {
     c.dump().expect("dump").to_json()
 }
 
+fn conflict_list(conflicts: &[amqhora::Conflict]) -> Value {
+    Value::Array(conflicts.iter().map(|x| serde_json::json!({"kind": x.kind.as_str(), "id": x.id.hex()})).collect())
+}
+
+/// "ok" or the error code of a merge.
+fn merge_code<T>(what: &str, result: &amqhora::Result<T>) -> Result<String, String> {
+    match result {
+        Ok(_) => Ok("ok".to_owned()),
+        Err(e) => e.code().map(|c| c.as_str().to_owned()).ok_or_else(|| format!("{what}: unexpected error {e}")),
+    }
+}
+
+/// Runs the `between` steps of a merge case: steps on copy a, b or c, and
+/// merges of copy `from` into copy `copy`.
+fn run_between(case: &Value, sides: &[(&str, &Side)]) -> Result<(), String> {
+    let side = |name: &Value| sides.iter().find(|(n, _)| *n == string(name)).map(|(_, s)| *s).expect("a copy");
+    for (n, step) in case["between"].as_array().into_iter().flatten().enumerate() {
+        let label = format!("between, step {} ({}: {})", n + 1, string(&step["copy"]), string(&step["op"]));
+        let into = side(&step["copy"]);
+        if string(&step["op"]) != "merge" {
+            into.run_all(&Value::Array(vec![step.clone()]), &label)?;
+            continue;
+        }
+        let from = side(&step["from"]);
+        let (before, from_before) = (dump_json(&into.c), dump_json(&from.c));
+        let result = into.c.merge(&from.c);
+        let got = merge_code(&label, &result)?;
+        if got != string(&step["expect"]) {
+            return Err(format!("{label}: got {got}, want {}", step["expect"]));
+        }
+        if let Ok(conflicts) = &result {
+            same_json(&label, &dump_json(&into.c), &step["merged"])?;
+            same_json(&format!("{label}: conflicts"), &conflict_list(conflicts), &step["conflicts"])?;
+        } else if dump_json(&into.c) != before {
+            return Err(format!("{label}: a failed merge changed the state"));
+        }
+        if dump_json(&from.c) != from_before {
+            return Err(format!("{label}: the other copy changed"));
+        }
+    }
+    Ok(())
+}
+
 /// Runs a merge case in one direction, from scratch.
 fn run_merge_case(case: &Value, a_first: bool) -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
@@ -399,33 +668,42 @@ fn run_merge_case(case: &Value, a_first: bool) -> Result<(), String> {
     } else {
         a.copy_to(&dir.path().join("b.amqhora"))
     };
+    // copy c, made like b, only if a between step uses it
+    let uses_c = case["between"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|st| string(&st["copy"]) == "c" || st["from"].as_str() == Some("c"));
+    let c = uses_c.then(|| a.copy_to(&dir.path().join("c.amqhora")));
+    let mut sides = vec![("a", &a), ("b", &b)];
+    if let Some(c) = &c {
+        sides.push(("c", c));
+    }
+    run_between(case, &sides)?;
     a.run_all(&case["a"], "A")?;
     b.run_all(&case["b"], "B")?;
-    let (into, from, direction) = if a_first { (&a, &b, "A merges B") } else { (&b, &a, "B merges A") };
+    let (into, from, direction, want) =
+        if a_first { (&a, &b, "A merges B", &case["conflicts"]) } else { (&b, &a, "B merges A", &case["conflicts_b"]) };
     let before = dump_json(&into.c);
     let from_before = dump_json(&from.c);
     let result = into.c.merge(&from.c);
-    let got = match &result {
-        Ok(_) => "ok".to_owned(),
-        Err(e) => {
-            e.code().map(|c| c.as_str().to_owned()).ok_or_else(|| format!("{direction}: unexpected error {e}"))?
-        }
-    };
+    let got = merge_code(direction, &result)?;
     if got != string(&case["expect"]) {
         return Err(format!("{direction}: got {got}, want {}", case["expect"]));
     }
     let after = dump_json(&into.c);
     if let Ok(conflicts) = result {
         same_json(direction, &after, &case["merged"])?;
-        let reported: Vec<Value> =
-            conflicts.iter().map(|x| serde_json::json!({"kind": x.kind.as_str(), "id": x.id.hex()})).collect();
-        same_json(&format!("{direction}: conflicts"), &Value::Array(reported), &case["conflicts"])?;
+        same_json(&format!("{direction}: conflicts"), &conflict_list(&conflicts), want)?;
         if a_first {
-            into.c.merge(&from.c).map_err(|e| format!("merging again: {e}"))?;
+            // a merge that changes nothing reports nothing
+            let again = into.c.merge(&from.c).map_err(|e| format!("merging again: {e}"))?;
+            same_json("merging again reports nothing", &conflict_list(&again), &Value::Array(vec![]))?;
             same_json("merging again changes nothing", &dump_json(&into.c), &case["merged"])?;
             let itself = into.copy_to(&dir.path().join("itself.amqhora"));
-            into.c.merge(&itself.c).map_err(|e| format!("merging with itself: {e}"))?;
+            let again = into.c.merge(&itself.c).map_err(|e| format!("merging with itself: {e}"))?;
             itself.c.close().map_err(|e| e.to_string())?;
+            same_json("merging with itself reports nothing", &conflict_list(&again), &Value::Array(vec![]))?;
             same_json("merging with itself changes nothing", &dump_json(&into.c), &case["merged"])?;
         }
     } else if after != before {
@@ -433,6 +711,9 @@ fn run_merge_case(case: &Value, a_first: bool) -> Result<(), String> {
     }
     if dump_json(&from.c) != from_before {
         return Err(format!("{direction}: the other copy changed"));
+    }
+    if let Some(c) = c {
+        c.c.close().map_err(|e| e.to_string())?;
     }
     a.c.close().map_err(|e| e.to_string())?;
     b.c.close().map_err(|e| e.to_string())

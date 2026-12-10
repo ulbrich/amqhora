@@ -126,7 +126,9 @@ func TestFolderExportTimesOutsideTheNanosecondRange(t *testing.T) {
 		must[int](t)(c.Export(ctx, filepath.Join(dir, "out"), amqhora.ArchiveFolder, amqhora.RootID))
 		got := must[os.FileInfo](t)(os.Stat(filepath.Join(dir, "out", "f"))).ModTime().UTC()
 		switch {
-		case when.Year() > 2262 && !got.Equal(when):
+		// exact, or clamped to the file system's last moment (APFS on macOS
+		// stores nanoseconds in 64 bits and ends in April 2262)
+		case when.Year() > 2262 && !got.Equal(when) && (got.After(when) || got.Year() < 2262):
 			t.Errorf("%v: modified %v", when, got)
 		case when.Year() < 1678 && got.Year() >= 1970: // unset (now) or wrapped
 			t.Errorf("%v: modified %v", when, got)
@@ -154,8 +156,17 @@ func TestFolderExportComparesNamesBySimpleLowercase(t *testing.T) {
 			must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, name))
 		}
 		_, err := c.Export(ctx, filepath.Join(dir, "out"), amqhora.ArchiveFolder, amqhora.RootID)
-		if pair.clash && !errors.Is(err, amqhora.ErrUnportableName) || !pair.clash && err != nil {
+		// the simple mapping lets a pair that does not clash through; a file
+		// system that folds more (APFS on macOS treats ς and σ as one name)
+		// refuses it, and the export fails without leaving anything behind
+		folded := !pair.clash && errors.Is(err, amqhora.ErrUnportableName) && strings.Contains(err.Error(), "clashes with another in the file system")
+		if pair.clash && !errors.Is(err, amqhora.ErrUnportableName) || !pair.clash && err != nil && !folded {
 			t.Errorf("%q and %q: %v", pair.a, pair.b, err)
+		}
+		if err != nil {
+			if _, statErr := os.Lstat(filepath.Join(dir, "out")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("%q and %q: the failed export left %v", pair.a, pair.b, statErr)
+			}
 		}
 	}
 }
@@ -236,9 +247,8 @@ func TestImportZIPGoesByTheCentralDirectory(t *testing.T) {
 		entries []craftedEntry
 		want    map[string]string // nil: ErrDamagedArchive
 	}{
-		// the data-descriptor flag without a descriptor: the directory has the sizes
-		{"descriptor flag", []craftedEntry{{name: "f", data: []byte("hello"), flags: 8, localStart: -1}},
-			map[string]string{"f": "hello"}},
+		// the data-descriptor flag without a descriptor: damaged (README 2.13)
+		{"descriptor flag", []craftedEntry{{name: "f", data: []byte("hello"), flags: 8, localStart: -1}}, nil},
 		{"CRC 0 of content", []craftedEntry{{name: "f", data: []byte("hello"), crc: &zero, localStart: -1}}, nil},
 		{"CRC 0 of nothing", []craftedEntry{{name: "f", data: []byte{}, crc: &zero, localStart: -1}},
 			map[string]string{"f": ""}},

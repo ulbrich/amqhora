@@ -627,7 +627,8 @@ mod tests {
         assert_eq!(names, [b"a", b"b", b"c"]);
         fs::remove_file(root.join("a")).unwrap();
         std::os::unix::fs::symlink(&elsewhere, root.join("a")).unwrap();
-        fs::remove_file(root.join("b")).unwrap();
+        // the old file stays, so that the new one cannot get its inode
+        fs::rename(root.join("b"), dir.path().join("old-b")).unwrap();
         fs::write(root.join("b"), "mine").unwrap();
         for k in [0, 1] {
             let err = source.open(k).err().unwrap();

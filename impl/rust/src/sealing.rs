@@ -77,7 +77,10 @@ impl Container {
         self.change(|i, _| {
             i.existing(id)?;
             let key = i.require_key()?;
-            let sub = i.subtree_ids(id)?;
+            // the order of the random draws (conformance/README.md): nodes,
+            // versions and content by ID or hash, previews by node and size
+            let mut sub = i.subtree_ids(id)?;
+            sub.sort_unstable();
             let plan = i.plan_seal(&sub, key)?;
             // one change per node, however much of it is sealed
             let mut changed: HashSet<Id> = i.seal_names(&sub)?.into_iter().collect();
@@ -179,18 +182,16 @@ impl Inner {
                 |r| Ok(PlainVersion { id: r.col(0)?, node: n, hash: r.col(1)? }),
             )?);
         }
+        versions.sort_unstable_by_key(|v| v.id);
         for v in &versions {
             if self.flag("SELECT EXISTS (SELECT 1 FROM signatures WHERE version_id = ?)", [v.id])? {
                 return Err(fail(Code::Signed, format!("version {} is signed", v.id)));
             }
         }
-        let mut seen = HashSet::new();
-        let mut blobs = Vec::new();
-        for v in &versions {
-            if seen.insert(v.hash) {
-                blobs.push(self.check_blob(&v.hash, None, key)?);
-            }
-        }
+        let mut hashes: Vec<ContentHash> = versions.iter().map(|v| v.hash).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        let blobs = hashes.iter().map(|h| self.check_blob(h, None, key)).collect::<Result<Vec<_>>>()?;
         let mut texts = Vec::with_capacity(versions.len());
         for v in &versions {
             let (comment, created_by): (SqlValue, SqlValue) = self
@@ -225,13 +226,12 @@ impl Inner {
     /// version uses any more. Returns the files it changed.
     fn seal_versions(&self, plan: &SealPlan<'_>, key: &DataKey) -> Result<Vec<Id>> {
         let blobs: HashMap<ContentHash, &CheckedBlob<'_>> = plan.blobs.iter().map(|b| (b.hash, b)).collect();
-        let mut stored = HashSet::new();
+        for b in &plan.blobs {
+            self.store_resealed(b, key)?;
+        }
         let mut changed = Vec::new();
         for (v, (comment, created_by)) in plan.versions.iter().zip(&plan.texts) {
             let b = blobs[&v.hash];
-            if stored.insert(v.hash) {
-                self.store_resealed(b, key)?;
-            }
             self.conn
                 .prepare_cached("UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?")?
                 .execute(params![b.new_hash, comment, created_by, v.id])?;
@@ -311,7 +311,7 @@ impl Inner {
     /// Seals the sealed names again, with their new MACs. A name that does
     /// not open as a valid name is `CORRUPT`.
     fn reseal_names(&self, from: &DataKey, to: &DataKey) -> Result<()> {
-        let names = self.rows("SELECT id, name FROM nodes WHERE typeof(name) = 'blob'", [], |r| {
+        let names = self.rows("SELECT id, name FROM nodes WHERE typeof(name) = 'blob' ORDER BY id", [], |r| {
             Ok((r.col::<Id>(0)?, r.col::<Vec<u8>>(1)?))
         })?;
         for (id, value) in names {
@@ -333,7 +333,8 @@ impl Inner {
     /// Seals the sealed comments and authors of versions again.
     fn reseal_texts(&self, from: &DataKey, to: &DataKey) -> Result<()> {
         let texts = self.rows(
-            "SELECT id, comment, created_by FROM versions WHERE typeof(comment) = 'blob' OR typeof(created_by) = 'blob'",
+            "SELECT id, comment, created_by FROM versions WHERE typeof(comment) = 'blob' OR typeof(created_by) = 'blob' \
+             ORDER BY id",
             [],
             |r| Ok((r.col::<Id>(0)?, r.col::<SqlValue>(1)?, r.col::<SqlValue>(2)?)),
         )?;
@@ -354,8 +355,9 @@ impl Inner {
     /// Checks every sealed blob, sealed with `from`, as
     /// [`Inner::check_blob`] does.
     fn check_sealed_blobs<'k>(&self, from: &'k DataKey, to: &DataKey) -> Result<Vec<CheckedBlob<'k>>> {
-        let hashes =
-            self.rows("SELECT hash FROM blobs WHERE encryption IS NOT NULL", [], |r| r.col::<ContentHash>(0))?;
+        let hashes = self.rows("SELECT hash FROM blobs WHERE encryption IS NOT NULL ORDER BY hash", [], |r| {
+            r.col::<ContentHash>(0)
+        })?;
         hashes.iter().map(|h| self.check_blob(h, Some(from), to)).collect()
     }
 
@@ -377,7 +379,7 @@ impl Inner {
 
     /// Seals the sealed previews again.
     fn reseal_previews(&self, from: &DataKey, to: &DataKey) -> Result<()> {
-        for p in self.previews_where("WHERE encryption IS NOT NULL", [])? {
+        for p in self.previews_where("WHERE encryption IS NOT NULL ORDER BY node_id, max_px", [])? {
             let sealed = self.reseal(from, to, &preview_context(p.node, p.max_px), &p.image, false)?;
             self.conn
                 .prepare_cached("UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?")?

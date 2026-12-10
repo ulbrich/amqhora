@@ -308,7 +308,20 @@ internal class ZipEntry(
     val crc: Long,
     val compressed: Long,
     val offset: Long,
+    /** The flags of the directory, which the local header must repeat. */
+    val flags: Int,
+    /** The name's bytes in the directory, which the local header must repeat. */
+    val rawName: ByteArray,
 )
+
+/** The signature of a data descriptor, which may precede it. */
+private const val DESCRIPTOR = 0x08074b50L
+
+/** The flag of a data descriptor after the data. */
+private const val DESCRIPTOR_FLAG = 8
+
+/** The flags a local header must repeat: encrypted, data descriptor, UTF-8. */
+private const val SAME_FLAGS = 1 or DESCRIPTOR_FLAG or UTF8_FLAG
 
 /** Bounds-checked little-endian reads; `null` past the end. */
 private class Cursor(val data: ByteArray, var at: Int = 0) {
@@ -429,10 +442,9 @@ internal class ZipReader private constructor(
                 first = minOf(first, entry.offset)
                 entries.add(entry)
             }
-            // a reader that goes by the directory would see other entries
-            if (c.u32() == CENTRAL_HEADER) {
-                throw damaged("the ZIP end record counts fewer entries than the directory holds")
-            }
+            // the directory holds exactly the entries the end record counts: a reader that goes by the directory
+            // would see other entries
+            if (c.at != dir.size) throw damaged("the ZIP directory holds more than its entries")
             // nothing in front of the first entry: no prepended data whose offsets other readers would shift
             if (count > 0 && first != 0L) throw damaged("the ZIP file has data before its first entry")
             return ZipReader(file, start, entries)
@@ -457,6 +469,44 @@ internal class ZipReader private constructor(
     }
 
     /**
+     * Where [e] ends: its local header, data and data descriptor. [DamagedArchiveException] unless the local header
+     * repeats what the directory says (name, method, the flags of [SAME_FLAGS] and, without a data descriptor, CRC-32
+     * and sizes), and so does the data descriptor, with or without its signature. Reads no further than [limit].
+     */
+    private fun localEnd(e: ZipEntry, limit: Long): Long {
+        fun differs() = damaged("the local header of the ZIP entry ${quote(e.name)} differs")
+        val h = Cursor(readAt(file, e.offset, LOCAL_RECORD.toInt()))
+        if (h.u32() != LOCAL_HEADER) throw damaged("the local header of a ZIP entry was not found")
+        h.at = 6
+        val flags = h.u16() ?: throw differs()
+        val method = h.u16() ?: throw differs()
+        h.at = 14
+        val crc = h.u32() ?: throw differs()
+        val compressed = h.u32() ?: throw differs()
+        val size = h.u32() ?: throw differs()
+        val nameLength = h.u16() ?: throw differs()
+        val extraLength = h.u16() ?: throw differs()
+        if (flags and SAME_FLAGS != e.flags and SAME_FLAGS || method != e.method) throw differs()
+        if (!readAt(file, e.offset + LOCAL_RECORD, nameLength).contentEquals(e.rawName)) throw differs()
+        val end = e.offset + LOCAL_RECORD + nameLength + extraLength + e.compressed
+        if (flags and DESCRIPTOR_FLAG == 0) {
+            if (crc != e.crc || compressed != e.compressed || size != e.size) throw differs()
+            return end
+        }
+        // the descriptor, with or without its signature, repeats the directory
+        if (end >= limit) throw differs()
+        val d = readAt(file, end, minOf(16L, limit - end).toInt())
+
+        fun repeats(at: Int): Boolean {
+            val c = Cursor(d, at)
+            return c.u32() == e.crc && c.u32() == e.compressed && c.u32() == e.size
+        }
+        if (d.size >= 16 && Cursor(d).u32() == DESCRIPTOR && repeats(4)) return end + 16
+        if (repeats(0)) return end + 12
+        throw differs()
+    }
+
+    /**
      * Checks what the directory declares of each entry, before an import writes anything and after it checked its
      * target: a stored entry as long as its content, data inside the file and before the directory, a CRC-32 of 0
      * only for empty content, and no entry's data reaching into the next entry. [DamagedArchiveException] otherwise.
@@ -476,7 +526,7 @@ internal class ZipReader private constructor(
         val order = entries.sortedBy { it.offset }
         for ((k, e) in order.withIndex()) {
             val next = if (k + 1 < order.size) order[k + 1].offset else directory
-            if (dataRange(e).end > next) throw damaged("the ZIP entry ${quote(e.name)} overlaps another")
+            if (localEnd(e, next) > next) throw damaged("the ZIP entry ${quote(e.name)} overlaps another")
         }
     }
 
@@ -530,10 +580,16 @@ private fun readCentral(c: Cursor): ZipEntry? {
                 // without the flag: UTF-8 if it is valid (many tools omit the flag), else Latin-1
                 String(rawName, Charsets.ISO_8859_1)
             }
-    if (name.endsWith("/")) return ZipEntry(name.dropLast(1), true, 0, STORED, 0, 0, offset)
+    if (name.endsWith("/")) {
+        // a folder holds no data, and no reader may see a method it lacks
+        if (method != STORED && method != DEFLATED || compressed != 0L || uncompressed != 0L) {
+            throw damaged("a ZIP folder entry has data")
+        }
+        return ZipEntry(name.dropLast(1), true, 0, method, crc, 0, offset, flags, rawName)
+    }
     // what the entry declares is checked before anything is read; its sizes by `check`
     if (method != STORED && method != DEFLATED) throw damaged("ZIP compression method $method is not supported")
-    return ZipEntry(name, false, uncompressed, method, crc, compressed, offset)
+    return ZipEntry(name, false, uncompressed, method, crc, compressed, offset, flags, rawName)
 }
 
 /** [left] bytes of a file from [at]. */

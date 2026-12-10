@@ -12,7 +12,10 @@ extension AmqhoraSealing on AmqhoraContainer {
   void seal(NodeId node) => _transaction(() {
     _existing(node);
     _requireKey();
-    final sub = _subtreeIds(node);
+    // the order of the random draws (conformance/README.md): comments and
+    // authors by version ID, names by node ID, content by hash, previews by
+    // node ID and size
+    final sub = _subtreeIds(node)..sort();
     final plain = [
       for (final id in sub)
         for (final row in _select(
@@ -21,7 +24,7 @@ extension AmqhoraSealing on AmqhoraContainer {
           [id.bytes],
         ))
           (id: _id(row['id']), node: id, hash: row['blob_hash'] as Uint8List),
-    ];
+    ]..sort((x, y) => x.id.compareTo(y.id));
     for (final v in plain) {
       if (_isSigned(v.id)) _fail(AmqhoraErrorCode.signed, 'Version ${v.id} is signed');
     }
@@ -29,6 +32,23 @@ extension AmqhoraSealing on AmqhoraContainer {
     final sealedHashes = <String, Uint8List>{
       for (final v in plain) _hex(v.hash): _resealedHash(v.hash, from: null, to: _key!),
     };
+    // as stored: plain text is sealed, a value sealed already kept if it
+    // opens as text (else CORRUPT)
+    Object? sealColumn(String column, VersionId id, Object? value) {
+      final context = sealContext('versions.$column', [id.bytes]);
+      if (value is String) return _seal(context, utf8.encode(value));
+      _openText(context, value);
+      return value;
+    }
+
+    final texts = <({Object? comment, Object? createdBy})>[];
+    for (final v in plain) {
+      final row = _select('SELECT comment, created_by FROM versions WHERE id = ?', [v.id.bytes]).single;
+      texts.add((
+        comment: sealColumn('comment', v.id, row['comment']),
+        createdBy: sealColumn('created_by', v.id, row['created_by']),
+      ));
+    }
     final changed = <NodeId>{};
     for (final id in sub) {
       final n = this.node(id)!;
@@ -37,15 +57,14 @@ extension AmqhoraSealing on AmqhoraContainer {
       _run('UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?', [value, mac, id.bytes]);
       changed.add(id);
     }
-    final stored = <String>{};
-    for (final v in plain) {
-      final hash = sealedHashes[_hex(v.hash)]!;
-      if (stored.add(_hex(v.hash))) _storeResealed(v.hash, hash, from: null);
-      final version = this.version(v.id)!;
+    for (final old in sealedHashes.keys.toList()..sort()) {
+      _storeResealed(_hexToBytes(old), sealedHashes[old]!, from: null);
+    }
+    for (final (i, v) in plain.indexed) {
       _run('UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?', [
-        hash,
-        _sealedText('comment', v.id, version.comment),
-        _sealedText('created_by', v.id, version.createdBy),
+        sealedHashes[_hex(v.hash)]!,
+        texts[i].comment,
+        texts[i].createdBy,
         v.id.bytes,
       ]);
       changed.add(v.node);
@@ -120,17 +139,19 @@ extension AmqhoraSealing on AmqhoraContainer {
         wrapping ??= _wrap(wid, fresh, password, raw);
         // everything sealed: open with the old key, seal with the new one;
         // the content is checked before anything is written
-        final names = _select("SELECT id, name FROM nodes WHERE typeof(name) = 'blob'");
+        final names = _select("SELECT id, name FROM nodes WHERE typeof(name) = 'blob' ORDER BY id");
         // only what is sealed: plain text is not read here
         final texts = _select(
           "SELECT id, CASE typeof(comment) WHEN 'blob' THEN comment END AS comment, "
-          "CASE typeof(created_by) WHEN 'blob' THEN created_by END AS created_by FROM versions",
+          "CASE typeof(created_by) WHEN 'blob' THEN created_by END AS created_by FROM versions ORDER BY id",
         );
         final blobs = [
-          for (final row in _select('SELECT hash FROM blobs WHERE encryption IS NOT NULL'))
+          for (final row in _select('SELECT hash FROM blobs WHERE encryption IS NOT NULL ORDER BY hash'))
             (hash: row['hash'] as Uint8List, resealed: _resealedHash(row['hash'] as Uint8List, from: old, to: fresh)),
         ];
-        final previews = _select('SELECT node_id, max_px, data FROM previews WHERE encryption IS NOT NULL');
+        final previews = _select(
+          'SELECT node_id, max_px, data FROM previews WHERE encryption IS NOT NULL ORDER BY node_id, max_px',
+        );
         Uint8List reseal(Uint8List context, Uint8List value) {
           _key = old;
           final plain = _open(context, value);
@@ -244,10 +265,6 @@ extension AmqhoraSealing on AmqhoraContainer {
       yield plain;
     }
   }
-
-  /// A version's text sealed for its column, or `null`.
-  Uint8List? _sealedText(String column, NodeId version, String? text) =>
-      text == null ? null : _seal(sealContext('versions.$column', [version.bytes]), utf8.encode(text));
 
   bool _isSigned(VersionId version) =>
       _flag('SELECT EXISTS (SELECT 1 FROM signatures WHERE version_id = ?)', [version.bytes]);

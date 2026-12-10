@@ -142,9 +142,20 @@ impl IdSource for ScriptedIds {
     }
 }
 
-/// Gives the bytes the test queues first, then random ones.
+/// Gives the bytes the test queues first, then random ones; after
+/// [`ScriptedRandom::start_step`], those of the deterministic stream of the
+/// step instead (conformance/README.md): SHA-256 of the step's number and a
+/// block counter, 8 bytes big-endian each.
 #[derive(Default)]
-pub struct ScriptedRandom(Mutex<VecDeque<Vec<u8>>>);
+pub struct ScriptedRandom(Mutex<VecDeque<Vec<u8>>>, Mutex<Option<Stream>>);
+
+/// The deterministic stream of a step: its number, the next block, and what
+/// is left of the current one.
+pub struct Stream {
+    step: u64,
+    block: u64,
+    left: Vec<u8>,
+}
 
 impl ScriptedRandom {
     pub fn push(&self, b: Vec<u8>) {
@@ -154,12 +165,32 @@ impl ScriptedRandom {
     pub fn reset(&self) {
         self.0.lock().unwrap().clear();
     }
+
+    /// Restarts the deterministic stream for step `n` (0 before the first step).
+    pub fn start_step(&self, n: u64) {
+        *self.1.lock().unwrap() = Some(Stream { step: n, block: 0, left: Vec::new() });
+    }
 }
 
 impl RandomSource for ScriptedRandom {
     fn fill(&self, buf: &mut [u8]) -> std::io::Result<()> {
+        use sha2::{Digest, Sha256};
         match self.0.lock().unwrap().pop_front() {
-            None => OsRandom.fill(buf),
+            None => match self.1.lock().unwrap().as_mut() {
+                None => OsRandom.fill(buf),
+                Some(s) => {
+                    for b in buf.iter_mut() {
+                        if s.left.is_empty() {
+                            let mut seed = s.step.to_be_bytes().to_vec();
+                            seed.extend_from_slice(&s.block.to_be_bytes());
+                            s.left = Sha256::digest(&seed).to_vec();
+                            s.block += 1;
+                        }
+                        *b = s.left.remove(0);
+                    }
+                    Ok(())
+                }
+            },
             Some(b) => {
                 assert_eq!(
                     b.len(),

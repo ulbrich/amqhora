@@ -132,9 +132,36 @@ class ScriptedIds : IdSource {
         queue.pollFirst() ?: if (rootWhenEmpty) Id.ROOT else error("the test did not provide an ID")
 }
 
-/** Gives the bytes the test queues first, then random ones. */
+/**
+ * Gives the bytes the test queues first, then random ones; after [startStep], those of the deterministic stream of
+ * the step instead (conformance/README.md): SHA-256 of the step's number and a block counter, 8 bytes big-endian each.
+ */
 class ScriptedRandom : RandomSource {
     private val queue = ArrayDeque<ByteArray>()
+    private var step: Long? = null
+    private var block = 0L
+    private var left = ByteArray(0)
+    private var at = 0
+
+    /** Restarts the deterministic stream for step [n] (0 before the first step). */
+    @Synchronized
+    fun startStep(n: Long) {
+        step = n
+        block = 0
+        left = ByteArray(0)
+        at = 0
+    }
+
+    private fun streamed(buf: ByteArray, n: Long) {
+        for (i in buf.indices) {
+            if (at == left.size) {
+                val seed = java.nio.ByteBuffer.allocate(16).putLong(n).putLong(block++).array()
+                left = java.security.MessageDigest.getInstance("SHA-256").digest(seed)
+                at = 0
+            }
+            buf[i] = left[at++]
+        }
+    }
 
     @Synchronized
     fun push(b: ByteArray) {
@@ -148,7 +175,7 @@ class ScriptedRandom : RandomSource {
 
     @Synchronized
     override fun fill(buf: ByteArray) {
-        val b = queue.pollFirst() ?: return OsRandom.fill(buf)
+        val b = queue.pollFirst() ?: return step?.let { streamed(buf, it) } ?: OsRandom.fill(buf)
         assertEquals(b.size, buf.size, "the test queued ${b.size} random bytes, ${buf.size} were asked for")
         b.copyInto(buf)
     }

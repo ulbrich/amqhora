@@ -1181,6 +1181,8 @@ func checkZIPLayout(file io.ReaderAt, size int64) (directory int64, records []zi
 			return damaged("damaged ZIP directory")
 		}
 		r := zipRecord{
+			flags:      binary.LittleEndian.Uint16(dir[at+8:]),
+			name:       dir[at+46 : at+46+nameLength],
 			method:     binary.LittleEndian.Uint16(dir[at+10:]),
 			crc:        binary.LittleEndian.Uint32(dir[at+16:]),
 			compressed: int64(binary.LittleEndian.Uint32(dir[at+20:])),
@@ -1188,9 +1190,18 @@ func checkZIPLayout(file io.ReaderAt, size int64) (directory int64, records []zi
 			offset:     int64(binary.LittleEndian.Uint32(dir[at+42:])),
 		}
 		r.isDir = nameLength > 0 && dir[at+46+nameLength-1] == '/'
+		// a folder holds no data, and no reader may see a method it lacks
+		if r.isDir && (r.method != zip.Store && r.method != zip.Deflate || r.compressed != 0 || r.size != 0) {
+			return damaged("a ZIP folder entry has data")
+		}
 		first = min(first, r.offset)
 		records = append(records, r)
 		at = next
+	}
+	// the directory holds exactly the entries the end record counts: a
+	// reader that goes by the directory would see other entries
+	if at != len(dir) {
+		return damaged("the ZIP directory holds more than its entries")
 	}
 	if count > 0 && first != 0 {
 		return damaged("the ZIP file has data before its first entry")
@@ -1201,7 +1212,8 @@ func checkZIPLayout(file io.ReaderAt, size int64) (directory int64, records []zi
 // zipRecord is what a central directory record declares of an entry.
 type zipRecord struct {
 	isDir                    bool
-	method                   uint16
+	flags, method            uint16
+	name                     []byte
 	crc                      uint32
 	compressed, size, offset int64
 }
@@ -1210,9 +1222,10 @@ type zipRecord struct {
 // import writes anything and after it checked its target: a stored entry as
 // long as its content, data inside the file and before the directory, a
 // CRC-32 of 0 only for empty content (no other CRC-32 is 0 so rarely), a
-// local header where the directory says, and no entry (its local header and
-// data) reaching into the next one, also not two entries with one local
-// header. Every error matches ErrDamagedArchive.
+// local header where the directory says that repeats it (zipLocalEnd), and no
+// entry (its local header, data and data descriptor) reaching into the next
+// one, also not two entries with one local header. Every error matches
+// ErrDamagedArchive.
 func checkZIPEntries(file io.ReaderAt, directory int64, records []zipRecord) error {
 	damaged := func(what string) error { return fmt.Errorf("%w: %s", ErrDamagedArchive, what) }
 	for _, r := range records {
@@ -1236,20 +1249,68 @@ func checkZIPEntries(file io.ReaderAt, directory int64, records []zipRecord) err
 		if k+1 < len(order) {
 			next = order[k+1].offset
 		}
-		var header [30]byte
-		if _, err := file.ReadAt(header[:], r.offset); err != nil || binary.LittleEndian.Uint32(header[:]) != 0x04034b50 {
-			return damaged("the local header of a ZIP entry was not found")
-		}
-		end := r.offset + 30 + int64(binary.LittleEndian.Uint16(header[26:])) +
-			int64(binary.LittleEndian.Uint16(header[28:]))
-		if !r.isDir {
-			end += r.compressed
+		end, err := zipLocalEnd(file, r, next)
+		if err != nil {
+			return err
 		}
 		if end > next {
 			return damaged("a ZIP entry overlaps another")
 		}
 	}
 	return nil
+}
+
+// zipSameFlags are the flags a local header must repeat: encrypted, data
+// descriptor, UTF-8.
+const zipSameFlags = 1 | 8 | zipUTF8Flag
+
+// zipLocalEnd returns where an entry ends: its local header, data and data
+// descriptor. The local header must repeat what the directory says (name,
+// method, the flags of zipSameFlags and, without a data descriptor, CRC-32
+// and sizes), and so must the data descriptor, with or without its
+// signature. It reads no further than limit.
+func zipLocalEnd(file io.ReaderAt, r zipRecord, limit int64) (int64, error) {
+	differs := fmt.Errorf("%w: the local header of a ZIP entry differs from the directory", ErrDamagedArchive)
+	var h [30]byte
+	if _, err := file.ReadAt(h[:], r.offset); err != nil || binary.LittleEndian.Uint32(h[:]) != 0x04034b50 {
+		return 0, fmt.Errorf("%w: the local header of a ZIP entry was not found", ErrDamagedArchive)
+	}
+	le16 := func(at int) uint16 { return binary.LittleEndian.Uint16(h[at:]) }
+	le32 := func(at int) int64 { return int64(binary.LittleEndian.Uint32(h[at:])) }
+	flags, nameLength := le16(6), int(le16(26))
+	if flags&zipSameFlags != r.flags&zipSameFlags || le16(8) != r.method || nameLength != len(r.name) {
+		return 0, differs
+	}
+	name := make([]byte, nameLength)
+	if _, err := file.ReadAt(name, r.offset+30); err != nil || !bytes.Equal(name, r.name) {
+		return 0, differs
+	}
+	end := r.offset + 30 + int64(nameLength) + int64(le16(28)) + r.compressed
+	if flags&8 == 0 {
+		if uint32(le32(14)) != r.crc || le32(18) != r.compressed || le32(22) != r.size {
+			return 0, differs
+		}
+		return end, nil
+	}
+	// the descriptor, with or without its signature, repeats the directory
+	if end >= limit {
+		return 0, differs
+	}
+	d := make([]byte, min(16, limit-end))
+	if n, err := file.ReadAt(d, end); err != nil && n < len(d) {
+		return 0, differs
+	}
+	repeats := func(at int) bool {
+		return len(d) >= at+12 && binary.LittleEndian.Uint32(d[at:]) == r.crc &&
+			int64(binary.LittleEndian.Uint32(d[at+4:])) == r.compressed && int64(binary.LittleEndian.Uint32(d[at+8:])) == r.size
+	}
+	if len(d) >= 16 && binary.LittleEndian.Uint32(d) == 0x08074b50 && repeats(4) {
+		return end + 16, nil
+	}
+	if repeats(0) {
+		return end + 12, nil
+	}
+	return 0, differs
 }
 
 // zipSource returns the entries of a ZIP file and the check of what its

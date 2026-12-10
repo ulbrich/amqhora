@@ -19,7 +19,9 @@ final class ZipEntry {
       _method = _stored,
       _crc = 0,
       _compressed = 0,
-      _offset = 0;
+      _offset = 0,
+      _flags = 0,
+      _rawName = null;
 
   /// A file to write whose [size] bytes [pieces] gives, piece by piece, each
   /// time it is called; [ZipWriter] may call it twice. A [FormatException]
@@ -31,7 +33,9 @@ final class ZipEntry {
       _method = _stored,
       _crc = 0,
       _compressed = 0,
-      _offset = 0;
+      _offset = 0,
+      _flags = 0,
+      _rawName = null;
 
   ZipEntry._read(
     this.name,
@@ -42,12 +46,16 @@ final class ZipEntry {
     required int crc,
     required int compressed,
     required int offset,
+    required int flags,
+    required Uint8List rawName,
   }) : content = null,
        _pieces = null,
        _method = method,
        _crc = crc,
        _compressed = compressed,
-       _offset = offset;
+       _offset = offset,
+       _flags = flags,
+       _rawName = rawName;
 
   /// The path inside the archive, with `/` between the parts.
   final String name;
@@ -69,9 +77,16 @@ final class ZipEntry {
   final Iterable<Uint8List> Function()? _pieces;
 
   final int _method, _crc, _compressed, _offset;
+
+  /// What the directory says of an entry [ZipReader] reads: its flags and
+  /// name bytes, which its local header must repeat.
+  final int _flags;
+  final Uint8List? _rawName;
 }
 
-const _localHeader = 0x04034b50, _centralHeader = 0x02014b50, _end = 0x06054b50;
+const _localHeader = 0x04034b50, _centralHeader = 0x02014b50, _end = 0x06054b50, _descriptor = 0x08074b50;
+// the flags a local header must repeat: encrypted, data descriptor, UTF-8
+const _sameFlags = 1 | 8 | _utf8Flag;
 const _utf8Flag = 1 << 11, _stored = 0, _deflated = 8;
 // the ZIP64 markers: sizes, offsets and the entry count stay below them
 const _maxSize = 0xffffffff, _maxEntries = 0xffff;
@@ -313,16 +328,22 @@ final class ZipReader {
         // else Latin-1
         final name = flags & _utf8Flag != 0 ? decodeUtf8(nameBytes) : _utf8OrLatin1(nameBytes);
         if (name.endsWith('/')) {
+          // a folder holds no data, and no reader may see a method it lacks
+          if ((method != _stored && method != _deflated) || compressed != 0 || uncompressed != 0) {
+            throw const FormatException('A ZIP folder entry has data');
+          }
           entries.add(
             ZipEntry._read(
               name.substring(0, name.length - 1),
               0,
               isDirectory: true,
               size: 0,
-              method: _stored,
-              crc: 0,
+              method: method,
+              crc: crc,
               compressed: 0,
               offset: offset,
+              flags: flags,
+              rawName: nameBytes,
             ),
           );
           continue;
@@ -342,14 +363,14 @@ final class ZipReader {
             crc: crc,
             compressed: compressed,
             offset: offset,
+            flags: flags,
+            rawName: nameBytes,
           ),
         );
       }
-      if (central.remaining < 0) throw const FormatException('Damaged ZIP directory');
-      // a reader that goes by the directory would see other entries
-      if (central.remaining >= 4 && central.u32() == _centralHeader) {
-        throw const FormatException('The ZIP end record counts fewer entries than the directory holds');
-      }
+      // the directory holds exactly the entries the end record counts: a
+      // reader that goes by the directory would see other entries
+      if (central.remaining != 0) throw const FormatException('The ZIP directory holds more than its entries');
       // nothing in front of the first entry: no prepended data whose offsets
       // other readers would shift
       if (first != 0 && count > 0) throw const FormatException('The ZIP file has data before its first entry');
@@ -362,9 +383,11 @@ final class ZipReader {
   /// Checks what the directory declares of each entry, before an import
   /// writes anything and after it checked its target: a stored entry as long
   /// as its content, data inside the file and before the directory, a CRC-32
-  /// of 0 only for empty content (no other CRC-32 is 0 so rarely), and no
-  /// entry, its local header and data, reaching into the next one (also two
-  /// entries that share a local header). A [FormatException] otherwise.
+  /// of 0 only for empty content (no other CRC-32 is 0 so rarely), a local
+  /// header (and data descriptor) that repeats the directory, and no entry,
+  /// its local header, data and data descriptor, reaching into the next one
+  /// (also two entries that share a local header). A [FormatException]
+  /// otherwise.
   void check() {
     for (final e in entries) {
       if (e.isDirectory) continue;
@@ -379,7 +402,53 @@ final class ZipReader {
     final order = [...entries]..sort((a, b) => a._offset.compareTo(b._offset));
     for (final (k, e) in order.indexed) {
       final next = k + 1 < order.length ? order[k + 1]._offset : _directory;
-      if (_dataRange(e).$3 > next) throw FormatException('The ZIP entry "${e.name}" overlaps another');
+      if (_localEnd(e, next) > next) throw FormatException('The ZIP entry "${e.name}" overlaps another');
+    }
+  }
+
+  /// Where [entry] ends: its local header, data and data descriptor. A
+  /// [FormatException] if its local header does not repeat what the
+  /// directory says (name, method, the flags in [_sameFlags], and, without a
+  /// data descriptor, CRC-32 and sizes), or its data descriptor does not.
+  /// Reads at most up to [limit].
+  int _localEnd(ZipEntry entry, int limit) {
+    Never differs() => throw FormatException('The local header of the ZIP entry "${entry.name}" differs');
+    try {
+      _file.setPositionSync(entry._offset);
+      final h = _In(_file.readSync(30), 0);
+      if (h.u32() != _localHeader) throw const FormatException('Damaged ZIP entry');
+      h.skip(2);
+      final flags = h.u16(), method = h.u16();
+      h.skip(4);
+      final crc = h.u32(), compressed = h.u32(), uncompressed = h.u32();
+      final nameLength = h.u16(), extraLength = h.u16();
+      final name = entry._rawName!;
+      if (flags & _sameFlags != entry._flags & _sameFlags || method != entry._method) differs();
+      if (nameLength != name.length) differs();
+      final local = _file.readSync(nameLength);
+      for (var i = 0; i < nameLength; i++) {
+        if (local[i] != name[i]) differs();
+      }
+      final end = entry._offset + 30 + nameLength + extraLength + entry._compressed;
+      final declared = entry.isDirectory ? 0 : entry.size;
+      if (flags & 8 == 0) {
+        if (crc != entry._crc || compressed != entry._compressed || uncompressed != declared) differs();
+        return end;
+      }
+      // the descriptor, with or without its signature, repeats the directory
+      if (end >= limit) differs();
+      _file.setPositionSync(end);
+      final d = _file.readSync(16 < limit - end ? 16 : limit - end);
+      bool repeats(int at) =>
+          d.length >= at + 12 &&
+          _In(d, at).u32() == entry._crc &&
+          _In(d, at + 4).u32() == entry._compressed &&
+          _In(d, at + 8).u32() == declared;
+      if (d.length >= 16 && _In(d, 0).u32() == _descriptor && repeats(4)) return end + 16;
+      if (repeats(0)) return end + 12;
+      differs();
+    } on RangeError {
+      throw const FormatException('Damaged ZIP entry');
     }
   }
 

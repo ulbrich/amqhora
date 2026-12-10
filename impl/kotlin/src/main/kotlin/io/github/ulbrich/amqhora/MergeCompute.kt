@@ -115,6 +115,7 @@ internal class MergeResult(
         mergeVersions()
         fixVersionStrings()
         chooseHeads()
+        conflicts.removeAll { !isNew(it) }
         prune()
         mergePreviews()
         mergeSignatures()
@@ -126,6 +127,35 @@ internal class MergeResult(
             val c = x.kind.text.compareTo(y.kind.text)
             if (c != 0) c else x.id.compareTo(y.id)
         }
+    }
+
+    /**
+     * Whether [x], which the fix-ups of steps 4 to 7 found, is new to [a], the copy merged into (`Merge.isNew`): a
+     * merge reports only what it changed in [a], so merging again reports nothing. Called after step 7, before pruning.
+     */
+    private fun isNew(x: Conflict): Boolean = when (x.kind) {
+        ConflictKind.RENAMED, ConflictKind.CYCLE, ConflictKind.TOO_DEEP, ConflictKind.ORPHANED -> {
+            val old = a.nodes[x.id]
+            val n = nodes[x.id]
+            when {
+                old == null -> true
+                n == null -> false
+                x.kind == ConflictKind.RENAMED -> n.name != old.name
+                else -> n.parent != old.parent
+            }
+        }
+        ConflictKind.RENUMBERED, ConflictKind.TOO_LONG -> {
+            val old = a.versions[x.id]
+            val v = versions[x.id]
+            old == null || v != null && (v.version != old.version || v.parent != old.parent)
+        }
+        ConflictKind.RESTORED -> a.versions[x.id].let { it == null || it.deletedAt != null }
+        ConflictKind.BRANCH -> {
+            val theirs = b.nodes[x.id]?.head
+            // the merge added the second tip, or made a's head one
+            a.nodes[x.id]?.head != nodes[x.id]?.head || theirs != null && theirs !in a.versions
+        }
+        ConflictKind.UNSIGNED -> true
     }
 
     private fun conflict(kind: ConflictKind, id: Id) {
@@ -618,7 +648,8 @@ internal class MergeResult(
             val matches = g.payload?.contentEquals(payload(v)) == true
             if (!matches) {
                 signatures.remove(id)
-                conflict(ConflictKind.UNSIGNED, id)
+                // only what this merge changed in a (`Merge.isNew`)
+                if (id in a.signatures) conflict(ConflictKind.UNSIGNED, id)
             }
         }
     }

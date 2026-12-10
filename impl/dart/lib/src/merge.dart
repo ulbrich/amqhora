@@ -61,10 +61,11 @@ final class AmqhoraConflict {
 /// Merging two copies of a container (README section 6, `spec/Amqhora/Merge.lean`).
 extension AmqhoraMerge on AmqhoraContainer {
   /// Merges [other], another copy of this container, into this one, in one
-  /// transaction, and returns the conflicts it fixed. [other] does not
-  /// change. The result does not depend on which copy merges which:
-  /// `a.merge(b)` leaves `a` as `b.merge(a)` leaves `b`, and merging again
-  /// changes nothing. Only what differs is written.
+  /// transaction, and returns the conflicts it fixed that changed this copy.
+  /// [other] does not change. The result does not depend on which copy
+  /// merges which: `a.merge(b)` leaves `a` as `b.merge(a)` leaves `b`, and
+  /// merging again changes nothing and reports nothing. Only what differs is
+  /// written.
   ///
   /// Fails, in this order, with `OTHER_CONTAINER` for another container,
   /// `CORRUPT` if the root of either copy is damaged (the node with the
@@ -726,6 +727,7 @@ final class _MergeResult {
     _mergeVersions();
     _fixVersionStrings();
     _chooseHeads();
+    conflicts.retainWhere(_isNew);
     _prune();
     _mergePreviews();
     _mergeSignatures();
@@ -738,6 +740,37 @@ final class _MergeResult {
   }
 
   void _conflict(AmqhoraConflictKind kind, NodeId id) => conflicts.add(AmqhoraConflict(kind, id));
+
+  /// Whether [x], which steps 4 to 7 found, is new to [a], the copy merged
+  /// into (`Merge.isNew`): a merge reports only what it changed in [a], so
+  /// merging again reports nothing. Called after step 7, before pruning.
+  bool _isNew(AmqhoraConflict x) {
+    switch (x.kind) {
+      case AmqhoraConflictKind.renamed ||
+          AmqhoraConflictKind.cycle ||
+          AmqhoraConflictKind.tooDeep ||
+          AmqhoraConflictKind.orphaned:
+        final old = a.nodes[x.id];
+        if (old == null) return true;
+        final n = nodes[x.id];
+        if (x.kind == AmqhoraConflictKind.renamed) return n != null && n.name != old.name;
+        return n != null && n.parent != old.parent;
+      case AmqhoraConflictKind.renumbered || AmqhoraConflictKind.tooLong:
+        final old = a.versions[x.id];
+        if (old == null) return true;
+        final v = versions[x.id];
+        return v != null && (v.version != old.version || v.parent != old.parent);
+      case AmqhoraConflictKind.restored:
+        final old = a.versions[x.id];
+        return old == null || old.deletedAt != null;
+      case AmqhoraConflictKind.branch:
+        final mine = a.nodes[x.id]?.head, theirs = b.nodes[x.id]?.head, head = nodes[x.id]?.head;
+        // the merge added the second tip, or made a's head one
+        return mine != head || theirs != null && !a.versions.containsKey(theirs);
+      case AmqhoraConflictKind.unsigned:
+        return true;
+    }
+  }
 
   void _bury(_MTombstone t) {
     _versionTombstones.add(t);
@@ -1191,7 +1224,8 @@ final class _MergeResult {
         signatures.remove(g.id);
       } else if (!_sameBytes(_payload(versions[v]!), g.payload)) {
         signatures.remove(g.id);
-        _conflict(AmqhoraConflictKind.unsigned, g.id);
+        // only what this merge changed in a (isNew)
+        if (a.signatures.containsKey(g.id)) _conflict(AmqhoraConflictKind.unsigned, g.id);
       }
     }
   }

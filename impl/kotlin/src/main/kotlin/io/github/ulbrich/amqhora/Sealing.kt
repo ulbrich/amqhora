@@ -49,7 +49,9 @@ private class SealPlan(
 internal fun Session.sealSubtree(id: Id) {
     existing(id)
     val key = requireKey()
-    val sub = subtreeIds(id)
+    // the order of the random draws (conformance/README.md): nodes, versions and content by ID or hash, previews by
+    // node and size
+    val sub = subtreeIds(id).sorted()
     val plan = planSeal(sub, key)
     // one change per node, however much of it is sealed
     val changed = LinkedHashSet<Id>()
@@ -76,16 +78,13 @@ private fun Session.planSeal(sub: List<Id>, key: DataKey): SealPlan {
             ) { PlainVersion(it.id(0), n, it.hash(1)) },
         )
     }
+    versions.sortBy { it.id }
     for (v in versions) {
         if (flag("SELECT EXISTS (SELECT 1 FROM signatures WHERE version_id = ?)", v.id)) {
             throw fail(Code.SIGNED, "version ${v.id} is signed")
         }
     }
-    val seen = HashSet<ContentHash>()
-    val blobs = ArrayList<CheckedBlob>()
-    for (v in versions) {
-        if (seen.add(v.hash)) blobs.add(checkBlob(v.hash, null, key))
-    }
+    val blobs = versions.map { it.hash }.distinct().sorted().map { checkBlob(it, null, key) }
     val texts = ArrayList<Pair<SqlValue, SqlValue>>(versions.size)
     val textCols = listOf("comment", "created_by")
     for (v in versions) {
@@ -116,11 +115,10 @@ private fun Session.sealNames(sub: List<Id>): List<Id> {
  */
 private fun Session.sealVersions(plan: SealPlan, key: DataKey): List<Id> {
     val blobs = plan.blobs.associateBy { it.hash }
-    val stored = HashSet<ContentHash>()
+    for (b in plan.blobs) storeResealed(b, key)
     val changed = ArrayList<Id>()
     for ((v, texts) in plan.versions.zip(plan.texts)) {
         val b = blobs.getValue(v.hash)
-        if (stored.add(v.hash)) storeResealed(b, key)
         execute(
             "UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?",
             b.newHash,
@@ -218,7 +216,7 @@ private fun Session.reseal(from: DataKey, to: DataKey, place: ByteArray, value: 
 /** Seals the sealed names again, with their new MACs. A name that does not open as a valid name is `CORRUPT`. */
 private fun Session.resealNames(from: DataKey, to: DataKey) {
     val cols = listOf("id", "name")
-    val names = rows(cols, "FROM nodes WHERE typeof(name) = 'blob'") { it.id(0) to it.blob(1) }
+    val names = rows(cols, "FROM nodes WHERE typeof(name) = 'blob' ORDER BY id") { it.id(0) to it.blob(1) }
     for ((id, value) in names) {
         val place = nameContext(id)
         val plain = openWith(from.seal, from.id, place, value)
@@ -237,7 +235,7 @@ private fun Session.resealNames(from: DataKey, to: DataKey) {
 private fun Session.resealTexts(from: DataKey, to: DataKey) {
     val cols = listOf("id", "comment", "created_by")
     val texts =
-        rows(cols, "FROM versions WHERE typeof(comment) = 'blob' OR typeof(created_by) = 'blob'") {
+        rows(cols, "FROM versions WHERE typeof(comment) = 'blob' OR typeof(created_by) = 'blob' ORDER BY id") {
             Triple(it.id(0), it.value(1), it.value(2))
         }
     for ((id, comment, createdBy) in texts) {
@@ -251,7 +249,7 @@ private fun Session.resealTexts(from: DataKey, to: DataKey) {
 
 /** Checks every sealed blob, sealed with [from], as [checkBlob] does. */
 private fun Session.checkSealedBlobs(from: DataKey, to: DataKey): List<CheckedBlob> {
-    val hashes = rows(listOf("hash"), "FROM blobs WHERE encryption IS NOT NULL") { it.hash(0) }
+    val hashes = rows(listOf("hash"), "FROM blobs WHERE encryption IS NOT NULL ORDER BY hash") { it.hash(0) }
     return hashes.map { checkBlob(it, from, to) }
 }
 
@@ -267,7 +265,7 @@ private fun Session.resealBlobs(blobs: List<CheckedBlob>, to: DataKey) {
 
 /** Seals the sealed previews again. */
 private fun Session.resealPreviews(from: DataKey, to: DataKey) {
-    for (p in previewsWhere("WHERE encryption IS NOT NULL")) {
+    for (p in previewsWhere("WHERE encryption IS NOT NULL ORDER BY node_id, max_px")) {
         val sealed = reseal(from, to, previewContext(p.node, p.maxPx), p.image, false)
         execute("UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?", sealed, p.node, p.maxPx)
     }

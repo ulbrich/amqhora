@@ -16,11 +16,12 @@ library. License: CC0 1.0.
 | `Amqhora/Signatures.lean` | RFC 8785 canonical JSON, the signed payloads, `signVersion`, `signContainer`, `verify` |
 | `Amqhora/Encryption.lean` | Field encryption: `addKey`, `unlock`, `lock`, `removeKey`, `createSealed`, `writeSealed`, `sealNode`, `rekey`; the key checks of the other operations are in their own files |
 | `Amqhora/Copy.lean` | `copy`: a file or a folder with new IDs, version "1" of each file, its check order |
-| `Amqhora/Merge.lean` | `merge`: two copies of a container as one, with the conflicts it fixed; not an `Op` |
+| `Amqhora/Merge.lean` | `merge`: one copy of a container merged into another, with the conflicts it fixed there; not an `Op` |
 | `Amqhora/Ops.lean` | `Op`: every operation as one value, and `Op.apply` (the test names are in `Vectors.opJson`) |
 | `Amqhora/Invariants.lean` | `State.wellFormed`: every invariant as a computable check |
 | `Amqhora/Proofs.lean` | Theorems that hold for every state and every operation |
 | `Vectors.lean` | Writes `conformance/*.json` and checks `wellFormed` after every generated step; checks `Hmac.lean` against RFC 4231 |
+| `ExchangeVectors.lean` | Writes `conformance/exchange.json` (called by `Vectors.lean`): ZIP files and SQLite Archives built byte by byte, with CRC-32, Adler-32 and hand-written deflate; imports run as `createFolder`, `createFile` and `write` |
 
 ```sh
 make spec            # build and check all proofs
@@ -33,7 +34,9 @@ make conformance     # regenerate the conformance tests
 The model describes what a container *means*, not its bytes. Sealing is
 modelled by what it changes (sealed flags, MACs, which operations need the
 key), not by ciphertexts: those depend on random nonces, and `crypto.json`
-checks the implementations' cryptography instead. IDs are natural
+checks the implementations' cryptography instead. The stored bytes
+themselves, with the same random source, are compared across the
+implementations by `make conformance-cross`. IDs are natural
 numbers here; the tests write ID `n` as the UUID whose last bytes hold `n`, and
 `0` is the nil UUID, the root. Times are passed into every operation, so results
 never depend on a clock.
@@ -134,7 +137,10 @@ hold them (`Vectors.mergeSelfCheck` checks the merge's answer instead):
 operations do not cover it: a hard delete in one copy removes a node the other
 made non-deletable. The generator checks every merge instead: the result is
 `wellFormed`, the same in both directions, and merging it again with either
-copy or with itself changes nothing. The check found that renumbering could
+copy or with itself changes nothing and reports no conflict (`Merge.isNew`:
+a merge reports only what it changed in the copy merged into). Cases with
+three copies merge them in between, so the result of one merge meets the
+others again. The check found that renumbering could
 give a version string longer than 255 bytes; such a version now gets a
 shorter string by a fallback rule (`Merge.renumber`, conflict `too_long`).
 

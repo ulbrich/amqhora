@@ -94,10 +94,11 @@ impl fmt::Display for Conflict {
 
 impl Container {
     /// Merges `other`, another copy of this container, into this one, in one
-    /// transaction, and returns the conflicts it fixed, sorted by kind name
-    /// and ID. `other` does not change. The result does not depend on which
-    /// copy merges which: `a.merge(&b)` leaves `a` as `b.merge(&a)` leaves
-    /// `b`, and merging again changes nothing. Only what differs is written.
+    /// transaction, and returns the conflicts it fixed that changed this copy,
+    /// sorted by kind name and ID. `other` does not change. The result does
+    /// not depend on which copy merges which: `a.merge(&b)` leaves `a` as
+    /// `b.merge(&a)` leaves `b`, and merging again changes nothing and reports
+    /// nothing. Only what differs is written.
     ///
     /// It fails with `OTHER_CONTAINER` for a copy of another container,
     /// `CORRUPT` if the root of either copy is damaged (missing, with a
@@ -475,8 +476,11 @@ mod tests {
         let b = copy_of(&c, &dir.path().join("b.amqhora"), OpenOptions::new());
         let sid = b.sign_version(f, v, &SigningKey::from_bytes(&[0; 32]), "").unwrap();
         sql(&b, "UPDATE signatures SET payload = x'ff'", []);
-        assert_eq!(a.merge(&b).unwrap(), [Conflict { kind: ConflictKind::Unsigned, id: sid }]);
+        // a never had the signature: nothing to report there; b loses it
+        assert_eq!(a.merge(&b).unwrap(), []);
         assert!(a.signatures().unwrap().is_empty(), "signatures left");
+        assert_eq!(b.merge(&a).unwrap(), [Conflict { kind: ConflictKind::Unsigned, id: sid }]);
+        assert!(b.signatures().unwrap().is_empty(), "signatures left");
     }
 
     #[test]

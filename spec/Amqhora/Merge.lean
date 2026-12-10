@@ -1,9 +1,12 @@
 /-
 Merging two copies of a container (README section 6).
 
-A merge is not an `Op`: it combines two states. It is a function of the two
-copies as sets, so it is symmetric (`merge a b` and `merge b a` dump the same)
-and idempotent (merging the result with either copy again changes nothing).
+A merge is not an `Op`: it combines two states. `merge a b` merges `b` into
+`a`. The merged state is a function of the two copies as sets, so it is
+symmetric (`merge a b` and `merge b a` dump the same) and idempotent (merging
+the result with either copy again changes nothing). The conflict report is
+relative to `a`: only what the merge changed in `a` (`Merge.isNew`), so a
+merge that changes nothing reports nothing.
 `Vectors.lean` checks both for every generated case. Every tie is broken by
 data: times, counters, IDs, then the values themselves, never by which copy
 came first. Nodes and versions are sorted by ID, and every fix-up step walks
@@ -371,6 +374,35 @@ def fixHeads (a b : State) (s : State) : State × List Conflict :=
     (t1, acc ++ (if branch then [⟨"branch", n.id⟩] else []) ++
       (if restore then [⟨"restored", choice.getD 0⟩] else []))) (s, [])
 
+/-- Whether conflict `c`, which the fix-ups found, is new to `a`, the copy
+merged into (`b` is the other copy, `s` the state after step 7). A merge
+reports only what it changed in `a`, so merging again, or merging a copy
+that `a` already holds, reports nothing:
+
+* `renamed`: the node is new to `a`, or its name in `a` differs.
+* `cycle`, `too_deep`, `orphaned`: the node is new to `a`, or its parent in
+  `a` differs.
+* `renumbered`, `too_long`: the version is new to `a`, or its string or
+  parent in `a` differs.
+* `restored`: the version is new to `a`, or in the trash in `a`.
+* `branch`: `a`'s head is no longer the head, or `b`'s head is new to `a`
+  (the merge added the second tip, or made `a`'s head one).
+* `unsigned`: `a` has the signature.
+
+The merged state does not depend on the order of the copies; the report
+does. -/
+def isNew (a b s : State) (c : Conflict) : Bool :=
+  match c.kind with
+  | "renamed" => (a.find? c.id).all fun n => (s.find? c.id).any (·.name != n.name)
+  | "cycle" | "too_deep" | "orphaned" => (a.find? c.id).all fun n => (s.find? c.id).any (·.parent != n.parent)
+  | "renumbered" | "too_long" => (a.findVersion? c.id).all fun v =>
+    (s.findVersion? c.id).any fun x => x.version != v.version || x.parent != v.parent
+  | "restored" => (a.findVersion? c.id).all (·.deletedAt.isSome)
+  | "branch" => !((a.find? c.id).bind (·.head) == (s.find? c.id).bind (·.head) &&
+      ((b.find? c.id).bind (·.head)).all fun h => a.versions.any (·.id == h))
+  | "unsigned" => a.signatures.any (·.id == c.id)
+  | _ => true
+
 end Merge
 
 /-- What a merge needs of each copy's root: the node with the root's ID exists,
@@ -380,8 +412,8 @@ def State.rootSound (s : State) : Bool :=
   !s.tombstones.contains rootId && (s.find? rootId).any fun r => r.kind == .root && r.parent.isNone
 
 open Merge in
-/-- Merge two copies of a container (README section 6): the merged state and the
-conflicts it fixed. -/
+/-- Merge copy `b` into copy `a` (README section 6): the merged state and the
+conflicts it fixed that are new to `a`. -/
 def merge (a b : State) : Except Error (State × List Conflict) := do
   if a.containerId != b.containerId then throw .otherContainer
   if !a.rootSound || !b.rootSound then throw .corrupt
@@ -430,6 +462,7 @@ def merge (a b : State) : Except Error (State × List Conflict) := do
   -- 6, 7, 8
   let (s, c5) := fixVersionStrings s
   let (s, c6) := fixHeads a b s
+  let fixed := (c1 ++ c2 ++ c3 ++ c4 ++ c5 ++ c6).filter (isNew a b s)
   let s := (s.nodes.filter fun n => n.kind == .file && n.isWritable).foldl (fun t n => prune n.id t)
     { s with signatures }
   -- 9: the rest
@@ -452,7 +485,7 @@ def merge (a b : State) : Except Error (State × List Conflict) := do
     | some x, none => some (k, x)
     | none, some y => some (k, y)
     | none, none => none
-  let conflicts := (c1 ++ c2 ++ c3 ++ c4 ++ c5 ++ c6 ++ bad.map (fun g => (⟨"unsigned", g.id⟩ : Conflict))).mergeSort
+  let conflicts := (fixed ++ (bad.map (fun g => (⟨"unsigned", g.id⟩ : Conflict))).filter (isNew a b s)).mergeSort
     fun x y => x.kind < y.kind || (x.kind == y.kind && x.id ≤ y.id)
   -- only content a merged version uses stays: so plain content that one copy
   -- sealed goes, and merging again brings back nothing

@@ -949,11 +949,11 @@ fn import_zip_checks_the_target_first() {
         assert!(is_damaged(&import(Id::ROOT)), "{what}");
         assert!(c.dump().unwrap() == before, "{what}: the failed import changed something");
     }
-    // the data-descriptor flag with the right sizes in the directory
+    // the data-descriptor flag without a descriptor is damaged (README 2.13)
     let c = exchange_container(dir.path(), "descriptor.amqhora", options());
     let path = dir.path().join("a.zip");
     fs::write(&path, raw_zip(&[RawEntry { flags: 8, ..entry("a.txt", b"hello") }])).unwrap();
-    assert_eq!(c.import(&path, Archive::Zip, Id::ROOT, ImportOptions::new()).unwrap(), 1);
+    assert!(is_damaged(&c.import(&path, Archive::Zip, Id::ROOT, ImportOptions::new())));
     // a CRC-32 of 0 for empty content is the right one
     let path = dir.path().join("b.zip");
     fs::write(&path, raw_zip(&[entry("empty.txt", b"")])).unwrap();
