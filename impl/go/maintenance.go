@@ -10,6 +10,14 @@ import (
 	gohash "hash"
 )
 
+// Maintenance checks, repairs and compacts the container, writes clean
+// copies, collects unused content and dumps the whole state. Get it with
+// Container.Maintenance; it holds no state of its own.
+type Maintenance struct{ c *Container }
+
+// Maintenance returns the container's maintenance operations group.
+func (c *Container) Maintenance() Maintenance { return Maintenance{c} }
+
 // ProblemKind is what Check finds wrong with a container file. The values are
 // the same in every implementation.
 type ProblemKind string
@@ -24,7 +32,7 @@ const (
 	// ProblemUnreachableNode: a node that cannot be reached from the root; its
 	// parents form a cycle or lead nowhere.
 	ProblemUnreachableNode ProblemKind = "unreachable_node"
-	// ProblemOrphanedBlob: content that no version uses; GCBlobs or Repair
+	// ProblemOrphanedBlob: content that no version uses; CollectGarbage or Repair
 	// removes it.
 	ProblemOrphanedBlob ProblemKind = "orphaned_blob"
 	// ProblemDamagedContent: chunks missing, of the wrong size, or not
@@ -33,6 +41,10 @@ const (
 	// ProblemMissingIndex: an index that only speeds things up is missing
 	// (files written before it was added); Repair creates it.
 	ProblemMissingIndex ProblemKind = "missing_index"
+	// ProblemMissingExtensionTable: the register of extension tables names a
+	// table the file does not have. Registering may come before the table
+	// (a migration), so Repair leaves it alone.
+	ProblemMissingExtensionTable ProblemKind = "missing_extension_table"
 )
 
 // Problem is one problem Check found.
@@ -49,7 +61,8 @@ func (p Problem) String() string { return string(p.Kind) + ": " + p.Detail }
 // content, every blob's chunks are read and its hash checked, which reads the
 // whole file. Sealed content is checked only while the container is
 // unlocked; locked, only its chunk sizes are.
-func (c *Container) Check(ctx context.Context, content bool) (problems []Problem, err error) {
+func (g Maintenance) Check(ctx context.Context, content bool) (problems []Problem, err error) {
+	c := g.c
 	err = c.view(ctx, func() error {
 		problems, err = c.problems(ctx, content)
 		return err
@@ -62,17 +75,25 @@ func (c *Container) problems(ctx context.Context, content bool) ([]Problem, erro
 	add := func(kind ProblemKind, format string, args ...any) {
 		problems = append(problems, Problem{kind, fmt.Sprintf(format, args...)})
 	}
-	if err := c.eachRow(ctx, "PRAGMA integrity_check", nil, func(rows *sql.Rows) error {
-		var line string
-		if err := rows.Scan(&line); err != nil {
-			return err
-		}
-		if line != "ok" {
-			add(ProblemIntegrity, "%s", line)
-		}
-		return nil
-	}); err != nil {
+	// table by table if a virtual table could run its module's check on the
+	// file's data
+	checks, err := c.integrityChecks(ctx, "integrity_check")
+	if err != nil {
 		return nil, err
+	}
+	for _, q := range checks {
+		if err := c.eachRow(ctx, q, nil, func(rows *sql.Rows) error {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				return err
+			}
+			if line != "ok" {
+				add(ProblemIntegrity, "%s", line)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
 	}
 	if err := c.eachRow(ctx, "SELECT \"table\", rowid, parent FROM pragma_foreign_key_check", nil, func(rows *sql.Rows) error {
 		var table, parent string
@@ -122,6 +143,17 @@ func (c *Container) problems(ctx context.Context, content bool) ([]Problem, erro
 	}
 	for _, name := range missing {
 		add(ProblemMissingIndex, "index %s", name)
+	}
+	if err := c.eachRow(ctx, "SELECT name FROM extension_tables WHERE name NOT IN "+
+		"(SELECT name FROM sqlite_schema WHERE type = 'table') ORDER BY name", nil, func(rows *sql.Rows) error {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		add(ProblemMissingExtensionTable, "table %s", lossyUTF8([]byte(name)))
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	if !content {
 		return problems, nil
@@ -231,7 +263,8 @@ var errDamaged = errors.New("damaged")
 // belong to nothing (chunks, properties, previews and signatures whose owner
 // is gone). It returns what Check(ctx, content) still finds afterwards:
 // damaged content and broken nodes or versions need a backup.
-func (c *Container) Repair(ctx context.Context, content bool) ([]Problem, error) {
+func (g Maintenance) Repair(ctx context.Context, content bool) ([]Problem, error) {
+	c := g.c
 	err := c.change(ctx, func(int64) error {
 		_, create, err := c.missingIndexes(ctx)
 		if err != nil {
@@ -254,14 +287,15 @@ func (c *Container) Repair(ctx context.Context, content bool) ([]Problem, error)
 	if err != nil {
 		return nil, err
 	}
-	return c.Check(ctx, content)
+	return g.Check(ctx, content)
 }
 
 // Compact gives the space of deleted data back to the file system
 // (incremental vacuum) and returns how many bytes the file shrank by. Deleted
 // data is overwritten as it is deleted (secure_delete), so this is about
 // size, not privacy. It changes nothing a reader sees.
-func (c *Container) Compact(ctx context.Context) (int64, error) {
+func (g Maintenance) Compact(ctx context.Context) (int64, error) {
+	c := g.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var pageSize, before, after int64

@@ -47,10 +47,10 @@ fn failure_after_a_write_rolls_back() {
     // Write stores the blob first, then the version fails. (Open would refuse
     // the foreign trigger, so it comes after.)
     raw_sql(&t.path, "CREATE TRIGGER fail BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT, 'boom'); END");
-    let before = c.dump().unwrap();
+    let before = c.maintenance().dump().unwrap();
     let err = c.write(f, b"content", "text/plain", VersionOptions::new()).unwrap_err();
     assert!(err.code().is_none(), "{err}");
-    assert_eq!(c.dump().unwrap(), before, "a failed write left changes");
+    assert_eq!(c.maintenance().dump().unwrap(), before, "a failed write left changes");
     c.create_folder(Id::ROOT, "still works").unwrap();
 }
 
@@ -137,6 +137,8 @@ fn foreign_schema_objects_are_refused() {
         "ALTER TABLE nodes ADD COLUMN extra TEXT",
         "CREATE INDEX x_nodes_created ON nodes(created_at)",
         "CREATE TABLE app_data (k TEXT)",
+        "DROP TABLE extension_tables",
+        "CREATE INDEX cache_nodes_created ON nodes(created_at)",
         "DROP TRIGGER nodes_tombstone; CREATE TRIGGER nodes_tombstone AFTER DELETE ON nodes BEGIN SELECT 1; END",
         // U+00A0 instead of a space: one unknown column name to SQLite, so blob_hash is no longer guarded
         "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = replace(sql, 'node_id, blob_hash', \
@@ -159,7 +161,9 @@ fn foreign_schema_objects_are_refused() {
         &t.path,
         "CREATE TABLE x_app_data (k TEXT); CREATE INDEX x_app_data_k ON x_app_data(k); \
          CREATE TABLE x_app_log (id INTEGER PRIMARY KEY AUTOINCREMENT, t TEXT); INSERT INTO x_app_log (t) VALUES ('x'); \
-         ANALYZE",
+         ANALYZE; CREATE TABLE cache_thumbs (k TEXT); CREATE INDEX cache_thumbs_k ON cache_thumbs(k); \
+         CREATE VIRTUAL TABLE cache_search USING fts5(name, title, description, purpose, tags, content, node_id UNINDEXED, version_id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2'); \
+         INSERT INTO cache_search (name) VALUES ('x')",
     );
     open(&t.path).unwrap().close().unwrap();
 }
@@ -245,7 +249,7 @@ fn stored_text_that_is_not_utf8_is_corrupt() {
     let c = open(&t.path).unwrap();
     assert_eq!(code(c.node(f)), Code::Corrupt);
     assert_eq!(code(c.children(Id::ROOT)), Code::Corrupt);
-    assert_eq!(code(c.dump()), Code::Corrupt);
+    assert_eq!(code(c.maintenance().dump()), Code::Corrupt);
 }
 
 #[test]
@@ -267,7 +271,7 @@ fn a_sealed_name_reads_as_empty_while_locked() {
     assert_eq!(code(c.node_at("a")), Code::Locked);
     assert_eq!(code(c.create_file(Id::ROOT, "b")), Code::Locked);
     assert_eq!(code(c.rename(f, "b")), Code::Locked);
-    let dump = c.dump().unwrap();
+    let dump = c.maintenance().dump().unwrap();
     assert!(dump.nodes.iter().any(|n| n.name_sealed && n.name.is_none() && n.name_mac.is_some()));
     assert_eq!(dump.keys.len(), 1);
 }
@@ -323,7 +327,7 @@ fn deep_untrusted_tree() {
     let t = temp_path("deep.amqhora");
     let top = deep_tree(&t.path, 10_000);
     let c = Arc::new(open(&t.path).unwrap());
-    let before = c.dump().unwrap();
+    let before = c.maintenance().dump().unwrap();
     let copy = c.clone();
     assert_eq!(code(on_small_stack(move || copy.copy_as(top, Id::ROOT, "copy"))), Code::NestedTooDeep);
     for format in [amqhora::Archive::Folder, amqhora::Archive::Zip, amqhora::Archive::Sqlar] {
@@ -332,7 +336,7 @@ fn deep_untrusted_tree() {
         assert_eq!(code(on_small_stack(move || export.export(&target, format, Id::ROOT))), Code::Corrupt, "{format}");
         assert!(std::fs::symlink_metadata(&out).is_err(), "{format}: the export left a file");
     }
-    assert!(c.dump().unwrap() == before, "a failed operation changed something");
+    assert!(c.maintenance().dump().unwrap() == before, "a failed operation changed something");
 }
 
 // A version that is its own parent and a file that keeps "every" previous
@@ -380,7 +384,7 @@ fn change_count_wraps() {
     assert_eq!(c.node(f).unwrap().change_count, i64::MAX);
     c.rename(f, "b").unwrap();
     assert_eq!(c.node(f).unwrap().change_count, i64::MIN);
-    let dumped = c.dump().unwrap().nodes.into_iter().find(|n| n.id == f.hex()).unwrap();
+    let dumped = c.maintenance().dump().unwrap().nodes.into_iter().find(|n| n.id == f.hex()).unwrap();
     assert_eq!(dumped.change_count, i64::MIN);
     c.rename(f, "c").unwrap();
     assert_eq!(c.node(f).unwrap().change_count, i64::MIN + 1);
@@ -470,7 +474,7 @@ fn merge_of_a_deep_chain_is_fast() {
     assert_eq!(count(amqhora::ConflictKind::TooDeep), (n - 255) as usize);
     assert_eq!(count(amqhora::ConflictKind::Renamed), (n - 255) as usize);
     assert_eq!(conflicts.len(), 2 * (n - 255) as usize);
-    assert_eq!(ca.check(amqhora::CheckOptions::new()).unwrap(), []);
+    assert_eq!(ca.maintenance().check(amqhora::CheckOptions::new()).unwrap(), []);
     // every folder is at most 255 levels deep now
     assert_eq!(ca.path_of(Id(deep_id(1))).unwrap().split('/').count(), 255);
 }

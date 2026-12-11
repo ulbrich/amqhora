@@ -20,7 +20,7 @@ func Example() {
 	readme, _ := c.CreateFile(ctx, docs, "readme.md")
 	_ = c.SetDeletable(ctx, readme, false) // protect it
 
-	err = c.SoftDelete(ctx, docs)
+	err = c.Trash().Delete(ctx, docs)
 	fmt.Println(errors.Is(err, amqhora.ErrNotDeletable), err)
 
 	path, _ := c.PathOf(ctx, readme)

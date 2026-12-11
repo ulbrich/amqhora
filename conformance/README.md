@@ -17,9 +17,9 @@ results.
 | `history.json` | The trash of versions, pruning, emptying the trash, unused content (with content and tree operations in between) |
 | `previews.json` | Previews (with tree operations in between) |
 | `signatures.json` | Signing and verifying (with content and tree operations in between) |
-| `cms.json` | CMS signatures (README 2.10): built with an external signer, or stored as another program wrote them, and verified with trust anchors and a time (below) |
 | `encryption.json` | Field encryption: keys, sealed names, content and previews, sealing what is stored, a new data key (with content, tree, preview and signature operations in between) |
 | `copy.json` | Copies of files and folders (with content, tree and version operations in between) |
+| `metadata.json` | Node properties, the register of extension tables and full-text search (with content and tree operations in between) |
 | `exchange.json` | Import of ZIP files and SQLite Archives, export to ZIP, SQLite Archive and a folder (below) |
 | `merge.json` | Merging two copies of a container (below) |
 | `crypto.json` | Test vectors of the cryptography (below) |
@@ -71,8 +71,8 @@ To run a case:
    `NOT_DELETABLE`, `NOT_A_FILE`, `NESTED_TOO_DEEP`, `INVALID_PROPERTY`,
    `NOT_WRITABLE`, `INVALID_MEDIA_TYPE`, `INVALID_TEXT`, `VERSION_TOO_LONG`,
    `IS_HEAD`, `INVALID_PREVIEW`, `NOT_ENCRYPTED`, `LOCKED`, `WRONG_KEY`,
-   `LAST_KEY`, `INVALID_KEY`, `CORRUPT`, `UNSUPPORTED_VERSION`,
-   `INVALID_TIMESTAMP`). A failed
+   `LAST_KEY`, `INVALID_KEY`, `UNSUPPORTED_VERSION`, `INVALID_TABLE`,
+   `INVALID_QUERY`). A failed
    step must not change anything, and neither does a step that succeeds
    without anything to change (renaming to the same name, for example): no
    timestamp and no `change_count` moves.
@@ -86,13 +86,14 @@ To run a case:
 | `create_folder`, `create_file` | `id`, `parent`, `name`, `now`; `sealed: true` for a sealed name |
 | `rename` | `id`, `name`, `now` |
 | `move` | `id`, `parent`, `now` |
+| `move_as` | `id`, `parent` (the target folder), `name` (the new name), `now` |
 | `soft_delete` | `id`, `now` |
 | `restore` | `id`, `name` (new name or `null`), `now` |
 | `purge` | `id` |
 | `set_deletable`, `set_writable` | `id`, `value` (`true` or `false`), `now` |
 | `write` | `id` (the file), `new_version_id`, `content`, `media_type`, `comment`, `created_by` (both may be `null`), `now`; `sealed: true` for sealed content; with `pieces` (a list of texts whose concatenation is `content`), write through the streaming write, one piece per read of its source, if it fits (such steps always succeed) |
 | `read_range` | `id` (the file), `version_id` (`null` for the current version), `start`, `end` (`null` for the end of the content); read through the streaming read. A successful step also has `bytes` (hex), what the read must give |
-| `create_file_with_content` | `id`, `parent`, `name` as for `create_file`, then `new_version_id`, `content`, `media_type`, `comment`, `created_by` as for `write`, and `now`; `sealed_name: true` for a sealed name, `sealed: true` for sealed content |
+| `create_file_with_content` | `id`, `parent`, `name` as for `create_file`, then `new_version_id`, `content`, `media_type`, `comment`, `created_by` as for `write`, and `now`; `sealed_name: true` for a sealed name, `sealed: true` for sealed content; with `pieces` (a list of texts whose concatenation is `content`), create through the streamed creation, one piece per read of its source, if it fits. Unlike `write`'s, such a step may fail: it fails as `create_file_with_content` does, and leaves no file |
 | `set_head` | `id` (the file), `version_id`, `now` |
 | `revert` | `id` (the file), `version_id` (the one to copy), `new_version_id`, `comment`, `created_by`, `now` |
 | `set_property` | `key`, `value` (text); no `now`: app properties carry no timestamps |
@@ -106,7 +107,7 @@ To run a case:
 | `remove_previews` | `id` |
 | `sign_version` | `id` (the file), `version_id`, `new_signature_id`, `private_key` and `public_key` (Ed25519, hex), `signer` (text or `null`), `now` |
 | `sign_container` | `new_signature_id`, `private_key`, `public_key`, `signer`, `now` |
-| `verify` | `id` (the signature); for CMS also `anchors` (trust anchors, a list of DER certificates as hex; empty or missing: none) and `time` (when to validate; missing: none). A successful step also has `result`: `valid`, `changed`, `invalid`, `untrusted`, `expired` or `not_yet_valid` |
+| `verify` | `id` (the signature); a successful step also has `result`: `valid`, `changed` or `invalid` |
 | `add_password` | `id`, `password` (text), `label` (text or `null`), `now`, and `data_key` and `key_id` (hex) if the container has no key yet |
 | `add_key` | as `add_password`, with `raw_key` (hex) instead of `password` |
 | `unlock` | `password` or `raw_key` |
@@ -115,10 +116,16 @@ To run a case:
 | `copy` | `id` (the node), `parent` (the folder to copy into), `name` (text, or `null` for the node's own name), `new_ids`, `now` |
 | `seal` | `id` (the node to seal with everything below it) |
 | `rekey` | `id` (the new wrapping), `password` or `raw_key`, `label`, `data_key` and `key_id` (hex), `now` |
+| `set_node_property` | `id` (the node), `key`, `value` (text); no `now`: setting a property changes no node row |
+| `remove_node_property` | `id`, `key`; removing a key that is not set succeeds and changes nothing |
+| `register_extension` | `name`, `purpose`, `owner` (text or `null`; `""` is no owner), `now` (the entry's `changed_at`) |
+| `remove_extension` | `name`; never fails |
+| `search` | `query`, `limit`; a successful step also has `hits`, the set of hits sorted by `id`: `id` (the node), `version_id` (its current version or `null`), `path` (as the view `live_nodes` gives it). Compare the set: sort the hits by `id`; their order (rank) and snippets are SQLite's and not compared. The model never expects more hits than `limit` |
+| `sql` | `sql`, a statement that another program runs on the container between two operations of the library; in `signatures.json` and `encryption.json` it stores a signature of the reserved scheme `cms` (SPECIFICATION 2.10), whose `verify` gives `UNSUPPORTED_VERSION`; in `metadata.json` it damages or replaces the search index `cache_search` (SPECIFICATION 2.14), and the next `search` must rebuild it |
 
 `content` is text; the bytes are its UTF-8 encoding.
 
-A `read_range` step can expect `INVALID_RANGE`, which is not a code of README
+A `read_range` step can expect `INVALID_RANGE`, which is not a code of SPECIFICATION
 3.2: the libraries report a range outside the content with their
 invalid-argument error (Go a plain error, not an `*Error`; Rust
 `Error::InvalidArgument`; Kotlin `InvalidArgumentException`; Dart a
@@ -152,6 +159,8 @@ milliseconds.
   "signatures": [ { "id": "…", "scope": "version" | "container", "version": "…" | null,
                     "scheme": "ed25519", "signer": "…" | null, "public_key": "<hex>" | null,
                     "payload": "<the signed JSON>", "created_at": 0 } ],
+  "node_properties": [ { "node": "…", "key": "…", "value": "…" } ],
+  "extension_tables": [ { "name": "x_…", "purpose": "…", "owner": "…" | null, "changed_at": 0 } ],
   "keys": [ { "id": "…", "key_id": "…", "kdf": "argon2id" | "raw", "label": "…" | null, "created_at": 0 } ],
   "unlocked": false
 }
@@ -160,12 +169,12 @@ milliseconds.
 Nodes, versions and tombstones are sorted by ID (byte order, which equals the
 order of the hex strings), blobs by hash, properties by key (byte order of
 the UTF-8 encoding, SQLite's `BINARY` collation), previews by node and
-`max_px`, signatures and keys by ID. A preview's `hash` and `size` are the SHA-256 and
+`max_px`, node properties by node and key, the register by name, signatures
+and keys by ID. A preview's `hash` and `size` are the SHA-256 and
 length of its image. The dump leaves out the signature bytes: Ed25519 is
 deterministic, but the runners check them by verifying every Ed25519
-signature at the end of a case instead, which must not give `invalid`. CMS
-signatures have `scheme` `cms` and `public_key` `null`; their steps check
-their bytes. `chunks` lists the sizes of the
+signature at the end of a case instead, which must not give `invalid`.
+Signatures of scheme `cms` have `public_key` `null`. `chunks` lists the sizes of the
 blob's chunks in order. A version's tombstone names its file (`node`) and its
 version string; a node's has `null` for both.
 
@@ -179,10 +188,10 @@ key. `unlocked` says whether the connection holds the data key.
 ### Random bytes
 
 Which random bytes an operation draws, and in which order, is part of the
-format's contract (README I3): the same random source gives the same stored
+format's contract (SPECIFICATION I3): the same random source gives the same stored
 bytes in every implementation. Each draw takes the next bytes of the source:
 a data key 32, a `key_id` 16, a salt 16, a nonce 24 (one per sealed value,
-README 2.11). Only successful operations are covered: a failing operation
+SPECIFICATION 2.11). Only successful operations are covered: a failing operation
 may have drawn bytes before it failed. Nothing else draws: unlocking,
 signing (Ed25519 is deterministic), exports and clean copies, and every
 operation on plain values.
@@ -195,12 +204,12 @@ operation on plain values.
 | `write`, sealed | The chunks by `seq` (none if the sealed blob exists already); `comment`; `created_by` (each only if not empty); then the file's plain previews by `max_px` |
 | `revert` to a sealed version | `comment`; `created_by` (each only if not empty); the file's plain previews by `max_px` |
 | `create_file_with_content` | The name if `sealed_name`; then, if `sealed`, as `write`, sealed: the chunks by `seq` (none if the sealed blob exists already), `comment`, `created_by` (each only if not empty). A new file has no previews |
-| `create_folder`, `create_file` with `sealed: true`; `rename` of a sealed name to another name; `restore` of a sealed name with a new name (also the same one) | The name |
+| `create_folder`, `create_file` with `sealed: true`; `rename` and `move_as` of a sealed name to another name (a `move_as` that keeps the name keeps its stored name and draws nothing); `restore` of a sealed name with a new name (also the same one) | The name |
 | `set_preview` of a file with a sealed version | The image (none if the same preview is stored already) |
 | `use_as_container_preview` | The node's sealed previews by `max_px` |
 | `copy` | Node by node, the node before what is inside it, children by ID: the sealed name, then the sealed previews by `max_px` |
 | `merge` | The names written anew (a row that changed and was or becomes sealed) by node ID, then the previews sealed anew (plain in the stored row, sealed in the result) by node ID and `max_px` |
-| `import` with sealing (README 2.13) | Entry by entry, in the order of the archive: the name of each folder it creates, from the top; the file's name; its chunks by `seq` |
+| `import` with sealing (SPECIFICATION 2.13) | Entry by entry, in the order of the archive: the name of each folder it creates, from the top; the file's name; its chunks by `seq` |
 
 "By ID" and "by hash" mean byte order, as in the dump. A test sets the
 deterministic stream of step *n* (counted from 1; 0 before the first step)
@@ -219,46 +228,19 @@ byte; no implementation is the reference. For case *i* (from 1) of
 `signatures.json`, `encryption.json` and `copy.json`, a runner writes
 `<slice>-<i, three digits>.txt` to that directory after the last step,
 the container closed: the case's name and a line break, then for each table
-(`sqlite_schema` of type `table`, names not starting with `sqlite_`, by name)
+(`sqlite_schema` of type `table`, names not starting with `sqlite_` or
+`cache_`, by name: derived tables hold SQLite's own bytes)
 its name and a line break, then for each row a space, the columns in schema
 order (`pragma_table_info`, by `cid`), each as SQLite's `quote()` gives it,
 separated by commas, and a line break. Rows are sorted by those quoted values,
 column by column. The row `created_by` of `meta` is left out: it names the
 library that wrote the file.
 
-## `cms.json`
-
-The cases have the format above. The SignedData structures and the test PKI
-come from `spec/fixtures/cms` (made by `scripts/cms-fixtures/main.go`, which gives the same bytes on every run;
-`manifest.json` there says what each fixture is). Every case signs version
-`…65` of file `…01` ("hello", written at 1700000002000) or the container at
-1700000003000; the fixtures sign exactly those payloads. `sign_version` and
-`sign_container` steps have these fields besides those of Ed25519 (and no
-`private_key` or `public_key`):
-
-| Field | What |
-|---|---|
-| `scheme` | `cms` |
-| `signature` | The SignedData (DER, hex) the container must hold after the step |
-| `build` | Present if the library builds it: `certificates` (DER, hex; the signer's first), `algorithm` (`ecdsa-sha256`, `rsa-pss-sha256`, `rsa-pkcs1-sha256`, …), `signing_time` (milliseconds or `null`) and `raw_signature` (hex); with a timestamper also `timestamp_token` (hex, what it returns for any imprint), `tsa_anchors` (DER, hex; empty: no path check) and `tsa_time` (milliseconds) for the sign options |
-
-With `build`, sign through the library's CMS signing with an external signer
-that returns these certificates and algorithm and, for any signed
-attributes, `raw_signature`; the library must check it and store exactly
-`signature`, which shows that it builds the same DER. Without `build`, the
-SignedData is one another program wrote: store `signature` as it is, with the
-checks of signing (ID, signer, file, version, trash, key) but without
-building or checking anything, as a test hook may.
-
-The fixtures are valid from 2023 to 2030 and verified at 2026-01-01
-(`time` 1767225600000) unless a step says otherwise; the anchors are mostly
-`root` and `tsa-root`. Every runner runs all of `cms.json`.
-
 ## `exchange.json`
 
 The cases have the format above, generated by `spec/ExchangeVectors.lean`.
 Besides operations of the other files, their steps import and export
-(README 2.13). Each case has a `kind`: `zip`, `sqlar` or `folder` (an
+(SPECIFICATION 2.13). Each case has a `kind`: `zip`, `sqlar` or `folder` (an
 import) or `export`.
 
 | Operation | Fields |
@@ -279,7 +261,7 @@ to a file and imports it with the default media type,
 `application/octet-stream`, sealed only with `sealed: true`.
 
 A case with an `sql` step keeps its container in a file (a runner may also
-run the statement on the container's own connection). The cases use it for
+run the statement on the container's own connection). Here the cases use it for
 a crafted file: one statement makes every blob claim 0xFFFFFFFF bytes or
 more, which a ZIP file cannot hold, and a later one sets the true sizes
 again. The container's ID source gives the IDs
@@ -303,12 +285,12 @@ whose expected value is not `null`:
 | `mtime` | | `mtime` |
 
 A file's time is that of its current version; a file without content and a
-folder have their node's `updated_at` (README 2.13).
+folder have their node's `updated_at` (SPECIFICATION 2.13).
 
 A name in a ZIP file that is not plain ASCII must have the UTF-8 flag. After a
 failed export, nothing may exist at its path.
 
-Three codes in `expect` are not error codes of README 3.2, because the
+Three codes in `expect` are not error codes of SPECIFICATION 3.2, because the
 libraries report these cases with errors of their own: `DAMAGED_ARCHIVE`, a
 damaged or unsupported archive (Go `ErrDamagedArchive`, Rust
 `Error::DamagedArchive`, Kotlin `DamagedArchiveException`, Dart
@@ -352,7 +334,7 @@ them with the libraries it uses:
 | Key | What |
 |---|---|
 | `ed25519` | RFC 8032, section 7.1: private key, public key, message, signature |
-| `ed25519_verify` | Verification edge cases: `source`, `case` (what it tests), `public_key`, `message`, `signature`, and `valid`, whether the signature is valid under the rule of README 2.10 |
+| `ed25519_verify` | Verification edge cases: `source`, `case` (what it tests), `public_key`, `message`, `signature`, and `valid`, whether the signature is valid under the rule of SPECIFICATION 2.10 |
 | `hmac_sha256` | RFC 4231, test cases 1 and 2 |
 | `hkdf_sha256` | RFC 5869, test case 1 (with salt; Amqhora's own derivation has none) |
 | `xchacha20poly1305` | draft-irtf-cfrg-xchacha, A.3.1: key, nonce, associated data, plaintext, ciphertext with tag |

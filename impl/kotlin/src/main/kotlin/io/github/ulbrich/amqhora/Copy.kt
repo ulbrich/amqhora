@@ -1,6 +1,6 @@
 package io.github.ulbrich.amqhora
 
-// Copies of a file or a folder (README 2.12). The checks, and their order, follow `spec/Amqhora/Copy.lean`.
+// Copies of a file or a folder (SPECIFICATION 2.12). The checks, and their order, follow `spec/Amqhora/Copy.lean`.
 
 /** One node of a copy with its new ID and, for a file with content, its new version's ID. */
 private class Copied(val node: Node, val id: Id, val version: Id?)

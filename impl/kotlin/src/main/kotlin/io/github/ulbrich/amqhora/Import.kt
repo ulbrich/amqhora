@@ -15,7 +15,7 @@ import java.security.MessageDigest
 import java.sql.SQLException
 import java.util.zip.Inflater
 
-// Import from a folder, a ZIP file or an SQLite Archive (README 2.13). Archives are untrusted.
+// Import from a folder, a ZIP file or an SQLite Archive (SPECIFICATION 2.13). Archives are untrusted.
 
 /** [Container.import]. */
 internal fun Container.importFrom(path: Path, format: Archive, into: Id, options: ImportOptions): Long {

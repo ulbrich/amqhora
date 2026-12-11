@@ -1,5 +1,5 @@
 // Damaged files and edge cases whose handling every implementation agrees
-// on (README R10, R13, 2.2, 2.9, 2.13): what the reviews of the Go, Rust and
+// on (SPECIFICATION R10, R13, 2.2, 2.9, 2.13): what the reviews of the Go, Rust and
 // Dart libraries found, and what keeps this library in line with the others.
 import 'dart:convert';
 import 'dart:io';
@@ -106,7 +106,7 @@ void main() {
       addTearDown(d.close);
       db.execute("UPDATE nodes SET name = CAST(x'ff' AS TEXT) WHERE id = ?", [f.bytes]);
       expect(() => d.node(f), throwsAmqhora(AmqhoraErrorCode.corrupt));
-      expect(d.dump, throwsAmqhora(AmqhoraErrorCode.corrupt));
+      expect(d.maintenance.dump, throwsAmqhora(AmqhoraErrorCode.corrupt));
       expect(() => d.children(NodeId.root), throwsAmqhora(AmqhoraErrorCode.corrupt));
     });
 
@@ -140,20 +140,20 @@ void main() {
       final c = create('c.amqhora');
       final f = c.createFile('f');
       final v = c.write(f, bytes('x'), mediaType: 'text/plain');
-      final sid = c.signVersion(f, v, AmqhoraSigningKey(Uint8List(32)));
+      final sid = c.signatures.signVersion(f, v, AmqhoraSigningKey(Uint8List(32)));
       c.close();
       final (db, d) = reopen('c.amqhora');
       addTearDown(d.close);
       db.execute("UPDATE signatures SET payload = x'7bff7d' WHERE id = ?", [sid.bytes]);
-      final payload = ((d.dump()['signatures'] as List).single as Map)['payload'];
+      final payload = ((d.maintenance.dump()['signatures'] as List).single as Map)['payload'];
       expect(payload, '{\u{fffd}}');
-      expect(d.verify(sid), SignatureStatus.invalid);
+      expect(d.signatures.verify(sid), SignatureStatus.invalid);
     });
 
     // decision G3: all of kdf_params must be UTF-8 (D1)
     test('kdf_params with bytes that are not UTF-8, also in a member it ignores, are CORRUPT', () {
       final c = create('c.amqhora');
-      c.addPassword('pw');
+      c.encryption.addPassword('pw');
       c.close();
       final (db, d) = reopen('c.amqhora');
       addTearDown(d.close);
@@ -161,15 +161,15 @@ void main() {
         "UPDATE encryption_keys SET kdf_params = CAST(substr(CAST(kdf_params AS BLOB), 1, "
         "length(CAST(kdf_params AS BLOB)) - 1) || x'2c2278223a22ff227d' AS TEXT)",
       );
-      expect(() => d.unlock('pw'), throwsAmqhora(AmqhoraErrorCode.corrupt));
-      expect(d.isUnlocked, isFalse);
+      expect(() => d.encryption.unlock('pw'), throwsAmqhora(AmqhoraErrorCode.corrupt));
+      expect(d.encryption.isUnlocked, isFalse);
     });
 
     test('replacing the data key fails with CORRUPT for a sealed author that is not UTF-8', () {
       create('c.amqhora').close();
       final (db, c) = reopen('c.amqhora');
       addTearDown(c.close);
-      c.addKey(raw);
+      c.encryption.addKey(raw);
       final f = c.createFile('f');
       final v = c.write(f, bytes('x'), mediaType: 'text/plain', createdBy: 'me', sealed: true);
       db.execute('UPDATE versions SET created_by = ? WHERE id = ?', [
@@ -181,7 +181,7 @@ void main() {
           for (final row in db.select('SELECT * FROM $t ORDER BY 1')) '${row.values}',
       ].join('\n');
       final before = state();
-      expect(() => c.rekeyWithKey(Uint8List(32)), throwsAmqhora(AmqhoraErrorCode.corrupt));
+      expect(() => c.encryption.rekeyWithKey(Uint8List(32)), throwsAmqhora(AmqhoraErrorCode.corrupt));
       expect(state(), before);
     });
   });
@@ -191,7 +191,7 @@ void main() {
       create('c.amqhora').close();
       final (db, c) = reopen('c.amqhora');
       addTearDown(c.close);
-      c.addKey(raw);
+      c.encryption.addKey(raw);
       final f = c.createFile('f', sealedName: true);
       c.write(f, bytes('x'), mediaType: 'text/plain');
       final key = dataKey(db, raw);
@@ -232,7 +232,7 @@ void main() {
       withoutTriggers(db, ['versions_immutable'], ['UPDATE versions SET created_at = $min']);
       expect(d.node(f)!.createdAt, max);
       expect(d.version(v)!.createdAt, min);
-      expect(((d.dump()['nodes'] as List)[1] as Map)['changed_at'], min);
+      expect(((d.maintenance.dump()['nodes'] as List)[1] as Map)['changed_at'], min);
       expect(d.read(f), bytes('x'));
     });
 
@@ -315,20 +315,20 @@ void main() {
       final c = create('c.amqhora');
       final f = c.createFile('f');
       final v = c.write(f, bytes('x'), mediaType: 'text/plain');
-      final sid = c.signVersion(f, v, AmqhoraSigningKey(Uint8List(32)));
+      final sid = c.signatures.signVersion(f, v, AmqhoraSigningKey(Uint8List(32)));
       c.close();
       final (db, d) = reopen('c.amqhora');
       addTearDown(d.close);
       withoutTriggers(db, ['versions_immutable'], ["UPDATE versions SET comment = ''"]);
       expect(d.version(v)!.comment, isNull);
-      expect(d.verify(sid), SignatureStatus.valid);
+      expect(d.signatures.verify(sid), SignatureStatus.valid);
     });
 
     test('a signature of a version that is gone: verify gives NOT_FOUND', () {
       final c = create('c.amqhora');
       final f = c.createFile('f');
       final v = c.write(f, bytes('x'), mediaType: 'text/plain');
-      final sid = c.signVersion(f, v, AmqhoraSigningKey(Uint8List(32)));
+      final sid = c.signatures.signVersion(f, v, AmqhoraSigningKey(Uint8List(32)));
       c.close();
       final (db, d) = reopen('c.amqhora');
       addTearDown(d.close);
@@ -336,7 +336,7 @@ void main() {
         ..execute('PRAGMA foreign_keys = OFF')
         ..execute("UPDATE signatures SET version_id = x'01ffffffffffffffffffffffffffffff' WHERE id = ?", [sid.bytes])
         ..execute('PRAGMA foreign_keys = ON');
-      expect(() => d.verify(sid), throwsAmqhora(AmqhoraErrorCode.notFound));
+      expect(() => d.signatures.verify(sid), throwsAmqhora(AmqhoraErrorCode.notFound));
     });
 
     test('a tombstone whose node ID is not 16 bytes dumps as stored', () {
@@ -348,7 +348,7 @@ void main() {
       final (db, d) = reopen('c.amqhora');
       addTearDown(d.close);
       db.execute("UPDATE tombstones SET node_id = x'01' WHERE node_id IS NOT NULL");
-      expect(((d.dump()['tombstones'] as List).single as Map)['node'], '01');
+      expect(((d.maintenance.dump()['tombstones'] as List).single as Map)['node'], '01');
     });
 
     test('a hard-deleted version string that is not UTF-8 is compared as bytes, never decoded', () {
@@ -693,7 +693,7 @@ void main() {
       // every move but the first leaves a folder named "d" in the root
       expect(kinds, {AmqhoraConflictKind.tooDeep: n - 255, AmqhoraConflictKind.renamed: n - 255});
       expect(a.children(NodeId.root), hasLength(n - 255 + 1));
-      expect(a.check(), isEmpty);
+      expect(a.maintenance.check(), isEmpty);
     });
 
     group('a copy whose root is damaged is CORRUPT, in either direction, and nothing changes', () {
@@ -759,10 +759,10 @@ void main() {
         expect(() => a.merge(other), throwsAmqhora(AmqhoraErrorCode.otherContainer));
         expect(() => other.merge(a), throwsAmqhora(AmqhoraErrorCode.otherContainer));
         // different data keys, and both locked
-        a.addPassword('a');
+        a.encryption.addPassword('a');
         a.close();
         final (_, b) = reopen('b.amqhora');
-        b.addPassword('b');
+        b.encryption.addPassword('b');
         b.close();
         final (_, x) = reopen('a.amqhora');
         final (_, y) = reopen('b.amqhora');
@@ -770,7 +770,7 @@ void main() {
         addTearDown(y.close);
         expect(() => x.merge(y), throwsAmqhora(AmqhoraErrorCode.corrupt));
         expect(() => y.merge(x), throwsAmqhora(AmqhoraErrorCode.corrupt));
-        y.unlock('b');
+        y.encryption.unlock('b');
         expect(() => y.merge(x), throwsAmqhora(AmqhoraErrorCode.corrupt));
       });
     });

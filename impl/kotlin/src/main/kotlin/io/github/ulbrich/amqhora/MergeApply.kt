@@ -54,6 +54,16 @@ internal fun Session.applyMerge(m: MergeResult, a: MergeCopy, b: MergeCopy, othe
         if (a.properties[k] == v) continue
         execute("INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)", k, v)
     }
+    for ((name, e) in m.extensions) {
+        if (a.extensions[name] == e) continue
+        execute(
+            "INSERT OR REPLACE INTO extension_tables (name, purpose, owner, changed_at) VALUES (?, ?, ?, ?)",
+            name,
+            e.purpose,
+            e.owner,
+            e.changedAt,
+        )
+    }
     for ((id, k) in b.keys) {
         val mine = a.keys[id]
         if (mine != null) {

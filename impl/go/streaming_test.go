@@ -144,7 +144,7 @@ func TestWriteFromStoresWhatWriteStores(t *testing.T) {
 	if got := must[[]byte](t)(c.Read(ctx, b)); !bytes.Equal(got, streamText) {
 		t.Fatalf("read %q", got)
 	}
-	if n := len(must[amqhora.Dump](t)(c.Dump(ctx)).Blobs); n != 1 {
+	if n := len(must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)).Blobs); n != 1 {
 		t.Fatalf("%d blobs", n)
 	}
 	// new content in its own blob, with chunks like Write's
@@ -221,7 +221,7 @@ func TestWriteFromChecksAgainAtTheEnd(t *testing.T) {
 	if n := len(must[[]amqhora.Version](t)(c.Versions(ctx, f))); n != 0 {
 		t.Fatalf("%d versions", n)
 	}
-	if n := len(must[amqhora.Dump](t)(c.Dump(ctx)).Blobs); n != 0 {
+	if n := len(must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)).Blobs); n != 0 {
 		t.Fatalf("%d blobs", n)
 	}
 }
@@ -229,7 +229,7 @@ func TestWriteFromChecksAgainAtTheEnd(t *testing.T) {
 func TestSealedContentStreamsBothWays(t *testing.T) {
 	ctx := context.Background()
 	c := newStreamingContainer(t)
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
 	must[amqhora.ID](t)(c.WriteFrom(ctx, f, bytes.NewReader(streamText), "text/plain", amqhora.Sealed()))
 	if got := must[[]byte](t)(readAll(t, c, f, amqhora.ByteRange(2, 6))); !bytes.Equal(got, streamText[2:6]) {
@@ -241,7 +241,7 @@ func TestSealedContentStreamsBothWays(t *testing.T) {
 	if got := must[[]byte](t)(c.Read(ctx, f)); !bytes.Equal(got, streamText) {
 		t.Fatalf("read %q", got)
 	}
-	c.Lock()
+	c.Encryption().Lock()
 	if _, err := c.OpenReader(ctx, f); !errors.Is(err, amqhora.ErrLocked) {
 		t.Fatalf("got %v", err)
 	}
@@ -249,8 +249,8 @@ func TestSealedContentStreamsBothWays(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	// locked while streaming
-	check(t, c.Unlock(ctx, "pw"))
-	source := &meddler{r: bytes.NewReader(streamText), change: c.Lock}
+	check(t, c.Encryption().Unlock(ctx, "pw"))
+	source := &meddler{r: bytes.NewReader(streamText), change: c.Encryption().Lock}
 	if _, err := c.WriteFrom(ctx, f, source, "text/plain", amqhora.Sealed()); !errors.Is(err, amqhora.ErrLocked) {
 		t.Fatalf("got %v", err)
 	}
@@ -276,7 +276,7 @@ func TestWriteFromDrawsWhatWriteDraws(t *testing.T) {
 		random := &countingRandom{}
 		c := must[*amqhora.Container](t)(amqhora.Create(ctx, filepath.Join(t.TempDir(), "c.amqhora"),
 			amqhora.WithChunkSize(4), amqhora.WithArgon2(8, 1), amqhora.WithRandom(random)))
-		must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+		must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
 		before := random.n
 		if stream {
@@ -307,9 +307,9 @@ type lockingReader struct {
 func (l *lockingReader) Read(p []byte) (int, error) {
 	l.n++
 	if l.n == 2 {
-		l.c.Lock()
+		l.c.Encryption().Lock()
 		if l.unlock {
-			if err := l.c.Unlock(context.Background(), "pw"); err != nil {
+			if err := l.c.Encryption().Unlock(context.Background(), "pw"); err != nil {
 				return 0, err
 			}
 		}
@@ -321,7 +321,7 @@ func TestLockDuringWriteFrom(t *testing.T) {
 	ctx := context.Background()
 	for _, unlock := range []bool{false, true} {
 		c := newStreamingContainer(t)
-		must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+		must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
 		_, err := c.WriteFrom(ctx, f, &lockingReader{r: bytes.NewReader(streamText), c: c, unlock: unlock},
 			"text/plain", amqhora.Sealed())
@@ -348,11 +348,123 @@ func TestReaderOfContentThatGoes(t *testing.T) {
 	r := must[io.ReadCloser](t)(c.OpenReader(ctx, f))
 	defer r.Close()
 	must[int](t)(io.ReadFull(r, make([]byte, 4)))
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
-	check(t, c.Seal(ctx, amqhora.RootID))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
+	check(t, c.Encryption().Seal(ctx, amqhora.RootID))
 	_, err := io.ReadAll(r)
 	var e *amqhora.Error
 	if !errors.Is(err, amqhora.ErrContentChanged) || errors.As(err, &e) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestCreateFileFromStoresWhatCreateFileWithContentStores(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	a := must[amqhora.ID](t)(c.CreateFileWithContent(ctx, amqhora.RootID, "a", streamText, "text/plain"))
+	source := io.MultiReader(bytes.NewReader(streamText[:1]), bytes.NewReader(streamText[1:10]),
+		bytes.NewReader(nil), iotest.OneByteReader(bytes.NewReader(streamText[10:])))
+	b := must[amqhora.ID](t)(c.CreateFileFrom(ctx, amqhora.RootID, "b", source, "text/plain", amqhora.WithComment("c")))
+	nb := must[amqhora.Node](t)(c.Node(ctx, b))
+	if nb.Head == nil || must[amqhora.Version](t)(c.Version(ctx, *nb.Head)).Label != "1" {
+		t.Fatal("no version 1")
+	}
+	if got := must[[]byte](t)(c.Read(ctx, b)); !bytes.Equal(got, streamText) {
+		t.Fatalf("read %q", got)
+	}
+	if n := len(must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)).Blobs); n != 1 {
+		t.Fatalf("%d blobs", n)
+	}
+	na := must[amqhora.Node](t)(c.Node(ctx, a))
+	if must[amqhora.Version](t)(c.Version(ctx, *na.Head)).Hash != must[amqhora.Version](t)(c.Version(ctx, *nb.Head)).Hash {
+		t.Fatal("hashes differ")
+	}
+	// the checks of CreateFileWithContent run before the first byte is read
+	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "a", unreadable{t}, "text/plain"); !errors.Is(err, amqhora.ErrNameTaken) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "", unreadable{t}, "nope"); !errors.Is(err, amqhora.ErrInvalidName) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "c", unreadable{t}, "nope"); !errors.Is(err, amqhora.ErrInvalidMediaType) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "c", unreadable{t}, "text/plain", amqhora.Sealed()); !errors.Is(err, amqhora.ErrNotEncrypted) {
+		t.Fatalf("got %v", err)
+	}
+	if n := len(must[[]amqhora.Node](t)(c.Children(ctx, amqhora.RootID))); n != 2 {
+		t.Fatalf("%d files", n)
+	}
+}
+
+func TestCreateFileFromLeavesNoFileWhenTheReaderFails(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	broken := errors.New("broken")
+	source := io.MultiReader(bytes.NewReader(streamText), iotest.ErrReader(broken))
+	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "a", source, "text/plain"); !errors.Is(err, broken) {
+		t.Fatalf("got %v", err)
+	}
+	d := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
+	if len(d.Nodes) != 1 || len(d.Blobs) != 0 {
+		t.Fatalf("%d nodes, %d blobs", len(d.Nodes), len(d.Blobs))
+	}
+	// the name is still free
+	must[amqhora.ID](t)(c.CreateFileFrom(ctx, amqhora.RootID, "a", bytes.NewReader(streamText), "text/plain"))
+}
+
+func TestCreateFileFromStopsWhenTheContextIsCanceled(t *testing.T) {
+	c := newStreamingContainer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	source := &meddler{r: bytes.NewReader(streamText), change: cancel}
+	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "a", source, "text/plain"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+	d := must[amqhora.Dump](t)(c.Maintenance().Dump(context.Background()))
+	if len(d.Nodes) != 1 || len(d.Blobs) != 0 {
+		t.Fatalf("%d nodes, %d blobs", len(d.Nodes), len(d.Blobs))
+	}
+	// canceled before the call: nothing is read
+	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "a", unreadable{t}, "text/plain"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestCreateFileFromChecksAgainAtTheEnd(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	source := &meddler{r: bytes.NewReader(streamText), change: func() {
+		must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	}}
+	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "a", source, "text/plain"); !errors.Is(err, amqhora.ErrNameTaken) {
+		t.Fatalf("got %v", err)
+	}
+	if n := len(must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)).Blobs); n != 0 {
+		t.Fatalf("%d blobs", n)
+	}
+}
+
+// The checks before reading seal nothing for good, so CreateFileFrom draws
+// what CreateFileWithContent draws for the same content.
+func TestCreateFileFromDrawsWhatCreateFileWithContentDraws(t *testing.T) {
+	ctx := context.Background()
+	drawn := func(stream bool) int {
+		random := &countingRandom{}
+		c := must[*amqhora.Container](t)(amqhora.Create(ctx, filepath.Join(t.TempDir(), "s.amqhora"),
+			amqhora.WithChunkSize(4), amqhora.WithArgon2(8, 1), amqhora.WithRandom(random)))
+		defer c.Close()
+		must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
+		before := random.n
+		if stream {
+			must[amqhora.ID](t)(c.CreateFileFrom(ctx, amqhora.RootID, "s", bytes.NewReader(streamText), "text/plain",
+				amqhora.SealedName(), amqhora.Sealed()))
+		} else {
+			must[amqhora.ID](t)(c.CreateFileWithContent(ctx, amqhora.RootID, "s", streamText, "text/plain",
+				amqhora.SealedName(), amqhora.Sealed()))
+		}
+		return random.n - before
+	}
+	if a, b := drawn(false), drawn(true); a != b || a == 0 {
+		t.Fatalf("CreateFileWithContent draws %d bytes, CreateFileFrom %d", a, b)
 	}
 }

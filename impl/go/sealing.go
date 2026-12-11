@@ -20,7 +20,8 @@ import (
 // cannot be sealed (ErrSigned). Plain content no version needs any more is
 // deleted at once; secure_delete overwrites it, and Compact gives the space
 // back. Every node with something sealed counts a change; no time changes.
-func (c *Container) Seal(ctx context.Context, id ID) error {
+func (g Encryption) Seal(ctx context.Context, id ID) error {
+	c := g.c
 	return c.change(ctx, func(int64) error {
 		if _, err := c.existing(ctx, id); err != nil {
 			return err
@@ -155,7 +156,8 @@ func (c *Container) Seal(ctx context.Context, id ID) error {
 // wrapping. The checks are those of AddPassword; then it needs the container
 // unlocked (ErrNotEncrypted, ErrLocked), and a signed sealed version cannot be
 // sealed again (ErrSigned).
-func (c *Container) RekeyWithPassword(ctx context.Context, password, label string) (ID, error) {
+func (g Encryption) RekeyWithPassword(ctx context.Context, password, label string) (ID, error) {
+	c := g.c
 	if password == "" || len(password) > MaxPasswordBytes {
 		return c.rekey(ctx, nil, nil, label)
 	}
@@ -163,7 +165,8 @@ func (c *Container) RekeyWithPassword(ctx context.Context, password, label strin
 }
 
 // RekeyWithKey is RekeyWithPassword with a 256-bit key from the app.
-func (c *Container) RekeyWithKey(ctx context.Context, key []byte, label string) (ID, error) {
+func (g Encryption) RekeyWithKey(ctx context.Context, key []byte, label string) (ID, error) {
+	c := g.c
 	if len(key) != DataKeySize {
 		return c.rekey(ctx, nil, nil, label)
 	}

@@ -144,7 +144,7 @@ fun size(name: String, file: Path) {
 }
 
 fun takeDump(name: String, c: Container) {
-    if (dumpFile != null) dumps[name] = c.dump().toJson()
+    if (dumpFile != null) dumps[name] = c.maintenance.dump().toJson()
 }
 
 fun hashAll(parts: List<ByteArray>): String {
@@ -284,7 +284,7 @@ fun rawKey(): ByteArray = content(5, 0, 32)
 fun encryption() {
     val p = path("encryption.amqhora")
     val c = Sources(1, T0).create(p)
-    c.addKey(rawKey(), "bench")
+    c.encryption.addKey(rawKey(), "bench")
     val n = scaled(1000, 1)
     val data = List(n) { content(1, it.toLong(), 4096) }
     val files = timed("write", n, n * 4096L) {
@@ -305,11 +305,11 @@ fun unlock() {
     val p = path("unlock.amqhora")
     val s = Sources(1, T0)
     var c = s.create(p)
-    c.addPassword(PASSWORD, "bench")
+    c.encryption.addPassword(PASSWORD, "bench")
     c.close()
     c = s.open(p)
-    timed("unlock", 1, 0) { c.unlock(PASSWORD) }
-    checks.add("unlocked=${c.isUnlocked}")
+    timed("unlock", 1, 0) { c.encryption.unlock(PASSWORD) }
+    checks.add("unlocked=${c.encryption.isUnlocked}")
     takeDump("unlock", c)
     c.close()
 }
@@ -319,8 +319,8 @@ fun seal() {
     val c = Sources(1, T0).create(p)
     val n = scaled(1000, 1)
     fillFiles(c, n, false)
-    c.addKey(rawKey(), "bench")
-    timed("seal", 1, n * 4096L) { c.seal(Id.ROOT) }
+    c.encryption.addKey(rawKey(), "bench")
+    timed("seal", 1, n * 4096L) { c.encryption.seal(Id.ROOT) }
     takeDump("seal", c)
     c.close()
     size("container", p)
@@ -332,8 +332,8 @@ fun signatures() {
     val n = scaled(1000, 1)
     val (files, versions) = fillFiles(c, n, false)
     val key = SigningKey.fromSeed(ByteArray(32) { it.toByte() })
-    val sigs = timed("sign", n, 0) { List(n) { c.signVersion(files[it], versions[it], key, "Bench Signer") } }
-    val valid = timed("verify", n, 0) { sigs.count { c.verify(it) == SignatureStatus.VALID } }
+    val sigs = timed("sign", n, 0) { List(n) { c.signatures.signVersion(files[it], versions[it], key, "Bench Signer") } }
+    val valid = timed("verify", n, 0) { sigs.count { c.signatures.verify(it) == SignatureStatus.VALID } }
     checks.add("valid=$valid")
     takeDump("signatures", c)
     c.close()
@@ -424,7 +424,7 @@ fun check() {
     val c = Sources(1, T0).create(path("check.amqhora"))
     val n = scaled(1000, 1)
     fillFiles(c, n, false)
-    val problems: List<Problem> = timed("check", 1, n * 4096L) { c.check(CheckOptions(content = true)) }
+    val problems: List<Problem> = timed("check", 1, n * 4096L) { c.maintenance.check(CheckOptions(content = true)) }
     checks.add("problems=${problems.size}")
     takeDump("check", c)
     c.close()

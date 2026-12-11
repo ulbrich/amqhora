@@ -41,7 +41,7 @@ func ByteRange(start, end int64) ReadOption {
 }
 
 // ErrContentChanged ends a reader of OpenReader whose content went while it
-// read: Seal, RekeyWithPassword, RekeyWithKey or GCBlobs after a change
+// read: Seal, RekeyWithPassword, RekeyWithKey or CollectGarbage after a change
 // replaced or removed it. It is not an *Error: the container is fine; open a
 // new reader to read what is there now.
 var ErrContentChanged = errors.New("amqhora: the content changed while it was read")
@@ -248,107 +248,237 @@ var stagingTables atomic.Int64
 // content fails with ErrLocked. An error from r is returned as it is.
 func (c *Container) WriteFrom(ctx context.Context, file ID, r io.Reader, mediaType string, opts ...VersionOption) (ID, error) {
 	note := buildNote(opts)
-	var keyID [keyIDSize]byte
-	var macKey []byte
+	var key stagingKey
 	err := c.view(ctx, func() error {
 		if _, err := c.checkWrite(ctx, file, mediaType, note); err != nil {
 			return err
 		}
-		if note.sealed {
-			keyID, macKey = c.key.id, bytes.Clone(c.key.content)
-		}
+		key = c.stagingKey(note)
 		return nil
 	})
 	if err != nil {
 		return ID{}, err
 	}
-	defer clear(macKey)
-	// The staging key never reaches the file and seals for this call only, so
-	// a counter is a safe nonce.
-	var staging cipher.AEAD
-	if note.sealed {
-		key := make([]byte, chacha20poly1305.KeySize)
-		if _, err := rand.Read(key); err != nil {
-			return ID{}, err
-		}
-		staging, err = chacha20poly1305.NewX(key)
-		clear(key)
-		if err != nil {
-			return ID{}, err
-		}
-	}
-	nonce := func(seq int) []byte {
-		n := make([]byte, chacha20poly1305.NonceSizeX)
-		binary.BigEndian.PutUint64(n[len(n)-8:], uint64(seq))
-		return n
-	}
-
-	table := fmt.Sprintf("temp.amqhora_staging_%d", stagingTables.Add(1))
-	exec := func(ctx context.Context, query string, args ...any) error {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		_, err := c.conn.ExecContext(ctx, query, args...)
-		return err
-	}
-	if err := exec(ctx, "CREATE TABLE "+table+" (seq INTEGER PRIMARY KEY, data BLOB NOT NULL)"); err != nil {
+	defer clear(key.mac)
+	st, err := c.stage(ctx, r, key)
+	if err != nil {
 		return ID{}, err
 	}
-	defer exec(context.WithoutCancel(ctx), "DROP TABLE "+table)
-	stage := func(seq int, chunk []byte) error {
-		data := chunk
-		if staging != nil {
-			data = staging.Seal(nil, nonce(seq), chunk, nil)
+	defer st.drop(ctx)
+	return c.writeVersion(ctx, file, st.size, mediaType, note, st.hash, st.chunks(ctx))
+}
+
+// CreateFileFrom is CreateFileWithContent with content read from r until
+// io.EOF, chunk by chunk, as WriteFrom reads it. The IDs of the file and its
+// version and the time are drawn once, before the first check. The checks of
+// CreateFileWithContent run, in their order, before the first byte is read
+// and again when the file is made; none of them depends on the content. If
+// either run fails, or r does, or ctx ends, there is no new file. An error
+// from r is returned as it is.
+func (c *Container) CreateFileFrom(ctx context.Context, parent ID, name string, r io.Reader, mediaType string,
+	opts ...FileOption) (ID, error) {
+	var o nodeOptions
+	var note versionNote
+	for _, opt := range opts {
+		opt.applyFile(&o, &note)
+	}
+	create := c.createBody(ctx, KindFile, parent, name, o.sealed)
+	checks := func(id, vid ID, now int64, write func(vid ID, now int64) error) error {
+		if err := c.checkNewID(ctx, id); err != nil {
+			return err
 		}
-		return exec(ctx, "INSERT INTO "+table+" (seq, data) VALUES (?, ?)", seq, data)
+		if err := create(id, now); err != nil {
+			return err
+		}
+		if err := c.checkNewID(ctx, vid); err != nil {
+			return err
+		}
+		return write(vid, now)
 	}
 
+	// the checks in a transaction that is always rolled back
+	c.mu.Lock()
+	id, vid, now := c.ids.NextID(), c.ids.NextID(), c.now()
+	var key stagingKey
+	c.dryRun = true
+	err := c.transaction(ctx, true, func() error {
+		defer func() { c.dryRun = false }()
+		err := checks(id, vid, now, func(ID, int64) error {
+			if _, err := c.checkWrite(ctx, id, mediaType, note); err != nil {
+				return err
+			}
+			key = c.stagingKey(note)
+			return nil
+		})
+		return or(err, errDryRun)
+	})
+	c.mu.Unlock()
+	if !errors.Is(err, errDryRun) {
+		return ID{}, err
+	}
+	defer clear(key.mac)
+
+	st, err := c.stage(ctx, r, key)
+	if err != nil {
+		return ID{}, err
+	}
+	defer st.drop(ctx)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	err = c.transaction(ctx, true, func() error {
+		return checks(id, vid, now, c.writeBody(ctx, id, st.size, mediaType, note, st.hash, st.chunks(ctx)))
+	})
+	if err != nil {
+		return ID{}, err
+	}
+	return id, nil
+}
+
+// zeros reads as zero bytes.
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+// errDryRun rolls back a transaction whose checks passed.
+var errDryRun = errors.New("dry run")
+
+// stagingKey is the data key that staged content is hashed with, if sealed.
+type stagingKey struct {
+	sealed bool
+	id     [keyIDSize]byte
+	mac    []byte
+}
+
+// stagingKey copies the data key for content written with note; the caller
+// holds c.mu and has checked that the key is there if note is sealed.
+func (c *Container) stagingKey(note versionNote) stagingKey {
+	if !note.sealed {
+		return stagingKey{}
+	}
+	return stagingKey{sealed: true, id: c.key.id, mac: bytes.Clone(c.key.content)}
+}
+
+// staged is content read into a temporary table of the container's
+// connection, waiting to become a version.
+type staged struct {
+	c       *Container
+	table   string
+	keyID   [keyIDSize]byte
+	sealed  bool
+	staging cipher.AEAD // nil for plain content
+	sum     []byte      // the hash, keyed if sealed
+	count   int
+	size    int64
+}
+
+// stagingNonce is the nonce of staged chunk seq. The staging key never
+// reaches the file and seals for one call only, so a counter is a safe nonce.
+func stagingNonce(seq int) []byte {
+	n := make([]byte, chacha20poly1305.NonceSizeX)
+	binary.BigEndian.PutUint64(n[len(n)-8:], uint64(seq))
+	return n
+}
+
+// stage reads r to its end into a new temporary table, sealed with a
+// throw-away key if key is sealed; it draws nothing from the container's
+// random source and takes c.mu only for each statement.
+func (c *Container) stage(ctx context.Context, r io.Reader, key stagingKey) (_ *staged, err error) {
+	st := &staged{c: c, keyID: key.id, sealed: key.sealed,
+		table: fmt.Sprintf("temp.amqhora_staging_%d", stagingTables.Add(1))}
+	if key.sealed {
+		k := make([]byte, chacha20poly1305.KeySize)
+		if _, err := rand.Read(k); err != nil {
+			return nil, err
+		}
+		st.staging, err = chacha20poly1305.NewX(k)
+		clear(k)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := st.exec(ctx, "CREATE TABLE "+st.table+" (seq INTEGER PRIMARY KEY, data BLOB NOT NULL)"); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			st.drop(ctx)
+		}
+	}()
 	var hashing gohash.Hash
-	if note.sealed {
-		hashing = hmac.New(sha256.New, macKey)
+	if key.sealed {
+		hashing = hmac.New(sha256.New, key.mac)
 	} else {
 		hashing = sha256.New()
 	}
 	buf := make([]byte, c.info.ChunkSize)
-	chunks, size := 0, int64(0)
 	for eof := false; !eof; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var n int
-		var err error
 		if n, eof, err = fill(r, buf); err != nil {
-			return ID{}, err
+			return nil, err
 		}
-		if n > 0 {
-			hashing.Write(buf[:n])
-			if err := stage(chunks, buf[:n]); err != nil {
-				return ID{}, err
-			}
-			chunks++
-			size += int64(n)
+		if n == 0 {
+			continue
 		}
+		hashing.Write(buf[:n])
+		data := buf[:n]
+		if st.staging != nil {
+			data = st.staging.Seal(nil, stagingNonce(st.count), data, nil)
+		}
+		if err := st.exec(ctx, "INSERT INTO "+st.table+" (seq, data) VALUES (?, ?)", st.count, data); err != nil {
+			return nil, err
+		}
+		st.count++
+		st.size += int64(n)
 	}
-	sum := hashing.Sum(nil)
-	return c.writeVersion(ctx, file, size, mediaType, note,
-		func() ([]byte, error) {
-			if note.sealed && c.key.id != keyID {
-				return nil, fail(CodeLocked, "the data key changed")
+	st.sum = hashing.Sum(nil)
+	return st, nil
+}
+
+func (st *staged) exec(ctx context.Context, query string, args ...any) error {
+	st.c.mu.Lock()
+	defer st.c.mu.Unlock()
+	_, err := st.c.conn.ExecContext(ctx, query, args...)
+	return err
+}
+
+// drop removes the table; it takes c.mu, so call it after the transaction.
+func (st *staged) drop(ctx context.Context) {
+	_ = st.exec(context.WithoutCancel(ctx), "DROP TABLE "+st.table)
+}
+
+// hash is the hash of the staged content for writeBody: ErrLocked if the data
+// key changed since it was staged.
+func (st *staged) hash() ([]byte, error) {
+	if st.sealed && st.c.key.id != st.keyID {
+		return nil, fail(CodeLocked, "the data key changed")
+	}
+	return st.sum, nil
+}
+
+// chunks emits the staged content for writeBody; the caller holds c.mu.
+func (st *staged) chunks(ctx context.Context) func(emit func([]byte) error) error {
+	return func(emit func([]byte) error) error {
+		for seq := range st.count {
+			var data []byte
+			if err := st.c.conn.QueryRowContext(ctx, "SELECT data FROM "+st.table+" WHERE seq = ?", seq).Scan(&data); err != nil {
+				return err
 			}
-			return sum, nil
-		},
-		func(emit func([]byte) error) error {
-			for seq := range chunks {
-				var data []byte
-				if err := c.conn.QueryRowContext(ctx, "SELECT data FROM "+table+" WHERE seq = ?", seq).Scan(&data); err != nil {
-					return err
-				}
-				if staging != nil {
-					var err error
-					if data, err = staging.Open(data[:0], nonce(seq), data, nil); err != nil {
-						return fail(CodeCorrupt, "a staged chunk does not open")
-					}
-				}
-				if err := emit(data); err != nil {
-					return err
+			if st.staging != nil {
+				var err error
+				if data, err = st.staging.Open(data[:0], stagingNonce(seq), data, nil); err != nil {
+					return fail(CodeCorrupt, "a staged chunk does not open")
 				}
 			}
-			return nil
-		})
+			if err := emit(data); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 }

@@ -19,12 +19,12 @@ func TestSealedRoundTrip(t *testing.T) {
 	if _, err := c.CreateFolder(ctx, amqhora.RootID, "Secret", amqhora.SealedName()); !errors.Is(err, amqhora.ErrNotEncrypted) {
 		t.Fatalf("got %v", err)
 	}
-	must[amqhora.ID](t)(c.AddPassword(ctx, "correct horse", "main"))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "correct horse", "main"))
 	appKey := bytes.Repeat([]byte{7}, 32)
-	must[amqhora.ID](t)(c.AddKey(ctx, appKey, "keychain"))
+	must[amqhora.ID](t)(c.Encryption().AddKey(ctx, appKey, "keychain"))
 	folder := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "secret-folder", amqhora.SealedName()))
 	file := must[amqhora.ID](t)(c.CreateFile(ctx, folder, "plan.txt", amqhora.SealedName()))
-	check(t, c.SetPreview(ctx, file, png("thumb"), 64))
+	check(t, c.Previews().Set(ctx, file, png("thumb"), 64))
 	v := must[amqhora.ID](t)(c.Write(ctx, file, []byte("TOP SECRET CONTENT"), "text/plain",
 		amqhora.Sealed(), amqhora.WithComment("hush comment"), amqhora.WithAuthor("Agent Smith")))
 	if p := must[string](t)(c.PathOf(ctx, file)); p != "secret-folder/plan.txt" {
@@ -45,7 +45,7 @@ func TestSealedRoundTrip(t *testing.T) {
 
 	c = must[*amqhora.Container](t)(amqhora.Open(ctx, path))
 	defer c.Close()
-	if c.IsUnlocked() {
+	if c.Encryption().IsUnlocked() {
 		t.Fatal("unlocked after opening")
 	}
 	n := must[amqhora.Node](t)(c.Node(ctx, file))
@@ -61,15 +61,15 @@ func TestSealedRoundTrip(t *testing.T) {
 	if _, err := c.NodeAt(ctx, "secret-folder"); !errors.Is(err, amqhora.ErrLocked) {
 		t.Fatalf("node at: %v", err)
 	}
-	if _, err := c.Previews(ctx, file); !errors.Is(err, amqhora.ErrLocked) {
+	if _, err := c.Previews().All(ctx, file); !errors.Is(err, amqhora.ErrLocked) {
 		t.Fatalf("previews: %v", err)
 	}
-	if err := c.Unlock(ctx, "wrong"); !errors.Is(err, amqhora.ErrWrongKey) {
+	if err := c.Encryption().Unlock(ctx, "wrong"); !errors.Is(err, amqhora.ErrWrongKey) {
 		t.Fatalf("wrong password: %v", err)
 	}
-	check(t, c.UnlockWithKey(ctx, appKey))
-	c.Lock()
-	check(t, c.Unlock(ctx, "correct horse"))
+	check(t, c.Encryption().UnlockWithKey(ctx, appKey))
+	c.Encryption().Lock()
+	check(t, c.Encryption().Unlock(ctx, "correct horse"))
 	if got := must[[]byte](t)(c.Read(ctx, file)); string(got) != "TOP SECRET CONTENT" {
 		t.Fatalf("read %q", got)
 	}
@@ -77,10 +77,10 @@ func TestSealedRoundTrip(t *testing.T) {
 	if !version.Sealed || version.Comment != "hush comment" || version.CreatedBy != "Agent Smith" {
 		t.Fatalf("version %+v", version)
 	}
-	if ps := must[[]amqhora.Preview](t)(c.Previews(ctx, file)); len(ps) != 1 || !ps[0].Sealed || !bytes.Equal(ps[0].Image, png("thumb")) {
+	if ps := must[[]amqhora.Preview](t)(c.Previews().All(ctx, file)); len(ps) != 1 || !ps[0].Sealed || !bytes.Equal(ps[0].Image, png("thumb")) {
 		t.Fatalf("previews %+v", ps)
 	}
-	keys := must[[]amqhora.KeyInfo](t)(c.Keys(ctx))
+	keys := must[[]amqhora.KeyInfo](t)(c.Encryption().Keys(ctx))
 	if len(keys) != 2 || keys[0].KDF != "argon2id" || keys[1].KDF != "raw" || keys[0].KeyID != keys[1].KeyID {
 		t.Fatalf("keys %+v", keys)
 	}
@@ -91,7 +91,7 @@ func TestSealedValuesAreBound(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "x.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path, amqhora.WithArgon2(8, 1)))
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	a := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a", amqhora.SealedName()))
 	b := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "b", amqhora.SealedName()))
 	must[amqhora.ID](t)(c.Write(ctx, a, []byte("content"), "text/plain", amqhora.Sealed()))
@@ -100,7 +100,7 @@ func TestSealedValuesAreBound(t *testing.T) {
 	open := func() *amqhora.Container {
 		c := must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
 		t.Cleanup(func() { c.Close() })
-		check(t, c.Unlock(ctx, "pw"))
+		check(t, c.Encryption().Unlock(ctx, "pw"))
 		return c
 	}
 	// always a different last byte: with a random key and nonce it is 0x00 about once in 256 runs
@@ -118,12 +118,12 @@ func TestUntrustedKeyParameters(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "x.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path, amqhora.WithArgon2(8, 1)))
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	check(t, c.Close())
 	rawSQL(t, path, `UPDATE encryption_keys SET kdf_params = json_set(kdf_params, '$.memory_kib', 4194304)`)
 	c = must[*amqhora.Container](t)(amqhora.Open(ctx, path))
 	defer c.Close()
-	if err := c.Unlock(ctx, "pw"); !errors.Is(err, amqhora.ErrCorrupt) {
+	if err := c.Encryption().Unlock(ctx, "pw"); !errors.Is(err, amqhora.ErrCorrupt) {
 		t.Fatalf("4 GiB of memory: %v", err)
 	}
 }
@@ -157,12 +157,12 @@ func TestStrictKeyParameters(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "x.amqhora")
 			c := must[*amqhora.Container](t)(amqhora.Create(ctx, path, amqhora.WithArgon2(8, 1)))
-			must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+			must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 			check(t, c.Close())
 			rawSQL(t, path, "UPDATE encryption_keys SET kdf_params = '"+tc.params+"'")
 			c = must[*amqhora.Container](t)(amqhora.Open(ctx, path))
 			defer c.Close()
-			err := c.Unlock(ctx, "pw")
+			err := c.Encryption().Unlock(ctx, "pw")
 			if tc.code == nil {
 				// readable parameters with another salt: the password unlocks nothing
 				if !errors.Is(err, amqhora.ErrWrongKey) {
@@ -182,7 +182,7 @@ func kdfContainer(t *testing.T, member string) string {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "k.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path, amqhora.WithArgon2(8, 1)))
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	check(t, c.Close())
 	rawSQL(t, path, "UPDATE encryption_keys SET kdf_params = substr(kdf_params, 1, length(kdf_params) - 1) || ', \"x\": ' || "+
 		member+" || '}' WHERE kdf = 'argon2id'")
@@ -199,7 +199,7 @@ func TestKDFParamsNestedAsDeepAsSQLiteAllows(t *testing.T) {
 		// 999 levels below the object of kdf_params
 		path := kdfContainer(t, "'"+strings.Repeat(open, 999)+"1"+strings.Repeat(closing, 999)+"'")
 		c := must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
-		if err := c.Unlock(ctx, "pw"); err != nil {
+		if err := c.Encryption().Unlock(ctx, "pw"); err != nil {
 			t.Fatalf("%s: %v", open, err)
 		}
 		check(t, c.Close())
@@ -213,7 +213,7 @@ func TestKDFParamsThatAreNotUTF8AreCorrupt(t *testing.T) {
 	path := kdfContainer(t, "CAST(x'22ff22' AS TEXT)")
 	c := must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
 	defer c.Close()
-	if err := c.Unlock(ctx, "pw"); !errors.Is(err, amqhora.ErrCorrupt) {
+	if err := c.Encryption().Unlock(ctx, "pw"); !errors.Is(err, amqhora.ErrCorrupt) {
 		t.Fatalf("unlock: %v", err)
 	}
 }

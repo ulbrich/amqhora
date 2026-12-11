@@ -147,14 +147,14 @@ class StreamingTest {
             val vb = c.writeFrom(b, source, "text/plain", VersionOptions(comment = "c"))
             assertEquals(c.version(va).hash, c.version(vb).hash)
             assertContentEquals(text, c.read(b))
-            assertEquals(1, c.dump().blobs.size)
+            assertEquals(1, c.maintenance.dump().blobs.size)
             // new content in its own blob, with chunks like write's
             val other = c.writeFrom(a, "streamed content".byteInputStream(), "text/plain")
             assertContentEquals("streamed content".toByteArray(), c.readVersion(a, other))
             assertEquals(
                 listOf(4L, 4L, 4L, 4L),
                 c
-                    .dump()
+                    .maintenance.dump()
                     .blobs
                     .first { it.hash == c.version(other).hash.hex() }
                     .chunks,
@@ -214,7 +214,7 @@ class StreamingTest {
             val source = Meddler(text.inputStream()) { c.setWritable(f, false) }
             assertCode(Code.NOT_WRITABLE) { c.writeFrom(f, source, "text/plain") }
             assertTrue(c.versions(f).isEmpty())
-            assertTrue(c.dump().blobs.isEmpty())
+            assertTrue(c.maintenance.dump().blobs.isEmpty())
         }
     }
 
@@ -222,19 +222,19 @@ class StreamingTest {
     fun sealedContentStreamsBothWays() {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
-            c.addPassword("pw")
+            c.encryption.addPassword("pw")
             val f = c.createFile(Id.ROOT, "a")
             val sealed = VersionOptions(sealed = true)
             c.writeFrom(f, text.inputStream(), "text/plain", sealed)
             assertContentEquals(text.copyOfRange(2, 6), readAll(c, f, ReadOptions(start = 2, end = 6)))
             assertContentEquals(text, readAll(c, f))
             assertContentEquals(text, c.read(f))
-            c.lock()
+            c.encryption.lock()
             assertCode(Code.LOCKED) { c.openReader(f) }
             assertCode(Code.LOCKED) { c.writeFrom(f, Unreadable, "text/plain", sealed) }
             // locked while streaming
-            c.unlock("pw")
-            val source = Meddler(text.inputStream()) { c.lock() }
+            c.encryption.unlock("pw")
+            val source = Meddler(text.inputStream()) { c.encryption.lock() }
             assertCode(Code.LOCKED) { c.writeFrom(f, source, "text/plain", sealed) }
         }
     }
@@ -257,7 +257,7 @@ class StreamingTest {
             val random = CountingRandom()
             val c = Container.createInMemory(CreateOptions(open = cheapOpen().copy(random = random), chunkSize = 4))
             c.use {
-                c.addPassword("pw")
+                c.encryption.addPassword("pw")
                 val f = c.createFile(Id.ROOT, "a")
                 val before = random.drawn.get()
                 val sealed = VersionOptions(sealed = true)
@@ -278,6 +278,86 @@ class StreamingTest {
         assertEquals(drawn[0], drawn[1], "write drew ${drawn[0]}, writeFrom ${drawn[1]}")
     }
 
+    @Test
+    fun createFileFromStoresWhatCreateFileWithContentStores() {
+        val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+        c.use {
+            val a = c.createFileWithContent(Id.ROOT, "a", text, "text/plain")
+            val source =
+                Pieces(listOf(text.copyOfRange(0, 1), text.copyOfRange(1, 10), text.copyOfRange(10, 21)))
+            val b = c.createFileFrom(Id.ROOT, "b", source, "text/plain", versionOptions = VersionOptions(comment = "c"))
+            val vb = c.version(c.node(b).head!!)
+            assertEquals("1", vb.label)
+            assertEquals("c", vb.comment)
+            assertContentEquals(text, c.read(b))
+            assertEquals(1, c.maintenance.dump().blobs.size)
+            assertEquals(c.version(c.node(a).head!!).hash, vb.hash)
+            // the checks of createFileWithContent run before the first byte is read
+            assertCode(Code.NAME_TAKEN) { c.createFileFrom(Id.ROOT, "a", Unreadable, "text/plain") }
+            assertCode(Code.INVALID_NAME) { c.createFileFrom(Id.ROOT, "", Unreadable, "nope") }
+            assertCode(Code.INVALID_MEDIA_TYPE) { c.createFileFrom(Id.ROOT, "c", Unreadable, "nope") }
+            assertCode(Code.NOT_ENCRYPTED) {
+                c.createFileFrom(Id.ROOT, "c", Unreadable, "text/plain", versionOptions = VersionOptions(sealed = true))
+            }
+            assertEquals(2, c.children(Id.ROOT).size)
+        }
+    }
+
+    @Test
+    fun createFileFromLeavesNoFileWhenTheStreamFails() {
+        val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+        c.use {
+            val source = java.io.SequenceInputStream(text.inputStream(), Broken)
+            val err = assertFailsWith<StorageException> { c.createFileFrom(Id.ROOT, "a", source, "text/plain") }
+            assertEquals("broken", err.cause?.message)
+            val d = c.maintenance.dump()
+            assertEquals(1, d.nodes.size)
+            assertTrue(d.blobs.isEmpty())
+            c.locked { s ->
+                assertEquals(0L, s.long("SELECT count(*) FROM temp.sqlite_schema"), "a staging table is left")
+            }
+            // the name is still free
+            c.createFileFrom(Id.ROOT, "a", text.inputStream(), "text/plain")
+        }
+    }
+
+    @Test
+    fun createFileFromChecksAgainAtTheEnd() {
+        val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+        c.use {
+            val source = Meddler(text.inputStream()) { c.createFile(Id.ROOT, "a") }
+            assertCode(Code.NAME_TAKEN) { c.createFileFrom(Id.ROOT, "a", source, "text/plain") }
+            assertTrue(c.maintenance.dump().blobs.isEmpty())
+            assertEquals(1, c.children(Id.ROOT).size)
+        }
+    }
+
+    // the checks before reading seal nothing for good: createFileFrom draws what createFileWithContent draws
+    @Test
+    fun createFileFromDrawsWhatCreateFileWithContentDraws() {
+        val drawn = IntArray(2)
+        for ((i, stream) in listOf(false, true).withIndex()) {
+            val random = CountingRandom()
+            val c = Container.createInMemory(CreateOptions(open = cheapOpen().copy(random = random), chunkSize = 4))
+            c.use {
+                c.encryption.addPassword("pw")
+                val before = random.drawn.get()
+                val node = NodeOptions(sealedName = true)
+                val version = VersionOptions(sealed = true)
+                val f =
+                    if (stream) {
+                        c.createFileFrom(Id.ROOT, "s", text.inputStream(), "text/plain", node, version)
+                    } else {
+                        c.createFileWithContent(Id.ROOT, "s", text, "text/plain", node, version)
+                    }
+                drawn[i] = random.drawn.get() - before
+                assertContentEquals(text, c.read(f), "stream $stream")
+            }
+        }
+        assertTrue(drawn[0] > 0)
+        assertEquals(drawn[0], drawn[1], "createFileWithContent drew ${drawn[0]}, createFileFrom ${drawn[1]}")
+    }
+
     /** Locks the container (and unlocks it again) on its second read. */
     private class Locking(private val r: InputStream, private val c: Container, private val unlock: Boolean) :
         InputStream() {
@@ -288,8 +368,8 @@ class StreamingTest {
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             n++
             if (n == 2) {
-                c.lock()
-                if (unlock) c.unlock("pw")
+                c.encryption.lock()
+                if (unlock) c.encryption.unlock("pw")
             }
             return r.read(b, off, minOf(len, 3))
         }
@@ -300,7 +380,7 @@ class StreamingTest {
         for (unlock in listOf(false, true)) {
             val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
             c.use {
-                c.addPassword("pw")
+                c.encryption.addPassword("pw")
                 val f = c.createFile(Id.ROOT, "a")
                 val source = Locking(text.inputStream(), c, unlock)
                 if (!unlock) {
@@ -320,9 +400,9 @@ class StreamingTest {
     fun rekeyDuringWriteFrom() {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
-            c.addPassword("pw")
+            c.encryption.addPassword("pw")
             val f = c.createFile(Id.ROOT, "a")
-            val source = Meddler(text.inputStream()) { c.rekeyWithPassword("pw2") }
+            val source = Meddler(text.inputStream()) { c.encryption.rekeyWithPassword("pw2") }
             assertCode(Code.LOCKED) { c.writeFrom(f, source, "text/plain", VersionOptions(sealed = true)) }
         }
     }
@@ -337,8 +417,8 @@ class StreamingTest {
             c.write(f, text, "text/plain")
             c.openReader(f).use { r ->
                 assertEquals(4, r.readNBytes(4).size)
-                c.addPassword("pw")
-                c.seal(Id.ROOT)
+                c.encryption.addPassword("pw")
+                c.encryption.seal(Id.ROOT)
                 val e = assertFailsWith<ContentReadException> { r.readBytes() }
                 assertIs<ContentChangedException>(e.error)
                 assertIs<ContentChangedException>(e.cause)

@@ -189,11 +189,11 @@ func TestPaths(t *testing.T) {
 		t.Error(p)
 	}
 
-	check(t, c.SoftDelete(ctx, docs))
+	check(t, c.Trash().Delete(ctx, docs))
 	if _, err := c.NodeAt(ctx, "Docs/readme.md"); !errors.Is(err, amqhora.ErrNotFound) {
 		t.Errorf("found a node in the trash: %v", err)
 	}
-	if !must[bool](t)(c.IsInTrash(ctx, readme)) {
+	if !must[bool](t)(c.Trash().Contains(ctx, readme)) {
 		t.Error("readme.md is not in the trash with its folder")
 	}
 	if n := must[[]amqhora.Node](t)(c.AllChildren(ctx, amqhora.RootID)); len(n) != 1 || !n[0].IsDeleted() {
@@ -290,30 +290,30 @@ func TestInfo(t *testing.T) {
 func TestProperties(t *testing.T) {
 	ctx := context.Background()
 	c := newContainer(t)
-	check(t, c.SetProperty(ctx, "title", "Quarterly report"))
-	check(t, c.SetProperty(ctx, "author", "Jane"))
-	check(t, c.SetProperty(ctx, "title", "Annual report"))
-	if got := must[map[string]string](t)(c.Properties(ctx)); !reflect.DeepEqual(got, map[string]string{"author": "Jane", "title": "Annual report"}) {
+	check(t, c.Properties().Set(ctx, "title", "Quarterly report"))
+	check(t, c.Properties().Set(ctx, "author", "Jane"))
+	check(t, c.Properties().Set(ctx, "title", "Annual report"))
+	if got := must[map[string]string](t)(c.Properties().All(ctx)); !reflect.DeepEqual(got, map[string]string{"author": "Jane", "title": "Annual report"}) {
 		t.Fatalf("got %v", got)
 	}
-	if v, ok, err := c.Property(ctx, "title"); err != nil || !ok || v != "Annual report" {
+	if v, ok, err := c.Properties().Get(ctx, "title"); err != nil || !ok || v != "Annual report" {
 		t.Fatalf("got %q %v %v", v, ok, err)
 	}
-	if _, ok, err := c.Property(ctx, "missing"); err != nil || ok {
+	if _, ok, err := c.Properties().Get(ctx, "missing"); err != nil || ok {
 		t.Fatalf("got %v %v", ok, err)
 	}
-	check(t, c.RemoveProperty(ctx, "author"))
-	check(t, c.RemoveProperty(ctx, "missing"))
-	if got := must[map[string]string](t)(c.Properties(ctx)); len(got) != 1 {
+	check(t, c.Properties().Remove(ctx, "author"))
+	check(t, c.Properties().Remove(ctx, "missing"))
+	if got := must[map[string]string](t)(c.Properties().All(ctx)); len(got) != 1 {
 		t.Fatalf("got %v", got)
 	}
 
 	for _, kv := range [][2]string{{"", "x"}, {strings.Repeat("ä", 128), "x"}, {"k", strings.Repeat("x", 65537)}, {"k", "\xff"}, {"\xff", "x"}} {
-		if err := c.SetProperty(ctx, kv[0], kv[1]); !errors.Is(err, amqhora.ErrInvalidProperty) {
-			t.Errorf("SetProperty(%q, %d bytes): got %v", kv[0], len(kv[1]), err)
+		if err := c.Properties().Set(ctx, kv[0], kv[1]); !errors.Is(err, amqhora.ErrInvalidProperty) {
+			t.Errorf("Properties().Set(%q, %d bytes): got %v", kv[0], len(kv[1]), err)
 		}
 	}
-	check(t, c.SetProperty(ctx, strings.Repeat("ä", 127), strings.Repeat("x", 65536)))
+	check(t, c.Properties().Set(ctx, strings.Repeat("ä", 127), strings.Repeat("x", 65536)))
 }
 
 func TestValidName(t *testing.T) {
@@ -339,3 +339,26 @@ func TestValidName(t *testing.T) {
 type fixedClock time.Time
 
 func (c fixedClock) Now() time.Time { return time.Time(c) }
+
+func TestMoveAsIsOneChange(t *testing.T) {
+	ctx := context.Background()
+	c := newContainer(t)
+	a := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "A"))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f.txt"))
+	check(t, c.MoveAs(ctx, f, a, "g.txt"))
+	n := must[amqhora.Node](t)(c.Node(ctx, f))
+	if *n.Parent != a || n.Name != "g.txt" || n.ChangeCount != 1 {
+		t.Fatalf("%+v", n)
+	}
+	// the same folder and name: nothing changes
+	check(t, c.MoveAs(ctx, f, a, "g.txt"))
+	if n := must[amqhora.Node](t)(c.Node(ctx, f)); n.ChangeCount != 1 {
+		t.Fatalf("%+v", n)
+	}
+	if err := c.MoveAs(ctx, a, a, "B"); !errors.Is(err, amqhora.ErrCycle) {
+		t.Fatalf("got %v", err)
+	}
+	if err := c.MoveAs(ctx, f, amqhora.RootID, "a/b"); !errors.Is(err, amqhora.ErrInvalidName) {
+		t.Fatalf("got %v", err)
+	}
+}

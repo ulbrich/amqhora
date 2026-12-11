@@ -247,7 +247,7 @@ func TestImportZIPGoesByTheCentralDirectory(t *testing.T) {
 		entries []craftedEntry
 		want    map[string]string // nil: ErrDamagedArchive
 	}{
-		// the data-descriptor flag without a descriptor: damaged (README 2.13)
+		// the data-descriptor flag without a descriptor: damaged (SPECIFICATION 2.13)
 		{"descriptor flag", []craftedEntry{{name: "f", data: []byte("hello"), flags: 8, localStart: -1}}, nil},
 		{"CRC 0 of content", []craftedEntry{{name: "f", data: []byte("hello"), crc: &zero, localStart: -1}}, nil},
 		{"CRC 0 of nothing", []craftedEntry{{name: "f", data: []byte{}, crc: &zero, localStart: -1}},
@@ -310,7 +310,7 @@ func TestImportZIPChecksTheTargetThenTheArchiveThenTheEntries(t *testing.T) {
 		empty := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "empty"))
 		path := filepath.Join(dir, "a.zip")
 		writeCraftedZIP(t, path, tc.entries)
-		before := must[amqhora.Dump](t)(c.Dump(ctx))
+		before := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
 		for _, step := range []struct {
 			into amqhora.ID
 			want error
@@ -324,7 +324,7 @@ func TestImportZIPChecksTheTargetThenTheArchiveThenTheEntries(t *testing.T) {
 				t.Errorf("%s into %s: %v, want %v", tc.name, step.into, err, step.want)
 			}
 		}
-		if after := must[amqhora.Dump](t)(c.Dump(ctx)); !reflect.DeepEqual(before, after) {
+		if after := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)); !reflect.DeepEqual(before, after) {
 			t.Errorf("%s: the failed import changed something", tc.name)
 		}
 	}
@@ -342,7 +342,7 @@ func TestStoredTextThatIsNotUTF8(t *testing.T) {
 		c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
 		must[amqhora.ID](t)(c.Write(ctx, f, []byte("x"), "text/plain", amqhora.WithComment("c"), amqhora.WithAuthor("a")))
-		check(t, c.SetProperty(ctx, "k", "v"))
+		check(t, c.Properties().Set(ctx, "k", "v"))
 		check(t, c.Close())
 		return path, f
 	}
@@ -362,11 +362,11 @@ func TestStoredTextThatIsNotUTF8(t *testing.T) {
 		{"UPDATE versions SET media_type = 'text/' || " + bad,
 			func(c *amqhora.Container, f amqhora.ID) error { _, err := c.Versions(ctx, f); return err }},
 		{"UPDATE container_properties SET value = " + bad,
-			func(c *amqhora.Container, f amqhora.ID) error { _, err := c.Properties(ctx); return err }},
+			func(c *amqhora.Container, f amqhora.ID) error { _, err := c.Properties().All(ctx); return err }},
 		{"UPDATE container_properties SET value = " + bad,
-			func(c *amqhora.Container, f amqhora.ID) error { _, _, err := c.Property(ctx, "k"); return err }},
+			func(c *amqhora.Container, f amqhora.ID) error { _, _, err := c.Properties().Get(ctx, "k"); return err }},
 		{"UPDATE container_properties SET key = " + bad,
-			func(c *amqhora.Container, f amqhora.ID) error { _, err := c.Dump(ctx); return err }},
+			func(c *amqhora.Container, f amqhora.ID) error { _, err := c.Maintenance().Dump(ctx); return err }},
 	} {
 		path, f := setup(t)
 		withoutTrigger(t, path, "versions_immutable", tc.query)
@@ -443,7 +443,7 @@ func TestPruneEndsOnAVersionThatIsItsOwnParent(t *testing.T) {
 		case <-time.After(30 * time.Second):
 			t.Fatal("pruning does not end")
 		}
-		dumps = append(dumps, must[amqhora.Dump](t)(c.Dump(ctx)))
+		dumps = append(dumps, must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)))
 		check(t, c.Close())
 	}
 	// the versions by their strings: parent, deleted; the tombstones' strings
@@ -491,10 +491,10 @@ func TestChangeCountWrapsInSQL(t *testing.T) {
 		{"write", func(c *amqhora.Container) error { _, err := c.Write(ctx, f, []byte("y"), "text/plain"); return err }},
 		{"set writable", func(c *amqhora.Container) error { return c.SetWritable(ctx, f, false) }},
 		{"seal", func(c *amqhora.Container) error {
-			if _, err := c.AddPassword(ctx, "pw", ""); err != nil {
+			if _, err := c.Encryption().AddPassword(ctx, "pw", ""); err != nil {
 				return err
 			}
-			return c.Seal(ctx, amqhora.RootID)
+			return c.Encryption().Seal(ctx, amqhora.RootID)
 		}},
 	} {
 		rawSQL(t, path, "UPDATE nodes SET change_count = 9223372036854775807")
@@ -510,7 +510,7 @@ func TestChangeCountWrapsInSQL(t *testing.T) {
 	rawSQL(t, path, "UPDATE nodes SET change_count = -9223372036854775808")
 	c = must[*amqhora.Container](t)(amqhora.Open(ctx, path))
 	defer c.Close()
-	check(t, c.Unlock(ctx, "pw"))
+	check(t, c.Encryption().Unlock(ctx, "pw"))
 	check(t, c.SetWritable(ctx, f, true))
 	if got := count(c); got != math.MinInt64+1 {
 		t.Fatalf("change_count %d", got)

@@ -1,6 +1,6 @@
 package io.github.ulbrich.amqhora
 
-// Merging two copies of a container (README section 6, `spec/Amqhora/Merge.lean`): a pure computation of the merged
+// Merging two copies of a container (SPECIFICATION section 6, `spec/Amqhora/Merge.lean`): a pure computation of the merged
 // state from the rows of both copies, then one transaction that writes only what differs. MergeValues.kt holds the
 // rows of one copy as a merge sees them, MergeLoad.kt reads them, MergeCompute.kt and MergeTreeFix.kt compute the
 // merged state and MergeApply.kt writes it.

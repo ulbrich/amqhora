@@ -169,7 +169,7 @@ func TestFailedKeyChangeWipesTheNewKey(t *testing.T) {
 
 	refuse(true)
 	from := len(random.filled)
-	if _, err := c.AddPassword(ctx, "pw", ""); err == nil {
+	if _, err := c.Encryption().AddPassword(ctx, "pw", ""); err == nil {
 		t.Fatal("AddPassword succeeded")
 	}
 	if c.key != nil || !wiped(newKey(from)) {
@@ -177,14 +177,14 @@ func TestFailedKeyChangeWipesTheNewKey(t *testing.T) {
 	}
 
 	refuse(false)
-	if _, err := c.AddPassword(ctx, "pw", ""); err != nil {
+	if _, err := c.Encryption().AddPassword(ctx, "pw", ""); err != nil {
 		t.Fatal(err)
 	}
 	old := c.key
 	oldSecret := bytes.Clone(old.key)
 	refuse(true)
 	from = len(random.filled)
-	if _, err := c.RekeyWithPassword(ctx, "new", ""); err == nil {
+	if _, err := c.Encryption().RekeyWithPassword(ctx, "new", ""); err == nil {
 		t.Fatal("Rekey succeeded")
 	}
 	if c.key != old || !bytes.Equal(old.key, oldSecret) || !wiped(newKey(from)) {
@@ -192,7 +192,7 @@ func TestFailedKeyChangeWipesTheNewKey(t *testing.T) {
 	}
 
 	refuse(false)
-	if _, err := c.RekeyWithPassword(ctx, "new", ""); err != nil {
+	if _, err := c.Encryption().RekeyWithPassword(ctx, "new", ""); err != nil {
 		t.Fatal(err)
 	}
 	if c.key == old || !wiped(old.key) {

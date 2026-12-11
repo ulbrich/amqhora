@@ -15,7 +15,7 @@ import (
 	"unicode/utf8"
 )
 
-// Merging two copies of a container (README section 6,
+// Merging two copies of a container (SPECIFICATION section 6,
 // spec/Amqhora/Merge.lean): a pure computation of the merged state from the
 // rows of both copies, then one transaction that writes only what differs.
 
@@ -309,6 +309,32 @@ type mBlob struct {
 	sealed      bool
 }
 
+// mExtension is one entry of the register of extension tables.
+type mExtension struct {
+	purpose   string
+	owner     *string
+	changedAt int64
+}
+
+// laterExtension reports whether x wins over y: the later change, then the
+// larger purpose, then the larger owner (none first).
+func laterExtension(x, y mExtension) bool {
+	if x.changedAt != y.changedAt {
+		return x.changedAt > y.changedAt
+	}
+	if x.purpose != y.purpose {
+		return x.purpose > y.purpose
+	}
+	if (x.owner == nil) != (y.owner == nil) {
+		return y.owner == nil
+	}
+	return x.owner != nil && *x.owner > *y.owner
+}
+
+func sameExtension(x, y mExtension) bool {
+	return !laterExtension(x, y) && !laterExtension(y, x)
+}
+
 type nodePropertyKey struct {
 	node ID
 	key  string
@@ -326,6 +352,7 @@ type mergeCopy struct {
 	signatures        map[ID]*mSignature
 	properties        map[string]string
 	nodeProperties    map[nodePropertyKey]any
+	extensions        map[string]mExtension
 	keys              map[ID]mKey
 }
 
@@ -334,10 +361,10 @@ func loadMergeCopy(ctx context.Context, c *Container) (*mergeCopy, error) {
 	m := &mergeCopy{nodes: map[ID]*mNode{}, versions: map[ID]*mVersion{}, nodeTombstones: map[ID]bool{},
 		versionTombstones: map[ID]mTombstone{}, blobs: map[string]mBlob{}, previews: map[previewKey]*mPreview{},
 		signatures: map[ID]*mSignature{}, properties: map[string]string{}, nodeProperties: map[nodePropertyKey]any{},
-		keys: map[ID]mKey{}}
+		extensions: map[string]mExtension{}, keys: map[ID]mKey{}}
 	for _, load := range []func(context.Context, *Container) error{
 		m.loadNodes, m.loadVersions, m.loadTombstones, m.loadBlobs, m.loadPreviews, m.loadSignatures,
-		m.loadProperties, m.loadNodeProperties, m.loadKeys,
+		m.loadProperties, m.loadNodeProperties, m.loadExtensions, m.loadKeys,
 	} {
 		if err := load(ctx, c); err != nil {
 			return nil, err
@@ -546,6 +573,26 @@ func (m *mergeCopy) loadNodeProperties(ctx context.Context, c *Container) error 
 	})
 }
 
+// loadExtensions reads the register of extension tables.
+func (m *mergeCopy) loadExtensions(ctx context.Context, c *Container) error {
+	return c.eachRow(ctx, "SELECT name, purpose, owner, changed_at FROM extension_tables", nil, func(rows *sql.Rows) error {
+		var name string
+		var e mExtension
+		var owner sql.NullString
+		if err := rows.Scan(&name, &e.purpose, &owner, &e.changedAt); err != nil {
+			return err
+		}
+		if owner.Valid {
+			e.owner = &owner.String
+		}
+		if err := storedText(name, e.purpose, owner.String); err != nil {
+			return err
+		}
+		m.extensions[name] = e
+		return nil
+	})
+}
+
 // loadKeys reads the key wrappings.
 func (m *mergeCopy) loadKeys(ctx context.Context, c *Container) error {
 	return c.eachRow(ctx, "SELECT id, key_id, kdf, kdf_params, wrapped_key, label, created_at FROM encryption_keys", nil,
@@ -568,7 +615,7 @@ func (m *mergeCopy) loadKeys(ctx context.Context, c *Container) error {
 // The merged state
 
 // mergeResult is the merged state and its conflicts, computed as merge in
-// spec/Amqhora/Merge.lean does, in the steps of README section 6.
+// spec/Amqhora/Merge.lean does, in the steps of SPECIFICATION section 6.
 type mergeResult struct {
 	a, b *mergeCopy
 	c    *Container
@@ -584,6 +631,7 @@ type mergeResult struct {
 	signatureOrder []ID
 	properties     map[string]string
 	nodeProperties map[nodePropertyKey]any
+	extensions     map[string]mExtension
 	conflicts      []Conflict
 
 	droppedBlobs map[string]bool // content no merged version uses
@@ -610,7 +658,7 @@ type mergeResult struct {
 func newMergeResult(a, b *mergeCopy, c *Container) *mergeResult {
 	return &mergeResult{a: a, b: b, c: c, nodes: map[ID]*mNode{}, versions: map[ID]*mVersion{},
 		signatures: map[ID]*mSignature{}, properties: map[string]string{}, nodeProperties: map[nodePropertyKey]any{},
-		droppedBlobs: map[string]bool{}, byFile: map[ID][]*mVersion{}, deadNodes: map[ID]bool{},
+		extensions: map[string]mExtension{}, droppedBlobs: map[string]bool{}, byFile: map[ID][]*mVersion{}, deadNodes: map[ID]bool{},
 		deadVersions: map[ID]mTombstone{}, buried: map[ID]map[string]bool{}, allSignatures: map[ID]*mSignature{},
 		signaturesOf: map[ID][]*mSignature{}}
 }
@@ -1788,7 +1836,9 @@ func (m *mergeResult) mergeSignatures() {
 }
 
 // mergeProperties is step 9, app properties of the container and of every
-// node that stays: the union; of two values, the larger.
+// node that stays: the union; of two values, the larger. The register of
+// extension tables: the union; of two entries of a name, the later
+// (laterExtension).
 func (m *mergeResult) mergeProperties() {
 	for k, x := range m.a.properties {
 		m.properties[k] = x
@@ -1796,6 +1846,15 @@ func (m *mergeResult) mergeProperties() {
 	for k, y := range m.b.properties {
 		if x, ok := m.properties[k]; !ok || x < y { // byte order is code point order
 			m.properties[k] = y
+		}
+	}
+	// the register: per name, the later entry; a removal is not merged
+	for name, x := range m.a.extensions {
+		m.extensions[name] = x
+	}
+	for name, y := range m.b.extensions {
+		if x, ok := m.extensions[name]; !ok || laterExtension(y, x) {
+			m.extensions[name] = y
 		}
 	}
 	for k, x := range m.a.nodeProperties {
@@ -1898,6 +1957,22 @@ func (c *Container) applyMerge(ctx context.Context, m *mergeResult, a, b *mergeC
 				}
 				if _, err := c.conn.ExecContext(ctx, "INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)",
 					k, v); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+		func() error {
+			for name, e := range m.extensions {
+				if x, ok := a.extensions[name]; ok && sameExtension(x, e) {
+					continue
+				}
+				var owner any
+				if e.owner != nil {
+					owner = *e.owner
+				}
+				if _, err := c.conn.ExecContext(ctx, "INSERT OR REPLACE INTO extension_tables (name, purpose, owner, changed_at) "+
+					"VALUES (?, ?, ?, ?)", name, e.purpose, owner, e.changedAt); err != nil {
 					return err
 				}
 			}

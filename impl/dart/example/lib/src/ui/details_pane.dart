@@ -142,6 +142,8 @@ class _NodeView extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(n.name, style: theme.textTheme.headlineSmall),
+                  if (details.properties[propertyTitle] case final title?)
+                    Text(title, style: theme.textTheme.titleSmall),
                   Text('/${details.path}', style: theme.textTheme.bodySmall),
                 ],
               ),
@@ -177,6 +179,11 @@ class _NodeView extends StatelessWidget {
             _Field('Change count', '${n.changeCount}'),
           ],
         ),
+        if (details.properties.isNotEmpty)
+          _Section(
+            title: 'Properties',
+            children: [for (final MapEntry(:key, :value) in details.properties.entries) _Field(key, value)],
+          ),
         if (n.isFile) ...[_VersionTree(details: details), const PreviewView()],
       ],
     );

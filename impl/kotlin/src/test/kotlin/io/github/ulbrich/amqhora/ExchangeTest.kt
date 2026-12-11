@@ -60,7 +60,7 @@ class ExchangeTest {
         c.createFile(Id.ROOT, "no content")
         val gone = c.createFile(Id.ROOT, "gone")
         c.write(gone, "GONEGONE".toByteArray(), "text/plain")
-        c.softDelete(gone)
+        c.trash.delete(gone)
     }
 
     /** Every path outside the trash with its content (hex); folders end with `/` and map to `<folder>`. */
@@ -394,17 +394,17 @@ class ExchangeTest {
     fun exportSealedNeedsKey() {
         val dir = tempDir()
         testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
-            c.addPassword("pw")
+            c.encryption.addPassword("pw")
             val src = writeFiles(dir.resolve("src"), "s/x.txt" to "secret")
             c.import(src, Archive.FOLDER, Id.ROOT, ImportOptions(sealed = true))
             assertTrue(c.nodeAt("s/x.txt").nameSealed, "the name is not sealed")
-            c.lock()
+            c.encryption.lock()
             val out = dir.resolve("out")
             for (format in archives) {
                 assertCode(Code.LOCKED, "$format while locked") { c.export(out, format) }
                 assertFalse(exists(out), "$format left something behind")
             }
-            c.unlock("pw")
+            c.encryption.unlock("pw")
             c.export(out, Archive.FOLDER)
             assertEquals("secret", Files.readString(out.resolve("s").resolve("x.txt")))
         }
@@ -419,22 +419,22 @@ class ExchangeTest {
             c.setKeepCopies(f, null)
             c.write(f, "second".toByteArray(), "x/y")
             c.setDeletable(f, false)
-            c.purge(c.createFile(Id.ROOT, "purged"))
+            c.trash.purge(c.createFile(Id.ROOT, "purged"))
             val clean = dir.resolve("clean.amqhora")
-            c.exportCleanCopy(clean)
-            assertExists { c.exportCleanCopy(clean) }
+            c.maintenance.cleanCopy(clean)
+            assertExists { c.maintenance.cleanCopy(clean) }
             Container.open(clean).use { d ->
                 assertNotEquals(c.info.containerId, d.info.containerId, "the copy keeps the container ID")
                 assertEquals(tree(c), tree(d))
                 val vs = d.versions(f)
                 assertTrue(vs.size == 1 && vs[0].parent == null, "versions of the copy: $vs")
                 assertFalse(d.node(f).isDeletable, "the copy lost the protection")
-                assertEquals(emptyList(), d.check(CheckOptions(content = true)))
+                assertEquals(emptyList(), d.maintenance.check(CheckOptions(content = true)))
             }
             val raw = Files.readAllBytes(clean)
             assertFalse(contains(raw, "GONE".toByteArray()), "the copy holds deleted content")
             val history = dir.resolve("history.amqhora")
-            c.exportCleanCopy(history, CleanCopyOptions(history = true))
+            c.maintenance.cleanCopy(history, CleanCopyOptions(history = true))
             Container.open(history).use { h -> assertEquals(2, h.versions(f).size, "history") }
         }
     }
@@ -461,17 +461,17 @@ class ExchangeTest {
             c.write(f, "a".toByteArray(), "text/plain")
             Files.writeString(dir.resolve("taken"), "mine")
             val before = ids.count.get()
-            assertExists { c.exportCleanCopy(dir.resolve("taken")) }
+            assertExists { c.maintenance.cleanCopy(dir.resolve("taken")) }
             assertEquals(before, ids.count.get(), "a failed check took an ID")
             // fails halfway: the new container ID is taken after the copy is written
             ids.fails.set(true)
             val copy = dir.resolve("copy.amqhora")
-            assertFailsWith<IllegalStateException> { c.exportCleanCopy(copy) }
+            assertFailsWith<IllegalStateException> { c.maintenance.cleanCopy(copy) }
             ids.fails.set(false)
             assertEquals(listOf("c.amqhora", "taken"), listDir(dir), "left behind")
-            c.exportCleanCopy(copy)
+            c.maintenance.cleanCopy(copy)
             assertEquals(listOf("c.amqhora", "copy.amqhora", "taken"), listDir(dir))
-            Container.open(copy).use { assertEquals(emptyList(), it.check(CheckOptions(content = true))) }
+            Container.open(copy).use { assertEquals(emptyList(), it.maintenance.check(CheckOptions(content = true))) }
             assertEquals("mine", Files.readString(dir.resolve("taken")), "the existing file changed")
         }
     }
@@ -518,14 +518,14 @@ class ExchangeTest {
             val big = c.nodeAt("d/big.bin")
             assertContentEquals(content, c.read(big.id), "content differs")
             // sealed and from a folder
-            c.addPassword("pw")
+            c.encryption.addPassword("pw")
             val src = dir.resolve("src")
             Files.createDirectories(src.resolve("x"))
             Files.write(src.resolve("x").resolve("big.bin"), content)
             c.import(src, Archive.FOLDER, Id.ROOT, ImportOptions(sealed = true))
             val sealed = c.nodeAt("x/big.bin")
             assertContentEquals(content, c.read(sealed.id), "sealed content differs")
-            assertEquals(emptyList(), c.check(CheckOptions(content = true)))
+            assertEquals(emptyList(), c.maintenance.check(CheckOptions(content = true)))
         }
     }
 
@@ -743,7 +743,7 @@ class ExchangeTest {
             c.write(f, "a".toByteArray(), "text/plain")
             val out = dir.resolve("out")
             assertCode(Code.NOT_A_FOLDER, "from a file") { c.export(out, Archive.FOLDER, f) }
-            c.softDelete(d)
+            c.trash.delete(d)
             assertCode(Code.IN_TRASH, "from the trash") { c.export(out, Archive.FOLDER, d) }
             assertFalse(exists(out), "left behind")
             val cause = ioCause { c.import(out, Archive.FOLDER, f) }
@@ -988,14 +988,14 @@ class ExchangeTest {
                 val f = c.createFile(Id.ROOT, "f")
                 val path = dir.resolve("a.zip")
                 Files.write(path, zip)
-                val before = c.dump()
+                val before = c.maintenance.dump()
                 assertCode(Code.NOT_FOUND, what) { c.import(path, Archive.ZIP, Id.of(ByteArray(16) { 9 })) }
                 assertCode(Code.NOT_A_FOLDER, what) { c.import(path, Archive.ZIP, f) }
                 assertDamaged(what) { c.import(path, Archive.ZIP) }
-                assertEquals(before, c.dump(), "$what: the failed import changed something")
+                assertEquals(before, c.maintenance.dump(), "$what: the failed import changed something")
             }
         }
-        // the data-descriptor flag without a descriptor is damaged (README 2.13)
+        // the data-descriptor flag without a descriptor is damaged (SPECIFICATION 2.13)
         testContainer(dir.resolve("descriptor.amqhora"), chunkSize = 4).first.use { c ->
             val path = dir.resolve("a.zip")
             Files.write(path, rawZip(listOf(entry("a.txt", "hello").copy(flags = 8))))
@@ -1016,13 +1016,13 @@ class ExchangeTest {
             val path = dir.resolve("deep.zip")
             val name = "a/".repeat(32_000) + "f"
             Files.write(path, rawZip(listOf(RawEntry(name = name.toByteArray()))))
-            val before = c.dump()
+            val before = c.maintenance.dump()
             var result: Code? = null
             val t = Thread(null, { result = code { c.import(path, Archive.ZIP) } }, "deep", 1L shl 20)
             t.start()
             t.join()
             assertEquals(Code.NESTED_TOO_DEEP, result)
-            assertEquals(before, c.dump(), "the failed import changed something")
+            assertEquals(before, c.maintenance.dump(), "the failed import changed something")
         }
     }
 
@@ -1056,7 +1056,7 @@ class ExchangeTest {
                 listOf(t("zz"), 0x81a4, 0, 1, b("z".toByteArray())),
                 listOf(raw(unhex("ff2f696e6e6572")), 0x81a4, 0, 1, b("b".toByteArray())),
             )
-            val before = c.dump()
+            val before = c.maintenance.dump()
             assertCode(Code.NOT_FOUND) { c.import(path, Archive.SQLAR, missing) }
             assertCode(Code.NOT_A_FOLDER) { c.import(path, Archive.SQLAR, file) }
             assertCode(Code.INVALID_NAME) { c.import(path, Archive.SQLAR) }
@@ -1092,7 +1092,7 @@ class ExchangeTest {
                     assertCode(Code.INVALID_NAME) { c.import(src, Archive.FOLDER) }
                 }
             }
-            assertEquals(before, c.dump(), "a failed import changed something")
+            assertEquals(before, c.maintenance.dump(), "a failed import changed something")
         }
     }
 
@@ -1133,7 +1133,7 @@ class ExchangeTest {
     fun importedContentThatChangesFails() {
         Container.createInMemory(CreateOptions(chunkSize = 4)).use { c ->
             val f = c.createFile(Id.ROOT, "f")
-            val before = c.dump()
+            val before = c.maintenance.dump()
             var opened = 0
             val open = {
                 opened++
@@ -1143,7 +1143,7 @@ class ExchangeTest {
             assertFailsWith<DamagedArchiveException> {
                 c.change { s, _ -> s.writeItem(f, 10, open, "text/plain", false) }
             }
-            assertEquals(before, c.dump(), "the failed import left changes")
+            assertEquals(before, c.maintenance.dump(), "the failed import left changes")
         }
     }
 
@@ -1216,7 +1216,7 @@ class ExchangeTest {
             )
         val path = dir.resolve("x.zip")
         testContainer(dir.resolve("c.amqhora"), chunkSize = 1024).first.use { c ->
-            c.addPassword("pw")
+            c.encryption.addPassword("pw")
             val a = c.createFolder(Id.ROOT, "a")
             for ((name, data) in contents) {
                 val inA = name.startsWith("a/")
@@ -1369,7 +1369,7 @@ class ExchangeTest {
         return out.toByteArray()
     }
 
-    // README 2.13: a deflated entry whose stream ends early, even after all the content came out, or that has data
+    // SPECIFICATION 2.13: a deflated entry whose stream ends early, even after all the content came out, or that has data
     // after its end, is damaged; in a ZIP file and in an SQLite Archive.
     @Test
     fun importDeflateStreamCutOrWithTrailingData() {

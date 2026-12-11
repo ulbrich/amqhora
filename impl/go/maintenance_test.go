@@ -44,7 +44,7 @@ func TestHealthyContainerHasNoProblems(t *testing.T) {
 	c, _ := newMaintenanceContainer(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
 	must[amqhora.ID](t)(c.Write(ctx, f, []byte("hello world"), "text/plain"))
-	problems, err := c.Check(ctx, true)
+	problems, err := c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err)
 }
 
@@ -53,7 +53,7 @@ func TestOrphansAreFoundAndRepaired(t *testing.T) {
 	c, path := newMaintenanceContainer(t)
 	rawSQL(t, path, "INSERT INTO blobs (hash, size) VALUES (x'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 0)")
 	rawSQL(t, path, "INSERT INTO node_properties (node_id, key, value) VALUES (x'0102030405060708090a0b0c0d0e0f10', 'k', 1)")
-	problems, err := c.Check(ctx, true)
+	problems, err := c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err, "foreign_key", "orphaned_blob")
 	if d := problems[1].Detail; d != "blob e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
 		t.Fatalf("detail %q", d)
@@ -61,9 +61,9 @@ func TestOrphansAreFoundAndRepaired(t *testing.T) {
 	if d := problems[0].Detail; !strings.HasPrefix(d, "node_properties row ") || !strings.HasSuffix(d, " refers to a missing nodes") {
 		t.Fatalf("detail %q", d)
 	}
-	problems, err = c.Repair(ctx, true)
+	problems, err = c.Maintenance().Repair(ctx, true)
 	expectProblems(t, problems, err)
-	problems, err = c.Check(ctx, true)
+	problems, err = c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err)
 }
 
@@ -73,15 +73,15 @@ func TestDamagedContentIsFoundAndStays(t *testing.T) {
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
 	must[amqhora.ID](t)(c.Write(ctx, f, []byte("hello world"), "text/plain"))
 	rawSQL(t, path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0")
-	problems, err := c.Check(ctx, true)
+	problems, err := c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err, "damaged_content")
 	if !strings.HasSuffix(problems[0].Detail, ": the content does not match its hash") {
 		t.Fatalf("detail %q", problems[0].Detail)
 	}
-	problems, err = c.Check(ctx, false)
+	problems, err = c.Maintenance().Check(ctx, false)
 	expectProblems(t, problems, err)
 	rawSQL(t, path, "DELETE FROM blob_chunks WHERE seq = 1")
-	problems, err = c.Repair(ctx, true)
+	problems, err = c.Maintenance().Repair(ctx, true)
 	expectProblems(t, problems, err, "damaged_content")
 	if !strings.Contains(problems[0].Detail, "chunk 1 is missing") {
 		t.Fatalf("detail %q", problems[0].Detail)
@@ -106,7 +106,7 @@ func TestNodeOutsideTheTreeIsFound(t *testing.T) {
 		check(t, err)
 	}
 	check(t, db.Close())
-	problems, err := c.Check(ctx, true)
+	problems, err := c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err, "unreachable_node")
 	if problems[0].Detail != "node "+a.String() {
 		t.Fatalf("detail %q", problems[0].Detail)
@@ -118,36 +118,36 @@ func TestCompactGivesSpaceBack(t *testing.T) {
 	c, _ := newMaintenanceContainer(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "big.bin"))
 	must[amqhora.ID](t)(c.Write(ctx, f, make([]byte, 200000), "application/octet-stream"))
-	check(t, c.Purge(ctx, f))
-	check(t, c.GCBlobs(ctx))
-	if n := must[int64](t)(c.Compact(ctx)); n <= 100000 {
+	check(t, c.Trash().Purge(ctx, f))
+	check(t, c.Maintenance().CollectGarbage(ctx))
+	if n := must[int64](t)(c.Maintenance().Compact(ctx)); n <= 100000 {
 		t.Fatalf("compact gave back %d bytes", n)
 	}
-	if n := must[int64](t)(c.Compact(ctx)); n != 0 {
+	if n := must[int64](t)(c.Maintenance().Compact(ctx)); n != 0 {
 		t.Fatalf("second compact gave back %d bytes", n)
 	}
-	problems, err := c.Check(ctx, true)
+	problems, err := c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err)
 }
 
 func TestSealedContentIsCheckedWhileUnlocked(t *testing.T) {
 	ctx := context.Background()
 	c, path := newMaintenanceContainer(t, amqhora.WithArgon2(8, 1))
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
 	must[amqhora.ID](t)(c.Write(ctx, f, []byte("secret!!"), "text/plain", amqhora.Sealed()))
-	problems, err := c.Check(ctx, true)
+	problems, err := c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err)
 	// change the last byte of the tag
 	rawSQL(t, path, "UPDATE blob_chunks SET data = CAST(substr(data, 1, length(data) - 1) || "+
 		"CASE WHEN substr(data, -1) = x'00' THEN x'01' ELSE x'00' END AS BLOB) WHERE seq = 0")
-	problems, err = c.Check(ctx, true)
+	problems, err = c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err, "damaged_content")
 	if !strings.Contains(problems[0].Detail, "chunk 0 does not open") {
 		t.Fatalf("detail %q", problems[0].Detail)
 	}
-	c.Lock()
-	problems, err = c.Check(ctx, true)
+	c.Encryption().Lock()
+	problems, err = c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err)
 }
 
@@ -187,7 +187,7 @@ func TestMissingOptimisationIndexesAreAcceptedAndRepaired(t *testing.T) {
 		for range dropped {
 			want = append(want, "missing_index")
 		}
-		problems, err := c.Check(ctx, true)
+		problems, err := c.Maintenance().Check(ctx, true)
 		expectProblems(t, problems, err, want...)
 		for i, name := range dropped {
 			if problems[i].Detail != "index "+name {
@@ -196,8 +196,8 @@ func TestMissingOptimisationIndexesAreAcceptedAndRepaired(t *testing.T) {
 		}
 		// the file works without them
 		must[amqhora.ID](t)(c.Write(ctx, f, []byte("again"), "text/plain"))
-		check(t, c.Purge(ctx, f))
-		problems, err = c.Repair(ctx, true)
+		check(t, c.Trash().Purge(ctx, f))
+		problems, err = c.Maintenance().Repair(ctx, true)
 		expectProblems(t, problems, err)
 		check(t, c.Close())
 		repaired := schemaSQL(t, path)
@@ -207,7 +207,7 @@ func TestMissingOptimisationIndexesAreAcceptedAndRepaired(t *testing.T) {
 			}
 		}
 		c = must[*amqhora.Container](t)(amqhora.Open(ctx, path))
-		problems, err = c.Check(ctx, false)
+		problems, err = c.Maintenance().Check(ctx, false)
 		expectProblems(t, problems, err)
 		check(t, c.Close())
 	}

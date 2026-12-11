@@ -66,7 +66,7 @@ public data class Node(
     /** Whether this is a file. */
     val isFile: Boolean get() = kind == Kind.FILE
 
-    /** Whether the node itself is soft-deleted; see [Container.isInTrash] for nodes inside a soft-deleted folder. */
+    /** Whether the node itself is soft-deleted; see [Trash.contains] for nodes inside a soft-deleted folder. */
     val isDeleted: Boolean get() = deletedAt != null
 
     /** The name, or `""` for a sealed name while the container is locked. */

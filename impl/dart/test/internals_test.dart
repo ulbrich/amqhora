@@ -210,16 +210,16 @@ void main() {
       addTearDown(() => dir.deleteSync(recursive: true));
       final c = createContainer(p.join(dir.path, 'x.amqhora'), chunkSize: 1000, argon2MemoryKiB: 8, argon2Passes: 1);
       addTearDown(c.close);
-      c.addPassword('pw');
+      c.encryption.addPassword('pw');
       final plain = c.createFile('plain'), sealed = c.createFile('sealed', sealedName: true);
       c.write(plain, pattern(4321), mediaType: 'application/octet-stream');
       c.write(sealed, pattern(2500), mediaType: 'application/octet-stream', sealed: true);
-      final dump = c.dump();
+      final dump = c.maintenance.dump();
       debugUseHashBackend(HashBackend.dart);
       expect(c.read(plain), pattern(4321));
       expect(c.read(sealed), pattern(2500));
-      expect(c.check(), isEmpty);
-      expect(jsonEncode(c.dump()), jsonEncode(dump));
+      expect(c.maintenance.check(), isEmpty);
+      expect(jsonEncode(c.maintenance.dump()), jsonEncode(dump));
     });
   });
 
@@ -236,7 +236,7 @@ void main() {
       c.write(f, pattern(100), mediaType: 'text/plain');
       c.read(f);
       c.children(NodeId.root);
-      c.check();
+      c.maintenance.check();
       final other = sqlite3.open(path);
       addTearDown(other.close);
       other.execute('BEGIN EXCLUSIVE');
@@ -245,7 +245,7 @@ void main() {
       expect(() => c.read(c.createFile('a')), throwsA(isA<AmqhoraException>()));
       // failing in the middle of reading rows: text that is not UTF-8
       db.execute("INSERT INTO container_properties (key, value) VALUES ('k', CAST(x'ff' AS TEXT))");
-      expect(() => c.properties, throwsA(isA<AmqhoraException>()));
+      expect(() => c.properties.all, throwsA(isA<AmqhoraException>()));
       db.execute('VACUUM');
       c.close();
       db.close();
@@ -261,9 +261,9 @@ void main() {
       addTearDown(x.close);
       addTearDown(y.close);
       y.createFile('new', parent: folder);
-      x.softDelete(folder);
+      x.trash.delete(folder);
       x.merge(y);
-      expect(x.check(), isEmpty);
+      expect(x.maintenance.check(), isEmpty);
       // the trigger nodes_parent_insert is back: a raw insert into the trash fails
       final raw = sqlite3.open(p.join(dir.path, 'a.amqhora'));
       addTearDown(raw.close);
@@ -286,15 +286,15 @@ void main() {
     test('seal checks each blob once, however many versions use it', () {
       final c = createContainer(p.join(dir.path, 's.amqhora'), chunkSize: 100, argon2MemoryKiB: 8, argon2Passes: 1);
       addTearDown(c.close);
-      c.addPassword('pw');
+      c.encryption.addPassword('pw');
       for (var i = 0; i < 40; i++) {
         c.write(c.createFile('f$i'), pattern(1000), mediaType: 'text/plain');
       }
       c.write(c.createFile('other'), Uint8List.fromList(utf8.encode('other')), mediaType: 'text/plain');
       final before = debugBlobChecks;
-      c.seal(NodeId.root);
+      c.encryption.seal(NodeId.root);
       expect(debugBlobChecks - before, 2);
-      expect(c.check(), isEmpty);
+      expect(c.maintenance.check(), isEmpty);
       for (final n in c.children(NodeId.root)) {
         expect(c.read(n.id), n.name == 'other' ? utf8.encode('other') : pattern(1000));
       }

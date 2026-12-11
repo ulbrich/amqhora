@@ -1,0 +1,21 @@
+[package]
+name = "amqhora-cli"
+version = "0.1.0-dev.1"
+edition = "2024"
+rust-version = "1.88"
+description = "The amqhora command: lists, reads and writes the files and folders of an Amqhora container"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[[bin]]
+name = "amqhora"
+path = "src/main.rs"
+
+[dependencies]
+amqhora = { path = "../impl/rust" }
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+clap_complete = "4"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

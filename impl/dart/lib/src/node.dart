@@ -79,7 +79,7 @@ final class AmqhoraNode {
 
   /// When this node itself was moved to the trash. A node inside a deleted
   /// folder is in the trash too, but has no `deletedAt` of its own; use
-  /// `AmqhoraContainer.isInTrash` for that.
+  /// `AmqhoraTrash.contains` for that.
   final int? deletedAt;
 
   /// Whether the name is sealed (stored encrypted). A sealed name reads as

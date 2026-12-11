@@ -27,7 +27,7 @@ void main() {
 
     container.setDeletable(readme, deletable: false);
     try {
-      container.softDelete(docs);
+      container.trash.delete(docs);
     } on AmqhoraException catch (e) {
       print('Cannot delete Docs: ${e.code.value}'); // NOT_DELETABLE
     }

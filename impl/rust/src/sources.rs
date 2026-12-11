@@ -1,5 +1,5 @@
 //! Where a container gets the time, new IDs and random bytes from
-//! (requirement I3, README 8.3): replaceable, so tests can expect exact results.
+//! (requirement I3, SPECIFICATION 8.3): replaceable, so tests can expect exact results.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -140,7 +140,7 @@ func storedText(texts ...string) error {
 }
 
 // openName opens a node's name like openText; a sealed name, once opened,
-// must be a valid name (README 2.2), which the schema cannot check.
+// must be a valid name (SPECIFICATION 2.2), which the schema cannot check.
 func (c *Container) openName(id []byte, stored any) (name string, sealed bool, err error) {
 	name, sealed, err = c.openText(sealContext("nodes.name", id), stored)
 	if err == nil && sealed && c.key != nil && !ValidName(name) {
@@ -160,7 +160,7 @@ func optionalID(b []byte) (*ID, error) {
 	return &id, nil
 }
 
-// lossyUTF8 decodes b as UTF-8 for people (README R10): each maximal
+// lossyUTF8 decodes b as UTF-8 for people (SPECIFICATION R10): each maximal
 // subpart of an invalid sequence becomes one U+FFFD, as the WHATWG decoder,
 // Dart's utf8.decode with allowMalformed and Rust's from_utf8_lossy do
 // (Go's own conversions give one per byte).

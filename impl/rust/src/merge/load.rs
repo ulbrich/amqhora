@@ -6,7 +6,7 @@ use crate::id::Id;
 use crate::previews::preview_context;
 use crate::rows::{RowExt, SqlValue, blob, unsigned, version_context};
 
-use super::values::{MBlob, MKey, MNode, MPreview, MSignature, MTombstone, MVersion, MergeCopy, Side};
+use super::values::{MBlob, MExtension, MKey, MNode, MPreview, MSignature, MTombstone, MVersion, MergeCopy, Side};
 
 impl Inner {
     /// Reads this copy with its key, inside a transaction the caller runs.
@@ -174,6 +174,10 @@ impl Inner {
             Ok(((r.col::<Id>(0)?, r.col::<String>(1)?), r.col::<SqlValue>(2)?))
         })?;
         m.node_properties.extend(node_properties);
+        let extensions = self.rows("SELECT name, purpose, owner, changed_at FROM extension_tables", [], |r| {
+            Ok((r.col::<String>(0)?, MExtension { purpose: r.col(1)?, owner: r.col(2)?, changed_at: r.col(3)? }))
+        })?;
+        m.extensions.extend(extensions);
         let keys = self.rows(
             "SELECT id, key_id, kdf, kdf_params, wrapped_key, label, created_at FROM encryption_keys",
             [],

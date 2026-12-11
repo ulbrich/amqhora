@@ -5,10 +5,8 @@ package amqhora_test
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"crypto/ed25519"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -18,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"testing"
 	"time"
 
@@ -104,12 +103,7 @@ type step struct {
 	PrivateKey   string          `json:"private_key"` // Ed25519 private key (seed), hex
 	PublicKey    string          `json:"public_key"`  // its public key, hex
 	Signer       *string         `json:"signer"`
-	Scheme       string          `json:"scheme"`    // "cms", or "" for Ed25519
-	Signature    string          `json:"signature"` // cms: the SignedData (DER, hex) the container stores
-	Build        *cmsBuild       `json:"build"`     // cms: what the external signer gives the library
-	Anchors      []string        `json:"anchors"`   // verify: trust anchors (DER, hex)
-	Time         *int64          `json:"time"`      // verify: the time to validate at
-	Result       string          `json:"result"`    // a query's result
+	Result       string          `json:"result"` // a query's result
 	Sealed       bool            `json:"sealed"`
 	SealedName   bool            `json:"sealed_name"`
 	Password     *string         `json:"password"`
@@ -119,7 +113,7 @@ type step struct {
 	KeyID        string          `json:"key_id"`
 	Now          *int64          `json:"now"`
 	Expect       string          `json:"expect"`
-	// read_range: the range and the bytes it gives; write: the content in pieces
+	// read_range: the range and the bytes it gives; write and create_file_with_content: the content in pieces
 	Start  *int64   `json:"start"`
 	End    *int64   `json:"end"`
 	Bytes  string   `json:"bytes"`
@@ -132,6 +126,13 @@ type step struct {
 	Files   *int            `json:"files"`
 	Entries json.RawMessage `json:"entries"`
 	SQL     string          `json:"sql"` // a statement another program runs on the container's file
+	// the register of extension tables
+	Purpose string  `json:"purpose"`
+	Owner   *string `json:"owner"`
+	// search: the query, the limit and, on success, the hits as a set
+	Query string          `json:"query"`
+	Limit int             `json:"limit"`
+	Hits  json.RawMessage `json:"hits"`
 }
 
 type testCase struct {
@@ -178,10 +179,10 @@ func TestConformanceContent(t *testing.T)    { runFile(t, "content.json") }
 func TestConformanceHistory(t *testing.T)    { runFile(t, "history.json") }
 func TestConformancePreviews(t *testing.T)   { runFile(t, "previews.json") }
 func TestConformanceSignatures(t *testing.T) { runFile(t, "signatures.json") }
-func TestConformanceCMS(t *testing.T)        { runFile(t, "cms.json") }
 func TestConformanceEncryption(t *testing.T) { runFile(t, "encryption.json") }
 func TestConformanceCopy(t *testing.T)       { runFile(t, "copy.json") }
 func TestConformanceExchange(t *testing.T)   { runFile(t, "exchange.json") }
+func TestConformanceMetadata(t *testing.T)   { runFile(t, "metadata.json") }
 
 func runFile(t *testing.T, name string) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "conformance", name))
@@ -202,7 +203,8 @@ func runFile(t *testing.T, name string) {
 		t.Fatal("no cases")
 	}
 	for i, tc := range doc.Cases {
-		t.Run(tc.Name, func(t *testing.T) { runCase(t, tc, rawDumpPath(name, i)) })
+		path := rawDumpPath(name, i)
+		t.Run(tc.Name, func(t *testing.T) { runCase(t, tc, path) })
 	}
 }
 
@@ -213,7 +215,7 @@ func rawDumpPath(file string, i int) string {
 	dir := os.Getenv("AMQHORA_RAW_DUMP_DIR")
 	slice := file[:len(file)-len(filepath.Ext(file))]
 	switch slice {
-	case "tree", "content", "history", "previews", "signatures", "encryption", "copy":
+	case "tree", "content", "history", "previews", "signatures", "encryption", "copy", "metadata":
 	default:
 		return ""
 	}
@@ -252,35 +254,24 @@ func runCase(t *testing.T, tc testCase, rawPath string) {
 		// a failing step must change nothing, also nothing a later step would hide
 		var before amqhora.Dump
 		if s.Expect != "ok" {
-			before = must[amqhora.Dump](t)(c.Dump(ctx))
+			before = must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
 		}
 		if got := run(ctx, c, ids, random, s, x); got != s.Expect {
 			t.Fatalf("step %d (%s %s): got %s, want %s", i+1, s.Op, s.ID, got, s.Expect)
 		}
 		if s.Expect != "ok" {
-			if after := must[amqhora.Dump](t)(c.Dump(ctx)); !reflect.DeepEqual(after, before) {
+			if after := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)); !reflect.DeepEqual(after, before) {
 				t.Fatalf("step %d (%s %s) failed but changed the state", i+1, s.Op, s.ID)
 			}
 		}
 		if s.Op == "verify" && s.Expect == "ok" {
-			got := must[amqhora.Verification](t)(c.VerifyWith(ctx, amqhora.MustParseID(s.ID), verifyOptions(s)))
-			if string(got.Status) != s.Result {
-				t.Fatalf("step %d: verify gives %s, want %s", i+1, got.Status, s.Result)
-			}
-		}
-		// the library builds exactly the SignedData of the fixture
-		if s.Scheme == "cms" && s.Expect == "ok" {
-			stored := must[[]amqhora.Signature](t)(c.Signatures(ctx))
-			sid := amqhora.MustParseID(s.NewSigID)
-			for _, g := range stored {
-				if g.ID == sid && !bytes.Equal(g.Signature, unhex(t, s.Signature)) {
-					t.Fatalf("step %d: the stored SignedData differs\ngot:  %x\nwant: %s", i+1, g.Signature, s.Signature)
-				}
+			if got := must[amqhora.SignatureStatus](t)(c.Signatures().Verify(ctx, amqhora.MustParseID(s.ID))); string(got) != s.Result {
+				t.Fatalf("step %d: verify gives %s, want %s", i+1, got, s.Result)
 			}
 		}
 	}
 
-	dump, err := c.Dump(ctx)
+	dump, err := c.Maintenance().Dump(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,11 +281,8 @@ func runCase(t *testing.T, tc testCase, rawPath string) {
 		t.Fatalf("final state differs\ngot:  %s\nwant: %s", g, w)
 	}
 	for _, g := range dump.Signatures {
-		if g.Scheme == "cms" { // needs anchors and a time; the steps check it
-			continue
-		}
-		status, err := c.Verify(ctx, amqhora.MustParseID(g.ID))
-		if errors.Is(err, amqhora.ErrLocked) {
+		status, err := c.Signatures().Verify(ctx, amqhora.MustParseID(g.ID))
+		if errors.Is(err, amqhora.ErrLocked) || (g.Scheme != "ed25519" && errors.Is(err, amqhora.ErrUnsupportedVersion)) {
 			continue
 		}
 		if err != nil || status == amqhora.SignatureInvalid {
@@ -360,24 +348,26 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 		err = c.Rename(ctx, id(s.ID), name())
 	case "move":
 		err = c.Move(ctx, id(s.ID), id(s.Parent))
+	case "move_as":
+		err = c.MoveAs(ctx, id(s.ID), id(s.Parent), name())
 	case "soft_delete":
-		err = c.SoftDelete(ctx, id(s.ID))
+		err = c.Trash().Delete(ctx, id(s.ID))
 	case "restore":
 		if s.Name == nil {
-			err = c.Restore(ctx, id(s.ID))
+			err = c.Trash().Restore(ctx, id(s.ID))
 		} else {
-			err = c.RestoreAs(ctx, id(s.ID), name())
+			err = c.Trash().RestoreAs(ctx, id(s.ID), name())
 		}
 	case "purge":
-		err = c.Purge(ctx, id(s.ID))
+		err = c.Trash().Purge(ctx, id(s.ID))
 	case "set_deletable":
 		err = c.SetDeletable(ctx, id(s.ID), decode[bool](s.Value))
 	case "set_writable":
 		err = c.SetWritable(ctx, id(s.ID), decode[bool](s.Value))
 	case "set_property":
-		err = c.SetProperty(ctx, s.Key, decode[string](s.Value))
+		err = c.Properties().Set(ctx, s.Key, decode[string](s.Value))
 	case "remove_property":
-		err = c.RemoveProperty(ctx, s.Key)
+		err = c.Properties().Remove(ctx, s.Key)
 	case "write":
 		ids.queue = append(ids.queue, id(s.NewVersionID))
 		opts := notes(s)
@@ -391,6 +381,16 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 		}
 	case "read_range":
 		return readRange(ctx, c, s)
+	case "set_node_property":
+		err = c.NodeProperties().Set(ctx, id(s.ID), s.Key, decode[string](s.Value))
+	case "remove_node_property":
+		err = c.NodeProperties().Remove(ctx, id(s.ID), s.Key)
+	case "register_extension":
+		err = c.Extensions().Register(ctx, name(), s.Purpose, deref(s.Owner))
+	case "remove_extension":
+		err = c.Extensions().Remove(ctx, name())
+	case "search":
+		return search(ctx, c, s)
 	case "create_file_with_content":
 		ids.queue = append(ids.queue, id(s.ID), id(s.NewVersionID))
 		var opts []amqhora.FileOption
@@ -403,16 +403,20 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 		for _, o := range notes(s) {
 			opts = append(opts, o)
 		}
-		_, err = c.CreateFileWithContent(ctx, id(s.Parent), name(), []byte(s.Content), s.MediaType, opts...)
+		if s.Pieces != nil {
+			_, err = c.CreateFileFrom(ctx, id(s.Parent), name(), &piecesReader{pieces: s.Pieces}, s.MediaType, opts...)
+		} else {
+			_, err = c.CreateFileWithContent(ctx, id(s.Parent), name(), []byte(s.Content), s.MediaType, opts...)
+		}
 	case "set_head":
 		err = c.SetHead(ctx, id(s.ID), id(s.VersionID))
 	case "revert":
 		ids.queue = append(ids.queue, id(s.NewVersionID))
 		_, err = c.Revert(ctx, id(s.ID), id(s.VersionID), notes(s)...)
 	case "soft_delete_version":
-		err = c.SoftDeleteVersion(ctx, id(s.ID), id(s.VersionID))
+		err = c.Trash().DeleteVersion(ctx, id(s.ID), id(s.VersionID))
 	case "restore_version":
-		err = c.RestoreVersion(ctx, id(s.ID), id(s.VersionID))
+		err = c.Trash().RestoreVersion(ctx, id(s.ID), id(s.VersionID))
 	case "set_keep_copies":
 		copies := amqhora.KeepAll
 		if v := decode[*int](s.Value); v != nil {
@@ -420,40 +424,27 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 		}
 		err = c.SetKeepCopies(ctx, id(s.ID), copies)
 	case "empty_trash":
-		err = c.EmptyTrash(ctx)
+		err = c.Trash().Empty(ctx)
 	case "gc_blobs":
-		err = c.GCBlobs(ctx)
+		err = c.Maintenance().CollectGarbage(ctx)
 	case "set_preview":
 		image, decodeErr := hex.DecodeString(s.Image)
 		if decodeErr != nil {
 			panic(decodeErr)
 		}
-		err = c.SetPreview(ctx, id(s.ID), image, s.MaxPx)
+		err = c.Previews().Set(ctx, id(s.ID), image, s.MaxPx)
 	case "use_as_container_preview":
-		err = c.UseAsContainerPreview(ctx, id(s.ID))
+		err = c.Previews().UseAsContainer(ctx, id(s.ID))
 	case "remove_previews":
-		err = c.RemovePreviews(ctx, id(s.ID))
-	case "sign_version", "sign_container":
+		err = c.Previews().Remove(ctx, id(s.ID))
+	case "sign_version":
 		ids.queue = append(ids.queue, id(s.NewSigID))
-		var file, version *amqhora.ID
-		if s.Op == "sign_version" {
-			f, v := id(s.ID), id(s.VersionID)
-			file, version = &f, &v
-		}
-		switch {
-		case s.Scheme == "" && file != nil:
-			_, err = c.SignVersion(ctx, *file, *version, testKey(s), deref(s.Signer))
-		case s.Scheme == "":
-			_, err = c.SignContainer(ctx, testKey(s), deref(s.Signer))
-		case s.Build == nil: // a SignedData another program wrote, stored as it is
-			_, err = c.StoreCMS(ctx, file, version, unhexOrPanic(s.Signature), deref(s.Signer))
-		case file != nil:
-			_, err = c.SignVersionCMS(ctx, *file, *version, s.Build.signer(), deref(s.Signer), s.Build.options())
-		default:
-			_, err = c.SignContainerCMS(ctx, s.Build.signer(), deref(s.Signer), s.Build.options())
-		}
+		_, err = c.Signatures().SignVersion(ctx, id(s.ID), id(s.VersionID), testKey(s), deref(s.Signer))
+	case "sign_container":
+		ids.queue = append(ids.queue, id(s.NewSigID))
+		_, err = c.Signatures().SignContainer(ctx, testKey(s), deref(s.Signer))
 	case "verify":
-		_, err = c.VerifyWith(ctx, id(s.ID), verifyOptions(s))
+		_, err = c.Signatures().Verify(ctx, id(s.ID))
 	case "add_password", "add_key":
 		ids.queue = append(ids.queue, id(s.ID))
 		if s.DataKey != "" {
@@ -461,20 +452,20 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 			random.queue = append(random.queue, unhexOrPanic(s.DataKey), keyID[:])
 		}
 		if s.Op == "add_password" {
-			_, err = c.AddPassword(ctx, *s.Password, deref(s.Label))
+			_, err = c.Encryption().AddPassword(ctx, *s.Password, deref(s.Label))
 		} else {
-			_, err = c.AddKey(ctx, unhexOrPanic(s.RawKey), deref(s.Label))
+			_, err = c.Encryption().AddKey(ctx, unhexOrPanic(s.RawKey), deref(s.Label))
 		}
 	case "unlock":
 		if s.Password != nil {
-			err = c.Unlock(ctx, *s.Password)
+			err = c.Encryption().Unlock(ctx, *s.Password)
 		} else {
-			err = c.UnlockWithKey(ctx, unhexOrPanic(s.RawKey))
+			err = c.Encryption().UnlockWithKey(ctx, unhexOrPanic(s.RawKey))
 		}
 	case "lock":
-		c.Lock()
+		c.Encryption().Lock()
 	case "remove_key":
-		err = c.RemoveKey(ctx, id(s.ID))
+		err = c.Encryption().RemoveKey(ctx, id(s.ID))
 	case "copy":
 		for _, i := range s.NewIDs {
 			ids.queue = append(ids.queue, id(i))
@@ -486,7 +477,7 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 			_, err = c.CopyAs(ctx, id(s.ID), id(s.Parent), name())
 		}
 	case "seal":
-		err = c.Seal(ctx, id(s.ID))
+		err = c.Encryption().Seal(ctx, id(s.ID))
 	case "import":
 		for _, i := range s.NewIDs {
 			ids.queue = append(ids.queue, id(i))
@@ -502,9 +493,9 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 		keyID := id(s.KeyID)
 		random.queue = append(random.queue, unhexOrPanic(s.DataKey), keyID[:])
 		if s.Password != nil {
-			_, err = c.RekeyWithPassword(ctx, *s.Password, deref(s.Label))
+			_, err = c.Encryption().RekeyWithPassword(ctx, *s.Password, deref(s.Label))
 		} else {
-			_, err = c.RekeyWithKey(ctx, unhexOrPanic(s.RawKey), deref(s.Label))
+			_, err = c.Encryption().RekeyWithKey(ctx, unhexOrPanic(s.RawKey), deref(s.Label))
 		}
 	default:
 		panic(fmt.Sprintf("unknown operation %q", s.Op))
@@ -580,6 +571,45 @@ func readRange(ctx context.Context, c *amqhora.Container, s step) string {
 	return "ok"
 }
 
+// searchHit is a hit as the tests write it.
+type searchHit struct {
+	ID        string  `json:"id"`
+	VersionID *string `json:"version_id"`
+	Path      string  `json:"path"`
+}
+
+// search runs a search step: "ok" if it finds exactly the expected nodes,
+// compared as a set (rank and snippets are SQLite's, not compared).
+func search(ctx context.Context, c *amqhora.Container, s step) string {
+	hits, err := c.Search().Query(ctx, s.Query, s.Limit)
+	var e *amqhora.Error
+	switch {
+	case errors.As(err, &e):
+		return string(e.Code)
+	case err != nil:
+		return "unexpected error: " + err.Error()
+	}
+	got := []searchHit{}
+	for _, h := range hits {
+		hit := searchHit{ID: h.Node.Hex(), Path: h.Path}
+		if h.Version != (amqhora.ID{}) {
+			v := h.Version.Hex()
+			hit.VersionID = &v
+		}
+		got = append(got, hit)
+	}
+	sort.Slice(got, func(i, j int) bool { return got[i].ID < got[j].ID })
+	want := decode[[]searchHit](s.Hits)
+	if want == nil {
+		want = []searchHit{}
+	}
+	if !reflect.DeepEqual(got, want) {
+		g, _ := json.Marshal(got)
+		return fmt.Sprintf("hits %s, not %s", g, s.Hits)
+	}
+	return "ok"
+}
+
 // testKey is the step's Ed25519 key; its public key must be the one the
 // step names.
 func testKey(s step) ed25519.PrivateKey {
@@ -600,76 +630,6 @@ func unhexOrPanic(s string) []byte {
 		panic(err)
 	}
 	return b
-}
-
-// cmsBuild is what the external signer of a CMS step gives the library.
-type cmsBuild struct {
-	Certificates []string `json:"certificates"` // DER, hex; the signer's first
-	Algorithm    string   `json:"algorithm"`
-	SigningTime  *int64   `json:"signing_time"`
-	RawSignature string   `json:"raw_signature"` // hex
-	// CAdES-T: what the timestamper returns, and the sign options' TSA anchors
-	TimestampToken *string  `json:"timestamp_token"`
-	TSAAnchors     []string `json:"tsa_anchors"`
-	TSATime        int64    `json:"tsa_time"`
-}
-
-// replaySigner gives the library the certificates and the signature value of
-// a fixture; the library must build the fixture's SignedData around them.
-type replaySigner struct {
-	certs []*x509.Certificate
-	alg   amqhora.CMSAlgorithm
-	raw   []byte
-}
-
-func (r replaySigner) Certificates() []*x509.Certificate { return r.certs }
-func (r replaySigner) Algorithm() amqhora.CMSAlgorithm   { return r.alg }
-func (r replaySigner) SignCMS(context.Context, []byte) ([]byte, error) {
-	return r.raw, nil
-}
-
-func (b *cmsBuild) signer() amqhora.CMSSigner {
-	r := replaySigner{alg: amqhora.CMSAlgorithm(b.Algorithm), raw: unhexOrPanic(b.RawSignature)}
-	for _, h := range b.Certificates {
-		cert, err := x509.ParseCertificate(unhexOrPanic(h))
-		if err != nil {
-			panic(err)
-		}
-		r.certs = append(r.certs, cert)
-	}
-	return r
-}
-
-func (b *cmsBuild) options() amqhora.CMSSignOptions {
-	var o amqhora.CMSSignOptions
-	if b.SigningTime != nil {
-		o.SigningTime = time.UnixMilli(*b.SigningTime)
-	}
-	if b.TimestampToken != nil {
-		token := unhexOrPanic(*b.TimestampToken)
-		o.Timestamp = func(context.Context, []byte, crypto.Hash) ([]byte, error) { return token, nil }
-		o.TSAAnchors = verifyOptions(step{Anchors: b.TSAAnchors}).Anchors
-		if len(o.TSAAnchors) > 0 {
-			o.Time = time.UnixMilli(b.TSATime)
-		}
-	}
-	return o
-}
-
-// verifyOptions are a verify step's trust anchors and time.
-func verifyOptions(s step) amqhora.VerifyOptions {
-	var o amqhora.VerifyOptions
-	for _, h := range s.Anchors {
-		cert, err := x509.ParseCertificate(unhexOrPanic(h))
-		if err != nil {
-			panic(err)
-		}
-		o.Anchors = append(o.Anchors, cert)
-	}
-	if s.Time != nil {
-		o.Time = time.UnixMilli(*s.Time)
-	}
-	return o
 }
 
 func deref(s *string) string {
@@ -863,18 +823,18 @@ func runMergeCase(t *testing.T, mc mergeCase, aFirst bool) {
 			continue
 		}
 		from := sides[st.From]
-		fromBefore := must[amqhora.Dump](t)(from.c.Dump(ctx))
-		before := must[amqhora.Dump](t)(into.c.Dump(ctx))
+		fromBefore := must[amqhora.Dump](t)(from.c.Maintenance().Dump(ctx))
+		before := must[amqhora.Dump](t)(into.c.Maintenance().Dump(ctx))
 		conflicts, err := into.c.Merge(ctx, from.c)
 		if got := mergeCode(t, label, err); got != st.Expect {
 			t.Fatalf("%s: got %s, want %s", label, got, st.Expect)
 		} else if got == "ok" {
-			sameJSON(t, label, must[amqhora.Dump](t)(into.c.Dump(ctx)), st.Merged)
+			sameJSON(t, label, must[amqhora.Dump](t)(into.c.Maintenance().Dump(ctx)), st.Merged)
 			sameJSON(t, label+": conflicts", conflictList(conflicts), st.Conflicts)
-		} else if !reflect.DeepEqual(must[amqhora.Dump](t)(into.c.Dump(ctx)), before) {
+		} else if !reflect.DeepEqual(must[amqhora.Dump](t)(into.c.Maintenance().Dump(ctx)), before) {
 			t.Fatalf("%s: a failed merge changed the state", label)
 		}
-		if !reflect.DeepEqual(must[amqhora.Dump](t)(from.c.Dump(ctx)), fromBefore) {
+		if !reflect.DeepEqual(must[amqhora.Dump](t)(from.c.Maintenance().Dump(ctx)), fromBefore) {
 			t.Fatalf("%s: the other copy changed", label)
 		}
 	}
@@ -884,14 +844,14 @@ func runMergeCase(t *testing.T, mc mergeCase, aFirst bool) {
 	if !aFirst {
 		into, from, direction, want = b, a, "B merges A", mc.ConflictsB
 	}
-	before := must[amqhora.Dump](t)(into.c.Dump(ctx))
-	fromBefore := must[amqhora.Dump](t)(from.c.Dump(ctx))
+	before := must[amqhora.Dump](t)(into.c.Maintenance().Dump(ctx))
+	fromBefore := must[amqhora.Dump](t)(from.c.Maintenance().Dump(ctx))
 	conflicts, err := into.c.Merge(ctx, from.c)
 	got := mergeCode(t, direction, err)
 	if got != mc.Expect {
 		t.Fatalf("%s: got %s, want %s", direction, got, mc.Expect)
 	}
-	after := must[amqhora.Dump](t)(into.c.Dump(ctx))
+	after := must[amqhora.Dump](t)(into.c.Maintenance().Dump(ctx))
 	if got == "ok" {
 		sameJSON(t, direction, after, mc.Merged)
 		sameJSON(t, direction+": conflicts", conflictList(conflicts), want)
@@ -902,7 +862,7 @@ func runMergeCase(t *testing.T, mc mergeCase, aFirst bool) {
 			} else if len(again) != 0 {
 				t.Fatalf("merging again reports %v", again)
 			}
-			sameJSON(t, "merging again changes nothing", must[amqhora.Dump](t)(into.c.Dump(ctx)), mc.Merged)
+			sameJSON(t, "merging again changes nothing", must[amqhora.Dump](t)(into.c.Maintenance().Dump(ctx)), mc.Merged)
 			itself := into.copyTo(t, filepath.Join(t.TempDir(), "itself.amqhora"))
 			if again, err := into.c.Merge(ctx, itself.c); err != nil {
 				t.Fatalf("merging with itself: %v", err)
@@ -910,12 +870,12 @@ func runMergeCase(t *testing.T, mc mergeCase, aFirst bool) {
 				t.Fatalf("merging with itself reports %v", again)
 			}
 			check(t, itself.c.Close())
-			sameJSON(t, "merging with itself changes nothing", must[amqhora.Dump](t)(into.c.Dump(ctx)), mc.Merged)
+			sameJSON(t, "merging with itself changes nothing", must[amqhora.Dump](t)(into.c.Maintenance().Dump(ctx)), mc.Merged)
 		}
 	} else if !reflect.DeepEqual(after, before) {
 		t.Fatalf("%s: a failed merge changed the state", direction)
 	}
-	if fromAfter := must[amqhora.Dump](t)(from.c.Dump(ctx)); !reflect.DeepEqual(fromAfter, fromBefore) {
+	if fromAfter := must[amqhora.Dump](t)(from.c.Maintenance().Dump(ctx)); !reflect.DeepEqual(fromAfter, fromBefore) {
 		t.Fatalf("%s: the other copy changed", direction)
 	}
 }

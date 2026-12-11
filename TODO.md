@@ -1,17 +1,44 @@
 # TODO
 
 Work that is agreed but not done yet. Slices and open format decisions are in
-the README (sections 7 and 8.6).
+SPECIFICATION.md (sections 7 and 8.6).
+
+## Command line
+
+The first set (`init`, `info`, `ls`, `tree`, `stat`, `cat`, `cp` with
+`host:` addressing, `mv`, `mkdir`, `rmdir`, `rm`) is in `cli/`. The next sets,
+each with `--json`, tests that run the binary, and a row in `cli/README.md`:
+
+- **History:** `log` (versions of a file as a tree), `show` (one version),
+  `diff` (two versions of a text file), `revert`, `checkout` (set the head).
+- **Trash:** list, `restore` (also under a new name), `purge`, `empty`; the
+  same for single versions.
+- **Metadata:** `prop` (node and container properties), `describe` (title,
+  purpose and description of a node), `tables` (the register of extension
+  tables).
+- **Search:** `search` over names, properties and text content.
+- **Exchange:** `export`, `import` (folders, ZIP, SQLite Archives), `merge`.
+- **Maintenance:** `check`, `repair`, `compact`, `clean-copy`.
+- **Keys and signatures:** `unlock` (a password from a prompt or a file, never
+  an argument), `seal`, `keys`, `sign`, `verify`.
+- **`mcp`:** a Model Context Protocol server over stdio on the same commands.
+- **Other location prefixes**, e.g. ssh to other machines
+  (`server:PATH`); the syntax `^[A-Za-z][A-Za-z0-9+.-]*:` is reserved for
+  them. With them, `mv` between locations.
+
+## Search index
+
+- A file can hold a `cache_search` that SQLite cannot drop (an unknown
+  module, or a damaged `_config` shadow table). Search then fails every time.
+  Decide what search does then (for example `CORRUPT` with a hint to run
+  `repair`, which removes it by writing `sqlite_schema` directly) and add a
+  test in all four implementations.
 
 ## Other
 
 - Proofs still missing (see `spec/README.md`): version strings (valid, at
   most 255 bytes, descending from the parent's), unique blob hashes, a
   signature's payload, a version sealed exactly when its blob is.
-- CMS long-term validation (README 2.10, 📐): archive timestamps (CAdES-LT,
-  -LTA), with certificates and revocation data stored, so that a signature
-  stays valid after its TSA's certificate expires. Today the TSA's path is
-  validated at the caller's time.
 - Dart hashes with CommonCrypto on macOS and iOS and with `libcrypto` 1.1
   where 3.x is missing; neither path has run yet (the tests ran on Linux with
   OpenSSL 3), so run `test/internals_test.dart` on a Mac and on a system with

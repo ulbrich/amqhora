@@ -685,7 +685,7 @@ impl Read for Checked<'_> {
 }
 
 /// Inflates a raw deflate stream (ZIP) or a zlib stream (SQLite Archive)
-/// and refuses, as damage (README 2.13), a stream that ends before its
+/// and refuses, as damage (SPECIFICATION 2.13), a stream that ends before its
 /// final block (and, for zlib, its checksum) and any byte after its end.
 pub(crate) struct Inflater<R> {
     source: R,

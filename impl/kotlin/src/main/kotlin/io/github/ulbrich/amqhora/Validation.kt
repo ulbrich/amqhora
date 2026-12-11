@@ -31,7 +31,7 @@ internal const val MAX_VERSION_BYTES = 255
 internal const val MAX_DEPTH = 255L
 
 /**
- * Whether a name is allowed (README 2.2): 1 to 255 bytes of UTF-8, not `.` or `..`, no `/`, no C0 control characters
+ * Whether a name is allowed (SPECIFICATION 2.2): 1 to 255 bytes of UTF-8, not `.` or `..`, no `/`, no C0 control characters
  * or DEL, and valid Unicode (no unpaired surrogate). Names are stored and compared exactly as given; pass them in
  * Unicode NFC.
  */

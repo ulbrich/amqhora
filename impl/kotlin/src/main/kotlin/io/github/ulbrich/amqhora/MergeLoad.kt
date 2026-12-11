@@ -162,13 +162,16 @@ private fun Session.loadSignatures(m: MergeCopy) {
     }
 }
 
-/** The app properties of the container and of nodes, and the key wrappings. */
+/** The app properties of the container and of nodes, the register of extension tables and the key wrappings. */
 private fun Session.loadProperties(m: MergeCopy) {
     val pairs = listOf("key", "value")
     rows(pairs, "FROM container_properties") { r -> m.properties[r.text(0)] = r.text(1) }
     val cols = listOf("node_id", "key", "value")
     rows(cols, "FROM node_properties") { r ->
         m.nodeProperties[PropertyKey(r.id(0), r.text(1))] = r.value(2)
+    }
+    rows(listOf("name", "purpose", "owner", "changed_at"), "FROM extension_tables") { r ->
+        m.extensions[r.text(0)] = MExtension(r.text(1), r.textOrNull(2), r.long(3))
     }
     val keyCols = listOf("id", "key_id", "kdf", "kdf_params", "wrapped_key", "label", "created_at")
     rows(keyCols, "FROM encryption_keys") { r ->

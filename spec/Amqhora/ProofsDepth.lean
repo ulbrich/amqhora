@@ -283,6 +283,78 @@ theorem move_depthInv {id parent now s s'} (inv : TreeInv s) (di : DepthInv s)
       omega
     · rw [hdN _ hS]; exact di m hm
 
+theorem moveAs_depth {id parent name now s s'} (h : moveAs id parent name now s = .ok s') :
+    s' = s ∨ s.depth parent + 1 + s.height id ≤ maxDepth := by
+  simp only [moveAs, requireKey] at h
+  op_cases h
+  all_goals first | exact .inl h.symm | (right; omega)
+
+theorem moveAs_depthInv {id parent name now s s'} (inv : TreeInv s) (di : DepthInv s)
+    (h : moveAs id parent name now s = .ok s') : DepthInv s' := by
+  classical
+  have inv' := moveAs_tree inv h
+  rcases moveAs_depth h with rfl | hb
+  · exact di
+  rcases moveAs_checks h with rfl | ⟨n, p, hn, hk, hp, -, -, hpid, hcont, -, rfl⟩
+  · exact di
+  have hpanc : ¬ Anc s id parent := not_anc_of_contains inv hcont
+  obtain ⟨hnm, hnid⟩ := find?_mem hn
+  have hpm := (find?_mem hp)
+  let S : Id → Prop := fun y => y = id ∨ Anc s id y
+  let d : Id → Nat := fun y => if S y then s.depth y - s.depth id + s.depth parent + 1 else s.depth y
+  have hdS : ∀ y, S y → d y = s.depth y - s.depth id + s.depth parent + 1 := fun y hy => by simp [d, hy]
+  have hdN : ∀ y, ¬ S y → d y = s.depth y := fun y hy => by simp [d, hy]
+  have hS_le : ∀ y, S y → s.depth id ≤ s.depth y := by
+    rintro y (rfl | hy)
+    · exact Nat.le_refl _
+    · exact Nat.le_of_lt (inv.depth_anc hy)
+  refine inv'.depthInv_of d ?_ ?_ ?_
+  · obtain ⟨r, hr, hrk⟩ := inv.find_root
+    have hrm := find?_mem hr
+    have : ¬ S rootId := by
+      rintro (e | a)
+      · rw [e, hn] at hr; cases hr; exact hk hrk
+      · exact inv.root_not_anc hrm.1 hrk id (hrm.2 ▸ a)
+    rw [hdN _ this, inv.depth_root]
+  · intro n' hn' q hq
+    simp only [State.modify, List.mem_map] at hn'
+    obtain ⟨m, hm, rfl⟩ := hn'
+    by_cases hmx : m.id = id
+    · simp only [hmx, beq_self_eq_true, ite_true] at hq ⊢
+      cases hq
+      have : ¬ S parent := fun h => h.elim hpid hpanc
+      rw [hdS id (.inl rfl), hdN parent this]
+      omega
+    · have hmx' : (m.id == id) = false := by simpa using hmx
+      simp only [hmx', Bool.false_eq_true, ite_false] at hq ⊢
+      have hpo := inv.parentOf_of_mem hm hq
+      have hdm := inv.depth_parent hm hq
+      by_cases hS : S m.id
+      · have hSq : S q := by
+          rcases hS with e | a
+          · exact absurd e hmx
+          · rcases (anc_of_parent hpo).1 a with e | a
+            · exact .inl e.symm
+            · exact .inr a
+        have := hS_le q hSq
+        rw [hdS _ hS, hdS _ hSq]
+        omega
+      · have hSq : ¬ S q := by
+          rintro (e | a)
+          · exact hS (.inr ((anc_of_parent hpo).2 (.inl e.symm)))
+          · exact hS (.inr ((anc_of_parent hpo).2 (.inr a)))
+        rw [hdN _ hS, hdN _ hSq]
+        exact hdm
+  · intro n' hn'
+    obtain ⟨m, hm, hid⟩ := modify_mem_id (g := fun n => { n with parent := some parent, name, changedAt := now }) (fun _ => rfl) n' hn'
+    rw [← hid]
+    by_cases hS : S m.id
+    · rw [hdS _ hS]
+      have := inv.depth_le_height hm hS
+      have := hS_le _ hS
+      omega
+    · rw [hdN _ hS]; exact di m hm
+
 /-! ### Copies -/
 
 theorem copy_depth {id parent name ids now s s'} (h : copy id parent name ids now s = .ok s') :
@@ -388,6 +460,7 @@ theorem op_depthInv {op : Op} {s s' : State} (inv : TreeInv s) (di : DepthInv s)
   | createFile => exact createNode_depthInv (by decide) inv di h
   | createSealed kind => exact createNode_depthInv (by cases kind <;> decide) inv di h
   | move => exact move_depthInv inv di h
+  | moveAs => exact moveAs_depthInv inv di h
   | copy => exact copy_depthInv inv di h
   | rename =>
     rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩
@@ -441,6 +514,10 @@ theorem op_depthInv {op : Op} {s s' : State} (inv : TreeInv s) (di : DepthInv s)
     exact di1.modify inv1 inv' hn (fun _ => ⟨rfl, rfl⟩)
   | setProperty => exact di.of_nodes inv inv' (setProperty_ok h).1
   | removeProperty => exact di.of_nodes inv inv' (removeProperty_ok h).1
+  | setNodeProperty => exact di.of_nodes inv inv' (setNodeProperty_ok h).1
+  | removeNodeProperty => exact di.of_nodes inv inv' (removeNodeProperty_ok h).1
+  | registerExtension => exact di.of_nodes inv inv' (registerExtension_ok h).1
+  | removeExtension => exact di.of_nodes inv inv' (removeExtension_ok h).1
   | softDeleteVersion => exact di.of_nodes inv inv' (softDeleteVersion_ok h).1
   | restoreVersion => exact di.of_nodes inv inv' (restoreVersion_ok h).1
   | gcBlobs => exact di.of_nodes inv inv' (gcBlobs_ok h).1
@@ -450,7 +527,6 @@ theorem op_depthInv {op : Op} {s s' : State} (inv : TreeInv s) (di : DepthInv s)
   | signVersion => exact di.of_nodes inv inv' (signVersion_ok h).1
   | signContainer => exact di.of_nodes inv inv' (signContainer_ok h).1
   | verify => exact verify_ok h ▸ di
-  | augmentSignature => exact di.of_nodes inv inv' (augmentSignature_ok h).1
   | addKey => exact di.of_nodes inv inv' (addKey_ok h).1
   | unlock => exact di.of_nodes inv inv' (unlock_ok h).1
   | lock => exact di.of_nodes inv inv' (lock_ok h).1

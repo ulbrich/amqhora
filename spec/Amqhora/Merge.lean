@@ -1,5 +1,5 @@
 /-
-Merging two copies of a container (README section 6).
+Merging two copies of a container (SPECIFICATION section 6).
 
 A merge is not an `Op`: it combines two states. `merge a b` merges `b` into
 `a`. The merged state is a function of the two copies as sets, so it is
@@ -48,12 +48,17 @@ The steps, in order:
    in the trash. A head in the trash is restored (`restored`). Heads that do
    not descend from one another are a `branch`.
 8. Pruning runs again for every writable file.
-9. Blobs that a merged version uses; previews, signatures, app properties and
-   key wrappings: the union.
+9. Blobs that a merged version uses; previews, signatures, app properties,
+   node properties, the register of extension tables and key wrappings: the
+   union.
    Of two previews of a node and size, the newer wins (then the sealed one,
    then the larger image). Previews of sealed content are sealed. A
    signature whose payload no longer matches its version is dropped
-   (`unsigned`). Of two values of an app property, the larger wins. Of two
+   (`unsigned`). Of two values of an app property or of a node's property,
+   the larger wins; properties of nodes that are gone go with them. Of two
+   entries of the register, the later `changedAt` wins, then the larger
+   purpose, then the larger owner (none first). Removing a property or an
+   entry is not merged: there is no tombstone for it. Of two
    rows of one key wrapping, the larger label (none first); of two rows of
    one signature, the one whose payload matches its merged version, then the
    larger by payload, public key, signer (none first) and time. Copies made
@@ -140,17 +145,12 @@ first); the rest of the row is the same in copies made by operations. -/
 def pickKey (x y : KeyWrap) : KeyWrap := if cmpOptStr x.label y.label == .lt then y else x
 
 /-- Of two rows of one signature: the one whose payload matches its merged
-version (`fits`), if only one does; then the one with more archive
-timestamps (a CMS signature augmented in one copy, README 2.10); then the
-larger by payload, signature bytes (a CMS signature's DER; those of Ed25519
-are not modelled: equal keys and payloads give equal signatures), public
-key, signer (none first) and time. -/
+version (`fits`), if only one does; then the larger by payload, public
+key, signer (none first) and time. (The signature bytes, which come between
+payload and public key in the implementations, are not modelled.) -/
 def pickSignature (fits : Signature → Bool) (x y : Signature) : Signature :=
   if fits x != fits y then (if fits x then x else y) else
-  let archives (g : Signature) : Nat := (g.cms.map (·.archives.length)).getD 0
-  let der (g : Signature) : String := (g.cms.map (·.der)).getD ""
-  let o := (compare (archives x) (archives y)).then <| (cmpStr x.payload y.payload).then <|
-    (cmpStr (der x) (der y)).then <| (cmpStr x.publicKey y.publicKey).then <|
+  let o := (cmpStr x.payload y.payload).then <| (cmpStr x.publicKey y.publicKey).then <|
     (cmpOptStr x.signer y.signer).then (compare x.createdAt y.createdAt)
   if o == .lt then y else x
 
@@ -417,7 +417,7 @@ def State.rootSound (s : State) : Bool :=
   !s.tombstones.contains rootId && (s.find? rootId).any fun r => r.kind == .root && r.parent.isNone
 
 open Merge in
-/-- Merge copy `b` into copy `a` (README section 6): the merged state and the
+/-- Merge copy `b` into copy `a` (SPECIFICATION section 6): the merged state and the
 conflicts it fixed that are new to `a`. -/
 def merge (a b : State) : Except Error (State × List Conflict) := do
   if a.containerId != b.containerId then throw .otherContainer
@@ -490,11 +490,29 @@ def merge (a b : State) : Except Error (State × List Conflict) := do
     | some x, none => some (k, x)
     | none, some y => some (k, y)
     | none, none => none
+  -- node properties: per node and key the larger value, of nodes that are left
+  let nodeProps := ((a.nodeProps ++ b.nodeProps).map fun p => (p.node, p.key)).eraseDups.filterMap fun (n, k) =>
+    if !s.nodes.any (·.id == n) then none else
+    match a.nodeProp? n k, b.nodeProp? n k with
+    | some x, some y => some ⟨n, k, if cmpStr x y == .lt then y else x⟩
+    | some x, none => some ⟨n, k, x⟩
+    | none, some y => some ⟨n, k, y⟩
+    | none, none => none
+  -- the register: per name the later entry, then the larger purpose and owner
+  let pickExtension (x y : Extension) : Extension :=
+    let o := (compare x.changedAt y.changedAt).then <| (cmpStr x.purpose y.purpose).then (cmpOptStr x.owner y.owner)
+    if o == .lt then y else x
+  let extensions := ((a.extensions ++ b.extensions).map (·.name)).eraseDups.filterMap fun name =>
+    match a.extensions.find? (·.name == name), b.extensions.find? (·.name == name) with
+    | some x, some y => some (pickExtension x y)
+    | some x, none => some x
+    | none, some y => some y
+    | none, none => none
   let conflicts := (fixed ++ (bad.map (fun g => (⟨"unsigned", g.id⟩ : Conflict))).filter (isNew a b s)).mergeSort
     fun x y => x.kind < y.kind || (x.kind == y.kind && x.id ≤ y.id)
   -- only content a merged version uses stays: so plain content that one copy
   -- sealed goes, and merging again brings back nothing
   let blobs := s.blobs.filter fun x => s.versions.any (·.blob == x.hash)
-  return ({ s with signatures := good, properties, blobs }, conflicts)
+  return ({ s with signatures := good, properties, blobs, nodeProps, extensions }, conflicts)
 
 end Amqhora

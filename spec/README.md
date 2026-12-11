@@ -13,9 +13,10 @@ library. License: CC0 1.0.
 | `Amqhora/Content.lean` | Content and versions: `write`, `createFileWithContent`, `setHead`, `revert`, version strings, chunks, pruning; app properties |
 | `Amqhora/Trash.lean` | The trash of versions, `setKeepCopies`, `emptyTrash`, `gcBlobs` |
 | `Amqhora/Previews.lean` | Previews: `setPreview`, `useAsContainerPreview`, `removePreviews`, `previewFor` |
-| `Amqhora/Signatures.lean` | RFC 8785 canonical JSON, the signed payloads, `signVersion`, `signContainer`, `verify`; CMS signatures: greedy certification paths (`buildPath`), their rules (`pathAllowed`, `pathTimeStatus`), the order of the checks (`State.cmsStatus`), and the token a timestamper returns while signing (`Cms.timestampAccepted`, `INVALID_TIMESTAMP`) |
+| `Amqhora/Signatures.lean` | RFC 8785 canonical JSON, the signed payloads, `signVersion`, `signContainer`, `verify` (a row of the reserved scheme `cms`, which the tests store with SQL, gives `UNSUPPORTED_VERSION`) |
 | `Amqhora/Encryption.lean` | Field encryption: `addKey`, `unlock`, `lock`, `removeKey`, `createSealed`, `writeSealed`, `sealNode`, `rekey`; the key checks of the other operations are in their own files |
 | `Amqhora/Copy.lean` | `copy`: a file or a folder with new IDs, version "1" of each file, its check order |
+| `Amqhora/Metadata.lean` | Node properties, the register of extension tables, and search as a read with a simple reference matcher (SPECIFICATION 2.8, 2.14) |
 | `Amqhora/Merge.lean` | `merge`: one copy of a container merged into another, with the conflicts it fixed there; not an `Op` |
 | `Amqhora/Ops.lean` | `Op`: every operation as one value, and `Op.apply` (the test names are in `Vectors.opJson`) |
 | `Amqhora/Invariants.lean` | `State.wellFormed`: every invariant as a computable check |
@@ -25,7 +26,7 @@ library. License: CC0 1.0.
 | `Amqhora/ProofsVersions.lean` | `VersionInv`: every operation keeps IDs, versions' files and heads valid (`op_versionInv`, `reachable_versions_wellFormed`); the chunk size never changes |
 | `Amqhora/ProofsParents.lean` | `ShapeInv`: every operation keeps version parents in their own file, ranked below their children, and media types, comments and authors valid (`op_shapeInv`); `FlagsInv`: folders stay writable with `keep_copies = 0` (`op_flagsInv`); both for every container (`reachable_parents_wellFormed`) |
 | `Amqhora/ProofsBlobs.lean` | `BlobInv`: every operation keeps every version's blob and the chunks of every blob (`op_blobInv`, `reachable_blobs_wellFormed`) |
-| `Amqhora/ProofsDepth.lean` | `DepthInv`: no node deeper than 255 levels; `move` and `copy` shift a whole subtree by the same amount (`op_depthInv`, `reachable_depthValid`) |
+| `Amqhora/ProofsDepth.lean` | `DepthInv`: no node deeper than 255 levels; `move`, `moveAs` and `copy` shift a whole subtree by the same amount (`op_depthInv`, `reachable_depthValid`) |
 | `Amqhora/ProofsPreviews.lean` | `PreviewInv`: previews of existing nodes, one per node and size, valid sizes and media types (`op_previewInv`, `reachable_previewsValid`) |
 | `Amqhora/ProofsSignatures.lean` | `SigInv`: signature IDs, signers, public keys and signed versions (`op_sigInv`, `reachable_signatures`) |
 | `Amqhora/ProofsEncryption.lean` | `EncInv`: key records, nothing sealed or unlocked without a key, the root's name, sealed previews (`op_encInv`, `reachable_encryption`); `DataKeyInv`: a 32-byte data key once there is a key (`op_dataKeyInv`, `reachable_dataKey`) |
@@ -66,14 +67,13 @@ numbers; operations never reach the wrap. `keep_copies` may be anything up to
 
 These decisions of the review rounds concern bytes, files on disk, SQLite,
 archives or cryptographic primitives. The model has nothing to say about them;
-the README and each implementation's own tests define them.
+SPECIFICATION.md and each implementation's own tests define them.
 
 | Decision | Subject | Why it is outside the model |
 |---|---|---|
 | D1, E5, F7, G2, G3 | Text that is not valid UTF-8 is `CORRUPT`; the dump shows U+FFFD | Model strings are always valid Unicode |
 | D2 | A decrypted sealed name must be a valid name | Sealed names are plain names here; nothing is decrypted |
 | D3 | Ed25519 verification as libsodium | A primitive: `crypto.json` (`ed25519_verify`) checks it |
-| | CMS signatures: DER, the profile, ECDSA and RSA, X.509 parsing, RFC 3161 tokens | A `Cms` and its `Cert`s are the facts found in the bytes (does it decode, is it in the profile, do the signatures verify, names, keys, validity, key usage); `spec/fixtures/cms/manifest.json` gives them for each fixture, and the model fixes the order of the checks and what each outcome gives. The fixtures come from `scripts/cms-fixtures/main.go` and verify with OpenSSL |
 | D4, E6 | Case collisions on folder export | Export is not modelled |
 | D6 | Argon2id cost options | Library options, not file contents |
 | D8, F6, G3 | Parsing `kdf_params` | Bytes and JSON of a stored row |
@@ -81,7 +81,8 @@ the README and each implementation's own tests define them.
 | D10, E2, E4, F1 | ZIP and SQLite Archive reading and writing, import check order | Archives are not modelled |
 | E3, F2 | Export of a tree deeper than 255 levels is `CORRUPT` | Export is not modelled; `depthValid` holds after every step |
 | F3 | `path_of` is `CORRUPT` after 255 names | Reads are not modelled; only a damaged file reaches it |
-| G1 (roles, node property values, `kdf_params`) | Copied byte for byte by merge | Not in the model's state; signers and key labels are, and compare by code point, which is byte order |
+| G1 (roles, `kdf_params`, node property values that are not text) | Copied byte for byte by merge | Not in the model's state (node properties are, as text); signers and key labels are, and compare by code point, which is byte order |
+| Search ranking, snippets, FTS5 query syntax beyond plain words, content that is not UTF-8 or over 16 MiB | SQLite's FTS5 | The model's reference matcher covers plain ASCII words; Go's unit tests cover the rest |
 | G4 | A tombstone whose `node_id` is not 16 bytes | Bytes of a stored row |
 | G5, G6 | Archive paths in Dart, file times in Kotlin | Implementation fixes |
 
@@ -118,11 +119,10 @@ hold them (`Vectors.mergeSelfCheck` checks the merge's answer instead):
 | Names unique per folder among nodes not soft-deleted (`namesUnique`) | Proven for every container |
 | Names valid (`namesValid`) | Proven for every container |
 | No node deeper than 255 levels | Proven for every container (`reachable_depthValid`) |
-| Property and preview operations change neither nodes nor versions (`KeepsNodes`, a case of `outcome`) | Proven |
+| Property, node property, extension register and preview operations change neither nodes nor versions (`KeepsNodes`, a case of `outcome`) | Proven |
 | Previews belong to existing nodes, one per node and size; sizes and media types valid | Proven for every container (`reachable_previewsValid`) |
 | Signing changes neither nodes nor versions; verifying changes nothing | Proven |
-| CMS: a path never has more than 6 certificates (`pathTo_length`); a SignedData over 64 KiB is `CORRUPT` whatever else holds (`cmsStatus_too_large`); Ed25519 never gives `CORRUPT` or `UNSUPPORTED_VERSION` (`verifyStatus_ed25519`) | Proven |
-| Signature IDs unique and unlike node and version IDs; signers non-empty and within their limit; an Ed25519 signature has a public key, a CMS signature none (the type `PublicKey` holds 64 hex digits); a version's signature belongs to an existing version | Proven for every container (`reachable_signatures`) |
+| Signature IDs unique and unlike node and version IDs; signers non-empty and within their limit; an Ed25519 signature has a public key, one of scheme `cms` none (the type `PublicKey` holds 64 hex digits); a version's signature belongs to an existing version | Proven for every container (`reachable_signatures`) |
 | A version's signature matches the version's payload | Checked after every generated step. After `rekey` it rests on keyed MACs not colliding with other hashes |
 | Key operations change neither nodes nor versions (`KeepsNodes`) | Proven |
 | `copy` only adds nodes, with fresh IDs that were never hard-deleted, and only adds versions (`copy_ok`, outcome `adds`) | Proven |
@@ -132,7 +132,10 @@ hold them (`Vectors.mergeSelfCheck` checks the merge's answer instead):
 | A data key of 32 bytes whenever there are keys (the type `DataKey` holds 32 bytes) | Proven for every container (`reachable_dataKey`) |
 | A version is sealed exactly when its blob is | Checked after every generated step. It rests on keyed MACs and content hashes never colliding |
 | `emptyTrash` removes only deletable nodes (`emptyTrash_ok`, so `reachable_non_deletable_survives` covers it) | Proven |
+| `moveAs` keeps every invariant `move` and `rename` keep (`moveAs_ok`, `moveAs_tree`, `moveAs_depthInv`, and its case in every `op_…Inv`) | Proven for every container |
+| A `moveAs` that stays in its folder is `rename`; one that keeps a plain name is `move` (`Vectors.moveAsTwin`) | Checked for every generated `moveAs` step |
 | App property keys unique; keys and values within their limits | Checked after every generated step |
+| Node properties belong to existing nodes, one per node and key, within their limits (`nodePropsValid`); the register has unique, valid names, purposes and owners (`extensionsValid`) | Checked after every generated step |
 
 ## Proof status: content and versions
 
@@ -175,4 +178,4 @@ the counts.
 operation changes it (`op_chunkSize`, `reachable_validChunkSize`). Operations
 create folders and files only (`NewKind`), so there is never a second root.
 No cycles is proven with a rank that falls from each node to its parent;
-`move` keeps one by lifting the moved subtree above its new parent.
+`move` and `moveAs` keep one by lifting the moved subtree above its new parent.

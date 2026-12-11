@@ -21,6 +21,36 @@ func (c *Container) Node(ctx context.Context, id ID) (Node, error) {
 	return c.existing(ctx, id)
 }
 
+// Role returns a node's role: what it means to the app, such as
+// "main-document" (the column nodes.role, which the format copies but does
+// not interpret); found is false if it has none. It returns ErrNotFound for an
+// unknown ID and ErrCorrupt for a role that is not UTF-8. Node does not carry
+// the role, so that a damaged role never stops the node from being read.
+func (c *Container) Role(ctx context.Context, id ID) (role string, found bool, err error) {
+	err = c.view(ctx, func() error {
+		if _, err := c.existing(ctx, id); err != nil {
+			return err
+		}
+		var value any
+		if err := c.conn.QueryRowContext(ctx, "SELECT role FROM nodes WHERE id = ?", id[:]).Scan(&value); err != nil {
+			return err
+		}
+		switch v := value.(type) {
+		case nil:
+			return nil
+		case string:
+			role, found = v, true
+			return storedText(v)
+		default:
+			return fail(CodeCorrupt, "the role of %s is not text", id)
+		}
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return role, found, nil
+}
+
 // Children returns the nodes directly inside parent that are not soft-deleted,
 // sorted by name (byte order; sealed names read as empty while locked). It
 // returns ErrNotFound for an unknown parent.
@@ -59,9 +89,10 @@ func (c *Container) sortedChildren(ctx context.Context, parent ID, filter string
 	return found, nil
 }
 
-// IsInTrash reports whether a node is soft-deleted itself or inside a
+// Contains reports whether a node is soft-deleted itself or inside a
 // soft-deleted folder. It returns ErrNotFound for an unknown ID.
-func (c *Container) IsInTrash(ctx context.Context, id ID) (trash bool, err error) {
+func (g Trash) Contains(ctx context.Context, id ID) (trash bool, err error) {
+	c := g.c
 	err = c.view(ctx, func() error {
 		if _, err := c.existing(ctx, id); err != nil {
 			return err
@@ -296,9 +327,83 @@ func (c *Container) Move(ctx context.Context, id, into ID) error {
 	})
 }
 
-// SoftDelete moves a node to the trash; everything inside it goes with it. It
+// MoveAs moves a node into the folder into under a new name, in one change:
+// one ChangedAt and one ChangeCount. It checks what Move checks, with the
+// name checks of Rename after the folder's lookup; ErrNameTaken is about the
+// new name in into. Staying in the same folder is a Rename, which a folder in
+// the trash allows; keeping the name is a Move, except that a sealed name
+// needs the container unlocked (its new name is sealed again). Moving to the
+// same folder under the same name changes nothing.
+func (c *Container) MoveAs(ctx context.Context, id, into ID, name string) error {
+	return c.change(ctx, func(now int64) error {
+		n, err := c.existing(ctx, id)
+		if err != nil {
+			return err
+		}
+		if n.IsRoot() {
+			return fail(CodeIsRoot, "the root cannot be moved")
+		}
+		p, err := c.existing(ctx, into)
+		if err != nil {
+			return err
+		}
+		if p.IsFile() {
+			return fail(CodeNotAFolder, "node %s is a file", into)
+		}
+		if err := checkName(name); err != nil {
+			return err
+		}
+		if t, err := c.isAncestorOrSelf(ctx, id, into); err != nil || t {
+			return or(err, fail(CodeCycle, "a folder cannot move into itself"))
+		}
+		stays := *n.Parent == into
+		if !stays {
+			if t, err := c.inTrash(ctx, into); err != nil || t {
+				return or(err, fail(CodeInTrash, "the target folder is in the trash"))
+			}
+		}
+		// a sealed name is sealed again
+		if n.NameSealed || !n.IsDeleted() {
+			if err := c.keyForName(ctx, n.NameSealed, into, n.NameSealed, id); err != nil {
+				return err
+			}
+		}
+		if !n.IsDeleted() {
+			if t, err := c.nameTaken(ctx, into, &name, c.nameMac(name), id); err != nil || t {
+				return or(err, fail(CodeNameTaken, "the name exists in %s", into))
+			}
+		}
+		d, err := c.depth(ctx, into)
+		if err != nil {
+			return err
+		}
+		if h, err := c.height(ctx, id); err != nil || d+1+h > maxDepth {
+			return or(err, fail(CodeNestedTooDeep, "the moved nodes would be more than %d levels deep", maxDepth))
+		}
+		if stays && n.Name == name {
+			return nil
+		}
+		// the same name keeps its stored form: a sealed one is not sealed anew
+		if n.Name == name {
+			return c.modify(ctx, id, "parent_id = ?, changed_at = ?", into[:], now)
+		}
+		value, nameMac, err := c.storedName(id, name, n.NameSealed)
+		if err != nil {
+			return err
+		}
+		// the trigger nodes_parent_update runs whenever parent_id is set, also
+		// to the same folder, and refuses one in the trash
+		if stays {
+			return c.modify(ctx, id, "name = ?, name_mac = ?, changed_at = ?", value, nameMac, now)
+		}
+		return c.modify(ctx, id, "parent_id = ?, name = ?, name_mac = ?, changed_at = ?", into[:], value, nameMac, now)
+	})
+}
+
+// Delete moves a node to the trash; everything inside it goes with it. It
 // returns ErrInTrash only if the node itself is soft-deleted already.
-func (c *Container) SoftDelete(ctx context.Context, id ID) error {
+func (g Trash) Delete(ctx context.Context, id ID) error {
+	c := g.c
 	return c.change(ctx, func(now int64) error {
 		n, err := c.existing(ctx, id)
 		if err != nil {
@@ -319,10 +424,14 @@ func (c *Container) SoftDelete(ctx context.Context, id ID) error {
 
 // Restore undoes a soft delete under the node's old name. It returns
 // ErrNotInTrash unless the node itself is soft-deleted.
-func (c *Container) Restore(ctx context.Context, id ID) error { return c.restore(ctx, id, nil) }
+func (g Trash) Restore(ctx context.Context, id ID) error {
+	c := g.c
+	return c.restore(ctx, id, nil)
+}
 
 // RestoreAs is Restore under a new name.
-func (c *Container) RestoreAs(ctx context.Context, id ID, name string) error {
+func (g Trash) RestoreAs(ctx context.Context, id ID, name string) error {
+	c := g.c
 	return c.restore(ctx, id, &name)
 }
 
@@ -368,7 +477,8 @@ func (c *Container) restore(ctx context.Context, id ID, newName *string) error {
 
 // Purge deletes a node, everything inside it and all their versions for good.
 // Their IDs are kept as tombstones and can never be used again.
-func (c *Container) Purge(ctx context.Context, id ID) error {
+func (g Trash) Purge(ctx context.Context, id ID) error {
+	c := g.c
 	return c.change(ctx, func(int64) error {
 		n, err := c.existing(ctx, id)
 		if err != nil {

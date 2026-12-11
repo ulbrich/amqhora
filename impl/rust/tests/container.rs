@@ -143,9 +143,9 @@ fn paths() {
     assert_eq!(c.path_of(readme).unwrap(), "Docs/readme.md");
     assert_eq!(c.path_of(Id::ROOT).unwrap(), "");
 
-    c.soft_delete(docs).unwrap();
+    c.trash().delete(docs).unwrap();
     assert_eq!(code(c.node_at("Docs/readme.md")), Code::NotFound);
-    assert!(c.is_in_trash(readme).unwrap());
+    assert!(c.trash().contains(readme).unwrap());
     let all = c.all_children(Id::ROOT).unwrap();
     assert!(all.len() == 1 && all[0].is_deleted());
     assert!(c.children(Id::ROOT).unwrap().is_empty());
@@ -236,22 +236,22 @@ fn invalid_create_options() {
 #[test]
 fn properties() {
     let (c, _t) = new_container();
-    c.set_property("title", "Quarterly report").unwrap();
-    c.set_property("author", "Jane").unwrap();
-    c.set_property("title", "Annual report").unwrap();
+    c.properties().set("title", "Quarterly report").unwrap();
+    c.properties().set("author", "Jane").unwrap();
+    c.properties().set("title", "Annual report").unwrap();
     let want: BTreeMap<String, String> =
         [("author", "Jane"), ("title", "Annual report")].map(|(k, v)| (k.into(), v.into())).into();
-    assert_eq!(c.properties().unwrap(), want);
-    assert_eq!(c.property("title").unwrap().as_deref(), Some("Annual report"));
-    assert_eq!(c.property("missing").unwrap(), None);
-    c.remove_property("author").unwrap();
-    c.remove_property("missing").unwrap();
-    assert_eq!(c.properties().unwrap().len(), 1);
+    assert_eq!(c.properties().all().unwrap(), want);
+    assert_eq!(c.properties().get("title").unwrap().as_deref(), Some("Annual report"));
+    assert_eq!(c.properties().get("missing").unwrap(), None);
+    c.properties().remove("author").unwrap();
+    c.properties().remove("missing").unwrap();
+    assert_eq!(c.properties().all().unwrap().len(), 1);
 
     for (k, v) in [("", "x".to_owned()), (&"ä".repeat(128)[..], "x".to_owned()), ("k", "x".repeat(65537))] {
-        assert_eq!(code(c.set_property(k, &v)), Code::InvalidProperty, "{k:?}, {} bytes", v.len());
+        assert_eq!(code(c.properties().set(k, &v)), Code::InvalidProperty, "{k:?}, {} bytes", v.len());
     }
-    c.set_property(&"ä".repeat(127), &"x".repeat(65536)).unwrap();
+    c.properties().set(&"ä".repeat(127), &"x".repeat(65536)).unwrap();
 }
 
 #[test]
@@ -273,9 +273,9 @@ fn leading_byte_order_mark_is_kept() {
     let names: Vec<String> = c.children(Id::ROOT).unwrap().into_iter().filter_map(|n| n.name).collect();
     assert_eq!(names, ["plain".to_owned(), format!("{bom}plain")]);
     assert_eq!(code(c.rename(plain, &format!("{bom}plain"))), Code::NameTaken);
-    c.set_property(&format!("{bom}key"), &format!("{bom}value")).unwrap();
-    assert_eq!(c.property(&format!("{bom}key")).unwrap(), Some(format!("{bom}value")));
-    assert_eq!(c.property("key").unwrap(), None);
+    c.properties().set(&format!("{bom}key"), &format!("{bom}value")).unwrap();
+    assert_eq!(c.properties().get(&format!("{bom}key")).unwrap(), Some(format!("{bom}value")));
+    assert_eq!(c.properties().get("key").unwrap(), None);
     let v = c
         .write(marked, b"x", "text/plain", amqhora::VersionOptions::new().comment(format!("{bom}note")).author(bom))
         .unwrap();
@@ -308,6 +308,25 @@ fn ids_are_used_once() {
     // the container's own ID is no node's
     let f = c.create_folder(Id::ROOT, "a").unwrap();
     assert_eq!(code(c.create_folder(Id::ROOT, "b")), Code::IdTaken);
-    c.purge(f).unwrap();
+    c.trash().purge(f).unwrap();
     assert_eq!(code(c.create_folder(Id::ROOT, "b")), Code::HardDeleted);
+}
+
+#[test]
+fn role_reads_the_nodes_role() {
+    let (c, t) = new_container();
+    let f = c.create_file(Id::ROOT, "main").unwrap();
+    assert_eq!(c.role(f).unwrap(), None);
+    assert_eq!(c.role(Id::ROOT).unwrap(), None);
+    c.close().unwrap();
+    raw_sql(&t.path, "UPDATE nodes SET role = 'main-document' WHERE name = 'main'");
+    let c = open(&t.path).unwrap();
+    assert_eq!(c.role(f).unwrap().as_deref(), Some("main-document"));
+    assert_eq!(code(c.role(Id([9; 16]))), Code::NotFound);
+    c.close().unwrap();
+    // nodes is STRICT: only text or NULL, but the text need not be UTF-8
+    raw_sql(&t.path, "UPDATE nodes SET role = CAST(x'ff' AS TEXT) WHERE name = 'main'");
+    let c = open(&t.path).unwrap();
+    assert_eq!(code(c.role(f)), Code::Corrupt);
+    assert_eq!(c.role(Id::ROOT).unwrap(), None);
 }

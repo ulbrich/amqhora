@@ -609,7 +609,7 @@ private class Section(private val file: FileChannel, private var at: Long, priva
 }
 
 /**
- * Inflates what [source] gives, piece by piece; bad data is a [DamagedArchiveException] (README 2.13). So is a
+ * Inflates what [source] gives, piece by piece; bad data is a [DamagedArchiveException] (SPECIFICATION 2.13). So is a
  * stream that ends early, even if all the content came out of it, and data after its end.
  */
 internal class InflatingStream(private val source: InputStream, private val inflater: Inflater) : InputStream() {

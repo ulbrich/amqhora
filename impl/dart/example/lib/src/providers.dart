@@ -198,6 +198,7 @@ final class NodeDetails {
     required this.inTrash,
     required this.childCount,
     required this.versions,
+    required this.properties,
   });
 
   final AmqhoraNode node;
@@ -211,6 +212,9 @@ final class NodeDetails {
 
   /// Files: every version, oldest first.
   final List<AmqhoraVersion> versions;
+
+  /// The node's properties by key, e.g. `title` and `purpose`.
+  final Map<String, String> properties;
 }
 
 /// The details of the selected node, or `null` when none is selected.
@@ -223,9 +227,10 @@ final selectedNodeDetailsProvider = Provider<NodeDetails?>((ref) {
   return NodeDetails(
     node: node,
     path: c.pathOf(id),
-    inTrash: c.isInTrash(id),
+    inTrash: c.trash.contains(id),
     childCount: node.isFile ? 0 : c.children(id, includeDeleted: true).length,
     versions: node.isFile ? c.versions(id) : const [],
+    properties: c.nodeProperties.all(id),
   );
 });
 
@@ -306,7 +311,7 @@ final containerSummaryProvider = Provider<ContainerSummary?>((ref) {
   visit(NodeId.root);
   return ContainerSummary(
     info: c.info,
-    properties: c.properties,
+    properties: c.properties.all,
     folders: folders,
     files: files,
     versions: versions,

@@ -5,9 +5,9 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 
-// A clean copy to share (README 2.13, rule R11).
+// A clean copy to share (SPECIFICATION 2.13, rule R11).
 
-/** [Container.exportCleanCopy]. */
+/** [Maintenance.cleanCopy]. */
 internal fun Container.writeCleanCopy(path: Path, options: CleanCopyOptions) {
     locked { s ->
         // the name is ours from now on
@@ -57,5 +57,22 @@ private fun Session.clean(history: Boolean) {
     conn.exec("DELETE FROM signatures WHERE scope = 'container'")
     conn.exec("DELETE FROM tombstones")
     conn.exec("DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)")
+    dropDerivedTables()
     execute("UPDATE meta SET value = ? WHERE key = 'container_id'", ids.nextId().toString())
+}
+
+/**
+ * Drops every `cache_` table, the search index included: derived data may hold text of what a clean copy leaves out
+ * (rule R11). Virtual tables go first, with their shadow tables.
+ */
+private fun Session.dropDerivedTables() {
+    while (true) {
+        val name =
+            row(
+                listOf("name"),
+                "FROM sqlite_schema WHERE type = 'table' AND name LIKE 'cache\\_%' ESCAPE '\\' " +
+                    "ORDER BY sql NOT LIKE 'CREATE VIRTUAL%', name LIMIT 1",
+            ) { it.text(0) } ?: return
+        conn.exec("DROP TABLE \"${name.replace("\"", "\"\"")}\"")
+    }
 }

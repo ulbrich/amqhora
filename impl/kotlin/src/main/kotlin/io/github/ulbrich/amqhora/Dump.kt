@@ -11,6 +11,8 @@ import java.security.MessageDigest
  * @property blobs Sorted by hash.
  * @property tombstones Sorted by ID.
  * @property properties Sorted by key (bytes).
+ * @property nodeProperties Sorted by node, then key (bytes).
+ * @property extensionTables Sorted by name (bytes).
  * @property previews Sorted by node and size.
  * @property signatures Sorted by ID.
  * @property keys Sorted by ID.
@@ -22,6 +24,8 @@ public data class Dump(
     val blobs: List<DumpBlob>,
     val tombstones: List<DumpTombstone>,
     val properties: List<DumpProperty>,
+    val nodeProperties: List<DumpNodeProperty>,
+    val extensionTables: List<DumpExtension>,
     val previews: List<DumpPreview>,
     val signatures: List<DumpSignature>,
     val keys: List<DumpKey>,
@@ -36,6 +40,8 @@ public data class Dump(
                 field("blobs") { array(blobs) { it.write(this) } }
                 field("tombstones") { array(tombstones) { it.write(this) } }
                 field("properties") { array(properties) { it.write(this) } }
+                field("node_properties") { array(nodeProperties) { it.write(this) } }
+                field("extension_tables") { array(extensionTables) { it.write(this) } }
                 field("previews") { array(previews) { it.write(this) } }
                 field("signatures") { array(signatures) { it.write(this) } }
                 field("keys") { array(keys) { it.write(this) } }
@@ -134,6 +140,29 @@ public data class DumpTombstone(val id: String, val kind: String, val node: Stri
             field("kind", kind)
             field("node", node)
             field("version", version)
+        }
+    }
+}
+
+/** One row of `node_properties`; [value] is `null` for a value that is not text. */
+public data class DumpNodeProperty(val node: String, val key: String, val value: String?) {
+    internal fun write(w: JsonWriter) {
+        w.obj {
+            field("node", node)
+            field("key", key)
+            field("value", value)
+        }
+    }
+}
+
+/** One row of `extension_tables`. */
+public data class DumpExtension(val name: String, val purpose: String, val owner: String?, val changedAt: Long) {
+    internal fun write(w: JsonWriter) {
+        w.obj {
+            field("name", name)
+            field("purpose", purpose)
+            field("owner", owner)
+            field("changed_at", changedAt)
         }
     }
 }
@@ -278,6 +307,8 @@ internal fun Session.dump(): Dump {
         blobs = dumpBlobs(),
         tombstones = dumpTombstones(),
         properties = dumpProperties(),
+        nodeProperties = dumpNodeProperties(),
+        extensionTables = dumpExtensionTables(),
         previews = dumpPreviews(),
         signatures = dumpSignatures(),
         keys = dumpKeys(),
@@ -314,6 +345,27 @@ private fun Session.dumpProperties(): List<DumpProperty> {
     val cols = listOf("key", "value")
     return rows(cols, "FROM container_properties ORDER BY key") {
         DumpProperty(it.text(0), it.text(1))
+    }
+}
+
+/** Text as the dump shows it: bytes that are not UTF-8 as U+FFFD (R10). */
+private fun lossy(bytes: ByteArray): String = Charsets.UTF_8.newDecoder()
+    .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+    .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+    .decode(java.nio.ByteBuffer.wrap(bytes))
+    .toString()
+
+private fun Session.dumpNodeProperties(): List<DumpNodeProperty> {
+    val cols = listOf("node_id", "CAST(key AS BLOB)", "CASE typeof(value) WHEN 'text' THEN CAST(value AS BLOB) END")
+    return rows(cols, "FROM node_properties ORDER BY node_id, CAST(key AS BLOB)") { r ->
+        DumpNodeProperty(toHex(r.blob(0)), lossy(r.blob(1)), r.blobOrNull(2)?.let(::lossy))
+    }
+}
+
+private fun Session.dumpExtensionTables(): List<DumpExtension> {
+    val cols = listOf("CAST(name AS BLOB)", "CAST(purpose AS BLOB)", "CAST(owner AS BLOB)", "changed_at")
+    return rows(cols, "FROM extension_tables ORDER BY CAST(name AS BLOB)") { r ->
+        DumpExtension(lossy(r.blob(0)), lossy(r.blob(1)), r.blobOrNull(2)?.let(::lossy), r.long(3))
     }
 }
 

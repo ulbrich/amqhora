@@ -1,8 +1,8 @@
-//! Errors: the codes of the format (README 3.2) and everything else.
+//! Errors: the codes of the format (SPECIFICATION 3.2) and everything else.
 
 use std::fmt;
 
-/// Why an operation failed, as the format defines it (README 3.2). The
+/// Why an operation failed, as the format defines it (SPECIFICATION 3.2). The
 /// strings of [`Code::as_str`] are the same in every implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -13,7 +13,7 @@ pub enum Code {
     IdTaken,
     /// The ID belonged to something purged; it can never be used again.
     HardDeleted,
-    /// The name breaks the rules of README 2.2.
+    /// The name breaks the rules of SPECIFICATION 2.2.
     InvalidName,
     /// The parent, move target or copy target is a file.
     NotAFolder,
@@ -67,9 +67,10 @@ pub enum Code {
     Corrupt,
     /// Needs a newer version of this library.
     UnsupportedVersion,
-    /// The token a CMS timestamper returned is not one verifying would
-    /// accept, or its TSA has no valid path to the TSA anchors.
-    InvalidTimestamp,
+    /// Not a name for an extension table: `x_` or `cache_`, then `[a-z0-9_]`, at most 255 bytes.
+    InvalidTable,
+    /// A search query that is empty, too long or refused by FTS5, or a limit outside 1–1,000.
+    InvalidQuery,
 }
 
 impl Code {
@@ -106,7 +107,8 @@ impl Code {
             Code::Signed => "SIGNED",
             Code::Corrupt => "CORRUPT",
             Code::UnsupportedVersion => "UNSUPPORTED_VERSION",
-            Code::InvalidTimestamp => "INVALID_TIMESTAMP",
+            Code::InvalidTable => "INVALID_TABLE",
+            Code::InvalidQuery => "INVALID_QUERY",
         }
     }
 }
@@ -120,7 +122,7 @@ impl fmt::Display for Code {
 /// A failed operation. The container is unchanged.
 ///
 /// [`Error::Format`] is a broken rule of the format, with one of the codes of
-/// README 3.2; [`Error::code`] returns it. Everything else comes from SQLite,
+/// SPECIFICATION 3.2; [`Error::code`] returns it. Everything else comes from SQLite,
 /// the file system or a wrong argument.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -159,12 +161,8 @@ pub enum Error {
     /// write: 65,535 entries or more, an entry of 4 GiB or more, or a file
     /// that grows beyond 4 GiB.
     TooLargeForZip(String),
-    /// A CMS signer or timestamper failed: its own error, as it returned it.
-    Signer(crate::cms::ExternalError),
-    /// A signature was refused or discarded: a CMS signer that does not fit
-    /// the profile, a signature that does not verify with the signer's
-    /// certificate, a SignedData over 64 KiB, or a container that changed
-    /// while the signer ran (sign again).
+    /// A signature was discarded: the container changed while the signer
+    /// ran, so that what it signed is out of date (sign again).
     Signing(String),
 }
 
@@ -206,8 +204,7 @@ impl fmt::Display for Error {
             Error::TooLargeForZip(m) => {
                 write!(f, "amqhora: the export is too large for a ZIP file without ZIP64: {m}")
             }
-            Error::Signer(e) => write!(f, "amqhora: the signer failed: {e}"),
-            Error::Signing(m) => write!(f, "amqhora: signing refused: {m}"),
+            Error::Signing(m) => write!(f, "amqhora: signature discarded: {m}"),
         }
     }
 }
@@ -217,7 +214,6 @@ impl std::error::Error for Error {
         match self {
             Error::Sqlite(e) => Some(e),
             Error::Io(e) => Some(e),
-            Error::Signer(e) => Some(e.as_ref()),
             _ => None,
         }
     }
@@ -261,7 +257,6 @@ impl Error {
             Error::DamagedArchive(m) => Error::DamagedArchive(m.clone()),
             Error::UnportableName(m) => Error::UnportableName(m.clone()),
             Error::TooLargeForZip(m) => Error::TooLargeForZip(m.clone()),
-            Error::Signer(e) => Error::Signer(e.to_string().into()),
             Error::Signing(m) => Error::Signing(m.clone()),
         }
     }

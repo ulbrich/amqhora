@@ -13,12 +13,12 @@ func TestRekeyRejectsASealedNameThatIsNotUTF8(t *testing.T) {
 	ctx := context.Background()
 	c := get[*Container](t)(Create(ctx, Memory, WithArgon2(8, 1)))
 	defer c.Close()
-	get[ID](t)(c.AddPassword(ctx, "pw", ""))
+	get[ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f", SealedName()))
 	bad := get[[]byte](t)(c.seal(sealContext("nodes.name", f[:]), []byte("\xff\xfename")))
 	_, err := c.conn.ExecContext(ctx, "UPDATE nodes SET name = ? WHERE id = ?", bad, f[:])
 	ok(t, err)
-	if _, err := c.RekeyWithPassword(ctx, "pw2", ""); !errors.Is(err, ErrCorrupt) {
+	if _, err := c.Encryption().RekeyWithPassword(ctx, "pw2", ""); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("rekey: %v", err)
 	}
 	var stored []byte
@@ -26,6 +26,6 @@ func TestRekeyRejectsASealedNameThatIsNotUTF8(t *testing.T) {
 	if !bytes.Equal(stored, bad) {
 		t.Fatal("the failed rekey changed the name")
 	}
-	c.Lock()
-	ok(t, c.Unlock(ctx, "pw"))
+	c.Encryption().Lock()
+	ok(t, c.Encryption().Unlock(ctx, "pw"))
 }

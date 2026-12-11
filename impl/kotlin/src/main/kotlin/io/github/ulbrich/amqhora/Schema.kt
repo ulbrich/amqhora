@@ -45,7 +45,7 @@ private fun canonicalPair(): Pair<Map<String, SchemaObject>, Map<String, String>
 
 /**
  * The indexes of the canonical schema that only make queries faster. A file written before they were added lacks
- * them; it is accepted (R12), [Container.check] reports them and [Container.repair] creates them.
+ * them; it is accepted (R12), [Maintenance.check] reports them and [Maintenance.repair] creates them.
  */
 internal val OPTIMISATION_INDEXES: List<String> = listOf("nodes_parent", "nodes_head", "tombstones_version")
 
@@ -108,8 +108,9 @@ internal fun normalizeSql(s: String): String {
 
 /**
  * Rules R9 and R12: every object of the canonical schema is there and unchanged (comments and white space aside), but
- * for the [OPTIMISATION_INDEXES], which may be missing, and every other object is an extension table `x_…` or an index
- * on one.
+ * for the [OPTIMISATION_INDEXES], which may be missing, and every other object is an extension table `x_…` or a
+ * derived table `cache_…` (with the shadow tables of an FTS5 table such as `cache_search`, which share its prefix), or
+ * an index on one.
  */
 internal fun Session.checkSchema() {
     val canonical = canonical()
@@ -133,8 +134,8 @@ internal fun Session.checkSchema() {
             sql == null && type == "index" && knownTable -> {}
             // SQLite's own table for AUTOINCREMENT or ANALYZE
             sql != null && type == "table" && internal != null && internal == normalizeSql(sql) -> {}
-            // an extension table, or an index on one
-            (type == "table" || type == "index") && table.startsWith("x_") -> {}
+            // an extension or derived table, or an index on one
+            (type == "table" || type == "index") && isExtensionTable(table) -> {}
             else -> throw fail(Code.NOT_A_CONTAINER, "unknown $type in the schema")
         }
     }
@@ -144,3 +145,6 @@ internal fun Session.checkSchema() {
         if (found[name] != want) throw fail(Code.NOT_A_CONTAINER, "schema object $name is missing or changed")
     }
 }
+
+/** Whether a table may be added to a container (rule R12): its name starts with `x_` (app data) or `cache_` (derived data). */
+internal fun isExtensionTable(name: String): Boolean = name.startsWith("x_") || name.startsWith("cache_")

@@ -1,14 +1,14 @@
 /-
 Generates `conformance/exchange.json`: import of ZIP files and SQLite
-Archives, export to ZIP, SQLite Archive and a folder (README 2.13).
+Archives, export to ZIP, SQLite Archive and a folder (SPECIFICATION 2.13).
 
 Exchange is outside the model's operations, but an import is a sequence of
 them: per entry in archive order, `create_folder` for every folder of its
 path that does not exist yet, then `create_file` and `write` with the
 entry's content. The generator builds each archive byte by byte, decides
-from README 2.13 where it is damaged, and runs the model's operations for
+from SPECIFICATION 2.13 where it is damaged, and runs the model's operations for
 the rest; the expected state is the model's. Export cases list what the
-archive must hold, as README 2.13 says (names, sizes, CRC-32, times), and
+archive must hold, as SPECIFICATION 2.13 says (names, sizes, CRC-32, times), and
 import the archive again.
 
 `Vectors.lean` calls `generate` with its canonical dump and step encoding.
@@ -223,7 +223,7 @@ def lift (r : Except Error State) : Except String State :=
   | .ok s => .ok s
   | .error e => .error e.code
 
-/-- Import `items` into `into` as README 2.13 says, taking IDs from `ids`;
+/-- Import `items` into `into` as SPECIFICATION 2.13 says, taking IDs from `ids`;
 `directory`: the archive's directory is damaged, `whole`: what it declares
 as a whole is. The new state and the number of files, or the code. -/
 def runImport (s0 : State) (into now : Nat) (ids : List Id) (items : List Item) (directory whole : Bool)
@@ -269,7 +269,7 @@ structure Exported where
   /-- The file's current content; `none` for a folder or a file without content. -/
   content : Option String
   /-- The current version's time; for a folder or a file without content, the
-  node's `updatedAt` (README 2.13). -/
+  node's `updatedAt` (SPECIFICATION 2.13). -/
   time : Time
   /-- Whether its name or content is sealed, so that it needs the key. -/
   sealed : Bool := false
@@ -338,7 +338,7 @@ def sqlarEntryJson (e : Exported) : Json :=
     ("size", if e.folder then Json.null else toJson (utf8 (e.content.getD "")).length),
     ("mtime", toJson (e.time / 1000))]
 
-/-- What importing an export gives: a folder's in the order README 2.13 gives
+/-- What importing an export gives: a folder's in the order SPECIFICATION 2.13 gives
 for folders, an SQLite Archive's by name. -/
 def importedItems (fmt : String) (es : List Exported) : List Item :=
   let items := es.map fun e => { path := e.path, dir := e.folder, content := e.content.getD "" : Item }
@@ -399,7 +399,7 @@ structure FsEntry where
 /-- The parent path of a path (`""` at the top). -/
 def parentPath (path : String) : String := "/".intercalate (path.splitOn "/").dropLast
 
-/-- The entries a folder import reads, in its order (README 2.13): each
+/-- The entries a folder import reads, in its order (SPECIFICATION 2.13): each
 folder before what is inside it, a folder's entries by the bytes of their
 names; links are skipped. -/
 def fsItems (es : List FsEntry) : Nat → String → List Item

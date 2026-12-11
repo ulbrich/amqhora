@@ -5,14 +5,15 @@ use std::fmt;
 
 use rusqlite::types::ValueRef;
 
-use crate::container::{Container, Inner};
+use crate::container::Inner;
 use crate::content::open_chunk;
 use crate::encryption::{Hasher, SEALED_OVERHEAD};
 use crate::error::Result;
+use crate::groups::Maintenance;
 use crate::id::{ContentHash, Id, to_hex};
 use crate::rows::{RowExt, SqlValue};
 
-/// What [`Container::check`] finds wrong with a container file. The names of
+/// What [`Maintenance::check`] finds wrong with a container file. The names of
 /// [`ProblemKind::as_str`] are the same in every implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -24,19 +25,23 @@ pub enum ProblemKind {
     /// A node that cannot be reached from the root; its parents form a cycle
     /// or lead nowhere.
     UnreachableNode,
-    /// Content that no version uses; [`Container::gc_blobs`] or
-    /// [`Container::repair`] removes it.
+    /// Content that no version uses; [`Maintenance::collect_garbage`] or
+    /// [`Maintenance::repair`] removes it.
     OrphanedBlob,
     /// Chunks missing, of the wrong size, or not matching the content's hash.
     DamagedContent,
     /// An index that only makes queries faster is missing, as in a file
-    /// written before it was added; [`Container::repair`] creates it.
+    /// written before it was added; [`Maintenance::repair`] creates it.
     MissingIndex,
+    /// The register of extension tables names a table the file does not
+    /// have, as when an app registers it before a migration makes it;
+    /// [`Maintenance::repair`] leaves it alone.
+    MissingExtensionTable,
 }
 
 impl ProblemKind {
     /// `integrity`, `foreign_key`, `unreachable_node`, `orphaned_blob`,
-    /// `damaged_content` or `missing_index`.
+    /// `damaged_content`, `missing_index` or `missing_extension_table`.
     pub fn as_str(self) -> &'static str {
         match self {
             ProblemKind::Integrity => "integrity",
@@ -45,6 +50,7 @@ impl ProblemKind {
             ProblemKind::OrphanedBlob => "orphaned_blob",
             ProblemKind::DamagedContent => "damaged_content",
             ProblemKind::MissingIndex => "missing_index",
+            ProblemKind::MissingExtensionTable => "missing_extension_table",
         }
     }
 }
@@ -55,7 +61,7 @@ impl fmt::Display for ProblemKind {
     }
 }
 
-/// One problem [`Container::check`] found.
+/// One problem [`Maintenance::check`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problem {
     /// What kind of problem.
@@ -70,7 +76,7 @@ impl fmt::Display for Problem {
     }
 }
 
-/// What [`Container::check`] and [`Container::repair`] look at.
+/// What [`Maintenance::check`] and [`Maintenance::repair`] look at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CheckOptions {
     content: bool,
@@ -90,7 +96,7 @@ impl CheckOptions {
     }
 }
 
-impl Container {
+impl Maintenance<'_> {
     /// Looks for damage of the file's physical state, which the operations
     /// always keep valid but a crash of the storage, a bug elsewhere or a hand
     /// edit can break. It returns what it finds; empty means healthy. With
@@ -98,16 +104,16 @@ impl Container {
     /// checked, which reads the whole file. Sealed content is checked only
     /// while the container is unlocked; locked, only its chunk sizes are.
     pub fn check(&self, options: CheckOptions) -> Result<Vec<Problem>> {
-        self.view(|i| i.problems(options.content))
+        self.c.view(|i| i.problems(options.content))
     }
 
     /// Fixes what can be fixed without losing anything a user made: it
     /// creates missing optimisation indexes, rebuilds the indexes and removes content no version uses and rows that
     /// belong to nothing (chunks, properties, previews and signatures whose
-    /// owner is gone). It returns what [`Container::check`] still finds
+    /// owner is gone). It returns what [`Maintenance::check`] still finds
     /// afterwards: damaged content and broken nodes or versions need a backup.
     pub fn repair(&self, options: CheckOptions) -> Result<Vec<Problem>> {
-        self.change(|i, _| {
+        self.c.change(|i, _| {
             for name in i.missing_indexes()? {
                 i.create_index(name)?;
             }
@@ -129,7 +135,7 @@ impl Container {
     /// overwritten as it is deleted (`secure_delete`), so this is about size,
     /// not privacy. It changes nothing a reader sees.
     pub fn compact(&self) -> Result<u64> {
-        let inner = self.guard();
+        let inner = self.c.guard();
         let pragma =
             |name: &str| -> Result<i64> { Ok(inner.conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?) };
         let page_size = pragma("page_size")?;
@@ -156,8 +162,10 @@ impl Inner {
     fn problems(&self, content: bool) -> Result<Vec<Problem>> {
         let mut problems = Vec::new();
         let mut add = |kind, detail: String| problems.push(Problem { kind, detail });
-        {
-            let mut stmt = self.conn.prepare("PRAGMA integrity_check")?;
+        // table by table with a virtual table in the file: never FTS5's own
+        // checks on an index the library did not build
+        for q in self.integrity_pragmas("integrity_check")? {
+            let mut stmt = self.conn.prepare(&q)?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 let line = lossy(r.get_ref(0)?);
@@ -201,6 +209,16 @@ impl Inner {
         }
         for name in self.missing_indexes()? {
             add(ProblemKind::MissingIndex, format!("index {name}"));
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT name FROM extension_tables WHERE name NOT IN \
+                 (SELECT name FROM sqlite_schema WHERE type = 'table') ORDER BY name",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                add(ProblemKind::MissingExtensionTable, format!("table {}", lossy(r.get_ref(0)?)));
+            }
         }
         if !content {
             return Ok(problems);

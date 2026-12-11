@@ -118,20 +118,20 @@ func TestPasswordIsDerivedBeforeTheWriteLock(t *testing.T) {
 		}
 	}
 
-	step("first AddPassword", true, 0, 0, 1, func() error { _, err := c.AddPassword(ctx, "one", ""); return err })
-	step("second AddPassword", false, 0, 0, 1, func() error { _, err := c.AddPassword(ctx, "two", ""); return err })
+	step("first AddPassword", true, 0, 0, 1, func() error { _, err := c.Encryption().AddPassword(ctx, "one", ""); return err })
+	step("second AddPassword", false, 0, 0, 1, func() error { _, err := c.Encryption().AddPassword(ctx, "two", ""); return err })
 
 	// sealed: a name, content of one chunk, a comment, an author, a preview
 	file := must[ID](t)(c.CreateFile(ctx, RootID, "f"))
 	must[ID](t)(c.Write(ctx, file, []byte("content"), "text/plain", WithComment("c"), WithAuthor("b")))
 	png := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"), make([]byte, 40)...)
-	if err := c.SetPreview(ctx, file, png, 64); err != nil {
+	if err := c.Previews().Set(ctx, file, png, 64); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Seal(ctx, file); err != nil {
+	if err := c.Encryption().Seal(ctx, file); err != nil {
 		t.Fatal(err)
 	}
-	step("Rekey", true, 5, 0, 1, func() error { _, err := c.RekeyWithPassword(ctx, "three", ""); return err })
+	step("Rekey", true, 5, 0, 1, func() error { _, err := c.Encryption().RekeyWithPassword(ctx, "three", ""); return err })
 
 	// a byte drawn between the derivation and the lock moves the salt
 	during = func() {
@@ -139,11 +139,11 @@ func TestPasswordIsDerivedBeforeTheWriteLock(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	step("Rekey after a change", true, 5, 1, 2, func() error { _, err := c.RekeyWithPassword(ctx, "four", ""); return err })
+	step("Rekey after a change", true, 5, 1, 2, func() error { _, err := c.Encryption().RekeyWithPassword(ctx, "four", ""); return err })
 
 	beforeDerive = nil
-	c.Lock()
-	if err := c.Unlock(ctx, "four"); err != nil {
+	c.Encryption().Lock()
+	if err := c.Encryption().Unlock(ctx, "four"); err != nil {
 		t.Fatal(err)
 	}
 	if got := must[[]byte](t)(c.Read(ctx, file)); string(got) != "content" {

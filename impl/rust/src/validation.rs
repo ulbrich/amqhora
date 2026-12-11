@@ -19,7 +19,7 @@ pub(crate) const MAX_VERSION_BYTES: usize = 255;
 /// The deepest a node may be: the root has depth 0, a node in the root 1.
 pub(crate) const MAX_DEPTH: i64 = 255;
 
-/// Whether a name is allowed (README 2.2): 1 to 255 bytes of UTF-8, not `.`
+/// Whether a name is allowed (SPECIFICATION 2.2): 1 to 255 bytes of UTF-8, not `.`
 /// or `..`, no `/`, no C0 control characters or DEL. Names are stored and
 /// compared exactly as given; pass them in Unicode NFC.
 pub fn valid_name(name: &str) -> bool {

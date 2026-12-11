@@ -29,7 +29,7 @@ impl Container {
     /// is not supported, an SQLite Archive that is no database, has no
     /// `sqlar` table or a value of the wrong type in it. Folders that exist
     /// already are reused; a file whose name is taken fails with
-    /// `NAME_TAKEN`, a name that breaks the rules (README 2.2), also one
+    /// `NAME_TAKEN`, a name that breaks the rules (SPECIFICATION 2.2), also one
     /// that is not UTF-8, with `INVALID_NAME` at its entry. Every file gets
     /// one version with its content. Symbolic links are skipped. It returns
     /// the number of files.
@@ -700,7 +700,7 @@ mod tests {
     fn imported_content_that_changes_fails() {
         let c = Container::create_in_memory(CreateOptions::new().chunk_size(4)).unwrap();
         let f = c.create_file(Id::ROOT, "f").unwrap();
-        let before = c.dump().unwrap();
+        let before = c.maintenance().dump().unwrap();
         let opened = Cell::new(0);
         let open = || -> Result<Box<dyn Read>> {
             opened.set(opened.get() + 1);
@@ -709,7 +709,7 @@ mod tests {
         };
         let err = c.change(|i, _| i.write_item(f, 10, &open, "text/plain", false)).unwrap_err();
         assert!(matches!(err, Error::DamagedArchive(_)), "{err}");
-        assert_eq!(c.dump().unwrap(), before, "the failed import left changes");
+        assert_eq!(c.maintenance().dump().unwrap(), before, "the failed import left changes");
     }
 
     // A file swapped for a link, or for another file, after the folder was

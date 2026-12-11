@@ -1,15 +1,16 @@
 //! Reading and changing the tree. The checks, and their order, follow
-//! `spec/Amqhora/Tree.lean` (README 3.3).
+//! `spec/Amqhora/Tree.lean` (SPECIFICATION 3.3).
 
 use rusqlite::{ToSql, params};
 
 use crate::container::{Container, Inner};
 use crate::encryption::seal_context;
 use crate::error::{Code, Result, fail};
+use crate::groups::Trash;
 use crate::id::Id;
 use crate::node::{Kind, Node};
 use crate::options::NodeOptions;
-use crate::rows::{COUNT_CHANGE, NODE_SELECT, SqlValue};
+use crate::rows::{COUNT_CHANGE, NODE_SELECT, RowExt, SqlValue};
 use crate::validation::{MAX_DEPTH, check_name};
 
 impl Container {
@@ -37,15 +38,6 @@ impl Container {
     /// [`Container::children`] including soft-deleted nodes.
     pub fn all_children(&self, parent: Id) -> Result<Vec<Node>> {
         self.view(|i| i.sorted_children(parent, ""))
-    }
-
-    /// Whether a node is soft-deleted itself or inside a soft-deleted folder;
-    /// `NOT_FOUND` for an unknown ID.
-    pub fn is_in_trash(&self, id: Id) -> Result<bool> {
-        self.view(|i| {
-            i.existing(id)?;
-            i.in_trash(id)
-        })
     }
 
     /// The node at a `/`-separated path from the root, e.g.
@@ -79,6 +71,20 @@ impl Container {
                 current = next;
             }
             Ok(current)
+        })
+    }
+
+    /// The node's role: what it means to the app, such as `main-document`
+    /// (the column `nodes.role`, which the format copies but does not
+    /// interpret); `None` if it has none. `NOT_FOUND` for an unknown ID,
+    /// `CORRUPT` for a role that is not text.
+    pub fn role(&self, id: Id) -> Result<Option<String>> {
+        self.view(|i| {
+            i.existing(id)?;
+            let mut stmt = i.conn.prepare_cached("SELECT role FROM nodes WHERE id = ?")?;
+            let mut rows = stmt.query([id])?;
+            let row = rows.next()?.ok_or_else(|| fail(Code::NotFound, format!("no node {id}")))?;
+            row.col(0)
         })
     }
 
@@ -191,33 +197,55 @@ impl Container {
         })
     }
 
-    /// Moves a node to the trash; everything inside it goes with it.
-    /// `IN_TRASH` only if the node itself is soft-deleted already.
-    pub fn soft_delete(&self, id: Id) -> Result<()> {
+    /// Moves a node into the folder `into` under a new name, in one step.
+    /// Into the node's own folder it is [`Container::rename`]; under the
+    /// same plain name, [`Container::move_node`]. A sealed node needs the key
+    /// even to keep its name. `into` must not be in the trash unless it is
+    /// the node's own folder.
+    pub fn move_as(&self, id: Id, into: Id, name: &str) -> Result<()> {
         self.change(|i, now| {
             let n = i.existing(id)?;
-            if n.is_root() {
-                return Err(fail(Code::IsRoot, "the root cannot be deleted"));
+            let Some(parent) = n.parent.filter(|_| !n.is_root()) else {
+                return Err(fail(Code::IsRoot, "the root cannot be moved"));
+            };
+            i.folder(into)?;
+            check_name(name)?;
+            if i.is_ancestor_or_self(id, into)? {
+                return Err(fail(Code::Cycle, "a folder cannot move into itself"));
             }
-            if n.is_deleted() {
-                return Err(fail(Code::InTrash, "already in the trash"));
+            let stays = parent == into;
+            if !stays && i.in_trash(into)? {
+                return Err(fail(Code::InTrash, "the target folder is in the trash"));
             }
-            if i.subtree_has_non_deletable(id)? {
-                return Err(fail(Code::NotDeletable, "the node or something inside it is not deletable"));
+            // a sealed name is sealed again
+            if n.name_sealed || !n.is_deleted() {
+                i.key_for_name(n.name_sealed, into, n.name_sealed, id)?;
             }
-            i.modify(id, "deleted_at = ?, changed_at = ?", &[&now, &now])
+            if !n.is_deleted() && i.name_taken(into, Some(name), i.name_mac(name).as_deref(), id)? {
+                return Err(fail(Code::NameTaken, format!("the name exists in {into}")));
+            }
+            if i.depth(into)? + 1 + i.height(id)? > MAX_DEPTH {
+                return Err(fail(
+                    Code::NestedTooDeep,
+                    format!("the moved nodes would be more than {MAX_DEPTH} levels deep"),
+                ));
+            }
+            let same_name = n.name.as_deref() == Some(name);
+            if stays && same_name {
+                return Ok(());
+            }
+            // the same name keeps its stored form: a sealed one is not sealed anew
+            if same_name {
+                return i.modify(id, "parent_id = ?, changed_at = ?", &[&into, &now]);
+            }
+            let (value, mac) = i.stored_name(id, name, n.name_sealed)?;
+            // the trigger nodes_parent_update runs whenever parent_id is set,
+            // also to the same folder, and refuses one in the trash
+            if stays {
+                return i.modify(id, "name = ?, name_mac = ?, changed_at = ?", &[&value, &mac, &now]);
+            }
+            i.modify(id, "parent_id = ?, name = ?, name_mac = ?, changed_at = ?", &[&into, &value, &mac, &now])
         })
-    }
-
-    /// Undoes a soft delete under the node's old name. `NOT_IN_TRASH` unless
-    /// the node itself is soft-deleted.
-    pub fn restore(&self, id: Id) -> Result<()> {
-        self.restore_impl(id, None)
-    }
-
-    /// [`Container::restore`] under a new name.
-    pub fn restore_as(&self, id: Id, name: &str) -> Result<()> {
-        self.restore_impl(id, Some(name))
     }
 
     fn restore_impl(&self, id: Id, new_name: Option<&str>) -> Result<()> {
@@ -252,22 +280,6 @@ impl Container {
         })
     }
 
-    /// Deletes a node, everything inside it and all their versions for good.
-    /// Their IDs are kept as tombstones and can never be used again.
-    pub fn purge(&self, id: Id) -> Result<()> {
-        self.change(|i, _| {
-            let n = i.existing(id)?;
-            if n.is_root() {
-                return Err(fail(Code::IsRoot, "the root cannot be deleted"));
-            }
-            if i.subtree_has_non_deletable(id)? {
-                return Err(fail(Code::NotDeletable, "the node or something inside it is not deletable"));
-            }
-            i.conn.prepare_cached("DELETE FROM nodes WHERE id = ?")?.execute([id])?;
-            Ok(())
-        })
-    }
-
     /// Protects a node against deletion, also through a folder above it, or
     /// lifts the protection.
     pub fn set_deletable(&self, id: Id, deletable: bool) -> Result<()> {
@@ -298,6 +310,62 @@ impl Container {
                 return Ok(());
             }
             i.modify(id, "is_writable = ?, changed_at = ?", &[&writable, &now])
+        })
+    }
+}
+
+impl Trash<'_> {
+    /// Moves a node to the trash; everything inside it goes with it.
+    /// `IN_TRASH` only if the node itself is soft-deleted already.
+    pub fn delete(&self, id: Id) -> Result<()> {
+        self.c.change(|i, now| {
+            let n = i.existing(id)?;
+            if n.is_root() {
+                return Err(fail(Code::IsRoot, "the root cannot be deleted"));
+            }
+            if n.is_deleted() {
+                return Err(fail(Code::InTrash, "already in the trash"));
+            }
+            if i.subtree_has_non_deletable(id)? {
+                return Err(fail(Code::NotDeletable, "the node or something inside it is not deletable"));
+            }
+            i.modify(id, "deleted_at = ?, changed_at = ?", &[&now, &now])
+        })
+    }
+
+    /// Undoes a soft delete under the node's old name. `NOT_IN_TRASH` unless
+    /// the node itself is soft-deleted.
+    pub fn restore(&self, id: Id) -> Result<()> {
+        self.c.restore_impl(id, None)
+    }
+
+    /// [`Trash::restore`] under a new name.
+    pub fn restore_as(&self, id: Id, name: &str) -> Result<()> {
+        self.c.restore_impl(id, Some(name))
+    }
+
+    /// Deletes a node, everything inside it and all their versions for good.
+    /// Their IDs are kept as tombstones and can never be used again.
+    pub fn purge(&self, id: Id) -> Result<()> {
+        self.c.change(|i, _| {
+            let n = i.existing(id)?;
+            if n.is_root() {
+                return Err(fail(Code::IsRoot, "the root cannot be deleted"));
+            }
+            if i.subtree_has_non_deletable(id)? {
+                return Err(fail(Code::NotDeletable, "the node or something inside it is not deletable"));
+            }
+            i.conn.prepare_cached("DELETE FROM nodes WHERE id = ?")?.execute([id])?;
+            Ok(())
+        })
+    }
+
+    /// Whether a node is soft-deleted itself or inside a soft-deleted folder;
+    /// `NOT_FOUND` for an unknown ID.
+    pub fn contains(&self, id: Id) -> Result<bool> {
+        self.c.view(|i| {
+            i.existing(id)?;
+            i.in_trash(id)
         })
     }
 }

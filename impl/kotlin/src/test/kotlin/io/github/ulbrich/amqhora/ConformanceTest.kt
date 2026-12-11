@@ -105,6 +105,21 @@ class ConformanceTest {
         }
     }
 
+    /** A `search` step: the hits must be exactly the expected nodes, as a set; rank and snippets are not compared. */
+    private fun search(c: Container, step: JsonObject) {
+        val hits = c.search.query(step.str("query"), step.getValue("limit").jsonPrimitive.int)
+        val got =
+            hits
+                .map { h -> Triple(h.node.hex(), h.version?.hex(), h.path) }
+                .sortedBy { it.first }
+        val want =
+            (step["hits"] as? JsonArray ?: JsonArray(emptyList())).map {
+                val h = it.jsonObject
+                Triple(h.str("id"), h.strOrNull("version_id"), h.str("path"))
+            }
+        if (got != want) throw WrongResult("hits $got, not $want")
+    }
+
     /** An `export` step: the export, the entries of the archive it wrote, and nothing left behind on failure. */
     private fun export(c: Container, s: Scripted, step: JsonObject) {
         val format = step.str("format")
@@ -220,13 +235,14 @@ class ConformanceTest {
             },
             "rename" to { c, _, step -> c.rename(step.id("id"), step.str("name")) },
             "move" to { c, _, step -> c.move(step.id("id"), step.id("parent")) },
-            "soft_delete" to { c, _, step -> c.softDelete(step.id("id")) },
-            "restore" to { c, _, step -> c.restore(step.id("id"), step.strOrNull("name")) },
-            "purge" to { c, _, step -> c.purge(step.id("id")) },
+            "move_as" to { c, _, step -> c.move(step.id("id"), step.id("parent"), step.str("name")) },
+            "soft_delete" to { c, _, step -> c.trash.delete(step.id("id")) },
+            "restore" to { c, _, step -> c.trash.restore(step.id("id"), step.strOrNull("name")) },
+            "purge" to { c, _, step -> c.trash.purge(step.id("id")) },
             "set_deletable" to { c, _, step -> c.setDeletable(step.id("id"), step.flag("value")) },
             "set_writable" to { c, _, step -> c.setWritable(step.id("id"), step.flag("value")) },
-            "set_property" to { c, _, step -> c.setProperty(step.str("key"), step.str("value")) },
-            "remove_property" to { c, _, step -> c.removeProperty(step.str("key")) },
+            "set_property" to { c, _, step -> c.properties.set(step.str("key"), step.str("value")) },
+            "remove_property" to { c, _, step -> c.properties.remove(step.str("key")) },
             "write" to { c, s, step ->
                 s.ids.push(step.id("new_version_id"))
                 val options = notes(step).copy(sealed = step.flag("sealed"))
@@ -257,47 +273,70 @@ class ConformanceTest {
             "create_file_with_content" to { c, s, step ->
                 s.ids.push(step.id("id"))
                 s.ids.push(step.id("new_version_id"))
-                c.createFileWithContent(
-                    step.id("parent"),
-                    step.str("name"),
-                    step.str("content").toByteArray(Charsets.UTF_8),
-                    step.str("media_type"),
-                    NodeOptions(sealedName = step.flag("sealed_name")),
-                    notes(step).copy(sealed = step.flag("sealed")),
-                )
+                val nodeOptions = NodeOptions(sealedName = step.flag("sealed_name"))
+                val versionOptions = notes(step).copy(sealed = step.flag("sealed"))
+                val pieces = step["pieces"]?.jsonArray
+                if (pieces == null) {
+                    c.createFileWithContent(
+                        step.id("parent"),
+                        step.str("name"),
+                        step.str("content").toByteArray(Charsets.UTF_8),
+                        step.str("media_type"),
+                        nodeOptions,
+                        versionOptions,
+                    )
+                } else {
+                    // one stream per piece: a read returns at most one piece
+                    val streams = pieces.map { it.jsonPrimitive.content.toByteArray(Charsets.UTF_8).inputStream() }
+                    val input = java.io.SequenceInputStream(java.util.Collections.enumeration(streams))
+                    c.createFileFrom(
+                        step.id("parent"),
+                        step.str("name"),
+                        input,
+                        step.str("media_type"),
+                        nodeOptions,
+                        versionOptions,
+                    )
+                }
             },
             "set_head" to { c, _, step -> c.setHead(step.id("id"), step.id("version_id")) },
             "revert" to { c, s, step ->
                 s.ids.push(step.id("new_version_id"))
                 c.revert(step.id("id"), step.id("version_id"), notes(step))
             },
-            "soft_delete_version" to { c, _, step -> c.softDeleteVersion(step.id("id"), step.id("version_id")) },
-            "restore_version" to { c, _, step -> c.restoreVersion(step.id("id"), step.id("version_id")) },
+            "soft_delete_version" to { c, _, step -> c.trash.deleteVersion(step.id("id"), step.id("version_id")) },
+            "restore_version" to { c, _, step -> c.trash.restoreVersion(step.id("id"), step.id("version_id")) },
             "set_keep_copies" to { c, _, step ->
                 c.setKeepCopies(step.id("id"), (step["value"] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.long)
             },
-            "empty_trash" to { c, _, _ -> c.emptyTrash() },
-            "gc_blobs" to { c, _, _ -> c.gcBlobs() },
+            "empty_trash" to { c, _, _ -> c.trash.empty() },
+            "gc_blobs" to { c, _, _ -> c.maintenance.collectGarbage() },
             "set_preview" to { c, _, step ->
-                c.setPreview(step.id("id"), unhex(step.str("image")), step.getValue("max_px").jsonPrimitive.int)
+                c.previews.set(step.id("id"), unhex(step.str("image")), step.getValue("max_px").jsonPrimitive.int)
             },
-            "use_as_container_preview" to { c, _, step -> c.useAsContainerPreview(step.id("id")) },
-            "remove_previews" to { c, _, step -> c.removePreviews(step.id("id")) },
+            "use_as_container_preview" to { c, _, step -> c.previews.useAsContainer(step.id("id")) },
+            "remove_previews" to { c, _, step -> c.previews.remove(step.id("id")) },
             "sign_version" to { c, s, step -> sign(c, s, step, step.id("id"), step.id("version_id")) },
             "sign_container" to { c, s, step -> sign(c, s, step, null, null) },
             "verify" to { c, _, step ->
-                val status = c.verifyWith(step.id("id"), verifyOptions(step)).status
+                val status = c.signatures.verify(step.id("id"))
                 if (status.text != step.str("result")) throw WrongResult("verify gives $status, want ${step["result"]}")
             },
             "add_password" to { c, s, step -> addSecret(c, s, step) },
             "add_key" to { c, s, step -> addSecret(c, s, step) },
             "unlock" to { c, _, step ->
                 val password = step.strOrNull("password")
-                if (password != null) c.unlock(password) else c.unlockWithKey(unhex(step.str("raw_key")))
+                if (password !=
+                    null
+                ) {
+                    c.encryption.unlock(password)
+                } else {
+                    c.encryption.unlockWithKey(unhex(step.str("raw_key")))
+                }
             },
-            "lock" to { c, _, _ -> c.lock() },
-            "remove_key" to { c, _, step -> c.removeKey(step.id("id")) },
-            "seal" to { c, _, step -> c.seal(step.id("id")) },
+            "lock" to { c, _, _ -> c.encryption.lock() },
+            "remove_key" to { c, _, step -> c.encryption.removeKey(step.id("id")) },
+            "seal" to { c, _, step -> c.encryption.seal(step.id("id")) },
             "copy" to { c, s, step ->
                 for (i in step.getValue("new_ids").jsonArray) s.ids.push(Id.parse(i.jsonPrimitive.content))
                 s.ids.rootWhenEmpty = true
@@ -306,15 +345,24 @@ class ConformanceTest {
             "import" to { c, s, step -> import(c, s, step) },
             "export" to { c, s, step -> export(c, s, step) },
             "sql" to { _, s, step -> sql(s, step) },
+            "set_node_property" to { c, _, step ->
+                c.nodeProperties.set(step.id("id"), step.str("key"), step.str("value"))
+            },
+            "remove_node_property" to { c, _, step -> c.nodeProperties.remove(step.id("id"), step.str("key")) },
+            "register_extension" to { c, _, step ->
+                c.extensions.register(step.str("name"), step.str("purpose"), step.strOrNull("owner"))
+            },
+            "remove_extension" to { c, _, step -> c.extensions.remove(step.str("name")) },
+            "search" to { c, _, step -> search(c, step) },
             "rekey" to { c, s, step ->
                 s.ids.push(step.id("id"))
                 queueDataKey(s, step)
                 val label = step.strOrNull("label") ?: ""
                 val password = step.strOrNull("password")
                 if (password != null) {
-                    c.rekeyWithPassword(password, label)
+                    c.encryption.rekeyWithPassword(password, label)
                 } else {
-                    c.rekeyWithKey(unhex(step.str("raw_key")), label)
+                    c.encryption.rekeyWithKey(unhex(step.str("raw_key")), label)
                 }
             },
         )
@@ -329,66 +377,16 @@ class ConformanceTest {
         return key
     }
 
-    /**
-     * A `sign_version` (of [version] in [file]) or `sign_container` step: Ed25519 with the step's key, or CMS. A CMS
-     * step with `build` signs through the library with an external signer that replays the fixture's signature value;
-     * one without stores the SignedData another program wrote.
-     */
+    /** A `sign_version` (of [version] in [file]) or `sign_container` step, with the step's Ed25519 key. */
     private fun sign(c: Container, s: Scripted, step: JsonObject, file: Id?, version: Id?) {
         s.ids.push(step.id("new_signature_id"))
         val signer = step.strOrNull("signer") ?: ""
-        if (step.strOrNull("scheme") != "cms") {
-            if (version !=
-                null
-            ) {
-                c.signVersion(file!!, version, testKey(step), signer)
-            } else {
-                c.signContainer(testKey(step), signer)
-            }
-            return
-        }
-        val build = step["build"] as? JsonObject
-        if (build == null) {
-            c.storeCms(file, version, unhex(step.str("signature")), signer)
-            return
-        }
-        val certs = build.getValue("certificates").jsonArray.map { certificate(it.jsonPrimitive.content) }
-        val alg = CmsAlgorithm.fromText(build.str("algorithm")) ?: error("unknown algorithm ${build["algorithm"]}")
-        val raw = unhex(build.str("raw_signature"))
-        val replay =
-            object : CmsSigner {
-                override fun certificates() = certs
-
-                override fun algorithm() = alg
-
-                override fun signCms(signedAttributes: ByteArray) = raw.copyOf()
-            }
-        var options = CmsSignOptions(signingTime = (build["signing_time"] as? JsonPrimitive)?.longOrNull)
-        val token = build.strOrNull("timestamp_token")
-        if (token != null) {
-            val anchors =
-                (build["tsa_anchors"] as? JsonArray)?.map { certificate(it.jsonPrimitive.content) } ?: emptyList()
-            options =
-                options.copy(
-                    timestamper = { _, _ -> unhex(token) },
-                    tsaAnchors = anchors,
-                    time = if (anchors.isEmpty()) null else build.getValue("tsa_time").jsonPrimitive.long,
-                )
-        }
-        if (version !=
-            null
-        ) {
-            c.signVersionCms(file!!, version, replay, signer, options)
+        if (version != null) {
+            c.signatures.signVersion(file!!, version, testKey(step), signer)
         } else {
-            c.signContainerCms(replay, signer, options)
+            c.signatures.signContainer(testKey(step), signer)
         }
     }
-
-    /** A verify step's trust anchors and time. */
-    private fun verifyOptions(step: JsonObject): VerifyOptions = VerifyOptions(
-        (step["anchors"] as? JsonArray)?.map { certificate(it.jsonPrimitive.content) } ?: emptyList(),
-        (step["time"] as? JsonPrimitive)?.longOrNull,
-    )
 
     /** Queues the data key and its key ID of an `add_password`, `add_key` or `rekey` step. */
     private fun queueDataKey(s: Scripted, step: JsonObject) {
@@ -402,7 +400,13 @@ class ConformanceTest {
         queueDataKey(s, step)
         val label = step.strOrNull("label") ?: ""
         val password = step.strOrNull("password")
-        if (password != null) c.addPassword(password, label) else c.addKey(unhex(step.str("raw_key")), label)
+        if (password !=
+            null
+        ) {
+            c.encryption.addPassword(password, label)
+        } else {
+            c.encryption.addKey(unhex(step.str("raw_key")), label)
+        }
     }
 
     /** Runs one step and returns `ok` or the error code. */
@@ -497,7 +501,7 @@ class ConformanceTest {
             val tables =
                 strings(
                     "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' " +
-                        "ORDER BY name",
+                        "AND name NOT LIKE 'cache\\_%' ESCAPE '\\' ORDER BY name",
                 )
             for (table in tables) {
                 val quoted =
@@ -520,7 +524,11 @@ class ConformanceTest {
     private fun rawDumpPath(file: String, i: Int): Path? {
         val dir = System.getenv("AMQHORA_RAW_DUMP_DIR")?.takeIf { it.isNotEmpty() } ?: return null
         val slice = file.removeSuffix(".json")
-        if (slice !in listOf("tree", "content", "history", "previews", "signatures", "encryption", "copy")) return null
+        if (slice !in
+            listOf("tree", "content", "history", "previews", "signatures", "encryption", "copy", "metadata")
+        ) {
+            return null
+        }
         return Paths.get(dir, "$slice-${(i + 1).toString().padStart(3, '0')}.txt")
     }
 
@@ -532,33 +540,23 @@ class ConformanceTest {
                 s.random.startStep(n + 1L)
                 val expect = step.str("expect")
                 // a failing step must change nothing, also nothing a later step would hide
-                val before = if (expect != "ok") c.dump() else null
+                val before = if (expect != "ok") c.maintenance.dump() else null
                 val got = runStep(c, s, step)
                 val what = "step ${n + 1} (${step.str("op")} ${step["id"]})"
                 if (got != expect) return "$what: got $got, want $expect"
-                if (before != null && c.dump() != before) return "$what failed but changed the state"
-                // the library builds exactly the SignedData of the fixture
-                if (step.strOrNull("scheme") == "cms" && expect == "ok") {
-                    val sid = step.id("new_signature_id")
-                    val stored = c.signatures().first { it.id == sid }
-                    if (hex(stored.signature) != step.str("signature")) {
-                        return "$what: the stored SignedData differs\ngot:  ${hex(
-                            stored.signature,
-                        )}\nwant: ${step.str("signature")}"
-                    }
-                }
+                if (before != null && c.maintenance.dump() != before) return "$what failed but changed the state"
             }
-            val dump = c.dump()
+            val dump = c.maintenance.dump()
             val got = Json.parseToJsonElement(dump.toJson())
             if (got != case.getValue("final")) {
                 return "final state differs\ngot:  $got\nwant: ${case.getValue("final")}"
             }
             // Ed25519 is deterministic, but the dump leaves the signature bytes out: every signature must verify
             for (g in dump.signatures) {
-                if (g.scheme == "cms") continue // needs anchors and a time; the steps check it
+                if (g.scheme == "cms") continue // reserved: verifying is UNSUPPORTED_VERSION, which the steps check
                 val status =
                     try {
-                        c.verify(Id.parse(g.id))
+                        c.signatures.verify(Id.parse(g.id))
                     } catch (e: FormatException) {
                         if (e.formatCode == Code.LOCKED) continue
                         return "verifying signature ${g.id}: $e"
@@ -625,9 +623,6 @@ class ConformanceTest {
     fun signatures() = runFile("signatures.json")
 
     @Test
-    fun cms() = runFile("cms.json")
-
-    @Test
     fun encryption() = runFile("encryption.json")
 
     @Test
@@ -635,6 +630,9 @@ class ConformanceTest {
 
     @Test
     fun exchange() = runFile("exchange.json")
+
+    @Test
+    fun metadata() = runFile("metadata.json")
 
     /** One copy in a merge case, in a file, with its scripted sources. */
     private inner class Side(val c: Container, val s: Scripted, val path: Path) {
@@ -667,7 +665,7 @@ class ConformanceTest {
         }
     }
 
-    private fun dumpJson(c: Container): JsonElement = Json.parseToJsonElement(c.dump().toJson())
+    private fun dumpJson(c: Container): JsonElement = Json.parseToJsonElement(c.maintenance.dump().toJson())
 
     private fun sameJson(what: String, got: JsonElement, want: JsonElement?): String? =
         if (got == want) null else "$what: differs\ngot:  $got\nwant: $want"
@@ -799,7 +797,7 @@ class ConformanceTest {
     @Test
     fun theDumpIsCanonicalJson() {
         val c = Container.createInMemory()
-        val dump = Json.parseToJsonElement(c.dump().toJson()).jsonObject
+        val dump = Json.parseToJsonElement(c.maintenance.dump().toJson()).jsonObject
         assertEquals(
             listOf(
                 "nodes",
@@ -807,6 +805,8 @@ class ConformanceTest {
                 "blobs",
                 "tombstones",
                 "properties",
+                "node_properties",
+                "extension_tables",
                 "previews",
                 "signatures",
                 "keys",

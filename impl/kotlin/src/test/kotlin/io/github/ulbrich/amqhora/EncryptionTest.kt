@@ -25,11 +25,11 @@ class EncryptionTest {
             Container.create(path).use { c ->
                 // the real Argon2id cost, once
                 assertCode(Code.NOT_ENCRYPTED) { c.createFolder(Id.ROOT, "Secret", sealedName) }
-                c.addPassword("correct horse", "main")
-                c.addKey(appKey, "keychain")
+                c.encryption.addPassword("correct horse", "main")
+                c.encryption.addKey(appKey, "keychain")
                 val folder = c.createFolder(Id.ROOT, "secret-folder", sealedName)
                 val file = c.createFile(folder, "plan.txt", sealedName)
-                c.setPreview(file, png("thumb"), 64)
+                c.previews.set(file, png("thumb"), 64)
                 val v =
                     c.write(
                         file,
@@ -53,26 +53,26 @@ class EncryptionTest {
             assertFalse(contains(raw, secret.toByteArray()), "the file contains \"$secret\" in clear")
         }
         open(path).use { c ->
-            assertFalse(c.isUnlocked, "unlocked after opening")
+            assertFalse(c.encryption.isUnlocked, "unlocked after opening")
             val n = c.node(file)
             assertTrue(n.name == null && n.nameSealed, "locked node $n")
             assertCode(Code.LOCKED) { c.read(file) }
             assertCode(Code.LOCKED) { c.pathOf(file) }
             assertCode(Code.LOCKED) { c.nodeAt("secret-folder") }
-            assertCode(Code.LOCKED) { c.previews(file) }
-            assertCode(Code.WRONG_KEY) { c.unlock("wrong") }
-            c.unlockWithKey(appKey)
-            c.lock()
-            c.unlock("correct horse")
+            assertCode(Code.LOCKED) { c.previews.all(file) }
+            assertCode(Code.WRONG_KEY) { c.encryption.unlock("wrong") }
+            c.encryption.unlockWithKey(appKey)
+            c.encryption.lock()
+            c.encryption.unlock("correct horse")
             assertContentEquals("TOP SECRET CONTENT".toByteArray(), c.read(file))
             val version = c.version(v)
             assertTrue(version.sealed)
             assertEquals("hush comment", version.comment)
             assertEquals("Agent Smith", version.createdBy)
-            val previews = c.previews(file)
+            val previews = c.previews.all(file)
             assertTrue(previews.size == 1 && previews[0].sealed, "$previews")
             assertContentEquals(png("thumb"), previews[0].image)
-            val keys = c.keys()
+            val keys = c.encryption.keys()
             assertEquals(listOf(Kdf.ARGON2ID, Kdf.RAW), keys.map { it.kdf })
             assertEquals(keys[0].keyId, keys[1].keyId)
             assertEquals("main", keys[0].label)
@@ -82,31 +82,31 @@ class EncryptionTest {
     @Test
     fun keysAndTheirChecks() {
         val c = Container.createInMemory(cheap(4))
-        assertCode(Code.NOT_ENCRYPTED) { c.unlock("pw") }
-        assertCode(Code.INVALID_KEY) { c.addPassword("") }
-        assertCode(Code.INVALID_KEY) { c.addPassword("x".repeat(1025)) }
-        assertCode(Code.INVALID_KEY) { c.addPassword("\ud800") }
-        assertCode(Code.INVALID_KEY) { c.addKey(ByteArray(31)) }
-        assertCode(Code.INVALID_TEXT) { c.addPassword("pw", "x".repeat(1025)) }
-        assertCode(Code.INVALID_TEXT) { c.addPassword("pw", "\ud800") }
-        val first = c.addPassword("x".repeat(1024), "x".repeat(1024))
-        assertTrue(c.isUnlocked)
-        assertCode(Code.LAST_KEY) { c.removeKey(first) }
-        assertCode(Code.NOT_FOUND) { c.removeKey(Id.ROOT) }
-        c.lock()
-        assertCode(Code.LOCKED) { c.addKey(ByteArray(32) { 1 }) }
-        assertCode(Code.LOCKED) { c.removeKey(first) }
-        assertCode(Code.WRONG_KEY) { c.unlock("") }
-        assertCode(Code.WRONG_KEY) { c.unlock("\ud800") }
-        assertCode(Code.WRONG_KEY) { c.unlockWithKey(ByteArray(32) { 1 }) }
-        assertCode(Code.WRONG_KEY) { c.unlockWithKey(ByteArray(3)) }
-        c.unlock("x".repeat(1024))
-        val second = c.addKey(ByteArray(32) { 1 })
-        assertNull(c.keys().first { it.id == second }.label)
-        c.removeKey(first)
-        c.lock()
-        assertCode(Code.WRONG_KEY) { c.unlock("x".repeat(1024)) }
-        c.unlockWithKey(ByteArray(32) { 1 })
+        assertCode(Code.NOT_ENCRYPTED) { c.encryption.unlock("pw") }
+        assertCode(Code.INVALID_KEY) { c.encryption.addPassword("") }
+        assertCode(Code.INVALID_KEY) { c.encryption.addPassword("x".repeat(1025)) }
+        assertCode(Code.INVALID_KEY) { c.encryption.addPassword("\ud800") }
+        assertCode(Code.INVALID_KEY) { c.encryption.addKey(ByteArray(31)) }
+        assertCode(Code.INVALID_TEXT) { c.encryption.addPassword("pw", "x".repeat(1025)) }
+        assertCode(Code.INVALID_TEXT) { c.encryption.addPassword("pw", "\ud800") }
+        val first = c.encryption.addPassword("x".repeat(1024), "x".repeat(1024))
+        assertTrue(c.encryption.isUnlocked)
+        assertCode(Code.LAST_KEY) { c.encryption.removeKey(first) }
+        assertCode(Code.NOT_FOUND) { c.encryption.removeKey(Id.ROOT) }
+        c.encryption.lock()
+        assertCode(Code.LOCKED) { c.encryption.addKey(ByteArray(32) { 1 }) }
+        assertCode(Code.LOCKED) { c.encryption.removeKey(first) }
+        assertCode(Code.WRONG_KEY) { c.encryption.unlock("") }
+        assertCode(Code.WRONG_KEY) { c.encryption.unlock("\ud800") }
+        assertCode(Code.WRONG_KEY) { c.encryption.unlockWithKey(ByteArray(32) { 1 }) }
+        assertCode(Code.WRONG_KEY) { c.encryption.unlockWithKey(ByteArray(3)) }
+        c.encryption.unlock("x".repeat(1024))
+        val second = c.encryption.addKey(ByteArray(32) { 1 })
+        assertNull(c.encryption.keys().first { it.id == second }.label)
+        c.encryption.removeKey(first)
+        c.encryption.lock()
+        assertCode(Code.WRONG_KEY) { c.encryption.unlock("x".repeat(1024)) }
+        c.encryption.unlockWithKey(ByteArray(32) { 1 })
     }
 
     // Sealed values are bound to their place: moved or changed, they do not open.
@@ -115,14 +115,14 @@ class EncryptionTest {
         val path = tempPath("x.amqhora")
         val (a, b) =
             Container.create(path, cheap(4 shl 20)).use { c ->
-                c.addPassword("pw")
+                c.encryption.addPassword("pw")
                 val a = c.createFile(Id.ROOT, "a", sealedName)
                 val b = c.createFile(Id.ROOT, "b", sealedName)
                 c.write(a, "content".toByteArray(), "text/plain", sealed)
                 a to b
             }
 
-        fun unlocked(): Container = openCheap(path).also { it.unlock("pw") }
+        fun unlocked(): Container = openCheap(path).also { it.encryption.unlock("pw") }
         // always a different last byte: with a random key and nonce it is 0x00 about once in 256 runs
         rawSql(
             path,
@@ -140,9 +140,9 @@ class EncryptionTest {
     @Test
     fun untrustedKeyParameters() {
         val path = tempPath("x.amqhora")
-        Container.create(path, cheap(4 shl 20)).use { it.addPassword("pw") }
+        Container.create(path, cheap(4 shl 20)).use { it.encryption.addPassword("pw") }
         rawSql(path, "UPDATE encryption_keys SET kdf_params = json_set(kdf_params, '$.memory_kib', 4194304)")
-        open(path).use { c -> assertCode(Code.CORRUPT, "4 GiB of memory") { c.unlock("pw") } }
+        open(path).use { c -> assertCode(Code.CORRUPT, "4 GiB of memory") { c.encryption.unlock("pw") } }
     }
 
     // kdf_params is read strictly: the keys exactly as written (salt, memory_kib, passes, lanes), the salt only hex
@@ -177,10 +177,10 @@ class EncryptionTest {
             )
         for ((name, params, want) in cases) {
             val path = tempPath("x.amqhora")
-            Container.create(path, cheap(4 shl 20)).use { it.addPassword("pw") }
+            Container.create(path, cheap(4 shl 20)).use { it.encryption.addPassword("pw") }
             rawSql(path, "UPDATE encryption_keys SET kdf_params = '$params'")
             // readable parameters with another salt: the password unlocks nothing
-            open(path).use { c -> assertCode(want, "$name: $params") { c.unlock("pw") } }
+            open(path).use { c -> assertCode(want, "$name: $params") { c.encryption.unlock("pw") } }
         }
     }
 
@@ -192,10 +192,10 @@ class EncryptionTest {
                 val folder = c.createFolder(Id.ROOT, "Plain folder")
                 val f = c.createFile(folder, "plain-name.txt")
                 c.write(f, "PLAIN CONTENT".toByteArray(), "text/plain", VersionOptions(comment = "plain comment"))
-                assertCode(Code.NOT_ENCRYPTED) { c.seal(folder) }
-                c.addPassword("pw")
+                assertCode(Code.NOT_ENCRYPTED) { c.encryption.seal(folder) }
+                c.encryption.addPassword("pw")
                 val before = c.node(f).changeCount
-                c.seal(folder)
+                c.encryption.seal(folder)
                 val n = c.node(f)
                 assertTrue(n.nameSealed, "the name is not sealed")
                 assertEquals(before + 1, n.changeCount, "sealing counts one change")
@@ -204,9 +204,9 @@ class EncryptionTest {
                 val v = c.versions(f)
                 assertTrue(v.size == 1 && v[0].comment == "plain comment" && v[0].sealed, "$v")
                 // sealing again changes nothing
-                val dump = c.dump()
-                c.seal(folder)
-                assertEquals(dump, c.dump())
+                val dump = c.maintenance.dump()
+                c.encryption.seal(folder)
+                assertEquals(dump, c.maintenance.dump())
                 f
             }
         val raw = Files.readAllBytes(path)
@@ -214,7 +214,7 @@ class EncryptionTest {
             assertFalse(contains(raw, secret.toByteArray()), "the file still contains \"$secret\"")
         }
         openCheap(path).use { c ->
-            c.unlock("pw")
+            c.encryption.unlock("pw")
             assertEquals("Plain folder/plain-name.txt", c.pathOf(f))
         }
     }
@@ -222,41 +222,41 @@ class EncryptionTest {
     @Test
     fun aSignedPlainVersionBlocksSealing() {
         val c = Container.createInMemory(cheap(4))
-        c.addPassword("pw")
+        c.encryption.addPassword("pw")
         val f = c.createFile(Id.ROOT, "f")
         val v = c.write(f, "plain".toByteArray(), "text/plain")
-        c.signVersion(f, v, SigningKey.fromSeed(ByteArray(32) { 1 }))
-        assertCode(Code.SIGNED) { c.seal(Id.ROOT) }
+        c.signatures.signVersion(f, v, SigningKey.fromSeed(ByteArray(32) { 1 }))
+        assertCode(Code.SIGNED) { c.encryption.seal(Id.ROOT) }
         // a signed sealed version blocks a new data key
         val g = c.createFile(Id.ROOT, "g")
         val w = c.write(g, "sealed".toByteArray(), "text/plain", sealed)
-        c.rekeyWithPassword("pw2")
-        c.signVersion(g, w, SigningKey.fromSeed(ByteArray(32) { 1 }))
-        assertCode(Code.SIGNED) { c.rekeyWithPassword("pw3") }
+        c.encryption.rekeyWithPassword("pw2")
+        c.signatures.signVersion(g, w, SigningKey.fromSeed(ByteArray(32) { 1 }))
+        assertCode(Code.SIGNED) { c.encryption.rekeyWithPassword("pw3") }
     }
 
     @Test
     fun newDataKeyLocksOutOldSecrets() {
         val c = Container.createInMemory(cheap(4))
-        c.addPassword("old")
-        c.addKey(ByteArray(32))
+        c.encryption.addPassword("old")
+        c.encryption.addKey(ByteArray(32))
         val f = c.createFile(Id.ROOT, "s", sealedName)
         c.write(f, "secret".toByteArray(), "text/plain", sealed.copy(comment = "c"))
-        c.setPreview(f, png("p"), 32)
-        c.rekeyWithPassword("new", "fresh")
-        val keys = c.keys()
+        c.previews.set(f, png("p"), 32)
+        c.encryption.rekeyWithPassword("new", "fresh")
+        val keys = c.encryption.keys()
         assertTrue(keys.size == 1 && keys[0].label == "fresh", "$keys")
         assertContentEquals("secret".toByteArray(), c.read(f))
-        c.lock()
-        assertCode(Code.WRONG_KEY) { c.unlock("old") }
-        assertCode(Code.WRONG_KEY) { c.unlockWithKey(ByteArray(32)) }
-        c.unlock("new")
+        c.encryption.lock()
+        assertCode(Code.WRONG_KEY) { c.encryption.unlock("old") }
+        assertCode(Code.WRONG_KEY) { c.encryption.unlockWithKey(ByteArray(32)) }
+        c.encryption.unlock("new")
         assertEquals("s", c.pathOf(f))
         assertContentEquals("secret".toByteArray(), c.read(f))
         assertEquals("c", c.versions(f)[0].comment)
-        assertContentEquals(png("p"), c.previews(f)[0].image)
-        assertEquals(1, c.dump().blobs.size, "the old sealed content stays")
-        assertEquals(emptyList(), c.check(CheckOptions(content = true)))
+        assertContentEquals(png("p"), c.previews.all(f)[0].image)
+        assertEquals(1, c.maintenance.dump().blobs.size, "the old sealed content stays")
+        assertEquals(emptyList(), c.maintenance.check(CheckOptions(content = true)))
     }
 
     @Test
@@ -291,14 +291,14 @@ class EncryptionTest {
             if (first == null) first = id
             parent = id
         }
-        c.softDelete(first!!)
+        c.trash.delete(first!!)
         c.copy(x, y)
     }
 
     @Test
     fun sealedStreamRoundTrip() {
         val c = Container.createInMemory(cheap(4))
-        c.addPassword("pw")
+        c.encryption.addPassword("pw")
         val f = c.createFile(Id.ROOT, "s")
         c.writeFrom(f, "STAGED SECRET".byteInputStream(), "text/plain", sealed)
         assertContentEquals("STAGED SECRET".toByteArray(), c.read(f))
@@ -312,7 +312,7 @@ class EncryptionTest {
     @Test
     fun errorsDoNotShowNames() {
         val c = Container.createInMemory(cheap(4))
-        c.addPassword("pw")
+        c.encryption.addPassword("pw")
         val secret = "TOPSECRET"
         val f = c.createFile(Id.ROOT, "$secret.txt", sealedName)
         val d = c.createFolder(Id.ROOT, "$secret-dir", sealedName)
@@ -344,9 +344,9 @@ class EncryptionTest {
         add("version of other") { c.readVersion(f, v) }
         c.setWritable(f, false)
         add("write read-only") { c.write(f, "x".toByteArray(), "text/plain", sealed) }
-        c.softDelete(h)
+        c.trash.delete(h)
         c.createFile(Id.ROOT, "$secret-other")
-        add("restore taken") { c.restore(h) }
+        add("restore taken") { c.trash.restore(h) }
         for ((what, e) in errs) {
             assertFalse((e.message ?: "").contains(secret), "$what: the name in the message: ${e.message}")
         }
@@ -362,14 +362,14 @@ class EncryptionTest {
                 Container.create(path, cheap(4)).use { c ->
                     val f = c.createFile(Id.ROOT, "f")
                     c.write(f, "good content".toByteArray(), "text/plain")
-                    c.addPassword("pw")
+                    c.encryption.addPassword("pw")
                     f
                 }
             rawSql(path, "UPDATE blob_chunks SET data = CAST('EVL!' AS BLOB) WHERE seq = 1")
             openCheap(path).use { c ->
-                c.unlock("pw")
+                c.encryption.unlock("pw")
                 val before = dbSnapshot(path)
-                assertCode(Code.CORRUPT, "plain content changed, then sealed") { c.seal(f) }
+                assertCode(Code.CORRUPT, "plain content changed, then sealed") { c.encryption.seal(f) }
                 assertEquals(before, dbSnapshot(path), "the failed seal changed the file")
             }
         }
@@ -380,18 +380,18 @@ class EncryptionTest {
         )) {
             val path = tempPath("c.amqhora")
             Container.create(path, cheap(4)).use { c ->
-                c.addPassword("pw")
+                c.encryption.addPassword("pw")
                 val f = c.createFile(Id.ROOT, "f")
                 c.write(f, "pay 1000 to bob".toByteArray(), "text/plain", sealed)
             }
             for (sql in damage.split("; ")) rawSql(path, sql)
             openCheap(path).use { c ->
-                c.unlock("pw")
+                c.encryption.unlock("pw")
                 val before = dbSnapshot(path)
-                assertCode(Code.CORRUPT, "sealed content without $name") { c.rekeyWithPassword("pw2") }
+                assertCode(Code.CORRUPT, "sealed content without $name") { c.encryption.rekeyWithPassword("pw2") }
                 assertEquals(before, dbSnapshot(path), "the failed rekey changed the file")
-                c.lock()
-                c.unlock("pw")
+                c.encryption.lock()
+                c.encryption.unlock("pw")
             }
         }
     }
@@ -411,8 +411,8 @@ class EncryptionTest {
                     assertTrue(got.id == id && got.nameOrEmpty == name, "node at $name: $got")
                 }
                 assertEquals(2, c.children(Id.ROOT).size)
-                c.setProperty("${bom}key", "${bom}value")
-                assertEquals("${bom}value", c.property("${bom}key"))
+                c.properties.set("${bom}key", "${bom}value")
+                assertEquals("${bom}value", c.properties.get("${bom}key"))
                 val v =
                     c.write(
                         marked,
@@ -420,24 +420,24 @@ class EncryptionTest {
                         "text/plain",
                         VersionOptions(comment = "${bom}comment"),
                     )
-                val sid = c.signVersion(marked, v, SigningKey.fromSeed(ByteArray(32)), "${bom}signer")
-                assertEquals(SignatureStatus.VALID, c.verify(sid))
-                val signature = c.signatures()[0]
+                val sid = c.signatures.signVersion(marked, v, SigningKey.fromSeed(ByteArray(32)), "${bom}signer")
+                assertEquals(SignatureStatus.VALID, c.signatures.verify(sid))
+                val signature = c.signatures.all()[0]
                 val payload = String(signature.payload, Charsets.UTF_8)
                 assertTrue(payload.contains("\"comment\":\"${bom}comment\""), payload)
                 assertEquals("${bom}signer", signature.signer)
                 assertEquals("${bom}comment", c.versions(marked)[0].comment)
-                c.addPassword("pw")
+                c.encryption.addPassword("pw")
                 val secret = c.createFile(Id.ROOT, "${bom}secret", sealedName)
                 c.createFile(Id.ROOT, "secret", sealedName)
-                c.rekeyWithPassword("pw2")
+                c.encryption.rekeyWithPassword("pw2")
                 secret to sid
             }
         openCheap(path).use { c ->
-            c.unlock("pw2")
+            c.encryption.unlock("pw2")
             val got = c.nodeAt("${bom}secret")
             assertTrue(got.id == secret && got.nameOrEmpty == "${bom}secret", "sealed name after rekey: $got")
-            assertEquals(SignatureStatus.VALID, c.verify(sid), "verify after reopening")
+            assertEquals(SignatureStatus.VALID, c.signatures.verify(sid), "verify after reopening")
         }
     }
 
@@ -451,7 +451,7 @@ class EncryptionTest {
                 Container.create(path, cheap(4)).use { c ->
                     val f = c.createFile(Id.ROOT, "f")
                     c.write(f, "plain content".toByteArray(), "text/plain")
-                    c.addPassword("pw")
+                    c.encryption.addPassword("pw")
                     f
                 }
             rawSql(
@@ -460,9 +460,9 @@ class EncryptionTest {
                     "x'00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899'",
             )
             openCheap(path).use { c ->
-                c.unlock("pw")
+                c.encryption.unlock("pw")
                 val before = dbSnapshot(path)
-                assertCode(Code.CORRUPT, column) { c.seal(f) }
+                assertCode(Code.CORRUPT, column) { c.encryption.seal(f) }
                 assertEquals(before, dbSnapshot(path), "$column: the failed seal changed the file")
             }
         }
@@ -478,7 +478,7 @@ class EncryptionTest {
                 Container.create(path, cheap(4)).use { c ->
                     val f = c.createFile(Id.ROOT, "f")
                     c.write(f, "plain content".toByteArray(), "text/plain")
-                    c.addPassword("pw")
+                    c.encryption.addPassword("pw")
                     f
                 }
             // past the trigger that keeps versions as they are, which is put back as it was
@@ -495,9 +495,9 @@ class EncryptionTest {
                 }
             }
             openCheap(path).use { c ->
-                c.unlock("pw")
+                c.encryption.unlock("pw")
                 val before = dbSnapshot(path)
-                assertCode(Code.CORRUPT, column) { c.seal(f) }
+                assertCode(Code.CORRUPT, column) { c.encryption.seal(f) }
                 assertEquals(before, dbSnapshot(path), "$column: the failed seal changed the file")
             }
         }
@@ -510,7 +510,7 @@ class EncryptionTest {
         val path = tempPath("c.amqhora")
         val (a, b) =
             Container.create(path, cheap(4)).use { c ->
-                c.addPassword("pw")
+                c.encryption.addPassword("pw")
                 val a = c.createFile(Id.ROOT, "a", sealedName)
                 val b = c.createFile(Id.ROOT, "b", sealedName)
                 c.write(b, "sealed content".toByteArray(), "text/plain", sealed)
@@ -523,9 +523,9 @@ class EncryptionTest {
         )
         rawSql(path, "UPDATE blobs SET compression = 'deflate' WHERE encryption IS NOT NULL")
         openCheap(path).use { c ->
-            c.unlock("pw")
+            c.encryption.unlock("pw")
             val before = dbSnapshot(path)
-            assertCode(Code.UNSUPPORTED_VERSION) { c.rekeyWithPassword("pw2") }
+            assertCode(Code.UNSUPPORTED_VERSION) { c.encryption.rekeyWithPassword("pw2") }
             assertEquals(before, dbSnapshot(path), "the failed rekey changed the file")
         }
     }
@@ -535,17 +535,17 @@ class EncryptionTest {
     fun openingLeavesTheContainerLocked() {
         val path = tempPath("c.amqhora")
         Container.create(path, cheap(4)).use { c ->
-            c.addPassword("pw")
-            assertTrue(c.isUnlocked)
+            c.encryption.addPassword("pw")
+            assertTrue(c.encryption.isUnlocked)
         }
-        Container.open(path, cheapOpen()).use { c -> assertFalse(c.isUnlocked) }
+        Container.open(path, cheapOpen()).use { c -> assertFalse(c.encryption.isUnlocked) }
     }
 
     // JSON allows escapes of lone surrogates; in a member a reader ignores they do not make kdf_params invalid (D8).
     @Test
     fun kdfParamsWithALoneSurrogateElsewhere() {
         val path = tempPath("s.amqhora")
-        Container.create(path, cheap(4 shl 20)).use { it.addPassword("pw") }
+        Container.create(path, cheap(4 shl 20)).use { it.encryption.addPassword("pw") }
         val params =
             rawDb(path) { db ->
                 db.createStatement().use { st ->
@@ -557,7 +557,7 @@ class EncryptionTest {
             }
         val withSurrogates = params.replaceFirst("{", "{\"note\":\"\\ud800\",\"\\udc00\":[\"\\ud83d\"],")
         rawSql(path, "UPDATE encryption_keys SET kdf_params = '$withSurrogates'")
-        open(path).use { it.unlock("pw") }
+        open(path).use { it.encryption.unlock("pw") }
         // in a member a reader uses, it is no salt
         rawSql(
             path,
@@ -566,7 +566,7 @@ class EncryptionTest {
                 "\"salt\":\"\\ud800",
             )}'",
         )
-        open(path).use { c -> assertCode(Code.CORRUPT) { c.unlock("pw") } }
+        open(path).use { c -> assertCode(Code.CORRUPT) { c.encryption.unlock("pw") } }
     }
 
     // -------------------------------------------------------------------------------------------------------------
@@ -590,20 +590,20 @@ class EncryptionTest {
     fun failedKeyChangeKeepsTheOldKey() {
         val c = Container.createInMemory(cheap(4 shl 20))
         refuse(c, true)
-        assertFailsWith<DatabaseException> { c.addPassword("pw") }
+        assertFailsWith<DatabaseException> { c.encryption.addPassword("pw") }
         assertNull(keyId(c), "a failed first addPassword unlocked")
         refuse(c, false)
-        c.addPassword("pw")
+        c.encryption.addPassword("pw")
         val old = keyId(c)
         val f = c.createFile(Id.ROOT, "f")
         c.write(f, "secret".toByteArray(), "text/plain", sealed)
 
         refuse(c, true)
-        assertFailsWith<DatabaseException> { c.rekeyWithPassword("new") }
+        assertFailsWith<DatabaseException> { c.encryption.rekeyWithPassword("new") }
         assertEquals(old, keyId(c), "a failed rekey changed the key")
         assertContentEquals("secret".toByteArray(), c.read(f))
         refuse(c, false)
-        c.rekeyWithPassword("new")
+        c.encryption.rekeyWithPassword("new")
         assertNotEquals(old, keyId(c))
         assertContentEquals("secret".toByteArray(), c.read(f))
     }
@@ -612,7 +612,7 @@ class EncryptionTest {
     @Test
     fun rekeyRejectsASealedNameThatIsNotUtf8() {
         val c = Container.createInMemory(cheap(4 shl 20))
-        c.addPassword("pw")
+        c.encryption.addPassword("pw")
         val f = c.createFile(Id.ROOT, "f", sealedName)
         val bad =
             c.locked { s ->
@@ -620,11 +620,11 @@ class EncryptionTest {
                 s.execute("UPDATE nodes SET name = ? WHERE id = ?", bad, f)
                 bad
             }
-        assertCode(Code.CORRUPT) { c.rekeyWithPassword("pw2") }
+        assertCode(Code.CORRUPT) { c.encryption.rekeyWithPassword("pw2") }
         val stored = c.locked { s -> s.row(listOf("name"), "FROM nodes WHERE id = ?", f) { it.blob(0) } }
         assertContentEquals(bad, stored, "the failed rekey changed the name")
-        c.lock()
-        c.unlock("pw")
+        c.encryption.lock()
+        c.encryption.unlock("pw")
     }
 
     // A sealed comment or author that opens but is not UTF-8 is damaged (decision E5): a rekey fails with CORRUPT and
@@ -633,7 +633,7 @@ class EncryptionTest {
     fun rekeyRejectsSealedTextThatIsNotUtf8() {
         for (column in listOf("comment", "created_by")) {
             val c = Container.createInMemory(cheap(4 shl 20))
-            c.addPassword("pw")
+            c.encryption.addPassword("pw")
             val f = c.createFile(Id.ROOT, "f")
             val v = c.write(f, "x".toByteArray(), "text/plain", sealed.copy(comment = "note", author = "me"))
             val bad =
@@ -643,14 +643,14 @@ class EncryptionTest {
                     bad
                 }
             // unlocked, the dump reads the text and fails as well
-            assertCode(Code.CORRUPT, column) { c.dump() }
-            c.lock()
-            val before = c.dump()
-            c.unlock("pw")
-            assertCode(Code.CORRUPT, column) { c.rekeyWithPassword("pw2") }
-            c.lock()
-            assertEquals(before, c.dump(), "$column: the failed rekey left changes")
-            c.unlock("pw")
+            assertCode(Code.CORRUPT, column) { c.maintenance.dump() }
+            c.encryption.lock()
+            val before = c.maintenance.dump()
+            c.encryption.unlock("pw")
+            assertCode(Code.CORRUPT, column) { c.encryption.rekeyWithPassword("pw2") }
+            c.encryption.lock()
+            assertEquals(before, c.maintenance.dump(), "$column: the failed rekey left changes")
+            c.encryption.unlock("pw")
             val stored =
                 c.locked { s ->
                     s.row(listOf(column), "FROM versions WHERE id = ?", v) { it.blob(0) }
@@ -666,7 +666,7 @@ class EncryptionTest {
     fun sealedNameThatIsNotAValidName() {
         for (bad in listOf("../../pwned", "a/b", "..", ".", "", "a\u0000b")) {
             val c = Container.createInMemory(cheap(4 shl 20))
-            c.addKey(ByteArray(32) { 7 })
+            c.encryption.addKey(ByteArray(32) { 7 })
             val f = c.createFile(Id.ROOT, "x", sealedName)
             c.write(f, "owned".toByteArray(), "text/plain")
             c.locked { s ->
@@ -680,9 +680,9 @@ class EncryptionTest {
             assertCode(Code.CORRUPT, bad) { c.export(sub.resolve("out"), Archive.FOLDER) }
             assertFalse(Files.exists(dir.resolve("pwned")), "$bad: the export wrote outside its target")
             assertEquals(listOf(), Files.list(sub).use { it.toList() }, "$bad: the export left something")
-            assertCode(Code.CORRUPT, bad) { c.rekeyWithKey(ByteArray(32) { 8 }) }
+            assertCode(Code.CORRUPT, bad) { c.encryption.rekeyWithKey(ByteArray(32) { 8 }) }
             // locked, the name is not read
-            c.lock()
+            c.encryption.lock()
             assertNull(c.node(f).name)
         }
     }
@@ -691,13 +691,13 @@ class EncryptionTest {
     @Test
     fun keysAreWipedOnLockAndClose() {
         val c = Container.createInMemory(cheap(4 shl 20))
-        c.addPassword("pw")
+        c.encryption.addPassword("pw")
         val k1 = c.locked { it.key!! }
-        c.lock()
+        c.encryption.lock()
         assertTrue(k1.seal.all { it == 0.toByte() } && k1.key.all { it == 0.toByte() })
-        c.unlock("pw")
+        c.encryption.unlock("pw")
         val k2 = c.locked { it.key!! }
-        c.rekeyWithPassword("pw2")
+        c.encryption.rekeyWithPassword("pw2")
         assertTrue(k2.content.all { it == 0.toByte() }, "the old key after a rekey")
         val k3 = c.locked { it.key!! }
         c.close()
@@ -741,30 +741,30 @@ class EncryptionTest {
         ).use { c ->
             // failures before the salt draw nothing
             ids.push(Id.ROOT)
-            assertCode(Code.ID_TAKEN) { c.addPassword("pw") }
+            assertCode(Code.ID_TAKEN) { c.encryption.addPassword("pw") }
             ids.push(Id.parse("00000000-0000-0000-0000-000000000001"))
-            assertCode(Code.INVALID_KEY) { c.addPassword("") }
+            assertCode(Code.INVALID_KEY) { c.encryption.addPassword("") }
             assertEquals(emptyList(), probe.draws)
 
             ids.push(Id.parse("00000000-0000-0000-0000-000000000002"))
-            c.addPassword("first")
+            c.encryption.addPassword("first")
             assertEquals(listOf(32 to true, 16 to true, 16 to true, 24 to true), probe.draws)
             probe.draws.clear()
 
             ids.push(Id.parse("00000000-0000-0000-0000-000000000003"))
-            c.addPassword("second")
+            c.encryption.addPassword("second")
             assertEquals(listOf(16 to true, 24 to true), probe.draws)
             probe.draws.clear()
 
-            c.lock()
+            c.encryption.lock()
             ids.push(Id.parse("00000000-0000-0000-0000-000000000004"))
-            assertCode(Code.LOCKED) { c.addPassword("third") }
+            assertCode(Code.LOCKED) { c.encryption.addPassword("third") }
             assertEquals(emptyList(), probe.draws)
 
-            c.unlock("second")
+            c.encryption.unlock("second")
             assertEquals(emptyList(), probe.draws)
             ids.push(Id.parse("00000000-0000-0000-0000-000000000005"))
-            c.addKey(ByteArray(32) { 1 })
+            c.encryption.addKey(ByteArray(32) { 1 })
             assertEquals(listOf(24 to true), probe.draws)
             probe.draws.clear()
 
@@ -774,20 +774,20 @@ class EncryptionTest {
             c.createFolder(Id.ROOT, "secret", NodeOptions(sealedName = true))
             probe.draws.clear()
             ids.push(Id.parse("00000000-0000-0000-0000-000000000006"))
-            c.rekeyWithPassword("new")
+            c.encryption.rekeyWithPassword("new")
             assertEquals(listOf(32 to true, 16 to true, 16 to true, 24 to true, 24 to false), probe.draws)
             probe.draws.clear()
             // a rekey that fails its checks draws nothing
-            c.lock()
+            c.encryption.lock()
             ids.push(Id.parse("00000000-0000-0000-0000-000000000008"))
-            assertCode(Code.LOCKED) { c.rekeyWithPassword("newer") }
+            assertCode(Code.LOCKED) { c.encryption.rekeyWithPassword("newer") }
             assertEquals(emptyList(), probe.draws)
-            c.unlock("new")
+            c.encryption.unlock("new")
         }
         Container.open(path, OpenOptions(argon2MemoryKib = 8, argon2Passes = 1)).use { c ->
-            assertCode(Code.WRONG_KEY) { c.unlock("first") }
-            c.unlock("new")
-            assertEquals(1, c.keys().size)
+            assertCode(Code.WRONG_KEY) { c.encryption.unlock("first") }
+            c.encryption.unlock("new")
+            assertEquals(1, c.encryption.keys().size)
         }
     }
 }

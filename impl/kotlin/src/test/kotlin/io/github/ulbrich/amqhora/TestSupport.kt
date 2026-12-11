@@ -235,8 +235,3 @@ fun cheap(chunkSize: Int): CreateOptions = CreateOptions(open = cheapOpen(), chu
 
 /** Opens with a cheap Argon2id cost. */
 fun openCheap(path: Path): Container = Container.open(path, cheapOpen())
-
-/** An X.509 certificate from its DER, written as hex. */
-fun certificate(der: String): java.security.cert.X509Certificate =
-    java.security.cert.CertificateFactory.getInstance("X.509")
-        .generateCertificate(java.io.ByteArrayInputStream(unhex(der))) as java.security.cert.X509Certificate

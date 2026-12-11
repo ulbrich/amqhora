@@ -1,5 +1,5 @@
 -- Amqhora container format, schema version 1.
--- Canonical source. README.md and the implementations embed copies: run `make schema-sync`.
+-- Canonical source. SPECIFICATION.md and the implementations embed copies: run `make schema-sync`.
 -- License: CC0 1.0.
 
 PRAGMA auto_vacuum    = INCREMENTAL;  -- must come first, before anything writes to the file
@@ -101,12 +101,23 @@ CREATE TABLE blob_chunks (
   PRIMARY KEY (blob_hash, seq)
 ) STRICT;
 
--- Free-form properties per node (app extensions without schema changes).
+-- Free-form properties per node, e.g. title, description, purpose, tags (SPECIFICATION 2.8). Whole-container ones
+-- belong in container_properties.
 CREATE TABLE node_properties (
   node_id BLOB NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-  key     TEXT NOT NULL,
-  value   ANY,
+  key     TEXT NOT NULL CHECK (length(CAST(key AS BLOB)) BETWEEN 1 AND 255),
+  value   ANY CHECK (typeof(value) <> 'text' OR length(CAST(value AS BLOB)) <= 65536),  -- TEXT; BLOB reserved for sealed values
   PRIMARY KEY (node_id, key)
+) STRICT, WITHOUT ROWID;
+
+-- What each app-defined table (x_…, cache_…) is for: read by people, tools and LLMs (SPECIFICATION 5, R12).
+CREATE TABLE extension_tables (
+  name       TEXT PRIMARY KEY CHECK ((name GLOB 'x_?*' OR name GLOB 'cache_?*')
+                                     AND name NOT GLOB '*[^a-z0-9_]*'
+                                     AND length(CAST(name AS BLOB)) <= 255),
+  purpose    TEXT NOT NULL CHECK (length(CAST(purpose AS BLOB)) BETWEEN 1 AND 65536),  -- what it holds, how to use it
+  owner      TEXT CHECK (owner IS NULL OR length(CAST(owner AS BLOB)) BETWEEN 1 AND 1024),  -- the app that maintains it
+  changed_at INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
 
 -- Previews for file managers and apps. The root's previews stand for the whole container.

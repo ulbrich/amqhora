@@ -53,11 +53,11 @@ func TestFailureAfterAWriteRollsBack(t *testing.T) {
 	// Write stores the blob first, then the version fails. (Open would refuse
 	// the foreign trigger, so it comes after.)
 	rawSQL(t, path, "CREATE TRIGGER fail BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT, 'boom'); END")
-	before := must[amqhora.Dump](t)(c.Dump(ctx))
+	before := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
 	if _, err := c.Write(ctx, f, []byte("content"), "text/plain"); err == nil {
 		t.Fatal("the trigger did not fire")
 	}
-	if after := must[amqhora.Dump](t)(c.Dump(ctx)); !reflect.DeepEqual(after, before) {
+	if after := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)); !reflect.DeepEqual(after, before) {
 		t.Fatalf("a failed Write left changes:\n%+v", after)
 	}
 	if _, err := c.CreateFolder(ctx, amqhora.RootID, "still works"); err != nil {
@@ -250,6 +250,8 @@ func TestForeignSchemaObjectsAreRefused(t *testing.T) {
 		"ALTER TABLE nodes ADD COLUMN extra TEXT",
 		"CREATE INDEX x_nodes_created ON nodes(created_at)",
 		"CREATE TABLE app_data (k TEXT)",
+		"DROP TABLE extension_tables",
+		"CREATE INDEX cache_nodes_created ON nodes(created_at)",
 		"DROP TRIGGER nodes_tombstone; CREATE TRIGGER nodes_tombstone AFTER DELETE ON nodes BEGIN SELECT 1; END",
 		// U+00A0 instead of a space: one unknown column name to SQLite, so blob_hash is no longer guarded
 		"PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = replace(sql, 'node_id, blob_hash', " +
@@ -265,7 +267,9 @@ func TestForeignSchemaObjectsAreRefused(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "ext.amqhora")
 	check(t, must[*amqhora.Container](t)(amqhora.Create(ctx, path)).Close())
 	rawSQL(t, path, "CREATE TABLE x_app_data (k TEXT); CREATE INDEX x_app_data_k ON x_app_data(k); "+
-		"CREATE TABLE x_app_log (id INTEGER PRIMARY KEY AUTOINCREMENT, t TEXT); INSERT INTO x_app_log (t) VALUES ('x'); ANALYZE")
+		"CREATE TABLE x_app_log (id INTEGER PRIMARY KEY AUTOINCREMENT, t TEXT); INSERT INTO x_app_log (t) VALUES ('x'); ANALYZE; "+
+		"CREATE TABLE cache_thumbs (k TEXT); CREATE INDEX cache_thumbs_k ON cache_thumbs(k); "+
+		"CREATE VIRTUAL TABLE cache_search USING fts5(name, title, description, purpose, tags, content, node_id UNINDEXED, version_id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2'); INSERT INTO cache_search (name) VALUES ('x')")
 	check(t, must[*amqhora.Container](t)(amqhora.Open(ctx, path)).Close())
 }
 

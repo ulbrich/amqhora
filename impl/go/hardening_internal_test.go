@@ -25,7 +25,7 @@ func TestSealedNameMustBeAValidName(t *testing.T) {
 	dir := t.TempDir()
 	c := get[*Container](t)(Create(ctx, filepath.Join(dir, "c.amqhora"), WithArgon2(8, 1)))
 	defer c.Close()
-	get[ID](t)(c.AddPassword(ctx, "pw", ""))
+	get[ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	d := get[ID](t)(c.CreateFolder(ctx, RootID, "d"))
 	f := get[ID](t)(c.CreateFile(ctx, d, "f", SealedName()))
 	get[ID](t)(c.Write(ctx, f, []byte("evil"), "text/plain"))
@@ -48,7 +48,7 @@ func TestSealedNameMustBeAValidName(t *testing.T) {
 				t.Fatalf("%q: export %v wrote outside its target", name, format)
 			}
 		}
-		if _, err := c.RekeyWithPassword(ctx, "pw2", ""); !errors.Is(err, ErrCorrupt) {
+		if _, err := c.Encryption().RekeyWithPassword(ctx, "pw2", ""); !errors.Is(err, ErrCorrupt) {
 			t.Fatalf("%q: rekey: %v", name, err)
 		}
 	}
@@ -128,12 +128,12 @@ func TestVersionPayloadWithoutKeyIsLocked(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "c.amqhora")
 	c := get[*Container](t)(Create(ctx, path, WithArgon2(8, 1)))
-	get[ID](t)(c.AddPassword(ctx, "pw", ""))
+	get[ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
 	v := get[ID](t)(c.Write(ctx, f, []byte("content"), "text/plain", Sealed(), WithComment("c")))
 	_, signer, err := ed25519.GenerateKey(nil)
 	ok(t, err)
-	sig := get[ID](t)(c.SignVersion(ctx, f, v, signer, ""))
+	sig := get[ID](t)(c.Signatures().SignVersion(ctx, f, v, signer, ""))
 	ok(t, c.Close())
 	db := get[*sql.DB](t)(sql.Open("sqlite", path))
 	var trigger string
@@ -149,10 +149,10 @@ func TestVersionPayloadWithoutKeyIsLocked(t *testing.T) {
 	ok(t, db.Close())
 	c = get[*Container](t)(Open(ctx, path))
 	defer c.Close()
-	if _, err := c.Verify(ctx, sig); !errors.Is(err, ErrNotEncrypted) {
+	if _, err := c.Signatures().Verify(ctx, sig); !errors.Is(err, ErrNotEncrypted) {
 		t.Fatalf("verify: %v", err)
 	}
-	if _, err := c.SignVersion(ctx, f, v, signer, ""); !errors.Is(err, ErrNotEncrypted) {
+	if _, err := c.Signatures().SignVersion(ctx, f, v, signer, ""); !errors.Is(err, ErrNotEncrypted) {
 		t.Fatalf("sign: %v", err)
 	}
 	other := filepath.Join(dir, "other.amqhora")
@@ -242,5 +242,36 @@ func TestConnectionIsDefensiveAndBounded(t *testing.T) {
 		if err := c.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Role reads the column nodes.role as it is stored: nil without one, CORRUPT
+// for text that is not UTF-8, NOT_FOUND for an unknown node.
+func TestRole(t *testing.T) {
+	ctx := context.Background()
+	c := get[*Container](t)(Create(ctx, Memory))
+	defer c.Close()
+	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
+	if role, found, err := c.Role(ctx, f); err != nil || found || role != "" {
+		t.Fatalf("got %q %v %v", role, found, err)
+	}
+	if _, err := c.conn.ExecContext(ctx, "UPDATE nodes SET role = 'main-document' WHERE id = ?", f[:]); err != nil {
+		t.Fatal(err)
+	}
+	if role, found, err := c.Role(ctx, f); err != nil || !found || role != "main-document" {
+		t.Fatalf("got %q %v %v", role, found, err)
+	}
+	if _, _, err := c.Role(ctx, MustParseID("ffffffffffffffffffffffffffffffff")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("got %v", err)
+	}
+	for _, bad := range []string{"CAST(x'61ff' AS TEXT)"} { // a STRICT table stores nothing else
+		if _, err := c.conn.ExecContext(ctx, "UPDATE nodes SET role = "+bad+" WHERE id = ?", f[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := c.Role(ctx, f); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("%s: got %v", bad, err)
+		}
+		// the node itself still reads
+		get[Node](t)(c.Node(ctx, f))
 	}
 }

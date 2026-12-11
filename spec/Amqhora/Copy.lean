@@ -4,7 +4,7 @@ Amqhora specification: copying a file or folder.
 A copy is new: new IDs, no history. A file's copy has one version, "1", with
 the content and media type of the file's current version and no comment or
 author; a file without content stays without. Flags, `keepCopies`, sealed
-names and previews are copied; versions in the trash, soft-deleted nodes and
+names, previews and node properties are copied; versions in the trash, soft-deleted nodes and
 signatures are not.
 
 The new IDs come in the order the copy is made: each node (a folder before
@@ -75,6 +75,10 @@ def copyVersions (s : State) (plan : List (Node × Id × Option Id)) (now : Time
 def copyPreviews (s : State) (plan : List (Node × Id × Option Id)) (now : Time) : List Preview :=
   plan.flatMap fun (m, nid, _) => (s.previewsOf m.id).map fun q => { q with node := nid, createdAt := now }
 
+/-- The properties of the copied nodes. -/
+def copyNodeProps (s : State) (plan : List (Node × Id × Option Id)) : List NodeProp :=
+  plan.flatMap fun (m, nid, _) => (s.nodeProps.filter (·.node == m.id)).map fun p => { p with node := nid }
+
 end State
 
 /-- Copy a file or folder into `parent`, under `name` or its own name. -/
@@ -99,6 +103,7 @@ def copy (id parent : Id) (name : Option String) (ids : List Id) (now : Time) (s
   if s.depth parent + 1 + height > maxDepth then throw .nestedTooDeep
   return { s with nodes := s.nodes ++ State.copyNodes id parent newName plan now,
                   versions := s.versions ++ s.copyVersions plan now,
-                  previews := s.previews ++ s.copyPreviews plan now }
+                  previews := s.previews ++ s.copyPreviews plan now,
+                  nodeProps := s.nodeProps ++ s.copyNodeProps plan }
 
 end Amqhora

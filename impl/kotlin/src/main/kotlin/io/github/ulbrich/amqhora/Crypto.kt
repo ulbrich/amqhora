@@ -10,7 +10,7 @@ import org.bouncycastle.crypto.params.Argon2Parameters
 import org.bouncycastle.crypto.params.HKDFParameters
 import org.bouncycastle.crypto.params.KeyParameter
 
-// The primitives of field encryption (README 2.11): XChaCha20-Poly1305, HKDF-SHA-256 and Argon2id.
+// The primitives of field encryption (SPECIFICATION 2.11): XChaCha20-Poly1305, HKDF-SHA-256 and Argon2id.
 
 /** The first byte of every sealed value. */
 private const val SEALED_VERSION: Byte = 0x01

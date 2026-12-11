@@ -1,4 +1,4 @@
-//! Exchange with the rest of the world (README 2.13): a clean copy to share
+//! Exchange with the rest of the world (SPECIFICATION 2.13): a clean copy to share
 //! ([`clean_copy`]), and export ([`export`]) and import ([`import`]) as a
 //! folder, a ZIP file or an SQLite Archive.
 
@@ -91,7 +91,7 @@ impl<'a> ImportOptions<'a> {
     }
 }
 
-/// Options of [`Container::export_clean_copy`].
+/// Options of [`crate::Maintenance::clean_copy`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CleanCopyOptions {
     history: bool,

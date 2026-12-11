@@ -1,5 +1,5 @@
 #!/bin/sh
-# Copies schema/amqhora-1.sql into README.md and the implementations.
+# Copies schema/amqhora-1.sql into SPECIFICATION.md and the implementations.
 #   scripts/schema-sync.sh          write the copies
 #   scripts/schema-sync.sh --check  fail if a copy differs from the schema
 set -eu
@@ -8,13 +8,13 @@ schema=schema/amqhora-1.sql
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# README.md: the fenced block between the schema markers
+# SPECIFICATION.md: the fenced block between the schema markers
 awk -v f="$schema" '
   /<!-- schema:begin -->/ { print; print "```sql"; while ((getline l < f) > 0) print l; print "```"; skip = 1; next }
   /<!-- schema:end -->/ { skip = 0 }
   !skip
-' README.md > "$tmp/README.md"
-grep -q '<!-- schema:begin -->' README.md || { echo "README.md has no schema markers"; exit 1; }
+' SPECIFICATION.md > "$tmp/SPECIFICATION.md"
+grep -q '<!-- schema:begin -->' SPECIFICATION.md || { echo "SPECIFICATION.md has no schema markers"; exit 1; }
 
 # Dart
 {
@@ -33,7 +33,7 @@ grep -q '<!-- schema:begin -->' README.md || { echo "README.md has no schema mar
 cp "$schema" "$tmp/schema.sql"
 
 status=0
-for pair in "README.md:README.md" "schema.dart:impl/dart/lib/src/schema.dart" "schema.sql:impl/go/schema.sql" "schema.sql:impl/rust/schema.sql" \
+for pair in "SPECIFICATION.md:SPECIFICATION.md" "schema.dart:impl/dart/lib/src/schema.dart" "schema.sql:impl/go/schema.sql" "schema.sql:impl/rust/schema.sql" \
   "schema.sql:impl/kotlin/src/main/resources/io/github/ulbrich/amqhora/schema.sql"; do
   generated="$tmp/${pair%%:*}"
   target="${pair#*:}"

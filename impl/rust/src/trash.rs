@@ -1,5 +1,5 @@
 //! The version trash, pruning, emptying the trash and unused content. The
-//! checks, and their order, follow `spec/Amqhora/Trash.lean` (README 3.3).
+//! checks, and their order, follow `spec/Amqhora/Trash.lean` (SPECIFICATION 3.3).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -8,44 +8,11 @@ use rusqlite::params;
 use crate::chains::{Budgets, SkipWalk};
 use crate::container::{Container, Inner};
 use crate::error::{Code, Error, Result, fail};
+use crate::groups::{Maintenance, Trash};
 use crate::id::Id;
 use crate::rows::RowExt;
 
 impl Container {
-    /// Moves one version of a file to the trash. `IN_TRASH` if the version is
-    /// there already or the file is in the trash, `NOT_WRITABLE` for a
-    /// read-only file, `IS_HEAD` for the current version.
-    pub fn soft_delete_version(&self, file: Id, version: Id) -> Result<()> {
-        self.change(|i, now| {
-            let n = i.file(file)?;
-            let v = i.version_of(&n, version)?;
-            if v.is_deleted() {
-                return Err(fail(Code::InTrash, format!("version {version} is in the trash already")));
-            }
-            i.check_writable(&n)?;
-            if n.head == Some(version) {
-                return Err(fail(Code::IsHead, format!("version {version} is the current one")));
-            }
-            i.conn.prepare_cached("UPDATE versions SET deleted_at = ? WHERE id = ?")?.execute(params![now, version])?;
-            Ok(())
-        })
-    }
-
-    /// Takes one version of a file out of the trash. `NOT_IN_TRASH` unless
-    /// the version is soft-deleted.
-    pub fn restore_version(&self, file: Id, version: Id) -> Result<()> {
-        self.change(|i, _| {
-            let n = i.file(file)?;
-            let v = i.version_of(&n, version)?;
-            if !v.is_deleted() {
-                return Err(fail(Code::NotInTrash, format!("version {version} is not in the trash")));
-            }
-            i.check_writable(&n)?;
-            i.conn.prepare_cached("UPDATE versions SET deleted_at = NULL WHERE id = ?")?.execute([version])?;
-            Ok(())
-        })
-    }
-
     /// Sets how many previous versions per branch a file keeps (`None`: every
     /// version) and prunes the others at once. A new file keeps 0: only the
     /// current version and the tip of every branch. Every write and revert
@@ -75,14 +42,16 @@ impl Container {
             i.prune(file)
         })
     }
+}
 
+impl Trash<'_> {
     /// Deletes for good everything in the trash that can be: every
     /// soft-deleted node with everything inside it (unless something inside
     /// was made non-deletable), then every soft-deleted version of a writable
     /// file outside the trash. Their IDs are kept as tombstones. Content stays
-    /// until [`Container::gc_blobs`].
-    pub fn empty_trash(&self) -> Result<()> {
-        self.change(|i, _| {
+    /// until [`Maintenance::collect_garbage`].
+    pub fn empty(&self) -> Result<()> {
+        self.c.change(|i, _| {
             for id in i.select_ids("SELECT id FROM nodes WHERE deleted_at IS NOT NULL", [])? {
                 if i.subtree_has_non_deletable(id)? {
                     continue;
@@ -108,10 +77,46 @@ impl Container {
         })
     }
 
+    /// Moves one version of a file to the trash. `IN_TRASH` if the version is
+    /// there already or the file is in the trash, `NOT_WRITABLE` for a
+    /// read-only file, `IS_HEAD` for the current version.
+    pub fn delete_version(&self, file: Id, version: Id) -> Result<()> {
+        self.c.change(|i, now| {
+            let n = i.file(file)?;
+            let v = i.version_of(&n, version)?;
+            if v.is_deleted() {
+                return Err(fail(Code::InTrash, format!("version {version} is in the trash already")));
+            }
+            i.check_writable(&n)?;
+            if n.head == Some(version) {
+                return Err(fail(Code::IsHead, format!("version {version} is the current one")));
+            }
+            i.conn.prepare_cached("UPDATE versions SET deleted_at = ? WHERE id = ?")?.execute(params![now, version])?;
+            Ok(())
+        })
+    }
+
+    /// Takes one version of a file out of the trash. `NOT_IN_TRASH` unless
+    /// the version is soft-deleted.
+    pub fn restore_version(&self, file: Id, version: Id) -> Result<()> {
+        self.c.change(|i, _| {
+            let n = i.file(file)?;
+            let v = i.version_of(&n, version)?;
+            if !v.is_deleted() {
+                return Err(fail(Code::NotInTrash, format!("version {version} is not in the trash")));
+            }
+            i.check_writable(&n)?;
+            i.conn.prepare_cached("UPDATE versions SET deleted_at = NULL WHERE id = ?")?.execute([version])?;
+            Ok(())
+        })
+    }
+}
+
+impl Maintenance<'_> {
     /// Deletes the content that no version uses any more, also no version in
     /// the trash.
-    pub fn gc_blobs(&self) -> Result<()> {
-        self.change(|i, _| {
+    pub fn collect_garbage(&self) -> Result<()> {
+        self.c.change(|i, _| {
             i.conn.execute(
                 "DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)",
                 [],

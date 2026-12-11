@@ -106,6 +106,14 @@ theorem setProperty_blobs {key value s s'} (h : setProperty key value s = .ok s'
   simp only [setProperty] at h; chunk_same h
 theorem removeProperty_blobs {key s s'} (h : removeProperty key s = .ok s') : s'.blobs = s.blobs := by
   simp only [removeProperty] at h; chunk_same h
+theorem setNodeProperty_blobs {id key value s s'} (h : setNodeProperty id key value s = .ok s') : s'.blobs = s.blobs := by
+  simp only [setNodeProperty] at h; chunk_same h
+theorem removeNodeProperty_blobs {id key s s'} (h : removeNodeProperty id key s = .ok s') : s'.blobs = s.blobs := by
+  simp only [removeNodeProperty] at h; chunk_same h
+theorem registerExtension_blobs {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') : s'.blobs = s.blobs := by
+  simp only [registerExtension] at h; chunk_same h
+theorem removeExtension_blobs {name s s'} (h : removeExtension name s = .ok s') : s'.blobs = s.blobs := by
+  simp only [removeExtension] at h; chunk_same h
 theorem setPreview_blobs {node image maxPx now s s'} (h : setPreview node image maxPx now s = .ok s') :
     s'.blobs = s.blobs := by
   simp only [setPreview, requireKey] at h; chunk_same h
@@ -117,8 +125,6 @@ theorem removePreviews_blobs {node s s'} (h : removePreviews node s = .ok s') : 
 theorem signVersion_blobs {file version sid signer publicKey now s s'}
     (h : signVersion file version sid signer publicKey now s = .ok s') : s'.blobs = s.blobs := by
   simp only [signVersion] at h; chunk_same h
-theorem augmentSignature_blobs {sid a s s'} (h : augmentSignature sid a s = .ok s') : s'.blobs = s.blobs := by
-  rw [augmentSignature_shape h]
 theorem signContainer_blobs {sid signer publicKey now s s'}
     (h : signContainer sid signer publicKey now s = .ok s') : s'.blobs = s.blobs := by
   simp only [signContainer] at h; chunk_same h
@@ -241,6 +247,7 @@ theorem op_blobInv {op : Op} {s s' : State} (bi : BlobInv s) (h : op.apply s = .
     obtain ⟨-, -, rfl⟩ := createNode_ok h; exact bi.of_eq rfl rfl rfl
   | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩ <;> exact bi.of_eq rfl rfl rfl
   | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩ <;> exact bi.of_eq rfl rfl rfl
+  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ <;> exact bi.of_eq rfl rfl rfl
   | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact bi.of_eq rfl rfl rfl
   | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact bi.of_eq rfl rfl rfl
   | purge => obtain ⟨-, rfl⟩ := purge_ok h; exact bi.removeNodes _
@@ -255,6 +262,10 @@ theorem op_blobInv {op : Op} {s s' : State} (bi : BlobInv s) (h : op.apply s = .
     exact (bi.addVersion _ _ blob _ _ _ _ (bi.chunks blob hb)).removeVersions _
   | setProperty => exact bi.of_eq (setProperty_same h).2.1 (setProperty_blobs h) (op_chunkSize h)
   | removeProperty => exact bi.of_eq (removeProperty_same h).2.1 (removeProperty_blobs h) (op_chunkSize h)
+  | setNodeProperty => exact bi.of_eq (setNodeProperty_same h).2.1 (setNodeProperty_blobs h) (op_chunkSize h)
+  | removeNodeProperty => exact bi.of_eq (removeNodeProperty_same h).2.1 (removeNodeProperty_blobs h) (op_chunkSize h)
+  | registerExtension => exact bi.of_eq (registerExtension_same h).2.1 (registerExtension_blobs h) (op_chunkSize h)
+  | removeExtension => exact bi.of_eq (removeExtension_same h).2.1 (removeExtension_blobs h) (op_chunkSize h)
   | softDeleteVersion =>
     obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h
     exact bi.setVersionDeleted _ _
@@ -278,7 +289,6 @@ theorem op_blobInv {op : Op} {s s' : State} (bi : BlobInv s) (h : op.apply s = .
   | signVersion => exact bi.of_eq (signVersion_same h).2.1 (signVersion_blobs h) (op_chunkSize h)
   | signContainer => exact bi.of_eq (signContainer_same h).2.1 (signContainer_blobs h) (op_chunkSize h)
   | verify => exact verify_ok h ▸ bi
-  | augmentSignature => exact bi.of_eq (augmentSignature_same h).2.1 (augmentSignature_blobs h) (op_chunkSize h)
   | addKey => exact bi.of_eq (addKey_same h).2.1 (addKey_blobs h) (op_chunkSize h)
   | unlock => exact bi.of_eq (unlock_same h).2.1 (unlock_blobs h) (op_chunkSize h)
   | lock => exact bi.of_eq (lock_same h).2.1 (lock_blobs h) (op_chunkSize h)

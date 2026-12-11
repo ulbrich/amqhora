@@ -43,7 +43,7 @@ func (n Node) IsFolder() bool { return n.Kind == KindFolder }
 // IsFile reports whether n is a file.
 func (n Node) IsFile() bool { return n.Kind == KindFile }
 
-// IsDeleted reports whether n itself is soft-deleted; see Container.IsInTrash
+// IsDeleted reports whether n itself is soft-deleted; see Trash.Contains
 // for nodes inside a soft-deleted folder.
 func (n Node) IsDeleted() bool { return !n.DeletedAt.IsZero() }
 

@@ -114,9 +114,9 @@ def signatureJson (g : Signature) : Json :=
     ("id", toJson (uuid g.id)),
     ("scope", toJson (if g.version.isSome then "version" else "container")),
     ("version", optId g.version),
-    ("scheme", toJson (if g.cms.isSome then "cms" else "ed25519")),
+    ("scheme", toJson (if g.cms then "cms" else "ed25519")),
     ("signer", optStr g.signer),
-    ("public_key", if g.cms.isSome then Json.null else toJson g.publicKey),
+    ("public_key", if g.cms then Json.null else toJson g.publicKey),
     ("payload", toJson g.payload),
     ("created_at", toJson g.createdAt)]
 
@@ -129,7 +129,8 @@ def keyJson (s : State) (k : KeyWrap) : Json :=
               ("label", optStr k.label), ("created_at", toJson k.createdAt)]
 
 /-- The canonical dump: nodes, versions and tombstones sorted by ID, blobs by
-hash, app properties by key, previews by node and size, signatures and key
+hash, app properties by key, node properties by node and key, the register of
+extension tables by name, previews by node and size, signatures and key
 wrappings by ID; whether the connection holds the data key. -/
 def stateJson (s : State) : Json :=
   let nodes := s.nodes.toArray.qsort (fun a b => a.id < b.id)
@@ -149,6 +150,12 @@ def stateJson (s : State) : Json :=
                   ("version", version)])),
     ("properties", Json.arr (props.map fun (k, v) =>
       Json.mkObj [("key", toJson k), ("value", toJson v)])),
+    ("node_properties", Json.arr ((s.nodeProps.toArray.qsort fun a b =>
+        a.node < b.node || (a.node == b.node && a.key < b.key)).map fun p =>
+      Json.mkObj [("node", toJson (uuid p.node)), ("key", toJson p.key), ("value", toJson p.value)])),
+    ("extension_tables", Json.arr ((s.extensions.toArray.qsort fun a b => a.name < b.name).map fun e =>
+      Json.mkObj [("name", toJson e.name), ("purpose", toJson e.purpose), ("owner", optStr e.owner),
+                  ("changed_at", toJson e.changedAt)])),
     ("previews", Json.arr (previews.map (previewJson s))),
     ("signatures", Json.arr ((s.signatures.toArray.qsort (fun a b => a.id < b.id)).map signatureJson)),
     ("keys", Json.arr ((s.keys.toArray.qsort (fun a b => a.id < b.id)).map (keyJson s))),
@@ -159,24 +166,11 @@ def secretJson (pre : String) : Secret → List (String × Json)
   | .password text => [("op", toJson (pre ++ "password")), ("password", toJson text)]
   | .raw key => [("op", toJson (pre ++ "key")), ("raw_key", toJson (hexBytes key))]
 
-/-- The fields of a signing step that depend on the scheme: an Ed25519 key
-pair, or the CMS SignedData the library stores, and, if the library builds
-it, what the external signer gives it (`build`). -/
+/-- The key pair of an Ed25519 signing step. A row of scheme `cms` is not a
+library operation: `stepJson` writes it as an `sql` step. -/
 def keyJson' : SigKey → List (String × Json)
   | .ed25519 publicKey => [("private_key", toJson (seedOf publicKey.hex)), ("public_key", toJson publicKey.hex)]
-  | .cms c =>
-    [("scheme", toJson "cms"), ("signature", toJson c.der)] ++
-    match c.build with
-    | none => []
-    | some b =>
-      let stamp : List (String × Json) := match b.timestampToken with
-        | none => []
-        | some t => [("timestamp_token", toJson t),
-            ("tsa_anchors", Json.arr (b.tsaAnchors.map fun (a : Cert) => toJson a.der).toArray),
-            ("tsa_time", toJson b.tsaTime)]
-      [("build", Json.mkObj ([
-        ("certificates", Json.arr (b.certificates.map toJson).toArray), ("algorithm", toJson b.algorithm),
-        ("signing_time", jsonTime b.signingTime), ("raw_signature", toJson b.rawSignature)] ++ stamp))]
+  | .cms => [("scheme", toJson "cms")]
 
 def opJson : Op → List (String × Json)
   | .createFolder id parent name now =>
@@ -190,6 +184,9 @@ def opJson : Op → List (String × Json)
   | .move id parent now =>
     [("op", toJson "move"), ("id", toJson (uuid id)), ("parent", toJson (uuid parent)),
      ("now", toJson now)]
+  | .moveAs id parent name now =>
+    [("op", toJson "move_as"), ("id", toJson (uuid id)), ("parent", toJson (uuid parent)),
+     ("name", toJson name), ("now", toJson now)]
   | .softDelete id now =>
     [("op", toJson "soft_delete"), ("id", toJson (uuid id)), ("now", toJson now)]
   | .restore id newName now =>
@@ -241,18 +238,7 @@ def opJson : Op → List (String × Json)
   | .signContainer sid signer key now =>
     [("op", toJson "sign_container"), ("new_signature_id", toJson (uuid sid))] ++ keyJson' key ++
     [("signer", optStr signer), ("now", toJson now)]
-  | .verify sid o =>
-    [("op", toJson "verify"), ("id", toJson (uuid sid))] ++
-    (if o == default then [] else
-      [("anchors", Json.arr (o.anchors.map (toJson ·.der)).toArray), ("time", toJson o.time)])
-  | .augmentSignature sid a =>
-    let hexes (l : List String) := Json.arr (l.map toJson).toArray
-    [("op", toJson "augment_signature"), ("id", toJson (uuid sid)),
-     ("certificates", hexes a.certificates), ("crls", hexes a.crls), ("ocsp_responses", hexes a.ocspResponses),
-     ("timestamp_token", toJson a.tokenDer)] ++
-    (if a.tsaAnchors.isEmpty then [] else
-      [("tsa_anchors", hexes (a.tsaAnchors.map (·.der))), ("tsa_time", toJson a.tsaTime)]) ++
-    [("signature", toJson a.result.der)]
+  | .verify sid => [("op", toJson "verify"), ("id", toJson (uuid sid))]
   | .addKey wid secret label dataKey keyId now =>
     secretJson "add_" secret ++
     [("id", toJson (uuid wid)), ("label", optStr label), ("data_key", toJson (hexBytes dataKey.bytes)),
@@ -278,16 +264,45 @@ def opJson : Op → List (String × Json)
      ("media_type", toJson mediaType), ("comment", optStr comment), ("created_by", optStr createdBy)] ++
     (if nameSealed then [("sealed_name", toJson true)] else []) ++
     (if sealed then [("sealed", toJson true)] else []) ++ [("now", toJson now)]
+  | .setNodeProperty id key value =>
+    [("op", toJson "set_node_property"), ("id", toJson (uuid id)), ("key", toJson key), ("value", toJson value)]
+  | .removeNodeProperty id key =>
+    [("op", toJson "remove_node_property"), ("id", toJson (uuid id)), ("key", toJson key)]
+  | .registerExtension name purpose owner now =>
+    [("op", toJson "register_extension"), ("name", toJson name), ("purpose", toJson purpose),
+     ("owner", optStr owner), ("now", toJson now)]
+  | .removeExtension name => [("op", toJson "remove_extension"), ("name", toJson name)]
   | .rekey wid secret label dataKey keyId now =>
     [("op", toJson "rekey")] ++ (secretJson "" secret).filter (·.1 != "op") ++
     [("id", toJson (uuid wid)), ("label", optStr label), ("data_key", toJson (hexBytes dataKey.bytes)),
      ("key_id", toJson (uuid keyId)), ("now", toJson now)]
 
+/-- An `sql` step that stores a signature of scheme `cms` as another program
+would: the row the model adds, with a stand-in for the SignedData (an empty
+DER SEQUENCE), which the libraries never read. -/
+def cmsRowSql (sid : Id) (version : Option Id) (signer : Option String) (payload : String) (now : Time) :
+    List (String × Json) :=
+  let blob (h : String) := s!"x'{h}'"
+  let signerSql := match nonEmpty signer with
+    | some t => s!"CAST({blob (hexBytes t.toUTF8.toList)} AS TEXT)"
+    | none => "NULL"
+  let (scope, vid) := match version with
+    | some v => ("'version'", blob (uuid v))
+    | none => ("'container'", "NULL")
+  [("op", toJson "sql"), ("sql", toJson (
+    "INSERT INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, created_at) " ++
+    s!"VALUES ({blob (uuid sid)}, {scope}, {vid}, 'cms', {signerSql}, NULL, " ++
+    s!"{blob (hexBytes payload.toUTF8.toList)}, x'3000', {now})"))]
+
 /-- A step's fields. `data_key` and `key_id` only where the step would create
-the data key: the random source must then give exactly these bytes first. -/
+the data key: the random source must then give exactly these bytes first. A
+signature of scheme `cms` becomes an `sql` step. -/
 def stepJson (s : State) (op : Op) : List (String × Json) :=
   match op with
   | .addKey .. => if s.keys.isEmpty then opJson op else (opJson op).filter fun (k, _) => k != "data_key" && k != "key_id"
+  | .signVersion _ version sid signer .cms now =>
+    cmsRowSql sid (some version) signer (((s.findVersion? version).map s.versionPayload).getD "") now
+  | .signContainer sid signer .cms now => cmsRowSql sid none signer (s.containerPayload now) now
   | _ => opJson op
 
 structure Run where
@@ -295,25 +310,48 @@ structure Run where
   state : State
   errors : List String := []
 
-/-- Apply one operation, record the expected result and check the invariants. -/
+/-- The operation a `moveAs` must behave exactly like: `rename` when it stays
+in its folder, `move` when it keeps its name and the name is plain (a sealed
+name needs the key to compare, so its `moveAs` needs the key where `move` may
+not). -/
+def moveAsTwin (s : State) : Op → Option Op
+  | .moveAs id parent name now => do
+    let n ← s.find? id
+    if n.parent == some parent then return .rename id name now
+    if n.name == name && !n.nameSealed then return .move id parent now
+    none
+  | _ => none
+
+/-- Whether two operations fail with the same code or give the same state. -/
+def sameResult (s : State) (a b : Op) : Bool :=
+  match a.apply s, b.apply s with
+  | .ok x, .ok y => (stateJson x).compress == (stateJson y).compress
+  | .error e, .error f => e.code == f.code
+  | _, _ => false
+
+/-- Apply one operation, record the expected result and check the invariants
+(and that a `moveAs` that only renames or only moves is `rename` or `move`). -/
 def Run.step (r : Run) (caseName : String) (op : Op) : Except String Run := do
+  if let some twin := moveAsTwin r.state op then
+    unless sameResult r.state op twin do
+      throw s!"{repr op} differs from {repr twin} in case '{caseName}'"
   match op.apply r.state with
   | .ok s' =>
     unless s'.wellFormed do
       throw s!"invariant broken in case '{caseName}' after {repr op}"
     -- a query also gives its result
     let result := match op with
-      | .verify sid o =>
+      | .verify sid =>
         match s'.signatures.find? (·.id == sid) with
-        | some g =>
-          match s'.verifyStatus g o with
-          | .ok status => [("result", toJson status)]
-          | .error _ => []
+        | some g => [("result", toJson (s'.verifyResult g))]
         | none => []
       | _ => []
     return { r with steps := r.steps.push (Json.mkObj (stepJson r.state op ++ [("expect", toJson "ok")] ++ result)),
                     state := s' }
   | .error e =>
+    -- a row of scheme `cms` is stored with SQL, which checks nothing
+    if let .signVersion _ _ _ _ .cms _ := op then throw s!"a row of scheme cms fails in case '{caseName}'"
+    if let .signContainer _ _ .cms _ := op then throw s!"a row of scheme cms fails in case '{caseName}'"
     return { r with steps := r.steps.push (Json.mkObj (stepJson r.state op ++ [("expect", toJson e.code)])),
                     errors := e.code :: r.errors }
 
@@ -429,6 +467,48 @@ def scenarios : List (String × List (Time → Op)) := [
     .createFolder 2000 1001 "d", .createFile 2000 1002 "f", .createFolder 2001 0 "Y",
     .createFolder 2002 2001 "Z", .move 2001 1003, .move 2001 1002, .move 2002 1001, .move 2002 0,
     .move 2001 1001, .move 1100 0, .createFolder 2003 1001 "deeper"]),
+  ("move_as moves and renames in one change", [
+    .createFolder 1 0 "A", .createFolder 2 0 "B", .createFile 3 1 "a.txt", .createFile 4 2 "x.txt",
+    -- both at once: one changed_at, change_count + 1
+    .moveAs 3 2 "b.txt",
+    -- the same folder and name: nothing changes
+    .moveAs 3 2 "b.txt",
+    -- only the name (as rename), only the folder (as move)
+    .moveAs 3 2 "c.txt", .moveAs 3 1 "c.txt",
+    -- a folder moves with what is inside it
+    .moveAs 1 2 "A2", .moveAs 3 0 "a.txt", .moveAs 1 0 "A"]),
+  ("move_as: the first failing check wins", [
+    .createFolder 1 0 "A", .createFolder 2 1 "B", .createFile 3 0 "f.txt", .createFile 4 0 "g.txt",
+    .createFolder 5 0 "T", .createFile 6 5 "t", .createFolder 7 5 "U", .softDelete 5,
+    -- the node, then the target, then the name
+    .moveAs 99 98 "", .moveAs 0 98 "", .moveAs 3 98 "", .moveAs 3 4 "",
+    -- the name before a cycle, a cycle before the trash
+    .moveAs 1 2 "", .moveAs 1 2 "x", .moveAs 1 1 "x", .moveAs 5 7 "x",
+    -- the name before the trash, the trash before a taken name
+    .moveAs 3 5 "a/b", .moveAs 3 5 "t",
+    -- a taken name in the same folder and in another
+    .moveAs 3 0 "g.txt", .moveAs 3 1 "B", .moveAs 3 1 "f.txt"]),
+  ("move_as and the root", [
+    .createFile 1 0 "a", .createFolder 2 0 "F", .moveAs 0 0 "x", .moveAs 0 2 "x", .moveAs 7 0 "x",
+    .moveAs 2 2 "F", .moveAs 1 2 "a", .moveAs 1 0 "b", .moveAs 2 0 "F"]),
+  ("move_as and the trash", [
+    .createFolder 1 0 "F", .createFile 2 1 "a", .createFile 3 1 "b", .createFolder 4 0 "G",
+    .createFile 5 4 "a", .softDelete 1,
+    -- in its folder in the trash: a rename, and names there stay taken
+    .moveAs 3 1 "a", .moveAs 3 1 "c", .move 3 1,
+    -- out of the trash by moving, under a free name
+    .moveAs 3 4 "a", .moveAs 3 4 "c",
+    -- a soft-deleted node may take a name in use, and stays in the trash
+    .softDelete 5, .moveAs 5 1 "x", .moveAs 5 0 "G", .restore 5 none, .restore 5 (some "a2")]),
+  ("move_as keeps the flags", [
+    .createFile 1 0 "a.txt", .setWritable 1 false, .setDeletable 1 false, .createFolder 2 0 "F",
+    .setDeletable 2 false, .moveAs 1 2 "b.txt", .moveAs 2 0 "G", .moveAs 1 0 "a.txt",
+    .setWritable 1 true]),
+  ("move_as and the nesting limit", deepChain ++ [
+    .createFolder 300 0 "X", .createFolder 301 300 "Y",
+    .moveAs 300 254 "n", .moveAs 300 253 "n", .moveAs 300 254 "d", .moveAs 300 0 "X2",
+    .moveAs 301 254 "e", .moveAs 301 254 "f", .softDelete 255, .moveAs 300 255 "q",
+    .moveAs 300 254 "f"]),
   ("app properties", [
     setPropertyAt "app" "1", setPropertyAt "app" "2", setPropertyAt "" "x",
     setPropertyAt "ä" "", setPropertyAt (chars 255 'k') "x", setPropertyAt (chars 256 'k') "x",
@@ -696,6 +776,29 @@ def runRandomCase (name : String) (seed steps : Nat)
     r ← r.step name (op now)
   return (caseJson name chunkSize r, r.errors)
 
+/-- Random step of the tree slice with `moveAs`: often to the node's own folder
+or under its own name, so that the comparison with `rename` and `move`
+(`moveAsTwin`) has cases. -/
+def randomMoveAsOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
+  let (kind, x) := roll x
+  if kind < 500 then return randomOp s x
+  let ids := s.nodes.map (·.id)
+  let folders := (s.nodes.filter (·.kind != .file)).map (·.id)
+  let (r, x) := roll x
+  let target := if r < 50 then ids.foldl max 0 + 1 else pick ids x
+  let n? := s.find? target
+  let (r, x) := roll x
+  let parent :=
+    if r < 300 then (n?.bind (·.parent)).getD rootId
+    else if r < 350 then pick ids x
+    else pick folders x
+  let (r, x) := roll x
+  let name :=
+    if r < 100 then pick invalidNames x
+    else if r < 400 then (n?.map (·.name)).getD "a"
+    else pick validNames x
+  return (.moveAs target parent name, x)
+
 def treeCodes : List String :=
   [.notFound, .idTaken, .hardDeleted, .invalidName, .notAFolder, .isRoot, .nameTaken, .cycle,
    .inTrash, .notInTrash, .notDeletable, .notAFile, .nestedTooDeep, .invalidProperty].map
@@ -897,7 +1000,7 @@ def previewCodes : List String := [.notFound, .isRoot, .invalidPreview].map Erro
 
 /-! ### Signatures -/
 
-def verifyAt (sid : Id) : Time → Op := fun _ => .verify sid {}
+def verifyAt (sid : Id) : Time → Op := fun _ => .verify sid
 
 /-- Text with every kind of character RFC 8785 treats differently. -/
 def awkward : String := "say \"hi\" \\ back\x08\t\n\x0C\r \x01\x1F\x7F / é ✓ 😀"
@@ -936,7 +1039,11 @@ def signatureScenarios : List (String × List (Time → Op)) := [
     .createFile 1 0 "a.txt", w 1 101 "one", .signVersion 1 101 201 none (pk 0), w 1 102 "two",
     w 1 103 "three", verifyAt 201, .setKeepCopies 1 none, .setKeepCopies 1 (some 0),
     .softDeleteVersion 1 101, verifyAt 201, emptyTrashAt, verifyAt 201, w 1 104 "four",
-    .signVersion 1 104 202 none (pk 0), purgeAt 1, verifyAt 202])
+    .signVersion 1 104 202 none (pk 0), purgeAt 1, verifyAt 202]),
+  ("scheme cms is reserved: rows another program stored", [
+    .createFile 1 0 "a.txt", w 1 101 "hello", .signVersion 1 101 201 (some "Jane") .cms,
+    .signContainer 202 none .cms, .signVersion 1 101 203 none (pk 0), verifyAt 201, verifyAt 202,
+    verifyAt 203, verifyAt 999, w 1 102 "more", verifyAt 201, purgeAt 1, verifyAt 201, verifyAt 202])
 ]
 
 /-- Random step of the signatures slice: signing and verifying, with content
@@ -971,7 +1078,7 @@ def randomSignatureOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
   return (op, x)
 
 def signatureCodes : List String :=
-  [.notFound, .idTaken, .hardDeleted, .invalidText, .notAFile, .inTrash].map Error.code
+  [.notFound, .idTaken, .hardDeleted, .invalidText, .notAFile, .inTrash, .unsupportedVersion].map Error.code
 
 /-! ### Encryption -/
 
@@ -1018,6 +1125,19 @@ def encryptionScenarios : List (String × List (Time → Op)) := [
     .rename 3 "e.txt", .rename 3 "e.txt", .move 4 0, sealedFolder 6 0 "Other", sealedFile 7 6 "e.txt",
     lockAt, .move 3 6, .move 7 1, .softDelete 7, .rename 7 "z", .move 7 1, unlockPw "pw",
     .rename 7 "z"]),
+  ("move_as with sealed names", [
+    pw 10 "pw", sealedFolder 1 0 "S", sealedFile 2 1 "s.txt", sealedFile 8 1 "t.txt",
+    .createFolder 3 0 "P", .createFile 4 3 "p.txt", .createFolder 5 0 "Q", .createFile 6 5 "q.txt",
+    .createFolder 7 0 "E", .createFolder 9 0 "T", .softDelete 9, lockAt,
+    -- a sealed node's new name is sealed: the key even to keep the name, which move does not need
+    .moveAs 2 7 "s.txt", .move 2 7, .moveAs 2 1 "s.txt",
+    -- a plain name among sealed ones needs the key; among plain ones it does not
+    .moveAs 4 1 "x", .moveAs 4 5 "x", .moveAs 4 5 "x2",
+    -- the checks before the key
+    .moveAs 2 1 "", .moveAs 2 9 "s", .moveAs 1 1 "x",
+    -- a soft-deleted sealed node too
+    .softDelete 8, .moveAs 8 5 "q.txt", unlockPw "pw", .moveAs 8 5 "q.txt",
+    .moveAs 2 5 "q.txt", .moveAs 2 5 "new.txt", .moveAs 2 5 "new.txt", .moveAs 2 1 "new.txt"]),
   ("checks before the key", [
     pw 10 "pw", .createFolder 1 0 "F", .softDelete 1, lockAt, sealedFile 2 0 "", sealedFile 2 9 "a",
     sealedFile 2 1 "a", sealedFile 10 0 "a", sealedFile 2 0 "a", unlockPw "pw", sealedFile 2 0 "a",
@@ -1077,7 +1197,10 @@ def encryptionScenarios : List (String × List (Time → Op)) := [
     unlockPw "pw", rekeyPw 10 "new", rekeyPw 20 "", rekeyPw 20 "new" (some tooLongAuthor),
       rekeyPw 20 "new" (some (chars 1024 'a')), lockAt, unlockPw "pw", unlockRaw (rawKey 0), unlockPw "new",
     .signVersion 1 101 202 none (pk 0), rekeyPw 21 "newer", verifyAt 202, purgeAt 1, rekeyPw 1 "newer", rekeyPw 21 "newer",
-    unlockPw "newer", rekeyPw 21 "again", rekeyPw 22 "again"])
+    unlockPw "newer", rekeyPw 21 "again", rekeyPw 22 "again"]),
+  ("scheme cms: a sealed version needs the key first", [
+    pw 10 "pw", sealedFile 1 0 "s", ws 1 101 "secret" (some "c"), .signVersion 1 101 201 none .cms, lockAt,
+    verifyAt 201, unlockPw "pw", verifyAt 201])
 ]
 
 /-- Scenarios of the encryption slice with their chunk size. The order of the
@@ -1215,7 +1338,7 @@ def copyCodes : List String :=
 
 Reading changes nothing, so a read is a step of the tests but not an `Op`. A
 write in pieces is `write` with its content split: the implementations stream
-it (README 3.1), and the result must be the one `write` gives. -/
+it (SPECIFICATION 3.1), and the result must be the one `write` gives. -/
 
 inductive Step where
   | op (o : Op)
@@ -1225,6 +1348,15 @@ inductive Step where
   /-- `write` (`writeSealed` if `sealed`) of the pieces' concatenation, with
   no comment and no author. -/
   | writePieces (sealed : Bool) (file vid : Id) (pieces : List String) (now : Time)
+  /-- `createFileWithContent` of the pieces' concatenation, with no comment
+  and no author: the streamed creation. -/
+  | createPieces (id parent : Id) (name : String) (nameSealed : Bool) (vid : Id) (pieces : List String)
+      (mediaType : String) (sealed : Bool) (now : Time)
+  /-- A full-text search (`search`): the hits as a set, by ID. -/
+  | search (query : String) (limit : Nat)
+  /-- A statement another program runs on the container. Only statements that
+  change nothing the dump shows: the search index. -/
+  | sql (stmt : String)
 
 /-- A step that is an operation. -/
 def o (f : Time → Op) : Time → Step := fun t => .op (f t)
@@ -1252,6 +1384,17 @@ def Run.runStep (r : Run) (caseName : String) : Step → Except String Run
     let last := Json.mkObj (stepJson r.state op ++
       [("pieces", Json.arr (pieces.map toJson).toArray), ("expect", toJson "ok")])
     return { r' with steps := r'.steps.pop.push last }
+  | .createPieces id parent name nameSealed vid pieces mediaType sealed now => do
+    -- all checks run before the first piece is read, in the order of
+    -- `createFileWithContent`, and none depends on the content: a failing
+    -- case fails as `createFileWithContent` does
+    let op := Op.createFileWithContent id parent name nameSealed vid (String.join pieces) mediaType none none
+      sealed now
+    let r' ← r.step caseName op
+    let expect := if r'.errors.length == r.errors.length then "ok" else r'.errors.headD ""
+    let last := Json.mkObj (stepJson r.state op ++
+      [("pieces", Json.arr (pieces.map toJson).toArray), ("expect", toJson expect)])
+    return { r' with steps := r'.steps.pop.push last }
   | .readRange file version start stop =>
     let fields := [("op", toJson "read_range"), ("id", toJson (uuid file)), ("version_id", optId version),
       ("start", intJson start), ("end", match stop with | some e => intJson e | none => Json.null)]
@@ -1265,6 +1408,20 @@ def Run.runStep (r : Run) (caseName : String) : Step → Except String Run
     | .error e =>
       return { r with steps := r.steps.push (Json.mkObj (fields ++ [("expect", toJson e.code)])),
                       errors := e.code :: r.errors }
+  | .search query limit => do
+    let fields := [("op", toJson "search"), ("query", toJson query), ("limit", toJson limit)]
+    match search query limit r.state with
+    | .ok hits =>
+      if hits.length > limit then throw s!"more hits than the limit in case '{caseName}'"
+      return { r with steps := r.steps.push (Json.mkObj (fields ++ [("expect", toJson "ok"),
+        ("hits", Json.arr (hits.toArray.map fun h => Json.mkObj [("id", toJson (uuid h.id)),
+          ("version_id", optId h.version), ("path", toJson h.path)]))])) }
+    | .error e =>
+      return { r with steps := r.steps.push (Json.mkObj (fields ++ [("expect", toJson e.code)])),
+                      errors := e.code :: r.errors }
+  | .sql stmt =>
+    return { r with steps := r.steps.push (Json.mkObj [("op", toJson "sql"), ("sql", toJson stmt),
+      ("expect", toJson "ok")]) }
 
 def runSteps (name : String) (steps : List (Time → Step)) (chunkSize := defaultChunkSize) :
     Except String (Json × List String) := do
@@ -1277,6 +1434,10 @@ def runSteps (name : String) (steps : List (Time → Step)) (chunkSize := defaul
 
 def wp (file vid : Id) (pieces : List String) (sealed := false) : Time → Step :=
   .writePieces sealed file vid pieces
+
+def cp (id parent : Id) (name : String) (vid : Id) (pieces : List String) (mediaType := txt)
+    (sealed := false) (nameSealed := false) : Time → Step :=
+  .createPieces id parent name nameSealed vid pieces mediaType sealed
 
 /-- Byte ranges and writes in pieces, with their chunk size. -/
 def rangeScenarios : List (String × Nat × List (Time → Step)) := [
@@ -1329,8 +1490,212 @@ def rangeScenarios : List (String × Nat × List (Time → Step)) := [
     o (pw 10 "pw"), o (.createFile 1 0 "a.txt"), o (keepAll 1),
     wp 1 101 ["ab", "cdefg", "", "hij"] true, rr 1 0 none, rr 1 3 (some 9),
     wp 1 102 ["abcd", "efgh"] true, wp 1 103 [] true, o (w 1 104 "abcdefghij"),
-    wp 1 105 ["abcdefghij"] true, o lockAt, rr 1 0 none, rr 1 0 none (some 104)])
+    wp 1 105 ["abcdefghij"] true, o lockAt, rr 1 0 none, rr 1 0 none (some 104)]),
+  ("create a file in pieces", 4, [
+    cp 1 0 "a.txt" 101 ["ab", "cdefg", "", "hij"], rr 1 0 none, rr 1 3 (some 9),
+    cp 2 0 "b.txt" 102 [], rr 2 0 none, cp 3 0 "c.txt" 103 ["abcd", "efgh"],
+    -- the same content as another version is stored once
+    cp 4 0 "d.txt" 104 ["abcdefghij"], cp 5 0 "e.txt" 105 ["ä", "öü ✓"] md, rr 5 0 none,
+    -- the checks of create_file_with_content, in its order; a failure leaves no file
+    o (.createFolder 6 0 "F"), o (.softDelete 6), o (purgeAt 3),
+    cp 1 9 "" 101 ["a"], cp 3 9 "" 101 ["a"], cp 7 9 "" 101 ["a"], cp 7 9 "x" 101 ["a"],
+    cp 7 1 "x" 101 ["a"], cp 7 6 "x" 101 ["a"], cp 7 0 "a.txt" 101 ["a"], cp 7 0 "x" 101 ["a"],
+    cp 7 0 "x" 103 ["a"], cp 7 0 "x" 107 ["a"] "bad", cp 7 0 "x" 107 ["a", "b"] txt true,
+    cp 7 0 "x" 107 ["a", "b"] txt false true, cp 7 0 "x" 107 ["a", "b"], rr 7 0 none]),
+  ("create a sealed file in pieces", 4, [
+    o (pw 10 "pw"), cp 1 0 "s.txt" 101 ["ab", "cdefg", "", "hij"] txt true true, rr 1 0 none,
+    cp 2 0 "t.txt" 102 ["abcdefghij"] txt true, cp 3 0 "u.txt" 103 [] txt false true,
+    o lockAt, rr 1 2 (some 7), cp 4 0 "v.txt" 104 ["x"] txt true, cp 4 0 "v.txt" 104 ["x"] txt false true,
+    cp 4 0 "v.txt" 104 ["x"] "bad" true, o (unlockPw "pw"), cp 4 0 "v.txt" 104 ["x", "y"] txt true true])
 ]
+
+/-! ### Metadata: node properties, the register of extension tables, search
+
+Search is a read, like a byte range: a `search` step lists the hits the
+model's reference matcher finds, as a set. The queries are plain ASCII words,
+on which FTS5 and the reference agree. -/
+
+def np (id : Id) (key value : String) : Time → Step := fun _ => .op (.setNodeProperty id key value)
+def rnp (id : Id) (key : String) : Time → Step := fun _ => .op (.removeNodeProperty id key)
+def reg (name purpose : String) (owner : Option String := none) : Time → Step :=
+  fun t => .op (.registerExtension name purpose owner t)
+def unreg (name : String) : Time → Step := fun _ => .op (.removeExtension name)
+def srch (query : String) (limit := defaultSearchLimit) : Time → Step := fun _ => .search query limit
+def sqlAt (stmt : String) : Time → Step := fun _ => .sql stmt
+
+/-- The same as operations, for merge cases. -/
+def npOp (id : Id) (key value : String) : Time → Op := fun _ => .setNodeProperty id key value
+def rnpOp (id : Id) (key : String) : Time → Op := fun _ => .removeNodeProperty id key
+def regOp (name purpose : String) (owner : Option String := none) : Time → Op := .registerExtension name purpose owner
+def unregOp (name : String) : Time → Op := fun _ => .removeExtension name
+
+/-- `n` bytes of `ä` (two bytes each) and, if `n` is odd, one `a`. -/
+def bytesOfUmlauts (n : Nat) : String := longName (n / 2) ++ (if n % 2 == 1 then "a" else "")
+
+/-- An `INSERT` of a row for node `id` into the search index, as a damaged or
+foreign index could hold. -/
+def ghostRow (id : Id) (name : String) : String :=
+  s!"INSERT INTO cache_search (name, node_id) VALUES ('{name}', x'{uuid id}')"
+
+def metadataScenarios : List (String × List (Time → Step)) := [
+  ("node properties", [
+    o (.createFolder 1 0 "Docs"), o (.createFile 2 1 "a.txt"),
+    np 2 "title" "Invoice", np 1 "description" "All documents", np 0 "purpose" "the root may carry properties",
+    np 2 "title" "Invoice 2026", np 2 "title" "Invoice 2026", np 2 "Title" "keys are case-sensitive",
+    np 2 "tags" "[\"invoice\",\"2026\"]", np 2 "empty" "",
+    rnp 2 "title", rnp 2 "title", rnp 2 "missing", rnp 0 "purpose",
+    np 9 "title" "x", rnp 9 "title", np 9 "" "x", np 9 "k" (chars 65537 'v')]),
+  ("node property limits", [
+    o (.createFile 1 0 "a.txt"),
+    np 1 "" "x", np 1 (chars 255 'k') "x", np 1 (chars 256 'k') "x",
+    np 1 (bytesOfUmlauts 255) "x", np 1 (bytesOfUmlauts 256) "x",
+    np 1 "v" (chars 65536 'v'), np 1 "w" (chars 65537 'v'),
+    np 1 "u" (bytesOfUmlauts 65536), np 1 "u2" (bytesOfUmlauts 65537),
+    np 1 "" (chars 65537 'v'), np 1 (chars 256 'k') (chars 65537 'v')]),
+  ("node properties do not change the node", [
+    o (.createFolder 1 0 "F"), o (.createFile 2 1 "a.txt"), o (w 2 102 "x"),
+    o (.setWritable 2 false), np 2 "title" "read-only files take properties",
+    o (.softDelete 1), np 2 "description" "so do nodes in the trash", np 1 "title" "and soft-deleted ones",
+    rnp 2 "title", o (.restore 1 none),
+    o (pw 10 "pw"), o (sealedFile 3 0 "secret.txt"), np 3 "title" "plain text on a sealed node",
+    o lockAt, np 3 "description" "no key needed", rnp 3 "title"]),
+  ("hard delete removes node properties", [
+    o (.createFolder 1 0 "F"), o (.createFile 2 1 "a.txt"), o (.createFile 3 0 "b.txt"),
+    o (.createFile 4 0 "c.txt"),
+    np 1 "title" "folder", np 2 "title" "inside", np 3 "title" "kept", np 4 "title" "trashed",
+    o (purgeAt 1), np 2 "title" "gone", o (.softDelete 4), o emptyTrashAt, rnp 4 "title"]),
+  ("copies take node properties", [
+    o (.createFolder 1 0 "F"), o (.createFile 2 1 "a.txt"), o (w 2 102 "x"), o (.createFile 3 1 "b.txt"),
+    np 1 "title" "folder", np 2 "title" "file", np 2 "tags" "[\"x\"]",
+    o (copyAt 1 0 (some "G") [11, 12, 13, 14]), o (copyAt 2 0 none [21, 22])]),
+  ("the register of extension tables", [
+    reg "x_acme_invoices" "One row per invoice; node_id is the invoice file." (some "ACME Books 2.1"),
+    reg "x_acme_invoices" "One row per invoice; node_id is the invoice file." (some "ACME Books 2.1"),
+    reg "x_acme_invoices" "One row per invoice." (some "ACME Books 2.1"),
+    reg "x_acme_invoices" "One row per invoice." none,
+    reg "x_acme_invoices" "One row per invoice." (some ""),
+    reg "cache_thumbnails" "Derived: may be dropped at any time.",
+    reg "x_planned" "Registered before the table exists.",
+    unreg "x_planned", unreg "x_planned", unreg "x_never", unreg "not a table name",
+    reg "x_planned" "Registered again."]),
+  ("extension table names", [
+    reg "" "p", reg "x_" "p", reg "cache_" "p", reg "X_a" "p", reg "x_A" "p", reg "y_a" "p", reg "x-a" "p",
+    reg "x_ä" "p", reg "xa" "p", reg "x_a b" "p", reg "nodes" "p", reg "cache" "p", reg "x_a;" "p",
+    reg "x_a" "p", reg "x__" "p", reg "x_0" "p", reg "cache_search" "p",
+    reg ("x_" ++ chars 253 'a') "p", reg ("x_" ++ chars 254 'a') "p",
+    reg "bad" "", reg "bad" "p" (some (chars 1025 'o'))]),
+  ("extension purpose and owner limits", [
+    reg "x_a" "", reg "x_a" (chars 65536 'p'), reg "x_b" (chars 65537 'p'),
+    reg "x_c" (bytesOfUmlauts 65536), reg "x_d" (bytesOfUmlauts 65537),
+    reg "x_e" "p" (some (chars 1024 'o')), reg "x_f" "p" (some (chars 1025 'o')),
+    reg "x_g" "p" (some (bytesOfUmlauts 1025)), reg "x_h" "" (some (chars 1025 'o'))]),
+  ("search: names, properties and content", [
+    o (.createFolder 1 0 "Invoices"), o (.createFile 2 1 "march.txt"), o (w 2 102 "Total due: 300 EUR"),
+    o (.createFile 3 0 "notes.md"), o (w 3 103 "meeting notes about the budget" md),
+    np 3 "tags" "[\"budget\",\"2026\"]", np 1 "description" "Invoices from suppliers",
+    np 2 "title" "March invoice", np 2 "purpose" "Keep for ten years", np 2 "language" "german",
+    srch "invoice", srch "invoices", srch "budget", srch "2026", srch "march txt", srch "EUR 300",
+    srch "budget invoice", srch "MEETING", srch "notes", srch "md", srch "ten years", srch "german",
+    srch "nothing", srch "Invoices march"]),
+  ("search: the trash and the root", [
+    o (.createFolder 1 0 "Archive"), o (.createFile 2 1 "report.txt"), o (w 2 102 "yearly report"),
+    np 0 "title" "root title", srch "root", srch "report",
+    o (.softDelete 1), srch "report", srch "archive", o (.restore 1 none), srch "report",
+    o (.softDelete 2), srch "yearly", o (.restore 2 none), srch "yearly",
+    o (purgeAt 1), srch "report", srch "archive"]),
+  ("search: media types", [
+    o (cw 1 0 "a" 101 "alpha" "text/plain; charset=utf-8"), o (cw 2 0 "b" 102 "bravo" "application/json"),
+    o (cw 3 0 "c" 103 "charlie" "application/ld+json"), o (cw 4 0 "d" 104 "delta" "image/svg+xml"),
+    o (cw 5 0 "e" 105 "echo" "application/octet-stream"), o (cw 6 0 "f" 106 "foxtrot" "image/png"),
+    o (cw 7 0 "g" 107 "golf" "TEXT/Plain"), o (cw 8 0 "h" 108 "hotel" "application/yaml"),
+    o (cw 9 0 "i" 109 "india" "application/toml"), o (cw 10 0 "j" 110 "juliet" "application/javascript"),
+    o (cw 11 0 "k" 111 "kilo" "application/xml"), o (cw 12 0 "l" 112 "lima" "text/markdown; charset=utf-8"),
+    o (cw 13 0 "m" 113 "mike" "application/jsonx"), o (cw 14 0 "n" 114 "november" "application/vnd.x+json;v=1"),
+    srch "alpha", srch "bravo", srch "charlie", srch "delta", srch "echo", srch "foxtrot", srch "golf",
+    srch "hotel", srch "india", srch "juliet", srch "kilo", srch "lima", srch "mike", srch "november",
+    -- a new version of another type
+    o (w 5 115 "echo" txt), srch "echo", o (w 1 116 "alpha" "image/png"), srch "alpha"]),
+  ("search: sealed names and content", [
+    o (pw 10 "pw"), o (sealedFolder 1 0 "Secret"), o (.createFile 2 1 "visible.txt"), o (w 2 102 "plain words"),
+    o (sealedFile 3 0 "hidden.txt"), np 3 "title" "hidden title",
+    o (.createFile 4 0 "sealedcontent.txt"), o (ws 4 104 "secret words"),
+    srch "hidden", srch "visible", srch "secret", srch "sealedcontent", srch "words",
+    o lockAt, srch "visible", srch "secret", srch "words",
+    o (unlockPw "pw"), o (.createFile 5 0 "later.txt"), o (w 5 105 "secret words"), o (sealAt 5), srch "secret",
+    srch "later"]),
+  ("search: changes are found", [
+    o (.createFile 1 0 "draft.txt"), o (keepAll 1), o (w 1 101 "first words"), srch "first", srch "draft",
+    o (.rename 1 "final.txt"), srch "draft", srch "final",
+    np 1 "title" "Quarterly report", srch "quarterly", np 1 "title" "Annual report", srch "quarterly",
+    srch "annual", o (w 1 102 "second words"), srch "first", srch "second",
+    rnp 1 "title", srch "annual", o (.setHead 1 101), srch "first", srch "second",
+    o (.createFolder 2 0 "Box"), o (.move 1 2), srch "final", o (.createFile 3 2 "other.txt"), srch "box"]),
+  ("search: queries and limits", [
+    o (.createFile 1 0 "one.txt"), o (.createFile 2 0 "two.txt"),
+    srch "", srch " ", srch "   ", srch (chars 4096 'a'), srch (chars 4097 'a'),
+    srch "\"unclosed", srch "a.b", srch "(a",
+    srch "one" 0, srch "one" 1001, srch "one" 1, srch "txt" 1000, srch "one" 1000,
+    srch "" 0, srch (chars 4097 'a') 1001]),
+  ("search: a damaged index is rebuilt", [
+    o (.createFile 1 0 "real.txt"), srch "real",
+    sqlAt (ghostRow 99 "ghost"), srch "ghost", srch "real",
+    sqlAt "UPDATE cache_search SET name = 'renamed elsewhere'", srch "renamed", srch "real",
+    sqlAt "DROP TABLE cache_search", srch "real",
+    sqlAt "DROP TABLE cache_search", sqlAt "CREATE TABLE cache_search (name TEXT, node_id BLOB)",
+    sqlAt "INSERT INTO cache_search VALUES ('ghost', x'00000000000000000000000000000063')", srch "ghost",
+    srch "real",
+    sqlAt ("DROP TABLE cache_search"),
+    sqlAt ("CREATE VIRTUAL TABLE cache_search USING fts5(name, node_id UNINDEXED)"),
+    sqlAt (ghostRow 99 "ghost"), srch "ghost", srch "real"])
+]
+
+/-- Queries of the random metadata cases: words that names, properties and
+contents of the random steps hold, and some they do not. -/
+def randomQueries : List String := ["a", "b", "docs", "notes", "md", "hello", "world", "longer", "bytes",
+  "invoice", "draft", "nothing", "hello world", "a b"]
+def propertyKeys : List String := ["title", "description", "purpose", "tags", "language", ""]
+def propertyValues : List String := ["invoice", "a draft", "hello", "[\"docs\",\"2026\"]", "", "notes for b"]
+
+/-- Random step of the metadata slice: node properties and searches, with
+content and tree operations in between. -/
+def randomMetadataStep (s : State) (x : Nat) : (Time → Step) × Nat := Id.run do
+  let mut x := x
+  let (kind, x1) := roll x; x := x1
+  if kind < 450 then
+    let (op, x') := randomContentOp s x
+    return (fun t => .op (op t), x')
+  let ids := s.nodes.map (·.id)
+  let maxId := (s.nodes.map (·.id) ++ s.versions.map (·.id) ++ s.tombstones ++
+    s.versionTombstones.map (·.id)).foldl max 0
+  let (r, x1) := roll x; x := x1
+  let node := if r < 60 then maxId + 3 else pick ids x
+  let (_, x1) := roll x; x := x1
+  let key := pick propertyKeys x
+  let (_, x1) := roll x; x := x1
+  let value := pick propertyValues x
+  let (_, x1) := roll x; x := x1
+  let query := pick randomQueries x
+  let step : Time → Step :=
+    if kind < 700 then np node key value
+    else if kind < 800 then rnp node key
+    else if kind < 820 then reg (pick ["x_a", "cache_b", "x_A"] x) (pick ["p", "q", ""] x)
+    else srch query maxSearchLimit
+  return (step, x)
+
+def runRandomSteps (name : String) (seed : Nat) (chunkSize := defaultChunkSize) (steps : Nat := 40) :
+    Except String (Json × List String) := do
+  let mut r : Run := { state := State.empty created chunkSize }
+  let mut now := created
+  let mut x := nextRand (seed + 1)
+  for _ in [0:steps] do
+    now := now + 1000
+    let (step, x') := randomMetadataStep r.state x
+    x := x'
+    r ← r.runStep name (step now)
+  return (caseJson name chunkSize r, r.errors)
+
+def metadataCodes : List String :=
+  [.notFound, .invalidProperty, .invalidTable, .invalidQuery].map Error.code
 
 /-- Run the cases, check that every expected error code occurs, write the file. -/
 def generate (dir slice : String) (codes : List String)
@@ -1381,7 +1746,7 @@ def ed25519Vectors : List (String × String × String × String × String) := [
   ("RFC 8032, 7.1, TEST 3", (testKeys[2]!).1, (testKeys[2]!).2, "af82",
    "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a")]
 
-/-- Ed25519 verification edge cases (README 2.10): source, what the case
+/-- Ed25519 verification edge cases (SPECIFICATION 2.10): source, what the case
 tests, public key, message, signature (hex), and whether libsodium's
 `crypto_sign_verify_detached` accepts the signature. The first twelve are the
 cases of "Taming the many EdDSAs" (Chalkias, Garillot, Nikolaenko, 2020;
@@ -1526,7 +1891,7 @@ golang.org/x/crypto, checked with libsodium). -/
 def amqhoraVectors : Json :=
   let nonce := hexOf ⟨((List.range 24).map fun i => (0x40 + i).toUInt8).toArray⟩
   Json.mkObj [
-    ("source", toJson "README 2.11; sealed values computed with golang.org/x/crypto, checked with libsodium"),
+    ("source", toJson "SPECIFICATION 2.11; sealed values computed with golang.org/x/crypto, checked with libsodium"),
     ("data_key", toJson (hexBytes testDataKey)),
     ("key_id", toJson (uuid testKeyId)),
     ("seal_key", toJson (hexOf (derivedKey testDataKey "seal"))),
@@ -1614,8 +1979,7 @@ def Op.mapIds (f : Id → Id) : Op → Op
   | .removePreviews n => .removePreviews (f n)
   | .signVersion fl v sid g k t => .signVersion (f fl) (f v) (f sid) g k t
   | .signContainer sid g k t => .signContainer (f sid) g k t
-  | .verify sid o => .verify (f sid) o
-  | .augmentSignature sid a => .augmentSignature (f sid) a
+  | .verify sid => .verify (f sid)
   | .addKey wid sec l d k t => .addKey (f wid) sec l d k t
   | .removeKey wid => .removeKey (f wid)
   | .createSealed k id p n t => .createSealed k (f id) (f p) n t
@@ -1624,6 +1988,8 @@ def Op.mapIds (f : Id → Id) : Op → Op
   | .sealNode id => .sealNode (f id)
   | .createFileWithContent id p n ns v c m a b sd t => .createFileWithContent (f id) (f p) n ns (f v) c m a b sd t
   | .rekey wid sec l d k t => .rekey (f wid) sec l d k t
+  | .setNodeProperty id k v => .setNodeProperty (f id) k v
+  | .removeNodeProperty id k => .removeNodeProperty (f id) k
   | op => op
 
 /-- The other copy's ID offset in the tests. -/
@@ -1870,7 +2236,25 @@ def mergeScenarios : List (String × List (Time → Op) × List (Time → Op) ×
     [.setKeepCopies 1 (some maxKeep), w 1 103 "A"], [w 1 104 "B", w 1 105 "B2", w 1 106 "B3"], false, false),
   ("a locked merge", [pw 90 "pw", lockAt], [], [], false, false),
   ("different data keys", [pw 90 "pw"], [rekeyPw 91 "new"], [], false, false),
-  ("another container", [.createFile 1 0 "a"], [], [], false, true)
+  ("another container", [.createFile 1 0 "a"], [], [], false, true),
+  ("metadata: node properties from both sides", [.createFile 1 0 "a", npOp 1 "title" "base"],
+    [npOp 1 "title" "from A", npOp 1 "description" "only A", npOp 0 "purpose" "a"],
+    [npOp 1 "title" "from B", npOp 1 "tags" "[]", npOp 0 "purpose" "b", .createFile 20 0 "b", npOp 20 "title" "new"],
+    false, false),
+  ("metadata: a removed node property comes back", [.createFile 1 0 "a", npOp 1 "title" "t", npOp 1 "x" "y"],
+    [rnpOp 1 "title"], [npOp 1 "x" "z"], false, false),
+  ("metadata: properties of a node the other copy purged", [.createFolder 1 0 "F", .createFile 2 1 "x",
+      npOp 2 "title" "t"],
+    [purgeAt 1], [npOp 2 "description" "d", npOp 1 "title" "f", .createFile 20 0 "y", npOp 20 "title" "kept"],
+    false, false),
+  ("metadata: the register from both sides", [regOp "x_a" "base purpose"],
+    [regOp "x_a" "from A" (some "A app"), regOp "x_only_a" "p", unregOp "x_gone"],
+    [regOp "x_a" "from B", regOp "cache_b" "p" (some "B"), regOp "x_gone" "q"], false, false),
+  ("metadata: the register at equal times", [regOp "x_a" "base"],
+    [regOp "x_a" "aaa" (some "z"), regOp "x_b" "same" (some "a")],
+    [regOp "x_a" "bbb", regOp "x_b" "same" (some "b")], true, false),
+  ("metadata: a removed entry comes back", [regOp "x_a" "base", regOp "x_b" "base"],
+    [unregOp "x_a"], [regOp "x_b" "changed"], false, false)
 ]
 
 /-- File 1 with a head whose version string is 251 bytes long and ends in 99,
@@ -2072,163 +2456,6 @@ def mergeCodes : List String :=
     ["branch", "renamed", "cycle", "too_deep", "orphaned", "renumbered", "too_long", "restored", "unsigned"].map
       (s!"conflict {·}")
 
-/-! ### CMS signatures
-
-The fixtures in `fixtures/cms` (made by `scripts/cms-fixtures/main.go`)
-hold a test PKI and SignedData structures; `manifest.json` gives the facts
-about each that the model needs (`Cert`, `Cms`). -/
-
-structure CmsFixtures where
-  payloads : List (String × String)
-  certs : List (String × Cert)
-  sigs : List (String × Cms)
-
-def CmsFixtures.cert (fx : CmsFixtures) (name : String) : Cert :=
-  ((fx.certs.find? (·.1 == name)).map (·.2)).getD default
-
-def CmsFixtures.sig (fx : CmsFixtures) (name : String) : Cms :=
-  ((fx.sigs.find? (·.1 == name)).map (·.2)).getD default
-
-def CmsFixtures.payload (fx : CmsFixtures) (key : String) : String :=
-  ((fx.payloads.find? (·.1 == key)).map (·.2)).getD ""
-
-def readHex (path : String) : IO String := do
-  return hexBytes (← IO.FS.readBinFile path).toList
-
-def field {α} [Lean.FromJson α] (j : Json) (key : String) : IO α :=
-  IO.ofExcept (j.getObjValAs? α key |>.mapError (s!"manifest.json, {key}: " ++ ·))
-
-def loadCmsFixtures (dir : String) : IO CmsFixtures := do
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile (dir ++ "/manifest.json")))
-  let payloadsJson : Json ← field j "payloads"
-  let payloads ← ["version", "tampered", "container"].mapM fun k => do
-    return (k, ← field (α := String) payloadsJson k)
-  let mut certs : List (String × Cert) := []
-  for c in (← field (α := Array Json) j "certs") do
-    let name : String ← field c "name"
-    certs := certs ++ [(name, {
-      der := ← readHex s!"{dir}/certs/{name}.der",
-      subject := ← field c "subject", issuer := ← field c "issuer",
-      key := ← field c "key", signedBy := ← field c "signed_by",
-      ca := ← field c "ca", pathLen := ← field c "path_len",
-      certSign := ← field c "cert_sign", docSign := ← field c "doc_sign",
-      timeStamping := ← field c "time_stamping", unknownCritical := ← field c "unknown_critical",
-      notBefore := ← field c "not_before", notAfter := ← field c "not_after" })]
-  let fx0 : CmsFixtures := { payloads, certs, sigs := [] }
-  let certsOf (names : List String) := names.map fx0.cert
-  let mut sigs : List (String × Cms) := []
-  for g in (← field (α := Array Json) j "signatures") do
-    let name : String ← field g "name"
-    let attests : String ← field g "attests"
-    let timestamp ← match g.getObjValD "timestamp" with
-      | .null => pure none
-      | t => do
-        pure (some ({ ok := ← field t "ok", certs := certsOf (← field t "certs"),
-                      signer := fx0.cert (← field t "signer"), genTime := ← field t "gen_time",
-                      decodes := ← field t "decodes", inProfile := ← field t "in_profile" } : Timestamp))
-    let build ← match g.getObjValD "build" with
-      | .null => pure none
-      | b => do
-        let names : List String ← field b "certificates"
-        pure (some ({ certificates := (certsOf names).map (·.der), algorithm := ← field b "algorithm",
-                      signingTime := ← field b "signing_time", rawSignature := ← field b "raw_signature",
-                      timestampToken := ← field b "timestamp_token" } : CmsBuild))
-    sigs := sigs ++ [(name, {
-      der := ← readHex s!"{dir}/signatures/{name}.der", size := ← field g "size",
-      decodes := ← field g "decodes", inProfile := ← field g "in_profile",
-      certs := certsOf (← field g "certs"), signer := fx0.cert (← field g "signer"),
-      attests := if attests.isEmpty then "" else fx0.payload attests,
-      sigOk := ← field g "sig_ok", timestamp, build })]
-  return { fx0 with sigs }
-
-/-- The cases sign version 101 of file 1, "hello", written at 1700000002000,
-and the container at 1700000003000: the payloads the fixtures sign. -/
-def cmsBase : List (Time → Op) := [.createFile 1 0 "a.txt", w 1 101 "hello"]
-
-/-- The fixtures sign the payloads the model gives. -/
-def cmsPayloadsOk (fx : CmsFixtures) : Except String Unit := do
-  let mut st := State.empty created
-  let mut now := created
-  for op in cmsBase do
-    now := now + 1000
-    st ← (op now).apply st |>.mapError (·.code)
-  let some v := st.findVersion? 101 | throw "no version 101"
-  unless st.versionPayload v == fx.payload "version" do
-    throw s!"the fixtures sign another version payload than {st.versionPayload v}"
-  unless st.containerPayload (now + 1000) == fx.payload "container" do
-    throw s!"the fixtures sign another container payload than {st.containerPayload (now + 1000)}"
-
-/-- 2026-01-01, when the fixtures' signer certificates are valid (2023 to
-2030) and the one that expired is not (2023 to 2025). -/
-def cmsTime : Time := 1767225600000
-
-def cmsScenarios (fx : CmsFixtures) : List (String × List (Time → Op)) :=
-  let root := fx.cert "root"
-  let tsaRoot := fx.cert "tsa-root"
-  let other := fx.cert "other-root"
-  let anchors := [root, tsaRoot]
-  let sign (sid : Id) (name : String) (signer : Option String := none) : Time → Op :=
-    .signVersion 1 101 sid signer (.cms (fx.sig name))
-  let check (sid : Id) (as : List Cert := anchors) (t := cmsTime) : Time → Op :=
-    fun _ => .verify sid { anchors := as, time := t }
-  let leaf := fx.cert "signer-p256"
-  -- sign with a timestamper; the sign options name `as` at `t`
-  let stamped (sid : Id) (name : String) (as : List Cert := []) (t : Time := 0) : Time → Op :=
-    let c := fx.sig name
-    .signVersion 1 101 sid none (.cms { c with build := c.build.map ({ · with tsaAnchors := as, tsaTime := t }) })
-  let eachValid (names : List String) : List (Time → Op) :=
-    (names.zip (List.range names.length)).flatMap fun (n, i) => [sign (201 + i) n, check (201 + i)]
-  [
-  ("CMS signatures built by the library", cmsBase ++ [
-    sign 201 "p256" (some "Jane"), check 201, sign 202 "p384", check 202, sign 203 "rsa-pss", check 203,
-    sign 204 "rsa-pkcs1", check 204, .signVersion 1 101 205 none (pk 0), check 205, verifyAt 205]),
-  ("CMS: trust anchors and the time are the caller's", cmsBase ++ [
-    sign 201 "p256", verifyAt 201, check 201 [], check 201 [other], check 201 [other, root], check 201 [root],
-    check 201 [fx.cert "intermediate"], check 201 [leaf], check 201 [leaf, root],
-    check 201 anchors (leaf.notBefore - 1), check 201 anchors leaf.notBefore,
-    check 201 anchors leaf.notAfter, check 201 anchors (leaf.notAfter + 1)]),
-  ("a CMS signature of the container", cmsBase ++ [
-    .signContainer 201 (some "Jane") (.cms (fx.sig "container")), check 201, w 1 102 "more", check 201]),
-  ("CMS signatures that do not verify", cmsBase ++
-    eachValid ["bad-signature", "tampered-payload", "digest-mismatch", "wrong-signing-certificate"]),
-  ("CMS certificates: validity, key usage, path length", cmsBase ++
-    eachValid ["expired", "not-yet-valid", "key-usage", "chain-6", "chain-7", "path-len", "critical-extension"] ++
-    [check 201 anchors (fx.cert "signer-expired").notAfter]),
-  ("CMS timestamps", cmsBase ++
-    eachValid ["timestamped", "timestamped-late", "timestamp-wrong-imprint"] ++
-    [check 201 [root], check 201 [tsaRoot], check 201 [tsaRoot, root],
-     check 201 anchors (fx.cert "tsa").notAfter, check 201 anchors ((fx.cert "tsa").notAfter + 1)]),
-  ("CMS limits and profile", cmsBase ++
-    eachValid ["size-65536", "size-65537", "certs-8", "certs-9", "truncated", "sha1", "two-signers",
-      "no-signed-attributes", "no-signing-certificate", "unparsable-certificate"]),
-  ("CMS certificate profile", cmsBase ++
-    eachValid ["serial-negative", "serial-20-octets", "serial-21-octets", "v1-certificate", "p521-certificate",
-      "ed25519-certificate", "rsa-1024-certificate", "uri-san", "name-constraints"] ++
-    [check 208 anchors ((fx.cert "signer-uri-san").notAfter), check 208 anchors ((fx.cert "signer-uri-san").notAfter + 1)]),
-  ("CMS signing with a timestamp (CAdES-T)", cmsBase ++ [
-    stamped 201 "timestamp-built", check 201, check 201 [root], check 201 [tsaRoot],
-    stamped 202 "timestamp-built" [tsaRoot] cmsTime, check 202,
-    stamped 203 "timestamp-built" [root] cmsTime, stamped 203 "timestamp-built" [tsaRoot, root] cmsTime,
-    stamped 204 "timestamp-built" [tsaRoot] ((fx.cert "tsa").notAfter + 1),
-    stamped 204 "timestamp-built" [tsaRoot] (fx.cert "tsa").notAfter,
-    stamped 205 "timestamp-built-wrong-imprint", stamped 205 "timestamp-built-certs-9",
-    stamped 205 "timestamp-built-truncated", stamped 201 "timestamp-built-truncated",
-    .signVersion 9 101 205 none (.cms (fx.sig "timestamp-built-truncated")),
-    .signVersion 1 101 205 (some tooLongAuthor) (.cms (fx.sig "timestamp-built-wrong-imprint")), check 999]),
-  ("the first failing check wins for CMS", cmsBase ++ [
-    sign 1 "p256", sign 201 "p256" (some tooLongAuthor), .signVersion 9 101 201 none (.cms (fx.sig "p256")),
-    .signVersion 1 999 201 none (.cms (fx.sig "p256")), .signVersion 0 101 201 none (.cms (fx.sig "p256")),
-    sign 201 "truncated", sign 201 "p256", check 999,
-    .createFile 2 0 "b.txt", pw 11 "pw", ws 2 102 "secret" (some "note"),
-    .signVersion 2 102 202 none (.cms (fx.sig "truncated")), .signVersion 2 102 203 none (.cms (fx.sig "sha1")),
-    lockAt, .signVersion 2 102 204 none (.cms (fx.sig "p256")), check 202, check 203, check 201,
-    unlockPw "pw", check 202, check 203])
-  ]
-
-def cmsCodes : List String :=
-  [Error.notFound, .idTaken, .invalidText, .notAFile, .locked, .corrupt, .unsupportedVersion,
-    .invalidTimestamp].map Error.code
-
 def main (args : List String) : IO UInt32 := do
   let dir := args.headD "../conformance"
   unless hmacOk do
@@ -2243,7 +2470,9 @@ def main (args : List String) : IO UInt32 := do
   let randomSteps := 40
   let tree :=
     scenarios.map (fun (name, ops) => (runCase name ops, ops.length)) ++
-    (List.range 200).map fun i => (runRandomCase s!"random {i + 1}" i randomSteps, randomSteps)
+    (List.range 200).map (fun i => (runRandomCase s!"random {i + 1}" i randomSteps, randomSteps)) ++
+    (List.range 50).map fun i =>
+      (runRandomCase s!"random move_as {i + 1}" (900 + i) randomSteps randomMoveAsOp, randomSteps)
   let content :=
     contentScenarios.map (fun (name, chunk, ops) => (runCase name ops chunk, ops.length)) ++
     ((List.range 200).map fun i =>
@@ -2281,6 +2510,12 @@ def main (args : List String) : IO UInt32 := do
       (runRandomCase s!"random {i + 1}" (6000 + i) randomSteps randomCopyOp
         (if i % 2 == 0 then 4 else defaultChunkSize), randomSteps)
   unless ← generate dir "copy" copyCodes copies do return 1
+  let metadata :=
+    metadataScenarios.map (fun (name, steps) => (runSteps name steps, steps.length)) ++
+    (List.range 100).map fun i =>
+      (runRandomSteps s!"random {i + 1}" (8000 + i) (if i % 2 == 0 then 4 else defaultChunkSize) randomSteps,
+        randomSteps)
+  unless ← generate dir "metadata" metadataCodes metadata do return 1
   let merges :=
     mergeScenarios.map (fun (name, base, as, bs, tie, other) =>
       (runMergeCase name base as bs (tie := tie) (other := other), base.length + as.length + bs.length)) ++
@@ -2290,12 +2525,6 @@ def main (args : List String) : IO UInt32 := do
     (List.range 100).map fun i =>
       (runRandomMergeCase s!"random {i + 1}" (7000 + i) (if i % 2 == 0 then 4 else defaultChunkSize), 50)
   unless ← generate dir "merge" mergeCodes merges do return 1
-  let fx ← loadCmsFixtures "fixtures/cms"
-  if let .error msg := cmsPayloadsOk fx then
-    IO.eprintln msg
-    return 1
-  let cms := (cmsScenarios fx).map fun (name, ops) => (runCase name ops, ops.length)
-  unless ← generate dir "cms" cmsCodes cms do return 1
   unless ← ExchangeVectors.generate dir stateJson opJson do return 1
   writeCrypto dir
   return 0

@@ -1,5 +1,5 @@
 //! Content and versions. The checks, and their order, follow
-//! `spec/Amqhora/Content.lean` (README 3.3).
+//! `spec/Amqhora/Content.lean` (SPECIFICATION 3.3).
 
 use std::borrow::Cow;
 
@@ -84,7 +84,7 @@ impl VersionOptions {
     }
 
     /// Seals the new version's content, comment and author, and the file's
-    /// previews (README 2.11). It needs the container unlocked:
+    /// previews (SPECIFICATION 2.11). It needs the container unlocked:
     /// `NOT_ENCRYPTED` without any key, `LOCKED`. Only for
     /// [`Container::write`]: [`Container::revert`] copies whether the old
     /// version is sealed.

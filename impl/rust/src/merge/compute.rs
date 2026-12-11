@@ -15,11 +15,11 @@ use crate::signatures::version_payload;
 use crate::validation::{MAX_NAME_BYTES, MAX_VERSION_BYTES};
 
 use super::tree_fix::{TreeNode, tree_moves};
-use super::values::{MNode, MPreview, MSignature, MTombstone, MVersion, MergeCopy};
+use super::values::{MExtension, MNode, MPreview, MSignature, MTombstone, MVersion, MergeCopy};
 use super::{Conflict, ConflictKind};
 
 /// The merged state and its conflicts, computed as `merge` in
-/// `spec/Amqhora/Merge.lean` does, in the steps of README section 6. Every
+/// `spec/Amqhora/Merge.lean` does, in the steps of SPECIFICATION section 6. Every
 /// list is sorted by ID, like every list the model builds.
 pub(super) struct MergeResult<'a> {
     pub(super) a: &'a MergeCopy,
@@ -34,6 +34,7 @@ pub(super) struct MergeResult<'a> {
     pub(super) signatures: BTreeMap<Id, MSignature>,
     pub(super) properties: BTreeMap<String, String>,
     pub(super) node_properties: BTreeMap<(Id, String), SqlValue>,
+    pub(super) extensions: BTreeMap<String, MExtension>,
     pub(super) conflicts: Vec<Conflict>,
 
     /// Content no merged version uses.
@@ -78,6 +79,7 @@ impl<'a> MergeResult<'a> {
             signatures: BTreeMap::new(),
             properties: BTreeMap::new(),
             node_properties: BTreeMap::new(),
+            extensions: BTreeMap::new(),
             conflicts: Vec::new(),
             dropped_blobs: HashSet::new(),
             by_file: HashMap::new(),
@@ -808,8 +810,16 @@ impl<'a> MergeResult<'a> {
     }
 
     /// Step 9, app properties of the container and of every node that stays:
-    /// the union; of two values, the larger.
+    /// the union; of two values, the larger. The register of extension
+    /// tables: the union; of two entries of a name, the later
+    /// ([`MExtension`]'s order); a removal is not merged.
     fn merge_properties(&mut self) {
+        self.extensions = self.a.extensions.clone();
+        for (name, y) in &self.b.extensions {
+            if self.extensions.get(name).is_none_or(|x| x < y) {
+                self.extensions.insert(name.clone(), y.clone());
+            }
+        }
         self.properties = self.a.properties.clone();
         for (k, y) in &self.b.properties {
             // byte order is code point order

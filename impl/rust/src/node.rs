@@ -101,7 +101,7 @@ impl Node {
     }
 
     /// Whether the node itself is soft-deleted; see
-    /// [`Container::is_in_trash`](crate::Container::is_in_trash) for nodes
+    /// [`Trash::contains`](crate::Trash::contains) for nodes
     /// inside a soft-deleted folder.
     pub fn is_deleted(&self) -> bool {
         self.deleted_at.is_some()

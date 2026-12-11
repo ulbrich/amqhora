@@ -6,15 +6,17 @@ use std::path::{Path, PathBuf};
 use rusqlite::params;
 
 use super::{CleanCopyOptions, random_suffix};
-use crate::container::{Container, Inner, remove_database_files, sqlite_uri};
+use crate::container::{Inner, remove_database_files, sqlite_uri};
 use crate::error::{Error, Result};
+use crate::groups::Maintenance;
 
-impl Container {
+impl Maintenance<'_> {
     /// Writes a copy of the container to `path` without what should not
     /// travel with a shared file (rule R11): the trash, soft-deleted
     /// versions, tombstones, unused content, container signatures and,
     /// unless [`CleanCopyOptions::history`], every version but the current
-    /// one of each file. The
+    /// one of each file, and every derived `cache_` table such as the search
+    /// index. The
     /// copy gets a new container ID from the ID source: it was never shared,
     /// so it has nothing to merge with. Deleted content is overwritten and
     /// the copy is vacuumed, so its free pages hold nothing. Sealed values
@@ -24,9 +26,9 @@ impl Container {
     /// exists, without taking an ID. The copy is built under a temporary
     /// name next to `path`, which holds an empty file meanwhile, and renamed
     /// into place at the end. On failure nothing is left behind.
-    pub fn export_clean_copy(&self, path: impl AsRef<Path>, options: CleanCopyOptions) -> Result<()> {
+    pub fn clean_copy(&self, path: impl AsRef<Path>, options: CleanCopyOptions) -> Result<()> {
         let path = path.as_ref();
-        let inner = self.guard();
+        let inner = self.c.guard();
         // the name is ours from now on
         fs::OpenOptions::new().write(true).create_new(true).open(path)?;
         let mut left = Leftovers { placeholder: Some(path), temporary: None };
@@ -39,6 +41,7 @@ impl Container {
         // foreign_keys and secure_delete are on, as for every container
         let copy = Inner::connect(Some(&temporary), inner.sources())?;
         copy.transaction(true, |c| c.clean(options.history))?;
+        copy.conn.flush_prepared_statement_cache();
         copy.conn.execute_batch("VACUUM")?;
         copy.conn.close().map_err(|(_, e)| Error::Sqlite(e))?;
         fs::rename(&temporary, path)?;
@@ -74,8 +77,28 @@ impl Inner {
              DELETE FROM tombstones;
              DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash);",
         )?;
+        self.drop_derived_tables()?;
         self.conn.execute("UPDATE meta SET value = ? WHERE key = 'container_id'", [self.ids.next_id().to_string()])?;
         Ok(())
+    }
+}
+
+impl Inner {
+    /// Drops every `cache_` table, the search index included: derived data
+    /// may hold text of what a clean copy leaves out (rule R11). Virtual
+    /// tables go first, with their shadow tables.
+    fn drop_derived_tables(&self) -> Result<()> {
+        loop {
+            let name = self.row(
+                r"SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'cache\_%' ESCAPE '\'
+                  ORDER BY sql NOT LIKE 'CREATE VIRTUAL%', name LIMIT 1",
+                [],
+                |r| Ok(r.get_ref(0)?.as_bytes().map(<[u8]>::to_vec).unwrap_or_default()),
+            )?;
+            let Some(name) = name else { return Ok(()) };
+            let name = String::from_utf8(name).map_err(|_| Error::Internal("a table name is not UTF-8".into()))?;
+            self.conn.execute_batch(&format!("DROP TABLE \"{}\"", name.replace('"', "\"\"")))?;
+        }
     }
 }
 

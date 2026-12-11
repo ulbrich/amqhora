@@ -78,7 +78,7 @@ def maxInt64 : Int := 2 ^ 63 - 1
 def minInt64 : Int := -(2 ^ 63)
 
 /-- `changeCount + 1`, wrapping from the largest 64-bit integer to the
-smallest (two's complement) instead of failing (README 2.7). -/
+smallest (two's complement) instead of failing (SPECIFICATION 2.7). -/
 def bumpChangeCount (c : Int) : Int := if c ≥ maxInt64 then minInt64 else c + 1
 
 /-- A new node as the operations create it. -/
@@ -116,23 +116,18 @@ inductive Error where
   | invalidKey
   | signed
   | otherContainer
-  /-- Damage found by an operation. In the model `merge` reports it for a
-  copy whose root is missing, tombstoned, not of type root or has a parent,
-  and `verify` for a CMS signature that does not decode or is over a limit. -/
+  /-- Damage found by an operation. Only `merge` reports it in the model: a
+  copy whose root is missing, tombstoned, not of type root or has a parent. -/
   | corrupt
-  /-- Needs a newer library: in the model, a CMS signature outside the
-  profile of README 2.10. -/
+  /-- Needs a newer library: in the model, `verify` of a signature of scheme
+  `cms`, which is reserved (SPECIFICATION 2.10). -/
   | unsupportedVersion
-  /-- The RFC 3161 token a timestamper returned while signing is not one
-  `verify` would accept (README 2.10). -/
-  | invalidTimestamp
-  /-- Augmenting needs a CMS signature with a signature timestamp. -/
-  | notTimestamped
-  /-- A certificate, CRL or OCSP response given to augment a signature does
-  not decode or is outside the profile (README 2.10). -/
-  | invalidValidationData
-  /-- Augmenting would take a signature over a limit of README 2.10. -/
-  | signatureFull
+  /-- Not a name for an extension table: `x_` or `cache_`, then lowercase
+  ASCII letters, digits and `_`, at most 255 bytes. -/
+  | invalidTable
+  /-- A search query that is empty, too long or not valid FTS5, or a limit
+  outside 1 to 1,000. -/
+  | invalidQuery
   deriving DecidableEq, Repr
 
 def Error.code : Error → String
@@ -165,10 +160,8 @@ def Error.code : Error → String
   | .otherContainer => "OTHER_CONTAINER"
   | .corrupt => "CORRUPT"
   | .unsupportedVersion => "UNSUPPORTED_VERSION"
-  | .invalidTimestamp => "INVALID_TIMESTAMP"
-  | .notTimestamped => "NOT_TIMESTAMPED"
-  | .invalidValidationData => "INVALID_VALIDATION_DATA"
-  | .signatureFull => "SIGNATURE_FULL"
+  | .invalidTable => "INVALID_TABLE"
+  | .invalidQuery => "INVALID_QUERY"
 
 /-- A SHA-256 hash as 64 lowercase hex digits. -/
 abbrev Hash := String
@@ -233,206 +226,6 @@ structure Preview where
   sealed : Bool := false
   deriving DecidableEq, Repr, Inhabited
 
-/-! ### CMS signatures, abstractly
-
-The model does no cryptography and parses no DER. A CMS signature (README
-2.10) is described by the facts an implementation finds in its bytes; the
-conformance tests take them from the fixtures (`spec/fixtures/cms`). The
-model fixes how they combine: the order of the checks and which status or
-error code each outcome gives (`State.cmsStatus`). -/
-
-/-- What path validation needs to know about one X.509 certificate. -/
-structure Cert where
-  /-- The certificate, DER as hex (only for the conformance tests). -/
-  der : String := ""
-  /-- Subject and issuer names. Implementations compare the DER of the names
-  byte for byte. -/
-  subject : String
-  issuer : String
-  /-- Which key pair the certificate certifies, and which one signed it: `p`
-  issued `c` when `p.subject = c.issuer` and `p.key = c.signedBy` (the
-  signature verifies with `p`'s key, its algorithm in the profile). -/
-  key : Nat
-  signedBy : Nat
-  /-- Basic constraints with `cA` true. -/
-  ca : Bool := false
-  /-- `pathLenConstraint`, if there is one. -/
-  pathLen : Option Nat := none
-  /-- Key usage absent, or with `keyCertSign`. -/
-  certSign : Bool := true
-  /-- Key usage absent, or with `digitalSignature` or `nonRepudiation`. -/
-  docSign : Bool := true
-  /-- Extended key usage present, with `id-kp-timeStamping`. -/
-  timeStamping : Bool := false
-  /-- A critical extension other than key usage, basic constraints, extended
-  key usage, certificate policies and subject alternative name. -/
-  unknownCritical : Bool := false
-  /-- The validity period, Unix milliseconds, both ends included. -/
-  notBefore : Time
-  notAfter : Time
-  /-- The serial number (only compared, by CRLs and OCSP responses). -/
-  serial : Nat := 0
-  /-- Key usage absent, or with `cRLSign`. -/
-  crlSign : Bool := true
-  /-- Extended key usage present, with `id-kp-OCSPSigning`. -/
-  ocspSigning : Bool := false
-  /-- The `distributionPoint` names of its CRL distribution points, DER as
-  hex, compared byte for byte with a CRL's issuing distribution point. -/
-  crldp : List String := []
-  deriving DecidableEq, Repr, Inhabited
-
-/-- An RFC 3161 timestamp token over the signature value. -/
-structure Timestamp where
-  /-- The token's signature verifies with the TSA's certificate, its
-  message digest is that of its `TSTInfo`, and the `TSTInfo`'s message
-  imprint is the hash of the signature value it stamps. -/
-  ok : Bool
-  /-- The token's `certificates`, in stored order. -/
-  certs : List Cert
-  /-- The TSA's certificate. -/
-  signer : Cert
-  /-- `genTime`, Unix milliseconds. -/
-  genTime : Time
-  /-- The token decodes (a SignedData with a `TSTInfo`), and is in the
-  profile. -/
-  decodes : Bool := true
-  inProfile : Bool := true
-  deriving DecidableEq, Repr, Inhabited
-
-/-- What one CRL entry or OCSP `SingleResponse` says about a certificate. -/
-inductive RevStatus where
-  | good
-  | revoked (time : Time)
-  | unknown
-  deriving DecidableEq, Repr, Inhabited
-
-/-- One certificate a CRL lists or an OCSP response answers for: the
-issuer's name and key (an OCSP `CertID` holds their hashes; for a CRL they
-are the CRL's), the serial number, the status and, for OCSP, `thisUpdate`. -/
-structure RevEntry where
-  issuer : String := ""
-  issuerKey : Nat := 0
-  serial : Nat
-  status : RevStatus
-  thisUpdate : Time := 0
-  deriving DecidableEq, Repr, Inhabited
-
-/-- A CRL or an OCSP response in the `crls` of a SignedData (README 2.10),
-as the facts found in its bytes. -/
-structure RevInfo where
-  der : String := ""
-  /-- An OCSP response (`id-ri-ocsp-response`), else a CRL. -/
-  ocsp : Bool := false
-  decodes : Bool := true
-  inProfile : Bool := true
-  /-- Certificates in an OCSP response. -/
-  certCount : Nat := 0
-  /-- A CRL's issuer name. -/
-  issuer : String := ""
-  /-- The key whose signature verifies (none: `0`). -/
-  signedBy : Nat
-  /-- A CRL's `thisUpdate`. -/
-  thisUpdate : Time := 0
-  /-- An OCSP response's `producedAt` and `responderID`: by name (a
-  subject) or by key (`responderKey`). -/
-  producedAt : Time := 0
-  responderName : String := ""
-  responderByKey : Bool := false
-  responderKey : Nat := 0
-  /-- The first certificate, of the response's and then the SignedData's,
-  that `responderID` names: a delegated responder, if it is not the issuer. -/
-  responder : Option Cert := none
-  /-- A CRL's issuing distribution point: its `distributionPoint` (DER as
-  hex), `onlyContainsUserCerts`, `onlyContainsCACerts`. -/
-  idpPoint : Option String := none
-  onlyUser : Bool := false
-  onlyCA : Bool := false
-  /-- A CRL's revoked certificates (only `revoked`), an OCSP response's
-  `SingleResponse`s. -/
-  entries : List RevEntry := []
-  deriving DecidableEq, Repr, Inhabited
-
-/-- An `archive-time-stamp-v3` (CAdES-LTA): the token, and whether its
-`ats-hash-index-v3` and message imprint hold: the imprint is the hash the
-library computes, every hash in the index is that of an element still
-there, and the index covers the signature timestamp and every earlier
-archive timestamp. -/
-structure Archive where
-  ts : Timestamp
-  indexOk : Bool := true
-  deriving DecidableEq, Repr, Inhabited
-
-/-- How the library built a SignedData with an external signer: what the
-signer gave it. Only for the conformance tests, which replay the signer. -/
-structure CmsBuild where
-  /-- The signer's certificate, then the others it supplies, DER as hex. -/
-  certificates : List String
-  /-- `ecdsa-sha256`, `rsa-pss-sha256`, … (README 2.10). -/
-  algorithm : String
-  signingTime : Option Time
-  /-- What the signer returned for the signed attributes, hex. -/
-  rawSignature : String
-  /-- What the caller's timestamper returned for the signature value (an
-  RFC 3161 token, hex), if the caller gave one (CAdES-T); its facts are the
-  `Cms`'s `timestamp`. -/
-  timestampToken : Option String := none
-  /-- The sign options: anchors to check the TSA's path against (none: no
-  path check) and the time to check it at. -/
-  tsaAnchors : List Cert := []
-  tsaTime : Time := 0
-  deriving DecidableEq, Repr, Inhabited
-
-/-- A detached CMS SignedData as the facts found in its bytes. -/
-structure Cms where
-  /-- The DER as hex (only for the conformance tests). -/
-  der : String := ""
-  /-- Its length in bytes. -/
-  size : Nat
-  /-- The bytes decode as the ASN.1 types of README 2.10: ContentInfo,
-  SignedData, SignerInfo, X.509 certificates, attributes, the timestamp
-  token and its TSTInfo. -/
-  decodes : Bool := true
-  /-- Everything is in the profile of README 2.10 (versions, algorithms,
-  keys, one SignerInfo, the signed attributes it needs, the signer's
-  certificate inside, every certificate in the certificate profile). -/
-  inProfile : Bool := true
-  /-- The `certificates`, in stored order. -/
-  certs : List Cert := []
-  /-- The signer's certificate (found by issuer and serial number). -/
-  signer : Cert := default
-  /-- The payload whose hash the `message-digest` attribute holds (empty if
-  it is the hash of nothing in particular). -/
-  attests : String := ""
-  /-- The signature over the signed attributes verifies with the signer's
-  key, and `signing-certificate-v2` names the signer's certificate. -/
-  sigOk : Bool := true
-  timestamp : Option Timestamp := none
-  /-- The CRLs and OCSP responses of `crls`, in stored order. -/
-  revs : List RevInfo := []
-  /-- The archive timestamps, oldest first. -/
-  archives : List Archive := []
-  /-- How the library built it, if it did. -/
-  build : Option CmsBuild := none
-  deriving DecidableEq, Repr, Inhabited
-
-/-- What `augment_signature` is given and stores, as facts: the caller's
-certificates, CRLs and OCSP responses (DER as hex) and whether each decodes
-and is in the profile; what the timestamper returns; the TSA anchors and the
-time to check its path at (none: no path check); and the SignedData that
-results, with its size before the archive timestamp is added. -/
-structure Augment where
-  certificates : List String := []
-  crls : List String := []
-  ocspResponses : List String := []
-  dataOk : Bool := true
-  tokenDer : String := ""
-  token : Timestamp
-  tsaAnchors : List Cert := []
-  tsaTime : Time := 0
-  result : Cms
-  sizeBefore : Nat
-  deriving DecidableEq, Repr, Inhabited
-
 /-- A lowercase hex digit. -/
 def isHexLower (c : Char) : Bool := c.isDigit || ('a' ≤ c && c ≤ 'f')
 
@@ -457,43 +250,39 @@ structure DataKey where
 
 instance : Inhabited DataKey := ⟨⟨List.replicate 32 0, by simp⟩⟩
 
-/-- The two schemes, and what a signature stores besides its payload. -/
+/-- The two schemes. The libraries sign only with Ed25519. Scheme `cms` is
+reserved for CMS signatures (SPECIFICATION 2.10): `.cms` stands for a row of that
+scheme that another program stored, which the conformance tests insert with
+SQL. -/
 inductive SigKey where
   | ed25519 (publicKey : PublicKey)
-  | cms (c : Cms)
+  | cms
   deriving DecidableEq, Repr, Inhabited
 
 /-- One row of the `signatures` table, without the signature bytes: the model
 fixes what is signed, the implementations sign it with Ed25519 (checked
-against the test vectors of RFC 8032), or build a CMS SignedData. -/
+against the test vectors of RFC 8032). -/
 structure Signature where
   id : Id
   /-- `none` for a signature of the whole container. -/
   version : Option Id
   signer : Option String
-  /-- The Ed25519 public key as 64 hex digits; empty for CMS. -/
+  /-- The Ed25519 public key as 64 hex digits; empty for scheme `cms`. -/
   publicKey : String
   /-- The exact signed bytes: RFC 8785 canonical JSON. -/
   payload : String
   createdAt : Time
-  /-- `some` for scheme `cms`. -/
-  cms : Option Cms := none
+  /-- Scheme `cms`. -/
+  cms : Bool := false
   deriving DecidableEq, Repr, Inhabited
 
 def SigKey.publicKey : SigKey → String
   | .ed25519 k => k.hex
-  | .cms _ => ""
+  | .cms => ""
 
-def SigKey.cms? : SigKey → Option Cms
-  | .ed25519 _ => none
-  | .cms c => some c
-
-/-- What `verify` is given for a CMS signature: the trust anchors and the
-time to validate at (Unix milliseconds). Ed25519 ignores both. -/
-structure VerifyOpts where
-  anchors : List Cert := []
-  time : Time := 0
-  deriving DecidableEq, Repr, Inhabited
+def SigKey.isCms : SigKey → Bool
+  | .ed25519 _ => false
+  | .cms => true
 
 /-- The default for `meta.chunk_size`: 4 MiB. -/
 def defaultChunkSize : Nat := 4 * 1024 * 1024
@@ -513,23 +302,6 @@ def maxPropertyValueBytes : Nat := 65536
 def maxMediaTypeBytes : Nat := 255
 def maxCommentBytes : Nat := 65536
 def maxCreatedByBytes : Nat := 1024
-
-/-- Limits of a CMS signature (README 2.10, R13): its DER, the certificates
-in it, in a timestamp token and in an OCSP response, the CRLs and OCSP
-responses, the archive timestamps, and a certification path, signer and
-anchor included. The SignedData limits are those README 2.10 states and
-every library enforces today: 64 KiB and 8 certificates. Long-term
-validation (📐, not implemented yet) is planned to raise them to 1 MiB and
-32 certificates; the CRL, OCSP and archive limits below serve only that
-planned part of the model (`augmentSignature`), which no generated case
-uses yet. -/
-def maxCmsBytes : Nat := 65536
-def maxCmsCerts : Nat := 8
-def maxTokenCerts : Nat := 8
-def maxOcspCerts : Nat := 4
-def maxRevInfos : Nat := 32
-def maxArchives : Nat := 16
-def maxChainCerts : Nat := 6
 
 /-- What unlocks the data key: a password (`kdf = 'argon2id'`) or a 256-bit
 key from the app (`kdf = 'raw'`). The model compares secrets; the
@@ -558,6 +330,21 @@ structure KeyWrap where
   createdAt : Time
   deriving DecidableEq, Repr
 
+/-- One row of `node_properties`: a key and its text value on one node. -/
+structure NodeProp where
+  node : Id
+  key : String
+  value : String
+  deriving DecidableEq, Repr, Inhabited
+
+/-- One row of `extension_tables`: what an app-defined table is for. -/
+structure Extension where
+  name : String
+  purpose : String
+  owner : Option String
+  changedAt : Time
+  deriving DecidableEq, Repr, Inhabited
+
 /-- A container: its nodes, versions and blobs, and the IDs of hard-deleted
 nodes and versions. -/
 structure State where
@@ -584,6 +371,10 @@ structure State where
   /-- Whether this connection holds the data key. Not stored in the file:
   opening a container leaves it locked. -/
   unlocked : Bool := false
+  /-- Properties of nodes (`node_properties`): each node and key once. -/
+  nodeProps : List NodeProp := []
+  /-- The register of extension tables (`extension_tables`): each name once. -/
+  extensions : List Extension := []
   deriving Repr
 
 /-- A new container: just the root, created at `now`. -/
@@ -661,5 +452,27 @@ def previewMediaType (image : List UInt8) : Option String :=
 
 /-- An app property's value: at most 64 KiB. -/
 def validPropertyValue (v : String) : Bool := v.utf8ByteSize ≤ maxPropertyValueBytes
+
+def maxTableNameBytes : Nat := 255
+def maxOwnerBytes : Nat := 1024
+
+/-- A character of an extension table's name after its prefix. -/
+def tableNameChar (c : Char) : Bool := ('a' ≤ c && c ≤ 'z') || c.isDigit || c == '_'
+
+/-- An extension table's name: `x_` or `cache_`, then at least one lowercase
+ASCII letter, digit or `_`, at most 255 bytes in all. -/
+def validTableName (name : String) : Bool :=
+  name.utf8ByteSize ≤ maxTableNameBytes &&
+    (match name.toList with
+     | 'x' :: '_' :: rest => !rest.isEmpty && rest.all tableNameChar
+     | 'c' :: 'a' :: 'c' :: 'h' :: 'e' :: '_' :: rest => !rest.isEmpty && rest.all tableNameChar
+     | _ => false)
+
+/-- What an extension table is for: 1 to 65,536 bytes. -/
+def validPurpose (p : String) : Bool := 1 ≤ p.utf8ByteSize && p.utf8ByteSize ≤ maxPropertyValueBytes
+
+/-- The app that maintains an extension table: at most 1,024 bytes (an empty
+one is none). -/
+def validOwner (o : String) : Bool := o.utf8ByteSize ≤ maxOwnerBytes
 
 end Amqhora

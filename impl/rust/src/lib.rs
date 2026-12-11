@@ -7,7 +7,7 @@
 //! change.
 //!
 //! A broken rule of the format is an [`Error::Format`] with one of the codes
-//! of README 3.2; [`Error::code`] returns it. The checks, and their order,
+//! of SPECIFICATION 3.2; [`Error::code`] returns it. The checks, and their order,
 //! follow the specification (`spec/Amqhora/*.lean`), so the codes are the
 //! same in every implementation. Any other error comes from SQLite, the file
 //! system or a wrong argument.
@@ -34,9 +34,8 @@
 //!
 //! A [`Container`] can be shared between threads; its operations run one at
 //! a time. The callbacks it calls while it holds its lock, [`Clock`],
-//! [`IdSource`], [`RandomSource`], [`Ed25519Signer::sign`],
-//! [`CmsSigner::sign_cms`] and a CMS timestamper, must not call that
-//! container.
+//! [`IdSource`], [`RandomSource`] and [`Ed25519Signer::sign`], must not
+//! call that container.
 
 #![warn(missing_docs)]
 
@@ -50,52 +49,56 @@ macro_rules! child_step {
 }
 
 mod chains;
-mod cms;
 mod container;
 mod content;
 mod copy;
-mod der;
 mod dump;
 mod encryption;
 mod error;
 mod exchange;
+mod groups;
 mod id;
 mod maintenance;
 mod merge;
+mod metadata;
 mod node;
 mod options;
 mod previews;
 mod rows;
 mod schema;
 mod sealing;
+mod search;
 mod signatures;
 mod sources;
 mod streaming;
 mod trash;
 mod tree;
 mod validation;
-mod x509;
 mod zip;
 
 #[cfg(test)]
 mod tests;
 
-pub use cms::{
-    CmsAlgorithm, CmsKey, CmsSignOptions, CmsSigner, ExternalError, KeyCmsSigner, Timestamper, Verification,
-    VerifyOptions,
-};
 pub use container::{APPLICATION_ID, Container, FORMAT_VERSION, Info};
 pub use content::{Version, VersionOptions};
 pub use dump::{
-    Dump, DumpBlob, DumpKey, DumpNode, DumpPreview, DumpProperty, DumpSignature, DumpTombstone, DumpVersion,
+    Dump, DumpBlob, DumpExtension, DumpKey, DumpNode, DumpNodeProperty, DumpPreview, DumpProperty, DumpSignature,
+    DumpTombstone, DumpVersion,
 };
 pub use ed25519_dalek::SigningKey;
 pub use encryption::{DATA_KEY_SIZE, Kdf, KeyInfo, MAX_PASSWORD_BYTES};
 pub use error::{Code, Error, Result};
 pub use exchange::{Archive, CleanCopyOptions, ImportOptions};
+pub use groups::{
+    Encryption, Extensions, Maintenance, NodeProperties, Previews, Properties, Search, Signatures, Trash,
+};
 pub use id::{ContentHash, Id};
 pub use maintenance::{CheckOptions, Problem, ProblemKind};
 pub use merge::{Conflict, ConflictKind};
+pub use metadata::{
+    Extension, PROPERTY_DESCRIPTION, PROPERTY_LANGUAGE, PROPERTY_LICENSE, PROPERTY_PURPOSE, PROPERTY_SOURCE,
+    PROPERTY_TAGS, PROPERTY_TITLE, valid_extension_name,
+};
 pub use node::{Kind, Node};
 pub use options::{
     CreateOptions, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PASSES, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, NodeOptions,
@@ -103,11 +106,11 @@ pub use options::{
 };
 pub use previews::{MAX_PREVIEW_PX, MIN_PREVIEW_PX, Preview, preview_media_type};
 pub use schema::SCHEMA_VERSION;
+pub use search::{DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchHit};
 pub use signatures::{Ed25519Signer, Scheme, Signature, SignatureStatus};
 pub use sources::{Clock, IdSource, OsRandom, RandomSource, SystemClock, UuidV7Source};
 pub use streaming::{ContentReader, ReadOptions};
 pub use validation::{valid_media_type, valid_name};
-pub use x509::{Certificate, CmsHash};
 
 /// The version of this library, written to `meta.created_by` by default.
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");

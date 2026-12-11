@@ -1,4 +1,4 @@
-/// Text with its exact bytes. Names and other text are bytes (README 2.2),
+/// Text with its exact bytes. Names and other text are bytes (SPECIFICATION 2.2),
 /// but `utf8.decode`, and with it `package:sqlite3` for TEXT columns, drops
 /// a leading U+FEFF (a byte order mark).
 library;

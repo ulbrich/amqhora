@@ -6,7 +6,9 @@ use std::io::{self, Read};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use amqhora::{Code, Container, ContentReader, CreateOptions, Error, Id, RandomSource, ReadOptions, VersionOptions};
+use amqhora::{
+    Code, Container, ContentReader, CreateOptions, Error, Id, NodeOptions, RandomSource, ReadOptions, VersionOptions,
+};
 use common::*;
 
 const TEXT: &[u8] = b"0123456789abcdefghij!"; // 21 bytes, 6 chunks of 4
@@ -137,7 +139,7 @@ fn write_from_stores_what_write_stores() {
     let vb = c.write_from(b, source, "text/plain", VersionOptions::new().comment("c")).unwrap();
     assert_eq!(c.version(vb).unwrap().hash, c.version(va).unwrap().hash);
     assert_eq!(c.read(b).unwrap().unwrap(), TEXT);
-    assert_eq!(c.dump().unwrap().blobs.len(), 1);
+    assert_eq!(c.maintenance().dump().unwrap().blobs.len(), 1);
     // new content in its own blob, with chunks like write's
     let other = c.write_from(a, &b"streamed content"[..], "text/plain", VersionOptions::new()).unwrap();
     assert_eq!(c.read_version(a, other).unwrap(), b"streamed content");
@@ -195,25 +197,25 @@ fn write_from_checks_again_at_the_end() {
     let source = Meddler { r: TEXT, change: Some(|| c.set_writable(f, false).unwrap()) };
     assert_eq!(code(c.write_from(f, source, "text/plain", VersionOptions::new())), Code::NotWritable);
     assert!(c.versions(f).unwrap().is_empty());
-    assert!(c.dump().unwrap().blobs.is_empty());
+    assert!(c.maintenance().dump().unwrap().blobs.is_empty());
 }
 
 #[test]
 fn sealed_content_streams_both_ways() {
     let (c, _t) = streaming_container();
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     let f = c.create_file(Id::ROOT, "a").unwrap();
     let sealed = VersionOptions::new().sealed(true);
     c.write_from(f, TEXT, "text/plain", sealed.clone()).unwrap();
     assert_eq!(read_all(&c, f, ReadOptions::new().range(2, 6)).unwrap(), &TEXT[2..6]);
     assert_eq!(read_all(&c, f, ReadOptions::new()).unwrap(), TEXT);
     assert_eq!(c.read(f).unwrap().unwrap(), TEXT);
-    c.lock();
+    c.encryption().lock();
     assert_eq!(code(c.open_reader(f, ReadOptions::new())), Code::Locked);
     assert_eq!(code(c.write_from(f, Unreadable, "text/plain", sealed.clone())), Code::Locked);
     // locked while streaming
-    c.unlock("pw").unwrap();
-    let source = Meddler { r: TEXT, change: Some(|| c.lock()) };
+    c.encryption().unlock("pw").unwrap();
+    let source = Meddler { r: TEXT, change: Some(|| c.encryption().lock()) };
     assert_eq!(code(c.write_from(f, source, "text/plain", sealed)), Code::Locked);
 }
 
@@ -239,7 +241,7 @@ fn write_from_draws_what_write_draws() {
         let random = Arc::new(CountingRandom::default());
         let c = Container::create_in_memory(CreateOptions::from(cheap_open().random(random.clone())).chunk_size(4))
             .unwrap();
-        c.add_password("pw", "").unwrap();
+        c.encryption().add_password("pw", "").unwrap();
         let f = c.create_file(Id::ROOT, "a").unwrap();
         let before = random.0.load(Ordering::SeqCst);
         let sealed = VersionOptions::new().sealed(true);
@@ -254,6 +256,30 @@ fn write_from_draws_what_write_draws() {
     assert_eq!(drawn[0], drawn[1], "write drew {}, write_from {}", drawn[0], drawn[1]);
 }
 
+// create_file_from's checks before reading draw nothing: a sealed name is
+// sealed only once, so it draws what create_file_with_content draws.
+#[test]
+fn create_file_from_draws_what_create_file_with_content_draws() {
+    let mut drawn = [0usize; 2];
+    for (i, stream) in [false, true].into_iter().enumerate() {
+        let random = Arc::new(CountingRandom::default());
+        let c = Container::create_in_memory(CreateOptions::from(cheap_open().random(random.clone())).chunk_size(4))
+            .unwrap();
+        c.encryption().add_password("pw", "").unwrap();
+        let before = random.0.load(Ordering::SeqCst);
+        let node = NodeOptions::new().sealed_name(true);
+        let sealed = VersionOptions::new().sealed(true);
+        let f = if stream {
+            c.create_file_from(Id::ROOT, "a", TEXT, "text/plain", node, sealed).unwrap()
+        } else {
+            c.create_file_with_content(Id::ROOT, "a", TEXT, "text/plain", node, sealed).unwrap()
+        };
+        drawn[i] = random.0.load(Ordering::SeqCst) - before;
+        assert_eq!(c.read(f).unwrap().unwrap(), TEXT, "stream {stream}");
+    }
+    assert_eq!(drawn[0], drawn[1], "create_file_with_content drew {}, create_file_from {}", drawn[0], drawn[1]);
+}
+
 /// Locks the container (and unlocks it again) on its second read.
 struct Locking<'a> {
     r: &'a [u8],
@@ -266,9 +292,9 @@ impl Read for Locking<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.n += 1;
         if self.n == 2 {
-            self.c.lock();
+            self.c.encryption().lock();
             if self.unlock {
-                self.c.unlock("pw").map_err(io::Error::other)?;
+                self.c.encryption().unlock("pw").map_err(io::Error::other)?;
             }
         }
         let len = buf.len().min(3);
@@ -280,7 +306,7 @@ impl Read for Locking<'_> {
 fn lock_during_write_from() {
     for unlock in [false, true] {
         let (c, _t) = streaming_container();
-        c.add_password("pw", "").unwrap();
+        c.encryption().add_password("pw", "").unwrap();
         let f = c.create_file(Id::ROOT, "a").unwrap();
         let source = Locking { r: TEXT, c: &c, n: 0, unlock };
         let result = c.write_from(f, source, "text/plain", VersionOptions::new().sealed(true));
@@ -298,12 +324,12 @@ fn lock_during_write_from() {
 #[test]
 fn rekey_during_write_from() {
     let (c, _t) = streaming_container();
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     let f = c.create_file(Id::ROOT, "a").unwrap();
     let source = Meddler {
         r: TEXT,
         change: Some(|| {
-            c.rekey_with_password("pw2", "").unwrap();
+            c.encryption().rekey_with_password("pw2", "").unwrap();
         }),
     };
     assert_eq!(code(c.write_from(f, source, "text/plain", VersionOptions::new().sealed(true))), Code::Locked);
@@ -319,8 +345,8 @@ fn reader_of_content_that_goes() {
     let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
     let mut first = [0u8; 4];
     r.read_exact(&mut first).unwrap();
-    c.add_password("pw", "").unwrap();
-    c.seal(Id::ROOT).unwrap();
+    c.encryption().add_password("pw", "").unwrap();
+    c.encryption().seal(Id::ROOT).unwrap();
     let err = r.read_to_end(&mut Vec::new()).unwrap_err();
     assert!(matches!(Error::from_io(&err), Some(Error::ContentChanged)), "{err}");
 }
@@ -354,4 +380,50 @@ fn failed_read_repeats_its_error() {
         let inner = Error::from_io(&e).unwrap_or_else(|| panic!("attempt {attempt}: not an amqhora error: {e}"));
         assert_eq!(inner.code(), Some(Code::Corrupt), "attempt {attempt}: {inner}");
     }
+}
+
+#[test]
+fn create_file_from_creates_a_file_with_streamed_content() {
+    let (c, _t) = streaming_container();
+    let f = c
+        .create_file_from(Id::ROOT, "a b ü", TEXT, "text/plain", NodeOptions::new(), VersionOptions::new().comment("c"))
+        .unwrap();
+    assert_eq!(c.node_at("a b ü").unwrap().id, f);
+    assert_eq!(c.read(f).unwrap().unwrap(), TEXT);
+    let v = c.versions(f).unwrap();
+    assert_eq!((v.len(), v[0].label.as_str(), v[0].comment.as_deref()), (1, "1", Some("c")));
+    // a failed read leaves no file behind
+    let err = c.create_file_from(Id::ROOT, "b", Broken, "text/plain", NodeOptions::new(), VersionOptions::new());
+    assert!(matches!(&err, Err(Error::Io(e)) if e.to_string() == "broken"), "{err:?}");
+    assert_eq!(code(c.node_at("b")), Code::NotFound);
+    assert!(c.maintenance().dump().unwrap().blobs.len() == 1);
+}
+
+#[test]
+fn create_file_from_checks_in_the_order_of_create_file_with_content_before_reading() {
+    let (c, _t) = streaming_container();
+    let none = NodeOptions::new;
+    let plain = VersionOptions::new;
+    let file = c.create_file(Id::ROOT, "taken").unwrap();
+    assert_eq!(code(c.create_file_from(Id::ROOT, "x/y", Unreadable, "nope", none(), plain())), Code::InvalidName);
+    assert_eq!(code(c.create_file_from(file, "y", Unreadable, "nope", none(), plain())), Code::NotAFolder);
+    assert_eq!(code(c.create_file_from(Id::ROOT, "taken", Unreadable, "nope", none(), plain())), Code::NameTaken);
+    assert_eq!(code(c.create_file_from(Id::ROOT, "new", Unreadable, "nope", none(), plain())), Code::InvalidMediaType);
+    let sealed = plain().sealed(true);
+    assert_eq!(code(c.create_file_from(Id::ROOT, "new", Unreadable, "text/plain", none(), sealed)), Code::NotEncrypted);
+    assert_eq!(c.children(Id::ROOT).unwrap().len(), 1);
+}
+
+#[test]
+fn create_file_from_checks_again_at_the_end() {
+    let (c, _t) = streaming_container();
+    let source = Meddler {
+        r: TEXT,
+        change: Some(|| {
+            c.create_folder(Id::ROOT, "a").unwrap();
+        }),
+    };
+    let r = c.create_file_from(Id::ROOT, "a", source, "text/plain", NodeOptions::new(), VersionOptions::new());
+    assert_eq!(code(r), Code::NameTaken);
+    assert!(c.maintenance().dump().unwrap().blobs.is_empty());
 }

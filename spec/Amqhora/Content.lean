@@ -243,7 +243,7 @@ def readContent (file : Id) (version : Option Id) (s : State) : Except Error (Li
 /-- The bytes from `start` up to, not including, `stop` (`none`: the end).
 `none` if the range is not within the content: `start` must be between 0 and
 the size, `stop` between `start` and the size. The libraries report that with
-their invalid-argument error, not with a code of README 3.2; the conformance
+their invalid-argument error, not with a code of SPECIFICATION 3.2; the conformance
 tests call it `INVALID_RANGE`. -/
 def byteRange (bytes : List UInt8) (start : Int) (stop : Option Int) : Option (List UInt8) :=
   let size : Int := bytes.length

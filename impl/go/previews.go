@@ -9,6 +9,13 @@ import (
 	"time"
 )
 
+// Previews are the preview images of nodes and of the container. Get them
+// with Container.Previews; the view holds no state of its own.
+type Previews struct{ c *Container }
+
+// Previews returns the container's previews group.
+func (c *Container) Previews() Previews { return Previews{c} }
+
 // Sizes of a preview's longest side, in pixels.
 const (
 	MinPreviewPx = 16
@@ -41,14 +48,15 @@ func PreviewMediaType(image []byte) string {
 	return ""
 }
 
-// SetPreview stores an image of a node whose longest side is maxPx pixels
+// Set stores an image of a node whose longest side is maxPx pixels
 // (16 to 4,096), replacing the one of that size. The image must be PNG, JPEG
 // or WebP; otherwise, or for another size, it returns ErrInvalidPreview. The
 // app decides what gets a preview and renders it; this package never decodes
 // images. Previews are not part of the trash or of a file's versions: a node
 // in the trash or a read-only file can get them too. A file with sealed content
 // gets sealed previews, which needs the container unlocked.
-func (c *Container) SetPreview(ctx context.Context, node ID, image []byte, maxPx int) error {
+func (g Previews) Set(ctx context.Context, node ID, image []byte, maxPx int) error {
+	c := g.c
 	return c.change(ctx, func(now int64) error {
 		if _, err := c.existing(ctx, node); err != nil {
 			return err
@@ -86,16 +94,17 @@ func (c *Container) SetPreview(ctx context.Context, node ID, image []byte, maxPx
 	})
 }
 
-// SetContainerPreview is SetPreview for the container: the root's preview.
-func (c *Container) SetContainerPreview(ctx context.Context, image []byte, maxPx int) error {
-	return c.SetPreview(ctx, RootID, image, maxPx)
+// SetContainer is Set for the container: the root's preview.
+func (g Previews) SetContainer(ctx context.Context, image []byte, maxPx int) error {
+	return g.Set(ctx, RootID, image, maxPx)
 }
 
-// UseAsContainerPreview makes a node's previews the container's: the root's
+// UseAsContainer makes a node's previews the container's: the root's
 // previews become copies of them (none, if the node has none). It returns
 // ErrIsRoot for the root. Sealed previews stay sealed, which needs the
 // container unlocked.
-func (c *Container) UseAsContainerPreview(ctx context.Context, node ID) error {
+func (g Previews) UseAsContainer(ctx context.Context, node ID) error {
+	c := g.c
 	return c.change(ctx, func(now int64) error {
 		n, err := c.existing(ctx, node)
 		if err != nil {
@@ -161,10 +170,11 @@ func (c *Container) samePreviews(a, b []Preview) (bool, error) {
 	return true, nil
 }
 
-// Preview returns the preview of a node to show at minPx pixels: the smallest
+// Get returns the preview of a node to show at minPx pixels: the smallest
 // one at least that large, else the largest there is. ok is false if the node
 // has none.
-func (c *Container) Preview(ctx context.Context, node ID, minPx int) (p Preview, ok bool, err error) {
+func (g Previews) Get(ctx context.Context, node ID, minPx int) (p Preview, ok bool, err error) {
+	c := g.c
 	err = c.view(ctx, func() error {
 		all, err := c.nodePreviews(ctx, node)
 		if err != nil || len(all) == 0 {
@@ -183,14 +193,15 @@ func (c *Container) Preview(ctx context.Context, node ID, minPx int) (p Preview,
 	return p, ok, err
 }
 
-// ContainerPreview is Preview for the container: the root's preview.
-func (c *Container) ContainerPreview(ctx context.Context, minPx int) (Preview, bool, error) {
-	return c.Preview(ctx, RootID, minPx)
+// Container is Get for the container: the root's preview.
+func (g Previews) Container(ctx context.Context, minPx int) (Preview, bool, error) {
+	return g.Get(ctx, RootID, minPx)
 }
 
-// Previews returns the previews of a node, smallest first. Sealed previews
+// All returns the previews of a node, smallest first. Sealed previews
 // need the container unlocked (ErrLocked).
-func (c *Container) Previews(ctx context.Context, node ID) (found []Preview, err error) {
+func (g Previews) All(ctx context.Context, node ID) (found []Preview, err error) {
+	c := g.c
 	err = c.view(ctx, func() error {
 		found, err = c.nodePreviews(ctx, node)
 		return err
@@ -198,8 +209,9 @@ func (c *Container) Previews(ctx context.Context, node ID) (found []Preview, err
 	return found, err
 }
 
-// RemovePreviews removes every preview of a node.
-func (c *Container) RemovePreviews(ctx context.Context, node ID) error {
+// Remove removes every preview of a node.
+func (g Previews) Remove(ctx context.Context, node ID) error {
+	c := g.c
 	return c.change(ctx, func(int64) error {
 		if _, err := c.existing(ctx, node); err != nil {
 			return err

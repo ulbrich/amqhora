@@ -1,5 +1,5 @@
 //! The canonical schema and the check of a file's schema against it (rules
-//! R9 and R12, README section 5).
+//! R9 and R12, SPECIFICATION section 5).
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -18,8 +18,8 @@ pub(crate) const SCHEMA_SQL: &str = include_str!("../schema.sql");
 
 /// The indexes of the canonical schema that only make queries faster, in
 /// the schema's order. A file written before they were added lacks them: it
-/// is accepted (R12), [`crate::Container::check`] reports them and
-/// [`crate::Container::repair`] creates them.
+/// is accepted (R12), [`crate::Maintenance::check`] reports them and
+/// [`crate::Maintenance::repair`] creates them.
 pub(crate) const OPTIMISATION_INDEXES: [&str; 3] = ["nodes_parent", "nodes_head", "tombstones_version"];
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -90,10 +90,18 @@ pub(crate) fn normalize_sql(s: &str) -> String {
     out
 }
 
+/// Whether a table may be added to a container (rule R12): its name starts
+/// with `x_` (app data) or `cache_` (derived data).
+pub(crate) fn is_extension_table(name: &str) -> bool {
+    name.starts_with("x_") || name.starts_with("cache_")
+}
+
 impl Inner {
     /// Rules R9 and R12: every object of the canonical schema is there and
     /// unchanged (comments and white space aside), and every other object is
-    /// an extension table `x_…` or an index on one.
+    /// an extension table `x_…` or a derived table `cache_…` (with the shadow
+    /// tables of an FTS5 table such as `cache_search`, which share its
+    /// prefix), or an index on one.
     pub(crate) fn check_schema(&self) -> Result<()> {
         let canonical = canonical_schema()?;
         let mut stmt = self.conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")?;
@@ -116,8 +124,8 @@ impl Inner {
                 None if typ == "index" && known_table => {}
                 // SQLite's own table for AUTOINCREMENT or ANALYZE
                 Some(s) if typ == "table" && internal.is_some_and(|i| i == normalize_sql(s)) => {}
-                // an extension table, or an index on one
-                _ if (typ == "table" || typ == "index") && table.starts_with("x_") => {}
+                // an extension or derived table, or an index on one
+                _ if (typ == "table" || typ == "index") && is_extension_table(&table) => {}
                 _ => return Err(fail(Code::NotAContainer, format!("unknown {typ} {name}"))),
             }
         }

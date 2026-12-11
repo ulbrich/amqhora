@@ -8,7 +8,7 @@ import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.SecureRandom
 
-// Exchange with the rest of the world (README 2.13): a clean copy to share, and export and import as a folder, a ZIP
+// Exchange with the rest of the world (SPECIFICATION 2.13): a clean copy to share, and export and import as a folder, a ZIP
 // file or an SQLite Archive.
 
 /** A format of [Container.export] and [Container.import]. */
@@ -46,7 +46,7 @@ public enum class Archive(
 public class ImportOptions(public val sealed: Boolean = false, public val mediaTypeOf: ((String) -> String)? = null)
 
 /**
- * Options of [Container.exportCleanCopy].
+ * Options of [Maintenance.cleanCopy].
  *
  * @property history Keeps every version that is not in the trash, not only the current one of each file.
  */

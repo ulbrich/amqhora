@@ -5,15 +5,8 @@ part of 'container.dart';
 int debugBlobChecks = 0;
 
 /// Sealing what is already stored, and replacing the data key.
-extension AmqhoraSealing on AmqhoraContainer {
-  /// Seals what is plain in [node] and everything below it, also in the
-  /// trash: names (never the root's), the content, comment and author of
-  /// every version, and previews. Sealing the root seals the whole container.
-  /// Needs the container unlocked (`NOT_ENCRYPTED`, `LOCKED`); a signed
-  /// version cannot be sealed (`SIGNED`). Plain content no version needs any
-  /// more is deleted at once; `secure_delete` overwrites it, and [compact]
-  /// gives the space back.
-  void seal(NodeId node) => _transaction(() {
+extension _Sealing on AmqhoraContainer {
+  void _sealNode(NodeId node) => _transaction(() {
     _existing(node);
     _requireKey();
     // the order of the random draws (conformance/README.md): comments and
@@ -90,23 +83,12 @@ extension AmqhoraSealing on AmqhoraContainer {
     }
   });
 
-  /// Replaces the data key with a new one, wrapped only with [password]:
-  /// every other password and key is removed, since it wraps the old data
-  /// key. Everything sealed is sealed again, so whoever had the old data key
-  /// cannot read what is sealed from now on. Returns the ID of the new
-  /// wrapping. Needs the container unlocked; a signed sealed version cannot
-  /// be sealed again (`SIGNED`).
-  ///
-  /// Runs only outside a transaction of the caller ([StateError]): the
-  /// container switches to the new key when the change is committed, and
-  /// could not switch back if the caller rolled it back.
-  NodeId rekeyWithPassword(String password, {String? label}) {
+  NodeId _rekeyWithPassword(String password, {String? label}) {
     final bytes = utf8.encode(password);
     return _rekey(bytes.isEmpty || bytes.length > maxPasswordBytes ? null : bytes, null, label);
   }
 
-  /// [rekeyWithPassword] with a 256-bit key from the app.
-  NodeId rekeyWithKey(Uint8List key, {String? label}) => _rekey(null, key.length == dataKeySize ? key : null, label);
+  NodeId _rekeyWithKey(Uint8List key, {String? label}) => _rekey(null, key.length == dataKeySize ? key : null, label);
 
   NodeId _rekey(Uint8List? password, Uint8List? raw, String? label) {
     if (!_db.autocommit) throw StateError('Replace the data key outside a transaction');
@@ -221,7 +203,7 @@ extension AmqhoraSealing on AmqhoraContainer {
 
   /// The hash the content of the blob [hash] gets sealed with [to]: the
   /// MAC of the plain content. [from] is the key the blob is sealed with now,
-  /// `null` if it is plain. Checks the content first (README R13): chunks
+  /// `null` if it is plain. Checks the content first (SPECIFICATION R13): chunks
   /// 0 to n-1, their sizes adding up to the blob's, each as long as its
   /// size, and the content matching [hash]; else `CORRUPT`. Compressed
   /// content needs a newer version of this library (`UNSUPPORTED_VERSION`).

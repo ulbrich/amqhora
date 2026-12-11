@@ -52,9 +52,15 @@ type Container struct {
 	closed bool
 
 	random                   *aheadReader
+	dryRun                   bool // checks only: seal draws nothing from random (CreateFileFrom)
 	argonMemory, argonPasses uint32
 	key                      *dataKey // nil while locked
 	serial                   uint64   // the order in which Merge locks two containers
+
+	// cache_search was made or refreshed on this connection, and no other
+	// connection had committed then (PRAGMA data_version)
+	searchTrusted     bool
+	searchDataVersion int64
 }
 
 // Info is what the format records about a container (the meta table). It
@@ -301,12 +307,8 @@ func (c *Container) check(ctx context.Context) (Info, error) {
 	if err := c.checkSchema(ctx); err != nil {
 		return Info{}, err
 	}
-	var integrity string
-	if err := c.conn.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&integrity); err != nil {
+	if err := c.quickCheck(ctx); err != nil {
 		return Info{}, err
-	}
-	if integrity != "ok" {
-		return Info{}, fail(CodeCorrupt, "PRAGMA quick_check: %s", integrity)
 	}
 	meta, err := c.meta(ctx)
 	if err != nil {
@@ -411,6 +413,60 @@ func (c *Container) Close() error {
 // Info returns what the format records about this container.
 func (c *Container) Info() Info { return c.info }
 
+// quickCheck runs PRAGMA quick_check, which also checks CHECK constraints,
+// table by table if the file has a virtual table (integrityChecks).
+func (c *Container) quickCheck(ctx context.Context) error {
+	checks, err := c.integrityChecks(ctx, "quick_check")
+	if err != nil {
+		return err
+	}
+	for _, q := range checks {
+		var integrity string
+		if err := c.conn.QueryRowContext(ctx, q).Scan(&integrity); err != nil {
+			return err
+		}
+		if integrity != "ok" {
+			return fail(CodeCorrupt, "PRAGMA quick_check: %s", integrity)
+		}
+	}
+	return nil
+}
+
+// integrityChecks returns the statements that run pragma (quick_check or
+// integrity_check) over the file. The whole-file pragma would also run the
+// integrity check of every virtual table, which is code of the table's
+// module on data a file controls: FTS5 parses its shadow tables for it. So
+// with a virtual table in the file (cache_search, or an app's x_ table),
+// every other table is checked on its own instead, the shadow tables
+// included as plain tables (SQLite's b-tree and page checks only); the
+// virtual tables themselves are never read before cache_search is dropped
+// and built again (Search).
+func (c *Container) integrityChecks(ctx context.Context, pragma string) ([]string, error) {
+	var virtual bool
+	if err := c.conn.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' "+
+		"AND sql LIKE 'create virtual%')").Scan(&virtual); err != nil {
+		return nil, err
+	}
+	if !virtual {
+		return []string{"PRAGMA " + pragma}, nil
+	}
+	rows, err := c.conn.QueryContext(ctx, "SELECT name FROM sqlite_schema WHERE type = 'table' "+
+		"AND sql NOT LIKE 'create virtual%' ORDER BY name")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	checks := []string{"PRAGMA " + pragma + "(sqlite_schema)"}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		checks = append(checks, "PRAGMA "+pragma+"(\""+strings.ReplaceAll(name, "\"", "\"\"")+"\")")
+	}
+	return checks, rows.Err()
+}
+
 // meta returns the meta table; text that is not valid UTF-8 means the
 // database is not a container.
 func (c *Container) meta(ctx context.Context) (map[string]string, error) {
@@ -424,15 +480,24 @@ func (c *Container) meta(ctx context.Context) (map[string]string, error) {
 // ---------------------------------------------------------------------------
 // App properties
 
-// Properties returns the app's own container metadata.
-func (c *Container) Properties(ctx context.Context) (map[string]string, error) {
+// Properties are the app's own key-value metadata of the container. Get them
+// with Container.Properties; the view holds no state of its own.
+type Properties struct{ c *Container }
+
+// Properties returns the container's properties group.
+func (c *Container) Properties() Properties { return Properties{c} }
+
+// All returns the app's own container metadata.
+func (g Properties) All(ctx context.Context) (map[string]string, error) {
+	c := g.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return stringMap(c.conn.QueryContext(ctx, "SELECT key, value FROM container_properties"))
 }
 
-// Property returns the value of one app property; ok is false if it is not set.
-func (c *Container) Property(ctx context.Context, key string) (value string, ok bool, err error) {
+// Get returns the value of one app property; ok is false if it is not set.
+func (g Properties) Get(ctx context.Context, key string) (value string, ok bool, err error) {
+	c := g.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	err = c.conn.QueryRowContext(ctx, "SELECT value FROM container_properties WHERE key = ?", key).Scan(&value)
@@ -448,9 +513,10 @@ func (c *Container) Property(ctx context.Context, key string) (value string, ok 
 	return value, true, nil
 }
 
-// SetProperty sets an app property. Keys have 1 to 255 bytes, values at most
+// Set sets an app property. Keys have 1 to 255 bytes, values at most
 // 64 KiB, both valid UTF-8; otherwise it returns ErrInvalidProperty.
-func (c *Container) SetProperty(ctx context.Context, key, value string) error {
+func (g Properties) Set(ctx context.Context, key, value string) error {
+	c := g.c
 	if len(key) < 1 || len(key) > maxPropertyKeyBytes || !utf8.ValidString(key) {
 		return fail(CodeInvalidProperty, "invalid property key %q", key)
 	}
@@ -463,8 +529,9 @@ func (c *Container) SetProperty(ctx context.Context, key, value string) error {
 	})
 }
 
-// RemoveProperty removes an app property; nothing happens if it is not set.
-func (c *Container) RemoveProperty(ctx context.Context, key string) error {
+// Remove removes an app property; nothing happens if it is not set.
+func (g Properties) Remove(ctx context.Context, key string) error {
+	c := g.c
 	return c.change(ctx, func(int64) error {
 		_, err := c.conn.ExecContext(ctx, "DELETE FROM container_properties WHERE key = ?", key)
 		return err

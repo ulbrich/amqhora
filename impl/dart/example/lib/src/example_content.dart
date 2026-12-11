@@ -33,7 +33,7 @@ final class ExampleClock implements Clock {
 IdSource exampleIds(Clock clock) => UuidV7Source(clock: clock, random: Random(7));
 
 /// Fills an empty container with folders, files, versions with branches, the
-/// trash, read-only and protected files and app properties: something of
+/// trash, read-only and protected files, app and node properties: something of
 /// everything the browser can show.
 void fillExampleContainer(AmqhoraContainer c) {
   Uint8List text(String s) => Uint8List.fromList(utf8.encode(s));
@@ -42,9 +42,9 @@ void fillExampleContainer(AmqhoraContainer c) {
   const jane = 'Jane Doe <jane@example.com>';
   const sam = 'Sam Lee <sam@example.com>';
 
-  c.setProperty('app.name', 'Amqhora Browser');
-  c.setProperty('example.description', 'A small container to explore: folders, versions with branches, the trash.');
-  c.setProperty('example.locale', 'en-GB');
+  c.properties.set('app.name', 'Amqhora Browser');
+  c.properties.set('example.description', 'A small container to explore: folders, versions with branches, the trash.');
+  c.properties.set('example.locale', 'en-GB');
 
   // A README with a short history.
   final readme = c.createFile('README.md');
@@ -67,6 +67,12 @@ void fillExampleContainer(AmqhoraContainer c) {
 
   // Docs: a version tree with branches and a revert.
   final docs = c.createFolder('Docs');
+  c.nodeProperties.set(docs, propertyTitle, 'Design documents');
+  c.nodeProperties.set(
+    docs,
+    propertyPurpose,
+    'Notes on the design of the container format, one file per topic. Edit them freely; keep old versions.',
+  );
   final design = c.createFile('Design notes.md', parent: docs);
   c.setKeepCopies(design, copies: null); // keep every version, not only the branch tips
   final v1 = c.write(
@@ -167,10 +173,10 @@ void fillExampleContainer(AmqhoraContainer c) {
   final archive = c.createFolder('Archive');
   final old = c.createFile('old draft.md', parent: archive);
   c.write(old, text('# Old draft\n'), mediaType: markdown);
-  c.softDelete(archive);
+  c.trash.delete(archive);
   final scratch = c.createFile('scratch.txt');
   c.write(scratch, text('to do: nothing\n'), mediaType: plain);
-  c.softDelete(scratch);
+  c.trash.delete(scratch);
 }
 
 /// A small PNG with a colour gradient, encoded by hand (8-bit RGB, no filter).

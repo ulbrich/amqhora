@@ -151,7 +151,7 @@ void _record(String name, int ops, int bytes, Stopwatch watch) {
 void size(String name, String file) => sizes[name] = File(file).lengthSync();
 
 void takeDump(String name, AmqhoraContainer c) {
-  if (dumpFile != null) dumps[name] = c.dump();
+  if (dumpFile != null) dumps[name] = c.maintenance.dump();
 }
 
 String hashAll(List<Uint8List> parts) {
@@ -294,7 +294,7 @@ Uint8List rawKey() => content(5, 0, 32);
 void encryption() {
   final p = path('encryption.amqhora');
   final c = Sources(1, t0).create(p);
-  c.addKey(rawKey(), label: 'bench');
+  c.encryption.addKey(rawKey(), label: 'bench');
   final n = scaled(1000, 1);
   final data = [for (var i = 0; i < n; i++) content(1, i, 4096)];
   final files = timed('write', n, n * 4096, () {
@@ -317,11 +317,11 @@ void unlock() {
   final p = path('unlock.amqhora');
   final s = Sources(1, t0);
   var c = s.create(p);
-  c.addPassword(password, label: 'bench');
+  c.encryption.addPassword(password, label: 'bench');
   c.close();
   c = s.open(p);
-  timed('unlock', 1, 0, () => c.unlock(password));
-  checks.add('unlocked=${c.isUnlocked}');
+  timed('unlock', 1, 0, () => c.encryption.unlock(password));
+  checks.add('unlocked=${c.encryption.isUnlocked}');
   takeDump('unlock', c);
   c.close();
 }
@@ -331,8 +331,8 @@ void seal() {
   final c = Sources(1, t0).create(p);
   final n = scaled(1000, 1);
   fillFiles(c, n);
-  c.addKey(rawKey(), label: 'bench');
-  timed('seal', 1, n * 4096, () => c.seal(NodeId.root));
+  c.encryption.addKey(rawKey(), label: 'bench');
+  timed('seal', 1, n * 4096, () => c.encryption.seal(NodeId.root));
   takeDump('seal', c);
   c.close();
   size('container', p);
@@ -348,9 +348,9 @@ void signatures() {
     'sign',
     n,
     0,
-    () => [for (var i = 0; i < n; i++) c.signVersion(files[i], versions[i], key, signer: 'Bench Signer')],
+    () => [for (var i = 0; i < n; i++) c.signatures.signVersion(files[i], versions[i], key, signer: 'Bench Signer')],
   );
-  final valid = timed('verify', n, 0, () => sigs.where((g) => c.verify(g) == SignatureStatus.valid).length);
+  final valid = timed('verify', n, 0, () => sigs.where((g) => c.signatures.verify(g) == SignatureStatus.valid).length);
   checks.add('valid=$valid');
   takeDump('signatures', c);
   c.close();
@@ -446,7 +446,7 @@ void check() {
   final c = Sources(1, t0).create(path('check.amqhora'));
   final n = scaled(1000, 1);
   fillFiles(c, n);
-  final problems = timed('check', 1, n * 4096, () => c.check(content: true));
+  final problems = timed('check', 1, n * 4096, () => c.maintenance.check(content: true));
   checks.add('problems=${problems.length}');
   takeDump('check', c);
   c.close();

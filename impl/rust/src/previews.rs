@@ -1,12 +1,13 @@
-//! Previews (README 2.9): images of a node that file managers and apps can
+//! Previews (SPECIFICATION 2.9): images of a node that file managers and apps can
 //! show without opening the app. The checks, and their order, follow
 //! `spec/Amqhora/Previews.lean`.
 
 use rusqlite::params;
 
-use crate::container::{Container, Inner};
+use crate::container::Inner;
 use crate::encryption::{CIPHER, seal_context};
 use crate::error::{Code, Result, fail};
+use crate::groups::Previews;
 use crate::id::Id;
 use crate::rows::{RowExt, blob};
 
@@ -47,7 +48,7 @@ pub fn preview_media_type(image: &[u8]) -> Option<&'static str> {
     }
 }
 
-impl Container {
+impl Previews<'_> {
     /// Stores an image of a node whose longest side is `max_px` pixels (16 to
     /// 4,096), replacing the one of that size. The image must be PNG, JPEG or
     /// WebP; otherwise, or for another size, it fails with
@@ -56,8 +57,8 @@ impl Container {
     /// or of a file's versions: a node in the trash or a read-only file can
     /// get them too. A file with sealed content gets sealed previews, which
     /// needs the container unlocked.
-    pub fn set_preview(&self, node: Id, image: &[u8], max_px: u32) -> Result<()> {
-        self.change(|i, now| {
+    pub fn set(&self, node: Id, image: &[u8], max_px: u32) -> Result<()> {
+        self.c.change(|i, now| {
             i.existing(node)?;
             if !(MIN_PREVIEW_PX..=MAX_PREVIEW_PX).contains(&max_px) {
                 return Err(fail(
@@ -85,16 +86,47 @@ impl Container {
         })
     }
 
-    /// [`Container::set_preview`] for the container: the root's preview.
-    pub fn set_container_preview(&self, image: &[u8], max_px: u32) -> Result<()> {
-        self.set_preview(Id::ROOT, image, max_px)
+    /// The preview of a node to show at `min_px` pixels: the smallest one at
+    /// least that large, else the largest there is; `None` if the node has
+    /// none. A sealed one needs the container unlocked (`LOCKED`).
+    pub fn get(&self, node: Id, min_px: u32) -> Result<Option<Preview>> {
+        self.c.view(|i| {
+            let mut all = i.node_previews(node)?;
+            let at = all.iter().position(|p| p.max_px >= min_px).or(all.len().checked_sub(1));
+            Ok(at.map(|at| all.swap_remove(at)))
+        })
+    }
+
+    /// The previews of a node, smallest first. Sealed previews need the
+    /// container unlocked (`LOCKED`).
+    pub fn all(&self, node: Id) -> Result<Vec<Preview>> {
+        self.c.view(|i| i.node_previews(node))
+    }
+
+    /// Removes every preview of a node.
+    pub fn remove(&self, node: Id) -> Result<()> {
+        self.c.change(|i, _| {
+            i.existing(node)?;
+            i.conn.prepare_cached("DELETE FROM previews WHERE node_id = ?")?.execute([node])?;
+            Ok(())
+        })
+    }
+
+    /// [`Previews::set`] for the container: the root's preview.
+    pub fn set_container(&self, image: &[u8], max_px: u32) -> Result<()> {
+        self.set(Id::ROOT, image, max_px)
+    }
+
+    /// [`Previews::get`] for the container: the root's preview.
+    pub fn container(&self, min_px: u32) -> Result<Option<Preview>> {
+        self.get(Id::ROOT, min_px)
     }
 
     /// Makes a node's previews the container's: the root's previews become
     /// copies of them (none, if the node has none). `IS_ROOT` for the root.
     /// Sealed previews stay sealed, which needs the container unlocked.
-    pub fn use_as_container_preview(&self, node: Id) -> Result<()> {
-        self.change(|i, now| {
+    pub fn use_as_container(&self, node: Id) -> Result<()> {
+        self.c.change(|i, now| {
             let n = i.existing(node)?;
             if n.is_root() {
                 return Err(fail(Code::IsRoot, "the root's previews are the container's already"));
@@ -112,37 +144,6 @@ impl Container {
                 let plain = i.preview_image(p)?;
                 i.insert_preview(Id::ROOT, p.max_px, &p.media_type, &plain, p.sealed, now)?;
             }
-            Ok(())
-        })
-    }
-
-    /// The preview of a node to show at `min_px` pixels: the smallest one at
-    /// least that large, else the largest there is; `None` if the node has
-    /// none. A sealed one needs the container unlocked (`LOCKED`).
-    pub fn preview(&self, node: Id, min_px: u32) -> Result<Option<Preview>> {
-        self.view(|i| {
-            let mut all = i.node_previews(node)?;
-            let at = all.iter().position(|p| p.max_px >= min_px).or(all.len().checked_sub(1));
-            Ok(at.map(|at| all.swap_remove(at)))
-        })
-    }
-
-    /// [`Container::preview`] for the container: the root's preview.
-    pub fn container_preview(&self, min_px: u32) -> Result<Option<Preview>> {
-        self.preview(Id::ROOT, min_px)
-    }
-
-    /// The previews of a node, smallest first. Sealed previews need the
-    /// container unlocked (`LOCKED`).
-    pub fn previews(&self, node: Id) -> Result<Vec<Preview>> {
-        self.view(|i| i.node_previews(node))
-    }
-
-    /// Removes every preview of a node.
-    pub fn remove_previews(&self, node: Id) -> Result<()> {
-        self.change(|i, _| {
-            i.existing(node)?;
-            i.conn.prepare_cached("DELETE FROM previews WHERE node_id = ?")?.execute([node])?;
             Ok(())
         })
     }

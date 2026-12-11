@@ -751,6 +751,14 @@ theorem move_checks {id parent now s s'} (h : move id parent now s = .ok s') :
   simp only [move, requireKey] at h
   op_cases h
 
+theorem moveAs_checks {id parent name now s s'} (h : moveAs id parent name now s = .ok s') :
+    s' = s ∨ ∃ n p, s.find? id = some n ∧ n.kind ≠ .root ∧ s.find? parent = some p ∧ p.kind ≠ .file ∧
+      validName name = true ∧ parent ≠ id ∧ (s.ancestors parent).contains id = false ∧
+      (n.deletedAt = none → s.nameTaken parent name id = false) ∧
+      s' = s.modify id (fun n => { n with parent := some parent, name, changedAt := now }) := by
+  simp only [moveAs, requireKey] at h
+  op_cases h
+
 theorem softDelete_checks {id now s s'} (h : softDelete id now s = .ok s') :
     ∃ n, s.find? id = some n ∧ n.kind ≠ .root ∧
       s' = s.modify id (fun n => { n with deletedAt := some now, changedAt := now }) := by
@@ -864,6 +872,15 @@ theorem move_tree {id parent now s s'} (inv : TreeInv s) (h : move id parent now
   · exact inv
   refine inv.modify hn _ (find?_mem hn).2 rfl hk ⟨parent, p, rfl, hp, hpk, hne, not_anc_of_contains inv hanc⟩
     (inv.valid n (find?_mem hn).1 hk) ?_
+  intro hd b hb hbx hdb hbp hbn
+  exact nameTaken_false (ht hd) hb hbp hbn hdb hbx
+
+theorem moveAs_tree {id parent name now s s'} (inv : TreeInv s) (h : moveAs id parent name now s = .ok s') :
+    TreeInv s' := by
+  rcases moveAs_checks h with rfl | ⟨n, p, hn, hk, hp, hpk, hv, hne, hanc, ht, rfl⟩
+  · exact inv
+  refine inv.modify hn _ (find?_mem hn).2 rfl hk ⟨parent, p, rfl, hp, hpk, hne, not_anc_of_contains inv hanc⟩
+    hv ?_
   intro hd b hb hbx hdb hbp hbn
   exact nameTaken_false (ht hd) hb hbp hbn hdb hbx
 
@@ -1372,6 +1389,7 @@ theorem op_treeInv {op : Op} {s s' : State} (inv : TreeInv s) (h : op.apply s = 
   | createFile => exact createNode_tree (by decide) inv h
   | rename => exact rename_tree inv h
   | move => exact move_tree inv h
+  | moveAs => exact moveAs_tree inv h
   | softDelete => exact softDelete_tree inv h
   | restore => exact restore_tree inv h
   | purge => exact purge_tree inv h
@@ -1382,6 +1400,10 @@ theorem op_treeInv {op : Op} {s s' : State} (inv : TreeInv s) (h : op.apply s = 
   | revert => exact revert_tree inv h
   | setProperty => exact TreeInv.of_nodes (setProperty_ok h).1 inv
   | removeProperty => exact TreeInv.of_nodes (removeProperty_ok h).1 inv
+  | setNodeProperty => exact TreeInv.of_nodes (setNodeProperty_ok h).1 inv
+  | removeNodeProperty => exact TreeInv.of_nodes (removeNodeProperty_ok h).1 inv
+  | registerExtension => exact TreeInv.of_nodes (registerExtension_ok h).1 inv
+  | removeExtension => exact TreeInv.of_nodes (removeExtension_ok h).1 inv
   | softDeleteVersion => exact TreeInv.of_nodes (softDeleteVersion_ok h).1 inv
   | restoreVersion => exact TreeInv.of_nodes (restoreVersion_ok h).1 inv
   | setKeepCopies => exact setKeepCopies_tree inv h
@@ -1393,7 +1415,6 @@ theorem op_treeInv {op : Op} {s s' : State} (inv : TreeInv s) (h : op.apply s = 
   | signVersion => exact TreeInv.of_nodes (signVersion_ok h).1 inv
   | signContainer => exact TreeInv.of_nodes (signContainer_ok h).1 inv
   | verify => exact verify_ok h ▸ inv
-  | augmentSignature => exact TreeInv.of_nodes (augmentSignature_ok h).1 inv
   | addKey => exact TreeInv.of_nodes (addKey_ok h).1 inv
   | unlock => exact TreeInv.of_nodes (unlock_ok h).1 inv
   | lock => exact TreeInv.of_nodes (lock_ok h).1 inv

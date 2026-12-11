@@ -1,6 +1,6 @@
 package io.github.ulbrich.amqhora
 
-// Sealing what is already stored, and replacing the data key (README 2.11). The checks, and their order, follow
+// Sealing what is already stored, and replacing the data key (SPECIFICATION 2.11). The checks, and their order, follow
 // `spec/Amqhora/Encryption.lean`.
 
 /** A blob checked by [Session.checkBlob], ready for [Session.storeResealed]. */

@@ -1,4 +1,4 @@
-//! Merging two copies of a container (README section 6,
+//! Merging two copies of a container (SPECIFICATION section 6,
 //! `spec/Amqhora/Merge.lean`): a pure computation of the merged state from
 //! the rows of both copies, then one transaction that writes only what
 //! differs.
@@ -229,19 +229,19 @@ mod tests {
             for w in 0..4 {
                 c.write(f, format!("{i} {w}").as_bytes(), "text/plain", VersionOptions::new()).unwrap();
             }
-            c.set_preview(f, png, 16).unwrap();
+            c.previews().set(f, png, 16).unwrap();
         }
-        c.purge(c.create_file(Id::ROOT, "gone").unwrap()).unwrap();
-        c.set_property("k", "v").unwrap();
-        c.gc_blobs().unwrap(); // a merge keeps only content a version uses
+        c.trash().purge(c.create_file(Id::ROOT, "gone").unwrap()).unwrap();
+        c.properties().set("k", "v").unwrap();
+        c.maintenance().collect_garbage().unwrap(); // a merge keeps only content a version uses
         let a = copy_of(&c, &dir.path().join("a.amqhora"), OpenOptions::new());
         let b = copy_of(&c, &dir.path().join("b.amqhora"), OpenOptions::new());
         let before = total_changes(&a);
-        let dump = a.dump().unwrap();
+        let dump = a.maintenance().dump().unwrap();
         assert_eq!(a.merge(&a).unwrap(), [], "merging with itself");
         assert_eq!(a.merge(&b).unwrap(), [], "merging an identical copy");
         assert_eq!(total_changes(&a) - before, 0, "rows written");
-        assert!(a.dump().unwrap() == dump, "the dump changed");
+        assert!(a.maintenance().dump().unwrap() == dump, "the dump changed");
     }
 
     #[test]
@@ -249,14 +249,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         let c = Container::create(at("base.amqhora"), CreateOptions::from(cheap())).unwrap();
-        c.add_password("pw", "").unwrap();
+        c.encryption().add_password("pw", "").unwrap();
         let f = c.create_file_with(Id::ROOT, "notes.md", NodeOptions::new().sealed_name(true)).unwrap();
         c.write(f, b"base", "text/markdown", VersionOptions::new().sealed(true)).unwrap();
         let folder = c.create_folder(Id::ROOT, "Plain").unwrap();
         let x = copy_of(&c, &at("x.amqhora"), cheap());
         let y = copy_of(&c, &at("y.amqhora"), cheap()); // stays locked
         c.close().unwrap();
-        x.unlock("pw").unwrap();
+        x.encryption().unlock("pw").unwrap();
         x.write(f, b"from X", "text/markdown", VersionOptions::new().sealed(true)).unwrap();
         x.create_file(folder, "a.txt").unwrap();
         y.create_file(folder, "a.txt").unwrap();
@@ -268,7 +268,7 @@ mod tests {
                 && conflicts[0].kind.as_str() == "renamed",
             "conflicts: {conflicts:?}"
         );
-        assert!(y.is_unlocked(), "y did not take the key of x");
+        assert!(y.encryption().is_unlocked(), "y did not take the key of x");
         assert_eq!(y.read(f).unwrap().unwrap(), b"from X");
         let names: BTreeSet<String> = y.children(folder).unwrap().into_iter().filter_map(|n| n.name).collect();
         assert_eq!(names, BTreeSet::from(["a.txt".to_owned(), "a (2).txt".to_owned()]));
@@ -279,8 +279,8 @@ mod tests {
         y.close().unwrap();
         // the guards the merge set aside are back: the schema check on open passes
         let z = Container::open(at("y.amqhora"), cheap()).unwrap();
-        z.unlock("pw").unwrap();
-        assert_eq!(z.check(CheckOptions::new().content(true)).unwrap(), []);
+        z.encryption().unlock("pw").unwrap();
+        assert_eq!(z.maintenance().check(CheckOptions::new().content(true)).unwrap(), []);
     }
 
     #[test]
@@ -289,15 +289,15 @@ mod tests {
         let c = Container::create_in_memory(CreateOptions::from(cheap())).unwrap();
         let a = copy_of(&c, &dir.path().join("a.amqhora"), cheap());
         let b = copy_of(&c, &dir.path().join("b.amqhora"), cheap());
-        a.add_password("pw", "").unwrap();
-        a.lock();
+        a.encryption().add_password("pw", "").unwrap();
+        a.encryption().lock();
         assert_eq!(code(b.merge(&a)), Code::Locked, "both locked");
-        b.add_password("pw", "").unwrap(); // a data key of its own
+        b.encryption().add_password("pw", "").unwrap(); // a data key of its own
         assert_eq!(code(b.merge(&a)), Code::WrongKey, "two data keys");
-        a.unlock("pw").unwrap();
-        b.lock();
+        a.encryption().unlock("pw").unwrap();
+        b.encryption().lock();
         assert_eq!(code(b.merge(&a)), Code::WrongKey, "two data keys");
-        assert!(!b.is_unlocked(), "a failed merge left b unlocked");
+        assert!(!b.encryption().is_unlocked(), "a failed merge left b unlocked");
     }
 
     /// Runs `stmts` on `c` without the checks that would stop them.
@@ -344,19 +344,19 @@ mod tests {
             let a = copy_of(&c, &dir.path().join(format!("a{n}.amqhora")), cheap());
             let b = copy_of(&c, &dir.path().join(format!("b{n}.amqhora")), cheap());
             damage(&b, stmt);
-            let (dump_a, dump_b) = (a.dump().unwrap(), b.dump().unwrap());
+            let (dump_a, dump_b) = (a.maintenance().dump().unwrap(), b.maintenance().dump().unwrap());
             assert_eq!(code(a.merge(&b)), Code::Corrupt, "{name}: a merges b");
             assert_eq!(code(b.merge(&a)), Code::Corrupt, "{name}: b merges a");
             assert!(
-                a.dump().unwrap() == dump_a && b.dump().unwrap() == dump_b,
+                a.maintenance().dump().unwrap() == dump_a && b.maintenance().dump().unwrap() == dump_b,
                 "{name}: a failed merge changed a copy"
             );
             // another container comes first
             let other = Container::create_in_memory(CreateOptions::from(cheap())).unwrap();
             assert_eq!(code(b.merge(&other)), Code::OtherContainer, "{name}: another container");
             // two data keys come after
-            a.add_password("pw", "").unwrap();
-            b.add_password("pw", "").unwrap();
+            a.encryption().add_password("pw", "").unwrap();
+            b.encryption().add_password("pw", "").unwrap();
             assert_eq!(code(a.merge(&b)), Code::Corrupt, "{name} with two data keys: a merges b");
             assert_eq!(code(b.merge(&a)), Code::Corrupt, "{name} with two data keys: b merges a");
         }
@@ -384,7 +384,7 @@ mod tests {
         prop(&b, f, "n", SqlValue::Real(6.5));
         prop(&b, f, "mixed", SqlValue::Text(b"text".to_vec()));
         prop(&b, g, "k", SqlValue::Text(b"b".to_vec()));
-        b.purge(g).unwrap();
+        b.trash().purge(g).unwrap();
         let x = copy_of(&a, &at("x.amqhora"), OpenOptions::new());
         let y = copy_of(&b, &at("y.amqhora"), OpenOptions::new());
         x.merge(&b).unwrap();
@@ -449,11 +449,11 @@ mod tests {
             for flip in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
                 let c = Container::create_in_memory(CreateOptions::from(cheap())).unwrap();
-                c.add_password("pw", "").unwrap();
+                c.encryption().add_password("pw", "").unwrap();
                 let a = copy_of(&c, &dir.path().join("a.amqhora"), cheap());
                 let b = copy_of(&c, &dir.path().join("b.amqhora"), cheap());
-                a.unlock("pw").unwrap();
-                b.unlock("pw").unwrap();
+                a.encryption().unlock("pw").unwrap();
+                b.encryption().unlock("pw").unwrap();
                 let (lx, ly) = if flip { (y, x) } else { (x, y) };
                 sql(&a, &format!("UPDATE encryption_keys SET label = {lx}"), []);
                 sql(&b, &format!("UPDATE encryption_keys SET label = {ly}"), []);
@@ -474,13 +474,13 @@ mod tests {
         let v = c.write(f, b"abc", "text/plain", VersionOptions::new()).unwrap();
         let a = copy_of(&c, &dir.path().join("a.amqhora"), OpenOptions::new());
         let b = copy_of(&c, &dir.path().join("b.amqhora"), OpenOptions::new());
-        let sid = b.sign_version(f, v, &SigningKey::from_bytes(&[0; 32]), "").unwrap();
+        let sid = b.signatures().sign_version(f, v, &SigningKey::from_bytes(&[0; 32]), "").unwrap();
         sql(&b, "UPDATE signatures SET payload = x'ff'", []);
         // a never had the signature: nothing to report there; b loses it
         assert_eq!(a.merge(&b).unwrap(), []);
-        assert!(a.signatures().unwrap().is_empty(), "signatures left");
+        assert!(a.signatures().all().unwrap().is_empty(), "signatures left");
         assert_eq!(b.merge(&a).unwrap(), [Conflict { kind: ConflictKind::Unsigned, id: sid }]);
-        assert!(b.signatures().unwrap().is_empty(), "signatures left");
+        assert!(b.signatures().all().unwrap().is_empty(), "signatures left");
     }
 
     #[test]
@@ -559,7 +559,7 @@ mod tests {
         // an unoptimised build is several times slower
         let limit = if cfg!(debug_assertions) { 60 } else { 10 };
         assert!(took.as_secs() < limit, "merging took {took:?}");
-        let problems = a.check(CheckOptions::new().content(true)).unwrap();
+        let problems = a.maintenance().check(CheckOptions::new().content(true)).unwrap();
         assert!(problems.is_empty(), "problems: {:?}", &problems[..problems.len().min(3)]);
     }
 
@@ -603,15 +603,15 @@ mod tests {
         let c = Container::create_in_memory(CreateOptions::new()).unwrap();
         let f = c.create_file(Id::ROOT, "f").unwrap();
         let v = c.write(f, b"abc", "text/plain", VersionOptions::new()).unwrap();
-        let sid = c.sign_version(f, v, &SigningKey::from_bytes(&[0; 32]), "signer").unwrap();
-        let want = c.signatures().unwrap();
+        let sid = c.signatures().sign_version(f, v, &SigningKey::from_bytes(&[0; 32]), "signer").unwrap();
+        let want = c.signatures().all().unwrap();
         for intact_into in [true, false] {
             let intact = copy_of(&c, &dir.path().join(format!("intact-{intact_into}.amqhora")), OpenOptions::new());
             let damaged = copy_of(&c, &dir.path().join(format!("damaged-{intact_into}.amqhora")), OpenOptions::new());
             sql(&damaged, "UPDATE signatures SET payload = CAST(x'ff' || payload AS BLOB) WHERE id = ?", [sid]);
             let (into, from) = if intact_into { (&intact, &damaged) } else { (&damaged, &intact) };
             assert_eq!(into.merge(from).unwrap(), [], "intact into {intact_into}");
-            assert!(into.signatures().unwrap() == want, "intact into {intact_into}: signatures");
+            assert!(into.signatures().all().unwrap() == want, "intact into {intact_into}: signatures");
             let changes = total_changes(into);
             assert_eq!(into.merge(from).unwrap(), [], "intact into {intact_into}: merging again");
             assert_eq!(total_changes(into) - changes, 0, "intact into {intact_into}: merging again changed rows");

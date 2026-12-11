@@ -9,7 +9,7 @@ import (
 
 // Clock is where a container gets the current time from. The container stores
 // milliseconds; finer parts are dropped. Replaceable so tests can expect exact
-// results (requirement I3, README section 8.3).
+// results (requirement I3, SPECIFICATION section 8.3).
 type Clock interface {
 	Now() time.Time
 }
@@ -20,7 +20,7 @@ type SystemClock struct{}
 func (SystemClock) Now() time.Time { return time.Now().UTC() }
 
 // IDSource is where a container gets new IDs from. Replaceable so tests can
-// expect exact results (requirement I3, README section 8.3).
+// expect exact results (requirement I3, SPECIFICATION section 8.3).
 type IDSource interface {
 	NextID() ID
 }

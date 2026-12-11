@@ -143,6 +143,17 @@ internal data class PropertyKey(val node: Id, val key: String) : Comparable<Prop
     }
 }
 
+/** One entry of the register of extension tables. */
+internal data class MExtension(val purpose: String, val owner: String?, val changedAt: Long) {
+    /** Whether this entry wins over [y]: the later change, then the larger purpose, then the larger owner (none first). */
+    fun laterThan(y: MExtension): Boolean {
+        if (changedAt != y.changedAt) return changedAt > y.changedAt
+        if (purpose != y.purpose) return compareUtf8(purpose, y.purpose) > 0
+        if ((owner == null) != (y.owner == null)) return y.owner == null
+        return owner != null && compareUtf8(owner, y.owner!!) > 0
+    }
+}
+
 /** Everything of one copy a merge needs, plain text where it is sealed. */
 internal class MergeCopy {
     val nodes = TreeMap<Id, MNode>()
@@ -154,6 +165,7 @@ internal class MergeCopy {
     val signatures = TreeMap<Id, MSignature>()
     val properties = TreeMap<String, String>(::compareUtf8)
     val nodeProperties = TreeMap<PropertyKey, SqlValue>()
+    val extensions = TreeMap<String, MExtension>(::compareUtf8)
     val keys = TreeMap<Id, MKey>()
 
     /** Marks the rows that carry their copy as coming from the other copy. */

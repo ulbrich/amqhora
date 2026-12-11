@@ -1,4 +1,4 @@
-//! Sealing what is already stored, and replacing the data key (README 2.11).
+//! Sealing what is already stored, and replacing the data key (SPECIFICATION 2.11).
 //! The checks, and their order, follow `spec/Amqhora/Encryption.lean`.
 
 use std::collections::{HashMap, HashSet};
@@ -10,6 +10,7 @@ use crate::container::{Container, Inner};
 use crate::content::{ContentSource, open_chunk};
 use crate::encryption::{DataKey, Hasher, Secret, check_opened_name, check_secret, name_context, open_with};
 use crate::error::{Code, Result, fail};
+use crate::groups::Encryption;
 use crate::id::{ContentHash, Id};
 use crate::previews::preview_context;
 use crate::rows::{COUNT_CHANGE, RowExt, SqlValue, version_context};
@@ -65,51 +66,6 @@ struct SealPlan<'k> {
 }
 
 impl Container {
-    /// Seals what is plain in a node and everything below it, also in the
-    /// trash: names (never the root's), the content, comment and author of
-    /// every version, and previews. Sealing the root seals the whole
-    /// container. It needs the container unlocked (`NOT_ENCRYPTED`,
-    /// `LOCKED`); a signed version cannot be sealed (`SIGNED`). Content is
-    /// checked against its hash first (`CORRUPT`). Plain content no version
-    /// needs any more is deleted at once; `secure_delete` overwrites it.
-    /// Every node with something sealed counts a change; no time changes.
-    pub fn seal(&self, id: Id) -> Result<()> {
-        self.change(|i, _| {
-            i.existing(id)?;
-            let key = i.require_key()?;
-            // the order of the random draws (conformance/README.md): nodes,
-            // versions and content by ID or hash, previews by node and size
-            let mut sub = i.subtree_ids(id)?;
-            sub.sort_unstable();
-            let plan = i.plan_seal(&sub, key)?;
-            // one change per node, however much of it is sealed
-            let mut changed: HashSet<Id> = i.seal_names(&sub)?.into_iter().collect();
-            changed.extend(i.seal_versions(&plan, key)?);
-            changed.extend(i.seal_subtree_previews(&sub)?);
-            for n in changed {
-                i.conn.prepare_cached(&format!("UPDATE nodes SET {COUNT_CHANGE} WHERE id = ?"))?.execute([n])?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Replaces the data key with a new one, wrapped only with `password`,
-    /// and returns the ID of the new wrapping: every other password and key
-    /// is removed, since it wraps the old data key. Everything sealed is
-    /// sealed again, so whoever had the old data key cannot read what is
-    /// sealed from now on. The checks are those of
-    /// [`Container::add_password`]; then it needs the container unlocked
-    /// (`NOT_ENCRYPTED`, `LOCKED`), and a signed sealed version cannot be
-    /// sealed again (`SIGNED`). Damaged sealed content is `CORRUPT`.
-    pub fn rekey_with_password(&self, password: &str, label: &str) -> Result<Id> {
-        self.rekey(Secret::password(password), label)
-    }
-
-    /// [`Container::rekey_with_password`] with a 256-bit key from the app.
-    pub fn rekey_with_key(&self, key: &[u8], label: &str) -> Result<Id> {
-        self.rekey(Secret::raw(key), label)
-    }
-
     fn rekey(&self, secret: Option<Secret<'_>>, label: &str) -> Result<Id> {
         // the lock is held across the transaction and the key swap: no other
         // call sees the new key before the commit, or the old one after it
@@ -142,8 +98,55 @@ impl Container {
     }
 }
 
+impl Encryption<'_> {
+    /// Seals what is plain in a node and everything below it, also in the
+    /// trash: names (never the root's), the content, comment and author of
+    /// every version, and previews. Sealing the root seals the whole
+    /// container. It needs the container unlocked (`NOT_ENCRYPTED`,
+    /// `LOCKED`); a signed version cannot be sealed (`SIGNED`). Content is
+    /// checked against its hash first (`CORRUPT`). Plain content no version
+    /// needs any more is deleted at once; `secure_delete` overwrites it.
+    /// Every node with something sealed counts a change; no time changes.
+    pub fn seal(&self, id: Id) -> Result<()> {
+        self.c.change(|i, _| {
+            i.existing(id)?;
+            let key = i.require_key()?;
+            // the order of the random draws (conformance/README.md): nodes,
+            // versions and content by ID or hash, previews by node and size
+            let mut sub = i.subtree_ids(id)?;
+            sub.sort_unstable();
+            let plan = i.plan_seal(&sub, key)?;
+            // one change per node, however much of it is sealed
+            let mut changed: HashSet<Id> = i.seal_names(&sub)?.into_iter().collect();
+            changed.extend(i.seal_versions(&plan, key)?);
+            changed.extend(i.seal_subtree_previews(&sub)?);
+            for n in changed {
+                i.conn.prepare_cached(&format!("UPDATE nodes SET {COUNT_CHANGE} WHERE id = ?"))?.execute([n])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Replaces the data key with a new one, wrapped only with `password`,
+    /// and returns the ID of the new wrapping: every other password and key
+    /// is removed, since it wraps the old data key. Everything sealed is
+    /// sealed again, so whoever had the old data key cannot read what is
+    /// sealed from now on. The checks are those of
+    /// [`Encryption::add_password`]; then it needs the container unlocked
+    /// (`NOT_ENCRYPTED`, `LOCKED`), and a signed sealed version cannot be
+    /// sealed again (`SIGNED`). Damaged sealed content is `CORRUPT`.
+    pub fn rekey_with_password(&self, password: &str, label: &str) -> Result<Id> {
+        self.c.rekey(Secret::password(password), label)
+    }
+
+    /// [`Encryption::rekey_with_password`] with a 256-bit key from the app.
+    pub fn rekey_with_key(&self, key: &[u8], label: &str) -> Result<Id> {
+        self.c.rekey(Secret::raw(key), label)
+    }
+}
+
 impl Inner {
-    /// The checks of [`Container::rekey_with_password`] in the model's
+    /// The checks of [`Encryption::rekey_with_password`] in the model's
     /// order; returns the secret and the current data key.
     fn rekey_checks<'a>(&self, wid: Id, secret: Option<Secret<'a>>, label: &str) -> Result<(Secret<'a>, &DataKey)> {
         self.check_new_id(wid)?;

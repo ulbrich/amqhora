@@ -27,7 +27,7 @@ class RobustnessTest {
                 s.execute("INSERT INTO container_properties (key, value) VALUES (?, ?)", "k", "v")
                 s.conn.exec("VACUUM")
             }
-            c.exportCleanCopy(path.resolveSibling("clean.amqhora"))
+            c.maintenance.cleanCopy(path.resolveSibling("clean.amqhora"))
         }
         openSqlite(path, OpenMode.READ_WRITE).use { db ->
             db.prepareStatement("INSERT INTO container_properties (key, value) VALUES ('k2', 'v')").use {
@@ -64,10 +64,10 @@ class RobustnessTest {
             val f = c.createFile(Id.ROOT, "f")
             // Write stores the blob first, then the version fails. (Open would refuse the foreign trigger.)
             rawSql(path, "CREATE TRIGGER fail BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT, 'boom'); END")
-            val before = c.dump()
+            val before = c.maintenance.dump()
             val e = assertFailsWith<DatabaseException> { c.write(f, "content".toByteArray(), "text/plain") }
             assertNull(e.code)
-            assertEquals(before, c.dump(), "a failed write left changes")
+            assertEquals(before, c.maintenance.dump(), "a failed write left changes")
             c.createFolder(Id.ROOT, "still works")
         }
     }
@@ -88,7 +88,7 @@ class RobustnessTest {
     @Test
     fun anExceptionInsideATransactionRollsBack() {
         val c = Container.createInMemory()
-        val before = c.dump()
+        val before = c.maintenance.dump()
         assertFailsWith<IllegalStateException> {
             c.change { s, _ ->
                 s.execute(
@@ -99,21 +99,21 @@ class RobustnessTest {
                 throw IllegalStateException("inside")
             }
         }
-        assertEquals(before, c.dump(), "the exception left changes")
+        assertEquals(before, c.maintenance.dump(), "the exception left changes")
         c.createFolder(Id.ROOT, "x")
     }
 
     @Test
     fun anErrorInsideATransactionRollsBack() {
         val c = Container.createInMemory()
-        val before = c.dump()
+        val before = c.maintenance.dump()
         assertCode(Code.CORRUPT) {
             c.change { s, _ ->
                 s.execute("INSERT INTO container_properties (key, value) VALUES ('k', 'v')")
                 throw fail(Code.CORRUPT, "after a change")
             }
         }
-        assertEquals(before, c.dump())
+        assertEquals(before, c.maintenance.dump())
         // no transaction is left open: a new one can begin
         c.locked { s -> s.write { } }
     }
@@ -197,19 +197,19 @@ class RobustnessTest {
         Container.create(path).use { c ->
             val f = c.createFile(Id.ROOT, "f")
             c.write(f, "x".toByteArray(), "text/plain")
-            c.setProperty("k", "v")
+            c.properties.set("k", "v")
             c.node(f)
             c.version(c.node(f).head!!)
-            c.property("k")
+            c.properties.get("k")
             c.read(f)
-            c.dump()
+            c.maintenance.dump()
             rawDb(path) { other ->
                 other.exec("PRAGMA busy_timeout = 0")
                 other.exec("BEGIN IMMEDIATE")
                 other.exec("INSERT INTO container_properties (key, value) VALUES ('other', 'x')")
                 other.exec("COMMIT")
             }
-            assertEquals("x", c.property("other"))
+            assertEquals("x", c.properties.get("other"))
         }
     }
 
@@ -272,6 +272,8 @@ class RobustnessTest {
             "ALTER TABLE nodes ADD COLUMN extra TEXT",
             "CREATE INDEX x_nodes_created ON nodes(created_at)",
             "CREATE TABLE app_data (k TEXT)",
+            "DROP TABLE extension_tables",
+            "CREATE INDEX cache_nodes_created ON nodes(created_at)",
             "DROP TRIGGER nodes_tombstone; CREATE TRIGGER nodes_tombstone AFTER DELETE ON nodes BEGIN SELECT 1; END",
             // U+00A0 instead of a space: one unknown column name to SQLite, so blob_hash is no longer guarded
             "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = replace(sql, 'node_id, blob_hash', " +
@@ -297,7 +299,11 @@ class RobustnessTest {
             path,
             "CREATE TABLE x_app_data (k TEXT); CREATE INDEX x_app_data_k ON x_app_data(k); " +
                 "CREATE TABLE x_app_log (id INTEGER PRIMARY KEY AUTOINCREMENT, t TEXT); " +
-                "INSERT INTO x_app_log (t) VALUES ('x'); ANALYZE",
+                "INSERT INTO x_app_log (t) VALUES ('x'); ANALYZE; " +
+                "CREATE TABLE cache_thumbs (k TEXT); CREATE INDEX cache_thumbs_k ON cache_thumbs(k); " +
+                "CREATE VIRTUAL TABLE cache_search USING fts5(name, title, description, purpose, tags, content, " +
+                "node_id UNINDEXED, version_id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2'); " +
+                "INSERT INTO cache_search (name) VALUES ('x')",
         )
         open(path).close()
     }
@@ -346,7 +352,7 @@ class RobustnessTest {
         open(path).use { c ->
             assertCode(Code.CORRUPT) { c.node(f) }
             assertCode(Code.CORRUPT) { c.children(Id.ROOT) }
-            assertCode(Code.CORRUPT) { c.dump() }
+            assertCode(Code.CORRUPT) { c.maintenance.dump() }
         }
         // also an encoded surrogate, which lenient decoders accept
         rawSql(path, "UPDATE nodes SET name = CAST(x'eda080' AS TEXT) WHERE type = 'file'")
@@ -399,7 +405,7 @@ class RobustnessTest {
             assertCode(Code.LOCKED) { c.createFile(Id.ROOT, "b") }
             assertCode(Code.LOCKED) { c.rename(f, "b") }
             assertCode(Code.LOCKED) { c.createFile(Id.ROOT, "c", NodeOptions(sealedName = true)) }
-            val dump = c.dump()
+            val dump = c.maintenance.dump()
             assertTrue(dump.nodes.any { it.nameSealed && it.name == null && it.nameMac != null })
             assertEquals(1, dump.keys.size)
         }
@@ -472,7 +478,7 @@ class RobustnessTest {
             assertEquals(
                 Long.MIN_VALUE,
                 c
-                    .dump()
+                    .maintenance.dump()
                     .nodes
                     .first { it.id == f.hex() }
                     .changeCount,
@@ -518,8 +524,8 @@ class RobustnessTest {
             val b = c.createFolder(a, "b")
             val d = c.createFolder(b, "d")
             c.createFolder(d, "e")
-            c.softDelete(b)
-            c.softDelete(c.createFolder(a, "x"))
+            c.trash.delete(b)
+            c.trash.delete(c.createFolder(a, "x"))
             assertEquals(3, c.height(a))
         }
         rawSql(
@@ -531,7 +537,7 @@ class RobustnessTest {
         open(path).use { c ->
             assertEquals(
                 cycle.map { Problem(ProblemKind.UNREACHABLE_NODE, "node ${Id.parse(it)}") },
-                c.check().filter { it.kind == ProblemKind.UNREACHABLE_NODE },
+                c.maintenance.check().filter { it.kind == ProblemKind.UNREACHABLE_NODE },
             )
         }
     }
@@ -560,14 +566,14 @@ class RobustnessTest {
         val path = tempPath("deep.amqhora")
         deepTree(path, 10_000)
         open(path).use { c ->
-            val before = c.dump()
+            val before = c.maintenance.dump()
             assertEquals(Code.NESTED_TOO_DEEP, onSmallStack { code { c.copy(deepId(1), Id.ROOT, "copy") } })
             for (format in Archive.entries) {
                 val out = path.resolveSibling("out.$format")
                 assertEquals(Code.CORRUPT, onSmallStack { code { c.export(out, format) } }, "$format")
                 assertFalse(Files.exists(out, LinkOption.NOFOLLOW_LINKS), "$format: the export left a file")
             }
-            assertEquals(before, c.dump(), "a failed operation changed something")
+            assertEquals(before, c.maintenance.dump(), "a failed operation changed something")
         }
     }
 
@@ -632,7 +638,7 @@ class RobustnessTest {
                 assertEquals(n - 255, conflicts.count { it.kind == ConflictKind.TOO_DEEP })
                 assertEquals(n - 255, conflicts.count { it.kind == ConflictKind.RENAMED })
                 assertEquals(2 * (n - 255), conflicts.size)
-                assertEquals(emptyList(), ca.check())
+                assertEquals(emptyList(), ca.maintenance.check())
                 // every folder is at most 255 levels deep now
                 assertEquals(255, ca.pathOf(deepId(1)).split('/').size)
             }
@@ -664,21 +670,21 @@ class RobustnessTest {
             rawSql(b, sql)
             Container.open(a, cheapOpen()).use { ca ->
                 Container.open(b, cheapOpen()).use { cb ->
-                    val dumps = listOf(ca.dump().toJson(), cb.dump().toJson())
+                    val dumps = listOf(ca.maintenance.dump().toJson(), cb.maintenance.dump().toJson())
                     assertCode(Code.CORRUPT, what) { ca.merge(cb) }
                     assertCode(Code.CORRUPT, what) { cb.merge(ca) }
-                    assertEquals(dumps, listOf(ca.dump().toJson(), cb.dump().toJson()), what)
+                    assertEquals(dumps, listOf(ca.maintenance.dump().toJson(), cb.maintenance.dump().toJson()), what)
                     Container.createInMemory().use { other ->
                         assertCode(Code.OTHER_CONTAINER, what) { cb.merge(other) }
                         assertCode(Code.OTHER_CONTAINER, what) { other.merge(cb) }
                     }
                     // a data key in one copy, locked: CORRUPT comes before LOCKED
-                    ca.addPassword("pw")
-                    ca.lock()
+                    ca.encryption.addPassword("pw")
+                    ca.encryption.lock()
                     assertCode(Code.CORRUPT, what) { cb.merge(ca) }
                     assertCode(Code.CORRUPT, what) { ca.merge(cb) }
                     // two different data keys: CORRUPT comes before WRONG_KEY
-                    cb.addPassword("pw")
+                    cb.encryption.addPassword("pw")
                     assertCode(Code.CORRUPT, what) { cb.merge(ca) }
                     assertCode(Code.CORRUPT, what) { ca.merge(cb) }
                 }
@@ -701,16 +707,16 @@ class RobustnessTest {
                     versionOptions = VersionOptions(comment = "first"),
                 )
             }
-            val before = c.dump()
+            val before = c.maintenance.dump()
             assertCode(Code.INVALID_MEDIA_TYPE) { create("bad") }
-            assertEquals(before, c.dump(), "the failed write checks left changes")
+            assertEquals(before, c.maintenance.dump(), "the failed write checks left changes")
             c.locked {
                 it.conn.exec(
                     "CREATE TEMP TRIGGER fail BEFORE INSERT ON main.versions BEGIN SELECT RAISE(ABORT, 'boom'); END",
                 )
             }
             assertFailsWith<DatabaseException> { create("text/plain") }
-            assertEquals(before, c.dump(), "the injected failure left changes")
+            assertEquals(before, c.maintenance.dump(), "the injected failure left changes")
             c.locked { it.conn.exec("DROP TRIGGER temp.fail") }
             val f = create("text/plain")
             val v = c.version(c.node(f).head!!)

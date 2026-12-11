@@ -453,6 +453,7 @@ theorem op_vstrInv {op : Op} {s s' : State} (vinv : VersionInv s) (vi : VStrInv 
   | createFolder | createFile | createSealed => exact vi.createNode h
   | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
   | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
+  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
   | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact hm fun _ => ⟨rfl, rfl⟩
   | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact hm fun _ => ⟨rfl, rfl⟩
   | setDeletable => rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
@@ -495,6 +496,10 @@ theorem op_vstrInv {op : Op} {s s' : State} (vinv : VersionInv s) (vi : VStrInv 
   | restoreVersion => rw [restoreVersion_shape h]; exact vi.setVersionDeleted _ _
   | setProperty => exact vi.of_same (setProperty_same h)
   | removeProperty => exact vi.of_same (removeProperty_same h)
+  | setNodeProperty => exact vi.of_same (setNodeProperty_same h)
+  | removeNodeProperty => exact vi.of_same (removeNodeProperty_same h)
+  | registerExtension => exact vi.of_same (registerExtension_same h)
+  | removeExtension => exact vi.of_same (removeExtension_same h)
   | gcBlobs => exact vi.of_same (gcBlobs_same h)
   | setPreview => exact vi.of_same (setPreview_same h)
   | useAsContainerPreview => exact vi.of_same (useAsContainerPreview_same h)
@@ -502,7 +507,6 @@ theorem op_vstrInv {op : Op} {s s' : State} (vinv : VersionInv s) (vi : VStrInv 
   | signVersion => exact vi.of_same (signVersion_same h)
   | signContainer => exact vi.of_same (signContainer_same h)
   | verify => exact verify_ok h ▸ vi
-  | augmentSignature => exact vi.of_same (augmentSignature_same h)
   | addKey => exact vi.of_same (addKey_same h)
   | unlock => exact vi.of_same (unlock_same h)
   | lock => exact vi.of_same (lock_same h)

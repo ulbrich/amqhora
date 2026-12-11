@@ -9,12 +9,12 @@ void main() {
     final fresh = buildExampleInMemory();
     try {
       expect(
-        asset.dump(),
-        fresh.dump(),
+        asset.maintenance.dump(),
+        fresh.maintenance.dump(),
         reason: 'Run "dart run tool/build_example_container.dart" after changing example_content.dart',
       );
       expect(asset.info.containerId, fresh.info.containerId);
-      expect(asset.properties, fresh.properties);
+      expect(asset.properties.all, fresh.properties.all);
     } finally {
       asset.close();
       fresh.close();

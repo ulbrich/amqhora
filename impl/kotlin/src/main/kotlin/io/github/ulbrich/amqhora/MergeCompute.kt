@@ -72,7 +72,7 @@ private fun <T : Comparable<T>> compareNullable(a: T?, b: T?): Int = when {
 }
 
 /**
- * The merged state and its conflicts, computed as `merge` in `spec/Amqhora/Merge.lean` does, in the steps of README
+ * The merged state and its conflicts, computed as `merge` in `spec/Amqhora/Merge.lean` does, in the steps of SPECIFICATION
  * section 6. Every list is sorted by ID, like every list the model builds.
  */
 internal class MergeResult(
@@ -88,6 +88,7 @@ internal class MergeResult(
     val signatures = TreeMap<Id, MSignature>()
     var properties = TreeMap<String, String>(::compareUtf8)
     val nodeProperties = TreeMap<PropertyKey, SqlValue>()
+    val extensions = TreeMap<String, MExtension>(::compareUtf8)
     val conflicts = ArrayList<Conflict>()
 
     /** Content no merged version uses. */
@@ -654,13 +655,22 @@ internal class MergeResult(
         }
     }
 
-    /** Step 9, app properties of the container and of every node that stays: the union; of two values, the larger. */
+    /**
+     * Step 9, app properties of the container and of every node that stays: the union; of two values, the larger. The
+     * register of extension tables: the union; of two entries of a name, the later ([MExtension.laterThan]); a removal
+     * is not merged.
+     */
     private fun mergeProperties() {
         properties = TreeMap<String, String>(::compareUtf8).also { it.putAll(a.properties) }
         for ((k, y) in b.properties) {
             val x = properties[k]
             // byte order is code point order
             if (x == null || compareUtf8(x, y) < 0) properties[k] = y
+        }
+        extensions.putAll(a.extensions)
+        for ((name, y) in b.extensions) {
+            val x = extensions[name]
+            if (x == null || y.laterThan(x)) extensions[name] = y
         }
         for ((k, x) in a.nodeProperties) if (k.node in nodes) nodeProperties[k] = x
         for ((k, y) in b.nodeProperties) {

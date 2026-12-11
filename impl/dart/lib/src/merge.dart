@@ -58,7 +58,7 @@ final class AmqhoraConflict {
   String toString() => '${kind.value} $id';
 }
 
-/// Merging two copies of a container (README section 6, `spec/Amqhora/Merge.lean`).
+/// Merging two copies of a container (SPECIFICATION section 6, `spec/Amqhora/Merge.lean`).
 extension AmqhoraMerge on AmqhoraContainer {
   /// Merges [other], another copy of this container, into this one, in one
   /// transaction, and returns the conflicts it fixed that changed this copy.
@@ -158,6 +158,15 @@ extension AmqhoraMerge on AmqhoraContainer {
     for (final MapEntry(:key, :value) in m.properties.entries) {
       if (a.properties[key] == value) continue;
       _run('INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)', [key, value]);
+    }
+    for (final MapEntry(key: name, value: e) in m.extensions.entries) {
+      if (a.extensions[name] case final x? when _cmpExtension(x, e) == 0) continue;
+      _run('INSERT OR REPLACE INTO extension_tables (name, purpose, owner, changed_at) VALUES (?, ?, ?, ?)', [
+        name,
+        e.purpose,
+        e.owner,
+        e.changedAt,
+      ]);
     }
     for (final MapEntry(key: id, value: r) in b.keys.entries) {
       if (a.keys[id] case final mine?) {
@@ -567,6 +576,20 @@ final class _MVersion {
 typedef _MTombstone = ({NodeId id, NodeId? node, String? version});
 typedef _MPreview = ({NodeId node, int maxPx, String mediaType, Uint8List image, int createdAt, bool sealed, Row row});
 
+/// One entry of the register of extension tables.
+typedef _MExtension = ({String purpose, String? owner, int changedAt});
+
+/// The order of two entries of one name: the later change, then the larger
+/// purpose, then the larger owner (none first).
+int _cmpExtension(_MExtension x, _MExtension y) {
+  if (x.changedAt != y.changedAt) return x.changedAt.compareTo(y.changedAt);
+  final p = _cmpStr(x.purpose, y.purpose);
+  if (p != 0) return p;
+  final (ox, oy) = (x.owner, y.owner);
+  if (ox == null || oy == null) return (ox == null ? 0 : 1) - (oy == null ? 0 : 1);
+  return _cmpStr(ox, oy);
+}
+
 /// A signature; [payload] holds the exact signed bytes.
 typedef _MSignature = ({NodeId id, VersionId? version, Uint8List payload, Map<String, Object?> row});
 
@@ -583,6 +606,7 @@ final class _MergeCopy {
   final signatures = <NodeId, _MSignature>{};
   final properties = <String, String>{};
   final nodeProperties = <(NodeId, String), Object?>{};
+  final extensions = <String, _MExtension>{};
   final keys = <NodeId, Map<String, Object?>>{};
 
   /// Reads [c] with [key], which opens what is sealed in either copy.
@@ -667,6 +691,16 @@ final class _MergeCopy {
               : value;
         }
         for (final row in c._exact(
+          'SELECT ${exactColumn('name')}, ${exactColumn('purpose')}, ${exactColumn('owner')}, changed_at '
+          'FROM extension_tables',
+        )) {
+          m.extensions[row['name'] as String] = (
+            purpose: row['purpose'] as String,
+            owner: row['owner'] as String?,
+            changedAt: row['changed_at'] as int,
+          );
+        }
+        for (final row in c._exact(
           // label and kdf_params as bytes: copied as stored (G1)
           'SELECT id, key_id, kdf, CAST(kdf_params AS BLOB) AS kdf_params, wrapped_key, CAST(label AS BLOB) AS label, '
           'created_at FROM encryption_keys',
@@ -682,7 +716,7 @@ final class _MergeCopy {
 }
 
 /// The merged state and its conflicts, computed as `merge` in
-/// `spec/Amqhora/Merge.lean` does, in the steps of README section 6.
+/// `spec/Amqhora/Merge.lean` does, in the steps of SPECIFICATION section 6.
 final class _MergeResult {
   _MergeResult._(this.a, this.b, this.c);
 
@@ -697,6 +731,7 @@ final class _MergeResult {
   final signatures = <NodeId, _MSignature>{};
   final properties = <String, String>{};
   final nodeProperties = <(NodeId, String), Object?>{};
+  final extensions = <String, _MExtension>{};
   final conflicts = <AmqhoraConflict>[];
 
   /// Plain content the merged copy no longer keeps.
@@ -1262,7 +1297,9 @@ final class _MergeResult {
   }
 
   /// Step 9, app properties of the container and of every node that stays:
-  /// the union; of two values, the larger.
+  /// the union; of two values, the larger. The register of extension
+  /// tables: the union; of two entries of a name, the later
+  /// ([_cmpExtension]).
   void _mergeProperties() {
     for (final k in {...a.properties.keys, ...b.properties.keys}) {
       final x = a.properties[k], y = b.properties[k];
@@ -1281,6 +1318,12 @@ final class _MergeResult {
           : !inB
           ? x
           : (_cmpValue(x, y) < 0 ? y : x);
+    }
+    // the register: per name, the later entry; a removal is not merged
+    extensions.addAll(a.extensions);
+    for (final MapEntry(key: name, value: y) in b.extensions.entries) {
+      final x = extensions[name];
+      if (x == null || _cmpExtension(y, x) > 0) extensions[name] = y;
     }
   }
 

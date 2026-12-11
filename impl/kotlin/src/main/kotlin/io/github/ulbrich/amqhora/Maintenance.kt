@@ -1,10 +1,15 @@
 package io.github.ulbrich.amqhora
 
+import java.nio.file.Path
+
 // Checking and repairing a container's physical state, and giving space back to the file system.
 
-/** What [Container.check] finds wrong with a container file. [text] is the same in every implementation. */
+/** What [Maintenance.check] finds wrong with a container file. [text] is the same in every implementation. */
 public enum class ProblemKind(
-    /** `integrity`, `foreign_key`, `unreachable_node`, `orphaned_blob`, `damaged_content` or `missing_index`. */
+    /**
+     * `integrity`, `foreign_key`, `unreachable_node`, `orphaned_blob`, `damaged_content`, `missing_index` or
+     * `missing_extension_table`.
+     */
     public val text: String,
 ) {
     /** `PRAGMA integrity_check` reports damage of the SQLite file itself. */
@@ -16,21 +21,27 @@ public enum class ProblemKind(
     /** A node that cannot be reached from the root; its parents form a cycle or lead nowhere. */
     UNREACHABLE_NODE("unreachable_node"),
 
-    /** Content that no version uses; [Container.gcBlobs] or [Container.repair] removes it. */
+    /** Content that no version uses; [Maintenance.collectGarbage] or [Maintenance.repair] removes it. */
     ORPHANED_BLOB("orphaned_blob"),
 
     /** Chunks missing, of the wrong size, or not matching the content's hash. */
     DAMAGED_CONTENT("damaged_content"),
 
-    /** An index that only makes queries faster is missing (a file written before it was added); [Container.repair] creates it. */
+    /** An index that only makes queries faster is missing (a file written before it was added); [Maintenance.repair] creates it. */
     MISSING_INDEX("missing_index"),
+
+    /**
+     * The register of extension tables names a table the file does not have. Registering may come before the table
+     * (a migration), so [Maintenance.repair] leaves it alone.
+     */
+    MISSING_EXTENSION_TABLE("missing_extension_table"),
     ;
 
     override fun toString(): String = text
 }
 
 /**
- * One problem [Container.check] found.
+ * One problem [Maintenance.check] found.
  *
  * @property kind What kind of problem.
  * @property detail What is wrong, for people: a table and row, a hash or SQLite's message.
@@ -40,7 +51,7 @@ public data class Problem(val kind: ProblemKind, val detail: String) {
 }
 
 /**
- * What [Container.check] and [Container.repair] look at.
+ * What [Maintenance.check] and [Maintenance.repair] look at.
  *
  * @property content Also reads every blob's chunks and checks its hash, which reads the whole file. Without it, only
  *   the structure of the file is checked.
@@ -50,10 +61,15 @@ public data class CheckOptions(val content: Boolean = false)
 /** Every problem of the container's file; the content of blobs only with [content]. */
 internal fun Session.problems(content: Boolean): List<Problem> {
     val problems = ArrayList<Problem>()
-    prepare("PRAGMA integrity_check").executeQuery().use { rs ->
-        while (rs.next()) {
-            val line = lossy(rs.getBytes(1))
-            if (line != "ok") problems.add(Problem(ProblemKind.INTEGRITY, line))
+    // table by table if a virtual table could run its module's check on the file's data
+    for (sql in integrityChecks("integrity_check")) {
+        conn.createStatement().use { st ->
+            st.executeQuery(sql).use { rs ->
+                while (rs.next()) {
+                    val line = lossy(rs.getBytes(1))
+                    if (line != "ok") problems.add(Problem(ProblemKind.INTEGRITY, line))
+                }
+            }
         }
     }
     prepare("SELECT \"table\", typeof(rowid), rowid, parent FROM pragma_foreign_key_check").executeQuery().use { rs ->
@@ -83,6 +99,13 @@ internal fun Session.problems(content: Boolean): List<Problem> {
         ) { bytesOf(it.value(0)) }
     for (hash in orphaned) problems.add(Problem(ProblemKind.ORPHANED_BLOB, "blob ${toHex(hash)}"))
     for (name in missingIndexes()) problems.add(Problem(ProblemKind.MISSING_INDEX, "index $name"))
+    val unregistered =
+        rows(
+            listOf("name"),
+            "FROM extension_tables WHERE name NOT IN (SELECT name FROM sqlite_schema WHERE type = 'table') " +
+                "ORDER BY name",
+        ) { bytesOf(it.value(0)) }
+    for (name in unregistered) problems.add(Problem(ProblemKind.MISSING_EXTENSION_TABLE, "table ${lossy(name)}"))
     if (!content) return problems
     val cols = listOf("hash", "size", "encryption IS NOT NULL", "compression IS NOT NULL")
     val blobs =
@@ -129,7 +152,7 @@ private fun Session.blobDamage(b: BlobRow): String? {
     return null
 }
 
-/** The optimisation indexes [Container.repair] creates, the indexes it rebuilds, and rows that belong to nothing. */
+/** The optimisation indexes [Maintenance.repair] creates, the indexes it rebuilds, and rows that belong to nothing. */
 internal fun Session.repairRows() {
     for (name in missingIndexes()) createIndex(name)
     for (sql in listOf(
@@ -176,3 +199,59 @@ internal fun bytesOf(v: SqlValue): ByteArray = when (v) {
 
 /** Text from SQLite for people; damaged bytes shown as U+FFFD. */
 private fun lossy(b: ByteArray?): String = if (b == null) "null" else decodeUtf8Lossy(b)
+
+/**
+ * The upkeep of a container's file, reached through [Container.maintenance]: checking and repairing it, giving space
+ * back, clean copies, deleting unused content and the canonical dump. It holds no state of its own.
+ */
+public class Maintenance internal constructor(private val container: Container) {
+    /**
+     * Looks for damage of the file's physical state, which the operations always keep valid but a crash of the
+     * storage, a bug elsewhere or a hand edit can break. It returns what it finds; empty means healthy. With
+     * [CheckOptions.content], every blob's chunks are read and its hash checked, which reads the whole file. Sealed
+     * content is checked only while the container is unlocked; locked, only its chunk sizes are.
+     */
+    @JvmOverloads
+    public fun check(options: CheckOptions = CheckOptions()): List<Problem> =
+        container.view { it.problems(options.content) }
+
+    /**
+     * Fixes what can be fixed without losing anything a user made: it rebuilds the indexes and removes content no
+     * version uses and rows that belong to nothing (chunks, properties, previews and signatures whose owner is gone).
+     * It returns what [check] still finds afterwards: damaged content and broken nodes or versions need a backup.
+     */
+    @JvmOverloads
+    public fun repair(options: CheckOptions = CheckOptions()): List<Problem> {
+        container.change { s, _ -> s.repairRows() }
+        return check(options)
+    }
+
+    /**
+     * Gives the space of deleted data back to the file system (incremental vacuum) and returns how many bytes the
+     * file shrank by. Deleted data is overwritten as it is deleted (`secure_delete`), so this is about size, not
+     * privacy. It changes nothing a reader sees.
+     */
+    public fun compact(): Long = container.locked { it.compact() }
+
+    /**
+     * Writes a copy of the container to [path] without what should not travel with a shared file (rule R11): the
+     * trash, soft-deleted versions, tombstones, unused content, container signatures and, unless
+     * [CleanCopyOptions.history], every version but the current one of each file, and every derived `cache_` table
+     * such as the search index. The copy gets a new container ID
+     * from the ID source: it was never shared, so it has nothing to merge with. Deleted content is overwritten and the
+     * copy is vacuumed, so its free pages hold nothing. Sealed values stay sealed with the same keys.
+     *
+     * It fails with a [StorageException] holding a [java.nio.file.FileAlreadyExistsException] if [path] exists,
+     * without taking an ID. The copy is built under a temporary name next to [path], which holds an empty file
+     * meanwhile, and renamed into place at the end. On failure nothing is left behind.
+     */
+    @JvmOverloads
+    public fun cleanCopy(path: Path, options: CleanCopyOptions = CleanCopyOptions()): Unit =
+        container.writeCleanCopy(path, options)
+
+    /** Deletes the content that no version uses any more, also no version in the trash. */
+    public fun collectGarbage(): Unit = container.change { s, _ -> s.gcBlobs() }
+
+    /** The container's state in the canonical form of the conformance tests (I4). */
+    public fun dump(): Dump = container.view { it.dump() }
+}

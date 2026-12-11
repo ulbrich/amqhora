@@ -78,6 +78,16 @@ impl Inner {
                 .prepare_cached("INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)")?
                 .execute([k, v])?;
         }
+        for (name, e) in &m.extensions {
+            if a.extensions.get(name) == Some(e) {
+                continue;
+            }
+            self.conn
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO extension_tables (name, purpose, owner, changed_at) VALUES (?, ?, ?, ?)",
+                )?
+                .execute(params![name, e.purpose, e.owner, e.changed_at])?;
+        }
         for (id, k) in &b.keys {
             if let Some(mine) = a.keys.get(id) {
                 // the same wrapping: the larger label by bytes wins, so the

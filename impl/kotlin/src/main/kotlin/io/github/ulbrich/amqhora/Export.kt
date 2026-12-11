@@ -19,7 +19,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 
-// Export as a folder, a ZIP file or an SQLite Archive (README 2.13).
+// Export as a folder, a ZIP file or an SQLite Archive (SPECIFICATION 2.13).
 
 /** One entry of an export, a folder before what is inside it; [path] has `/` between the parts. */
 private class ExportItem(
@@ -360,7 +360,7 @@ private fun Session.exportSqlar(path: Path, items: List<ExportItem>) {
 private const val MIN_FILE_SECONDS = -9_223_372_036L
 
 /**
- * The modification time an export sets for [ms] Unix milliseconds: exact where the JDK can pass it on (README 2.13:
+ * The modification time an export sets for [ms] Unix milliseconds: exact where the JDK can pass it on (SPECIFICATION 2.13:
  * the file system keeps what it can), else the nearest time it can pass on.
  *
  * `FileTime.fromMillis` is not used: the JDK hands a time to the OS as nanoseconds since 1970 in a signed 64-bit

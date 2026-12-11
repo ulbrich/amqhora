@@ -4,7 +4,7 @@ import java.util.TreeMap
 import java.util.TreeSet
 
 // The version trash, pruning, emptying the trash and unused content. The checks, and their order, follow
-// `spec/Amqhora/Trash.lean` (README 3.3).
+// `spec/Amqhora/Trash.lean` (SPECIFICATION 3.3).
 
 internal fun Session.softDeleteVersion(file: Id, version: Id, now: Long) {
     val n = file(file)
@@ -142,4 +142,50 @@ internal fun Session.removeVersions(file: Id, gone: List<Id>) {
     // detach first: a removed version may be the parent of another
     for (id in gone) execute("UPDATE versions SET parent_id = ? WHERE id = ?", null, id)
     for (id in gone) execute("DELETE FROM versions WHERE id = ?", id)
+}
+
+/**
+ * The trash of a container, reached through [Container.trash]: soft-deleting and restoring nodes and versions, and
+ * deleting them for good. It holds no state of its own.
+ */
+public class Trash internal constructor(private val container: Container) {
+    /** Moves a node to the trash; everything inside it goes with it. `IN_TRASH` only if the node itself is there. */
+    public fun delete(id: Id): Unit = container.change { s, now -> s.softDelete(id, now) }
+
+    /**
+     * Undoes a soft delete, under the node's old name or, if [name] is given, a new one. `NOT_IN_TRASH` unless the
+     * node itself is soft-deleted.
+     */
+    @JvmOverloads
+    public fun restore(id: Id, name: String? = null): Unit = container.change { s, now -> s.restore(id, name, now) }
+
+    /**
+     * Deletes a node, everything inside it and all their versions for good. Their IDs are kept as tombstones and can
+     * never be used again.
+     */
+    public fun purge(id: Id): Unit = container.change { s, _ -> s.purge(id) }
+
+    /**
+     * Deletes for good everything in the trash that can be: every soft-deleted node with everything inside it
+     * (unless something inside was made non-deletable), then every soft-deleted version of a writable file outside
+     * the trash. Their IDs are kept as tombstones. Content stays until [Maintenance.collectGarbage].
+     */
+    public fun empty(): Unit = container.change { s, _ -> s.emptyTrash() }
+
+    /** Whether a node is soft-deleted itself or inside a soft-deleted folder; `NOT_FOUND` for an unknown ID. */
+    public fun contains(id: Id): Boolean = container.view {
+        it.existing(id)
+        it.inTrash(id)
+    }
+
+    /**
+     * Moves one version of a file to the trash. `IN_TRASH` if the version is there already or the file is in the
+     * trash, `NOT_WRITABLE` for a read-only file, `IS_HEAD` for the current version.
+     */
+    public fun deleteVersion(file: Id, version: Id): Unit =
+        container.change { s, now -> s.softDeleteVersion(file, version, now) }
+
+    /** Takes one version of a file out of the trash. `NOT_IN_TRASH` unless the version is soft-deleted. */
+    public fun restoreVersion(file: Id, version: Id): Unit =
+        container.change { s, _ -> s.restoreVersion(file, version) }
 }

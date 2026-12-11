@@ -322,7 +322,7 @@
    "context":
    "656e6372797074696f6e5f6b6579732e777261707065645f6b6579000000000000000000000000000000000a"},
   "source":
-  "README 2.11; sealed values computed with golang.org/x/crypto, checked with libsodium",
+  "SPECIFICATION 2.11; sealed values computed with golang.org/x/crypto, checked with libsodium",
   "sealed_name":
   {"sealed":
    "01000000000000000000000000a1b2c3d4404142434445464748494a4b4c4d4e4f505152535455565737da0d9c3536afda08bac1f0254272cc174850544ef8",

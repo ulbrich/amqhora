@@ -54,11 +54,11 @@ func TestSealingRemovesPlainTextFromTheFile(t *testing.T) {
 	folder := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "Plain folder"))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, folder, "plain-name.txt"))
 	must[amqhora.ID](t)(c.Write(ctx, f, []byte("PLAIN CONTENT"), "text/plain", amqhora.WithComment("plain comment")))
-	if err := c.Seal(ctx, folder); !errors.Is(err, amqhora.ErrNotEncrypted) {
+	if err := c.Encryption().Seal(ctx, folder); !errors.Is(err, amqhora.ErrNotEncrypted) {
 		t.Fatalf("got %v", err)
 	}
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
-	check(t, c.Seal(ctx, folder))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
+	check(t, c.Encryption().Seal(ctx, folder))
 	if !must[amqhora.Node](t)(c.Node(ctx, f)).NameSealed {
 		t.Fatal("the name is not sealed")
 	}
@@ -78,7 +78,7 @@ func TestSealingRemovesPlainTextFromTheFile(t *testing.T) {
 	}
 	c = must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
 	defer c.Close()
-	check(t, c.Unlock(ctx, "pw"))
+	check(t, c.Encryption().Unlock(ctx, "pw"))
 	if p := must[string](t)(c.PathOf(ctx, f)); p != "Plain folder/plain-name.txt" {
 		t.Fatalf("path %q", p)
 	}
@@ -87,32 +87,32 @@ func TestSealingRemovesPlainTextFromTheFile(t *testing.T) {
 func TestNewDataKeyLocksOutOldSecrets(t *testing.T) {
 	ctx := context.Background()
 	c, _ := newSealingContainer(t)
-	must[amqhora.ID](t)(c.AddPassword(ctx, "old", ""))
-	must[amqhora.ID](t)(c.AddKey(ctx, make([]byte, 32), ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "old", ""))
+	must[amqhora.ID](t)(c.Encryption().AddKey(ctx, make([]byte, 32), ""))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "s", amqhora.SealedName()))
 	must[amqhora.ID](t)(c.Write(ctx, f, []byte("secret"), "text/plain", amqhora.Sealed()))
-	must[amqhora.ID](t)(c.RekeyWithPassword(ctx, "new", "fresh"))
-	if keys := must[[]amqhora.KeyInfo](t)(c.Keys(ctx)); len(keys) != 1 || keys[0].Label != "fresh" {
+	must[amqhora.ID](t)(c.Encryption().RekeyWithPassword(ctx, "new", "fresh"))
+	if keys := must[[]amqhora.KeyInfo](t)(c.Encryption().Keys(ctx)); len(keys) != 1 || keys[0].Label != "fresh" {
 		t.Fatalf("keys %+v", keys)
 	}
 	if got := must[[]byte](t)(c.Read(ctx, f)); string(got) != "secret" {
 		t.Fatalf("content %q", got)
 	}
-	c.Lock()
-	if err := c.Unlock(ctx, "old"); !errors.Is(err, amqhora.ErrWrongKey) {
+	c.Encryption().Lock()
+	if err := c.Encryption().Unlock(ctx, "old"); !errors.Is(err, amqhora.ErrWrongKey) {
 		t.Fatalf("old password: %v", err)
 	}
-	if err := c.UnlockWithKey(ctx, make([]byte, 32)); !errors.Is(err, amqhora.ErrWrongKey) {
+	if err := c.Encryption().UnlockWithKey(ctx, make([]byte, 32)); !errors.Is(err, amqhora.ErrWrongKey) {
 		t.Fatalf("old key: %v", err)
 	}
-	check(t, c.Unlock(ctx, "new"))
+	check(t, c.Encryption().Unlock(ctx, "new"))
 	if p := must[string](t)(c.PathOf(ctx, f)); p != "s" {
 		t.Fatalf("path %q", p)
 	}
 	if got := must[[]byte](t)(c.Read(ctx, f)); string(got) != "secret" {
 		t.Fatalf("content %q", got)
 	}
-	if problems := must[[]amqhora.Problem](t)(c.Check(ctx, true)); len(problems) != 0 {
+	if problems := must[[]amqhora.Problem](t)(c.Maintenance().Check(ctx, true)); len(problems) != 0 {
 		t.Fatalf("problems %v", problems)
 	}
 }
@@ -120,7 +120,7 @@ func TestNewDataKeyLocksOutOldSecrets(t *testing.T) {
 func TestSealedStreamRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	c, _ := newSealingContainer(t)
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "s"))
 	must[amqhora.ID](t)(c.WriteFrom(ctx, f, strings.NewReader("STAGED SECRET"), "text/plain", amqhora.Sealed()))
 	if got := must[[]byte](t)(c.Read(ctx, f)); string(got) != "STAGED SECRET" {
@@ -136,7 +136,7 @@ func TestSealedStreamRoundTrip(t *testing.T) {
 func TestErrorsDoNotShowNames(t *testing.T) {
 	ctx := context.Background()
 	c, _ := newSealingContainer(t)
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	const secret = "TOPSECRET"
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, secret+".txt", amqhora.SealedName()))
 	d := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, secret+"-dir", amqhora.SealedName()))
@@ -160,9 +160,9 @@ func TestErrorsDoNotShowNames(t *testing.T) {
 	_, errs["version of other"] = c.ReadVersion(ctx, f, v)
 	check(t, c.SetWritable(ctx, f, false))
 	_, errs["write read-only"] = c.Write(ctx, f, []byte("x"), "text/plain", amqhora.Sealed())
-	check(t, c.SoftDelete(ctx, h))
+	check(t, c.Trash().Delete(ctx, h))
 	must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, secret+"-other"))
-	errs["restore taken"] = c.Restore(ctx, h)
+	errs["restore taken"] = c.Trash().Restore(ctx, h)
 	for what, err := range errs {
 		if err == nil {
 			t.Errorf("%s: no error", what)
@@ -188,7 +188,7 @@ func TestCopyHeightIgnoresTrash(t *testing.T) {
 		}
 		parent = id
 	}
-	check(t, c.SoftDelete(ctx, first))
+	check(t, c.Trash().Delete(ctx, first))
 	must[amqhora.ID](t)(c.Copy(ctx, x, y))
 }
 
@@ -243,13 +243,13 @@ func TestResealingDamagedContentIsCorrupt(t *testing.T) {
 		c, path := newSealingContainer(t)
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
 		must[amqhora.ID](t)(c.Write(ctx, f, []byte("good content"), "text/plain"))
-		must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+		must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 		check(t, c.Close())
 		rawSQL(t, path, "UPDATE blob_chunks SET data = CAST('EVL!' AS BLOB) WHERE seq = 1")
 		c = reopen(t, path)
-		check(t, c.Unlock(ctx, "pw"))
+		check(t, c.Encryption().Unlock(ctx, "pw"))
 		before := dbSnapshot(t, path)
-		if err := c.Seal(ctx, f); !errors.Is(err, amqhora.ErrCorrupt) {
+		if err := c.Encryption().Seal(ctx, f); !errors.Is(err, amqhora.ErrCorrupt) {
 			t.Fatalf("seal: %v", err)
 		}
 		if after := dbSnapshot(t, path); after != before {
@@ -263,22 +263,22 @@ func TestResealingDamagedContentIsCorrupt(t *testing.T) {
 	} {
 		t.Run("sealed content without "+damage.name+", then rekeyed", func(t *testing.T) {
 			c, path := newSealingContainer(t)
-			must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+			must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 			f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
 			must[amqhora.ID](t)(c.Write(ctx, f, []byte("pay 1000 to bob"), "text/plain", amqhora.Sealed()))
 			check(t, c.Close())
 			rawSQL(t, path, damage.query)
 			c = reopen(t, path)
-			check(t, c.Unlock(ctx, "pw"))
+			check(t, c.Encryption().Unlock(ctx, "pw"))
 			before := dbSnapshot(t, path)
-			if _, err := c.RekeyWithPassword(ctx, "pw2", ""); !errors.Is(err, amqhora.ErrCorrupt) {
+			if _, err := c.Encryption().RekeyWithPassword(ctx, "pw2", ""); !errors.Is(err, amqhora.ErrCorrupt) {
 				t.Fatalf("rekey: %v", err)
 			}
 			if after := dbSnapshot(t, path); after != before {
 				t.Fatalf("the failed rekey changed the file:\n%s\n%s", before, after)
 			}
-			c.Lock()
-			check(t, c.Unlock(ctx, "pw"))
+			c.Encryption().Lock()
+			check(t, c.Encryption().Unlock(ctx, "pw"))
 		})
 	}
 }
@@ -300,17 +300,17 @@ func TestLeadingByteOrderMarkIsKept(t *testing.T) {
 	if children := must[[]amqhora.Node](t)(c.Children(ctx, amqhora.RootID)); len(children) != 2 {
 		t.Fatalf("children %+v", children)
 	}
-	check(t, c.SetProperty(ctx, bom+"key", bom+"value"))
-	if v, found := must2[string, bool](t)(c.Property(ctx, bom+"key")); !found || v != bom+"value" {
+	check(t, c.Properties().Set(ctx, bom+"key", bom+"value"))
+	if v, found := must2[string, bool](t)(c.Properties().Get(ctx, bom+"key")); !found || v != bom+"value" {
 		t.Fatalf("property %q, %v", v, found)
 	}
 
 	v := must[amqhora.ID](t)(c.Write(ctx, marked, []byte(bom+"content"), "text/plain", amqhora.WithComment(bom+"comment")))
-	sid := must[amqhora.ID](t)(c.SignVersion(ctx, marked, v, ed25519.NewKeyFromSeed(make([]byte, 32)), bom+"signer"))
-	if status := must[amqhora.SignatureStatus](t)(c.Verify(ctx, sid)); status != amqhora.SignatureValid {
+	sid := must[amqhora.ID](t)(c.Signatures().SignVersion(ctx, marked, v, ed25519.NewKeyFromSeed(make([]byte, 32)), bom+"signer"))
+	if status := must[amqhora.SignatureStatus](t)(c.Signatures().Verify(ctx, sid)); status != amqhora.SignatureValid {
 		t.Fatalf("verify: %v", status)
 	}
-	signature := must[[]amqhora.Signature](t)(c.Signatures(ctx))[0]
+	signature := must[[]amqhora.Signature](t)(c.Signatures().All(ctx))[0]
 	if !strings.Contains(string(signature.Payload), `"comment":"`+bom+`comment"`) || signature.Signer != bom+"signer" {
 		t.Fatalf("signature %+v", signature)
 	}
@@ -329,21 +329,21 @@ func TestLeadingByteOrderMarkIsKept(t *testing.T) {
 		}
 	}
 
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	secret := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, bom+"secret", amqhora.SealedName()))
 	must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "secret", amqhora.SealedName()))
-	must[amqhora.ID](t)(c.RekeyWithPassword(ctx, "pw2", ""))
+	must[amqhora.ID](t)(c.Encryption().RekeyWithPassword(ctx, "pw2", ""))
 	check(t, c.Close())
 	c = must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
 	defer c.Close()
-	check(t, c.Unlock(ctx, "pw2"))
+	check(t, c.Encryption().Unlock(ctx, "pw2"))
 	if got := must[amqhora.Node](t)(c.NodeAt(ctx, bom+"secret")); got.ID != secret || got.Name != bom+"secret" {
 		t.Fatalf("sealed name after rekey: %+v", got)
 	}
-	if status := must[amqhora.SignatureStatus](t)(c.Verify(ctx, sid)); status != amqhora.SignatureValid {
+	if status := must[amqhora.SignatureStatus](t)(c.Signatures().Verify(ctx, sid)); status != amqhora.SignatureValid {
 		t.Fatalf("verify after reopening: %v", status)
 	}
-	if problems := must[[]amqhora.Problem](t)(c.Check(ctx, true)); len(problems) != 0 {
+	if problems := must[[]amqhora.Problem](t)(c.Maintenance().Check(ctx, true)); len(problems) != 0 {
 		t.Fatalf("problems %v", problems)
 	}
 }
@@ -366,14 +366,14 @@ func TestSealingAPlainVersionWithADamagedSealedTextIsCorrupt(t *testing.T) {
 			c, path := newSealingContainer(t)
 			f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
 			must[amqhora.ID](t)(c.Write(ctx, f, []byte("plain content"), "text/plain"))
-			must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+			must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 			check(t, c.Close())
 			rawSQL(t, path, "UPDATE versions SET "+column+" = x'00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899'")
 			c = must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
 			t.Cleanup(func() { c.Close() })
-			check(t, c.Unlock(ctx, "pw"))
+			check(t, c.Encryption().Unlock(ctx, "pw"))
 			before := dbSnapshot(t, path)
-			if err := c.Seal(ctx, f); !errors.Is(err, amqhora.ErrCorrupt) {
+			if err := c.Encryption().Seal(ctx, f); !errors.Is(err, amqhora.ErrCorrupt) {
 				t.Fatalf("seal: %v", err)
 			}
 			if after := dbSnapshot(t, path); after != before {
@@ -389,7 +389,7 @@ func TestSealingAPlainVersionWithADamagedSealedTextIsCorrupt(t *testing.T) {
 func TestRekeyChecksBlobsBeforeNames(t *testing.T) {
 	ctx := context.Background()
 	c, path := newSealingContainer(t)
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	a := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a", amqhora.SealedName()))
 	b := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "b", amqhora.SealedName()))
 	must[amqhora.ID](t)(c.Write(ctx, b, []byte("sealed content"), "text/plain", amqhora.Sealed()))
@@ -399,9 +399,9 @@ func TestRekeyChecksBlobsBeforeNames(t *testing.T) {
 	rawSQL(t, path, "UPDATE blobs SET compression = 'deflate' WHERE encryption IS NOT NULL")
 	c = must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
 	t.Cleanup(func() { c.Close() })
-	check(t, c.Unlock(ctx, "pw"))
+	check(t, c.Encryption().Unlock(ctx, "pw"))
 	before := dbSnapshot(t, path)
-	if _, err := c.RekeyWithPassword(ctx, "pw2", ""); !errors.Is(err, amqhora.ErrUnsupportedVersion) {
+	if _, err := c.Encryption().RekeyWithPassword(ctx, "pw2", ""); !errors.Is(err, amqhora.ErrUnsupportedVersion) {
 		t.Fatalf("rekey: %v", err)
 	}
 	if after := dbSnapshot(t, path); after != before {
@@ -419,14 +419,14 @@ func TestSealingAPlainTextThatIsNotUTF8IsCorrupt(t *testing.T) {
 			f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
 			must[amqhora.ID](t)(c.Write(ctx, f, []byte("plain content"), "text/plain",
 				amqhora.WithComment("c"), amqhora.WithAuthor("a")))
-			must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+			must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 			check(t, c.Close())
 			withoutTrigger(t, path, "versions_immutable", "UPDATE versions SET "+column+" = CAST(x'61ff' AS TEXT)")
 			c = must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithArgon2(8, 1)))
 			t.Cleanup(func() { c.Close() })
-			check(t, c.Unlock(ctx, "pw"))
+			check(t, c.Encryption().Unlock(ctx, "pw"))
 			before := dbSnapshot(t, path)
-			if err := c.Seal(ctx, f); !errors.Is(err, amqhora.ErrCorrupt) {
+			if err := c.Encryption().Seal(ctx, f); !errors.Is(err, amqhora.ErrCorrupt) {
 				t.Fatalf("seal: %v", err)
 			}
 			if after := dbSnapshot(t, path); after != before {

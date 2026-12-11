@@ -297,6 +297,7 @@ theorem op_shapeInv {op : Op} {s s' : State} (vinv : VersionInv s) (si : ShapeIn
   | createFolder | createFile | createSealed => obtain ⟨-, -, rfl⟩ := createNode_ok h; exact si.of_eq rfl
   | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩ <;> exact si.of_eq rfl
   | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩ <;> exact si.of_eq rfl
+  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ <;> exact si.of_eq rfl
   | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact si.of_eq rfl
   | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact si.of_eq rfl
   | purge => obtain ⟨-, rfl⟩ := purge_ok h; exact si.removeNodes _
@@ -316,6 +317,10 @@ theorem op_shapeInv {op : Op} {s s' : State} (vinv : VersionInv s) (si : ShapeIn
       hval.2).removeVersions (vinv.addVersion hn hk hu hb blob _ _ _ _) _
   | setProperty => exact si.of_eq (setProperty_same h).2.1
   | removeProperty => exact si.of_eq (removeProperty_same h).2.1
+  | setNodeProperty => exact si.of_eq (setNodeProperty_same h).2.1
+  | removeNodeProperty => exact si.of_eq (removeNodeProperty_same h).2.1
+  | registerExtension => exact si.of_eq (registerExtension_same h).2.1
+  | removeExtension => exact si.of_eq (removeExtension_same h).2.1
   | softDeleteVersion =>
     obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h
     refine si.map _ ?_ rfl
@@ -343,7 +348,6 @@ theorem op_shapeInv {op : Op} {s s' : State} (vinv : VersionInv s) (si : ShapeIn
   | signVersion => exact si.of_eq (signVersion_same h).2.1
   | signContainer => exact si.of_eq (signContainer_same h).2.1
   | verify => exact verify_ok h ▸ si
-  | augmentSignature => exact si.of_eq (augmentSignature_same h).2.1
   | addKey => exact si.of_eq (addKey_same h).2.1
   | unlock => exact si.of_eq (unlock_same h).2.1
   | lock => exact si.of_eq (lock_same h).2.1
@@ -471,6 +475,10 @@ theorem op_flagsInv {op : Op} {s s' : State} (inv : TreeInv s) (fi : FlagsInv s)
     rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩
     · exact fi
     · exact fi.modify_same _ _ fun _ => ⟨rfl, rfl, rfl⟩
+  | moveAs =>
+    rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩
+    · exact fi
+    · exact fi.modify_same _ _ fun _ => ⟨rfl, rfl, rfl⟩
   | softDelete =>
     obtain ⟨_, _, _, rfl⟩ := softDelete_checks h
     exact fi.modify_same _ _ fun _ => ⟨rfl, rfl, rfl⟩
@@ -501,6 +509,10 @@ theorem op_flagsInv {op : Op} {s s' : State} (inv : TreeInv s) (fi : FlagsInv s)
       fun _ => ⟨rfl, rfl, rfl⟩).of_nodes hs
   | setProperty => exact fi.of_nodes (setProperty_same h).1
   | removeProperty => exact fi.of_nodes (removeProperty_same h).1
+  | setNodeProperty => exact fi.of_nodes (setNodeProperty_same h).1
+  | removeNodeProperty => exact fi.of_nodes (removeNodeProperty_same h).1
+  | registerExtension => exact fi.of_nodes (registerExtension_same h).1
+  | removeExtension => exact fi.of_nodes (removeExtension_same h).1
   | softDeleteVersion =>
     obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h
     exact fi.of_nodes rfl
@@ -522,7 +534,6 @@ theorem op_flagsInv {op : Op} {s s' : State} (inv : TreeInv s) (fi : FlagsInv s)
   | signVersion => exact fi.of_nodes (signVersion_same h).1
   | signContainer => exact fi.of_nodes (signContainer_same h).1
   | verify => exact verify_ok h ▸ fi
-  | augmentSignature => exact fi.of_nodes (augmentSignature_same h).1
   | addKey => exact fi.of_nodes (addKey_same h).1
   | unlock => exact fi.of_nodes (unlock_same h).1
   | lock => exact fi.of_nodes (lock_same h).1

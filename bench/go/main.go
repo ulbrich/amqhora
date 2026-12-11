@@ -186,7 +186,7 @@ func takeDump(name string, c *amqhora.Container) {
 	if dump == "" {
 		return
 	}
-	d := must(c.Dump(ctx))
+	d := must(c.Maintenance().Dump(ctx))
 	dumps[name] = must(json.Marshal(d))
 }
 
@@ -368,7 +368,7 @@ func workloadEncryption() {
 	path := filepath.Join(dir, "encryption.amqhora")
 	s := newSources(1, t0)
 	c := s.create(path)
-	must(c.AddKey(ctx, rawKey(), "bench"))
+	must(c.Encryption().AddKey(ctx, rawKey(), "bench"))
 	n := scaled(1000, 1)
 	data := make([][]byte, n)
 	for i := range n {
@@ -397,11 +397,11 @@ func workloadUnlock() {
 	path := filepath.Join(dir, "unlock.amqhora")
 	s := newSources(1, t0)
 	c := s.create(path)
-	must(c.AddPassword(ctx, password, "bench"))
+	must(c.Encryption().AddPassword(ctx, password, "bench"))
 	ok(c.Close())
 	c = s.open(path)
-	timed("unlock", 1, 0, func() { ok(c.Unlock(ctx, password)) })
-	check("unlocked=%v", c.IsUnlocked())
+	timed("unlock", 1, 0, func() { ok(c.Encryption().Unlock(ctx, password)) })
+	check("unlocked=%v", c.Encryption().IsUnlocked())
 	takeDump("unlock", c)
 	ok(c.Close())
 }
@@ -412,8 +412,8 @@ func workloadSeal() {
 	c := s.create(path)
 	n := scaled(1000, 1)
 	fillFiles(c, n, false)
-	must(c.AddKey(ctx, rawKey(), "bench"))
-	timed("seal", 1, int64(n)*4096, func() { ok(c.Seal(ctx, amqhora.RootID)) })
+	must(c.Encryption().AddKey(ctx, rawKey(), "bench"))
+	timed("seal", 1, int64(n)*4096, func() { ok(c.Encryption().Seal(ctx, amqhora.RootID)) })
 	takeDump("seal", c)
 	ok(c.Close())
 	size("container", path)
@@ -437,13 +437,13 @@ func workloadSignatures() {
 	sigs := make([]amqhora.ID, n)
 	timed("sign", n, 0, func() {
 		for i := range n {
-			sigs[i] = must(c.SignVersion(ctx, files[i], versions[i], key, "Bench Signer"))
+			sigs[i] = must(c.Signatures().SignVersion(ctx, files[i], versions[i], key, "Bench Signer"))
 		}
 	})
 	valid := 0
 	timed("verify", n, 0, func() {
 		for _, g := range sigs {
-			if must(c.Verify(ctx, g)) == amqhora.SignatureValid {
+			if must(c.Signatures().Verify(ctx, g)) == amqhora.SignatureValid {
 				valid++
 			}
 		}
@@ -560,7 +560,7 @@ func workloadCheck() {
 	n := scaled(1000, 1)
 	fillFiles(c, n, false)
 	var problems []amqhora.Problem
-	timed("check", 1, int64(n)*4096, func() { problems = must(c.Check(ctx, true)) })
+	timed("check", 1, int64(n)*4096, func() { problems = must(c.Maintenance().Check(ctx, true)) })
 	check("problems=%d", len(problems))
 	takeDump("check", c)
 	ok(c.Close())

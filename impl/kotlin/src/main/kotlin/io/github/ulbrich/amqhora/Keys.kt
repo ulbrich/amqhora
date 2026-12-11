@@ -3,7 +3,7 @@ package io.github.ulbrich.amqhora
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-// Field encryption (README 2.11): one random data key per container, stored only wrapped, once per password or app
+// Field encryption (SPECIFICATION 2.11): one random data key per container, stored only wrapped, once per password or app
 // key that unlocks it. The checks, and their order, follow `spec/Amqhora/Encryption.lean`.
 
 /** The size of the data key and of raw app keys: 256 bits. */
@@ -49,7 +49,7 @@ public enum class Kdf(
 public data class KeyInfo(val id: Id, val keyId: Id, val kdf: Kdf, val label: String?, val createdAt: Long)
 
 /**
- * The data key of an unlocked container with the keys HKDF derives from it (README 2.11). Its arrays are wiped by
+ * The data key of an unlocked container with the keys HKDF derives from it (SPECIFICATION 2.11). Its arrays are wiped by
  * [wipe] when the container locks, closes or gets a new data key.
  */
 internal class DataKey private constructor(
@@ -192,7 +192,10 @@ internal fun Session.seal(context: ByteArray, plain: ByteArray): ByteArray = sea
 
 /** Seals a value with [key]. */
 internal fun Session.sealFor(key: DataKey, context: ByteArray, plain: ByteArray): ByteArray =
-    sealWith(random, key.seal, key.id, context, plain)
+    sealWith(if (dryRun) ZERO_RANDOM else random, key.seal, key.id, context, plain)
+
+/** Zeros, for sealing in a [Session.dryRun], which keeps nothing it seals. */
+private val ZERO_RANDOM = RandomSource { it.fill(0) }
 
 /** Opens a value sealed with the data key: `LOCKED` without it, `CORRUPT` if it does not open. */
 internal fun Session.open(context: ByteArray, sealed: ByteArray): ByteArray {
@@ -220,7 +223,7 @@ internal fun Session.openText(context: ByteArray, value: SqlValue): Pair<String?
 
 /**
  * The name of the node [id] from its stored value, as [openText] gives it. A sealed name must be a valid name once
- * opened (README 2.2), else `CORRUPT`: the schema's checks cannot see inside it.
+ * opened (SPECIFICATION 2.2), else `CORRUPT`: the schema's checks cannot see inside it.
  */
 internal fun Session.openName(id: Id, value: SqlValue): Pair<String?, Boolean> {
     val (name, sealed) = openText(nameContext(id), value)

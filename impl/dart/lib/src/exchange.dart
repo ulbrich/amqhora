@@ -15,20 +15,7 @@ enum AmqhoraArchive {
 /// Exchanging content with the file system and other archive formats, and
 /// clean copies to share.
 extension AmqhoraExchange on AmqhoraContainer {
-  /// Writes a copy of the container to [path] without what should not travel
-  /// with a shared file (README R11): the trash, soft-deleted versions,
-  /// tombstones, unused content, container signatures and, unless [history],
-  /// every version but the current one of each file. The copy gets a new
-  /// container ID: it was never shared, so it has nothing to merge with.
-  /// Deleted content is overwritten and the copy is vacuumed, so its free
-  /// pages hold nothing. Sealed values stay sealed with the same keys.
-  ///
-  /// Throws a [FileSystemException] if [path] exists and a [StateError] if a
-  /// transaction is open; neither takes an ID from the ID source. The copy is
-  /// built under a temporary name next to [path], which holds an empty file
-  /// meanwhile, and renamed into place at the end. On failure nothing is left
-  /// behind.
-  void exportCleanCopy(String path, {bool history = false}) {
+  void _exportCleanCopy(String path, {bool history = false}) {
     if (!_db.autocommit) throw StateError('Export a clean copy outside a transaction');
     try {
       File(path).createSync(exclusive: true); // the name is ours from now on
@@ -78,6 +65,19 @@ extension AmqhoraExchange on AmqhoraContainer {
         cleaned.execute("DELETE FROM signatures WHERE scope = 'container'");
         cleaned.execute('DELETE FROM tombstones');
         cleaned.execute('DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)');
+        // derived data may hold text of what a clean copy leaves out (R11);
+        // virtual tables first, with their shadow tables
+        while (true) {
+          final row = cleaned
+              .select(
+                r"SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'cache\_%' ESCAPE '\' "
+                "ORDER BY sql NOT LIKE 'CREATE VIRTUAL%', name LIMIT 1",
+              )
+              .firstOrNull;
+          if (row == null) break;
+          cleaner._clearStatements();
+          cleaned.execute('DROP TABLE "${(row['name'] as String).replaceAll('"', '""')}"');
+        }
         cleaned.execute("UPDATE meta SET value = ? WHERE key = 'container_id'", [_ids.next().toString()]);
       });
       cleaner._clearStatements(); // before the connection closes
@@ -114,7 +114,7 @@ extension AmqhoraExchange on AmqhoraContainer {
   int exportTo(String path, {required AmqhoraArchive format, NodeId? from}) => _transaction(write: false, () {
     final folder = _existing(from ?? NodeId.root);
     if (folder.isFile) _fail(AmqhoraErrorCode.notAFolder, 'Node ${folder.id} is a file');
-    if (isInTrash(folder.id)) _fail(AmqhoraErrorCode.inTrash, 'Node ${folder.id} is in the trash');
+    if (_isInTrash(folder.id)) _fail(AmqhoraErrorCode.inTrash, 'Node ${folder.id} is in the trash');
     final items = _exportItems(folder.id);
     if (FileSystemEntity.typeSync(path, followLinks: false) != FileSystemEntityType.notFound) {
       throw FileSystemException('The path exists', path);

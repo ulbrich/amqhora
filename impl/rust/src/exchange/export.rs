@@ -91,7 +91,7 @@ impl Container {
     /// a ZIP file or an SQLite Archive. A file without content becomes an
     /// empty file; times are those of the current versions. Sealed names and
     /// content need the key (`LOCKED`). It returns the number of files
-    /// written. A name that is not valid (README 2.2), which only a damaged
+    /// written. A name that is not valid (SPECIFICATION 2.2), which only a damaged
     /// file can hold, is `CORRUPT`: an export never writes outside `path`.
     ///
     /// `from` and what is exported must not be in the trash: `IN_TRASH` if

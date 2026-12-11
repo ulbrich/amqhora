@@ -446,6 +446,14 @@ theorem setProperty_same {key value s s'} (h : setProperty key value s = .ok s')
   simp only [setProperty] at h; same_tree h
 theorem removeProperty_same {key s s'} (h : removeProperty key s = .ok s') : SameTree s s' := by
   simp only [removeProperty] at h; same_tree h
+theorem setNodeProperty_same {id key value s s'} (h : setNodeProperty id key value s = .ok s') : SameTree s s' := by
+  simp only [setNodeProperty] at h; same_tree h
+theorem removeNodeProperty_same {id key s s'} (h : removeNodeProperty id key s = .ok s') : SameTree s s' := by
+  simp only [removeNodeProperty] at h; same_tree h
+theorem registerExtension_same {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') : SameTree s s' := by
+  simp only [registerExtension] at h; same_tree h
+theorem removeExtension_same {name s s'} (h : removeExtension name s = .ok s') : SameTree s s' := by
+  simp only [removeExtension] at h; same_tree h
 theorem gcBlobs_same {s s'} (h : gcBlobs s = .ok s') : SameTree s s' := by
   simp only [gcBlobs] at h; same_tree h
 theorem setPreview_same {node image maxPx now s s'} (h : setPreview node image maxPx now s = .ok s') :
@@ -462,8 +470,6 @@ theorem signVersion_same {file version sid signer publicKey now s s'}
 theorem signContainer_same {sid signer publicKey now s s'}
     (h : signContainer sid signer publicKey now s = .ok s') : SameTree s s' := by
   simp only [signContainer] at h; same_tree h
-theorem augmentSignature_same {sid a s s'} (h : augmentSignature sid a s = .ok s') : SameTree s s' := by
-  rw [augmentSignature_shape h]; exact ⟨rfl, rfl, rfl, rfl⟩
 theorem addKey_same {wid secret label dataKey keyId now s s'}
     (h : addKey wid secret label dataKey keyId now s = .ok s') : SameTree s s' := by
   simp only [addKey] at h; same_tree h
@@ -785,6 +791,10 @@ theorem op_versionInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : Version
     rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩
     · exact vinv
     · exact vinv.modify _ _ fun _ => ⟨rfl, rfl, rfl⟩
+  | moveAs =>
+    rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩
+    · exact vinv
+    · exact vinv.modify _ _ fun _ => ⟨rfl, rfl, rfl⟩
   | softDelete =>
     obtain ⟨_, _, _, rfl⟩ := softDelete_checks h
     exact vinv.modify _ _ fun _ => ⟨rfl, rfl, rfl⟩
@@ -819,6 +829,10 @@ theorem op_versionInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : Version
     exact (vinv.addVersion hn hk hu hb blob _ _ _ _).prune _
   | setProperty => exact (setProperty_same h).inv vinv
   | removeProperty => exact (removeProperty_same h).inv vinv
+  | setNodeProperty => exact (setNodeProperty_same h).inv vinv
+  | removeNodeProperty => exact (removeNodeProperty_same h).inv vinv
+  | registerExtension => exact (registerExtension_same h).inv vinv
+  | removeExtension => exact (removeExtension_same h).inv vinv
   | softDeleteVersion file version now =>
     obtain ⟨n, v, hn, hv, hvn, hnh, rfl⟩ := softDeleteVersion_shape h
     refine vinv.setVersionDeleted _ _ (.inr fun m hm hmh => ?_)
@@ -852,7 +866,6 @@ theorem op_versionInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : Version
   | signVersion => exact (signVersion_same h).inv vinv
   | signContainer => exact (signContainer_same h).inv vinv
   | verify => exact verify_ok h ▸ vinv
-  | augmentSignature => exact (augmentSignature_same h).inv vinv
   | addKey => exact (addKey_same h).inv vinv
   | unlock => exact (unlock_same h).inv vinv
   | lock => exact (lock_same h).inv vinv
@@ -906,6 +919,14 @@ theorem setProperty_chunk {key value s s'} (h : setProperty key value s = .ok s'
   simp only [setProperty] at h; chunk_same h
 theorem removeProperty_chunk {key s s'} (h : removeProperty key s = .ok s') : s'.chunkSize = s.chunkSize := by
   simp only [removeProperty] at h; chunk_same h
+theorem setNodeProperty_chunk {id key value s s'} (h : setNodeProperty id key value s = .ok s') : s'.chunkSize = s.chunkSize := by
+  simp only [setNodeProperty] at h; chunk_same h
+theorem removeNodeProperty_chunk {id key s s'} (h : removeNodeProperty id key s = .ok s') : s'.chunkSize = s.chunkSize := by
+  simp only [removeNodeProperty] at h; chunk_same h
+theorem registerExtension_chunk {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') : s'.chunkSize = s.chunkSize := by
+  simp only [registerExtension] at h; chunk_same h
+theorem removeExtension_chunk {name s s'} (h : removeExtension name s = .ok s') : s'.chunkSize = s.chunkSize := by
+  simp only [removeExtension] at h; chunk_same h
 theorem gcBlobs_chunk {s s'} (h : gcBlobs s = .ok s') : s'.chunkSize = s.chunkSize := by
   simp only [gcBlobs] at h; chunk_same h
 theorem setPreview_chunk {node image maxPx now s s'} (h : setPreview node image maxPx now s = .ok s') :
@@ -922,9 +943,6 @@ theorem signVersion_chunk {file version sid signer publicKey now s s'}
 theorem signContainer_chunk {sid signer publicKey now s s'}
     (h : signContainer sid signer publicKey now s = .ok s') : s'.chunkSize = s.chunkSize := by
   simp only [signContainer] at h; chunk_same h
-theorem augmentSignature_chunk {sid a s s'} (h : augmentSignature sid a s = .ok s') :
-    s'.chunkSize = s.chunkSize := by
-  rw [augmentSignature_shape h]
 theorem addKey_chunk {wid secret label dataKey keyId now s s'}
     (h : addKey wid secret label dataKey keyId now s = .ok s') : s'.chunkSize = s.chunkSize := by
   simp only [addKey] at h; chunk_same h
@@ -951,6 +969,7 @@ theorem op_chunkSize {op : Op} {s s' : State} (h : op.apply s = .ok s') : s'.chu
   | createFolder | createFile | createSealed => obtain ⟨-, -, rfl⟩ := createNode_ok h; rfl
   | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩ <;> rfl
   | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩ <;> rfl
+  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ <;> rfl
   | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; rfl
   | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; rfl
   | purge => obtain ⟨-, rfl⟩ := purge_ok h; rfl
@@ -961,6 +980,10 @@ theorem op_chunkSize {op : Op} {s s' : State} (h : op.apply s = .ok s') : s'.chu
   | revert => obtain ⟨_, _, _, _, _, _, _, rfl⟩ := revert_shape h; rfl
   | setProperty => exact setProperty_chunk h
   | removeProperty => exact removeProperty_chunk h
+  | setNodeProperty => exact setNodeProperty_chunk h
+  | removeNodeProperty => exact removeNodeProperty_chunk h
+  | registerExtension => exact registerExtension_chunk h
+  | removeExtension => exact removeExtension_chunk h
   | softDeleteVersion => obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h; rfl
   | restoreVersion => rw [restoreVersion_shape h]; rfl
   | setKeepCopies => rcases setKeepCopies_shape h with rfl | rfl <;> rfl
@@ -972,7 +995,6 @@ theorem op_chunkSize {op : Op} {s s' : State} (h : op.apply s = .ok s') : s'.chu
   | signVersion => exact signVersion_chunk h
   | signContainer => exact signContainer_chunk h
   | verify => rw [verify_ok h]
-  | augmentSignature => exact augmentSignature_chunk h
   | addKey => exact addKey_chunk h
   | unlock => exact unlock_chunk h
   | lock => exact lock_chunk h

@@ -31,19 +31,19 @@ class MergeTest {
         for (i in 0 until 5) {
             val f = c.createFile(Id.ROOT, "f$i")
             for (w in 0 until 4) c.write(f, "$i $w".toByteArray(), "text/plain")
-            c.setPreview(f, png, 16)
+            c.previews.set(f, png, 16)
         }
-        c.purge(c.createFile(Id.ROOT, "gone"))
-        c.setProperty("k", "v")
-        c.gcBlobs() // a merge keeps only content a version uses
+        c.trash.purge(c.createFile(Id.ROOT, "gone"))
+        c.properties.set("k", "v")
+        c.maintenance.collectGarbage() // a merge keeps only content a version uses
         val a = copyOf(c, dir.resolve("a.amqhora"))
         val b = copyOf(c, dir.resolve("b.amqhora"))
         val before = totalChanges(a)
-        val dump = a.dump()
+        val dump = a.maintenance.dump()
         assertEquals(emptyList(), a.merge(a), "merging with itself")
         assertEquals(emptyList(), a.merge(b), "merging an identical copy")
         assertEquals(0, totalChanges(a) - before, "rows written")
-        assertEquals(dump, a.dump(), "the dump changed")
+        assertEquals(dump, a.maintenance.dump(), "the dump changed")
         listOf(a, b, c).forEach { it.close() }
     }
 
@@ -51,14 +51,14 @@ class MergeTest {
     fun mergeEditedCopiesAndReopen() {
         val dir = tempDir()
         val c = Container.create(dir.resolve("base.amqhora"), CreateOptions(open = cheapOpen()))
-        c.addPassword("pw")
+        c.encryption.addPassword("pw")
         val f = c.createFile(Id.ROOT, "notes.md", NodeOptions(sealedName = true))
         c.write(f, "base".toByteArray(), "text/markdown", VersionOptions(sealed = true))
         val folder = c.createFolder(Id.ROOT, "Plain")
         val x = copyOf(c, dir.resolve("x.amqhora"), cheapOpen())
         val y = copyOf(c, dir.resolve("y.amqhora"), cheapOpen()) // stays locked
         c.close()
-        x.unlock("pw")
+        x.encryption.unlock("pw")
         x.write(f, "from X".toByteArray(), "text/markdown", VersionOptions(sealed = true))
         x.createFile(folder, "a.txt")
         y.createFile(folder, "a.txt")
@@ -68,7 +68,7 @@ class MergeTest {
             conflicts.size == 1 && conflicts[0].kind == ConflictKind.RENAMED && conflicts[0].kind.text == "renamed",
             "conflicts: $conflicts",
         )
-        assertTrue(y.isUnlocked, "y did not take the key of x")
+        assertTrue(y.encryption.isUnlocked, "y did not take the key of x")
         assertContentEquals("from X".toByteArray(), y.read(f))
         val names = y.children(folder).mapNotNull { it.name }.toSet()
         assertEquals(setOf("a.txt", "a (2).txt"), names)
@@ -79,8 +79,8 @@ class MergeTest {
         x.close()
         // the guards the merge set aside are back: the schema check on open passes
         Container.open(dir.resolve("y.amqhora"), cheapOpen()).use { z ->
-            z.unlock("pw")
-            assertEquals(emptyList(), z.check(CheckOptions(content = true)))
+            z.encryption.unlock("pw")
+            assertEquals(emptyList(), z.maintenance.check(CheckOptions(content = true)))
         }
     }
 
@@ -90,15 +90,15 @@ class MergeTest {
         val c = Container.createInMemory(CreateOptions(open = cheapOpen()))
         val a = copyOf(c, dir.resolve("a.amqhora"), cheapOpen())
         val b = copyOf(c, dir.resolve("b.amqhora"), cheapOpen())
-        a.addPassword("pw")
-        a.lock()
+        a.encryption.addPassword("pw")
+        a.encryption.lock()
         assertCode(Code.LOCKED, "both locked") { b.merge(a) }
-        b.addPassword("pw") // a data key of its own
+        b.encryption.addPassword("pw") // a data key of its own
         assertCode(Code.WRONG_KEY, "two data keys") { b.merge(a) }
-        a.unlock("pw")
-        b.lock()
+        a.encryption.unlock("pw")
+        b.encryption.lock()
         assertCode(Code.WRONG_KEY, "two data keys") { b.merge(a) }
-        assertFalse(b.isUnlocked, "a failed merge left b unlocked")
+        assertFalse(b.encryption.isUnlocked, "a failed merge left b unlocked")
         listOf(a, b, c).forEach { it.close() }
     }
 
@@ -123,7 +123,7 @@ class MergeTest {
         prop(b, f, "n", SqlValue.Real(6.5))
         prop(b, f, "mixed", SqlValue.text("text"))
         prop(b, g, "k", SqlValue.text("b"))
-        b.purge(g)
+        b.trash.purge(g)
         val x = copyOf(a, dir.resolve("x.amqhora"))
         val y = copyOf(b, dir.resolve("y.amqhora"))
         x.merge(b)
@@ -154,16 +154,16 @@ class MergeTest {
     fun mergeCopiesOpaqueValuesByteForByte() {
         val dir = tempDir()
         val (c, _) = testContainer(dir.resolve("c.amqhora"))
-        c.addPassword("pw", "base label")
+        c.encryption.addPassword("pw", "base label")
         val f = c.createFolder(Id.ROOT, "f")
         val file = c.createFile(Id.ROOT, "file")
         val v = c.write(file, "x".toByteArray(), "text/plain")
-        val sig = c.signVersion(file, v, SigningKey.fromSeed(ByteArray(32) { 3 }), "signer")
+        val sig = c.signatures.signVersion(file, v, SigningKey.fromSeed(ByteArray(32) { 3 }), "signer")
         val a = copyOf(c, dir.resolve("a.amqhora"), cheapOpen())
         val b = copyOf(c, dir.resolve("b.amqhora"), cheapOpen())
-        a.unlock("pw")
-        b.unlock("pw")
-        b.addPassword("second", "second")
+        a.encryption.unlock("pw")
+        b.encryption.unlock("pw")
+        b.encryption.addPassword("second", "second")
         a.sql("UPDATE encryption_keys SET label = 'aaa' WHERE label = 'base label'")
         b.sql("UPDATE encryption_keys SET label = CAST(x'ff' AS TEXT) WHERE label = 'second'")
         b.sql("UPDATE encryption_keys SET label = 'zzz' WHERE label = 'base label'")
@@ -172,8 +172,8 @@ class MergeTest {
         b.sql("UPDATE signatures SET signer = CAST(x'ff41' AS TEXT) WHERE id = ?", sig)
         val x = copyOf(a, dir.resolve("x.amqhora"), cheapOpen())
         val y = copyOf(b, dir.resolve("y.amqhora"), cheapOpen())
-        x.unlock("pw")
-        y.unlock("pw")
+        x.encryption.unlock("pw")
+        y.encryption.unlock("pw")
         x.merge(b)
         y.merge(a)
 
@@ -231,13 +231,13 @@ class MergeTest {
         val v = c.write(f, "abc".toByteArray(), "text/plain")
         val a = copyOf(c, dir.resolve("a.amqhora"))
         val b = copyOf(c, dir.resolve("b.amqhora"))
-        val sid = b.signVersion(f, v, SigningKey.fromSeed(ByteArray(32)))
+        val sid = b.signatures.signVersion(f, v, SigningKey.fromSeed(ByteArray(32)))
         b.sql("UPDATE signatures SET payload = x'ff'")
         // a never had the signature: nothing to report there; b loses it
         assertEquals(emptyList(), a.merge(b))
-        assertTrue(a.signatures().isEmpty(), "signatures left")
+        assertTrue(a.signatures.all().isEmpty(), "signatures left")
         assertEquals(listOf(Conflict(ConflictKind.UNSIGNED, sid)), b.merge(a))
-        assertTrue(b.signatures().isEmpty(), "signatures left")
+        assertTrue(b.signatures.all().isEmpty(), "signatures left")
         listOf(a, b, c).forEach { it.close() }
     }
 
@@ -323,7 +323,7 @@ class MergeTest {
         println("$files files, $writes writes each: merged in $took ms")
         assertTrue(conflicts.isEmpty(), "${conflicts.size} conflicts")
         assertTrue(took < 60_000, "merging took $took ms")
-        val problems = a.check(CheckOptions(content = true))
+        val problems = a.maintenance.check(CheckOptions(content = true))
         assertTrue(problems.isEmpty(), "problems: ${problems.take(3)}")
         listOf(a, b, c).forEach { it.close() }
     }
@@ -366,15 +366,15 @@ class MergeTest {
         val c = Container.createInMemory()
         val f = c.createFile(Id.ROOT, "f")
         val v = c.write(f, "abc".toByteArray(), "text/plain")
-        val sid = c.signVersion(f, v, SigningKey.fromSeed(ByteArray(32)), "signer")
-        val want = c.signatures()
+        val sid = c.signatures.signVersion(f, v, SigningKey.fromSeed(ByteArray(32)), "signer")
+        val want = c.signatures.all()
         for (intactInto in listOf(true, false)) {
             val intact = copyOf(c, dir.resolve("intact-$intactInto.amqhora"))
             val damaged = copyOf(c, dir.resolve("damaged-$intactInto.amqhora"))
             damaged.sql("UPDATE signatures SET payload = CAST(x'ff' || payload AS BLOB) WHERE id = ?", sid)
             val (into, from) = if (intactInto) intact to damaged else damaged to intact
             assertEquals(emptyList(), into.merge(from), "intact into $intactInto")
-            assertEquals(want, into.signatures(), "intact into $intactInto: signatures")
+            assertEquals(want, into.signatures.all(), "intact into $intactInto: signatures")
             val changes = totalChanges(into)
             assertEquals(emptyList(), into.merge(from), "intact into $intactInto: merging again")
             assertEquals(0, totalChanges(into) - changes, "intact into $intactInto: merging again changed rows")

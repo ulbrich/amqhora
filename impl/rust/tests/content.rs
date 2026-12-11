@@ -13,7 +13,7 @@ fn binary_content_in_chunks() {
     assert_eq!(c.read(file).unwrap(), None, "a new file has content");
     let v = c.write(file, &data, "application/octet-stream", VersionOptions::new()).unwrap();
     assert_eq!(c.read(file).unwrap().unwrap(), data);
-    let dump = c.dump().unwrap();
+    let dump = c.maintenance().dump().unwrap();
     assert_eq!(
         dump.blobs,
         [amqhora::DumpBlob {
@@ -68,15 +68,15 @@ fn version_trash() {
     c.set_keep_copies(file, None).unwrap();
     let v1 = c.write(file, b"one", "text/plain", VersionOptions::new()).unwrap();
     let v2 = c.write(file, b"two", "text/plain", VersionOptions::new()).unwrap();
-    assert_eq!(code(c.soft_delete_version(file, v2)), Code::IsHead);
-    c.soft_delete_version(file, v1).unwrap();
+    assert_eq!(code(c.trash().delete_version(file, v2)), Code::IsHead);
+    c.trash().delete_version(file, v1).unwrap();
     assert!(c.version(v1).unwrap().is_deleted());
     // a version in the trash can still be read
     assert_eq!(c.read_version(file, v1).unwrap(), b"one");
-    c.empty_trash().unwrap();
+    c.trash().empty().unwrap();
     assert_eq!(c.version(v2).unwrap().parent, None, "the child of a hard-deleted version keeps its parent");
-    c.gc_blobs().unwrap();
-    assert_eq!(c.dump().unwrap().blobs.len(), 1);
+    c.maintenance().collect_garbage().unwrap();
+    assert_eq!(c.maintenance().dump().unwrap().blobs.len(), 1);
 }
 
 #[test]
@@ -160,7 +160,7 @@ fn labels_with_many_tombstones() {
         head = write(&i.to_string());
         assert_eq!(label(head), i.to_string());
     }
-    assert_eq!(c.dump().unwrap().tombstones.len(), 2999);
+    assert_eq!(c.maintenance().dump().unwrap().tombstones.len(), 2999);
     c.set_keep_copies(file, None).unwrap();
     let next = write("next");
     assert_eq!(label(next), "3001");
@@ -170,17 +170,17 @@ fn labels_with_many_tombstones() {
     let b2 = write("b2");
     assert_eq!((label(b1), label(b2)), ("3000.1.1".into(), "3000.2.1".into()));
     c.set_head(file, head).unwrap();
-    c.soft_delete_version(file, b1).unwrap();
-    c.soft_delete_version(file, b2).unwrap();
-    c.empty_trash().unwrap();
+    c.trash().delete_version(file, b1).unwrap();
+    c.trash().delete_version(file, b2).unwrap();
+    c.trash().empty().unwrap();
     assert_eq!(label(write("b3")), "3000.3.1", "branches of hard-deleted versions count");
     // the incremented string of a head without a child, but hard-deleted
     c.set_head(file, next).unwrap();
     let after = write("after");
     assert_eq!(label(after), "3002");
     c.set_head(file, next).unwrap();
-    c.soft_delete_version(file, after).unwrap();
-    c.empty_trash().unwrap();
+    c.trash().delete_version(file, after).unwrap();
+    c.trash().empty().unwrap();
     let branch = write("branch");
     assert_eq!(label(branch), "3001.1.1");
     assert_eq!(label(write("on")), "3001.1.2");

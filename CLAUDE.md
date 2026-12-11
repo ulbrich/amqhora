@@ -1,8 +1,9 @@
 # CLAUDE.md
 
 Guidance for coding agents and people working on this repository. The format
-itself is explained in [README.md](README.md); read sections 2 (concepts) and 3
-(operations, error codes, check order) before changing behaviour.
+itself is defined in [SPECIFICATION.md](SPECIFICATION.md); read sections 2
+(concepts) and 3 (operations, error codes, check order) before changing
+behaviour. [README.md](README.md) is the user guide.
 
 ## What this repository is
 
@@ -12,18 +13,21 @@ implementations that must behave identically:
 
 | Path | Role | Edit by hand? |
 |---|---|---|
+| `README.md` | User guide: background, install, quick start, API tour, plain SQL | Yes |
+| `SPECIFICATION.md` | The format in detail: concepts, operations, errors, rules R1–R13, merging | Yes, except the schema appendix |
 | `schema/amqhora-1.sql` | The canonical schema | Yes, the only place to change the schema |
 | `spec/Amqhora/*.lean` | Executable Lean 4 model of every operation, invariants, proofs | Yes |
 | `spec/Vectors.lean` | Generator of the conformance tests | Yes |
 | `spec/ExchangeVectors.lean` | Generator of `conformance/exchange.json`: archives built byte by byte, imports as model operations | Yes |
 | `conformance/*.json` | Generated tests | **No**: `make conformance` |
-| `README.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql`, `impl/rust/schema.sql`, `impl/kotlin/src/main/resources/io/github/ulbrich/amqhora/schema.sql` | Copies of the schema | **No**: `make schema-sync` |
+| `SPECIFICATION.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql`, `impl/rust/schema.sql`, `impl/kotlin/src/main/resources/io/github/ulbrich/amqhora/schema.sql` | Copies of the schema | **No**: `make schema-sync` |
 | `impl/dart/` | Dart package (synchronous API on `package:sqlite3`) | Yes |
 | `impl/dart/example/` | Amqhora Browser: Flutter app, state with Riverpod | Yes |
 | `impl/dart/example/assets/example.amqhora` | The app's bundled container | **No**: `make example-container` |
 | `impl/go/` | Go module (`modernc.org/sqlite`, every call takes a `context.Context`) | Yes |
 | `impl/rust/` | Rust crate (`rusqlite` with bundled SQLite, synchronous API) | Yes |
 | `impl/kotlin/` | Kotlin/JVM library (`sqlite-jdbc` with bundled SQLite, synchronous API) | Yes |
+| `cli/` | The `amqhora` command line (Rust, `clap`), on `impl/rust`; integration tests run the binary | Yes |
 | `TODO.md` | Agreed work not done yet | Yes |
 
 The Lean model is the source of truth for behaviour; the schema for what a
@@ -44,8 +48,10 @@ what is found.
 | `make spec-axioms` | Fails if a proof uses `sorry` |
 | `make conformance` | Regenerate `conformance/` after changing the model or the generator; prints case and error-code counts |
 | `make conformance-cross` | Run the four runners and compare the bytes they store (salts, nonces, ciphertexts), which the model cannot compute; part of `make check` |
-| `make schema-sync` | Copy the schema into the README and the implementations |
+| `make schema-sync` | Copy the schema into the SPECIFICATION.md appendix and the implementations |
 | `make dart-test`, `make go-test`, `make rust-test`, `make kotlin-test` | One implementation's tests, conformance included |
+| `make cli-test`, `make cli-lint` | The command line's tests, and its `cargo fmt --check` and clippy |
+| `make cli-build`, `make cli-install`, `make cli-uninstall` | Build the command line (release), install it into `~/.cargo/bin` (or `PREFIX/bin` with `PREFIX=…`), remove it again |
 | `make dart-analyze`, `make go-vet`, `make rust-lint`, `make kotlin-lint` | Formatting and static checks (`rust-lint`: `cargo fmt --check` and clippy; `kotlin-lint`: ktlint) |
 | `make example-analyze`, `make example-test` | The Flutter example app; the tests also check that its bundled container is current |
 | `make example-container` | Rewrite the bundled container after changing `example/lib/src/example_content.dart` |
@@ -57,7 +63,7 @@ Every change to what an operation does goes through the same steps, in order:
 
 ```mermaid
 flowchart LR
-  l["Lean model<br/>spec/Amqhora"] --> p["Proofs build"] --> v["Vectors.lean<br/>scenarios"] --> c["make conformance"] --> d["Dart"] --> g["Go"] --> doc["README, TODO"] --> k["make check"]
+  l["Lean model<br/>spec/Amqhora"] --> p["Proofs build"] --> v["Vectors.lean<br/>scenarios"] --> c["make conformance"] --> d["Dart"] --> g["Go"] --> doc["SPECIFICATION, README, TODO"] --> k["make check"]
 ```
 
 Checklist for a new operation, error code or limit (each item has been missed
@@ -65,7 +71,7 @@ before):
 
 1. **Lean.** `Basic.lean`: the `Error` case and its `code`, constants,
    validity functions, new `State` fields. `Tree.lean`, `Content.lean` or
-   `Trash.lean`: the operation, with its checks in the order rule of README
+   `Trash.lean`: the operation, with its checks in the order rule of SPECIFICATION
    3.3. `Ops.lean`: the
    `Op` case and `Op.apply`. `Invariants.lean`: extend `State.wellFormed`.
 2. **Proofs.** `Proofs.lean`: an `_ok` lemma for the new operation and a case
@@ -82,10 +88,12 @@ before):
    conformance runner (`test/conformance_test.dart`, `conformance_test.go`,
    `src/tests.rs`). Add unit tests for
    what the conformance tests cannot reach (opening damaged files, rollback).
-5. **Docs.** README: concepts (section 2), operation table (3.1), error table
-   (3.2), check order (3.3), limits (R13), the status counts in 8.6 (from the
-   output of `make conformance`). `conformance/README.md` for new op fields or
-   dump keys; `spec/README.md` for proof status; `TODO.md`.
+5. **Docs.** SPECIFICATION.md: concepts (section 2), operation table (3.1),
+   error table (3.2), check order (3.3), limits (R13), the status counts in
+   8.6 (from the output of `make conformance`). README.md when users see the
+   change: the API tour, errors, the implementations table.
+   `conformance/README.md` for new op fields or dump keys; `spec/README.md`
+   for proof status; `TODO.md`.
 
 ## Rules every implementation keeps
 
@@ -105,7 +113,7 @@ before):
 - **Triggers and CHECK constraints are the second line of defence.** The
   libraries check first so that callers get an error code. `PRAGMA
   quick_check` on open also reports broken CHECK constraints as `CORRUPT`.
-- **Opening untrusted files** follows rules R8–R10 of the README; the schema
+- **Opening untrusted files** follows rules R8–R10 of SPECIFICATION.md; the schema
   comparison tolerates only `x_…` extension tables and their indexes (R12).
 
 ## Conventions

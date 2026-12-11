@@ -52,7 +52,7 @@ func fill(t *testing.T, c *amqhora.Container) {
 	must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "no content"))
 	gone := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "gone"))
 	must[amqhora.ID](t)(c.Write(ctx, gone, []byte("GONEGONE"), "text/plain"))
-	check(t, c.SoftDelete(ctx, gone))
+	check(t, c.Trash().Delete(ctx, gone))
 }
 
 // tree maps every path outside the trash to its content; folders end with
@@ -223,13 +223,13 @@ func TestExportSealedNeedsKey(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	c := exchangeContainer(t, dir, "c.amqhora")
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	src := writeFiles(t, filepath.Join(dir, "src"), map[string]string{"s/x.txt": "secret"})
 	must[int](t)(c.Import(ctx, src, amqhora.ArchiveFolder, amqhora.RootID, amqhora.ImportSealed()))
 	if n := must[amqhora.Node](t)(c.NodeAt(ctx, "s/x.txt")); !n.NameSealed {
 		t.Fatal("the name is not sealed")
 	}
-	c.Lock()
+	c.Encryption().Lock()
 	out := filepath.Join(dir, "out")
 	for _, format := range archives {
 		if _, err := c.Export(ctx, out, format, amqhora.RootID); !errors.Is(err, amqhora.ErrLocked) {
@@ -239,14 +239,14 @@ func TestExportSealedNeedsKey(t *testing.T) {
 			t.Fatalf("%v left something behind: %v", format, err)
 		}
 	}
-	check(t, c.Unlock(ctx, "pw"))
+	check(t, c.Encryption().Unlock(ctx, "pw"))
 	must[int](t)(c.Export(ctx, out, amqhora.ArchiveFolder, amqhora.RootID))
 	if got := string(must[[]byte](t)(os.ReadFile(filepath.Join(out, "s", "x.txt")))); got != "secret" {
 		t.Fatalf("content %q", got)
 	}
 }
 
-func TestExportCleanCopy(t *testing.T) {
+func TestCleanCopy(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	c := exchangeContainer(t, dir, "c.amqhora")
@@ -255,10 +255,10 @@ func TestExportCleanCopy(t *testing.T) {
 	check(t, c.SetKeepCopies(ctx, f, amqhora.KeepAll))
 	must[amqhora.ID](t)(c.Write(ctx, f, []byte("second"), "x/y"))
 	check(t, c.SetDeletable(ctx, f, false))
-	check(t, c.Purge(ctx, must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "purged"))))
+	check(t, c.Trash().Purge(ctx, must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "purged"))))
 	clean := filepath.Join(dir, "clean.amqhora")
-	check(t, c.ExportCleanCopy(ctx, clean, false))
-	if err := c.ExportCleanCopy(ctx, clean, false); !errors.Is(err, fs.ErrExist) {
+	check(t, c.Maintenance().CleanCopy(ctx, clean, false))
+	if err := c.Maintenance().CleanCopy(ctx, clean, false); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("existing path: %v", err)
 	}
 	d := must[*amqhora.Container](t)(amqhora.Open(ctx, clean))
@@ -276,14 +276,14 @@ func TestExportCleanCopy(t *testing.T) {
 	if n := must[amqhora.Node](t)(d.Node(ctx, f)); n.IsDeletable {
 		t.Fatal("the copy lost the protection")
 	}
-	if problems := must[[]amqhora.Problem](t)(d.Check(ctx, true)); len(problems) != 0 {
+	if problems := must[[]amqhora.Problem](t)(d.Maintenance().Check(ctx, true)); len(problems) != 0 {
 		t.Fatalf("problems: %v", problems)
 	}
 	if raw := must[[]byte](t)(os.ReadFile(clean)); bytes.Contains(raw, []byte("GONE")) {
 		t.Fatal("the copy holds deleted content")
 	}
 	history := filepath.Join(dir, "history.amqhora")
-	check(t, c.ExportCleanCopy(ctx, history, true))
+	check(t, c.Maintenance().CleanCopy(ctx, history, true))
 	h := must[*amqhora.Container](t)(amqhora.Open(ctx, history))
 	defer h.Close()
 	if vs := must[[]amqhora.Version](t)(h.Versions(ctx, f)); len(vs) != 2 {
@@ -310,7 +310,7 @@ func TestFailedCleanCopyLeavesNothing(t *testing.T) {
 	must[amqhora.ID](t)(c.Write(ctx, f, []byte("a"), "text/plain"))
 	check(t, os.WriteFile(filepath.Join(dir, "taken"), []byte("mine"), 0o644))
 	before := ids.count
-	if err := c.ExportCleanCopy(ctx, filepath.Join(dir, "taken"), false); !errors.Is(err, fs.ErrExist) {
+	if err := c.Maintenance().CleanCopy(ctx, filepath.Join(dir, "taken"), false); !errors.Is(err, fs.ErrExist) {
 		t.Fatalf("existing path: %v", err)
 	}
 	if ids.count != before {
@@ -318,19 +318,19 @@ func TestFailedCleanCopyLeavesNothing(t *testing.T) {
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := c.ExportCleanCopy(cancelled, filepath.Join(dir, "copy.amqhora"), false); err == nil {
+	if err := c.Maintenance().CleanCopy(cancelled, filepath.Join(dir, "copy.amqhora"), false); err == nil {
 		t.Fatal("a cancelled clean copy succeeded")
 	}
 	if got := listDir(t, dir); !reflect.DeepEqual(got, []string{"c.amqhora", "taken"}) {
 		t.Fatalf("left behind: %v", got)
 	}
-	check(t, c.ExportCleanCopy(ctx, filepath.Join(dir, "copy.amqhora"), false))
+	check(t, c.Maintenance().CleanCopy(ctx, filepath.Join(dir, "copy.amqhora"), false))
 	if got := listDir(t, dir); !reflect.DeepEqual(got, []string{"c.amqhora", "copy.amqhora", "taken"}) {
 		t.Fatalf("files: %v", got)
 	}
 	copy := must[*amqhora.Container](t)(amqhora.Open(ctx, filepath.Join(dir, "copy.amqhora")))
 	defer copy.Close()
-	if problems := must[[]amqhora.Problem](t)(copy.Check(ctx, true)); len(problems) != 0 {
+	if problems := must[[]amqhora.Problem](t)(copy.Maintenance().Check(ctx, true)); len(problems) != 0 {
 		t.Fatalf("problems: %v", problems)
 	}
 	if string(must[[]byte](t)(os.ReadFile(filepath.Join(dir, "taken")))) != "mine" {
@@ -410,7 +410,7 @@ func TestImportLargeEntriesChunkByChunk(t *testing.T) {
 		t.Fatal("content differs")
 	}
 	// sealed and from a folder
-	must[amqhora.ID](t)(c.AddPassword(ctx, "pw", ""))
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	src := filepath.Join(dir, "src")
 	check(t, os.MkdirAll(filepath.Join(src, "x"), 0o755))
 	check(t, os.WriteFile(filepath.Join(src, "x", "big.bin"), content, 0o644))
@@ -419,7 +419,7 @@ func TestImportLargeEntriesChunkByChunk(t *testing.T) {
 	if !bytes.Equal(must[[]byte](t)(c.Read(ctx, sealed.ID)), content) {
 		t.Fatal("sealed content differs")
 	}
-	if problems := must[[]amqhora.Problem](t)(c.Check(ctx, true)); len(problems) != 0 {
+	if problems := must[[]amqhora.Problem](t)(c.Maintenance().Check(ctx, true)); len(problems) != 0 {
 		t.Fatalf("problems: %v", problems)
 	}
 }
@@ -630,7 +630,7 @@ func TestExportFromTrashOrFile(t *testing.T) {
 	if _, err := c.Export(ctx, out, amqhora.ArchiveFolder, f); !errors.Is(err, amqhora.ErrNotAFolder) {
 		t.Fatalf("from a file: %v", err)
 	}
-	check(t, c.SoftDelete(ctx, d))
+	check(t, c.Trash().Delete(ctx, d))
 	if _, err := c.Export(ctx, out, amqhora.ArchiveFolder, d); !errors.Is(err, amqhora.ErrInTrash) {
 		t.Fatalf("from the trash: %v", err)
 	}

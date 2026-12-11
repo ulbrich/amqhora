@@ -4,7 +4,7 @@ import java.io.IOException
 import java.sql.SQLException
 
 /**
- * Why an operation failed, as the format defines it (README 3.2). The [name] of each constant is the code every
+ * Why an operation failed, as the format defines it (SPECIFICATION 3.2). The [name] of each constant is the code every
  * implementation uses, e.g. `NAME_TAKEN`.
  */
 public enum class Code {
@@ -17,7 +17,7 @@ public enum class Code {
     /** The ID belonged to something purged; it can never be used again. */
     HARD_DELETED,
 
-    /** The name breaks the rules of README 2.2. */
+    /** The name breaks the rules of SPECIFICATION 2.2. */
     INVALID_NAME,
 
     /** The parent, move target or copy target is a file. */
@@ -98,14 +98,17 @@ public enum class Code {
     /** Needs a newer version of this library. */
     UNSUPPORTED_VERSION,
 
-    /** The token a timestamper returned is not one verifying would accept, or its TSA has no valid path (2.10). */
-    INVALID_TIMESTAMP,
+    /** Not a name for an extension table: `x_` or `cache_`, then `[a-z0-9_]`, at most 255 bytes. */
+    INVALID_TABLE,
+
+    /** A search query that is empty, too long or refused by FTS5, or a limit outside 1 to 1,000. */
+    INVALID_QUERY,
 }
 
 /**
  * A failed operation. The container is unchanged.
  *
- * [FormatException] is a broken rule of the format; its [code] is one of the codes of README 3.2, the same in every
+ * [FormatException] is a broken rule of the format; its [code] is one of the codes of SPECIFICATION 3.2, the same in every
  * implementation. Every other subclass is a failure the format does not cover, and its [code] is `null`.
  */
 public sealed class AmqhoraException(message: String, cause: Throwable? = null) : Exception(message, cause) {
@@ -145,7 +148,7 @@ public class InternalException(message: String, cause: Throwable? = null) :
     AmqhoraException("amqhora: internal error: $message", cause)
 
 /**
- * The content a reader reads went while it read: sealing, a new data key or `gcBlobs` after a change replaced or
+ * The content a reader reads went while it read: sealing, a new data key or collecting garbage after a change replaced or
  * removed it. The container is fine; open a new reader to read what is there now.
  */
 public class ContentChangedException : AmqhoraException("amqhora: the content changed while it was read")
@@ -174,7 +177,7 @@ public class UnportableNameException(message: String) : AmqhoraException("amqhor
 public class TooLargeForZipException(message: String) :
     AmqhoraException("amqhora: the export is too large for a ZIP file without ZIP64: $message")
 
-/** An exception of the caller's code (a signer, a timestamper), carried past [translate] to be thrown unchanged. */
+/** An exception of the caller's code (a signer), carried past [translate] to be thrown unchanged. */
 internal class CallerException(override val cause: Exception) : RuntimeException(null, cause, false, false)
 
 /** Runs the caller's [body]; an exception it throws becomes a [CallerException], which [passCallerErrors] unwraps. */

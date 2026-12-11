@@ -13,6 +13,8 @@ use crate::encryption::{Hasher, KEY_ID_SIZE};
 use crate::error::{Code, Error, Result, fail};
 use crate::exchange::fill;
 use crate::id::{ContentHash, Id};
+use crate::node::Kind;
+use crate::options::NodeOptions;
 use crate::rows::{RowExt, unsigned};
 
 /// Which version, and which part of it, [`Container::open_reader`] reads.
@@ -127,57 +129,68 @@ impl Container {
     /// tables can reach the disk; staging draws nothing from the container's
     /// random source. If the data key changes meanwhile, sealed content fails
     /// with `LOCKED`. An error of `reader` is returned as [`Error::Io`].
-    pub fn write_from(&self, file: Id, mut reader: impl Read, media_type: &str, options: VersionOptions) -> Result<Id> {
+    pub fn write_from(&self, file: Id, reader: impl Read, media_type: &str, options: VersionOptions) -> Result<Id> {
         // the chunk size the container checked when it was opened
         let (key, chunk_size) = self.view(|i| {
             i.check_write(file, media_type, &options)?;
-            if !options.sealed {
-                return Ok((None, i.chunk_size));
-            }
-            let k = i.key()?;
-            Ok((Some((k.id, Zeroizing::new(k.content))), i.chunk_size))
+            Ok((staging_key(i, &options)?, i.chunk_size))
         })?;
-        // The staging key never reaches the file and seals for this call
-        // only, so a counter is a safe nonce.
-        let staging = match key {
-            None => None,
-            Some(_) => {
-                let mut k = Zeroizing::new([0u8; 32]);
-                getrandom::fill(k.as_mut()).map_err(io::Error::other)?;
-                Some(XChaCha20Poly1305::new(&(*k).into()))
-            }
-        };
-        let table = Staging::create(self)?;
-        let mut hashing = Hasher::new(key.as_ref().map(|(_, k)| &k[..]));
-        let mut buf = vec![0u8; chunk_size];
-        let (mut chunks, mut size) = (0i64, 0u64);
-        loop {
-            let (n, _) = fill(&mut reader, &mut buf).map_err(Error::Io)?;
-            if n == 0 {
-                break;
-            }
-            hashing.update(&buf[..n]);
-            let mut data = buf[..n].to_vec();
-            if let Some(s) = &staging {
-                s.encrypt_in_place(&nonce(chunks), &[], &mut data)
-                    .map_err(|_| Error::Internal("a chunk is too long to stage".into()))?;
-            }
-            table.insert(chunks, &data)?;
-            chunks += 1;
-            size += n as u64;
-            if n < buf.len() {
-                break;
-            }
-        }
-        let mut source = Staged {
-            table: &table,
-            staging: staging.as_ref(),
-            key_id: key.map(|(id, _)| id),
-            sum: hashing.finish(),
-            chunks,
-        };
+        let mut source = Staged::read(self, reader, key, chunk_size)?;
+        let size = source.size;
         self.insert_new(|i, vid, now| i.write_body(file, size, media_type, &options, &mut source, vid, now))
     }
+
+    /// [`Container::create_file_with_content`] with content read from
+    /// `reader` until its end, chunk by chunk, as [`Container::write_from`]
+    /// reads it. The checks of `create_file_with_content` run, in their
+    /// order, before the first byte is read and again when the file is made;
+    /// if either fails, or `reader` does, there is no new file. The IDs of
+    /// the file and its version, and the time, are drawn once, before the
+    /// first check.
+    pub fn create_file_from(
+        &self,
+        parent: Id,
+        name: &str,
+        reader: impl Read,
+        media_type: &str,
+        node: NodeOptions,
+        version: VersionOptions,
+    ) -> Result<Id> {
+        let (id, vid, now, key, chunk_size) = {
+            let inner = self.guard();
+            let (id, vid, now) = (inner.ids.next_id(), inner.ids.next_id(), inner.now());
+            let key = inner.dry_run(|i| {
+                i.check_new_id(id)?;
+                i.create_body(Kind::File, parent, name, node.sealed_name, id, now)?;
+                i.check_new_id(vid)?;
+                i.check_write(id, media_type, &version)?;
+                staging_key(i, &version)
+            })?;
+            (id, vid, now, key, inner.chunk_size)
+        };
+        let mut source = Staged::read(self, reader, key, chunk_size)?;
+        let size = source.size;
+        self.guard().transaction(true, |i| {
+            i.check_new_id(id)?;
+            i.create_body(Kind::File, parent, name, node.sealed_name, id, now)?;
+            i.check_new_id(vid)?;
+            i.write_body(id, size, media_type, &version, &mut source, vid, now)
+        })?;
+        Ok(id)
+    }
+}
+
+/// The ID and content key of the data key that staged content is hashed
+/// with.
+type StagingKey = ([u8; KEY_ID_SIZE], Zeroizing<[u8; 32]>);
+
+/// The [`StagingKey`] if the content is to be sealed.
+fn staging_key(i: &Inner, options: &VersionOptions) -> Result<Option<StagingKey>> {
+    if !options.sealed {
+        return Ok(None);
+    }
+    let k = i.key()?;
+    Ok(Some((k.id, Zeroizing::new(k.content))))
 }
 
 /// The nonce of staged chunk `seq`.
@@ -219,14 +232,56 @@ impl Drop for Staging<'_> {
     }
 }
 
-/// Staged content as the source of a new version.
+/// Staged content as the source of a new version. Dropping it drops its
+/// table, which takes the container's lock: drop it after the transaction.
 struct Staged<'a> {
-    table: &'a Staging<'a>,
-    staging: Option<&'a XChaCha20Poly1305>,
+    table: Staging<'a>,
+    staging: Option<XChaCha20Poly1305>,
     /// The data key the content was hashed with, if sealed.
     key_id: Option<[u8; KEY_ID_SIZE]>,
     sum: ContentHash,
     chunks: i64,
+    size: u64,
+}
+
+impl<'a> Staged<'a> {
+    /// Reads `reader` to its end into a new staging table, sealed with a
+    /// throw-away key if `key` is given.
+    fn read(c: &'a Container, mut reader: impl Read, key: Option<StagingKey>, chunk_size: usize) -> Result<Staged<'a>> {
+        // The staging key never reaches the file and seals for this call
+        // only, so a counter is a safe nonce.
+        let staging = match key {
+            None => None,
+            Some(_) => {
+                let mut k = Zeroizing::new([0u8; 32]);
+                getrandom::fill(k.as_mut()).map_err(io::Error::other)?;
+                Some(XChaCha20Poly1305::new(&(*k).into()))
+            }
+        };
+        let table = Staging::create(c)?;
+        let mut hashing = Hasher::new(key.as_ref().map(|(_, k)| &k[..]));
+        let mut buf = vec![0u8; chunk_size];
+        let (mut chunks, mut size) = (0i64, 0u64);
+        loop {
+            let (n, _) = fill(&mut reader, &mut buf).map_err(Error::Io)?;
+            if n == 0 {
+                break;
+            }
+            hashing.update(&buf[..n]);
+            let mut data = buf[..n].to_vec();
+            if let Some(s) = &staging {
+                s.encrypt_in_place(&nonce(chunks), &[], &mut data)
+                    .map_err(|_| Error::Internal("a chunk is too long to stage".into()))?;
+            }
+            table.insert(chunks, &data)?;
+            chunks += 1;
+            size += n as u64;
+            if n < buf.len() {
+                break;
+            }
+        }
+        Ok(Staged { table, staging, key_id: key.map(|(id, _)| id), sum: hashing.finish(), chunks, size })
+    }
 }
 
 impl ContentSource for Staged<'_> {
@@ -243,7 +298,7 @@ impl ContentSource for Staged<'_> {
         let sql = format!("SELECT data FROM {} WHERE seq = ?", self.table.name);
         for seq in 0..self.chunks {
             let mut data: Vec<u8> = inner.conn.query_row(&sql, [seq], |r| r.get(0))?;
-            if let Some(s) = self.staging {
+            if let Some(s) = &self.staging {
                 s.decrypt_in_place(&nonce(seq), &[], &mut data)
                     .map_err(|_| fail(Code::Corrupt, "a staged chunk does not open"))?;
             }

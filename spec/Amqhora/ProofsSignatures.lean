@@ -20,16 +20,16 @@ namespace Amqhora
 
 abbrev SignerValid (g : Signature) : Prop := g.signer.all (fun t => !t.isEmpty && validCreatedBy t) = true
 
-/-- An Ed25519 signature has a public key, a CMS signature none. -/
-def KeyValid (g : Signature) : Prop := g.cms.isSome = g.publicKey.isEmpty
+/-- An Ed25519 signature has a public key, one of scheme `cms` none. -/
+def KeyValid (g : Signature) : Prop := g.cms = g.publicKey.isEmpty
 
-theorem SigKey.keyValid (k : SigKey) : k.cms?.isSome = k.publicKey.isEmpty := by
+theorem SigKey.keyValid (k : SigKey) : k.isCms = k.publicKey.isEmpty := by
   cases k with
   | ed25519 p =>
     have h : p.hex ≠ "" := fun e => by have := p.size; rw [e] at this; cases this
-    simp only [SigKey.cms?, SigKey.publicKey, Option.isSome_none]
+    simp only [SigKey.isCms, SigKey.publicKey]
     exact (Bool.eq_false_iff.2 fun e => h (String.isEmpty_iff.1 e)).symm
-  | cms c => rfl
+  | cms => rfl
 
 structure SigInv (s : State) : Prop where
   ids : (s.signatures.map (·.id)).Nodup
@@ -145,6 +145,14 @@ theorem setProperty_signatures {key value s s'} (h : setProperty key value s = .
     s'.signatures = s.signatures := by simp only [setProperty] at h; same_signatures h
 theorem removeProperty_signatures {key s s'} (h : removeProperty key s = .ok s') :
     s'.signatures = s.signatures := by simp only [removeProperty] at h; same_signatures h
+theorem setNodeProperty_signatures {id key value s s'} (h : setNodeProperty id key value s = .ok s') :
+    s'.signatures = s.signatures := by simp only [setNodeProperty] at h; same_signatures h
+theorem removeNodeProperty_signatures {id key s s'} (h : removeNodeProperty id key s = .ok s') :
+    s'.signatures = s.signatures := by simp only [removeNodeProperty] at h; same_signatures h
+theorem registerExtension_signatures {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') :
+    s'.signatures = s.signatures := by simp only [registerExtension] at h; same_signatures h
+theorem removeExtension_signatures {name s s'} (h : removeExtension name s = .ok s') :
+    s'.signatures = s.signatures := by simp only [removeExtension] at h; same_signatures h
 theorem gcBlobs_signatures {s s'} (h : gcBlobs s = .ok s') : s'.signatures = s.signatures := by
   simp only [gcBlobs] at h; same_signatures h
 theorem setPreview_signatures {node image maxPx now s s'} (h : setPreview node image maxPx now s = .ok s') :
@@ -246,24 +254,6 @@ theorem SigInv.sign {s : State} (si : SigInv s) {g : Signature} (hid : s.idUsed 
     · exact si.key g' hg'
     · simp only [List.mem_singleton] at hg'; subst hg'; exact hk
 
-/-- Changing what a signature's CMS facts are. -/
-theorem SigInv.augment {s : State} (si : SigInv s) (sid : Id) (r : Cms) :
-    SigInv { s with signatures := s.signatures.map (·.augmented sid r) } := by
-  have f := Signature.augmented_fields sid r
-  have mem : ∀ g' ∈ s.signatures.map (·.augmented sid r), ∃ g ∈ s.signatures, g' = g.augmented sid r :=
-    fun g' hg' => by obtain ⟨g, hg, rfl⟩ := List.mem_map.1 hg'; exact ⟨g, hg, rfl⟩
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
-  · simp only [List.map_map]
-    have : (fun g : Signature => (g.augmented sid r).id) = (fun g : Signature => g.id) := funext fun g => (f g).1
-    simp only [Function.comp_def, this]; exact si.ids
-  · intro g' hg' n hn; obtain ⟨g, hg, rfl⟩ := mem g' hg'; rw [(f g).1]; exact si.notNode g hg n hn
-  · intro g' hg' v hv; obtain ⟨g, hg, rfl⟩ := mem g' hg'; rw [(f g).1]; exact si.notVersion g hg v hv
-  · intro g' hg'; obtain ⟨g, hg, rfl⟩ := mem g' hg'
-    have := si.signer g hg; unfold SignerValid at this ⊢; rw [(f g).2.2.1]; exact this
-  · intro g' hg' vid hv; obtain ⟨g, hg, rfl⟩ := mem g' hg'; rw [(f g).2.1] at hv; exact si.version g hg vid hv
-  · intro g' hg'; obtain ⟨g, hg, rfl⟩ := mem g' hg'
-    have := si.key g hg; unfold KeyValid at this ⊢; rw [(f g).2.2.2.1, (f g).2.2.2.2]; exact this
-
 /-! ### Copies and new nodes -/
 
 theorem copy_sigInv {id parent name ids now s s'} (si : SigInv s) (h : copy id parent name ids now s = .ok s') :
@@ -314,6 +304,7 @@ theorem op_sigInv {op : Op} {s s' : State} (si : SigInv s) (h : op.apply s = .ok
   | createFolder | createFile | createSealed => exact si.createNode h
   | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩; exact si; exact hm fun _ => rfl
   | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩; exact si; exact hm fun _ => rfl
+  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩; exact si; exact hm fun _ => rfl
   | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact hm fun _ => rfl
   | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact hm fun _ => rfl
   | setDeletable => rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩; exact si; exact hm fun _ => rfl
@@ -342,6 +333,10 @@ theorem op_sigInv {op : Op} {s s' : State} (si : SigInv s) (h : op.apply s = .ok
   | restoreVersion => rw [restoreVersion_shape h]; exact si.of_ids rfl rfl (setVersionDeleted_ids _ _ _)
   | setProperty => exact si.same (setProperty_same h) (setProperty_signatures h)
   | removeProperty => exact si.same (removeProperty_same h) (removeProperty_signatures h)
+  | setNodeProperty => exact si.same (setNodeProperty_same h) (setNodeProperty_signatures h)
+  | removeNodeProperty => exact si.same (removeNodeProperty_same h) (removeNodeProperty_signatures h)
+  | registerExtension => exact si.same (registerExtension_same h) (registerExtension_signatures h)
+  | removeExtension => exact si.same (removeExtension_same h) (removeExtension_signatures h)
   | gcBlobs => exact si.same (gcBlobs_same h) (gcBlobs_signatures h)
   | setPreview => exact si.same (setPreview_same h) (setPreview_signatures h)
   | useAsContainerPreview => exact si.same (useAsContainerPreview_same h) (useAsContainerPreview_signatures h)
@@ -360,7 +355,6 @@ theorem op_sigInv {op : Op} {s s' : State} (si : SigInv s) (h : op.apply s = .ok
     rw [hn, List.map_map]; exact List.map_congr_left fun n _ => (hf n).1
   | copy => exact copy_sigInv si h
   | verify => exact verify_ok h ▸ si
-  | augmentSignature sid a => rw [augmentSignature_shape h]; exact si.augment sid a.result
   | signVersion =>
     obtain ⟨hid, hsg, ⟨v, hv⟩, g, rfl, hgv, hgs, hgk, rfl⟩ := signVersion_shape h
     refine si.sign hid (by rw [SignerValid, hgs]; exact nonEmpty_signer hsg) ?_ hgk
@@ -382,8 +376,8 @@ theorem reachable_sigInv {s : State} (h : Reachable s) : SigInv s := by
   | step _ _ hop ih => exact op_sigInv ih hop
 
 /-- In every container: signature IDs are unique and unlike any node or
-version ID, signers are valid, an Ed25519 signature has a public key and a CMS
-signature none, and a version's signature belongs to an existing version.
+version ID, signers are valid, an Ed25519 signature has a public key and one
+of scheme `cms` none, and a version's signature belongs to an existing version.
 These are the checks of `signaturesValid` but for the payload. -/
 theorem reachable_signatures {s : State} (h : Reachable s) :
     let ids := s.signatures.map (·.id)
@@ -391,7 +385,7 @@ theorem reachable_signatures {s : State} (h : Reachable s) :
     s.signatures.all (fun g =>
       (s.find? g.id).isNone && !s.versions.any (·.id == g.id) &&
       g.signer.all (fun t => !t.isEmpty && validCreatedBy t) &&
-      g.cms.isSome == g.publicKey.isEmpty &&
+      g.cms == g.publicKey.isEmpty &&
       g.version.all fun v => s.versions.any (·.id == v)) = true := by
   have si := reachable_sigInv h
   refine ⟨by simp [eraseDups_of_nodup si.ids], ?_⟩

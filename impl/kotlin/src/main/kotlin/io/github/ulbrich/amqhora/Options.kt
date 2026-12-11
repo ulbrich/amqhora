@@ -81,7 +81,7 @@ public data class NodeOptions(val sealedName: Boolean = false)
  *
  * @property comment The new version's comment, at most 64 KiB; empty means none.
  * @property author Who wrote it, at most 1 KiB, e.g. `Jane Doe <jane@example.com>`; empty means none.
- * @property sealed Seals the new version's content, comment and author, and the file's previews (README 2.11). It
+ * @property sealed Seals the new version's content, comment and author, and the file's previews (SPECIFICATION 2.11). It
  *   needs the container unlocked: `NOT_ENCRYPTED` without any key, `LOCKED`. Only for [Container.write]:
  *   [Container.revert] copies whether the old version is sealed.
  */

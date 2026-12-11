@@ -68,10 +68,12 @@ func normalizeSQL(s string) string {
 // structure. Check reports a missing one, Repair creates it.
 var optimisationIndexes = []string{"nodes_parent", "nodes_head", "tombstones_version"}
 
-// checkSchema applies rules R9 and R12 of the format (README section 5): every object of
+// checkSchema applies rules R9 and R12 of the format (SPECIFICATION section 5): every object of
 // the canonical schema is there and unchanged (comments and white space
 // aside), but for optimisationIndexes, which may be missing, and every other
-// object is an extension table x_… or an index on one.
+// object is an extension table x_… or a derived table cache_… (with the
+// shadow tables of an FTS5 table such as cache_search, which share its
+// prefix), or an index on one.
 func (c *Container) checkSchema(ctx context.Context) error {
 	canonical, err := canonicalSchema()
 	if err != nil {
@@ -98,8 +100,8 @@ func (c *Container) checkSchema(ctx context.Context) error {
 			// SQLite's own index for a UNIQUE or PRIMARY KEY constraint
 		case typ == "table" && text.Valid && sqliteInternalTables[name] == normalizeSQL(text.String):
 			// SQLite's own table for AUTOINCREMENT or ANALYZE
-		case (typ == "table" || typ == "index") && strings.HasPrefix(table, "x_"):
-			// an extension table, or an index on one
+		case (typ == "table" || typ == "index") && isExtensionTable(table):
+			// an extension or derived table, or an index on one
 		default:
 			return fail(CodeNotAContainer, "unknown %s %s", typ, name)
 		}
@@ -116,6 +118,12 @@ func (c *Container) checkSchema(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// isExtensionTable reports whether a table may be added to a container
+// (rule R12): its name starts with x_ (app data) or cache_ (derived data).
+func isExtensionTable(name string) bool {
+	return strings.HasPrefix(name, "x_") || strings.HasPrefix(name, "cache_")
 }
 
 // missingIndexes returns the optimisation indexes the file lacks, and the SQL

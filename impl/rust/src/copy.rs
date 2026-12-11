@@ -1,4 +1,4 @@
-//! Copies of a file or a folder (README 2.12). The checks, and their order,
+//! Copies of a file or a folder (SPECIFICATION 2.12). The checks, and their order,
 //! follow `spec/Amqhora/Copy.lean`.
 
 use std::collections::{HashMap, HashSet};

@@ -2,6 +2,7 @@ package amqhora
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 )
 
@@ -13,10 +14,14 @@ type Dump struct {
 	Blobs      []DumpBlob      `json:"blobs"`      // sorted by hash
 	Tombstones []DumpTombstone `json:"tombstones"` // sorted by ID
 	Properties []DumpProperty  `json:"properties"` // sorted by key
-	Previews   []DumpPreview   `json:"previews"`   // sorted by node and size
-	Signatures []DumpSignature `json:"signatures"` // sorted by ID
-	Keys       []DumpKey       `json:"keys"`       // sorted by ID
-	Unlocked   bool            `json:"unlocked"`   // whether this connection holds the data key
+	// NodeProperties are sorted by node, then key.
+	NodeProperties []DumpNodeProperty `json:"node_properties"`
+	// ExtensionTables is the register of extension tables, sorted by name.
+	ExtensionTables []DumpExtension `json:"extension_tables"`
+	Previews        []DumpPreview   `json:"previews"`   // sorted by node and size
+	Signatures      []DumpSignature `json:"signatures"` // sorted by ID
+	Keys            []DumpKey       `json:"keys"`       // sorted by ID
+	Unlocked        bool            `json:"unlocked"`   // whether this connection holds the data key
 }
 
 // DumpKey is one wrapping of the data key, without the wrapped key.
@@ -44,6 +49,22 @@ type DumpSignature struct {
 type DumpProperty struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
+}
+
+// DumpNodeProperty is one property of a node; Value is nil for a stored
+// value that is not text.
+type DumpNodeProperty struct {
+	Node  string  `json:"node"`
+	Key   string  `json:"key"`
+	Value *string `json:"value"`
+}
+
+// DumpExtension is one entry of the register of extension tables.
+type DumpExtension struct {
+	Name      string  `json:"name"`
+	Purpose   string  `json:"purpose"`
+	Owner     *string `json:"owner"`
+	ChangedAt int64   `json:"changed_at"`
 }
 
 // DumpNode is one row of the nodes table. IDs are 32 hex digits, times Unix
@@ -99,7 +120,8 @@ type DumpTombstone struct {
 }
 
 // Dump returns the container's state in canonical form.
-func (c *Container) Dump(ctx context.Context) (d Dump, err error) {
+func (g Maintenance) Dump(ctx context.Context) (d Dump, err error) {
+	c := g.c
 	err = c.view(ctx, func() error {
 		d, err = c.dump(ctx)
 		return err
@@ -109,7 +131,7 @@ func (c *Container) Dump(ctx context.Context) (d Dump, err error) {
 
 func (c *Container) dump(ctx context.Context) (Dump, error) {
 	d := Dump{Nodes: []DumpNode{}, Versions: []DumpVersion{}, Blobs: []DumpBlob{}, Tombstones: []DumpTombstone{},
-		Properties: []DumpProperty{}, Previews: []DumpPreview{}, Signatures: []DumpSignature{}, Keys: []DumpKey{},
+		Properties: []DumpProperty{}, NodeProperties: []DumpNodeProperty{}, ExtensionTables: []DumpExtension{}, Previews: []DumpPreview{}, Signatures: []DumpSignature{}, Keys: []DumpKey{},
 		Unlocked: c.key != nil}
 	nodes, err := c.nodes(ctx, nodeSelect+" ORDER BY id")
 	if err != nil {
@@ -189,6 +211,43 @@ func (c *Container) dump(ctx context.Context) (Dump, error) {
 		return d, err
 	}
 	if d.Properties, err = c.dumpProperties(ctx); err != nil {
+		return d, err
+	}
+	if err := c.eachRow(ctx, "SELECT node_id, key, value, typeof(value) = 'text' FROM node_properties ORDER BY node_id, key", nil,
+		func(rows *sql.Rows) error {
+			var node []byte
+			var key string
+			var value sql.RawBytes
+			var text bool
+			if err := rows.Scan(&node, &key, &value, &text); err != nil {
+				return err
+			}
+			p := DumpNodeProperty{Node: hex.EncodeToString(node), Key: lossyUTF8([]byte(key))}
+			if text {
+				v := lossyUTF8(value)
+				p.Value = &v
+			}
+			d.NodeProperties = append(d.NodeProperties, p)
+			return nil
+		}); err != nil {
+		return d, err
+	}
+	if err := c.eachRow(ctx, "SELECT name, purpose, owner, changed_at FROM extension_tables ORDER BY name", nil,
+		func(rows *sql.Rows) error {
+			var e DumpExtension
+			var name, purpose string
+			var owner sql.NullString
+			if err := rows.Scan(&name, &purpose, &owner, &e.ChangedAt); err != nil {
+				return err
+			}
+			e.Name, e.Purpose = lossyUTF8([]byte(name)), lossyUTF8([]byte(purpose))
+			if owner.Valid {
+				o := lossyUTF8([]byte(owner.String))
+				e.Owner = &o
+			}
+			d.ExtensionTables = append(d.ExtensionTables, e)
+			return nil
+		}); err != nil {
 		return d, err
 	}
 	if d.Previews, err = c.dumpPreviews(ctx); err != nil {

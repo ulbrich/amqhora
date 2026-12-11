@@ -626,6 +626,8 @@ theorem op_encInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : VersionInv 
   | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩; exact ei; exact hm fun _ => ⟨rfl, rfl, rfl⟩
   | move =>
     rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩; exact ei; exact hm fun _ => ⟨rfl, rfl, rfl⟩
+  | moveAs =>
+    rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩; exact ei; exact hm fun _ => ⟨rfl, rfl, rfl⟩
   | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact hm fun _ => ⟨rfl, rfl, rfl⟩
   | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact hm fun _ => ⟨rfl, rfl, rfl⟩
   | setDeletable =>
@@ -662,6 +664,18 @@ theorem op_encInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : VersionInv 
   | removeProperty =>
     simp only [Op.apply, removeProperty] at h; op_cases h
     all_goals (subst h; exact ei.nodes ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩))
+  | setNodeProperty =>
+    simp only [Op.apply, setNodeProperty] at h; op_cases h
+    all_goals (subst h; exact ei.nodes ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩))
+  | removeNodeProperty =>
+    simp only [Op.apply, removeNodeProperty] at h; op_cases h
+    all_goals (subst h; exact ei.nodes ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩))
+  | registerExtension =>
+    simp only [Op.apply, registerExtension] at h; op_cases h
+    all_goals (subst h; exact ei.nodes ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩))
+  | removeExtension =>
+    simp only [Op.apply, removeExtension] at h; op_cases h
+    all_goals (subst h; exact ei.nodes ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩))
   | gcBlobs =>
     rw [gcBlobs_eq h]
     exact ei.frame rfl rfl (fun g hg => ⟨g, hg, rfl⟩) (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩)
@@ -681,13 +695,6 @@ theorem op_encInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : VersionInv 
     obtain ⟨hid, -, g, rfl, -, -, -, rfl⟩ := signContainer_shape h
     exact ei.sign hid
   | verify => exact verify_ok h ▸ ei
-  | augmentSignature sid a =>
-    rw [augmentSignature_shape h]
-    refine ei.frame rfl rfl ?_ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩) (fun v hv => ⟨v, hv, rfl, rfl, rfl⟩)
-      (fun b hb => ⟨b, hb, rfl⟩) (fun p hp => ⟨p, hp, rfl, rfl⟩)
-    intro g' hg'
-    obtain ⟨g, hg, rfl⟩ := List.mem_map.1 hg'
-    exact ⟨g, hg, (Signature.augmented_fields sid a.result g).1.symm⟩
   | addKey => exact ei.addKey h
   | unlock => exact ei.unlock h
   | lock => exact ei.lock h
@@ -797,6 +804,22 @@ theorem removeProperty_kept {key s s'} (h : removeProperty key s = .ok s') : Key
   simp only [removeProperty] at h
   op_cases h
   all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
+theorem setNodeProperty_kept {id key value s s'} (h : setNodeProperty id key value s = .ok s') : KeysKept s s' := by
+  simp only [setNodeProperty] at h
+  op_cases h
+  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
+theorem removeNodeProperty_kept {id key s s'} (h : removeNodeProperty id key s = .ok s') : KeysKept s s' := by
+  simp only [removeNodeProperty] at h
+  op_cases h
+  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
+theorem registerExtension_kept {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') : KeysKept s s' := by
+  simp only [registerExtension] at h
+  op_cases h
+  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
+theorem removeExtension_kept {name s s'} (h : removeExtension name s = .ok s') : KeysKept s s' := by
+  simp only [removeExtension] at h
+  op_cases h
+  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
 
 theorem sealNode_kept {id s s'} (h : sealNode id s = .ok s') : KeysKept s s' := by
   simp only [sealNode, requireKey] at h
@@ -818,6 +841,7 @@ theorem op_dataKeyInv {op : Op} {s s' : State} (d : DataKeyInv s) (h : op.apply 
   | createFolder | createFile | createSealed => exact d.kept (createNode_kept h)
   | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩; exact d; exact d
   | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩; exact d; exact d
+  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩; exact d; exact d
   | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact d
   | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact d
   | setDeletable => rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩; exact d; exact d
@@ -837,6 +861,10 @@ theorem op_dataKeyInv {op : Op} {s s' : State} (d : DataKeyInv s) (h : op.apply 
   | restoreVersion => rw [restoreVersion_shape h]; exact d
   | setProperty => exact d.kept (setProperty_kept h)
   | removeProperty => exact d.kept (removeProperty_kept h)
+  | setNodeProperty => exact d.kept (setNodeProperty_kept h)
+  | removeNodeProperty => exact d.kept (removeNodeProperty_kept h)
+  | registerExtension => exact d.kept (registerExtension_kept h)
+  | removeExtension => exact d.kept (removeExtension_kept h)
   | gcBlobs => rw [gcBlobs_eq h]; exact d
   | setPreview => exact d.kept (setPreview_kept h)
   | useAsContainerPreview => rcases useAsContainerPreview_shape h with rfl | rfl; exact d; exact d
@@ -844,7 +872,6 @@ theorem op_dataKeyInv {op : Op} {s s' : State} (d : DataKeyInv s) (h : op.apply 
   | signVersion => obtain ⟨-, -, -, g, -, -, -, -, rfl⟩ := signVersion_shape h; exact d
   | signContainer => obtain ⟨-, -, g, -, -, -, -, rfl⟩ := signContainer_shape h; exact d
   | verify => exact verify_ok h ▸ d
-  | augmentSignature => rw [augmentSignature_shape h]; exact d
   | addKey _ _ _ dataKey =>
     obtain ⟨-, -, -, ⟨-, rfl⟩ | ⟨hk, rfl⟩⟩ := addKey_enc h
     · exact .inr dataKey.size

@@ -5,7 +5,7 @@ import java.security.MessageDigest
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
-// Content and versions. The checks, and their order, follow `spec/Amqhora/Content.lean` (README 3.3).
+// Content and versions. The checks, and their order, follow `spec/Amqhora/Content.lean` (SPECIFICATION 3.3).
 
 /**
  * Where the content of a new version comes from: its hash, taken after the checks, and its chunks, read only if the

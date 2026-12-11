@@ -1,6 +1,6 @@
 package io.github.ulbrich.amqhora
 
-// Reading and changing the tree. The checks, and their order, follow `spec/Amqhora/Tree.lean` (README 3.3).
+// Reading and changing the tree. The checks, and their order, follow `spec/Amqhora/Tree.lean` (SPECIFICATION 3.3).
 
 /** The node with this ID, or `NOT_FOUND`. */
 internal fun Session.existing(id: Id): Node =
@@ -140,6 +140,48 @@ internal fun Session.move(id: Id, into: Id, now: Long) {
     }
     if (parent == into) return
     modify(id, "parent_id = ?, changed_at = ?", into, now)
+}
+
+/**
+ * [move] under a new name, in one change: the checks of move with rename's name checks after the target's lookup;
+ * `NAME_TAKEN` is about the new name in [into]. Staying in the folder is a rename, which a folder in the trash allows.
+ */
+internal fun Session.moveAs(id: Id, into: Id, name: String, now: Long) {
+    val n = existing(id)
+    val parent = n.parentOrIsRoot("the root cannot be moved")
+    folder(into)
+    checkName(name)
+    if (isAncestorOrSelf(id, into)) throw fail(Code.CYCLE, "a folder cannot move into itself")
+    val stays = parent == into
+    if (!stays && inTrash(into)) throw fail(Code.IN_TRASH, "the target folder is in the trash")
+    // a sealed name is sealed again
+    if (n.nameSealed || !n.isDeleted) keyForName(n.nameSealed, into, n.nameSealed, id)
+    if (!n.isDeleted && nameTaken(into, name, nameMac(name), id)) {
+        throw fail(Code.NAME_TAKEN, "the name exists in $into")
+    }
+    if (depth(into) + 1 + height(id) > MAX_DEPTH) {
+        throw fail(Code.NESTED_TOO_DEEP, "the moved nodes would be more than $MAX_DEPTH levels deep")
+    }
+    if (n.name == name) {
+        if (stays) return
+        // the same name keeps its stored form: a sealed one is not sealed anew
+        modify(id, "parent_id = ?, changed_at = ?", into, now)
+        return
+    }
+    val (value, mac) = storedName(id, name, n.nameSealed)
+    // the trigger nodes_parent_update runs whenever parent_id is set, also to the same folder, and refuses one in
+    // the trash
+    if (stays) {
+        modify(id, "name = ?, name_mac = ?, changed_at = ?", value, mac, now)
+    } else {
+        modify(id, "parent_id = ?, name = ?, name_mac = ?, changed_at = ?", into, value, mac, now)
+    }
+}
+
+/** The role of a node (`nodes.role`); `null` without one, `CORRUPT` if it is not UTF-8. */
+internal fun Session.role(id: Id): String? {
+    existing(id)
+    return row(listOf("role"), "FROM nodes WHERE id = ?", id) { it.textOrNull(0) }
 }
 
 internal fun Session.softDelete(id: Id, now: Long) {

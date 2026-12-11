@@ -172,7 +172,7 @@ impl Bench {
 
     fn take_dump(&mut self, name: &str, c: &Container) -> Result<()> {
         if self.dump {
-            self.dumps.insert(name.to_owned(), c.dump()?.to_json());
+            self.dumps.insert(name.to_owned(), c.maintenance().dump()?.to_json());
         }
         Ok(())
     }
@@ -342,7 +342,7 @@ fn raw_key() -> Vec<u8> {
 fn encryption(b: &mut Bench) -> Result<()> {
     let path = b.path("encryption.amqhora");
     let c = Sources::new(1, T0).create(&path)?;
-    c.add_key(&raw_key(), "bench")?;
+    c.encryption().add_key(&raw_key(), "bench")?;
     let n = b.scaled(1000, 1);
     let data: Vec<_> = (0..n).map(|i| content(1, i as u64, 4096)).collect();
     let files = b.timed("write", n, n as u64 * 4096, || {
@@ -371,11 +371,11 @@ fn unlock(b: &mut Bench) -> Result<()> {
     let path = b.path("unlock.amqhora");
     let s = Sources::new(1, T0);
     let c = s.create(&path)?;
-    c.add_password(PASSWORD, "bench")?;
+    c.encryption().add_password(PASSWORD, "bench")?;
     c.close()?;
     let c = s.open(&path)?;
-    b.timed("unlock", 1, 0, || Ok(c.unlock(PASSWORD)?))?;
-    b.check.push(format!("unlocked={}", c.is_unlocked()));
+    b.timed("unlock", 1, 0, || Ok(c.encryption().unlock(PASSWORD)?))?;
+    b.check.push(format!("unlocked={}", c.encryption().is_unlocked()));
     b.take_dump("unlock", &c)?;
     c.close()?;
     Ok(())
@@ -386,8 +386,8 @@ fn seal(b: &mut Bench) -> Result<()> {
     let c = Sources::new(1, T0).create(&path)?;
     let n = b.scaled(1000, 1);
     fill_files(&c, n, false)?;
-    c.add_key(&raw_key(), "bench")?;
-    b.timed("seal", 1, n as u64 * 4096, || Ok(c.seal(Id::ROOT)?))?;
+    c.encryption().add_key(&raw_key(), "bench")?;
+    b.timed("seal", 1, n as u64 * 4096, || Ok(c.encryption().seal(Id::ROOT)?))?;
     b.take_dump("seal", &c)?;
     c.close()?;
     b.size("container", &path)
@@ -403,14 +403,14 @@ fn signatures(b: &mut Bench) -> Result<()> {
     let sigs = b.timed("sign", n, 0, || {
         let mut sigs = Vec::with_capacity(n);
         for i in 0..n {
-            sigs.push(c.sign_version(files[i], versions[i], &key, "Bench Signer")?);
+            sigs.push(c.signatures().sign_version(files[i], versions[i], &key, "Bench Signer")?);
         }
         Ok(sigs)
     })?;
     let valid = b.timed("verify", n, 0, || {
         let mut valid = 0;
         for &g in &sigs {
-            if c.verify(g)? == SignatureStatus::Valid {
+            if c.signatures().verify(g)? == SignatureStatus::Valid {
                 valid += 1;
             }
         }
@@ -519,7 +519,8 @@ fn check(b: &mut Bench) -> Result<()> {
     let c = Sources::new(1, T0).create(&path)?;
     let n = b.scaled(1000, 1);
     fill_files(&c, n, false)?;
-    let problems = b.timed("check", 1, n as u64 * 4096, || Ok(c.check(CheckOptions::new().content(true))?))?;
+    let problems =
+        b.timed("check", 1, n as u64 * 4096, || Ok(c.maintenance().check(CheckOptions::new().content(true))?))?;
     b.check.push(format!("problems={}", problems.len()));
     b.take_dump("check", &c)?;
     c.close()?;

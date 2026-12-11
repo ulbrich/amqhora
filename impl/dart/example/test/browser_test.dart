@@ -64,6 +64,17 @@ void main() {
     expect(find.textContaining('A ZIP archive instead?'), findsOneWidget);
   });
 
+  testWidgets("a folder shows its node properties, the title under its name", (tester) async {
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Docs'));
+    await tester.pumpAndSettle();
+    expect(find.text('Properties'), findsOneWidget);
+    expect(find.text('Design documents'), findsNWidgets(2)); // under the name and as the title property
+    expect(find.textContaining('one file per topic'), findsOneWidget);
+  });
+
   testWidgets('pictures, binary content and empty files have their own previews', (tester) async {
     await tester.pumpWidget(app());
     await tester.pumpAndSettle();

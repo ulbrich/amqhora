@@ -44,7 +44,7 @@ type versionNote struct {
 }
 
 // Sealed seals a new version's content, comment and author, and the file's
-// previews (README 2.11). It needs the container unlocked: ErrNotEncrypted
+// previews (SPECIFICATION 2.11). It needs the container unlocked: ErrNotEncrypted
 // without any key, ErrLocked. Only for Write: Revert copies whether the old
 // version is sealed.
 func Sealed() VersionOption { return func(n *versionNote) { n.sealed = true } }

@@ -19,23 +19,23 @@ class SignaturesTest {
         c.use {
             val file = c.createFile(Id.ROOT, "a.txt")
             val v = c.write(file, "hello".toByteArray(), "text/plain")
-            val sig = c.signVersion(file, v, key, "Jane")
-            val whole = c.signContainer(key)
-            for (id in listOf(sig, whole)) assertEquals(SignatureStatus.VALID, c.verify(id), "$id")
-            val all = c.signatures()
+            val sig = c.signatures.signVersion(file, v, key, "Jane")
+            val whole = c.signatures.signContainer(key)
+            for (id in listOf(sig, whole)) assertEquals(SignatureStatus.VALID, c.signatures.verify(id), "$id")
+            val all = c.signatures.all()
             assertEquals(2, all.size)
             assertEquals("Jane", all[0].signer)
             assertNull(all[1].version)
             assertNull(all[1].signer)
             assertContentEquals(key.publicKey(), all[0].publicKey)
-            val ofV = c.versionSignatures(v)
+            val ofV = c.signatures.ofVersion(v)
             assertTrue(ofV.size == 1 && ofV[0].id == sig, "$ofV")
-            assertCode(Code.NOT_FOUND) { c.versionSignatures(Id.ROOT) }
+            assertCode(Code.NOT_FOUND) { c.signatures.ofVersion(Id.ROOT) }
             c.write(file, "changed".toByteArray(), "text/plain")
-            assertEquals(SignatureStatus.CHANGED, c.verify(whole))
-            assertEquals(SignatureStatus.VALID, c.verify(sig))
+            assertEquals(SignatureStatus.CHANGED, c.signatures.verify(whole))
+            assertEquals(SignatureStatus.VALID, c.signatures.verify(sig))
             assertEquals("1", c.version(v).label, "a signed version is never pruned")
-            assertCode(Code.NOT_FOUND) { c.verify(Id.ROOT) }
+            assertCode(Code.NOT_FOUND) { c.signatures.verify(Id.ROOT) }
         }
     }
 
@@ -46,16 +46,16 @@ class SignaturesTest {
         c.use {
             val file = c.createFile(Id.ROOT, "a.txt")
             val v = c.write(file, "hello".toByteArray(), "text/plain")
-            assertCode(Code.INVALID_TEXT) { c.signVersion(file, v, key, "x".repeat(1025)) }
-            assertCode(Code.INVALID_TEXT) { c.signContainer(key, "x".repeat(1025)) }
-            assertCode(Code.INVALID_TEXT) { c.signContainer(key, "\ud800") }
-            assertCode(Code.NOT_A_FILE) { c.signVersion(Id.ROOT, v, key) }
-            assertCode(Code.NOT_FOUND) { c.signVersion(file, Id.ROOT, key) }
+            assertCode(Code.INVALID_TEXT) { c.signatures.signVersion(file, v, key, "x".repeat(1025)) }
+            assertCode(Code.INVALID_TEXT) { c.signatures.signContainer(key, "x".repeat(1025)) }
+            assertCode(Code.INVALID_TEXT) { c.signatures.signContainer(key, "\ud800") }
+            assertCode(Code.NOT_A_FILE) { c.signatures.signVersion(Id.ROOT, v, key) }
+            assertCode(Code.NOT_FOUND) { c.signatures.signVersion(file, Id.ROOT, key) }
             c.setKeepCopies(file, null)
             c.write(file, "two".toByteArray(), "text/plain")
-            c.softDeleteVersion(file, v)
-            assertCode(Code.IN_TRASH) { c.signVersion(file, v, key) }
-            assertCode(Code.IN_TRASH) { c.signVersion(file, v, key, "x".repeat(1024)) }
+            c.trash.deleteVersion(file, v)
+            assertCode(Code.IN_TRASH) { c.signatures.signVersion(file, v, key) }
+            assertCode(Code.IN_TRASH) { c.signatures.signVersion(file, v, key, "x".repeat(1024)) }
         }
     }
 
@@ -71,10 +71,10 @@ class SignaturesTest {
     fun aFailingKeyWritesNothing() {
         val (c, _) = testContainer()
         c.use {
-            val before = c.dump()
-            val e = assertFailsWith<IOException> { c.signContainer(Unplugged) }
+            val before = c.maintenance.dump()
+            val e = assertFailsWith<IOException> { c.signatures.signContainer(Unplugged) }
             assertEquals("unplugged", e.message)
-            assertEquals(before, c.dump())
+            assertEquals(before, c.maintenance.dump())
         }
     }
 
@@ -87,20 +87,20 @@ class SignaturesTest {
             Container.create(path).use { c ->
                 val file = c.createFile(Id.ROOT, "a.txt")
                 val v = c.write(file, "hello".toByteArray(), "text/plain")
-                c.signVersion(file, v, key) to c.signContainer(key)
+                c.signatures.signVersion(file, v, key) to c.signatures.signContainer(key)
             }
         rawSql(path, "UPDATE signatures SET signature = zeroblob(64) WHERE scope = 'container'")
-        open(path).use { assertEquals(SignatureStatus.INVALID, it.verify(whole), "forged signature") }
+        open(path).use { assertEquals(SignatureStatus.INVALID, it.signatures.verify(whole), "forged signature") }
         rawSql(
             path,
             "UPDATE signatures SET payload = CAST(replace(CAST(payload AS TEXT), 'text/plain', 'text/html') AS BLOB) " +
                 "WHERE scope = 'version'",
         )
-        open(path).use { assertEquals(SignatureStatus.INVALID, it.verify(sig), "changed payload") }
+        open(path).use { assertEquals(SignatureStatus.INVALID, it.signatures.verify(sig), "changed payload") }
     }
 
     // In the dump, a signature without a public key (scheme cms keeps it in the signature) has public_key null;
-    // one whose SignedData does not decode is CORRUPT.
+    // verifying it needs a newer library.
     @Test
     fun aCmsSignature() {
         val path = tempPath("c.amqhora")
@@ -111,10 +111,10 @@ class SignaturesTest {
                 "VALUES (x'0190000000007000800000000000000a', 'container', 'cms', x'7b7d', x'00', 0)",
         )
         open(path).use { c ->
-            val d = c.dump()
+            val d = c.maintenance.dump()
             assertEquals(1, d.signatures.size)
             assertTrue(d.toJson().contains("\"public_key\":null"), d.toJson())
-            assertCode(Code.CORRUPT) { c.verify(Id.parse("0190000000007000800000000000000a")) }
+            assertCode(Code.UNSUPPORTED_VERSION) { c.signatures.verify(Id.parse("0190000000007000800000000000000a")) }
         }
     }
 
@@ -123,21 +123,21 @@ class SignaturesTest {
     fun sealedVersionsSignMacs() {
         val key = key()
         val c = Container.createInMemory(cheap(4 shl 20))
-        c.addPassword("pw")
+        c.encryption.addPassword("pw")
         val f = c.createFile(Id.ROOT, "f")
         val v = c.write(f, "x".toByteArray(), "text/plain", VersionOptions(sealed = true, comment = "secret note"))
-        val sig = c.signVersion(f, v, key)
-        val payload = String(c.signatures()[0].payload, Charsets.UTF_8)
+        val sig = c.signatures.signVersion(f, v, key)
+        val payload = String(c.signatures.all()[0].payload, Charsets.UTF_8)
         assertTrue(payload.contains("\"comment_mac\":\"") && !payload.contains("secret note"), payload)
-        c.lock()
-        assertCode(Code.LOCKED) { c.verify(sig) }
-        assertCode(Code.LOCKED) { c.signVersion(f, v, key) }
+        c.encryption.lock()
+        assertCode(Code.LOCKED) { c.signatures.verify(sig) }
+        assertCode(Code.LOCKED) { c.signatures.signVersion(f, v, key) }
         // without a comment or author, no key is needed
-        c.unlock("pw")
+        c.encryption.unlock("pw")
         val w = c.write(f, "y".toByteArray(), "text/plain", VersionOptions(sealed = true))
-        c.lock()
-        val sig2 = c.signVersion(f, w, key)
-        assertEquals(SignatureStatus.VALID, c.verify(sig2))
+        c.encryption.lock()
+        val sig2 = c.signatures.signVersion(f, w, key)
+        assertEquals(SignatureStatus.VALID, c.signatures.verify(sig2))
     }
 
     // The dump keeps a signature's payload as its exact bytes: a damaged one that is not UTF-8 is not turned into
@@ -147,12 +147,12 @@ class SignaturesTest {
         val c = Container.createInMemory()
         val f = c.createFile(Id.ROOT, "f")
         val v = c.write(f, "x".toByteArray(), "text/plain")
-        val sig = c.signVersion(f, v, SigningKey.fromSeed(ByteArray(32) { 5 }))
-        val good = c.dump().signatures[0].payload
+        val sig = c.signatures.signVersion(f, v, SigningKey.fromSeed(ByteArray(32) { 5 }))
+        val good = c.maintenance.dump().signatures[0].payload
         assertEquals('{'.code.toByte(), good[0])
-        assertTrue(c.dump().toJson().contains(jsonString(String(good, Charsets.UTF_8))))
+        assertTrue(c.maintenance.dump().toJson().contains(jsonString(String(good, Charsets.UTF_8))))
         c.locked { it.execute("UPDATE signatures SET payload = x'7bff7d' WHERE id = ?", sig) }
-        val dump = c.dump()
+        val dump = c.maintenance.dump()
         assertContentEquals(byteArrayOf(0x7b, 0xff.toByte(), 0x7d), dump.signatures[0].payload)
         // decision G2: U+FFFD for each invalid sequence, as Go and Dart dump it
         assertTrue(dump.toJson().contains("\"payload\":\"{\uFFFD}\""), dump.toJson())
@@ -196,23 +196,23 @@ class SignaturesTest {
         val (c, _) = testContainer()
         c.use {
             val file = c.createFile(Id.ROOT, "a.txt")
-            assertNull(c.preview(file, 64), "a new file has a preview")
-            for (px in listOf(256, 32, 1024)) c.setPreview(file, png(('a' + px % 26).toString()), px)
+            assertNull(c.previews.get(file, 64), "a new file has a preview")
+            for (px in listOf(256, 32, 1024)) c.previews.set(file, png(('a' + px % 26).toString()), px)
             for ((minPx, want) in listOf(1 to 32, 32 to 32, 33 to 256, 256 to 256, 1000 to 1024, 4096 to 1024)) {
-                val p = c.preview(file, minPx)!!
+                val p = c.previews.get(file, minPx)!!
                 assertEquals(want to "image/png", p.maxPx to p.mediaType, "preview($minPx)")
             }
-            assertEquals(listOf(32, 256, 1024), c.previews(file).map { it.maxPx })
-            assertCode(Code.NOT_FOUND) { c.preview(Id.parse("0000000000000000000000000000abcd"), 1) }
-            assertCode(Code.INVALID_PREVIEW) { c.setPreview(file, png("x"), 15) }
-            assertCode(Code.INVALID_PREVIEW) { c.setPreview(file, png("x"), 4097) }
-            assertCode(Code.INVALID_PREVIEW) { c.setPreview(file, png("x"), -1) }
+            assertEquals(listOf(32, 256, 1024), c.previews.all(file).map { it.maxPx })
+            assertCode(Code.NOT_FOUND) { c.previews.get(Id.parse("0000000000000000000000000000abcd"), 1) }
+            assertCode(Code.INVALID_PREVIEW) { c.previews.set(file, png("x"), 15) }
+            assertCode(Code.INVALID_PREVIEW) { c.previews.set(file, png("x"), 4097) }
+            assertCode(Code.INVALID_PREVIEW) { c.previews.set(file, png("x"), -1) }
             // the same image again changes nothing
-            val dump = c.dump()
-            c.setPreview(file, png("k"), 1024) // 1024 % 26 = 10: "k"
-            assertEquals(dump, c.dump())
-            c.removePreviews(file)
-            assertTrue(c.previews(file).isEmpty())
+            val dump = c.maintenance.dump()
+            c.previews.set(file, png("k"), 1024) // 1024 % 26 = 10: "k"
+            assertEquals(dump, c.maintenance.dump())
+            c.previews.remove(file)
+            assertTrue(c.previews.all(file).isEmpty())
         }
     }
 
@@ -220,44 +220,44 @@ class SignaturesTest {
     fun containerPreview() {
         val (c, _) = testContainer()
         c.use {
-            c.setContainerPreview(png("cover"), 128)
-            val p = c.containerPreview(512)!!
+            c.previews.setContainer(png("cover"), 128)
+            val p = c.previews.container(512)!!
             assertTrue(p.image.contentEquals(png("cover")) && p.node == Id.ROOT, "$p")
-            assertCode(Code.INVALID_PREVIEW) { c.setContainerPreview("GIF89a".toByteArray(), 128) }
+            assertCode(Code.INVALID_PREVIEW) { c.previews.setContainer("GIF89a".toByteArray(), 128) }
             val f = c.createFile(Id.ROOT, "f")
-            c.setPreview(f, byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 1), 64)
-            c.useAsContainerPreview(f)
-            val ours = c.previews(Id.ROOT)
+            c.previews.set(f, byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 1), 64)
+            c.previews.useAsContainer(f)
+            val ours = c.previews.all(Id.ROOT)
             assertTrue(ours.size == 1 && ours[0].mediaType == "image/jpeg" && ours[0].maxPx == 64, "$ours")
-            assertCode(Code.IS_ROOT) { c.useAsContainerPreview(Id.ROOT) }
+            assertCode(Code.IS_ROOT) { c.previews.useAsContainer(Id.ROOT) }
         }
     }
 
     @Test
     fun sealedPreviewsNeedTheKey() {
         val path = tempPath("x.amqhora")
-        Container.create(path).use { it.setContainerPreview(png("cover"), 128) }
+        Container.create(path).use { it.previews.setContainer(png("cover"), 128) }
         rawSql(path, "UPDATE previews SET encryption = 'xchacha20poly1305'")
-        open(path).use { assertCode(Code.LOCKED) { it.containerPreview(1) } }
+        open(path).use { assertCode(Code.LOCKED) { it.previews.container(1) } }
     }
 
     // Writing sealed content seals the file's previews, now and later.
     @Test
     fun sealedContentSealsPreviews() {
         val c = Container.createInMemory(cheap(4 shl 20))
-        c.addPassword("pw")
+        c.encryption.addPassword("pw")
         val f = c.createFile(Id.ROOT, "f")
-        c.setPreview(f, png("before"), 64)
-        assertTrue(!c.previews(f)[0].sealed)
+        c.previews.set(f, png("before"), 64)
+        assertTrue(!c.previews.all(f)[0].sealed)
         c.write(f, "x".toByteArray(), "text/plain", VersionOptions(sealed = true))
-        c.setPreview(f, png("after"), 128)
-        val all = c.previews(f)
+        c.previews.set(f, png("after"), 128)
+        val all = c.previews.all(f)
         assertTrue(all.all { it.sealed }, "$all")
         assertContentEquals(png("before"), all[0].image)
-        c.lock()
-        assertCode(Code.LOCKED) { c.setPreview(f, png("locked"), 32) }
-        assertCode(Code.LOCKED) { c.useAsContainerPreview(f) }
-        val dump = c.dump()
+        c.encryption.lock()
+        assertCode(Code.LOCKED) { c.previews.set(f, png("locked"), 32) }
+        assertCode(Code.LOCKED) { c.previews.useAsContainer(f) }
+        val dump = c.maintenance.dump()
         assertTrue(dump.previews.all { it.hash == null && it.size > 0 }, "${dump.previews}")
     }
 }

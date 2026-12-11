@@ -13,6 +13,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 
 use crate::encryption::DataKey;
 use crate::error::{Code, Error, Result, fail, sqlite_code};
+use crate::groups::Properties;
 use crate::id::Id;
 use crate::node::Kind;
 use crate::options::{CreateOptions, MAX_CHUNK_SIZE, OpenOptions, Sources};
@@ -77,6 +78,14 @@ pub(crate) struct Inner {
     pub(crate) chunk_size: usize,
     /// The data key; `None` while locked.
     pub(crate) key: Option<DataKey>,
+    /// Whether `cache_search` was made or refreshed on this connection, and
+    /// no other connection had committed then (`search_data_version`, from
+    /// `PRAGMA data_version`).
+    pub(crate) search_trusted: bool,
+    pub(crate) search_data_version: i64,
+    /// Inside [`Inner::dry_run`]: what is sealed is rolled back, so sealing
+    /// draws nothing from `random` and the draws stay those of the real run.
+    pub(crate) checks_only: std::cell::Cell<bool>,
 }
 
 impl std::fmt::Debug for Container {
@@ -222,47 +231,6 @@ impl Container {
     }
 
     // -----------------------------------------------------------------------
-    // App properties
-
-    /// The app's own container metadata, sorted by key.
-    pub fn properties(&self) -> Result<BTreeMap<String, String>> {
-        let pairs =
-            self.view(|i| i.rows("SELECT key, value FROM container_properties", [], |r| Ok((r.col(0)?, r.col(1)?))))?;
-        Ok(pairs.into_iter().collect::<BTreeMap<String, String>>())
-    }
-
-    /// The value of one app property; `None` if it is not set.
-    pub fn property(&self, key: &str) -> Result<Option<String>> {
-        self.guard().row("SELECT value FROM container_properties WHERE key = ?", [key], |r| r.col(0))
-    }
-
-    /// Sets an app property. Keys have 1 to 255 bytes, values at most 64 KiB;
-    /// otherwise it fails with `INVALID_PROPERTY`.
-    pub fn set_property(&self, key: &str, value: &str) -> Result<()> {
-        if key.is_empty() || key.len() > MAX_PROPERTY_KEY_BYTES {
-            return Err(fail(Code::InvalidProperty, format!("invalid property key ({} bytes)", key.len())));
-        }
-        if value.len() > MAX_PROPERTY_VALUE_BYTES {
-            return Err(fail(Code::InvalidProperty, format!("property value of {} bytes", value.len())));
-        }
-        self.change(|inner, _| {
-            inner
-                .conn
-                .prepare_cached("INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)")?
-                .execute([key, value])?;
-            Ok(())
-        })
-    }
-
-    /// Removes an app property; nothing happens if it is not set.
-    pub fn remove_property(&self, key: &str) -> Result<()> {
-        self.change(|inner, _| {
-            inner.conn.prepare_cached("DELETE FROM container_properties WHERE key = ?")?.execute([key])?;
-            Ok(())
-        })
-    }
-
-    // -----------------------------------------------------------------------
     // The lock and transactions
 
     /// Takes the container's lock. A panic inside an operation rolled its
@@ -289,6 +257,50 @@ impl Container {
     pub(crate) fn insert_new(&self, body: impl FnOnce(&Inner, Id, i64) -> Result<()>) -> Result<Id> {
         let inner = self.guard();
         inner.insert_new_locked(body)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App properties
+
+impl Properties<'_> {
+    /// The value of one app property; `None` if it is not set.
+    pub fn get(&self, key: &str) -> Result<Option<String>> {
+        self.c.guard().row("SELECT value FROM container_properties WHERE key = ?", [key], |r| r.col(0))
+    }
+
+    /// The app's own container metadata, sorted by key.
+    pub fn all(&self) -> Result<BTreeMap<String, String>> {
+        let pairs = self
+            .c
+            .view(|i| i.rows("SELECT key, value FROM container_properties", [], |r| Ok((r.col(0)?, r.col(1)?))))?;
+        Ok(pairs.into_iter().collect::<BTreeMap<String, String>>())
+    }
+
+    /// Sets an app property. Keys have 1 to 255 bytes, values at most 64 KiB;
+    /// otherwise it fails with `INVALID_PROPERTY`.
+    pub fn set(&self, key: &str, value: &str) -> Result<()> {
+        if key.is_empty() || key.len() > MAX_PROPERTY_KEY_BYTES {
+            return Err(fail(Code::InvalidProperty, format!("invalid property key ({} bytes)", key.len())));
+        }
+        if value.len() > MAX_PROPERTY_VALUE_BYTES {
+            return Err(fail(Code::InvalidProperty, format!("property value of {} bytes", value.len())));
+        }
+        self.c.change(|inner, _| {
+            inner
+                .conn
+                .prepare_cached("INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)")?
+                .execute([key, value])?;
+            Ok(())
+        })
+    }
+
+    /// Removes an app property; nothing happens if it is not set.
+    pub fn remove(&self, key: &str) -> Result<()> {
+        self.c.change(|inner, _| {
+            inner.conn.prepare_cached("DELETE FROM container_properties WHERE key = ?")?.execute([key])?;
+            Ok(())
+        })
     }
 }
 
@@ -330,6 +342,9 @@ impl Inner {
             argon2: (s.argon2_memory_kib, s.argon2_passes),
             chunk_size: 0,
             key: None,
+            search_trusted: false,
+            search_data_version: 0,
+            checks_only: std::cell::Cell::new(false),
         })
     }
 
@@ -402,10 +417,7 @@ impl Inner {
             return Err(fail(Code::NotAContainer, format!("unknown schema version {version}")));
         }
         self.check_schema()?;
-        let integrity: String = self.conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        if integrity != "ok" {
-            return Err(fail(Code::Corrupt, format!("PRAGMA quick_check: {integrity}")));
-        }
+        self.quick_check()?;
         let info = read_info(&self.meta()?)?;
         if compare_versions(&info.min_reader_version, FORMAT_VERSION).is_gt() {
             return Err(fail(
@@ -415,6 +427,51 @@ impl Inner {
         }
         self.chunk_size = chunk_size(&info);
         Ok((self, info))
+    }
+
+    /// Runs `PRAGMA quick_check`, which also checks CHECK constraints, as
+    /// [`Inner::integrity_pragmas`] lays it out.
+    fn quick_check(&self) -> Result<()> {
+        for q in self.integrity_pragmas("quick_check")? {
+            let integrity: String = self.conn.query_row(&q, [], |r| r.get(0))?;
+            if integrity != "ok" {
+                return Err(fail(Code::Corrupt, format!("PRAGMA quick_check: {integrity}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// The statements that run `PRAGMA <pragma>` (`quick_check` or
+    /// `integrity_check`) over the file. On the whole file, it would also run
+    /// the integrity check of every virtual table, which is code of the
+    /// table's module on data a file controls: FTS5 parses its shadow tables
+    /// for it. So with a virtual table in the file (`cache_search`, or an
+    /// app's `x_` table), every other table is checked on its own instead,
+    /// the shadow tables included as plain tables; the virtual tables
+    /// themselves are never read before `cache_search` is dropped and built
+    /// again ([`crate::Search`]).
+    pub(crate) fn integrity_pragmas(&self, pragma: &str) -> Result<Vec<String>> {
+        let virtual_table: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND sql LIKE 'create virtual%')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !virtual_table {
+            return Ok(vec![format!("PRAGMA {pragma}")]);
+        }
+        let mut checks = vec![format!("PRAGMA {pragma}(sqlite_schema)")];
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'create virtual%' ORDER BY name",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let name = match r.get_ref(0)? {
+                rusqlite::types::ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned(),
+                _ => continue,
+            };
+            checks.push(format!("PRAGMA {pragma}(\"{}\")", name.replace('"', "\"\"")));
+        }
+        Ok(checks)
     }
 
     /// The `meta` table; a key or value that is not UTF-8 means the database
@@ -440,6 +497,17 @@ impl Inner {
         self.conn.execute_batch("COMMIT")?;
         guard.done = true;
         Ok(value)
+    }
+
+    /// Runs `body` in a write transaction that is always rolled back: the
+    /// checks of an operation before work that takes time.
+    pub(crate) fn dry_run<T>(&self, body: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let _guard = Rollback { conn: &self.conn, done: false };
+        self.checks_only.set(true);
+        let value = body(self);
+        self.checks_only.set(false);
+        value
     }
 
     /// [`Container::insert_new`] for a caller that holds the lock already.

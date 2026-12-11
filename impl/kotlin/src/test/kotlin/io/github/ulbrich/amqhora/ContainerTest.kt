@@ -159,9 +159,9 @@ class ContainerTest {
             assertEquals("Docs/readme.md", c.pathOf(readme))
             assertEquals("", c.pathOf(Id.ROOT))
 
-            c.softDelete(docs)
+            c.trash.delete(docs)
             assertCode(Code.NOT_FOUND) { c.nodeAt("Docs/readme.md") }
-            assertTrue(c.isInTrash(readme))
+            assertTrue(c.trash.contains(readme))
             val all = c.allChildren(Id.ROOT)
             assertTrue(all.size == 1 && all[0].isDeleted)
             assertTrue(c.children(Id.ROOT).isEmpty())
@@ -176,6 +176,46 @@ class ContainerTest {
             assertTrue(n.isFolder && !n.isFile && !n.isDeleted && n.parent == Id.ROOT)
             assertTrue(c.root().isRoot)
             assertCode(Code.NOT_FOUND) { c.node(Id.parse("ffffffffffffffffffffffffffffffff")) }
+        }
+    }
+
+    // move with a name is one change: one changed_at, one change_count
+    @Test
+    fun moveUnderANewNameIsOneChange() {
+        val (c, _) = testContainer()
+        c.use {
+            val a = c.createFolder(Id.ROOT, "A")
+            val f = c.createFile(Id.ROOT, "f.txt")
+            c.move(f, a, "g.txt")
+            val n = c.node(f)
+            assertTrue(n.parent == a && n.name == "g.txt" && n.changeCount == 1L, "$n")
+            // the same folder and name: nothing changes
+            c.move(f, a, "g.txt")
+            assertEquals(1L, c.node(f).changeCount)
+            assertCode(Code.CYCLE) { c.move(a, a, "B") }
+            assertCode(Code.INVALID_NAME) { c.move(f, Id.ROOT, "a/b") }
+            // a rename inside a folder in the trash: the trigger on parent_id must not fire
+            c.trash.delete(a)
+            c.move(f, a, "h.txt")
+            assertEquals("h.txt", c.node(f).name)
+            assertCode(Code.IN_TRASH) { c.move(c.createFile(Id.ROOT, "g"), a, "x") }
+        }
+    }
+
+    // role reads the column nodes.role as it is stored: null without one, CORRUPT for text that is not UTF-8
+    @Test
+    fun role() {
+        val (c, _) = testContainer()
+        c.use {
+            val f = c.createFile(Id.ROOT, "f")
+            assertNull(c.role(f))
+            c.sql("UPDATE nodes SET role = 'main-document' WHERE id = ?", f)
+            assertEquals("main-document", c.role(f))
+            assertCode(Code.NOT_FOUND) { c.role(Id.parse("ffffffffffffffffffffffffffffffff")) }
+            c.sql("UPDATE nodes SET role = CAST(x'61ff' AS TEXT) WHERE id = ?", f)
+            assertCode(Code.CORRUPT) { c.role(f) }
+            // the node itself still reads
+            c.node(f)
         }
     }
 
@@ -255,16 +295,16 @@ class ContainerTest {
     fun properties() {
         val (c, _) = testContainer()
         c.use {
-            c.setProperty("title", "Quarterly report")
-            c.setProperty("author", "Jane")
-            c.setProperty("title", "Annual report")
-            assertEquals(mapOf("author" to "Jane", "title" to "Annual report"), c.properties())
-            assertEquals(listOf("author", "title"), c.properties().keys.toList())
-            assertEquals("Annual report", c.property("title"))
-            assertNull(c.property("missing"))
-            c.removeProperty("author")
-            c.removeProperty("missing")
-            assertEquals(1, c.properties().size)
+            c.properties.set("title", "Quarterly report")
+            c.properties.set("author", "Jane")
+            c.properties.set("title", "Annual report")
+            assertEquals(mapOf("author" to "Jane", "title" to "Annual report"), c.properties.all())
+            assertEquals(listOf("author", "title"), c.properties.all().keys.toList())
+            assertEquals("Annual report", c.properties.get("title"))
+            assertNull(c.properties.get("missing"))
+            c.properties.remove("author")
+            c.properties.remove("missing")
+            assertEquals(1, c.properties.all().size)
 
             for ((k, v) in listOf(
                 "" to "x",
@@ -273,9 +313,9 @@ class ContainerTest {
                 "\uD800" to "x",
                 "k" to "\uDFFF",
             )) {
-                assertCode(Code.INVALID_PROPERTY, "${k.length} chars, ${v.length} chars") { c.setProperty(k, v) }
+                assertCode(Code.INVALID_PROPERTY, "${k.length} chars, ${v.length} chars") { c.properties.set(k, v) }
             }
-            c.setProperty("ä".repeat(127), "x".repeat(65536))
+            c.properties.set("ä".repeat(127), "x".repeat(65536))
         }
     }
 
@@ -333,9 +373,9 @@ class ContainerTest {
             assertEquals("${bom}plain", c.pathOf(marked))
             assertEquals(listOf("plain", "${bom}plain"), c.children(Id.ROOT).map { it.name })
             assertCode(Code.NAME_TAKEN) { c.rename(plain, "${bom}plain") }
-            c.setProperty("${bom}key", "${bom}value")
-            assertEquals("${bom}value", c.property("${bom}key"))
-            assertNull(c.property("key"))
+            c.properties.set("${bom}key", "${bom}value")
+            assertEquals("${bom}value", c.properties.get("${bom}key"))
+            assertNull(c.properties.get("key"))
             val v = c.version(c.write(marked, byteArrayOf(1), "text/plain", VersionOptions("${bom}note", bom)))
             assertEquals("${bom}note", v.comment)
             assertEquals(bom, v.createdBy)
@@ -373,7 +413,7 @@ class ContainerTest {
         // the container's own ID is no node's
         val f = c.createFolder(Id.ROOT, "a")
         assertCode(Code.ID_TAKEN) { c.createFolder(Id.ROOT, "b") }
-        c.purge(f)
+        c.trash.purge(f)
         assertCode(Code.HARD_DELETED) { c.createFolder(Id.ROOT, "b") }
     }
 

@@ -10,7 +10,7 @@ use crate::{Code, Container, CreateOptions, Id, OpenOptions, VersionOptions};
 #[test]
 fn panic_inside_a_transaction_rolls_back() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-    let before = c.dump().unwrap();
+    let before = c.maintenance().dump().unwrap();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = c.change::<()>(|i, _| {
             i.conn
@@ -24,7 +24,7 @@ fn panic_inside_a_transaction_rolls_back() {
         });
     }));
     assert!(result.is_err(), "no panic");
-    assert_eq!(c.dump().unwrap(), before, "the panic left changes");
+    assert_eq!(c.maintenance().dump().unwrap(), before, "the panic left changes");
     c.create_folder(Id::ROOT, "x").unwrap();
 }
 
@@ -32,7 +32,7 @@ fn panic_inside_a_transaction_rolls_back() {
 #[test]
 fn error_inside_a_transaction_rolls_back() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-    let before = c.dump().unwrap();
+    let before = c.maintenance().dump().unwrap();
     let err = c
         .change(|i, _| {
             i.conn.execute("INSERT INTO container_properties (key, value) VALUES ('k', 'v')", [])?;
@@ -40,7 +40,7 @@ fn error_inside_a_transaction_rolls_back() {
         })
         .unwrap_err();
     assert!(err.is(Code::Corrupt));
-    assert_eq!(c.dump().unwrap(), before);
+    assert_eq!(c.maintenance().dump().unwrap(), before);
     assert!(c.guard().conn.is_autocommit(), "a transaction is still open");
 }
 
@@ -247,20 +247,20 @@ fn failed_key_change_keeps_the_old_key() {
     let key_id = || c.guard().key.as_ref().map(|k| k.id);
 
     refuse(true);
-    assert!(c.add_password("pw", "").is_err());
+    assert!(c.encryption().add_password("pw", "").is_err());
     assert_eq!(key_id(), None, "a failed first add_password unlocked");
     refuse(false);
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     let old = key_id().unwrap();
     let f = c.create_file(Id::ROOT, "f").unwrap();
     c.write(f, b"secret", "text/plain", VersionOptions::new().sealed(true)).unwrap();
 
     refuse(true);
-    assert!(c.rekey_with_password("new", "").is_err());
+    assert!(c.encryption().rekey_with_password("new", "").is_err());
     assert_eq!(key_id(), Some(old), "a failed rekey changed the key");
     assert_eq!(c.read(f).unwrap().unwrap(), b"secret");
     refuse(false);
-    c.rekey_with_password("new", "").unwrap();
+    c.encryption().rekey_with_password("new", "").unwrap();
     assert_ne!(key_id(), Some(old));
     assert_eq!(c.read(f).unwrap().unwrap(), b"secret");
 }
@@ -270,7 +270,7 @@ fn failed_key_change_keeps_the_old_key() {
 #[test]
 fn rekey_rejects_a_sealed_name_that_is_not_utf8() {
     let c = Container::create_in_memory(test_options()).unwrap();
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     let f = c.create_file_with(Id::ROOT, "f", crate::NodeOptions::new().sealed_name(true)).unwrap();
     let bad = {
         let inner = c.guard();
@@ -278,11 +278,11 @@ fn rekey_rejects_a_sealed_name_that_is_not_utf8() {
         inner.conn.execute("UPDATE nodes SET name = ? WHERE id = ?", params![bad, f]).unwrap();
         bad
     };
-    assert!(c.rekey_with_password("pw2", "").unwrap_err().is(Code::Corrupt));
+    assert!(c.encryption().rekey_with_password("pw2", "").unwrap_err().is(Code::Corrupt));
     let stored: Vec<u8> = c.guard().conn.query_row("SELECT name FROM nodes WHERE id = ?", [f], |r| r.get(0)).unwrap();
     assert_eq!(stored, bad, "the failed rekey changed the name");
-    c.lock();
-    c.unlock("pw").unwrap();
+    c.encryption().lock();
+    c.encryption().unlock("pw").unwrap();
 }
 
 // A sealed comment or author that opens but is not UTF-8 is damaged
@@ -292,7 +292,7 @@ fn rekey_rejects_a_sealed_name_that_is_not_utf8() {
 fn rekey_rejects_sealed_text_that_is_not_utf8() {
     for column in ["comment", "created_by"] {
         let c = Container::create_in_memory(test_options()).unwrap();
-        c.add_password("pw", "").unwrap();
+        c.encryption().add_password("pw", "").unwrap();
         let f = c.create_file(Id::ROOT, "f").unwrap();
         let options = VersionOptions::new().sealed(true).comment("note").author("me");
         let v = c.write(f, b"x", "text/plain", options).unwrap();
@@ -303,22 +303,22 @@ fn rekey_rejects_sealed_text_that_is_not_utf8() {
             bad
         };
         // unlocked, the dump reads the text and fails as well
-        assert!(c.dump().unwrap_err().is(Code::Corrupt), "{column}");
-        c.lock();
-        let before = c.dump().unwrap();
-        c.unlock("pw").unwrap();
-        assert!(c.rekey_with_password("pw2", "").unwrap_err().is(Code::Corrupt), "{column}");
-        c.lock();
-        assert_eq!(c.dump().unwrap(), before, "{column}: the failed rekey left changes");
-        c.unlock("pw").unwrap();
+        assert!(c.maintenance().dump().unwrap_err().is(Code::Corrupt), "{column}");
+        c.encryption().lock();
+        let before = c.maintenance().dump().unwrap();
+        c.encryption().unlock("pw").unwrap();
+        assert!(c.encryption().rekey_with_password("pw2", "").unwrap_err().is(Code::Corrupt), "{column}");
+        c.encryption().lock();
+        assert_eq!(c.maintenance().dump().unwrap(), before, "{column}: the failed rekey left changes");
+        c.encryption().unlock("pw").unwrap();
         let stored: Vec<u8> = c
             .guard()
             .conn
             .query_row(&format!("SELECT {column} FROM versions WHERE id = ?"), [v], |r| r.get(0))
             .unwrap();
         assert_eq!(stored, bad, "{column}: the failed rekey changed the value");
-        c.lock();
-        c.unlock("pw").unwrap();
+        c.encryption().lock();
+        c.encryption().unlock("pw").unwrap();
     }
 }
 
@@ -331,7 +331,7 @@ fn sealed_name_that_is_not_a_valid_name() {
     for bad in ["../../pwned", "a/b", "..", ".", ""] {
         let dir = tempfile::tempdir().unwrap();
         let c = Container::create(dir.path().join("c.amqhora"), test_options()).unwrap();
-        c.add_key(&[7; 32], "").unwrap();
+        c.encryption().add_key(&[7; 32], "").unwrap();
         let f = c.create_file_with(Id::ROOT, "x", crate::NodeOptions::new().sealed_name(true)).unwrap();
         c.write(f, b"owned", "text/plain", VersionOptions::new()).unwrap();
         {
@@ -346,9 +346,9 @@ fn sealed_name_that_is_not_a_valid_name() {
         let r = c.export(sub.join("out"), crate::Archive::Folder, Id::ROOT);
         assert!(r.unwrap_err().is(Code::Corrupt), "{bad:?}");
         assert!(!dir.path().join("pwned").exists(), "{bad:?}: the export wrote outside its target");
-        assert!(c.rekey_with_key(&[8; 32], "").unwrap_err().is(Code::Corrupt), "{bad:?}");
+        assert!(c.encryption().rekey_with_key(&[8; 32], "").unwrap_err().is(Code::Corrupt), "{bad:?}");
         // locked, the name is not read
-        c.lock();
+        c.encryption().lock();
         assert_eq!(c.node(f).unwrap().name, None);
     }
 }
@@ -362,17 +362,20 @@ fn dump_keeps_a_payload_that_is_not_utf8() {
     let f = c.create_file(Id::ROOT, "f").unwrap();
     let v = c.write(f, b"x", "text/plain", VersionOptions::new()).unwrap();
     let key = crate::SigningKey::from_bytes(&[5; 32]);
-    let sig = c.sign_version(f, v, &key, "").unwrap();
-    let good = c.dump().unwrap().signatures[0].payload.clone();
+    let sig = c.signatures().sign_version(f, v, &key, "").unwrap();
+    let good = c.maintenance().dump().unwrap().signatures[0].payload.clone();
     assert!(good.starts_with(b"{"), "{good:?}");
-    assert_eq!(c.dump().unwrap().to_json()["signatures"][0]["payload"], String::from_utf8(good).unwrap().as_str());
+    assert_eq!(
+        c.maintenance().dump().unwrap().to_json()["signatures"][0]["payload"],
+        String::from_utf8(good).unwrap().as_str()
+    );
     c.guard().conn.execute("UPDATE signatures SET payload = x'7bff7d' WHERE id = ?", [sig]).unwrap();
-    let dump = c.dump().unwrap();
+    let dump = c.maintenance().dump().unwrap();
     assert_eq!(dump.signatures[0].payload, b"{\xff}");
     assert_eq!(dump.to_json()["signatures"][0]["payload"], "{\u{fffd}}");
     // a truncated sequence is one U+FFFD, a surrogate three
     c.guard().conn.execute("UPDATE signatures SET payload = x'e28241eda080' WHERE id = ?", [sig]).unwrap();
-    let dump = c.dump().unwrap();
+    let dump = c.maintenance().dump().unwrap();
     assert_eq!(dump.signatures[0].payload, b"\xe2\x82A\xed\xa0\x80");
     assert_eq!(dump.to_json()["signatures"][0]["payload"], "\u{fffd}A\u{fffd}\u{fffd}\u{fffd}");
 }
@@ -393,15 +396,15 @@ fn failed_create_file_with_content_leaves_nothing() {
             VersionOptions::new().comment("first"),
         )
     };
-    let before = c.dump().unwrap();
+    let before = c.maintenance().dump().unwrap();
     assert!(create("bad").unwrap_err().is(Code::InvalidMediaType));
-    assert_eq!(c.dump().unwrap(), before, "the failed write checks left changes");
+    assert_eq!(c.maintenance().dump().unwrap(), before, "the failed write checks left changes");
     c.guard()
         .conn
         .execute_batch("CREATE TEMP TRIGGER fail BEFORE INSERT ON main.versions BEGIN SELECT RAISE(ABORT, 'boom'); END")
         .unwrap();
     assert!(create("text/plain").is_err());
-    assert_eq!(c.dump().unwrap(), before, "the injected failure left changes");
+    assert_eq!(c.maintenance().dump().unwrap(), before, "the injected failure left changes");
     c.guard().conn.execute_batch("DROP TRIGGER temp.fail").unwrap();
     let f = create("text/plain").unwrap();
     let v = c.version(c.node(f).unwrap().head.unwrap()).unwrap();

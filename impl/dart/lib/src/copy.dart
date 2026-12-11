@@ -28,7 +28,9 @@ extension AmqhoraCopy on AmqhoraContainer {
       }
       if (fresh.any(_idBuried)) _fail(AmqhoraErrorCode.hardDeleted, 'A new ID belonged to a purged node or version');
       if (name != null) _checkName(name); // a node's own name is valid
-      if (isInTrash(node) || isInTrash(into)) _fail(AmqhoraErrorCode.inTrash, 'The node or the folder is in the trash');
+      if (_isInTrash(node) || _isInTrash(into)) {
+        _fail(AmqhoraErrorCode.inTrash, 'The node or the folder is in the trash');
+      }
       final top = plan.first.$2;
       if (plan.any((e) => e.$1.isNameSealed || _previewRows(e.$1.id).any((q) => q.isSealed))) _requireKey();
       _keyForName(false, into, n.isNameSealed, top);

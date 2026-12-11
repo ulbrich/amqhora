@@ -92,12 +92,13 @@ def idUsed (s : State) (id : Id) : Bool :=
 def idBuried (s : State) (id : Id) : Bool :=
   s.tombstones.contains id || s.versionTombstones.any (·.id == id)
 
-/-- Remove nodes with all their versions and previews, keeping their IDs as
-tombstones. -/
+/-- Remove nodes with all their versions, previews and properties, keeping
+their IDs as tombstones. -/
 def removeNodes (s : State) (ids : List Id) : State :=
   { s with
     nodes := s.nodes.filter (fun m => !ids.contains m.id),
     previews := s.previews.filter (fun p => !ids.contains p.node),
+    nodeProps := s.nodeProps.filter (fun p => !ids.contains p.node),
     signatures := s.signatures.filter fun g =>
       g.version.all fun v => !(s.versions.any fun w => w.id == v && ids.contains w.node),
     tombstones := s.tombstones ++ ids,
@@ -171,6 +172,28 @@ def move (id parent : Id) (now : Time) (s : State) : Except Error State := do
   if s.depth parent + 1 + s.height id > maxDepth then throw .nestedTooDeep
   if n.parent == some parent then return s
   return s.modify id fun n => { n with parent := some parent, changedAt := now }
+
+/-- Move a node into a folder under a new name, in one change: `rename` and
+`move` together. The checks are `move`'s with `rename`'s name checks in
+between: the name is an argument, so `INVALID_NAME` comes right after the
+lookups, as in `copy`; `NAME_TAKEN` checks the new name in the target. Staying
+in the same folder is a rename, which a folder in the trash allows, so
+`IN_TRASH` applies only to a new folder. A sealed node needs the key, as for
+`rename`: its new name is sealed again, and comparing it with the old one
+needs the plain text. -/
+def moveAs (id parent : Id) (name : String) (now : Time) (s : State) : Except Error State := do
+  let some n := s.find? id | throw .notFound
+  if n.kind == .root then throw .isRoot
+  let some p := s.find? parent | throw .notFound
+  if p.kind == .file then throw .notAFolder
+  unless validName name do throw .invalidName
+  if parent == id || (s.ancestors parent).contains id then throw .cycle
+  if n.parent != some parent && s.inTrash parent then throw .inTrash
+  if n.nameSealed || (n.deletedAt.isNone && s.mixedNames parent n.nameSealed id) then requireKey s
+  if n.deletedAt.isNone && s.nameTaken parent name id then throw .nameTaken
+  if s.depth parent + 1 + s.height id > maxDepth then throw .nestedTooDeep
+  if n.parent == some parent && n.name == name then return s
+  return s.modify id fun n => { n with parent := some parent, name, changedAt := now }
 
 /-- Soft delete: marks only this node. Everything below counts as deleted
 through it. Fails with `IN_TRASH` only if the node itself is soft-deleted; a

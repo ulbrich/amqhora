@@ -70,8 +70,17 @@ internal class Session(val conn: Connection, sources: Sources) {
     /** The size of the chunks new content is split into. */
     var chunkSize: Int = 0
 
+    /** Checks only, in a transaction that is rolled back: sealing draws nothing from [random] ([dryRun]). */
+    var dryRun: Boolean = false
+
     /** The data key; `null` while locked. */
     var key: DataKey? = null
+
+    /** cache_search was made or refreshed on this connection ([refreshSearch]), at [searchDataVersion]. */
+    var searchTrusted: Boolean = false
+
+    /** `PRAGMA data_version` when cache_search was last made or refreshed: another connection's commit changes it. */
+    var searchDataVersion: Long = 0
 
     private val statements = HashMap<String, PreparedStatement>()
 
@@ -207,6 +216,21 @@ internal class Session(val conn: Connection, sources: Sources) {
             return value
         } finally {
             if (!done) rollback()
+        }
+    }
+
+    /**
+     * Runs [body] in a write transaction that is always rolled back, with [dryRun] set: the checks of an operation
+     * without its effects, and without drawing from [random].
+     */
+    fun <T> dryRun(body: (Session) -> T): T {
+        conn.exec("BEGIN IMMEDIATE")
+        dryRun = true
+        try {
+            return body(this)
+        } finally {
+            dryRun = false
+            rollback()
         }
     }
 

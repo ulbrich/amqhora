@@ -20,7 +20,7 @@ class MaintenanceTest {
         c.use {
             val f = c.createFile(Id.ROOT, "a.txt")
             c.write(f, "hello world".toByteArray(), "text/plain")
-            expectProblems(c.check(withContent))
+            expectProblems(c.maintenance.check(withContent))
         }
     }
 
@@ -37,13 +37,13 @@ class MaintenanceTest {
                 path,
                 "INSERT INTO node_properties (node_id, key, value) VALUES (x'0102030405060708090a0b0c0d0e0f10', 'k', 1)",
             )
-            val problems = c.check(withContent)
+            val problems = c.maintenance.check(withContent)
             expectProblems(problems, "foreign_key", "orphaned_blob")
             assertEquals("blob e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", problems[1].detail)
             val d = problems[0].detail
             assertTrue(d.startsWith("node_properties row ") && d.endsWith(" refers to a missing nodes"), d)
-            expectProblems(c.repair(withContent))
-            expectProblems(c.check(withContent))
+            expectProblems(c.maintenance.repair(withContent))
+            expectProblems(c.maintenance.check(withContent))
         }
     }
 
@@ -54,12 +54,12 @@ class MaintenanceTest {
             val f = c.createFile(Id.ROOT, "a.txt")
             c.write(f, "hello world".toByteArray(), "text/plain")
             rawSql(path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0")
-            var problems = c.check(withContent)
+            var problems = c.maintenance.check(withContent)
             expectProblems(problems, "damaged_content")
             assertTrue(problems[0].detail.endsWith(": the content does not match its hash"), problems[0].detail)
-            expectProblems(c.check())
+            expectProblems(c.maintenance.check())
             rawSql(path, "DELETE FROM blob_chunks WHERE seq = 1")
-            problems = c.repair(withContent)
+            problems = c.maintenance.repair(withContent)
             expectProblems(problems, "damaged_content")
             assertTrue(problems[0].detail.contains("chunk 1 is missing"), problems[0].detail)
         }
@@ -85,7 +85,7 @@ class MaintenanceTest {
                 }
                 db.createStatement().use { it.executeUpdate(trigger) }
             }
-            val problems = c.check(withContent)
+            val problems = c.maintenance.check(withContent)
             expectProblems(problems, "unreachable_node")
             assertEquals("node $a", problems[0].detail)
         }
@@ -97,12 +97,12 @@ class MaintenanceTest {
         c.use {
             val f = c.createFile(Id.ROOT, "big.bin")
             c.write(f, ByteArray(200_000), "application/octet-stream")
-            c.purge(f)
-            c.gcBlobs()
-            val n = c.compact()
+            c.trash.purge(f)
+            c.maintenance.collectGarbage()
+            val n = c.maintenance.compact()
             assertTrue(n > 100_000, "compact gave back $n bytes")
-            assertEquals(0, c.compact(), "second compact")
-            expectProblems(c.check(withContent))
+            assertEquals(0, c.maintenance.compact(), "second compact")
+            expectProblems(c.maintenance.check(withContent))
         }
     }
 
@@ -110,21 +110,21 @@ class MaintenanceTest {
     fun sealedContentIsCheckedWhileUnlocked() {
         val (c, path) = testContainer(tempPath("m.amqhora"), chunkSize = 4)
         c.use {
-            c.addPassword("pw")
+            c.encryption.addPassword("pw")
             val f = c.createFile(Id.ROOT, "a")
             c.write(f, "secret!!".toByteArray(), "text/plain", VersionOptions(sealed = true))
-            expectProblems(c.check(withContent))
+            expectProblems(c.maintenance.check(withContent))
             // change the last byte of the tag
             rawSql(
                 path,
                 "UPDATE blob_chunks SET data = CAST(substr(data, 1, length(data) - 1) || " +
                     "CASE WHEN substr(data, -1) = x'00' THEN x'01' ELSE x'00' END AS BLOB) WHERE seq = 0",
             )
-            val problems = c.check(withContent)
+            val problems = c.maintenance.check(withContent)
             expectProblems(problems, "damaged_content")
             assertTrue(problems[0].detail.contains("chunk 0 does not open"), problems[0].detail)
-            c.lock()
-            expectProblems(c.check(withContent))
+            c.encryption.lock()
+            expectProblems(c.maintenance.check(withContent))
         }
     }
 
@@ -149,23 +149,23 @@ class MaintenanceTest {
             val path = tempPath("old.amqhora")
             Container.create(path).use { c ->
                 val a = c.createFolder(Id.ROOT, "a")
-                c.softDelete(c.createFolder(a, "b"))
+                c.trash.delete(c.createFolder(a, "b"))
             }
             rawSql(path, dropped.joinToString("") { "DROP INDEX $it;" })
             open(path).use { c ->
                 val a = c.nodeAt("a").id
                 c.createFolder(a, "c")
-                val problems = c.check(withContent)
+                val problems = c.maintenance.check(withContent)
                 expectProblems(problems, *Array(dropped.size) { "missing_index" })
                 assertEquals(dropped.map { "index $it" }, problems.map { it.detail }) // in the schema's order
-                expectProblems(c.repair(withContent))
-                expectProblems(c.check(withContent))
+                expectProblems(c.maintenance.repair(withContent))
+                expectProblems(c.maintenance.check(withContent))
                 // the walks down the tree work with and without the index
-                c.softDelete(a)
-                c.purge(a)
+                c.trash.delete(a)
+                c.trash.purge(a)
             }
             assertEquals(schemaOf(fresh), schemaOf(path), "dropped $dropped")
-            open(path).use { expectProblems(it.check(withContent)) }
+            open(path).use { expectProblems(it.maintenance.check(withContent)) }
         }
     }
 

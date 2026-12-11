@@ -6,7 +6,6 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
-import 'package:amqhora/src/container.dart' show storeCmsForTesting;
 import 'package:amqhora/src/encryption.dart';
 import 'package:amqhora/src/inflate.dart' show InflateBackend, availableInflateBackends, debugUseInflateBackend;
 import 'package:crypto/crypto.dart';
@@ -74,7 +73,8 @@ final class ScriptedRandom implements RandomSource {
 String rawDump(Database db) {
   final out = StringBuffer();
   final tables = db.select(
-    r"SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name",
+    r"SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' "
+    r"AND name NOT LIKE 'cache\_%' ESCAPE '\' ORDER BY name",
   );
   for (final t in tables) {
     final table = t['name'] as String;
@@ -96,7 +96,7 @@ String rawDump(Database db) {
 /// make conformance-cross compares; else null.
 String? rawDumpPath(String slice, int index) {
   final dir = Platform.environment['AMQHORA_RAW_DUMP_DIR'];
-  const compared = {'tree', 'content', 'history', 'previews', 'signatures', 'encryption', 'copy'};
+  const compared = {'tree', 'content', 'history', 'previews', 'signatures', 'encryption', 'copy', 'metadata'};
   if (dir == null || dir.isEmpty || !compared.contains(slice)) return null;
   return p.join(dir, '$slice-${(index + 1).toString().padLeft(3, '0')}.txt');
 }
@@ -258,43 +258,43 @@ void main() {
                 continue;
               }
               final other = sides[st['from']]!;
-              final before = side.container.dump();
-              final otherBefore = other.container.dump();
+              final before = side.container.maintenance.dump();
+              final otherBefore = other.container.maintenance.dump();
               try {
                 final conflicts = side.container.merge(other.container);
                 expect('ok', st['expect'], reason: label);
-                expect(side.container.dump(), st['merged'], reason: label);
+                expect(side.container.maintenance.dump(), st['merged'], reason: label);
                 expect(_conflictList(conflicts), st['conflicts'], reason: '$label: conflicts');
               } on AmqhoraException catch (e) {
                 expect(e.code.value, st['expect'], reason: label);
-                expect(side.container.dump(), before, reason: '$label: a failed merge changes nothing');
+                expect(side.container.maintenance.dump(), before, reason: '$label: a failed merge changes nothing');
               }
-              expect(other.container.dump(), otherBefore, reason: '$label: the other copy does not change');
+              expect(other.container.maintenance.dump(), otherBefore, reason: '$label: the other copy does not change');
             }
             _runAll(a, c['a'] as List, 'A');
             _runAll(b, c['b'] as List, 'B');
             final (into, from) = aFirst ? (a, b) : (b, a);
-            final before = into.container.dump();
-            final fromBefore = from.container.dump();
+            final before = into.container.maintenance.dump();
+            final fromBefore = from.container.maintenance.dump();
             try {
               final conflicts = into.container.merge(from.container);
               expect('ok', c['expect']);
-              expect(into.container.dump(), c['merged'], reason: aFirst ? 'A merges B' : 'B merges A');
+              expect(into.container.maintenance.dump(), c['merged'], reason: aFirst ? 'A merges B' : 'B merges A');
               expect(_conflictList(conflicts), c[aFirst ? 'conflicts' : 'conflicts_b']);
               if (aFirst) {
                 // a merge that changes nothing reports nothing
                 expect(into.container.merge(from.container), isEmpty, reason: 'merging again reports nothing');
-                expect(into.container.dump(), c['merged'], reason: 'merging again changes nothing');
+                expect(into.container.maintenance.dump(), c['merged'], reason: 'merging again changes nothing');
                 final itself = into.copyTo('${dir.path}/itself.amqhora', sodium);
                 expect(into.container.merge(itself.container), isEmpty, reason: 'merging with itself reports nothing');
                 itself.close();
-                expect(into.container.dump(), c['merged'], reason: 'merging with itself changes nothing');
+                expect(into.container.maintenance.dump(), c['merged'], reason: 'merging with itself changes nothing');
               }
             } on AmqhoraException catch (e) {
               expect(e.code.value, c['expect']);
-              expect(into.container.dump(), before, reason: 'a failed merge changes nothing');
+              expect(into.container.maintenance.dump(), before, reason: 'a failed merge changes nothing');
             }
-            expect(from.container.dump(), fromBefore, reason: 'the other copy does not change');
+            expect(from.container.maintenance.dump(), fromBefore, reason: 'the other copy does not change');
             a.close();
             b.close();
             sides['c']?.close();
@@ -304,60 +304,20 @@ void main() {
     });
   }
 
-  {
-    final doc = jsonDecode(File(conformanceFile('cms.json')).readAsStringSync()) as Map<String, dynamic>;
-    final cases = (doc['cases'] as List).cast<Map<String, dynamic>>();
-    group('cms (${cases.length} cases from ${doc['generated_by']})', () {
-      for (final c in cases) {
-        test(c['name'] as String, () async {
-          final clock = ScriptedClock(c['created_at'] as int);
-          final ids = ScriptedIds()..queue.add(containerId);
-          final db = sqlite3.openInMemory();
-          addTearDown(db.close);
-          final random = ScriptedRandom();
-          final container = AmqhoraContainer.create(
-            db,
-            clock: clock,
-            ids: ids,
-            chunkSize: c['chunk_size'] as int,
-            sodium: sodium,
-            random: random,
-          );
-          final steps = (c['steps'] as List).cast<Map<String, dynamic>>();
-          for (final (index, step) in steps.indexed) {
-            if (step['now'] != null) clock.ms = step['now'] as int;
-            random.startStep(index + 1);
-            final reason = 'step ${index + 1}: ${_short(step)}';
-            final before = step['expect'] == 'ok' ? null : container.dump();
-            final actual = await _runCms(container, ids, random, step);
-            expect(actual, step['expect'], reason: reason);
-            if (before != null) expect(container.dump(), before, reason: '$reason failed but changed the state');
-            if (step['op'] == 'verify' && step['expect'] == 'ok') {
-              final got = container.verifyWith(NodeId.parse(step['id'] as String), _verifyOptions(step));
-              expect(got.status.value, step['result'], reason: reason);
-            }
-            // the library builds exactly the SignedData of the fixture
-            if (step['scheme'] == 'cms' && step['expect'] == 'ok') {
-              final sid = NodeId.parse(step['new_signature_id'] as String);
-              final stored = container.signatures().singleWhere((g) => g.id == sid);
-              expect(_hex(stored.signature), step['signature'], reason: '$reason: the stored SignedData');
-            }
-          }
-          final dump = container.dump();
-          expect(dump, c['final']);
-          for (final g in (dump['signatures'] as List).cast<Map<String, Object?>>()) {
-            if (g['scheme'] == 'cms') continue; // needs anchors and a time; the steps check it
-            expect(container.verify(NodeId.parse(g['id'] as String)), isNot(SignatureStatus.invalid));
-          }
-        });
-      }
-    });
-  }
-
   // the exchange cases also with the pure-Dart inflater, where the system's
   // zlib is what usually inflates
   for (final (slice, inflater) in [
-    for (final s in ['tree', 'content', 'history', 'previews', 'signatures', 'encryption', 'copy', 'exchange'])
+    for (final s in [
+      'tree',
+      'content',
+      'history',
+      'previews',
+      'signatures',
+      'encryption',
+      'copy',
+      'exchange',
+      'metadata',
+    ])
       (s, null),
     if (availableInflateBackends.first != InflateBackend.dart) ('exchange', InflateBackend.dart),
   ]) {
@@ -387,30 +347,41 @@ void main() {
             argon2Passes: 1,
           );
 
-          final exchange = _Exchange(Directory.systemTemp.createTempSync('amqhora_exchange'), db);
+          final exchange = _Exchange(Directory.systemTemp.createTempSync('amqhora_exchange'));
           addTearDown(() => exchange.dir.deleteSync(recursive: true));
           final steps = (c['steps'] as List).cast<Map<String, dynamic>>();
           for (final (index, step) in steps.indexed) {
             if (step['now'] != null) clock.ms = step['now'] as int;
             random.startStep(index + 1);
             // a failing step must change nothing, also nothing a later step would hide
-            final before = step['expect'] == 'ok' ? null : container.dump();
-            final actual = await _runStreaming(container, ids, step) ?? _run(container, ids, random, step, exchange);
+            final before = step['expect'] == 'ok' ? null : container.maintenance.dump();
+            final actual =
+                await _runStreaming(container, ids, step) ?? _run(container, ids, random, step, db, exchange);
             expect(actual, step['expect'], reason: 'step ${index + 1}: ${_short(step)}');
             if (before != null) {
-              expect(container.dump(), before, reason: 'step ${index + 1} failed but changed the state');
+              expect(container.maintenance.dump(), before, reason: 'step ${index + 1} failed but changed the state');
             }
             if (step['op'] == 'verify' && step['expect'] == 'ok') {
-              expect(container.verify(id(step['id'] as String)).name, step['result'], reason: 'step ${index + 1}');
+              expect(
+                container.signatures.verify(id(step['id'] as String)).name,
+                step['result'],
+                reason: 'step ${index + 1}',
+              );
             }
           }
-          final dump = container.dump();
+          final dump = container.maintenance.dump();
           expect(dump, c['final']);
           for (final g in (dump['signatures'] as List).cast<Map<String, Object?>>()) {
+            // a row of the reserved scheme `cms` is UNSUPPORTED_VERSION, after LOCKED
+            final cms = g['scheme'] == 'cms';
             try {
-              expect(container.verify(NodeId.parse(g['id'] as String)), isNot(SignatureStatus.invalid));
+              expect(container.signatures.verify(NodeId.parse(g['id'] as String)), isNot(SignatureStatus.invalid));
+              expect(cms, isFalse, reason: 'a cms signature verified');
             } on AmqhoraException catch (e) {
-              expect(e.code, AmqhoraErrorCode.locked);
+              expect(
+                e.code,
+                cms ? isIn([AmqhoraErrorCode.locked, AmqhoraErrorCode.unsupportedVersion]) : AmqhoraErrorCode.locked,
+              );
             }
           }
           for (final v in (dump['versions'] as List).cast<Map<String, Object?>>()) {
@@ -449,31 +420,12 @@ AmqhoraSigningKey _testKey(Map<String, dynamic> step) {
   return key;
 }
 
-/// A verify step's trust anchors and time.
-AmqhoraVerifyOptions _verifyOptions(Map<String, dynamic> step) => AmqhoraVerifyOptions(
-  anchors: [for (final h in (step['anchors'] as List? ?? const [])) CmsCertificate.parse(_unhex(h as String))],
-  time: step['time'] == null ? null : DateTime.fromMillisecondsSinceEpoch(step['time'] as int, isUtc: true),
-);
-
-/// Gives the library the certificates and the signature value of a fixture;
-/// the library must build the fixture's SignedData around them.
-final class _ReplaySigner implements CmsSigner {
-  _ReplaySigner(this.certificates, this.algorithm, this.raw);
-  @override
-  final List<CmsCertificate> certificates;
-  @override
-  final CmsAlgorithm algorithm;
-  final Uint8List raw;
-  @override
-  Uint8List signCms(Uint8List signedAttributes) => raw;
-}
-
-/// Runs a step through the streaming API: `read_range`, and `write` with
-/// `pieces`; `null` for any other step. A range outside the content is a
+/// Runs a step through the streaming API: `read_range`, and `write` and
+/// `create_file_with_content` with `pieces`; `null` for any other step. A range outside the content is a
 /// [RangeError], `INVALID_RANGE` in the tests.
 Future<String?> _runStreaming(AmqhoraContainer container, ScriptedIds ids, Map<String, dynamic> step) async {
   final isRead = step['op'] == 'read_range';
-  if (!isRead && !(step['op'] == 'write' && step['pieces'] != null)) return null;
+  if (!isRead && !({'write', 'create_file_with_content'}.contains(step['op']) && step['pieces'] != null)) return null;
   try {
     if (isRead) {
       final version = step['version_id'] as String?;
@@ -488,10 +440,25 @@ Future<String?> _runStreaming(AmqhoraContainer container, ScriptedIds ids, Map<S
       final got = _hex(Uint8List.fromList(bytes));
       return got == step['bytes'] ? 'ok' : 'read $got, not ${step['bytes']}';
     }
+    final pieces = Stream.fromIterable([for (final p in (step['pieces'] as List).cast<String>()) utf8.encode(p)]);
+    if (step['op'] == 'create_file_with_content') {
+      ids.queue.addAll([NodeId.parse(step['id'] as String), NodeId.parse(step['new_version_id'] as String)]);
+      await container.createFileFrom(
+        step['name'] as String,
+        pieces,
+        parent: NodeId.parse(step['parent'] as String),
+        sealedName: step['sealed_name'] == true,
+        mediaType: step['media_type'] as String,
+        comment: step['comment'] as String?,
+        createdBy: step['created_by'] as String?,
+        sealed: step['sealed'] == true,
+      );
+      return 'ok';
+    }
     ids.queue.add(NodeId.parse(step['new_version_id'] as String));
     await container.writeStream(
       NodeId.parse(step['id'] as String),
-      Stream.fromIterable([for (final p in (step['pieces'] as List).cast<String>()) utf8.encode(p)]),
+      pieces,
       mediaType: step['media_type'] as String,
       comment: step['comment'] as String?,
       createdBy: step['created_by'] as String?,
@@ -507,67 +474,6 @@ Future<String?> _runStreaming(AmqhoraContainer container, ScriptedIds ids, Map<S
   }
 }
 
-/// Runs one step of cms.json: CMS signing and verifying here, the rest as
-/// [_run] does.
-Future<String> _runCms(
-  AmqhoraContainer container,
-  ScriptedIds ids,
-  ScriptedRandom random,
-  Map<String, dynamic> step,
-) async {
-  final op = step['op'];
-  if (op == 'verify') {
-    try {
-      container.verifyWith(NodeId.parse(step['id'] as String), _verifyOptions(step));
-      return 'ok';
-    } on AmqhoraException catch (e) {
-      return e.code.value;
-    }
-  }
-  if ((op != 'sign_version' && op != 'sign_container') || step['scheme'] != 'cms') {
-    return _run(container, ids, random, step);
-  }
-  final file = op == 'sign_version' ? NodeId.parse(step['id'] as String) : null;
-  final version = op == 'sign_version' ? NodeId.parse(step['version_id'] as String) : null;
-  final signer = step['signer'] as String?;
-  ids.queue.add(NodeId.parse(step['new_signature_id'] as String));
-  try {
-    final build = step['build'] as Map<String, dynamic>?;
-    if (build == null) {
-      // a SignedData another program wrote, stored as it is
-      storeCmsForTesting(container, file, version, _unhex(step['signature'] as String), signer: signer);
-      return 'ok';
-    }
-    final cmsSigner = _ReplaySigner(
-      [for (final h in build['certificates'] as List) CmsCertificate.parse(_unhex(h as String))],
-      CmsAlgorithm.fromValue(build['algorithm'] as String)!,
-      _unhex(build['raw_signature'] as String),
-    );
-    final token = build['timestamp_token'] as String?;
-    final tsaAnchors = token == null
-        ? const <CmsCertificate>[]
-        : _verifyOptions({'anchors': build['tsa_anchors']}).anchors;
-    final options = CmsSignOptions(
-      signingTime: build['signing_time'] == null
-          ? null
-          : DateTime.fromMillisecondsSinceEpoch(build['signing_time'] as int, isUtc: true),
-      timestamp: token == null ? null : (_, _) => _unhex(token),
-      tsaAnchors: tsaAnchors,
-      time: tsaAnchors.isEmpty ? null : DateTime.fromMillisecondsSinceEpoch(build['tsa_time'] as int, isUtc: true),
-    );
-    if (version != null) {
-      await container.signVersionCms(file!, version, cmsSigner, signer: signer, options: options);
-    } else {
-      await container.signContainerCms(cmsSigner, signer: signer, options: options);
-    }
-    return 'ok';
-  } on AmqhoraException catch (e) {
-    return e.code.value;
-  } finally {
-    ids.queue.clear();
-  }
-}
-
 String _short(Map<String, dynamic> step) {
   final text = jsonEncode(step);
   return text.length > 300 ? '${text.substring(0, 300)}…' : text;
@@ -576,11 +482,8 @@ String _short(Map<String, dynamic> step) {
 /// The archives of an exchange case: where they go, and what the last export
 /// wrote.
 final class _Exchange {
-  _Exchange(this.dir, this.db);
+  _Exchange(this.dir);
   final Directory dir;
-
-  /// The container's database, for `sql` steps.
-  final Database db;
   var _count = 0;
   String? lastExport;
 
@@ -737,7 +640,8 @@ String _run(
   AmqhoraContainer container,
   ScriptedIds ids,
   ScriptedRandom random,
-  Map<String, dynamic> step, [
+  Map<String, dynamic> step,
+  Database db, [
   _Exchange? exchange,
 ]) {
   NodeId id(String key) => NodeId.parse(step[key] as String);
@@ -754,12 +658,14 @@ String _run(
         container.rename(id('id'), step['name'] as String);
       case 'move':
         container.move(id('id'), into: id('parent'));
+      case 'move_as':
+        container.move(id('id'), into: id('parent'), newName: step['name'] as String);
       case 'soft_delete':
-        container.softDelete(id('id'));
+        container.trash.delete(id('id'));
       case 'restore':
-        container.restore(id('id'), newName: step['name'] as String?);
+        container.trash.restore(id('id'), newName: step['name'] as String?);
       case 'purge':
-        container.purge(id('id'));
+        container.trash.purge(id('id'));
       case 'set_deletable':
         container.setDeletable(id('id'), deletable: step['value'] as bool);
       case 'set_writable':
@@ -797,33 +703,47 @@ String _run(
           createdBy: step['created_by'] as String?,
         );
       case 'set_property':
-        container.setProperty(step['key'] as String, step['value'] as String);
+        container.properties.set(step['key'] as String, step['value'] as String);
       case 'remove_property':
-        container.removeProperty(step['key'] as String);
+        container.properties.remove(step['key'] as String);
+      case 'set_node_property':
+        container.nodeProperties.set(id('id'), step['key'] as String, step['value'] as String);
+      case 'remove_node_property':
+        container.nodeProperties.remove(id('id'), step['key'] as String);
+      case 'register_extension':
+        container.extensions.register(
+          step['name'] as String,
+          purpose: step['purpose'] as String,
+          owner: step['owner'] as String?,
+        );
+      case 'remove_extension':
+        container.extensions.remove(step['name'] as String);
+      case 'search':
+        return _search(container, step);
       case 'soft_delete_version':
-        container.softDeleteVersion(id('id'), id('version_id'));
+        container.trash.deleteVersion(id('id'), id('version_id'));
       case 'restore_version':
-        container.restoreVersion(id('id'), id('version_id'));
+        container.trash.restoreVersion(id('id'), id('version_id'));
       case 'set_keep_copies':
         container.setKeepCopies(id('id'), copies: step['value'] as int?);
       case 'empty_trash':
-        container.emptyTrash();
+        container.trash.empty();
       case 'gc_blobs':
-        container.gcBlobs();
+        container.maintenance.collectGarbage();
       case 'set_preview':
-        container.setPreview(id('id'), _unhex(step['image'] as String), maxPx: step['max_px'] as int);
+        container.previews.set(id('id'), _unhex(step['image'] as String), maxPx: step['max_px'] as int);
       case 'use_as_container_preview':
-        container.useAsContainerPreview(id('id'));
+        container.previews.useAsContainer(id('id'));
       case 'remove_previews':
-        container.removePreviews(id('id'));
+        container.previews.remove(id('id'));
       case 'sign_version':
         ids.queue.add(id('new_signature_id'));
-        container.signVersion(id('id'), id('version_id'), _testKey(step), signer: step['signer'] as String?);
+        container.signatures.signVersion(id('id'), id('version_id'), _testKey(step), signer: step['signer'] as String?);
       case 'sign_container':
         ids.queue.add(id('new_signature_id'));
-        container.signContainer(_testKey(step), signer: step['signer'] as String?);
+        container.signatures.signContainer(_testKey(step), signer: step['signer'] as String?);
       case 'verify':
-        container.verify(id('id'));
+        container.signatures.verify(id('id'));
       case 'add_password' || 'add_key':
         ids.queue.add(id('id'));
         random.queue
@@ -833,27 +753,27 @@ String _run(
             if (step['key_id'] != null) ..._unhex(step['key_id'] as String),
           ]);
         if (step['op'] == 'add_password') {
-          container.addPassword(step['password'] as String, label: step['label'] as String?);
+          container.encryption.addPassword(step['password'] as String, label: step['label'] as String?);
         } else {
-          container.addKey(_unhex(step['raw_key'] as String), label: step['label'] as String?);
+          container.encryption.addKey(_unhex(step['raw_key'] as String), label: step['label'] as String?);
         }
       case 'unlock':
         if (step['password'] != null) {
-          container.unlock(step['password'] as String);
+          container.encryption.unlock(step['password'] as String);
         } else {
-          container.unlockWithKey(_unhex(step['raw_key'] as String));
+          container.encryption.unlockWithKey(_unhex(step['raw_key'] as String));
         }
       case 'lock':
-        container.lock();
+        container.encryption.lock();
       case 'remove_key':
-        container.removeKey(id('id'));
+        container.encryption.removeKey(id('id'));
       case 'copy':
         ids
           ..queue.addAll([for (final i in step['new_ids'] as List) NodeId.parse(i as String)])
           ..rootWhenEmpty = true;
         container.copy(id('id'), into: id('parent'), name: step['name'] as String?);
       case 'seal':
-        container.seal(id('id'));
+        container.encryption.seal(id('id'));
       case 'import':
         ids
           ..queue.addAll([for (final i in step['new_ids'] as List) NodeId.parse(i as String)])
@@ -862,17 +782,18 @@ String _run(
       case 'export':
         return _export(container, step, exchange);
       case 'sql':
-        // another program changes the file; here, on the same connection
-        exchange!.db.execute(step['sql'] as String);
+        // another program changes the file; here, on the container's own
+        // connection
+        db.execute(step['sql'] as String);
       case 'rekey':
         ids.queue.add(id('id'));
         random.queue
           ..clear()
           ..addAll([..._unhex(step['data_key'] as String), ..._unhex(step['key_id'] as String)]);
         if (step['password'] != null) {
-          container.rekeyWithPassword(step['password'] as String, label: step['label'] as String?);
+          container.encryption.rekeyWithPassword(step['password'] as String, label: step['label'] as String?);
         } else {
-          container.rekeyWithKey(_unhex(step['raw_key'] as String), label: step['label'] as String?);
+          container.encryption.rekeyWithKey(_unhex(step['raw_key'] as String), label: step['label'] as String?);
         }
       default:
         fail('Unknown operation ${step['op']}');
@@ -886,6 +807,25 @@ String _run(
       ..rootWhenEmpty = false;
     random.queue.clear();
   }
+}
+
+/// Runs a search step: `ok` if it finds exactly the expected nodes, compared
+/// as a set (rank and snippets are SQLite's, not compared).
+String _search(AmqhoraContainer container, Map<String, dynamic> step) {
+  final List<AmqhoraSearchHit> hits;
+  try {
+    hits = container.search.query(step['query'] as String, limit: step['limit'] as int);
+  } on AmqhoraException catch (e) {
+    return e.code.value;
+  }
+  final got = [
+    for (final h in hits) {'id': h.node.hex, 'version_id': h.version?.hex, 'path': h.path},
+  ]..sort((x, y) => (x['id'] as String).compareTo(y['id'] as String));
+  final want = [
+    for (final h in (step['hits'] as List? ?? const []).cast<Map<String, dynamic>>())
+      {'id': h['id'], 'version_id': h['version_id'], 'path': h['path'], if (h.length != 3) 'other keys': h},
+  ];
+  return jsonEncode(got) == jsonEncode(want) ? 'ok' : 'hits ${jsonEncode(got)}, not ${jsonEncode(want)}';
 }
 
 /// One copy in a merge case, with its scripted clock, IDs and random bytes.
@@ -953,6 +893,10 @@ List<Map<String, String>> _conflictList(List<AmqhoraConflict> conflicts) => [
 void _runAll(_MergeSide side, List<dynamic> steps, String label) {
   for (final (index, step) in steps.cast<Map<String, dynamic>>().indexed) {
     if (step['now'] != null) side.clock.ms = step['now'] as int;
-    expect(_run(side.container, side.ids, side.random, step), step['expect'], reason: '$label step ${index + 1}');
+    expect(
+      _run(side.container, side.ids, side.random, step, side.db),
+      step['expect'],
+      reason: '$label step ${index + 1}',
+    );
   }
 }

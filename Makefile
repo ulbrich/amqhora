@@ -1,4 +1,4 @@
-.PHONY: help setup doctor check schema-sync schema-check spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
+.PHONY: help setup doctor check schema-sync schema-check spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
 
 default: help
 
@@ -54,9 +54,9 @@ doctor: ## Show the versions of all tools this repository uses
 	@printf "%-10s %s (pinned: %s)\n" "flutter pin" "`sed -n 's/^flutter //p' .tool-versions`" ".tool-versions"
 	@printf "%-10s %s (pinned: %s)\n" "rust pin" "`sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml`" "rust-toolchain.toml"
 
-check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test kotlin-lint kotlin-test conformance-cross example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin and the example app
+check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test kotlin-lint kotlin-test conformance-cross example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin, the command line and the example app
 
-schema-sync: ## Copy schema/amqhora-1.sql into README.md and the implementations
+schema-sync: ## Copy schema/amqhora-1.sql into SPECIFICATION.md and the implementations
 	scripts/schema-sync.sh
 
 schema-check: ## Fail if a copy of the schema differs from schema/amqhora-1.sql
@@ -103,6 +103,22 @@ rust-lint: ## Check the Rust crate's formatting and run clippy
 rust-test: ## Run the Rust tests, including all conformance tests
 	cd impl/rust && cargo test
 
+cli-lint: ## Check the amqhora command line's formatting and run clippy
+	cd cli && cargo fmt --check
+	cd cli && cargo clippy --all-targets -- -D warnings
+
+cli-test: ## Run the amqhora command line's tests against the built binary
+	cd cli && cargo test
+
+cli-build: ## Build the amqhora command line (release) into cli/target/release/amqhora
+	cd cli && cargo build --release --locked
+
+cli-install: ## Install the amqhora command line into ~/.cargo/bin, or PREFIX/bin with PREFIX=...
+	cargo install --locked --force --path cli $(if $(PREFIX),--root "$(PREFIX)")
+
+cli-uninstall: ## Remove the amqhora command line installed by cli-install (same PREFIX)
+	cargo uninstall amqhora-cli $(if $(PREFIX),--root "$(PREFIX)")
+
 kotlin-lint: ## Check the Kotlin library's formatting with ktlint (warnings are errors when compiling)
 	cd impl/kotlin && ./gradlew --no-daemon ktlintCheck
 
@@ -127,10 +143,10 @@ bench-build: ## Build the benchmark programs in bench/: Dart ahead of time, Go, 
 bench: ## Run the benchmark on every implementation and write bench/results.md (BENCH_SCALE, BENCH_RUNS, ...: bench/README.md); not part of check
 	bench/run.sh
 
-clean: ## Remove build outputs and caches: Lean's .lake, Dart's .dart_tool, Rust's target, Kotlin's build and Gradle caches, the example app's build and generated Flutter files, the benchmark programs, stray test containers
+clean: ## Remove build outputs and caches: Lean's .lake, Dart's .dart_tool, Rust's targets, Kotlin's build and Gradle caches, the example app's build and generated Flutter files, the benchmark programs, stray test containers
 	rm -rf spec/.lake
 	rm -rf impl/dart/.dart_tool
-	rm -rf impl/rust/target
+	rm -rf impl/rust/target cli/target
 	rm -rf impl/kotlin/build impl/kotlin/.gradle impl/kotlin/.kotlin
 	rm -rf bench/dart/out bench/dart/.dart_tool bench/go/out bench/rust/out bench/rust/target bench/kotlin/out
 	rm -rf impl/dart/example/.dart_tool impl/dart/example/build impl/dart/example/.flutter-plugins-dependencies

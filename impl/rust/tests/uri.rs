@@ -11,7 +11,7 @@ fn a_path_that_starts_with_file_is_a_path() {
     let name = "file:notes.amqhora?mode=memory";
     let c = Container::create(name, CreateOptions::new()).unwrap();
     c.create_folder(Id::ROOT, "Docs").unwrap();
-    c.export_clean_copy("file:clean.amqhora?mode=memory", CleanCopyOptions::new()).unwrap();
+    c.maintenance().clean_copy("file:clean.amqhora?mode=memory", CleanCopyOptions::new()).unwrap();
     c.export("file:out.sqlar?mode=memory", Archive::Sqlar, Id::ROOT).unwrap();
     c.close().unwrap();
     for name in [name, "file:clean.amqhora?mode=memory"] {

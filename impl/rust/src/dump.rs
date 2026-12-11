@@ -3,9 +3,10 @@
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::container::{Container, Inner};
+use crate::container::Inner;
 use crate::encryption::SEALED_OVERHEAD;
 use crate::error::Result;
+use crate::groups::Maintenance;
 use crate::id::{Id, to_hex};
 use crate::rows::{NODE_SELECT, RowExt, VERSION_SELECT, unsigned};
 
@@ -25,6 +26,10 @@ pub struct Dump {
     pub tombstones: Vec<DumpTombstone>,
     /// Sorted by key (bytes).
     pub properties: Vec<DumpProperty>,
+    /// Sorted by node, then key (bytes).
+    pub node_properties: Vec<DumpNodeProperty>,
+    /// Sorted by name (bytes).
+    pub extension_tables: Vec<DumpExtension>,
     /// Sorted by node and size.
     pub previews: Vec<DumpPreview>,
     /// Sorted by ID.
@@ -109,6 +114,27 @@ pub struct DumpProperty {
     pub value: String,
 }
 
+/// One row of `node_properties`; a value that is not text is `None`.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct DumpNodeProperty {
+    pub node: String,
+    pub key: String,
+    pub value: Option<String>,
+}
+
+/// One row of `extension_tables`.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct DumpExtension {
+    pub name: String,
+    pub purpose: String,
+    pub owner: Option<String>,
+    pub changed_at: i64,
+}
+
 /// One preview: the SHA-256 and length of its plain image.
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,7 +182,7 @@ pub struct DumpKey {
 
 /// A signature's payload in the JSON of a dump: its text, with U+FFFD for
 /// each invalid sequence of bytes that are not UTF-8, which only a damaged
-/// file holds (README R10).
+/// file holds (SPECIFICATION R10).
 fn payload_json(payload: &[u8]) -> Value {
     Value::String(String::from_utf8_lossy(payload).into_owned())
 }
@@ -185,6 +211,12 @@ impl Dump {
             })).collect::<Vec<_>>(),
             "properties": self.properties.iter().map(|p| json!({ "key": p.key, "value": p.value }))
                 .collect::<Vec<_>>(),
+            "node_properties": self.node_properties.iter()
+                .map(|p| json!({ "node": p.node, "key": p.key, "value": p.value }))
+                .collect::<Vec<_>>(),
+            "extension_tables": self.extension_tables.iter().map(|e| json!({
+                "name": e.name, "purpose": e.purpose, "owner": e.owner, "changed_at": e.changed_at,
+            })).collect::<Vec<_>>(),
             "previews": self.previews.iter().map(|p| json!({
                 "node": p.node, "max_px": p.max_px, "media_type": p.media_type, "hash": p.hash,
                 "size": p.size, "created_at": p.created_at, "sealed": p.sealed,
@@ -201,10 +233,10 @@ impl Dump {
     }
 }
 
-impl Container {
+impl Maintenance<'_> {
     /// The container's state in canonical form.
     pub fn dump(&self) -> Result<Dump> {
-        self.view(Inner::dump)
+        self.c.view(Inner::dump)
     }
 }
 
@@ -253,6 +285,8 @@ impl Inner {
         d.blobs = self.dump_blobs()?;
         d.tombstones = self.dump_tombstones()?;
         d.properties = self.dump_properties()?;
+        d.node_properties = self.dump_node_properties()?;
+        d.extension_tables = self.dump_extension_tables()?;
         d.previews = self.dump_previews()?;
         d.signatures = self.dump_signatures()?;
         d.keys = self.dump_keys()?;
@@ -302,6 +336,40 @@ impl Inner {
         self.rows("SELECT key, value FROM container_properties ORDER BY key", [], |r| {
             Ok(DumpProperty { key: r.col(0)?, value: r.col(1)? })
         })
+    }
+
+    /// Node properties; text that is not UTF-8 shows U+FFFD (R10), a value of
+    /// another type `None`.
+    fn dump_node_properties(&self) -> Result<Vec<DumpNodeProperty>> {
+        self.rows(
+            "SELECT node_id, CAST(key AS BLOB), CASE typeof(value) WHEN 'text' THEN CAST(value AS BLOB) END \
+             FROM node_properties ORDER BY node_id, CAST(key AS BLOB)",
+            [],
+            |r| {
+                Ok(DumpNodeProperty {
+                    node: to_hex(&r.col::<Vec<u8>>(0)?),
+                    key: lossy(r.col::<Vec<u8>>(1)?),
+                    value: r.col::<Option<Vec<u8>>>(2)?.map(lossy),
+                })
+            },
+        )
+    }
+
+    /// The register of extension tables, text as in `dump_node_properties`.
+    fn dump_extension_tables(&self) -> Result<Vec<DumpExtension>> {
+        self.rows(
+            "SELECT CAST(name AS BLOB), CAST(purpose AS BLOB), CAST(owner AS BLOB), changed_at \
+             FROM extension_tables ORDER BY CAST(name AS BLOB)",
+            [],
+            |r| {
+                Ok(DumpExtension {
+                    name: lossy(r.col::<Vec<u8>>(0)?),
+                    purpose: lossy(r.col::<Vec<u8>>(1)?),
+                    owner: r.col::<Option<Vec<u8>>>(2)?.map(lossy),
+                    changed_at: r.col(3)?,
+                })
+            },
+        )
     }
 
     /// The previews; a sealed one's hash only while unlocked.
@@ -358,4 +426,8 @@ impl Inner {
             })
         })
     }
+}
+
+fn lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8_lossy(&bytes).into_owned()
 }

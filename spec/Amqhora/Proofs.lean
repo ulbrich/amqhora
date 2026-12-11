@@ -21,8 +21,10 @@ at the end for every container that operations can produce from a new one:
   a file with content succeeds exactly when `createNode` and then `writeAs`
   do, and otherwise fails with the first one's error; `_ok` and `_head`: it
   adds just the new file, whose head is the new version.
-* `setProperty_ok`, `removeProperty_ok`: the app-property operations change
-  nothing but the properties (`KeepsContent`), so every theorem above holds
+* `setProperty_ok`, `removeProperty_ok`, `setNodeProperty_ok`,
+  `removeNodeProperty_ok`, `registerExtension_ok`, `removeExtension_ok`: the
+  property and register operations change nothing but properties and the
+  register (`KeepsContent`), so every theorem above holds
   for them too.
 
 `Reachable` starts from a new container with a valid chunk size. More
@@ -163,6 +165,14 @@ theorem rename_ok {id name now s s'} (h : rename id name now s = .ok s') :
 theorem move_ok {id parent now s s'} (h : move id parent now s = .ok s') :
     s' = s ∨ Modifies s s' := by
   simp only [move] at h
+  op_cases h
+  all_goals first
+    | exact .inl h.symm
+    | exact .inr (by modifies_from h)
+
+theorem moveAs_ok {id parent name now s s'} (h : moveAs id parent name now s = .ok s') :
+    s' = s ∨ Modifies s s' := by
+  simp only [moveAs] at h
   op_cases h
   all_goals first
     | exact .inl h.symm
@@ -336,6 +346,28 @@ theorem removeProperty_ok {key s s'} (h : removeProperty key s = .ok s') : Keeps
   op_cases h
   all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
 
+theorem setNodeProperty_ok {id key value s s'} (h : setNodeProperty id key value s = .ok s') :
+    KeepsNodes s s' := by
+  simp only [setNodeProperty] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem removeNodeProperty_ok {id key s s'} (h : removeNodeProperty id key s = .ok s') : KeepsNodes s s' := by
+  simp only [removeNodeProperty] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem registerExtension_ok {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') :
+    KeepsNodes s s' := by
+  simp only [registerExtension] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
+theorem removeExtension_ok {name s s'} (h : removeExtension name s = .ok s') : KeepsNodes s s' := by
+  simp only [removeExtension] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
+
 theorem softDeleteVersion_ok {file version now s s'} (h : softDeleteVersion file version now s = .ok s') :
     KeepsNodes s s' := by
   simp only [softDeleteVersion, fileNode, versionOf, checkWritable] at h
@@ -382,57 +414,9 @@ theorem signContainer_ok {sid signer publicKey now s s'}
   op_cases h
   all_goals (subst h; exact ⟨rfl, rfl, VersionsKept.refl _⟩)
 
-theorem verify_ok {sid o s s'} (h : verify sid o s = .ok s') : s' = s := by
+theorem verify_ok {sid s s'} (h : verify sid s = .ok s') : s' = s := by
   simp only [verify] at h
   op_cases h
-
-theorem augmentSignature_shape {sid a s s'} (h : augmentSignature sid a s = .ok s') :
-    s' = { s with signatures := s.signatures.map (·.augmented sid a.result) } := by
-  simp only [augmentSignature] at h
-  op_cases h
-  all_goals (subst h; rfl)
-
-theorem augmentSignature_ok {sid a s s'} (h : augmentSignature sid a s = .ok s') : KeepsNodes s s' := by
-  rw [augmentSignature_shape h]; exact ⟨rfl, rfl, VersionsKept.refl _⟩
-
-theorem Signature.augmented_fields (sid : Id) (r : Cms) (g : Signature) :
-    (g.augmented sid r).id = g.id ∧ (g.augmented sid r).version = g.version ∧
-      (g.augmented sid r).signer = g.signer ∧ (g.augmented sid r).publicKey = g.publicKey ∧
-      (g.augmented sid r).cms.isSome = g.cms.isSome := by
-  unfold Signature.augmented; split
-  · rename_i hc; simp only [Bool.and_eq_true] at hc; simp [hc.2]
-  · exact ⟨rfl, rfl, rfl, rfl, rfl⟩
-
-/-- Ed25519 verification never fails with `CORRUPT` or `UNSUPPORTED_VERSION`:
-those come only from a CMS signature's bytes. -/
-theorem verifyStatus_ed25519 {s : State} {g : Signature} {o : VerifyOpts} (h : g.cms = none) :
-    s.verifyStatus g o = .ok (s.verifyResult g) := by
-  simp [State.verifyStatus, h]
-
-/-- A CMS signature over the size limit is `CORRUPT`, whatever else holds. -/
-theorem cmsStatus_too_large {s : State} {g : Signature} {c : Cms} {o : VerifyOpts}
-    (h : c.size > maxCmsBytes) : s.cmsStatus g c o = .error .corrupt := by
-  simp [State.cmsStatus, Cms.corrupt, h, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
-
-/-- A path the greedy search finds never has more than `maxChainCerts`
-certificates. -/
-theorem buildPath_length {anchors pool : List Cert} :
-    ∀ {fuel : Nat} {path p : List Cert}, buildPath anchors pool fuel path = some p →
-      p.length ≤ path.length + fuel
-  | 0, _, _, h => by simp [buildPath] at h
-  | _ + 1, [], _, h => by simp [buildPath] at h
-  | fuel + 1, c :: rest, p, h => by
-    simp only [buildPath] at h
-    split at h
-    · simp at h; subst h; simp; omega
-    · split at h
-      · have := buildPath_length h; simp at this ⊢; omega
-      · simp at h
-
-theorem pathTo_length {anchors pool : List Cert} {leaf : Cert} {p : List Cert}
-    (h : pathTo anchors pool leaf = some p) : p.length ≤ maxChainCerts := by
-  have := buildPath_length h
-  simp [maxChainCerts] at this ⊢; omega
 
 theorem addKey_ok {wid secret label dataKey keyId now s s'}
     (h : addKey wid secret label dataKey keyId now s = .ok s') : KeepsNodes s s' := by
@@ -620,6 +604,10 @@ theorem outcome {op : Op} {s s' : State} (h : op.apply s = .ok s') : Outcome s s
     rcases move_ok h with h' | h'
     · exact .same h'
     · exact .modifies h'
+  | moveAs id parent name now =>
+    rcases moveAs_ok h with h' | h'
+    · exact .same h'
+    · exact .modifies h'
   | softDelete id now => exact .modifies (softDelete_ok h).2
   | restore id newName now => exact .modifies (restore_ok h)
   | purge id =>
@@ -641,6 +629,10 @@ theorem outcome {op : Op} {s s' : State} (h : op.apply s = .ok s') : Outcome s s
   | revert file version vid comment createdBy now => exact .modifies (revert_ok h)
   | setProperty key value => exact .keeps (setProperty_ok h)
   | removeProperty key => exact .keeps (removeProperty_ok h)
+  | setNodeProperty id key value => exact .keeps (setNodeProperty_ok h)
+  | removeNodeProperty id key => exact .keeps (removeNodeProperty_ok h)
+  | registerExtension name purpose owner now => exact .keeps (registerExtension_ok h)
+  | removeExtension name => exact .keeps (removeExtension_ok h)
   | softDeleteVersion file version now => exact .keeps (softDeleteVersion_ok h)
   | restoreVersion file version => exact .keeps (restoreVersion_ok h)
   | setKeepCopies file value now =>
@@ -656,8 +648,7 @@ theorem outcome {op : Op} {s s' : State} (h : op.apply s = .ok s') : Outcome s s
   | removePreviews node => exact .keeps (removePreviews_ok h)
   | signVersion file version sid signer publicKey now => exact .keeps (signVersion_ok h)
   | signContainer sid signer publicKey now => exact .keeps (signContainer_ok h)
-  | verify sid o => exact .same (verify_ok h)
-  | augmentSignature sid a => exact .keeps (augmentSignature_ok h)
+  | verify sid => exact .same (verify_ok h)
   | addKey wid secret label dataKey keyId now => exact .keeps (addKey_ok h)
   | unlock secret => exact .keeps (unlock_ok h)
   | lock => exact .keeps (lock_ok h)

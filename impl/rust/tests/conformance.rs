@@ -13,9 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use amqhora::{
-    Archive, Certificate, CmsAlgorithm, CmsSignOptions, CmsSigner, Code, Container, CreateOptions, Error,
-    ExternalError, Id, ImportOptions, OpenOptions, ReadOptions, SignatureStatus, SigningKey, VerifyOptions,
-    VersionOptions,
+    Archive, Code, Container, CreateOptions, Error, Id, ImportOptions, OpenOptions, ReadOptions, SignatureStatus,
+    SigningKey, VersionOptions,
 };
 use common::{ScriptedClock, ScriptedIds, ScriptedRandom, hex, unhex};
 use serde_json::Value;
@@ -109,13 +108,45 @@ fn read_range(c: &Container, step: &Value) -> String {
     "ok".into()
 }
 
+/// Runs a `search` step: `ok` if it finds exactly the expected nodes,
+/// compared as a set (rank and snippets are SQLite's, not compared).
+fn search(c: &Container, step: &Value) -> String {
+    let limit = step["limit"].as_i64().expect("a limit");
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    let hits = match c.search().query(string(&step["query"]), limit) {
+        Ok(hits) => hits,
+        Err(e) => return e.code().map_or_else(|| format!("unexpected error: {e}"), |c| c.as_str().to_owned()),
+    };
+    let mut got: Vec<Value> = hits
+        .iter()
+        .map(|h| {
+            serde_json::json!({
+                "id": h.node.hex(),
+                "version_id": h.version.map(|v| v.hex()),
+                "path": h.path,
+            })
+        })
+        .collect();
+    got.sort_by(|a, b| string(&a["id"]).cmp(string(&b["id"])));
+    let want = match &step["hits"] {
+        Value::Null => Vec::new(),
+        Value::Array(hits) => hits.clone(),
+        other => panic!("hits {other}"),
+    };
+    if got != want {
+        return format!("hits {}, not {}", Value::Array(got), step["hits"]);
+    }
+    "ok".into()
+}
+
 /// Runs one step and returns `ok` or the error code; `x` holds the archives of
-/// an exchange case.
+/// an exchange case and the container's file, which an `sql` step changes on a
+/// connection of its own.
 fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> String {
     let op = string(&step["op"]);
     if op == "sql" {
-        let x = x.expect("an exchange case");
-        let db = rusqlite::Connection::open(x.container.as_ref().expect("a file")).unwrap();
+        let file = x.and_then(|x| x.container.as_ref()).expect("a container in a file");
+        let db = rusqlite::Connection::open(file).unwrap();
         db.execute_batch(string(&step["sql"])).unwrap();
         return "ok".into();
     }
@@ -153,6 +184,9 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
     if op == "read_range" {
         return read_range(c, step);
     }
+    if op == "search" {
+        return search(c, step);
+    }
     let result = match op {
         "create_folder" | "create_file" => {
             s.ids.push(id(&step["id"]));
@@ -166,16 +200,25 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
         }
         "rename" => c.rename(id(&step["id"]), string(&step["name"])),
         "move" => c.move_node(id(&step["id"]), id(&step["parent"])),
-        "soft_delete" => c.soft_delete(id(&step["id"])),
+        "move_as" => c.move_as(id(&step["id"]), id(&step["parent"]), string(&step["name"])),
+        "soft_delete" => c.trash().delete(id(&step["id"])),
         "restore" => match step["name"].as_str() {
-            None => c.restore(id(&step["id"])),
-            Some(name) => c.restore_as(id(&step["id"]), name),
+            None => c.trash().restore(id(&step["id"])),
+            Some(name) => c.trash().restore_as(id(&step["id"]), name),
         },
-        "purge" => c.purge(id(&step["id"])),
+        "purge" => c.trash().purge(id(&step["id"])),
         "set_deletable" => c.set_deletable(id(&step["id"]), step["value"].as_bool().expect("a flag")),
         "set_writable" => c.set_writable(id(&step["id"]), step["value"].as_bool().expect("a flag")),
-        "set_property" => c.set_property(string(&step["key"]), string(&step["value"])),
-        "remove_property" => c.remove_property(string(&step["key"])),
+        "set_node_property" => c.node_properties().set(id(&step["id"]), string(&step["key"]), string(&step["value"])),
+        "remove_node_property" => c.node_properties().remove(id(&step["id"]), string(&step["key"])),
+        "register_extension" => c.extensions().register(
+            string(&step["name"]),
+            string(&step["purpose"]),
+            step["owner"].as_str().unwrap_or(""),
+        ),
+        "remove_extension" => c.extensions().remove(string(&step["name"])),
+        "set_property" => c.properties().set(string(&step["key"]), string(&step["value"])),
+        "remove_property" => c.properties().remove(string(&step["key"])),
         "write" => {
             s.ids.push(id(&step["new_version_id"]));
             let options = notes().sealed(step["sealed"].as_bool().unwrap_or(false));
@@ -190,57 +233,59 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
                     .map(drop),
             }
         }
+        // a step with pieces goes through the streamed creation, which may fail
         "create_file_with_content" => {
             s.ids.push(id(&step["id"]));
             s.ids.push(id(&step["new_version_id"]));
             let node = amqhora::NodeOptions::new().sealed_name(step["sealed_name"].as_bool().unwrap_or(false));
             let version = notes().sealed(step["sealed"].as_bool().unwrap_or(false));
-            c.create_file_with_content(
-                id(&step["parent"]),
-                string(&step["name"]),
-                string(&step["content"]).as_bytes(),
-                string(&step["media_type"]),
-                node,
-                version,
-            )
-            .map(drop)
+            let (parent, name, media_type) = (id(&step["parent"]), string(&step["name"]), string(&step["media_type"]));
+            match step["pieces"].as_array() {
+                Some(pieces) => {
+                    let pieces = pieces.iter().map(|p| string(p).as_bytes().to_vec()).collect();
+                    c.create_file_from(parent, name, Pieces { pieces, at: 0 }, media_type, node, version).map(drop)
+                }
+                None => c
+                    .create_file_with_content(
+                        parent,
+                        name,
+                        string(&step["content"]).as_bytes(),
+                        media_type,
+                        node,
+                        version,
+                    )
+                    .map(drop),
+            }
         }
         "set_head" => c.set_head(id(&step["id"]), id(&step["version_id"])),
         "revert" => {
             s.ids.push(id(&step["new_version_id"]));
             c.revert(id(&step["id"]), id(&step["version_id"]), notes()).map(drop)
         }
-        "soft_delete_version" => c.soft_delete_version(id(&step["id"]), id(&step["version_id"])),
-        "restore_version" => c.restore_version(id(&step["id"]), id(&step["version_id"])),
+        "soft_delete_version" => c.trash().delete_version(id(&step["id"]), id(&step["version_id"])),
+        "restore_version" => c.trash().restore_version(id(&step["id"]), id(&step["version_id"])),
         "set_keep_copies" => c.set_keep_copies(id(&step["id"]), step["value"].as_u64()),
-        "empty_trash" => c.empty_trash(),
-        "gc_blobs" => c.gc_blobs(),
+        "empty_trash" => c.trash().empty(),
+        "gc_blobs" => c.maintenance().collect_garbage(),
         "set_preview" => {
             let max_px = u32::try_from(step["max_px"].as_u64().expect("max_px")).expect("max_px");
-            c.set_preview(id(&step["id"]), &unhex(string(&step["image"])), max_px)
+            c.previews().set(id(&step["id"]), &unhex(string(&step["image"])), max_px)
         }
-        "use_as_container_preview" => c.use_as_container_preview(id(&step["id"])),
-        "remove_previews" => c.remove_previews(id(&step["id"])),
+        "use_as_container_preview" => c.previews().use_as_container(id(&step["id"])),
+        "remove_previews" => c.previews().remove(id(&step["id"])),
         "sign_version" | "sign_container" => {
             s.ids.push(id(&step["new_signature_id"]));
             let signer = step["signer"].as_str().unwrap_or("");
             let file_version = (op == "sign_version").then(|| (id(&step["id"]), id(&step["version_id"])));
-            match (step["scheme"].as_str(), &step["build"], file_version) {
-                (Some("cms"), Value::Null, _) => c.store_cms(file_version, &unhex(string(&step["signature"])), signer),
-                (Some("cms"), build, Some((file, version))) => {
-                    c.sign_version_cms(file, version, &ReplaySigner::of(build), signer, cms_options(build))
-                }
-                (Some("cms"), build, None) => {
-                    c.sign_container_cms(&ReplaySigner::of(build), signer, cms_options(build))
-                }
-                (_, _, Some((file, version))) => c.sign_version(file, version, &test_key(step), signer),
-                (_, _, None) => c.sign_container(&test_key(step), signer),
+            match file_version {
+                Some((file, version)) => c.signatures().sign_version(file, version, &test_key(step), signer),
+                None => c.signatures().sign_container(&test_key(step), signer),
             }
             .map(drop)
         }
-        "verify" => match c.verify_with(id(&step["id"]), verify_options(step)) {
-            Ok(v) if v.status.as_str() != string(&step["result"]) => {
-                return format!("verify gives {}, want {}", v.status, step["result"]);
+        "verify" => match c.signatures().verify(id(&step["id"])) {
+            Ok(status) if status.as_str() != string(&step["result"]) => {
+                return format!("verify gives {status}, want {}", step["result"]);
             }
             r => r.map(drop),
         },
@@ -249,19 +294,19 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
             queue_data_key(s, step);
             let label = step["label"].as_str().unwrap_or("");
             match step["password"].as_str() {
-                Some(password) => c.add_password(password, label).map(drop),
-                None => c.add_key(&unhex(string(&step["raw_key"])), label).map(drop),
+                Some(password) => c.encryption().add_password(password, label).map(drop),
+                None => c.encryption().add_key(&unhex(string(&step["raw_key"])), label).map(drop),
             }
         }
         "unlock" => match step["password"].as_str() {
-            Some(password) => c.unlock(password),
-            None => c.unlock_with_key(&unhex(string(&step["raw_key"]))),
+            Some(password) => c.encryption().unlock(password),
+            None => c.encryption().unlock_with_key(&unhex(string(&step["raw_key"]))),
         },
         "lock" => {
-            c.lock();
+            c.encryption().lock();
             Ok(())
         }
-        "remove_key" => c.remove_key(id(&step["id"])),
+        "remove_key" => c.encryption().remove_key(id(&step["id"])),
         "copy" => {
             for i in step["new_ids"].as_array().expect("new_ids") {
                 s.ids.push(id(i));
@@ -272,14 +317,14 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
                 Some(name) => c.copy_as(id(&step["id"]), id(&step["parent"]), name).map(drop),
             }
         }
-        "seal" => c.seal(id(&step["id"])),
+        "seal" => c.encryption().seal(id(&step["id"])),
         "rekey" => {
             s.ids.push(id(&step["id"]));
             queue_data_key(s, step);
             let label = step["label"].as_str().unwrap_or("");
             match step["password"].as_str() {
-                Some(password) => c.rekey_with_password(password, label).map(drop),
-                None => c.rekey_with_key(&unhex(string(&step["raw_key"])), label).map(drop),
+                Some(password) => c.encryption().rekey_with_password(password, label).map(drop),
+                None => c.encryption().rekey_with_key(&unhex(string(&step["raw_key"])), label).map(drop),
             }
         }
         _ => panic!("unknown operation {op}"),
@@ -290,75 +335,6 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
         Ok(()) => "ok".into(),
         Err(e) => e.code().map_or_else(|| format!("unexpected error: {e}"), |c| c.as_str().to_owned()),
     }
-}
-
-/// Certificates from a list of hex strings.
-fn certificates(v: &Value) -> Vec<Certificate> {
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .map(|h| Certificate::from_der(&unhex(string(h))).expect("a certificate"))
-        .collect()
-}
-
-/// A verify step's trust anchors and time.
-fn verify_options(step: &Value) -> VerifyOptions {
-    let mut o = VerifyOptions::new().anchors(certificates(&step["anchors"]));
-    if let Some(t) = step["time"].as_i64() {
-        o = o.time(t);
-    }
-    o
-}
-
-/// The external signer of a CMS step: it gives the library the certificates
-/// and the signature value of a fixture; the library must build the
-/// fixture's SignedData around them.
-struct ReplaySigner {
-    certs: Vec<Certificate>,
-    algorithm: CmsAlgorithm,
-    raw: Vec<u8>,
-}
-
-impl ReplaySigner {
-    fn of(build: &Value) -> Self {
-        ReplaySigner {
-            certs: certificates(&build["certificates"]),
-            algorithm: CmsAlgorithm::parse(string(&build["algorithm"])).expect("an algorithm"),
-            raw: unhex(string(&build["raw_signature"])),
-        }
-    }
-}
-
-impl CmsSigner for ReplaySigner {
-    fn certificates(&self) -> Vec<Certificate> {
-        self.certs.clone()
-    }
-
-    fn algorithm(&self) -> CmsAlgorithm {
-        self.algorithm
-    }
-
-    fn sign_cms(&self, _: &[u8]) -> Result<Vec<u8>, ExternalError> {
-        Ok(self.raw.clone())
-    }
-}
-
-/// The sign options of a CMS step: the signing time, and a timestamper that
-/// returns the step's token for any imprint, with the TSA anchors.
-fn cms_options(build: &Value) -> CmsSignOptions<'static> {
-    let mut o = CmsSignOptions::new();
-    if let Some(t) = build["signing_time"].as_i64() {
-        o = o.signing_time(t);
-    }
-    if let Some(token) = build["timestamp_token"].as_str() {
-        let token = unhex(token);
-        o = o.timestamper(move |_, _| Ok(token.clone()));
-        let anchors = certificates(&build["tsa_anchors"]);
-        if !anchors.is_empty() {
-            o = o.tsa_anchors(anchors, build["tsa_time"].as_i64().expect("tsa_time"));
-        }
-    }
-    o
 }
 
 fn scripted(now: i64) -> Scripted {
@@ -417,31 +393,19 @@ fn run_case(case: &Value, raw: Option<PathBuf>) -> Result<(), String> {
         s.random.start_step(n as u64 + 1);
         let expect = string(&step["expect"]);
         // a failing step must change nothing, also nothing a later step would hide
-        let before = (expect != "ok").then(|| c.dump().expect("dump"));
+        let before = (expect != "ok").then(|| c.maintenance().dump().expect("dump"));
         let got = run_step(&c, &s, step, Some(&x));
         let what = format!("step {} ({} {})", n + 1, step["op"], step["id"]);
         if got != expect {
             return Err(format!("{what}: got {got}, want {expect}"));
         }
         if let Some(before) = before
-            && c.dump().expect("dump") != before
+            && c.maintenance().dump().expect("dump") != before
         {
             return Err(format!("{what} failed but changed the state"));
         }
-        // the library builds exactly the SignedData of the fixture
-        if step["scheme"] == "cms" && expect == "ok" {
-            let sid = id(&step["new_signature_id"]);
-            let stored = c.signatures().expect("signatures").into_iter().find(|g| g.id == sid).expect("stored");
-            if hex(&stored.signature) != string(&step["signature"]) {
-                return Err(format!(
-                    "{what}: the stored SignedData differs\ngot:  {}\nwant: {}",
-                    hex(&stored.signature),
-                    string(&step["signature"])
-                ));
-            }
-        }
     }
-    let dump = c.dump().map_err(|e| e.to_string())?;
+    let dump = c.maintenance().dump().map_err(|e| e.to_string())?;
     let got = dump.to_json();
     if got != case["final"] {
         return Err(format!(
@@ -451,10 +415,10 @@ fn run_case(case: &Value, raw: Option<PathBuf>) -> Result<(), String> {
         ));
     }
     // Ed25519 is deterministic, but the dump leaves the signature bytes out:
-    // every signature must verify (CMS needs anchors and a time; the steps
-    // check it)
+    // every signature must verify (rows of scheme cms, which other programs
+    // store, are UNSUPPORTED_VERSION; the steps check it)
     for g in dump.signatures.iter().filter(|g| g.scheme != "cms") {
-        match c.verify(Id::parse(&g.id).unwrap()) {
+        match c.signatures().verify(Id::parse(&g.id).unwrap()) {
             Err(e) if e.is(Code::Locked) => {}
             Ok(SignatureStatus::Valid | SignatureStatus::Changed) => {}
             other => return Err(format!("signature {} is {other:?}", g.id)),
@@ -498,7 +462,8 @@ fn raw_dump(path: &Path) -> String {
     };
     let mut out = String::new();
     for table in strings(
-        r"SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' ORDER BY name",
+        r"SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'
+          AND name NOT LIKE 'cache\_%' ESCAPE '\' ORDER BY name",
         &[],
     ) {
         let quoted: Vec<String> = strings("SELECT name FROM pragma_table_info(?) ORDER BY cid", &[&table])
@@ -523,7 +488,7 @@ fn raw_dump(path: &Path) -> String {
 fn raw_dump_path(file: &str, i: usize) -> Option<PathBuf> {
     let dir = std::env::var("AMQHORA_RAW_DUMP_DIR").ok().filter(|d| !d.is_empty())?;
     let slice = file.strip_suffix(".json").unwrap_or(file);
-    ["tree", "content", "history", "previews", "signatures", "encryption", "copy"]
+    ["tree", "content", "history", "previews", "signatures", "encryption", "copy", "metadata"]
         .contains(&slice)
         .then(|| PathBuf::from(dir).join(format!("{slice}-{:03}.txt", i + 1)))
 }
@@ -568,11 +533,6 @@ fn conformance_signatures() {
 }
 
 #[test]
-fn conformance_cms() {
-    run_file("cms.json");
-}
-
-#[test]
 fn conformance_encryption() {
     run_file("encryption.json");
 }
@@ -585,6 +545,11 @@ fn conformance_copy() {
 #[test]
 fn conformance_exchange() {
     run_file("exchange.json");
+}
+
+#[test]
+fn conformance_metadata() {
+    run_file("metadata.json");
 }
 
 /// Where the archives of an exchange case go, and what its last export wrote.
@@ -784,11 +749,13 @@ impl Side {
     }
 
     fn run_all(&self, steps: &Value, label: &str) -> Result<(), String> {
+        let mut x = Exchange::new();
+        x.container = Some(self.path.clone());
         for (n, step) in steps.as_array().expect("steps").iter().enumerate() {
             if let Some(now) = step["now"].as_i64() {
                 self.s.clock.0.store(now, Ordering::SeqCst);
             }
-            let got = run_step(&self.c, &self.s, step, None);
+            let got = run_step(&self.c, &self.s, step, Some(&x));
             if got != string(&step["expect"]) {
                 return Err(format!(
                     "{label} step {} ({} {}): got {got}, want {}",
@@ -822,7 +789,7 @@ fn same_json(what: &str, got: &Value, want: &Value) -> Result<(), String> {
 }
 
 fn dump_json(c: &Container) -> Value {
-    c.dump().expect("dump").to_json()
+    c.maintenance().dump().expect("dump").to_json()
 }
 
 fn conflict_list(conflicts: &[amqhora::Conflict]) -> Value {

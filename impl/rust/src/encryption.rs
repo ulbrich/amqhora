@@ -1,4 +1,4 @@
-//! Field encryption (README 2.11): one random data key per container, stored
+//! Field encryption (SPECIFICATION 2.11): one random data key per container, stored
 //! only wrapped, once per password or app key that unlocks it.
 
 use std::fmt;
@@ -16,6 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::container::{Container, Inner};
 use crate::error::{Code, Error, Result, fail};
+use crate::groups::Encryption;
 use crate::id::{ContentHash, Id, from_hex, to_hex};
 use crate::options::{MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_PASSES, MIN_ARGON2_MEMORY_KIB};
 use crate::rows::{RowExt, SqlValue, utf8};
@@ -184,6 +185,16 @@ pub(crate) fn seal_context(column: &str, row: &[&[u8]]) -> Vec<u8> {
         out.extend_from_slice(r);
     }
     out
+}
+
+/// Zeros in place of random bytes, for a seal that is rolled back.
+struct Zeros;
+
+impl RandomSource for Zeros {
+    fn fill(&self, buf: &mut [u8]) -> std::io::Result<()> {
+        buf.fill(0);
+        Ok(())
+    }
 }
 
 /// Seals `plain`: version byte, key ID, nonce, then the ciphertext with its
@@ -586,6 +597,9 @@ impl Inner {
 
     /// Seals a value with `key`.
     pub(crate) fn seal_for(&self, key: &DataKey, context: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+        if self.checks_only.get() {
+            return seal_with(&Zeros, &key.seal, &key.id, context, plain);
+        }
         seal_with(self.random.as_ref(), &key.seal, &key.id, context, plain)
     }
 
@@ -616,7 +630,7 @@ impl Inner {
 
     /// The name of the node `id` from its stored value, as
     /// [`Inner::open_text`] gives it. A sealed name must be a valid name
-    /// once opened (README 2.2), else `CORRUPT`: the schema's checks cannot
+    /// once opened (SPECIFICATION 2.2), else `CORRUPT`: the schema's checks cannot
     /// see inside it, and a name like `../x` must never reach an export.
     pub(crate) fn open_name(&self, id: Id, value: ValueRef<'_>) -> Result<(Option<String>, bool)> {
         let (name, sealed) = self.open_text(&name_context(id), value)?;
@@ -652,7 +666,7 @@ impl Inner {
         Ok(DataKey::new(id, &secret))
     }
 
-    /// The checks of [`Container::add_password`] after the ID, in the
+    /// The checks of [`Encryption::add_password`] after the ID, in the
     /// model's order; returns the secret and whether a new data key is
     /// needed.
     fn add_checks<'a>(&self, wid: Id, secret: Option<Secret<'a>>, label: &str) -> Result<(Secret<'a>, bool)> {
@@ -667,7 +681,7 @@ impl Inner {
         Ok((secret, true))
     }
 
-    /// The wrapping [`Container::add_password`] stores: of a new data key
+    /// The wrapping [`Encryption::add_password`] stores: of a new data key
     /// if `create` (returned with it), else of the container's.
     fn add_wrapping(&self, wid: Id, create: bool, secret: Secret<'_>) -> Result<(Option<DataKey>, WrappedKey)> {
         if create {
@@ -688,7 +702,7 @@ impl Inner {
     /// Wraps `key` for the key wrapping `wid` with a password (Argon2id:
     /// a salt, then a nonce from the random source) or a raw key (a nonce).
     /// Argon2id is slow, so callers do this before the write lock when they
-    /// can (see [`Container::add_password`]); it reads nothing from the file.
+    /// can (see [`Encryption::add_password`]); it reads nothing from the file.
     pub(crate) fn wrap_key(&self, wid: Id, key: &DataKey, secret: Secret<'_>) -> Result<WrappedKey> {
         let context = seal_context("encryption_keys.wrapped_key", &[&wid.0]);
         let (params, wrapped) = match secret {
@@ -785,21 +799,6 @@ pub(crate) fn check_opened_name(name: &str) -> Result<()> {
 }
 
 impl Container {
-    /// Adds a password that unlocks the container and returns the ID of its
-    /// wrapping. The first password or key creates the data key and unlocks
-    /// the container; every later one needs it unlocked (`LOCKED`). A
-    /// password has 1 to 1,024 bytes (`INVALID_KEY`); `label`, at most 1 KiB
-    /// (`INVALID_TEXT`), says what it is; empty means none.
-    pub fn add_password(&self, password: &str, label: &str) -> Result<Id> {
-        self.add_secret(Secret::password(password), label)
-    }
-
-    /// [`Container::add_password`] for a 256-bit key from the app, e.g. one
-    /// kept in the system's keychain; any other length is `INVALID_KEY`.
-    pub fn add_key(&self, key: &[u8], label: &str) -> Result<Id> {
-        self.add_secret(Secret::raw(key), label)
-    }
-
     fn add_secret(&self, secret: Option<Secret<'_>>, label: &str) -> Result<Id> {
         // the lock is held across the transaction and the key change
         let mut inner = self.guard();
@@ -830,42 +829,28 @@ impl Container {
         Ok(wid)
     }
 
-    /// Unlocks the container with a password: `NOT_ENCRYPTED` if it has
-    /// none, `WRONG_KEY` if the password unlocks nothing, `CORRUPT` if a
-    /// password's stored parameters are damaged or out of bounds (rule R10).
-    pub fn unlock(&self, password: &str) -> Result<()> {
-        self.unlock_secret(Secret::Password(password.as_bytes()))
-    }
-
-    /// Unlocks the container with a key added by [`Container::add_key`]. A
-    /// key that is not 32 bytes long unlocks nothing (`WRONG_KEY`).
-    pub fn unlock_with_key(&self, key: &[u8]) -> Result<()> {
-        match Secret::raw(key) {
-            Some(secret) => self.unlock_secret(secret),
-            None => self.view(|i| match i.encrypted()? {
-                false => Err(fail(Code::NotEncrypted, "the container has no key")),
-                true => Err(fail(Code::WrongKey, "the password or key unlocks nothing")),
-            }),
-        }
-    }
-
     fn unlock_secret(&self, secret: Secret<'_>) -> Result<()> {
         let mut inner = self.guard();
         let found = inner.transaction(false, |i| i.find_key(secret))?;
         inner.key = Some(found);
         Ok(())
     }
+}
 
-    /// Forgets the data key, which is wiped. Sealed names, comments and
-    /// authors read as empty until the next unlock; reading sealed content
-    /// fails with `LOCKED`.
-    pub fn lock(&self) {
-        self.guard().key = None;
+impl Encryption<'_> {
+    /// Adds a password that unlocks the container and returns the ID of its
+    /// wrapping. The first password or key creates the data key and unlocks
+    /// the container; every later one needs it unlocked (`LOCKED`). A
+    /// password has 1 to 1,024 bytes (`INVALID_KEY`); `label`, at most 1 KiB
+    /// (`INVALID_TEXT`), says what it is; empty means none.
+    pub fn add_password(&self, password: &str, label: &str) -> Result<Id> {
+        self.c.add_secret(Secret::password(password), label)
     }
 
-    /// Whether this connection holds the data key.
-    pub fn is_unlocked(&self) -> bool {
-        self.guard().key.is_some()
+    /// [`Encryption::add_password`] for a 256-bit key from the app, e.g. one
+    /// kept in the system's keychain; any other length is `INVALID_KEY`.
+    pub fn add_key(&self, key: &[u8], label: &str) -> Result<Id> {
+        self.c.add_secret(Secret::raw(key), label)
     }
 
     /// Removes one password or key; it needs the container unlocked
@@ -873,7 +858,7 @@ impl Container {
     /// everything sealed unreadable. Whoever had the data key keeps access to
     /// existing copies.
     pub fn remove_key(&self, id: Id) -> Result<()> {
-        self.change(|i, _| {
+        self.c.change(|i, _| {
             let count: i64 = i.conn.query_row("SELECT count(*) FROM encryption_keys", [], |r| r.get(0))?;
             if !i.flag("SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?)", [id])? {
                 return Err(fail(Code::NotFound, format!("no key {id}")));
@@ -889,7 +874,7 @@ impl Container {
 
     /// The passwords and keys that unlock the container, by ID.
     pub fn keys(&self) -> Result<Vec<KeyInfo>> {
-        self.view(|i| {
+        self.c.view(|i| {
             i.rows("SELECT id, key_id, kdf, label, created_at FROM encryption_keys ORDER BY id", [], |r| {
                 Ok(KeyInfo {
                     id: r.col(0)?,
@@ -900,6 +885,37 @@ impl Container {
                 })
             })
         })
+    }
+
+    /// Unlocks the container with a password: `NOT_ENCRYPTED` if it has
+    /// none, `WRONG_KEY` if the password unlocks nothing, `CORRUPT` if a
+    /// password's stored parameters are damaged or out of bounds (rule R10).
+    pub fn unlock(&self, password: &str) -> Result<()> {
+        self.c.unlock_secret(Secret::Password(password.as_bytes()))
+    }
+
+    /// Unlocks the container with a key added by [`Encryption::add_key`]. A
+    /// key that is not 32 bytes long unlocks nothing (`WRONG_KEY`).
+    pub fn unlock_with_key(&self, key: &[u8]) -> Result<()> {
+        match Secret::raw(key) {
+            Some(secret) => self.c.unlock_secret(secret),
+            None => self.c.view(|i| match i.encrypted()? {
+                false => Err(fail(Code::NotEncrypted, "the container has no key")),
+                true => Err(fail(Code::WrongKey, "the password or key unlocks nothing")),
+            }),
+        }
+    }
+
+    /// Forgets the data key, which is wiped. Sealed names, comments and
+    /// authors read as empty until the next unlock; reading sealed content
+    /// fails with `LOCKED`.
+    pub fn lock(&self) {
+        self.c.guard().key = None;
+    }
+
+    /// Whether this connection holds the data key.
+    pub fn is_unlocked(&self) -> bool {
+        self.c.guard().key.is_some()
     }
 }
 

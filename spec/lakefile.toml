@@ -6,7 +6,7 @@ defaultTargets = ["Amqhora", "vectors"]
 [[lean_lib]]
 name = "Amqhora"
 
-# The generator of conformance/exchange.json (README 2.13), which `vectors` calls.
+# The generator of conformance/exchange.json (SPECIFICATION 2.13), which `vectors` calls.
 [[lean_lib]]
 name = "ExchangeVectors"
 

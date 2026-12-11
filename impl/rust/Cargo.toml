@@ -12,16 +12,13 @@ argon2 = { version = "0.6", default-features = false, features = ["alloc", "zero
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 flate2 = "1"
-getrandom = { version = "0.4", features = ["sys_rng"] }
+getrandom = "0.4"
 hkdf = "0.13"
 hmac = { version = "0.13", features = ["zeroize"] }
-p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "alloc"] }
-p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "alloc"] }
-rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 rusqlite = { version = "0.43", features = ["bundled", "limits"] }
 serde = "1"
 serde_json = "1"
-sha2 = { version = "0.11", features = ["oid", "zeroize"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
 zeroize = "1"
 
 # folder export and import: renameat2 / renamex_np, O_NOFOLLOW

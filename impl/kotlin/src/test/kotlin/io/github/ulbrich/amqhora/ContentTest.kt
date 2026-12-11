@@ -21,7 +21,7 @@ class ContentTest {
         assertContentEquals(data, c.read(file))
         assertEquals(
             listOf(DumpBlob(c.version(v).hash.hex(), 2500, listOf(1000, 1000, 500), false)),
-            c.dump().blobs,
+            c.maintenance.dump().blobs,
         )
     }
 
@@ -75,15 +75,15 @@ class ContentTest {
             c.setKeepCopies(file, null)
             val v1 = c.write(file, text("one"), "text/plain")
             val v2 = c.write(file, text("two"), "text/plain")
-            assertCode(Code.IS_HEAD) { c.softDeleteVersion(file, v2) }
-            c.softDeleteVersion(file, v1)
+            assertCode(Code.IS_HEAD) { c.trash.deleteVersion(file, v2) }
+            c.trash.deleteVersion(file, v1)
             assertTrue(c.version(v1).isDeleted)
             // a version in the trash can still be read
             assertContentEquals(text("one"), c.readVersion(file, v1))
-            c.emptyTrash()
+            c.trash.empty()
             assertNull(c.version(v2).parent, "the child of a hard-deleted version keeps its parent")
-            c.gcBlobs()
-            assertEquals(1, c.dump().blobs.size)
+            c.maintenance.collectGarbage()
+            assertEquals(1, c.maintenance.dump().blobs.size)
         }
     }
 

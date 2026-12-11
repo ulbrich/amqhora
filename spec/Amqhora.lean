@@ -8,6 +8,7 @@ import Amqhora.Signatures
 import Amqhora.Hmac
 import Amqhora.Encryption
 import Amqhora.Copy
+import Amqhora.Metadata
 import Amqhora.Merge
 import Amqhora.Ops
 import Amqhora.Invariants

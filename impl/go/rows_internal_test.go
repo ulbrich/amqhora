@@ -8,7 +8,7 @@ import (
 )
 
 // Text that is not UTF-8 shows one U+FFFD for each maximal subpart of an
-// invalid sequence (README R10), as Dart and Rust show it.
+// invalid sequence (SPECIFICATION R10), as Dart and Rust show it.
 func TestLossyUTF8ReplacesEachMaximalSubpart(t *testing.T) {
 	const r = "�"
 	for _, tc := range []struct {
@@ -48,10 +48,10 @@ func TestDumpShowsAPayloadThatIsNotUTF8ByMaximalSubparts(t *testing.T) {
 	defer c.Close()
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
 	v := get[ID](t)(c.Write(ctx, f, []byte("abc"), "text/plain"))
-	get[ID](t)(c.SignVersion(ctx, f, v, ed25519.NewKeyFromSeed(make([]byte, 32)), ""))
+	get[ID](t)(c.Signatures().SignVersion(ctx, f, v, ed25519.NewKeyFromSeed(make([]byte, 32)), ""))
 	_, err := c.conn.ExecContext(ctx, "UPDATE signatures SET payload = x'e28241eda080'")
 	ok(t, err)
-	d := get[Dump](t)(c.Dump(ctx))
+	d := get[Dump](t)(c.Maintenance().Dump(ctx))
 	if got := d.Signatures[0].Payload; got != "�A���" {
 		t.Fatalf("payload %q", got)
 	}

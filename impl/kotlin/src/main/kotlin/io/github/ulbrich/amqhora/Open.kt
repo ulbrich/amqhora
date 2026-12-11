@@ -201,11 +201,7 @@ internal fun Session.verifyOnOpen(): Info {
         }
         if (version != SCHEMA_VERSION) throw fail(Code.NOT_A_CONTAINER, "unknown schema version $version")
         checkSchema()
-        val integrity =
-            prepare("PRAGMA quick_check").executeQuery().use { rs ->
-                if (rs.next()) rs.getBytes(1)?.let { decodeUtf8OrNull(it) } else null
-            }
-        if (integrity != "ok") throw fail(Code.CORRUPT, "PRAGMA quick_check: $integrity")
+        quickCheck()
         val info = readInfo(meta())
         if (compareSpecVersions(info.minReaderVersion, FORMAT_VERSION) > 0) {
             throw fail(
@@ -223,6 +219,39 @@ internal fun Session.verifyOnOpen(): Info {
             else -> throw e
         }
     }
+}
+
+/** Runs `PRAGMA quick_check`, which also checks CHECK constraints, table by table if needed ([integrityChecks]). */
+private fun Session.quickCheck() {
+    for (sql in integrityChecks("quick_check")) {
+        val integrity =
+            conn.createStatement().use { st ->
+                st.executeQuery(sql).use { rs -> if (rs.next()) rs.getBytes(1)?.let { decodeUtf8OrNull(it) } else null }
+            }
+        if (integrity != "ok") throw fail(Code.CORRUPT, "PRAGMA quick_check: $integrity")
+    }
+}
+
+/**
+ * The statements that run [pragma] (`quick_check` or `integrity_check`) over the file. The whole-file pragma would
+ * also run the integrity check of every virtual table, which is code of the table's module on data a file controls:
+ * FTS5 parses its shadow tables for it. So with a virtual table in the file (cache_search, or an app's `x_` table),
+ * every other table is checked on its own instead, the shadow tables included as plain tables (SQLite's b-tree and
+ * page checks only); the virtual tables themselves are never read before cache_search is dropped and built again
+ * ([Search]).
+ */
+internal fun Session.integrityChecks(pragma: String): List<String> {
+    val virtual =
+        flag("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND sql LIKE 'create virtual%')")
+    if (!virtual) return listOf("PRAGMA $pragma")
+    val tables =
+        rows(
+            listOf("name"),
+            "FROM sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'create virtual%' ORDER BY name",
+        ) {
+            it.text(0)
+        }
+    return listOf("PRAGMA $pragma(sqlite_schema)") + tables.map { "PRAGMA $pragma(\"${it.replace("\"", "\"\"")}\")" }
 }
 
 /** The `meta` table; a key or value that is not UTF-8 text means the database is not a container. */

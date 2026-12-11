@@ -186,5 +186,16 @@ pub(super) struct MergeCopy {
     pub(super) signatures: BTreeMap<Id, MSignature>,
     pub(super) properties: BTreeMap<String, String>,
     pub(super) node_properties: BTreeMap<(Id, String), SqlValue>,
+    pub(super) extensions: BTreeMap<String, MExtension>,
     pub(super) keys: BTreeMap<Id, MKey>,
+}
+
+/// One entry of the register of extension tables. The derived order is the
+/// order in which entries win: the later change, then the larger purpose,
+/// then the larger owner (none first).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct MExtension {
+    pub(super) changed_at: i64,
+    pub(super) purpose: String,
+    pub(super) owner: Option<String>,
 }

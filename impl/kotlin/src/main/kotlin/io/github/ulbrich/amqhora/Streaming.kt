@@ -238,14 +238,73 @@ private class Staged(
     }
 }
 
+/** The data key's ID and a copy of its content MAC key, for content written with [options]; `null` if plain. */
+private fun Session.stagingKey(options: VersionOptions): Pair<ByteArray, ByteArray>? =
+    if (!options.sealed) null else key().let { it.id.copyOf() to it.content.copyOf() }
+
 /** [Container.writeFrom]: the checks, the staging, then the version. */
 internal fun Container.writeStaged(file: Id, input: InputStream, mediaType: String, options: VersionOptions): Id {
-    // the key ID and a copy of the content MAC key
     val key =
         view { s ->
             s.checkWrite(file, mediaType, options)
-            if (!options.sealed) null else s.key().let { it.id.copyOf() to it.content.copyOf() }
+            s.stagingKey(options)
         }
+    return staged(input, key) { source, size ->
+        insertNew { s, vid, now -> s.writeBody(file, size, mediaType, options, source, vid, now) }
+    }
+}
+
+/** [Container.createFileFrom]: the IDs and the time, the checks in a dry run, the staging, then the file. */
+internal fun Container.createStaged(
+    parent: Id,
+    name: String,
+    input: InputStream,
+    mediaType: String,
+    nodeOptions: NodeOptions,
+    versionOptions: VersionOptions,
+): Id {
+    var id = Id.ROOT
+    var vid = Id.ROOT
+    var now = 0L
+
+    /** The checks of createFileWithContent up to the version's. */
+    fun Session.create() {
+        checkNewId(id)
+        createBody(Kind.FILE, parent, name, nodeOptions.sealedName, id, now)
+        checkNewId(vid)
+    }
+    val key =
+        locked { s ->
+            id = s.ids.nextId()
+            vid = s.ids.nextId()
+            now = s.now()
+            s.dryRun {
+                s.create()
+                s.checkWrite(id, mediaType, versionOptions)
+                s.stagingKey(versionOptions)
+            }
+        }
+    return staged(input, key) { source, size ->
+        locked { s ->
+            s.write {
+                s.create()
+                s.writeBody(id, size, mediaType, versionOptions, source, vid, now)
+            }
+        }
+        id
+    }
+}
+
+/**
+ * Reads [input] to its end into a new temporary table, sealed with a throw-away key if [key] (the data key's ID and a
+ * copy of its content MAC key, which is cleared) is given, then calls [finish] with the staged content and its size;
+ * the table is dropped at the end. It draws nothing from the container's random source.
+ */
+private fun <T> Container.staged(
+    input: InputStream,
+    key: Pair<ByteArray, ByteArray>?,
+    finish: (ContentSource, Long) -> T,
+): T {
     val hashing =
         try {
             Hasher(key?.second)
@@ -283,8 +342,7 @@ internal fun Container.writeStaged(file: Id, input: InputStream, mediaType: Stri
             size += n
             if (n < chunkSize) break
         }
-        val source = Staged(table, staging, key?.first, hashing.finish(), chunks)
-        return insertNew { s, vid, now -> s.writeBody(file, size, mediaType, options, source, vid, now) }
+        return finish(Staged(table, staging, key?.first, hashing.finish(), chunks), size)
     } finally {
         staging?.fill(0)
         buf.fill(0)

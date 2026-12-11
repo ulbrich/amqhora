@@ -27,7 +27,7 @@ func TestBinaryContentInChunks(t *testing.T) {
 	if got := must[[]byte](t)(c.Read(ctx, file)); !bytes.Equal(got, data) {
 		t.Fatal("content differs")
 	}
-	dump := must[amqhora.Dump](t)(c.Dump(ctx))
+	dump := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
 	want := []amqhora.DumpBlob{{Hash: must[amqhora.Version](t)(c.Version(ctx, v)).Hash, Size: 2500, Chunks: []int64{1000, 1000, 500}}}
 	if !reflect.DeepEqual(dump.Blobs, want) {
 		t.Fatalf("got %+v", dump.Blobs)
@@ -98,10 +98,10 @@ func TestVersionTrash(t *testing.T) {
 	check(t, c.SetKeepCopies(ctx, file, amqhora.KeepAll))
 	v1 := must[amqhora.ID](t)(c.Write(ctx, file, []byte("one"), "text/plain"))
 	v2 := must[amqhora.ID](t)(c.Write(ctx, file, []byte("two"), "text/plain"))
-	if err := c.SoftDeleteVersion(ctx, file, v2); !errors.Is(err, amqhora.ErrIsHead) {
+	if err := c.Trash().DeleteVersion(ctx, file, v2); !errors.Is(err, amqhora.ErrIsHead) {
 		t.Fatalf("got %v", err)
 	}
-	check(t, c.SoftDeleteVersion(ctx, file, v1))
+	check(t, c.Trash().DeleteVersion(ctx, file, v1))
 	if v := must[amqhora.Version](t)(c.Version(ctx, v1)); !v.IsDeleted() {
 		t.Fatal("not in the trash")
 	}
@@ -109,12 +109,12 @@ func TestVersionTrash(t *testing.T) {
 	if got := must[[]byte](t)(c.ReadVersion(ctx, file, v1)); string(got) != "one" {
 		t.Fatalf("got %q", got)
 	}
-	check(t, c.EmptyTrash(ctx))
+	check(t, c.Trash().Empty(ctx))
 	if v := must[amqhora.Version](t)(c.Version(ctx, v2)); v.Parent != nil {
 		t.Fatal("the child of a hard-deleted version keeps its parent")
 	}
-	check(t, c.GCBlobs(ctx))
-	if blobs := must[amqhora.Dump](t)(c.Dump(ctx)).Blobs; len(blobs) != 1 {
+	check(t, c.Maintenance().CollectGarbage(ctx))
+	if blobs := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)).Blobs; len(blobs) != 1 {
 		t.Fatalf("%d blobs left", len(blobs))
 	}
 }

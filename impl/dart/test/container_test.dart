@@ -89,6 +89,8 @@ void main() {
         'ALTER TABLE nodes ADD COLUMN extra TEXT',
         'CREATE INDEX x_nodes_created ON nodes(created_at)',
         'CREATE TABLE app_data (k TEXT)',
+        'DROP TABLE extension_tables',
+        'CREATE INDEX cache_nodes_created ON nodes(created_at)',
         'DROP TRIGGER nodes_tombstone; '
             "CREATE TRIGGER nodes_tombstone AFTER DELETE ON nodes BEGIN SELECT 1; END",
         // U+00A0 instead of a space: one unknown column name to SQLite, so blob_hash is no longer guarded
@@ -110,6 +112,12 @@ void main() {
         ..execute('CREATE TABLE x_app_log (id INTEGER PRIMARY KEY AUTOINCREMENT, t TEXT)')
         ..execute("INSERT INTO x_app_log (t) VALUES ('x')")
         ..execute('ANALYZE')
+        ..execute('CREATE TABLE cache_thumbs (k TEXT)')
+        ..execute('CREATE INDEX cache_thumbs_k ON cache_thumbs(k)')
+        ..execute(
+          "CREATE VIRTUAL TABLE cache_search USING fts5(name, title, description, purpose, tags, content, node_id UNINDEXED, version_id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2')",
+        )
+        ..execute("INSERT INTO cache_search (name) VALUES ('x')")
         ..close();
       openContainer(extension).close();
     });
@@ -130,12 +138,14 @@ void main() {
         final c = openContainer(path);
         final folder = c.createFolder('a');
         c.createFolder('b', parent: folder);
-        expect(c.check(), [for (final name in dropped) AmqhoraProblem(AmqhoraProblemKind.missingIndex, 'index $name')]);
-        expect(c.repair(), isEmpty);
-        expect(c.check(), isEmpty);
+        expect(c.maintenance.check(), [
+          for (final name in dropped) AmqhoraProblem(AmqhoraProblemKind.missingIndex, 'index $name'),
+        ]);
+        expect(c.maintenance.repair(), isEmpty);
+        expect(c.maintenance.check(), isEmpty);
         // the subtree walks work before and after
-        c.softDelete(folder);
-        c.emptyTrash();
+        c.trash.delete(folder);
+        c.trash.empty();
         expect(c.children(NodeId.root), isEmpty);
         c.close();
         final again = sqlite3.open(path);
@@ -281,6 +291,43 @@ void main() {
         ..close();
       expect(() => openContainer(path), throwsAmqhora(AmqhoraErrorCode.unsupportedVersion));
     });
+
+    test('moving under a new name is one change', () {
+      final c = createContainer(p.join(dir.path, 'm.amqhora'));
+      addTearDown(c.close);
+      final a = c.createFolder('A');
+      final f = c.createFile('f.txt');
+      c.move(f, into: a, newName: 'g.txt');
+      var n = c.node(f)!;
+      expect((n.parent, n.name, n.changeCount), (a, 'g.txt', 1));
+      // the same folder and name: nothing changes
+      c.move(f, into: a, newName: 'g.txt');
+      expect(c.node(f)!.changeCount, 1);
+      expect(() => c.move(a, into: a, newName: 'B'), throwsAmqhora(AmqhoraErrorCode.cycle));
+      expect(() => c.move(f, into: NodeId.root, newName: 'a/b'), throwsAmqhora(AmqhoraErrorCode.invalidName));
+      // a rename inside a folder in the trash: parent_id stays out of the update
+      c.trash.delete(a);
+      c.move(f, into: a, newName: 'h.txt');
+      n = c.node(f)!;
+      expect((n.parent, n.name, n.changeCount), (a, 'h.txt', 2));
+      expect(() => c.move(f, into: NodeId.root, newName: 'h.txt'), returnsNormally);
+      expect(() => c.move(f, into: a, newName: 'i.txt'), throwsAmqhora(AmqhoraErrorCode.inTrash));
+    });
+
+    test('a role reads as stored', () {
+      final db = sqlite3.openInMemory();
+      addTearDown(db.close);
+      final c = AmqhoraContainer.create(db);
+      final f = c.createFile('f');
+      expect(c.role(f), isNull);
+      db.execute("UPDATE nodes SET role = 'main-document' WHERE id = ?", [f.bytes]);
+      expect(c.role(f), 'main-document');
+      expect(() => c.role(NodeId.parse('ffffffffffffffffffffffffffffffff')), throwsAmqhora(AmqhoraErrorCode.notFound));
+      db.execute("UPDATE nodes SET role = CAST(x'61ff' AS TEXT) WHERE id = ?", [f.bytes]);
+      expect(() => c.role(f), throwsAmqhora(AmqhoraErrorCode.corrupt));
+      // the node itself still reads
+      expect(c.node(f)!.name, 'f');
+    });
   });
 
   group('IDs', () {
@@ -344,7 +391,7 @@ void main() {
       expect(() => c.children(unknown), throwsAmqhora(AmqhoraErrorCode.notFound));
       expect(() => c.pathOf(unknown), throwsAmqhora(AmqhoraErrorCode.notFound));
       final a = c.createFile('a');
-      c.softDelete(a);
+      c.trash.delete(a);
       expect(c.children(NodeId.root), isEmpty);
       expect(c.children(NodeId.root, includeDeleted: true).map((n) => n.id), [a]);
     });
@@ -363,9 +410,9 @@ void main() {
     test('nodes in the trash are not found by path', () {
       final docs = c.createFolder('Docs');
       c.createFile('readme.md', parent: docs);
-      c.softDelete(docs);
+      c.trash.delete(docs);
       expect(c.nodeAt('Docs/readme.md'), isNull);
-      expect(c.isInTrash(c.children(docs).single.id), isTrue);
+      expect(c.trash.contains(c.children(docs).single.id), isTrue);
     });
 
     test('timestamps are Unix milliseconds from the clock', () {
@@ -408,27 +455,27 @@ void main() {
     });
 
     test('properties can be set, replaced and removed', () {
-      expect(c.properties, isEmpty);
-      c.setProperty('title', 'Quarterly report');
-      c.setProperty('author', 'Jane');
-      c.setProperty('title', 'Annual report');
-      expect(c.properties, {'author': 'Jane', 'title': 'Annual report'});
-      expect(c.properties.keys, ['author', 'title'], reason: 'sorted by key');
-      expect(c.property('title'), 'Annual report');
-      expect(c.property('missing'), isNull);
-      c.removeProperty('author');
-      c.removeProperty('missing');
-      expect(c.properties, {'title': 'Annual report'});
+      expect(c.properties.all, isEmpty);
+      c.properties.set('title', 'Quarterly report');
+      c.properties.set('author', 'Jane');
+      c.properties.set('title', 'Annual report');
+      expect(c.properties.all, {'author': 'Jane', 'title': 'Annual report'});
+      expect(c.properties.all.keys, ['author', 'title'], reason: 'sorted by key');
+      expect(c.properties.get('title'), 'Annual report');
+      expect(c.properties.get('missing'), isNull);
+      c.properties.remove('author');
+      c.properties.remove('missing');
+      expect(c.properties.all, {'title': 'Annual report'});
     });
 
     test('invalid properties are refused', () {
       Matcher invalid() => throwsAmqhora(AmqhoraErrorCode.invalidProperty);
-      expect(() => c.setProperty('', 'x'), invalid());
-      expect(() => c.setProperty('ä' * 128, 'x'), invalid());
-      expect(() => c.setProperty('k', 'x' * 65537), invalid());
-      expect(() => c.setProperty('k', '\uD800'), invalid());
-      c.setProperty('ä' * 127, 'x' * 65536);
-      expect(c.properties, hasLength(1));
+      expect(() => c.properties.set('', 'x'), invalid());
+      expect(() => c.properties.set('ä' * 128, 'x'), invalid());
+      expect(() => c.properties.set('k', 'x' * 65537), invalid());
+      expect(() => c.properties.set('k', '\uD800'), invalid());
+      c.properties.set('ä' * 127, 'x' * 65536);
+      expect(c.properties.all, hasLength(1));
     });
   });
 
@@ -448,7 +495,7 @@ void main() {
       final v = c.write(file, bytes, mediaType: 'application/octet-stream');
       expect(c.read(file), bytes);
       expect(c.info.chunkSize, 1000);
-      expect(c.dump()['blobs'], [
+      expect(c.maintenance.dump()['blobs'], [
         {
           'hash': c.version(v)!.hash,
           'size': 2500,
@@ -475,17 +522,17 @@ void main() {
       final v1 = c.write(file, _bytes('one'), mediaType: 'text/plain');
       final v2 = c.write(file, _bytes('two'), mediaType: 'text/plain');
       expect(
-        () => c.softDeleteVersion(file, v2),
+        () => c.trash.deleteVersion(file, v2),
         throwsA(isA<AmqhoraException>().having((e) => e.code, 'code', AmqhoraErrorCode.isHead)),
       );
-      c.softDeleteVersion(file, v1);
+      c.trash.deleteVersion(file, v1);
       expect(c.version(v1)!.isDeleted, isTrue);
       expect(c.read(file, version: v1), _bytes('one'), reason: 'a version in the trash can be read');
-      c.emptyTrash();
+      c.trash.empty();
       expect(c.version(v1), isNull);
       expect(c.version(v2)!.parent, isNull, reason: 'the child moves up');
-      c.gcBlobs();
-      expect(c.dump()['blobs'], hasLength(1));
+      c.maintenance.collectGarbage();
+      expect(c.maintenance.dump()['blobs'], hasLength(1));
     });
 
     test('versions, heads and reading old versions', () {
@@ -556,24 +603,24 @@ void main() {
     test('sign a version and the container, then change it', () {
       final file = c.createFile('a.txt');
       final v = c.write(file, Uint8List.fromList(utf8.encode('hello')), mediaType: 'text/plain');
-      final sig = c.signVersion(file, v, key, signer: 'Jane');
-      final whole = c.signContainer(key);
-      expect(c.verify(sig), SignatureStatus.valid);
-      expect(c.verify(whole), SignatureStatus.valid);
-      final all = c.signatures();
+      final sig = c.signatures.signVersion(file, v, key, signer: 'Jane');
+      final whole = c.signatures.signContainer(key);
+      expect(c.signatures.verify(sig), SignatureStatus.valid);
+      expect(c.signatures.verify(whole), SignatureStatus.valid);
+      final all = c.signatures.all();
       expect([for (final g in all) (g.signer, g.version)], [('Jane', v), (null, null)]);
       expect(all.first.publicKey, key.publicKey);
-      expect(c.versionSignatures(v).single.id, sig);
+      expect(c.signatures.ofVersion(v).single.id, sig);
       c.write(file, Uint8List.fromList(utf8.encode('changed')), mediaType: 'text/plain');
-      expect(c.verify(whole), SignatureStatus.changed);
-      expect(c.verify(sig), SignatureStatus.valid);
+      expect(c.signatures.verify(whole), SignatureStatus.changed);
+      expect(c.signatures.verify(sig), SignatureStatus.valid);
     });
 
     test('a forged signature or payload is invalid', () {
       final file = c.createFile('a.txt');
       final v = c.write(file, Uint8List.fromList(utf8.encode('hello')), mediaType: 'text/plain');
-      final sig = c.signVersion(file, v, key);
-      final whole = c.signContainer(key);
+      final sig = c.signatures.signVersion(file, v, key);
+      final whole = c.signatures.signContainer(key);
       c.close();
       final db = sqlite3.open(path);
       db.execute("UPDATE signatures SET signature = zeroblob(64) WHERE scope = 'container'");
@@ -583,8 +630,8 @@ void main() {
       );
       db.close();
       c = openContainer(path);
-      expect(c.verify(whole), SignatureStatus.invalid);
-      expect(c.verify(sig), SignatureStatus.invalid);
+      expect(c.signatures.verify(whole), SignatureStatus.invalid);
+      expect(c.signatures.verify(sig), SignatureStatus.invalid);
     });
 
     test('a seed has 32 bytes', () {
@@ -604,40 +651,40 @@ void main() {
 
     test('the preview for a size is the smallest one large enough', () {
       final file = c.createFile('a.txt');
-      expect(c.preview(file), isNull);
+      expect(c.previews.get(file), isNull);
       for (final px in [256, 32, 1024]) {
-        c.setPreview(file, png('$px'), maxPx: px);
+        c.previews.set(file, png('$px'), maxPx: px);
       }
       for (final (minPx, want) in [(1, 32), (32, 32), (33, 256), (256, 256), (1000, 1024), (4096, 1024)]) {
-        expect(c.preview(file, minPx: minPx)!.maxPx, want, reason: 'at $minPx px');
+        expect(c.previews.get(file, minPx: minPx)!.maxPx, want, reason: 'at $minPx px');
       }
-      expect(c.previews(file).map((p) => p.maxPx), [32, 256, 1024]);
-      expect(c.preview(file)!.mediaType, 'image/png');
+      expect(c.previews.all(file).map((p) => p.maxPx), [32, 256, 1024]);
+      expect(c.previews.get(file)!.mediaType, 'image/png');
       expect(
-        () => c.previews(NodeId.parse('0000000000000000000000000000abcd')),
+        () => c.previews.all(NodeId.parse('0000000000000000000000000000abcd')),
         throwsA(isA<AmqhoraException>().having((e) => e.code, 'code', AmqhoraErrorCode.notFound)),
       );
     });
 
     test('the container preview is the root\'s', () {
-      c.setContainerPreview(png('cover'), maxPx: 128);
-      expect(c.containerPreview(minPx: 512)!.image, png('cover'));
-      expect(c.containerPreview()!.node, NodeId.root);
+      c.previews.setContainer(png('cover'), maxPx: 128);
+      expect(c.previews.container(minPx: 512)!.image, png('cover'));
+      expect(c.previews.container()!.node, NodeId.root);
       expect(
-        () => c.setContainerPreview(Uint8List.fromList(utf8.encode('GIF89a')), maxPx: 128),
+        () => c.previews.setContainer(Uint8List.fromList(utf8.encode('GIF89a')), maxPx: 128),
         throwsA(isA<AmqhoraException>().having((e) => e.code, 'code', AmqhoraErrorCode.invalidPreview)),
       );
     });
 
     test('sealed previews need the key', () {
-      c.setContainerPreview(png('cover'), maxPx: 128);
+      c.previews.setContainer(png('cover'), maxPx: 128);
       c.close();
       final db = sqlite3.open(path);
       db.execute("UPDATE previews SET encryption = 'xchacha20poly1305'");
       db.close();
       c = openContainer(path);
       expect(
-        () => c.containerPreview(),
+        () => c.previews.container(),
         throwsA(isA<AmqhoraException>().having((e) => e.code, 'code', AmqhoraErrorCode.locked)),
       );
     });
@@ -656,13 +703,13 @@ void main() {
       final c = createContainer(p.join(dir.path, 'x.amqhora'));
       addTearDown(c.close);
       final file = c.createFile('a.txt');
-      final before = c.dump();
+      final before = c.maintenance.dump();
       expect(() => c.write(file, _bytes('x'), mediaType: 'bad'), throwsAmqhora(AmqhoraErrorCode.invalidMediaType));
-      expect(c.dump(), before);
+      expect(c.maintenance.dump(), before);
       c.setWritable(file, writable: false);
-      final readOnly = c.dump();
+      final readOnly = c.maintenance.dump();
       expect(() => c.write(file, _bytes('x'), mediaType: 'text/plain'), throwsAmqhora(AmqhoraErrorCode.notWritable));
-      expect(c.dump(), readOnly);
+      expect(c.maintenance.dump(), readOnly);
       expect((before['blobs'] as List), isEmpty);
     });
 
@@ -675,9 +722,9 @@ void main() {
       sqlite3.open(path)
         ..execute("CREATE TRIGGER fail BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT, 'boom'); END")
         ..close();
-      final before = c.dump();
+      final before = c.maintenance.dump();
       expect(() => c.write(file, _bytes('x'), mediaType: 'text/plain'), throwsA(isA<SqliteException>()));
-      expect(c.dump(), before);
+      expect(c.maintenance.dump(), before);
       c.createFolder('still works');
     });
 
@@ -696,20 +743,20 @@ void main() {
       final db = sqlite3.openInMemory();
       addTearDown(db.close);
       final c = AmqhoraContainer.create(db);
-      final before = c.dump();
+      final before = c.maintenance.dump();
       // the write checks fail after the node is inserted
       expect(
         () => c.createFileWithContent('a.txt', _bytes('x'), mediaType: 'bad'),
         throwsAmqhora(AmqhoraErrorCode.invalidMediaType),
       );
-      expect(c.dump(), before);
+      expect(c.maintenance.dump(), before);
       // a failure injected after the node and the blob are stored
       db.execute("CREATE TEMP TRIGGER fail BEFORE INSERT ON main.versions BEGIN SELECT RAISE(ABORT, 'boom'); END");
       expect(
         () => c.createFileWithContent('a.txt', _bytes('x'), mediaType: 'text/plain'),
         throwsA(isA<SqliteException>()),
       );
-      expect(c.dump(), before);
+      expect(c.maintenance.dump(), before);
       db.execute('DROP TRIGGER temp.fail');
       final file = c.createFileWithContent('a.txt', _bytes('x'), mediaType: 'text/plain');
       expect(c.read(file), _bytes('x'));
@@ -721,12 +768,12 @@ void main() {
       final c = AmqhoraContainer.create(db);
       final file = c.createFile('a.txt');
       db.execute("CREATE TRIGGER fail BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT, 'boom'); END");
-      final before = c.dump();
+      final before = c.maintenance.dump();
       db.execute('BEGIN');
       c.createFolder('kept');
       expect(() => c.write(file, _bytes('x'), mediaType: 'text/plain'), throwsA(isA<SqliteException>()));
       db.execute('COMMIT');
-      final after = c.dump();
+      final after = c.maintenance.dump();
       expect(after['blobs'], before['blobs']);
       expect(c.nodeAt('kept'), isNotNull);
     });
@@ -869,12 +916,12 @@ void _encryptionTests(Directory Function() dir) {
       final path = p.join(dir().path, 'sealed.amqhora');
       final c = createContainer(path, sodium: sodium); // the real Argon2id cost, once
       expect(() => c.createFolder('Secret', sealedName: true), throwsAmqhora(AmqhoraErrorCode.notEncrypted));
-      c.addPassword('correct horse', label: 'main');
+      c.encryption.addPassword('correct horse', label: 'main');
       final appKey = Uint8List.fromList(List.filled(32, 7));
-      c.addKey(appKey, label: 'keychain');
+      c.encryption.addKey(appKey, label: 'keychain');
       final folder = c.createFolder('secret-folder', sealedName: true);
       final file = c.createFile('plan.txt', parent: folder, sealedName: true);
-      c.setPreview(file, png('thumb'), maxPx: 64);
+      c.previews.set(file, png('thumb'), maxPx: 64);
       final v = c.write(
         file,
         bytes('TOP SECRET CONTENT'),
@@ -902,25 +949,25 @@ void _encryptionTests(Directory Function() dir) {
 
       final r = openContainer(path, sodium: sodium);
       addTearDown(r.close);
-      expect(r.isUnlocked, isFalse);
+      expect(r.encryption.isUnlocked, isFalse);
       final n = r.node(file)!;
       expect((n.name, n.isNameSealed), ('', true));
       expect(() => r.read(file), throwsAmqhora(AmqhoraErrorCode.locked));
       expect(() => r.pathOf(file), throwsAmqhora(AmqhoraErrorCode.locked));
       expect(() => r.nodeAt('secret-folder'), throwsAmqhora(AmqhoraErrorCode.locked));
-      expect(() => r.previews(file), throwsAmqhora(AmqhoraErrorCode.locked));
+      expect(() => r.previews.all(file), throwsAmqhora(AmqhoraErrorCode.locked));
       expect(r.version(v)!.comment, isNull);
-      expect(() => r.unlock('wrong'), throwsAmqhora(AmqhoraErrorCode.wrongKey));
-      r.unlockWithKey(appKey);
-      r.lock();
-      r.unlock('correct horse');
+      expect(() => r.encryption.unlock('wrong'), throwsAmqhora(AmqhoraErrorCode.wrongKey));
+      r.encryption.unlockWithKey(appKey);
+      r.encryption.lock();
+      r.encryption.unlock('correct horse');
       expect(utf8.decode(r.read(file)!), 'TOP SECRET CONTENT');
       final version = r.version(v)!;
       expect((version.isSealed, version.comment, version.createdBy), (true, 'hush comment', 'Agent Smith'));
-      final preview = r.previews(file).single;
+      final preview = r.previews.all(file).single;
       expect(preview.isSealed, isTrue);
       expect(preview.image, png('thumb'));
-      final keys = r.keys();
+      final keys = r.encryption.keys();
       expect(keys.map((k) => k.kdf), ['argon2id', 'raw']);
       expect(keys.first.keyId, keys.last.keyId);
     });
@@ -928,7 +975,7 @@ void _encryptionTests(Directory Function() dir) {
     test('sealed values are bound to their place', () {
       final path = p.join(dir().path, 'bound.amqhora');
       final c = createContainer(path, sodium: sodium, argon2MemoryKiB: 8, argon2Passes: 1);
-      c.addPassword('pw');
+      c.encryption.addPassword('pw');
       final a = c.createFile('a', sealedName: true);
       final b = c.createFile('b', sealedName: true);
       c.write(a, bytes('content'), mediaType: 'text/plain', sealed: true);
@@ -936,7 +983,7 @@ void _encryptionTests(Directory Function() dir) {
       AmqhoraContainer open() {
         final c = openContainer(path, sodium: sodium);
         addTearDown(c.close);
-        c.unlock('pw');
+        c.encryption.unlock('pw');
         return c;
       }
 
@@ -955,22 +1002,22 @@ void _encryptionTests(Directory Function() dir) {
     test('untrusted Argon2id parameters are refused', () {
       final path = p.join(dir().path, 'params.amqhora');
       final c = createContainer(path, sodium: sodium, argon2MemoryKiB: 8, argon2Passes: 1);
-      c.addPassword('pw');
+      c.encryption.addPassword('pw');
       c.close();
       sqlite3.open(path)
         ..execute("UPDATE encryption_keys SET kdf_params = json_set(kdf_params, '\$.memory_kib', 4194304)")
         ..close();
       final r = openContainer(path, sodium: sodium);
       addTearDown(r.close);
-      expect(() => r.unlock('pw'), throwsAmqhora(AmqhoraErrorCode.corrupt));
+      expect(() => r.encryption.unlock('pw'), throwsAmqhora(AmqhoraErrorCode.corrupt));
     });
 
     test('a failed add leaves the container locked and keyless', () {
       final c = createContainer(p.join(dir().path, 'x.amqhora'), sodium: sodium, argon2MemoryKiB: 8, argon2Passes: 1);
       addTearDown(c.close);
-      expect(() => c.addPassword('pw', label: 'x' * 1025), throwsAmqhora(AmqhoraErrorCode.invalidText));
-      expect(c.isUnlocked, isFalse);
-      expect(c.keys(), isEmpty);
+      expect(() => c.encryption.addPassword('pw', label: 'x' * 1025), throwsAmqhora(AmqhoraErrorCode.invalidText));
+      expect(c.encryption.isUnlocked, isFalse);
+      expect(c.encryption.keys(), isEmpty);
     });
   });
 }
@@ -997,7 +1044,7 @@ void _maintenanceTests(Directory Function() dir) {
     test('a healthy container has no problems', () {
       final f = c.createFile('a.txt');
       c.write(f, Uint8List.fromList(utf8.encode('hello world')), mediaType: 'text/plain');
-      expect(c.check(), isEmpty);
+      expect(c.maintenance.check(), isEmpty);
     });
 
     test('orphaned content and rows of missing owners are found and repaired', () {
@@ -1005,19 +1052,19 @@ void _maintenanceTests(Directory Function() dir) {
         "INSERT INTO blobs (hash, size) VALUES (x'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 0)",
       );
       raw("INSERT INTO node_properties (node_id, key, value) VALUES (x'0102030405060708090a0b0c0d0e0f10', 'k', 1)");
-      expect(kinds(c.check()), ['foreign_key', 'orphaned_blob']);
-      expect(c.repair(), isEmpty);
-      expect(c.check(), isEmpty);
+      expect(kinds(c.maintenance.check()), ['foreign_key', 'orphaned_blob']);
+      expect(c.maintenance.repair(), isEmpty);
+      expect(c.maintenance.check(), isEmpty);
     });
 
     test('damaged content is found and stays', () {
       final f = c.createFile('a.txt');
       c.write(f, Uint8List.fromList(utf8.encode('hello world')), mediaType: 'text/plain');
       raw("UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0");
-      expect(kinds(c.check()), ['damaged_content']);
-      expect(c.check(content: false), isEmpty);
+      expect(kinds(c.maintenance.check()), ['damaged_content']);
+      expect(c.maintenance.check(content: false), isEmpty);
       raw('DELETE FROM blob_chunks WHERE seq = 1');
-      expect(c.repair().single.detail, contains('chunk 1 is missing'));
+      expect(c.maintenance.repair().single.detail, contains('chunk 1 is missing'));
     });
 
     test('a node outside the tree is found', () {
@@ -1029,33 +1076,33 @@ void _maintenanceTests(Directory Function() dir) {
         ..execute('UPDATE nodes SET parent_id = id WHERE id = ?', [a.bytes])
         ..execute(trigger as String)
         ..close();
-      expect(kinds(c.check()), ['unreachable_node']);
+      expect(kinds(c.maintenance.check()), ['unreachable_node']);
     });
 
     test('compact gives space back', () {
       final f = c.createFile('big.bin');
       c.write(f, Uint8List(200000), mediaType: 'application/octet-stream');
-      c.purge(f);
-      c.gcBlobs();
-      expect(c.compact(), greaterThan(100000));
-      expect(c.compact(), 0);
-      expect(c.check(), isEmpty);
+      c.trash.purge(f);
+      c.maintenance.collectGarbage();
+      expect(c.maintenance.compact(), greaterThan(100000));
+      expect(c.maintenance.compact(), 0);
+      expect(c.maintenance.check(), isEmpty);
     });
 
     test('sealed content is checked while unlocked', () {
       c.close();
       c = createContainer(p.join(dir().path, 's.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1);
       path = p.join(dir().path, 's.amqhora');
-      c.addPassword('pw');
+      c.encryption.addPassword('pw');
       final f = c.createFile('a');
       c.write(f, Uint8List.fromList(utf8.encode('secret!!')), mediaType: 'text/plain', sealed: true);
-      expect(c.check(), isEmpty);
+      expect(c.maintenance.check(), isEmpty);
       raw(
         "UPDATE blob_chunks SET data = CAST(substr(data, 1, length(data) - 1) || CASE WHEN substr(data, -1) = x'00' THEN x'01' ELSE x'00' END AS BLOB) WHERE seq = 0",
       );
-      expect(c.check().single.detail, contains('chunk 0 does not open'));
-      c.lock();
-      expect(c.check(), isEmpty);
+      expect(c.maintenance.check().single.detail, contains('chunk 0 does not open'));
+      c.encryption.lock();
+      expect(c.maintenance.check(), isEmpty);
     });
   });
 }
@@ -1094,7 +1141,7 @@ void _streamingTests(Directory Function() dir) {
       );
       expect(c.version(vb)!.hash, c.version(va)!.hash);
       expect(c.read(b), text);
-      expect((c.dump()['blobs'] as List).length, 1);
+      expect((c.maintenance.dump()['blobs'] as List).length, 1);
       final empty = await c.writeStream(c.createFile('e'), const Stream.empty(), mediaType: 'text/plain');
       expect(c.version(empty)!.size, 0);
     });
@@ -1129,19 +1176,115 @@ void _streamingTests(Directory Function() dir) {
     });
 
     test('sealed content streams both ways', () async {
-      c.addPassword('pw');
+      c.encryption.addPassword('pw');
       final f = c.createFile('a');
       await c.writeStream(f, Stream.value(text), mediaType: 'text/plain', sealed: true);
       expect(await all(c.openRead(f, start: 2, end: 6)), text.sublist(2, 6));
       expect(await all(c.openRead(f)), text);
-      c.lock();
+      c.encryption.lock();
       await expectLater(all(c.openRead(f)), throwsAmqhora(AmqhoraErrorCode.locked));
       await expectLater(
         c.writeStream(f, Stream.value(text), mediaType: 'text/plain', sealed: true),
         throwsAmqhora(AmqhoraErrorCode.locked),
       );
     });
+
+    test('creating a file from a stream stores what createFileWithContent stores', () async {
+      final a = c.createFileWithContent('a', text, mediaType: 'text/plain');
+      final b = await c.createFileFrom(
+        'b',
+        Stream.fromIterable([text.sublist(0, 1), text.sublist(1, 10), <int>[], text.sublist(10)]),
+        mediaType: 'text/plain',
+        comment: 'c',
+      );
+      final vb = c.version(c.node(b)!.head!)!;
+      expect(vb.label, '1');
+      expect(vb.comment, 'c');
+      expect(vb.hash, c.version(c.node(a)!.head!)!.hash);
+      expect(c.read(b), text);
+      expect((c.maintenance.dump()['blobs'] as List).length, 1);
+      // the checks of createFileWithContent run before the first byte is read
+      var listened = false;
+      final unread = StreamController<List<int>>(onListen: () => listened = true);
+      for (final (call, code) in [
+        (() => c.createFileFrom('a', unread.stream, mediaType: 'text/plain'), AmqhoraErrorCode.nameTaken),
+        (() => c.createFileFrom('', unread.stream, mediaType: 'nope'), AmqhoraErrorCode.invalidName),
+        (() => c.createFileFrom('c', unread.stream, mediaType: 'nope'), AmqhoraErrorCode.invalidMediaType),
+        (
+          () => c.createFileFrom('c', unread.stream, mediaType: 'text/plain', sealed: true),
+          AmqhoraErrorCode.notEncrypted,
+        ),
+      ]) {
+        await expectLater(call(), throwsAmqhora(code));
+      }
+      expect(listened, isFalse);
+      expect(c.children(NodeId.root), hasLength(2));
+    });
+
+    test('a failing stream leaves no file', () async {
+      final source = StreamController<List<int>>();
+      final creating = c.createFileFrom('a', source.stream, mediaType: 'text/plain');
+      source
+        ..add(text)
+        ..addError(const FileSystemException('broken'));
+      await expectLater(creating, throwsA(isA<FileSystemException>()));
+      await source.close();
+      final dump = c.maintenance.dump();
+      expect(dump['nodes'], hasLength(1));
+      expect(dump['blobs'], isEmpty);
+      // the name is still free
+      await c.createFileFrom('a', Stream.value(text), mediaType: 'text/plain');
+    });
+
+    test('creating a file from a stream checks again at the end', () async {
+      final source = StreamController<List<int>>();
+      final creating = c.createFileFrom('a', source.stream, mediaType: 'text/plain');
+      source.add(text);
+      await Future<void>.delayed(Duration.zero);
+      c.createFile('a');
+      final failed = expectLater(creating, throwsAmqhora(AmqhoraErrorCode.nameTaken));
+      await source.close();
+      await failed;
+      expect(c.maintenance.dump()['blobs'], isEmpty);
+    });
+
+    test('creating a file from a stream draws what createFileWithContent draws', () async {
+      Future<int> drawn({required bool stream}) async {
+        final random = _CountingRandom();
+        final s = createContainer(
+          p.join(dir().path, 'r${stream ? 1 : 0}.amqhora'),
+          chunkSize: 4,
+          argon2MemoryKiB: 8,
+          argon2Passes: 1,
+          random: random,
+        );
+        addTearDown(s.close);
+        s.encryption.addPassword('pw');
+        final before = random.drawn;
+        if (stream) {
+          await s.createFileFrom('s', Stream.value(text), mediaType: 'text/plain', sealedName: true, sealed: true);
+        } else {
+          s.createFileWithContent('s', text, mediaType: 'text/plain', sealedName: true, sealed: true);
+        }
+        return random.drawn - before;
+      }
+
+      final direct = await drawn(stream: false);
+      expect(direct, isPositive);
+      expect(await drawn(stream: true), direct);
+    });
   });
+}
+
+final class _CountingRandom implements RandomSource {
+  final _source = SecureRandomSource();
+  var drawn = 0;
+
+  @override
+  Uint8List bytes(int length) {
+    drawn += length;
+    return _source.bytes(length);
+  }
 }
 
 final class _FailingIds implements IdSource {
@@ -1180,9 +1323,9 @@ void _copyAndSealingTests(Directory Function() dir) {
       final folder = c.createFolder('Plain folder');
       final f = c.createFile('plain-name.txt', parent: folder);
       c.write(f, bytes('PLAIN CONTENT'), mediaType: 'text/plain', comment: 'plain comment');
-      expect(() => c.seal(folder), throwsAmqhora(AmqhoraErrorCode.notEncrypted));
-      c.addPassword('pw');
-      c.seal(folder);
+      expect(() => c.encryption.seal(folder), throwsAmqhora(AmqhoraErrorCode.notEncrypted));
+      c.encryption.addPassword('pw');
+      c.encryption.seal(folder);
       expect(c.node(f)!.isNameSealed, isTrue);
       expect(utf8.decode(c.read(f)!), 'PLAIN CONTENT');
       expect(c.versions(f).single.comment, 'plain comment');
@@ -1191,29 +1334,29 @@ void _copyAndSealingTests(Directory Function() dir) {
       for (final secret in ['PLAIN CONTENT', 'Plain folder', 'plain-name', 'plain comment']) {
         expect(fileText().contains(secret), isFalse, reason: '"$secret" is still in the file');
       }
-      c.unlock('pw');
+      c.encryption.unlock('pw');
       expect(c.pathOf(f), 'Plain folder/plain-name.txt');
     });
 
     test('a new data key locks out the old passwords and keys', () {
-      c.addPassword('old');
-      c.addKey(Uint8List(32));
+      c.encryption.addPassword('old');
+      c.encryption.addKey(Uint8List(32));
       final f = c.createFile('s', sealedName: true);
       c.write(f, bytes('secret'), mediaType: 'text/plain', sealed: true);
-      c.rekeyWithPassword('new', label: 'fresh');
-      expect(c.keys().single.label, 'fresh');
+      c.encryption.rekeyWithPassword('new', label: 'fresh');
+      expect(c.encryption.keys().single.label, 'fresh');
       expect(utf8.decode(c.read(f)!), 'secret');
-      c.lock();
-      expect(() => c.unlock('old'), throwsAmqhora(AmqhoraErrorCode.wrongKey));
-      expect(() => c.unlockWithKey(Uint8List(32)), throwsAmqhora(AmqhoraErrorCode.wrongKey));
-      c.unlock('new');
+      c.encryption.lock();
+      expect(() => c.encryption.unlock('old'), throwsAmqhora(AmqhoraErrorCode.wrongKey));
+      expect(() => c.encryption.unlockWithKey(Uint8List(32)), throwsAmqhora(AmqhoraErrorCode.wrongKey));
+      c.encryption.unlock('new');
       expect(c.pathOf(f), 's');
       expect(utf8.decode(c.read(f)!), 'secret');
-      expect(c.check(), isEmpty);
+      expect(c.maintenance.check(), isEmpty);
     });
 
     test('a sealed stream is staged sealed and reads back', () async {
-      c.addPassword('pw');
+      c.encryption.addPassword('pw');
       final f = c.createFile('s');
       final source = StreamController<List<int>>();
       final done = c.writeStream(f, source.stream, mediaType: 'text/plain', sealed: true);
@@ -1243,7 +1386,7 @@ void _exchangeTests(Directory Function() dir) {
       c.createFile('no content');
       final gone = c.createFile('gone');
       c.write(gone, bytes('GONEGONE'), mediaType: 'text/plain');
-      c.softDelete(gone);
+      c.trash.delete(gone);
     }
 
     Map<String, String?> tree(AmqhoraContainer from) {
@@ -1312,13 +1455,13 @@ void _exchangeTests(Directory Function() dir) {
     });
 
     test('sealed names and content need the key to export', () {
-      c.addPassword('pw');
+      c.encryption.addPassword('pw');
       c.importFrom(_writeFolder(at('src'), {'s/x.txt': 'secret'}), format: AmqhoraArchive.folder, sealed: true);
       expect(c.nodeAt('s/x.txt')!.isNameSealed, isTrue);
-      c.lock();
+      c.encryption.lock();
       expect(() => c.exportTo(at('out'), format: AmqhoraArchive.folder), throwsAmqhora(AmqhoraErrorCode.locked));
       expect(FileSystemEntity.typeSync(at('out')), FileSystemEntityType.notFound);
-      c.unlock('pw');
+      c.encryption.unlock('pw');
       c.exportTo(at('out'), format: AmqhoraArchive.folder);
       expect(File(p.join(at('out'), 's', 'x.txt')).readAsStringSync(), 'secret');
     });
@@ -1329,21 +1472,21 @@ void _exchangeTests(Directory Function() dir) {
       c.setKeepCopies(f, copies: null);
       c.write(f, bytes('second'), mediaType: 'x/y');
       c.setDeletable(f, deletable: false);
-      c.purge(c.createFile('purged'));
-      c.exportCleanCopy(at('clean.amqhora'));
-      expect(() => c.exportCleanCopy(at('clean.amqhora')), throwsA(isA<FileSystemException>()));
+      c.trash.purge(c.createFile('purged'));
+      c.maintenance.cleanCopy(at('clean.amqhora'));
+      expect(() => c.maintenance.cleanCopy(at('clean.amqhora')), throwsA(isA<FileSystemException>()));
       final d = openContainer(at('clean.amqhora'));
       try {
         expect(d.info.containerId, isNot(c.info.containerId));
         expect(tree(d), {...tree(c)}..remove('gone'));
         expect(d.versions(f).single.parent, isNull);
         expect(d.node(f)!.isDeletable, isFalse);
-        expect(d.check(), isEmpty);
+        expect(d.maintenance.check(), isEmpty);
         expect(latin1.decode(File(at('clean.amqhora')).readAsBytesSync()).contains('GONE'), isFalse);
       } finally {
         d.close();
       }
-      c.exportCleanCopy(at('history.amqhora'), history: true);
+      c.maintenance.cleanCopy(at('history.amqhora'), history: true);
       final h = openContainer(at('history.amqhora'));
       expect(h.versions(f).length, 2);
       h.close();
@@ -1367,13 +1510,13 @@ void _mergeTests(Directory Function() dir) {
 
     test('copies edited apart come together, and the file still opens', () {
       final a = createContainer(at('a.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1);
-      a.addPassword('pw');
+      a.encryption.addPassword('pw');
       final f = a.createFile('notes.md', sealedName: true);
       a.write(f, bytes('base'), mediaType: 'text/markdown', sealed: true);
       final folder = a.createFolder('Plain');
       a.close();
       File(at('a.amqhora')).copySync(at('b.amqhora'));
-      final x = openContainer(at('a.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1)..unlock('pw');
+      final x = openContainer(at('a.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1)..encryption.unlock('pw');
       final y = openContainer(at('b.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1); // stays locked
       x.write(f, bytes('from A'), mediaType: 'text/markdown', sealed: true);
       x.createFile('a.txt', parent: folder);
@@ -1391,8 +1534,8 @@ void _mergeTests(Directory Function() dir) {
       y.close();
       // the guards the merge set aside are back: the schema check on open passes
       final z = openContainer(at('b.amqhora'));
-      // a merge keeps all content; gcBlobs removes what no version uses
-      expect(z.check().where((p) => p.kind != AmqhoraProblemKind.orphanedBlob), isEmpty);
+      // a merge keeps all content; collectGarbage removes what no version uses
+      expect(z.maintenance.check().where((p) => p.kind != AmqhoraProblemKind.orphanedBlob), isEmpty);
       z.close();
     });
   });

@@ -24,12 +24,12 @@ fn sealed_round_trip() {
     let t = temp_path("x.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap(); // the real Argon2id cost, once
     assert_eq!(code(c.create_folder_with(Id::ROOT, "Secret", sealed_name())), Code::NotEncrypted);
-    c.add_password("correct horse", "main").unwrap();
+    c.encryption().add_password("correct horse", "main").unwrap();
     let app_key = [7u8; 32];
-    c.add_key(&app_key, "keychain").unwrap();
+    c.encryption().add_key(&app_key, "keychain").unwrap();
     let folder = c.create_folder_with(Id::ROOT, "secret-folder", sealed_name()).unwrap();
     let file = c.create_file_with(folder, "plan.txt", sealed_name()).unwrap();
-    c.set_preview(file, &png("thumb"), 64).unwrap();
+    c.previews().set(file, &png("thumb"), 64).unwrap();
     let v = c
         .write(file, b"TOP SECRET CONTENT", "text/plain", sealed().comment("hush comment").author("Agent Smith"))
         .unwrap();
@@ -43,25 +43,25 @@ fn sealed_round_trip() {
     }
 
     let c = open(&t.path).unwrap();
-    assert!(!c.is_unlocked(), "unlocked after opening");
+    assert!(!c.encryption().is_unlocked(), "unlocked after opening");
     let n = c.node(file).unwrap();
     assert!(n.name.is_none() && n.name_sealed, "locked node {n:?}");
     assert_eq!(code(c.read(file)), Code::Locked);
     assert_eq!(code(c.path_of(file)), Code::Locked);
     assert_eq!(code(c.node_at("secret-folder")), Code::Locked);
-    assert_eq!(code(c.previews(file)), Code::Locked);
-    assert_eq!(code(c.unlock("wrong")), Code::WrongKey);
-    c.unlock_with_key(&app_key).unwrap();
-    c.lock();
-    c.unlock("correct horse").unwrap();
+    assert_eq!(code(c.previews().all(file)), Code::Locked);
+    assert_eq!(code(c.encryption().unlock("wrong")), Code::WrongKey);
+    c.encryption().unlock_with_key(&app_key).unwrap();
+    c.encryption().lock();
+    c.encryption().unlock("correct horse").unwrap();
     assert_eq!(c.read(file).unwrap().unwrap(), b"TOP SECRET CONTENT");
     let version = c.version(v).unwrap();
     assert!(version.sealed);
     assert_eq!(version.comment.as_deref(), Some("hush comment"));
     assert_eq!(version.created_by.as_deref(), Some("Agent Smith"));
-    let previews = c.previews(file).unwrap();
+    let previews = c.previews().all(file).unwrap();
     assert!(previews.len() == 1 && previews[0].sealed && previews[0].image == png("thumb"), "{previews:?}");
-    let keys = c.keys().unwrap();
+    let keys = c.encryption().keys().unwrap();
     assert_eq!(keys.len(), 2);
     assert_eq!((keys[0].kdf.as_str(), keys[1].kdf.as_str()), ("argon2id", "raw"));
     assert_eq!(keys[0].key_id, keys[1].key_id);
@@ -71,27 +71,27 @@ fn sealed_round_trip() {
 #[test]
 fn keys_and_their_checks() {
     let c = Container::create_in_memory(cheap(4)).unwrap();
-    assert_eq!(code(c.unlock("pw")), Code::NotEncrypted);
-    assert_eq!(code(c.add_password("", "")), Code::InvalidKey);
-    assert_eq!(code(c.add_password(&"x".repeat(1025), "")), Code::InvalidKey);
-    assert_eq!(code(c.add_key(&[0; 31], "")), Code::InvalidKey);
-    assert_eq!(code(c.add_password("pw", &"x".repeat(1025))), Code::InvalidText);
-    let first = c.add_password(&"x".repeat(1024), &"x".repeat(1024)).unwrap();
-    assert!(c.is_unlocked());
-    assert_eq!(code(c.remove_key(first)), Code::LastKey);
-    assert_eq!(code(c.remove_key(Id::ROOT)), Code::NotFound);
-    c.lock();
-    assert_eq!(code(c.add_key(&[1; 32], "")), Code::Locked);
-    assert_eq!(code(c.remove_key(first)), Code::Locked);
-    assert_eq!(code(c.unlock("")), Code::WrongKey);
-    assert_eq!(code(c.unlock_with_key(&[1; 32])), Code::WrongKey);
-    c.unlock(&"x".repeat(1024)).unwrap();
-    let second = c.add_key(&[1; 32], "").unwrap();
-    assert_eq!(c.keys().unwrap().iter().find(|k| k.id == second).unwrap().label, None);
-    c.remove_key(first).unwrap();
-    c.lock();
-    assert_eq!(code(c.unlock(&"x".repeat(1024))), Code::WrongKey);
-    c.unlock_with_key(&[1; 32]).unwrap();
+    assert_eq!(code(c.encryption().unlock("pw")), Code::NotEncrypted);
+    assert_eq!(code(c.encryption().add_password("", "")), Code::InvalidKey);
+    assert_eq!(code(c.encryption().add_password(&"x".repeat(1025), "")), Code::InvalidKey);
+    assert_eq!(code(c.encryption().add_key(&[0; 31], "")), Code::InvalidKey);
+    assert_eq!(code(c.encryption().add_password("pw", &"x".repeat(1025))), Code::InvalidText);
+    let first = c.encryption().add_password(&"x".repeat(1024), &"x".repeat(1024)).unwrap();
+    assert!(c.encryption().is_unlocked());
+    assert_eq!(code(c.encryption().remove_key(first)), Code::LastKey);
+    assert_eq!(code(c.encryption().remove_key(Id::ROOT)), Code::NotFound);
+    c.encryption().lock();
+    assert_eq!(code(c.encryption().add_key(&[1; 32], "")), Code::Locked);
+    assert_eq!(code(c.encryption().remove_key(first)), Code::Locked);
+    assert_eq!(code(c.encryption().unlock("")), Code::WrongKey);
+    assert_eq!(code(c.encryption().unlock_with_key(&[1; 32])), Code::WrongKey);
+    c.encryption().unlock(&"x".repeat(1024)).unwrap();
+    let second = c.encryption().add_key(&[1; 32], "").unwrap();
+    assert_eq!(c.encryption().keys().unwrap().iter().find(|k| k.id == second).unwrap().label, None);
+    c.encryption().remove_key(first).unwrap();
+    c.encryption().lock();
+    assert_eq!(code(c.encryption().unlock(&"x".repeat(1024))), Code::WrongKey);
+    c.encryption().unlock_with_key(&[1; 32]).unwrap();
 }
 
 // Sealed values are bound to their place: moved or changed, they do not open.
@@ -99,14 +99,14 @@ fn keys_and_their_checks() {
 fn sealed_values_are_bound() {
     let t = temp_path("x.amqhora");
     let c = Container::create(&t.path, cheap(4 << 20)).unwrap();
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     let a = c.create_file_with(Id::ROOT, "a", sealed_name()).unwrap();
     let b = c.create_file_with(Id::ROOT, "b", sealed_name()).unwrap();
     c.write(a, b"content", "text/plain", sealed()).unwrap();
     c.close().unwrap();
     let unlocked = || {
         let c = open_cheap(&t.path);
-        c.unlock("pw").unwrap();
+        c.encryption().unlock("pw").unwrap();
         c
     };
     // always a different last byte: with a random key and nonce it is 0x00 about once in 256 runs
@@ -131,10 +131,10 @@ fn sealed_values_are_bound() {
 fn untrusted_key_parameters() {
     let t = temp_path("x.amqhora");
     let c = Container::create(&t.path, cheap(4 << 20)).unwrap();
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     c.close().unwrap();
     raw_sql(&t.path, "UPDATE encryption_keys SET kdf_params = json_set(kdf_params, '$.memory_kib', 4194304)");
-    assert_eq!(code(open(&t.path).unwrap().unlock("pw")), Code::Corrupt, "4 GiB of memory");
+    assert_eq!(code(open(&t.path).unwrap().encryption().unlock("pw")), Code::Corrupt, "4 GiB of memory");
 }
 
 // kdf_params is read strictly: the keys exactly as written (salt, memory_kib,
@@ -173,11 +173,11 @@ fn strict_key_parameters() {
     ] {
         let t = temp_path("x.amqhora");
         let c = Container::create(&t.path, cheap(4 << 20)).unwrap();
-        c.add_password("pw", "").unwrap();
+        c.encryption().add_password("pw", "").unwrap();
         c.close().unwrap();
         raw_sql(&t.path, &format!("UPDATE encryption_keys SET kdf_params = '{params}'"));
         // readable parameters with another salt: the password unlocks nothing
-        assert_eq!(code(open(&t.path).unwrap().unlock("pw")).as_str(), want, "{name}: {params}");
+        assert_eq!(code(open(&t.path).unwrap().encryption().unlock("pw")).as_str(), want, "{name}: {params}");
     }
 }
 
@@ -188,10 +188,10 @@ fn sealing_removes_plain_text_from_the_file() {
     let folder = c.create_folder(Id::ROOT, "Plain folder").unwrap();
     let f = c.create_file(folder, "plain-name.txt").unwrap();
     c.write(f, b"PLAIN CONTENT", "text/plain", VersionOptions::new().comment("plain comment")).unwrap();
-    assert_eq!(code(c.seal(folder)), Code::NotEncrypted);
-    c.add_password("pw", "").unwrap();
+    assert_eq!(code(c.encryption().seal(folder)), Code::NotEncrypted);
+    c.encryption().add_password("pw", "").unwrap();
     let before = c.node(f).unwrap().change_count;
-    c.seal(folder).unwrap();
+    c.encryption().seal(folder).unwrap();
     let n = c.node(f).unwrap();
     assert!(n.name_sealed, "the name is not sealed");
     assert_eq!(n.change_count, before + 1, "sealing counts one change");
@@ -200,57 +200,57 @@ fn sealing_removes_plain_text_from_the_file() {
     let v = c.versions(f).unwrap();
     assert!(v.len() == 1 && v[0].comment.as_deref() == Some("plain comment") && v[0].sealed, "{v:?}");
     // sealing again changes nothing
-    let dump = c.dump().unwrap();
-    c.seal(folder).unwrap();
-    assert_eq!(c.dump().unwrap(), dump);
+    let dump = c.maintenance().dump().unwrap();
+    c.encryption().seal(folder).unwrap();
+    assert_eq!(c.maintenance().dump().unwrap(), dump);
     c.close().unwrap();
     let raw = std::fs::read(&t.path).unwrap();
     for secret in ["PLAIN CONTENT", "Plain folder", "plain-name", "plain comment"] {
         assert!(!contains(&raw, secret.as_bytes()), "the file still contains {secret:?}");
     }
     let c = open_cheap(&t.path);
-    c.unlock("pw").unwrap();
+    c.encryption().unlock("pw").unwrap();
     assert_eq!(c.path_of(f).unwrap(), "Plain folder/plain-name.txt");
 }
 
 #[test]
 fn a_signed_plain_version_blocks_sealing() {
     let c = Container::create_in_memory(cheap(4)).unwrap();
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     let f = c.create_file(Id::ROOT, "f").unwrap();
     let v = c.write(f, b"plain", "text/plain", VersionOptions::new()).unwrap();
-    c.sign_version(f, v, &SigningKey::from_bytes(&[1; 32]), "").unwrap();
-    assert_eq!(code(c.seal(Id::ROOT)), Code::Signed);
+    c.signatures().sign_version(f, v, &SigningKey::from_bytes(&[1; 32]), "").unwrap();
+    assert_eq!(code(c.encryption().seal(Id::ROOT)), Code::Signed);
     // a signed sealed version blocks a new data key
     let g = c.create_file(Id::ROOT, "g").unwrap();
     let w = c.write(g, b"sealed", "text/plain", sealed()).unwrap();
-    c.rekey_with_password("pw2", "").unwrap();
-    c.sign_version(g, w, &SigningKey::from_bytes(&[1; 32]), "").unwrap();
-    assert_eq!(code(c.rekey_with_password("pw3", "")), Code::Signed);
+    c.encryption().rekey_with_password("pw2", "").unwrap();
+    c.signatures().sign_version(g, w, &SigningKey::from_bytes(&[1; 32]), "").unwrap();
+    assert_eq!(code(c.encryption().rekey_with_password("pw3", "")), Code::Signed);
 }
 
 #[test]
 fn new_data_key_locks_out_old_secrets() {
     let c = Container::create_in_memory(cheap(4)).unwrap();
-    c.add_password("old", "").unwrap();
-    c.add_key(&[0; 32], "").unwrap();
+    c.encryption().add_password("old", "").unwrap();
+    c.encryption().add_key(&[0; 32], "").unwrap();
     let f = c.create_file_with(Id::ROOT, "s", sealed_name()).unwrap();
     c.write(f, b"secret", "text/plain", sealed().comment("c")).unwrap();
-    c.set_preview(f, &png("p"), 32).unwrap();
-    c.rekey_with_password("new", "fresh").unwrap();
-    let keys = c.keys().unwrap();
+    c.previews().set(f, &png("p"), 32).unwrap();
+    c.encryption().rekey_with_password("new", "fresh").unwrap();
+    let keys = c.encryption().keys().unwrap();
     assert!(keys.len() == 1 && keys[0].label.as_deref() == Some("fresh"), "{keys:?}");
     assert_eq!(c.read(f).unwrap().unwrap(), b"secret");
-    c.lock();
-    assert_eq!(code(c.unlock("old")), Code::WrongKey);
-    assert_eq!(code(c.unlock_with_key(&[0; 32])), Code::WrongKey);
-    c.unlock("new").unwrap();
+    c.encryption().lock();
+    assert_eq!(code(c.encryption().unlock("old")), Code::WrongKey);
+    assert_eq!(code(c.encryption().unlock_with_key(&[0; 32])), Code::WrongKey);
+    c.encryption().unlock("new").unwrap();
     assert_eq!(c.path_of(f).unwrap(), "s");
     assert_eq!(c.read(f).unwrap().unwrap(), b"secret");
     assert_eq!(c.versions(f).unwrap()[0].comment.as_deref(), Some("c"));
-    assert_eq!(c.previews(f).unwrap()[0].image, png("p"));
-    assert_eq!(c.dump().unwrap().blobs.len(), 1, "the old sealed content stays");
-    assert_eq!(c.check(CheckOptions::new().content(true)).unwrap(), []);
+    assert_eq!(c.previews().all(f).unwrap()[0].image, png("p"));
+    assert_eq!(c.maintenance().dump().unwrap().blobs.len(), 1, "the old sealed content stays");
+    assert_eq!(c.maintenance().check(CheckOptions::new().content(true)).unwrap(), []);
 }
 
 #[test]
@@ -287,14 +287,14 @@ fn copy_height_ignores_trash() {
         first.get_or_insert(id);
         parent = id;
     }
-    c.soft_delete(first.unwrap()).unwrap();
+    c.trash().delete(first.unwrap()).unwrap();
     c.copy(x, y).unwrap();
 }
 
 #[test]
 fn sealed_stream_round_trip() {
     let c = Container::create_in_memory(cheap(4)).unwrap();
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     let f = c.create_file(Id::ROOT, "s").unwrap();
     c.write_from(f, &b"STAGED SECRET"[..], "text/plain", sealed()).unwrap();
     assert_eq!(c.read(f).unwrap().unwrap(), b"STAGED SECRET");
@@ -306,7 +306,7 @@ fn sealed_stream_round_trip() {
 #[test]
 fn errors_do_not_show_names() {
     let c = Container::create_in_memory(cheap(4)).unwrap();
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     const SECRET: &str = "TOPSECRET";
     let f = c.create_file_with(Id::ROOT, &format!("{SECRET}.txt"), sealed_name()).unwrap();
     let d = c.create_folder_with(Id::ROOT, &format!("{SECRET}-dir"), sealed_name()).unwrap();
@@ -333,9 +333,9 @@ fn errors_do_not_show_names() {
     add("version of other", c.read_version(f, v).map(drop));
     c.set_writable(f, false).unwrap();
     add("write read-only", c.write(f, b"x", "text/plain", sealed()).map(drop));
-    c.soft_delete(h).unwrap();
+    c.trash().delete(h).unwrap();
     c.create_file(Id::ROOT, &format!("{SECRET}-other")).unwrap();
-    add("restore taken", c.restore(h));
+    add("restore taken", c.trash().restore(h));
     for (what, e) in errs {
         assert!(!e.to_string().contains(SECRET), "{what}: the name in the message: {e}");
     }
@@ -351,13 +351,13 @@ fn resealing_damaged_content_is_corrupt() {
         let c = Container::create(&t.path, cheap(4)).unwrap();
         let f = c.create_file(Id::ROOT, "f").unwrap();
         c.write(f, b"good content", "text/plain", VersionOptions::new()).unwrap();
-        c.add_password("pw", "").unwrap();
+        c.encryption().add_password("pw", "").unwrap();
         c.close().unwrap();
         raw_sql(&t.path, "UPDATE blob_chunks SET data = CAST('EVL!' AS BLOB) WHERE seq = 1");
         let c = open_cheap(&t.path);
-        c.unlock("pw").unwrap();
+        c.encryption().unlock("pw").unwrap();
         let before = db_snapshot(&t.path);
-        assert_eq!(code(c.seal(f)), Code::Corrupt, "plain content changed, then sealed");
+        assert_eq!(code(c.encryption().seal(f)), Code::Corrupt, "plain content changed, then sealed");
         assert_eq!(db_snapshot(&t.path), before, "the failed seal changed the file");
     }
     for (name, damage) in [
@@ -367,18 +367,18 @@ fn resealing_damaged_content_is_corrupt() {
     ] {
         let t = temp_path("c.amqhora");
         let c = Container::create(&t.path, cheap(4)).unwrap();
-        c.add_password("pw", "").unwrap();
+        c.encryption().add_password("pw", "").unwrap();
         let f = c.create_file(Id::ROOT, "f").unwrap();
         c.write(f, b"pay 1000 to bob", "text/plain", sealed()).unwrap();
         c.close().unwrap();
         raw_sql(&t.path, damage);
         let c = open_cheap(&t.path);
-        c.unlock("pw").unwrap();
+        c.encryption().unlock("pw").unwrap();
         let before = db_snapshot(&t.path);
-        assert_eq!(code(c.rekey_with_password("pw2", "")), Code::Corrupt, "sealed content without {name}");
+        assert_eq!(code(c.encryption().rekey_with_password("pw2", "")), Code::Corrupt, "sealed content without {name}");
         assert_eq!(db_snapshot(&t.path), before, "the failed rekey changed the file");
-        c.lock();
-        c.unlock("pw").unwrap();
+        c.encryption().lock();
+        c.encryption().unlock("pw").unwrap();
     }
 }
 
@@ -396,8 +396,8 @@ fn leading_byte_order_mark_is_kept() {
         assert!(got.id == id && got.name_or_empty() == name, "node at {name:?}: {got:?}");
     }
     assert_eq!(c.children(Id::ROOT).unwrap().len(), 2);
-    c.set_property(&format!("{BOM}key"), &format!("{BOM}value")).unwrap();
-    assert_eq!(c.property(&format!("{BOM}key")).unwrap(), Some(format!("{BOM}value")));
+    c.properties().set(&format!("{BOM}key"), &format!("{BOM}value")).unwrap();
+    assert_eq!(c.properties().get(&format!("{BOM}key")).unwrap(), Some(format!("{BOM}value")));
 
     let v = c
         .write(
@@ -407,9 +407,10 @@ fn leading_byte_order_mark_is_kept() {
             VersionOptions::new().comment(format!("{BOM}comment")),
         )
         .unwrap();
-    let sid = c.sign_version(marked, v, &SigningKey::from_bytes(&[0; 32]), &format!("{BOM}signer")).unwrap();
-    assert_eq!(c.verify(sid).unwrap(), amqhora::SignatureStatus::Valid);
-    let signature = &c.signatures().unwrap()[0];
+    let sid =
+        c.signatures().sign_version(marked, v, &SigningKey::from_bytes(&[0; 32]), &format!("{BOM}signer")).unwrap();
+    assert_eq!(c.signatures().verify(sid).unwrap(), amqhora::SignatureStatus::Valid);
+    let signature = &c.signatures().all().unwrap()[0];
     let payload = String::from_utf8(signature.payload.clone()).unwrap();
     assert!(payload.contains(&format!(r#""comment":"{BOM}comment""#)), "{payload}");
     assert_eq!(signature.signer.as_deref(), Some(&*format!("{BOM}signer")));
@@ -425,17 +426,17 @@ fn leading_byte_order_mark_is_kept() {
         assert_eq!(c.read(back.id).unwrap().unwrap(), format!("{BOM}content").as_bytes(), "{format}");
     }
 
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     let secret = c.create_file_with(Id::ROOT, &format!("{BOM}secret"), sealed_name()).unwrap();
     c.create_file_with(Id::ROOT, "secret", sealed_name()).unwrap();
-    c.rekey_with_password("pw2", "").unwrap();
+    c.encryption().rekey_with_password("pw2", "").unwrap();
     c.close().unwrap();
     let c = open_cheap(&t.path);
-    c.unlock("pw2").unwrap();
+    c.encryption().unlock("pw2").unwrap();
     let got = c.node_at(&format!("{BOM}secret")).unwrap();
     assert!(got.id == secret && got.name_or_empty() == format!("{BOM}secret"), "sealed name after rekey: {got:?}");
-    assert_eq!(c.verify(sid).unwrap(), amqhora::SignatureStatus::Valid, "verify after reopening");
-    assert_eq!(c.check(CheckOptions::new().content(true)).unwrap(), []);
+    assert_eq!(c.signatures().verify(sid).unwrap(), amqhora::SignatureStatus::Valid, "verify after reopening");
+    assert_eq!(c.maintenance().check(CheckOptions::new().content(true)).unwrap(), []);
 }
 
 // Sealing a plain version whose comment or author is already a BLOB opens
@@ -448,7 +449,7 @@ fn sealing_a_plain_version_with_a_damaged_sealed_text_is_corrupt() {
         let c = Container::create(&t.path, cheap(4)).unwrap();
         let f = c.create_file(Id::ROOT, "f").unwrap();
         c.write(f, b"plain content", "text/plain", VersionOptions::new()).unwrap();
-        c.add_password("pw", "").unwrap();
+        c.encryption().add_password("pw", "").unwrap();
         c.close().unwrap();
         raw_sql(
             &t.path,
@@ -458,9 +459,9 @@ fn sealing_a_plain_version_with_a_damaged_sealed_text_is_corrupt() {
             ),
         );
         let c = open_cheap(&t.path);
-        c.unlock("pw").unwrap();
+        c.encryption().unlock("pw").unwrap();
         let before = db_snapshot(&t.path);
-        assert_eq!(code(c.seal(f)), Code::Corrupt, "{column}");
+        assert_eq!(code(c.encryption().seal(f)), Code::Corrupt, "{column}");
         assert_eq!(db_snapshot(&t.path), before, "{column}: the failed seal changed the file");
     }
 }
@@ -474,7 +475,7 @@ fn sealing_a_plain_text_that_is_not_utf8_is_corrupt() {
         let c = Container::create(&t.path, cheap(4)).unwrap();
         let f = c.create_file(Id::ROOT, "f").unwrap();
         let v = c.write(f, b"plain content", "text/plain", VersionOptions::new().comment("ok")).unwrap();
-        c.add_password("pw", "").unwrap();
+        c.encryption().add_password("pw", "").unwrap();
         c.close().unwrap();
         // versions are immutable: a second one holds the damaged text
         raw_sql(
@@ -489,10 +490,10 @@ fn sealing_a_plain_text_that_is_not_utf8_is_corrupt() {
             ),
         );
         let c = open_cheap(&t.path);
-        c.unlock("pw").unwrap();
+        c.encryption().unlock("pw").unwrap();
         let before = db_snapshot(&t.path);
-        assert_eq!(code(c.seal(f)), Code::Corrupt, "{column}");
-        assert_eq!(code(c.seal(Id::ROOT)), Code::Corrupt, "{column}");
+        assert_eq!(code(c.encryption().seal(f)), Code::Corrupt, "{column}");
+        assert_eq!(code(c.encryption().seal(Id::ROOT)), Code::Corrupt, "{column}");
         assert_eq!(db_snapshot(&t.path), before, "{column}: the failed seal changed the file");
     }
 }
@@ -504,7 +505,7 @@ fn sealing_a_plain_text_that_is_not_utf8_is_corrupt() {
 fn rekey_checks_blobs_before_names() {
     let t = temp_path("c.amqhora");
     let c = Container::create(&t.path, cheap(4)).unwrap();
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     let a = c.create_file_with(Id::ROOT, "a", sealed_name()).unwrap();
     let b = c.create_file_with(Id::ROOT, "b", sealed_name()).unwrap();
     c.write(b, b"sealed content", "text/plain", sealed()).unwrap();
@@ -520,9 +521,9 @@ fn rekey_checks_blobs_before_names() {
     );
     raw_sql(&t.path, "UPDATE blobs SET compression = 'deflate' WHERE encryption IS NOT NULL");
     let c = open_cheap(&t.path);
-    c.unlock("pw").unwrap();
+    c.encryption().unlock("pw").unwrap();
     let before = db_snapshot(&t.path);
-    assert_eq!(code(c.rekey_with_password("pw2", "")), Code::UnsupportedVersion);
+    assert_eq!(code(c.encryption().rekey_with_password("pw2", "")), Code::UnsupportedVersion);
     assert_eq!(db_snapshot(&t.path), before, "the failed rekey changed the file");
 }
 
@@ -531,11 +532,11 @@ fn rekey_checks_blobs_before_names() {
 fn opening_leaves_the_container_locked() {
     let t = temp_path("c.amqhora");
     let c = Container::create(&t.path, cheap(4)).unwrap();
-    c.add_password("pw", "").unwrap();
-    assert!(c.is_unlocked());
+    c.encryption().add_password("pw", "").unwrap();
+    assert!(c.encryption().is_unlocked());
     c.close().unwrap();
     let c = Container::open(&t.path, OpenOptions::new().argon2(8, 1)).unwrap();
-    assert!(!c.is_unlocked());
+    assert!(!c.encryption().is_unlocked());
 }
 
 // The Argon2id cost of new passwords stays within what every reader accepts
@@ -564,20 +565,20 @@ fn argon2_options_within_reader_limits() {
 fn kdf_params_with_a_lone_surrogate_elsewhere() {
     let t = temp_path("s.amqhora");
     let c = Container::create(&t.path, cheap(4 << 20)).unwrap();
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     c.close().unwrap();
     let db = rusqlite::Connection::open(&t.path).unwrap();
     let params: String = db.query_row("SELECT kdf_params FROM encryption_keys", [], |r| r.get(0)).unwrap();
     let params = params.replacen('{', r#"{"note":"\ud800","\udc00":["\ud83d"],"#, 1);
     db.execute("UPDATE encryption_keys SET kdf_params = ?", [&params]).unwrap();
     drop(db);
-    open(&t.path).unwrap().unlock("pw").unwrap();
+    open(&t.path).unwrap().encryption().unlock("pw").unwrap();
     // in a member a reader uses, it is no salt
     let db = rusqlite::Connection::open(&t.path).unwrap();
     db.execute("UPDATE encryption_keys SET kdf_params = ?", [params.replacen(r#""salt":""#, r#""salt":"\ud800"#, 1)])
         .unwrap();
     drop(db);
-    assert_eq!(code(open(&t.path).unwrap().unlock("pw")), Code::Corrupt);
+    assert_eq!(code(open(&t.path).unwrap().encryption().unlock("pw")), Code::Corrupt);
 }
 
 // An ignored member of `kdf_params` may be nested as deeply as SQLite's
@@ -586,7 +587,7 @@ fn kdf_params_with_a_lone_surrogate_elsewhere() {
 fn kdf_params_nested_as_deeply_as_sqlite_allows() {
     let t = temp_path("n.amqhora");
     let c = Container::create(&t.path, cheap(4 << 20)).unwrap();
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     c.close().unwrap();
     let db = rusqlite::Connection::open(&t.path).unwrap();
     let params: String = db.query_row("SELECT kdf_params FROM encryption_keys", [], |r| r.get(0)).unwrap();
@@ -597,7 +598,7 @@ fn kdf_params_nested_as_deeply_as_sqlite_allows() {
     let deeper = params.replacen('{', &format!(r#"{{"x":[{nested}],"#), 1);
     assert!(db.execute("UPDATE encryption_keys SET kdf_params = ?", [deeper]).is_err());
     drop(db);
-    open(&t.path).unwrap().unlock("pw").unwrap();
+    open(&t.path).unwrap().encryption().unlock("pw").unwrap();
 }
 
 /// Records, for every draw, whether another connection could start a write
@@ -624,23 +625,23 @@ fn argon2id_runs_outside_the_write_lock() {
     let probe = std::sync::Arc::new(LockProbe { path: t.path.clone(), free: Default::default() });
     let c = Container::create(&t.path, CreateOptions::from(cheap_open().random(probe.clone()))).unwrap();
     let drawn = || std::mem::take(&mut *probe.free.lock().unwrap());
-    c.add_password("first", "").unwrap();
+    c.encryption().add_password("first", "").unwrap();
     assert_eq!(drawn(), [true; 4], "data key, key ID, salt, nonce");
-    c.add_password("second", "").unwrap();
+    c.encryption().add_password("second", "").unwrap();
     assert_eq!(drawn(), [true; 2], "salt, nonce");
     let f = c.create_file_with(Id::ROOT, "s", sealed_name()).unwrap();
     drawn();
-    c.rekey_with_password("third", "").unwrap();
+    c.encryption().rekey_with_password("third", "").unwrap();
     let d = drawn();
     assert_eq!(d[..4], [true; 4], "data key, key ID, salt, nonce");
     assert!(d.len() > 4 && d[4..].iter().all(|free| !free), "resealing the name: {d:?}");
     // a failing check draws nothing, before the lock or in it
-    assert_eq!(code(c.add_password("", "")), Code::InvalidKey);
-    assert_eq!(code(c.rekey_with_password("x", &"l".repeat(1025))), Code::InvalidText);
-    c.lock();
-    assert_eq!(code(c.add_password("fourth", "")), Code::Locked);
-    assert_eq!(code(c.rekey_with_password("fourth", "")), Code::Locked);
+    assert_eq!(code(c.encryption().add_password("", "")), Code::InvalidKey);
+    assert_eq!(code(c.encryption().rekey_with_password("x", &"l".repeat(1025))), Code::InvalidText);
+    c.encryption().lock();
+    assert_eq!(code(c.encryption().add_password("fourth", "")), Code::Locked);
+    assert_eq!(code(c.encryption().rekey_with_password("fourth", "")), Code::Locked);
     assert!(drawn().is_empty());
-    c.unlock("third").unwrap();
+    c.encryption().unlock("third").unwrap();
     assert_eq!(c.path_of(f).unwrap(), "s");
 }

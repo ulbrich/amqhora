@@ -30,7 +30,7 @@ func flushedDeflate(t *testing.T, content []byte) (stream []byte, final int) {
 	return buf.Bytes(), final
 }
 
-// README 2.13: a deflated entry whose stream ends early, even after all its
+// SPECIFICATION 2.13: a deflated entry whose stream ends early, even after all its
 // content with the right size and CRC-32, or that has data after its end, is
 // damaged; in a ZIP file and in an SQLite Archive.
 func TestDeflateStreamMustEndExactly(t *testing.T) {

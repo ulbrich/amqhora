@@ -18,8 +18,8 @@ enum AmqhoraProblemKind {
   /// lead nowhere.
   unreachableNode('unreachable_node'),
 
-  /// Content that no version uses; `gcBlobs` or [AmqhoraMaintenance.repair]
-  /// removes it.
+  /// Content that no version uses; [AmqhoraMaintenance.collectGarbage] or
+  /// [AmqhoraMaintenance.repair] removes it.
   orphanedBlob('orphaned_blob'),
 
   /// Chunks missing, of the wrong size, or not matching the content's hash.
@@ -27,7 +27,12 @@ enum AmqhoraProblemKind {
 
   /// An index that only makes queries faster is missing (a file written
   /// before it was added); [AmqhoraMaintenance.repair] creates it.
-  missingIndex('missing_index');
+  missingIndex('missing_index'),
+
+  /// The register of extension tables names a table the file does not
+  /// have. Registering may come before the table (a migration), so
+  /// [AmqhoraMaintenance.repair] leaves it alone.
+  missingExtensionTable('missing_extension_table');
 
   const AmqhoraProblemKind(this.value);
 
@@ -57,15 +62,13 @@ final class AmqhoraProblem {
 /// Checking, repairing and compacting the file: its physical state, which the
 /// specification's operations always keep valid, but which a crash of the
 /// storage, a bug elsewhere or a hand edit can break.
-extension AmqhoraMaintenance on AmqhoraContainer {
-  /// Looks for damage and returns what it finds; empty means healthy. With
-  /// [content], every blob's chunks are read and its hash checked, which
-  /// reads the whole file. Sealed content is checked only while the container
-  /// is unlocked; locked, only its chunk sizes are.
-  List<AmqhoraProblem> check({bool content = true}) => _transaction(write: false, () {
+extension _Maintenance on AmqhoraContainer {
+  List<AmqhoraProblem> _check({bool content = true}) => _transaction(write: false, () {
     final problems = <AmqhoraProblem>[
-      for (final row in _select('PRAGMA integrity_check'))
-        if (row.values.first != 'ok') AmqhoraProblem(AmqhoraProblemKind.integrity, '${row.values.first}'),
+      // table by table if a virtual table could run its module's check on the file's data
+      for (final check in AmqhoraContainer._integrityChecks(_db, 'integrity_check'))
+        for (final row in _select(check))
+          if (row.values.first != 'ok') AmqhoraProblem(AmqhoraProblemKind.integrity, '${row.values.first}'),
       for (final row in _select('PRAGMA foreign_key_check'))
         AmqhoraProblem(AmqhoraProblemKind.foreignKey, _brokenReference(row)),
       for (final row in _select(_unreachableSql))
@@ -75,6 +78,14 @@ extension AmqhoraMaintenance on AmqhoraContainer {
       ))
         AmqhoraProblem(AmqhoraProblemKind.orphanedBlob, 'blob ${_hex(row['hash'])}'),
       for (final name in _missingIndexes()) AmqhoraProblem(AmqhoraProblemKind.missingIndex, 'index $name'),
+      for (final row in _select(
+        'SELECT CAST(name AS BLOB) AS name FROM extension_tables WHERE name NOT IN '
+        "(SELECT name FROM sqlite_schema WHERE type = 'table') ORDER BY name",
+      ))
+        AmqhoraProblem(
+          AmqhoraProblemKind.missingExtensionTable,
+          'table ${decodeUtf8(row['name'] as Uint8List, allowMalformed: true)}',
+        ),
     ];
     if (content) {
       for (final row in _select('SELECT hash, size, compression, encryption FROM blobs ORDER BY hash')) {
@@ -92,13 +103,7 @@ extension AmqhoraMaintenance on AmqhoraContainer {
     return problems;
   });
 
-  /// Fixes what can be fixed without losing anything a user made: creates
-  /// missing optimisation indexes, rebuilds the indexes, removes content no
-  /// version uses and rows that belong to nothing (chunks, properties,
-  /// previews and signatures whose owner is gone). Returns what [check]
-  /// still finds afterwards: damaged content and broken nodes or versions
-  /// need a backup.
-  List<AmqhoraProblem> repair({bool content = true}) {
+  List<AmqhoraProblem> _repair({bool content = true}) {
     _transaction(() {
       final missing = _missingIndexes();
       if (missing.isNotEmpty) {
@@ -114,7 +119,7 @@ extension AmqhoraMaintenance on AmqhoraContainer {
       _run('DELETE FROM signatures WHERE version_id IS NOT NULL AND version_id NOT IN (SELECT id FROM versions)');
       _run('DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)');
     });
-    return check(content: content);
+    return _check(content: content);
   }
 
   /// The optimisation indexes the file lacks, in the schema's order.
@@ -128,11 +133,7 @@ extension AmqhoraMaintenance on AmqhoraContainer {
     ];
   }
 
-  /// Gives the space of deleted data back to the file system (incremental
-  /// vacuum) and returns how many bytes the file shrank by. Deleted data is
-  /// overwritten as it is deleted (`secure_delete`), so this is about size,
-  /// not privacy. Changes nothing a reader sees.
-  int compact() {
+  int _compact() {
     if (!_db.autocommit) throw StateError('Compact outside a transaction');
     int pages() => _select('PRAGMA page_count').first.values.first as int;
     final pageSize = _select('PRAGMA page_size').first.values.first as int;

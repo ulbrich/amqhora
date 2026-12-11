@@ -6,7 +6,7 @@ import 'node_id.dart';
 /// Where a container gets the current time from. The container stores
 /// milliseconds; finer parts are dropped.
 ///
-/// Replaceable so tests can expect exact results (requirement I3, README section 8.3).
+/// Replaceable so tests can expect exact results (requirement I3, SPECIFICATION section 8.3).
 abstract interface class Clock {
   DateTime now();
 }
@@ -21,7 +21,7 @@ final class SystemClock implements Clock {
 
 /// Where a container gets new IDs from.
 ///
-/// Replaceable so tests can expect exact results (requirement I3, README section 8.3).
+/// Replaceable so tests can expect exact results (requirement I3, SPECIFICATION section 8.3).
 abstract interface class IdSource {
   NodeId next();
 }

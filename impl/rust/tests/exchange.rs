@@ -54,7 +54,7 @@ fn fill(c: &Container) {
     c.create_file(Id::ROOT, "no content").unwrap();
     let gone = c.create_file(Id::ROOT, "gone").unwrap();
     c.write(gone, b"GONEGONE", "text/plain", VersionOptions::new()).unwrap();
-    c.soft_delete(gone).unwrap();
+    c.trash().delete(gone).unwrap();
 }
 
 /// Every path outside the trash with its content; folders end with `/` and
@@ -317,17 +317,17 @@ fn import_bad_zip_name() {
 fn export_sealed_needs_key() {
     let dir = tempfile::tempdir().unwrap();
     let c = exchange_container(dir.path(), "c.amqhora", options());
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     let src = write_files(&dir.path().join("src"), &[("s/x.txt", "secret")]);
     c.import(&src, Archive::Folder, Id::ROOT, ImportOptions::new().sealed(true)).unwrap();
     assert!(c.node_at("s/x.txt").unwrap().name_sealed, "the name is not sealed");
-    c.lock();
+    c.encryption().lock();
     let out = dir.path().join("out");
     for format in ARCHIVES {
         assert_eq!(code(c.export(&out, format, Id::ROOT)), Code::Locked, "{format} while locked");
         assert!(fs::symlink_metadata(&out).is_err(), "{format} left something behind");
     }
-    c.unlock("pw").unwrap();
+    c.encryption().unlock("pw").unwrap();
     c.export(&out, Archive::Folder, Id::ROOT).unwrap();
     assert_eq!(fs::read(out.join("s").join("x.txt")).unwrap(), b"secret");
 }
@@ -341,21 +341,21 @@ fn export_clean_copy() {
     c.set_keep_copies(f, None).unwrap();
     c.write(f, b"second", "x/y", VersionOptions::new()).unwrap();
     c.set_deletable(f, false).unwrap();
-    c.purge(c.create_file(Id::ROOT, "purged").unwrap()).unwrap();
+    c.trash().purge(c.create_file(Id::ROOT, "purged").unwrap()).unwrap();
     let clean = dir.path().join("clean.amqhora");
-    c.export_clean_copy(&clean, CleanCopyOptions::new()).unwrap();
-    assert_eq!(io_kind(c.export_clean_copy(&clean, CleanCopyOptions::new())), io::ErrorKind::AlreadyExists);
+    c.maintenance().clean_copy(&clean, CleanCopyOptions::new()).unwrap();
+    assert_eq!(io_kind(c.maintenance().clean_copy(&clean, CleanCopyOptions::new())), io::ErrorKind::AlreadyExists);
     let d = Container::open(&clean, OpenOptions::new()).unwrap();
     assert_ne!(d.info().container_id, c.info().container_id, "the copy keeps the container ID");
     assert_eq!(tree(&d), tree(&c));
     let vs = d.versions(f).unwrap();
     assert!(vs.len() == 1 && vs[0].parent.is_none(), "versions of the copy: {vs:?}");
     assert!(!d.node(f).unwrap().is_deletable, "the copy lost the protection");
-    assert_eq!(d.check(CheckOptions::new().content(true)).unwrap(), []);
+    assert_eq!(d.maintenance().check(CheckOptions::new().content(true)).unwrap(), []);
     let raw = fs::read(&clean).unwrap();
     assert!(!raw.windows(4).any(|w| w == b"GONE"), "the copy holds deleted content");
     let history = dir.path().join("history.amqhora");
-    c.export_clean_copy(&history, CleanCopyOptions::new().history(true)).unwrap();
+    c.maintenance().clean_copy(&history, CleanCopyOptions::new().history(true)).unwrap();
     let h = Container::open(&history, OpenOptions::new()).unwrap();
     assert_eq!(h.versions(f).unwrap().len(), 2, "history");
 }
@@ -391,21 +391,21 @@ fn failed_clean_copy_leaves_nothing() {
     fs::write(dir.path().join("taken"), "mine").unwrap();
     let before = ids.count.load(Ordering::SeqCst);
     assert_eq!(
-        io_kind(c.export_clean_copy(dir.path().join("taken"), CleanCopyOptions::new())),
+        io_kind(c.maintenance().clean_copy(dir.path().join("taken"), CleanCopyOptions::new())),
         io::ErrorKind::AlreadyExists
     );
     assert_eq!(ids.count.load(Ordering::SeqCst), before, "a failed check took an ID");
     // fails halfway: the new container ID is taken after the copy is written
     ids.panics.store(true, Ordering::SeqCst);
     let copy = dir.path().join("copy.amqhora");
-    let failed = catch_unwind(AssertUnwindSafe(|| c.export_clean_copy(&copy, CleanCopyOptions::new())));
+    let failed = catch_unwind(AssertUnwindSafe(|| c.maintenance().clean_copy(&copy, CleanCopyOptions::new())));
     assert!(failed.is_err(), "a failing clean copy succeeded");
     ids.panics.store(false, Ordering::SeqCst);
     assert_eq!(list_dir(dir.path()), ["c.amqhora", "taken"], "left behind");
-    c.export_clean_copy(&copy, CleanCopyOptions::new()).unwrap();
+    c.maintenance().clean_copy(&copy, CleanCopyOptions::new()).unwrap();
     assert_eq!(list_dir(dir.path()), ["c.amqhora", "copy.amqhora", "taken"]);
     let copy = Container::open(&copy, OpenOptions::new()).unwrap();
-    assert_eq!(copy.check(CheckOptions::new().content(true)).unwrap(), []);
+    assert_eq!(copy.maintenance().check(CheckOptions::new().content(true)).unwrap(), []);
     assert_eq!(fs::read(dir.path().join("taken")).unwrap(), b"mine", "the existing file changed");
 }
 
@@ -458,14 +458,14 @@ fn import_large_entries_chunk_by_chunk() {
     let big = c.node_at("d/big.bin").unwrap();
     assert!(c.read(big.id).unwrap().unwrap() == content, "content differs");
     // sealed and from a folder
-    c.add_password("pw", "").unwrap();
+    c.encryption().add_password("pw", "").unwrap();
     let src = dir.path().join("src");
     fs::create_dir_all(src.join("x")).unwrap();
     fs::write(src.join("x").join("big.bin"), &content).unwrap();
     c.import(&src, Archive::Folder, Id::ROOT, ImportOptions::new().sealed(true)).unwrap();
     let sealed = c.node_at("x/big.bin").unwrap();
     assert!(c.read(sealed.id).unwrap().unwrap() == content, "sealed content differs");
-    assert_eq!(c.check(CheckOptions::new().content(true)).unwrap(), []);
+    assert_eq!(c.maintenance().check(CheckOptions::new().content(true)).unwrap(), []);
 }
 
 /// A value of an `sqlar` row.
@@ -684,7 +684,7 @@ fn export_from_trash_or_file() {
     c.write(f, b"a", "text/plain", VersionOptions::new()).unwrap();
     let out = dir.path().join("out");
     assert_eq!(code(c.export(&out, Archive::Folder, f)), Code::NotAFolder, "from a file");
-    c.soft_delete(d).unwrap();
+    c.trash().delete(d).unwrap();
     assert_eq!(code(c.export(&out, Archive::Folder, d)), Code::InTrash, "from the trash");
     assert!(fs::symlink_metadata(&out).is_err(), "left behind");
     let kind = io_kind(c.import(&out, Archive::Folder, f, ImportOptions::new()));
@@ -942,14 +942,14 @@ fn import_zip_checks_the_target_first() {
         let f = c.create_file(Id::ROOT, "f").unwrap();
         let path = dir.path().join("a.zip");
         fs::write(&path, zip).unwrap();
-        let before = c.dump().unwrap();
+        let before = c.maintenance().dump().unwrap();
         let import = |into| c.import(&path, Archive::Zip, into, ImportOptions::new());
         assert_eq!(code(import(Id([9; 16]))), Code::NotFound, "{what}");
         assert_eq!(code(import(f)), Code::NotAFolder, "{what}");
         assert!(is_damaged(&import(Id::ROOT)), "{what}");
-        assert!(c.dump().unwrap() == before, "{what}: the failed import changed something");
+        assert!(c.maintenance().dump().unwrap() == before, "{what}: the failed import changed something");
     }
-    // the data-descriptor flag without a descriptor is damaged (README 2.13)
+    // the data-descriptor flag without a descriptor is damaged (SPECIFICATION 2.13)
     let c = exchange_container(dir.path(), "descriptor.amqhora", options());
     let path = dir.path().join("a.zip");
     fs::write(&path, raw_zip(&[RawEntry { flags: 8, ..entry("a.txt", b"hello") }])).unwrap();
@@ -970,7 +970,7 @@ fn import_deep_zip_path() {
     let path = dir.path().join("deep.zip");
     let name = "a/".repeat(32_000) + "f";
     fs::write(&path, raw_zip(&[RawEntry { name: name.into_bytes(), ..Default::default() }])).unwrap();
-    let before = c.dump().unwrap();
+    let before = c.maintenance().dump().unwrap();
     let importer = c.clone();
     let r = std::thread::Builder::new()
         .stack_size(1 << 20)
@@ -979,7 +979,7 @@ fn import_deep_zip_path() {
         .join()
         .unwrap();
     assert_eq!(code(r), Code::NestedTooDeep);
-    assert!(c.dump().unwrap() == before, "the failed import changed something");
+    assert!(c.maintenance().dump().unwrap() == before, "the failed import changed something");
 }
 
 // Folder export compares names by the simple lowercase mapping of each
@@ -1018,7 +1018,7 @@ fn import_name_that_is_not_utf8() {
             [Raw(b"\xff/inner"), I(0o100644), I(0), I(1), B(b"b".to_vec())],
         ],
     );
-    let before = c.dump().unwrap();
+    let before = c.maintenance().dump().unwrap();
     let import = |path: &Path, format, into| c.import(path, format, into, ImportOptions::new());
     assert_eq!(code(import(&path, Archive::Sqlar, missing)), Code::NotFound);
     assert_eq!(code(import(&path, Archive::Sqlar, file)), Code::NotAFolder);
@@ -1056,7 +1056,7 @@ fn import_name_that_is_not_utf8() {
             assert_eq!(code(import(&src, Archive::Folder, Id::ROOT)), Code::InvalidName);
         }
     }
-    assert!(c.dump().unwrap() == before, "a failed import changed something");
+    assert!(c.maintenance().dump().unwrap() == before, "a failed import changed something");
 }
 
 // ZIP export streams each file's content; its bytes are those of the export
@@ -1120,7 +1120,7 @@ fn zip_export_of_damaged_content() {
 
 // A deflate stream cut before its final block, even one that yields all the
 // content with the right CRC-32 and size, and one with bytes after its end
-// are damage (README 2.13), in a ZIP entry and in an SQLite Archive row.
+// are damage (SPECIFICATION 2.13), in a ZIP entry and in an SQLite Archive row.
 #[test]
 fn import_deflate_stream_cut_or_with_trailing_data() {
     use V::*;

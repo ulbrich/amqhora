@@ -125,10 +125,11 @@ func mustNotExist(path string) error {
 // ---------------------------------------------------------------------------
 // Clean copies
 
-// ExportCleanCopy writes a copy of the container to path without what should
-// not travel with a shared file (README R11): the trash, soft-deleted
+// CleanCopy writes a copy of the container to path without what should
+// not travel with a shared file (SPECIFICATION R11): the trash, soft-deleted
 // versions, tombstones, unused content, container signatures and, unless
-// history, every version but the current one of each file. The copy gets a new
+// history, every version but the current one of each file, and every derived
+// cache_ table such as the search index. The copy gets a new
 // container ID from the ID source: it was never shared, so it has nothing to
 // merge with. Deleted content is overwritten and the copy is vacuumed, so its
 // free pages hold nothing. Sealed values stay sealed with the same keys.
@@ -137,7 +138,8 @@ func mustNotExist(path string) error {
 // ID. The copy is built under a temporary name next to path, which holds an
 // empty file meanwhile, and renamed into place at the end. On failure nothing
 // is left behind.
-func (c *Container) ExportCleanCopy(ctx context.Context, path string, history bool) (err error) {
+func (g Maintenance) CleanCopy(ctx context.Context, path string, history bool) (err error) {
+	c := g.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	placeholder, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666) // the name is ours from now on
@@ -231,8 +233,32 @@ func (c *Container) clean(ctx context.Context, history bool) error {
 			return err
 		}
 	}
+	if err := c.dropDerivedTables(ctx); err != nil {
+		return err
+	}
 	_, err = db.ExecContext(ctx, "UPDATE meta SET value = ? WHERE key = 'container_id'", c.ids.NextID().String())
 	return err
+}
+
+// dropDerivedTables drops every cache_ table, the search index included:
+// derived data may hold text of what a clean copy leaves out (rule R11).
+// Virtual tables go first, with their shadow tables.
+func (c *Container) dropDerivedTables(ctx context.Context) error {
+	defer c.conn.forget()
+	for {
+		var name string
+		err := c.conn.QueryRowContext(ctx, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'cache\\_%' ESCAPE '\\' "+
+			"ORDER BY sql NOT LIKE 'CREATE VIRTUAL%', name LIMIT 1").Scan(&name)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := c.conn.ExecContext(ctx, "DROP TABLE \""+strings.ReplaceAll(name, "\"", "\"\"")+"\""); err != nil {
+			return err
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -243,7 +269,7 @@ func (c *Container) clean(ctx context.Context, history bool) error {
 // SQLite Archive. A file without content becomes an empty file; times are
 // those of the current versions. Sealed names and content need the key
 // (ErrLocked). It returns the number of files written. A name that is not
-// valid (README 2.2) or a node more than 255 levels below the root, which only
+// valid (SPECIFICATION 2.2) or a node more than 255 levels below the root, which only
 // a damaged file can hold, is ErrCorrupt, and nothing is written.
 //
 // from and what is exported must not be in the trash: ErrInTrash if from is,
@@ -777,7 +803,7 @@ func WithMediaTypeOf(f func(path string) string) ImportOption {
 // nothing. The target is checked first (ErrNotFound, ErrNotAFolder), then
 // what the archive declares of its entries, then the entries are imported in
 // order. Folders that exist already are reused; a file whose name is taken
-// fails with ErrNameTaken, a name that breaks the rules (README 2.2) with
+// fails with ErrNameTaken, a name that breaks the rules (SPECIFICATION 2.2) with
 // ErrInvalidName. Every file gets one version with its content. Symbolic links
 // are skipped. It returns the number of files.
 //
@@ -1120,7 +1146,7 @@ func hasZIP64Extra(extra []byte) bool {
 }
 
 // wholeStream reads a deflate (or zlib) stream from src, an io.ByteReader
-// so that the decompressor reads no byte past the stream's end (README
+// so that the decompressor reads no byte past the stream's end (SPECIFICATION
 // 2.13): a stream that ends early fails (io.ErrUnexpectedEOF), and one
 // followed by more data fails at its end.
 type wholeStream struct {

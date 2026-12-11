@@ -18,7 +18,15 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-// Field encryption (README 2.11): one random data key per container, stored
+// Encryption manages the container's keys: passwords and raw keys that
+// unlock it, locking, sealing content and rekeying. Get it with
+// Container.Encryption; it holds no state of its own.
+type Encryption struct{ c *Container }
+
+// Encryption returns the container's encryption group.
+func (c *Container) Encryption() Encryption { return Encryption{c} }
+
+// Field encryption (SPECIFICATION 2.11): one random data key per container, stored
 // only wrapped, once per password or app key that unlocks it.
 
 const (
@@ -137,6 +145,11 @@ var errSealed = errors.New("amqhora: sealed value cannot be opened")
 
 // seal seals a value with the data key; the caller has checked requireKey.
 func (c *Container) seal(context, plain []byte) ([]byte, error) {
+	if c.dryRun {
+		// what is sealed now is rolled back: zeros keep the random draws
+		// those of the real run
+		return sealWith(zeros{}, c.key.seal, c.key.id, context, plain)
+	}
 	return sealWith(c.random, c.key.seal, c.key.id, context, plain)
 }
 
@@ -219,7 +232,8 @@ func (c *Container) nameMac(name string) []byte {
 // of its wrapping. The first password or key creates the data key and unlocks
 // the container; every later one needs it unlocked (ErrLocked). A password is
 // 1 to 1,024 bytes (ErrInvalidKey); label, at most 1 KiB, says what it is.
-func (c *Container) AddPassword(ctx context.Context, password, label string) (ID, error) {
+func (g Encryption) AddPassword(ctx context.Context, password, label string) (ID, error) {
+	c := g.c
 	if password == "" || len(password) > MaxPasswordBytes {
 		return c.addKey(ctx, nil, nil, label)
 	}
@@ -228,7 +242,8 @@ func (c *Container) AddPassword(ctx context.Context, password, label string) (ID
 
 // AddKey is AddPassword for a 256-bit key from the app, e.g. one kept in the
 // system's keychain.
-func (c *Container) AddKey(ctx context.Context, key []byte, label string) (ID, error) {
+func (g Encryption) AddKey(ctx context.Context, key []byte, label string) (ID, error) {
+	c := g.c
 	if len(key) != DataKeySize {
 		return c.addKey(ctx, nil, nil, label)
 	}
@@ -408,12 +423,14 @@ func (p argon2Params) derive(password, salt []byte) []byte {
 
 // Unlock unlocks the container with a password: ErrNotEncrypted if it has
 // none, ErrWrongKey if the password unlocks nothing.
-func (c *Container) Unlock(ctx context.Context, password string) error {
+func (g Encryption) Unlock(ctx context.Context, password string) error {
+	c := g.c
 	return c.unlock(ctx, []byte(password), "argon2id")
 }
 
 // UnlockWithKey unlocks the container with a key added by AddKey.
-func (c *Container) UnlockWithKey(ctx context.Context, key []byte) error {
+func (g Encryption) UnlockWithKey(ctx context.Context, key []byte) error {
+	c := g.c
 	return c.unlock(ctx, key, "raw")
 }
 
@@ -491,7 +508,8 @@ func (c *Container) unlock(ctx context.Context, secret []byte, kdf string) error
 
 // Lock forgets the data key. Sealed names, comments and authors read as empty
 // until the next Unlock; reading sealed content returns ErrLocked.
-func (c *Container) Lock() {
+func (g Encryption) Lock() {
+	c := g.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.key != nil {
@@ -501,7 +519,8 @@ func (c *Container) Lock() {
 }
 
 // IsUnlocked reports whether this connection holds the data key.
-func (c *Container) IsUnlocked() bool {
+func (g Encryption) IsUnlocked() bool {
+	c := g.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.key != nil
@@ -510,7 +529,8 @@ func (c *Container) IsUnlocked() bool {
 // RemoveKey removes one password or key; it needs the container unlocked.
 // The last one stays (ErrLastKey): removing it would make everything sealed
 // unreadable. Whoever had the data key keeps access to existing copies.
-func (c *Container) RemoveKey(ctx context.Context, id ID) error {
+func (g Encryption) RemoveKey(ctx context.Context, id ID) error {
+	c := g.c
 	return c.change(ctx, func(int64) error {
 		var count int
 		if err := c.conn.QueryRowContext(ctx, "SELECT count(*) FROM encryption_keys").Scan(&count); err != nil {
@@ -535,7 +555,8 @@ func (c *Container) RemoveKey(ctx context.Context, id ID) error {
 }
 
 // Keys lists the passwords and keys that unlock the container, by ID.
-func (c *Container) Keys(ctx context.Context) (found []KeyInfo, err error) {
+func (g Encryption) Keys(ctx context.Context) (found []KeyInfo, err error) {
+	c := g.c
 	err = c.view(ctx, func() error {
 		rows, err := c.conn.QueryContext(ctx, "SELECT id, key_id, kdf, label, created_at FROM encryption_keys ORDER BY id")
 		if err != nil {

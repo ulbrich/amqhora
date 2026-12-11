@@ -112,6 +112,21 @@ def propertiesValid (s : State) : Bool :=
   (s.properties.map (·.1)).eraseDups.length == s.properties.length &&
     s.properties.all fun (k, v) => validPropertyKey k && validPropertyValue v
 
+/-- Node properties belong to existing nodes, each node and key once, keys
+and values within their limits. -/
+def nodePropsValid (s : State) : Bool :=
+  let keys := s.nodeProps.map fun p => (p.node, p.key)
+  keys.eraseDups.length == keys.length &&
+    s.nodeProps.all fun p => (s.find? p.node).isSome && validPropertyKey p.key && validPropertyValue p.value
+
+/-- The register of extension tables: each name once, valid names, purposes
+and owners. -/
+def extensionsValid (s : State) : Bool :=
+  let names := s.extensions.map (·.name)
+  names.eraseDups.length == names.length &&
+    s.extensions.all fun e =>
+      validTableName e.name && validPurpose e.purpose && e.owner.all (fun o => !o.isEmpty && validOwner o)
+
 /-- Previews belong to existing nodes, at most one per node and size; sizes are
 16 to 4,096 pixels and the media type is the image's. -/
 def previewsValid (s : State) : Bool :=
@@ -121,15 +136,14 @@ def previewsValid (s : State) : Bool :=
 
 /-- Signatures have unique IDs, unlike any node or version; a version's
 signature belongs to an existing version and its payload is that version's.
-An Ed25519 signature has a public key, a CMS signature none (its keys are in
-its certificates). -/
+An Ed25519 signature has a public key, one of scheme `cms` none. -/
 def signaturesValid (s : State) : Bool :=
   let ids := s.signatures.map (·.id)
   ids.eraseDups.length == ids.length &&
   s.signatures.all fun g =>
     (s.find? g.id).isNone && !s.versions.any (·.id == g.id) &&
     g.signer.all (fun t => !t.isEmpty && validCreatedBy t) &&
-    g.cms.isSome == g.publicKey.isEmpty &&
+    g.cms == g.publicKey.isEmpty &&
     match g.version with
     | some v => (s.findVersion? v).any (s.versionPayload · == g.payload)
     | none => true
@@ -161,7 +175,8 @@ def wellFormed (s : State) : Bool :=
   s.onlyRoot && s.idsUnique && s.parentsValid && s.acyclic && s.namesUnique &&
     s.namesValid && s.noTombstonedNodes && s.noTombstonedVersions && s.versionsValid &&
     s.headsValid && s.blobsValid && s.flagsValid && validChunkSize s.chunkSize &&
-    s.depthValid && s.propertiesValid && s.previewsValid && s.signaturesValid && s.encryptionValid
+    s.depthValid && s.propertiesValid && s.previewsValid && s.signaturesValid && s.encryptionValid &&
+    s.nodePropsValid && s.extensionsValid
 
 end State
 

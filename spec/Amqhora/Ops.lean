@@ -4,6 +4,7 @@ conformance tests use.
 -/
 import Amqhora.Encryption
 import Amqhora.Copy
+import Amqhora.Metadata
 
 namespace Amqhora
 
@@ -12,6 +13,7 @@ inductive Op where
   | createFile (id parent : Id) (name : String) (now : Time)
   | rename (id : Id) (name : String) (now : Time)
   | move (id parent : Id) (now : Time)
+  | moveAs (id parent : Id) (name : String) (now : Time)
   | softDelete (id : Id) (now : Time)
   | restore (id : Id) (newName : Option String) (now : Time)
   | purge (id : Id)
@@ -33,8 +35,7 @@ inductive Op where
   | removePreviews (node : Id)
   | signVersion (file version sid : Id) (signer : Option String) (key : SigKey) (now : Time)
   | signContainer (sid : Id) (signer : Option String) (key : SigKey) (now : Time)
-  | verify (sid : Id) (opts : VerifyOpts)
-  | augmentSignature (sid : Id) (a : Augment)
+  | verify (sid : Id)
   | addKey (wid : Id) (secret : Secret) (label : Option String) (dataKey : DataKey) (keyId : Id)
       (now : Time)
   | unlock (secret : Secret)
@@ -49,6 +50,10 @@ inductive Op where
       (now : Time)
   | createFileWithContent (id parent : Id) (name : String) (nameSealed : Bool) (vid : Id)
       (content mediaType : String) (comment createdBy : Option String) (sealed : Bool) (now : Time)
+  | setNodeProperty (id : Id) (key value : String)
+  | removeNodeProperty (id : Id) (key : String)
+  | registerExtension (name purpose : String) (owner : Option String) (now : Time)
+  | removeExtension (name : String)
   deriving Repr
 
 def Op.apply : Op → State → Except Error State
@@ -56,6 +61,7 @@ def Op.apply : Op → State → Except Error State
   | .createFile id parent name now => Amqhora.createFile id parent name now
   | .rename id name now => Amqhora.rename id name now
   | .move id parent now => Amqhora.move id parent now
+  | .moveAs id parent name now => Amqhora.moveAs id parent name now
   | .softDelete id now => Amqhora.softDelete id now
   | .restore id newName now => Amqhora.restore id newName now
   | .purge id => Amqhora.purge id
@@ -79,8 +85,7 @@ def Op.apply : Op → State → Except Error State
   | .signVersion file version sid signer key now =>
     Amqhora.signVersion file version sid signer key now
   | .signContainer sid signer key now => Amqhora.signContainer sid signer key now
-  | .verify sid opts => Amqhora.verify sid opts
-  | .augmentSignature sid a => Amqhora.augmentSignature sid a
+  | .verify sid => Amqhora.verify sid
   | .addKey wid secret label dataKey keyId now => Amqhora.addKey wid secret label dataKey keyId now
   | .unlock secret => Amqhora.unlock secret
   | .lock => Amqhora.lock
@@ -93,5 +98,9 @@ def Op.apply : Op → State → Except Error State
   | .rekey wid secret label dataKey keyId now => Amqhora.rekey wid secret label dataKey keyId now
   | .createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now =>
     Amqhora.createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now
+  | .setNodeProperty id key value => Amqhora.setNodeProperty id key value
+  | .removeNodeProperty id key => Amqhora.removeNodeProperty id key
+  | .registerExtension name purpose owner now => Amqhora.registerExtension name purpose owner now
+  | .removeExtension name => Amqhora.removeExtension name
 
 end Amqhora

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
-	"crypto/x509"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -18,6 +17,13 @@ import (
 
 	"filippo.io/edwards25519"
 )
+
+// Signatures signs versions and the container and verifies signatures. Get
+// it with Container.Signatures; it holds no state of its own.
+type Signatures struct{ c *Container }
+
+// Signatures returns the container's signatures group.
+func (c *Container) Signatures() Signatures { return Signatures{c} }
 
 // SignatureStatus is what Verify finds.
 type SignatureStatus string
@@ -32,37 +38,20 @@ const (
 	// SignatureInvalid: the signature is wrong, or the version no longer
 	// matches it (its metadata was changed outside this package).
 	SignatureInvalid SignatureStatus = "invalid"
-	// SignatureUntrusted: a correct CMS signature without a certification
-	// path to one of the caller's trust anchors, or with one that breaks a
-	// constraint (key usage, basic constraints, path length), for the signer
-	// or the timestamp authority.
-	SignatureUntrusted SignatureStatus = "untrusted"
-	// SignatureExpired: a correct and trusted CMS signature with a
-	// certificate whose validity ended before the time it is validated at.
-	SignatureExpired SignatureStatus = "expired"
-	// SignatureNotYetValid: as SignatureExpired, for a certificate whose
-	// validity begins after that time.
-	SignatureNotYetValid SignatureStatus = "not_yet_valid"
 )
 
-const (
-	schemeEd25519 = "ed25519"
-	schemeCMS     = "cms"
-)
-
-// signFunc signs a payload; it runs outside any transaction (signTwice).
-type signFunc func(ctx context.Context, payload []byte) ([]byte, error)
+const schemeEd25519 = "ed25519"
 
 // Signature is a signature of one version or of the whole container.
 // Whether its key is trusted is the app's decision.
 type Signature struct {
 	ID        ID
 	Version   *ID    // nil for a signature of the container
-	Scheme    string // "ed25519" or "cms"
+	Scheme    string // "ed25519"; "cms" is reserved: Verify gives ErrUnsupportedVersion
 	Signer    string // display name; empty if none
-	PublicKey []byte // Ed25519 only; nil for CMS
+	PublicKey []byte // nil for a scheme without one
 	Payload   []byte // the exact signed bytes: RFC 8785 JSON
-	Signature []byte // Ed25519: 64 bytes; CMS: a detached SignedData (DER)
+	Signature []byte
 	CreatedAt time.Time
 }
 
@@ -71,19 +60,13 @@ type Signature struct {
 // name (at most 1 KiB; empty means none). A version in the trash cannot be
 // signed (ErrInTrash). A signed version is never pruned. A key that is not
 // Ed25519 returns a plain error.
-func (c *Container) SignVersion(ctx context.Context, file, version ID, key crypto.Signer, signer string) (ID, error) {
+func (g Signatures) SignVersion(ctx context.Context, file, version ID, key crypto.Signer, signer string) (ID, error) {
+	c := g.c
 	pub, err := ed25519Public(key)
 	if err != nil {
 		return ID{}, err
 	}
-	return c.signVersion(ctx, file, version, signer, schemeEd25519, pub, ed25519Sign(key))
-}
-
-// signVersion runs the checks of signing a version and stores what sign
-// makes of its payload.
-func (c *Container) signVersion(ctx context.Context, file, version ID, signer, scheme string, pub []byte,
-	sign signFunc) (ID, error) {
-	return c.signTwice(ctx, &version, signer, scheme, pub, sign, func(int64) ([]byte, error) {
+	return c.signTwice(ctx, &version, signer, key, pub, func(int64) ([]byte, error) {
 		if err := checkSigner(signer); err != nil {
 			return nil, err
 		}
@@ -108,12 +91,13 @@ func (c *Container) signVersion(ctx context.Context, file, version ID, signer, s
 }
 
 // signTwice runs the checks of a signing operation (after the new ID's) in a
-// read transaction, calls sign on the payload outside any transaction, so
-// that a slow signer or timestamper holds no lock of the file, and then runs
+// read transaction, signs the payload with key outside any transaction, so
+// that a slow signer (a hardware key, a remote service) holds no lock of the
+// file, and then runs
 // the same checks again in the write transaction before storing. A check
 // that fails there wins, and the signature is discarded; so is one of a
 // payload that changed in between.
-func (c *Container) signTwice(ctx context.Context, version *ID, signer, scheme string, pub []byte, sign signFunc,
+func (c *Container) signTwice(ctx context.Context, version *ID, signer string, key crypto.Signer, pub []byte,
 	checks func(now int64) ([]byte, error)) (ID, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -132,7 +116,7 @@ func (c *Container) signTwice(ctx context.Context, version *ID, signer, scheme s
 		return ID{}, err
 	}
 	signed := payload
-	sig, err := sign(ctx, signed)
+	sig, err := key.Sign(nil, signed, crypto.Hash(0))
 	if err != nil {
 		return ID{}, err
 	}
@@ -143,7 +127,7 @@ func (c *Container) signTwice(ctx context.Context, version *ID, signer, scheme s
 		if !bytes.Equal(payload, signed) {
 			return errors.New("amqhora: the container changed while signing; sign again")
 		}
-		return c.addSignature(ctx, sid, version, scheme, pub, sig, signer, payload, now)
+		return c.addSignature(ctx, sid, version, pub, sig, signer, payload, now)
 	})
 	if err != nil {
 		return ID{}, err
@@ -155,18 +139,13 @@ func (c *Container) signTwice(ctx context.Context, version *ID, signer, scheme s
 // every file outside the trash that has content, with its current version.
 // Later changes do not make the signature wrong; Verify reports them as
 // SignatureChanged.
-func (c *Container) SignContainer(ctx context.Context, key crypto.Signer, signer string) (ID, error) {
+func (g Signatures) SignContainer(ctx context.Context, key crypto.Signer, signer string) (ID, error) {
+	c := g.c
 	pub, err := ed25519Public(key)
 	if err != nil {
 		return ID{}, err
 	}
-	return c.signContainer(ctx, signer, schemeEd25519, pub, ed25519Sign(key))
-}
-
-// signContainer runs the checks of signing the container and stores what
-// sign makes of its payload.
-func (c *Container) signContainer(ctx context.Context, signer, scheme string, pub []byte, sign signFunc) (ID, error) {
-	return c.signTwice(ctx, nil, signer, scheme, pub, sign, func(now int64) ([]byte, error) {
+	return c.signTwice(ctx, nil, signer, key, pub, func(now int64) ([]byte, error) {
 		if err := checkSigner(signer); err != nil {
 			return nil, err
 		}
@@ -174,66 +153,10 @@ func (c *Container) signContainer(ctx context.Context, signer, scheme string, pu
 	})
 }
 
-func ed25519Sign(key crypto.Signer) signFunc {
-	return func(_ context.Context, payload []byte) ([]byte, error) {
-		return key.Sign(nil, payload, crypto.Hash(0))
-	}
-}
-
 // Verify checks a signature and compares what it covers with the container
-// as it is now. Whether an Ed25519 key is trusted is the app's decision. A
-// CMS signature needs trust anchors and a time (VerifyWith); without them it
-// is at best SignatureUntrusted.
-func (c *Container) Verify(ctx context.Context, id ID) (SignatureStatus, error) {
-	v, err := c.VerifyWith(ctx, id, VerifyOptions{})
-	return v.Status, err
-}
-
-// VerifyOptions are what verifying a CMS signature needs from the caller;
-// Ed25519 ignores them.
-type VerifyOptions struct {
-	// Anchors are the trust anchors: of each only the subject and the public
-	// key count, not its validity or extensions.
-	Anchors []*x509.Certificate
-	// Time is when the certificates must be valid, unless the signature has
-	// an RFC 3161 timestamp; needed with Anchors. The library has no clock of
-	// its own for this.
-	Time time.Time
-}
-
-// Verification is what VerifyWith finds. Besides Status, the fields are
-// set for CMS signatures only, as far as verifying got.
-type Verification struct {
-	Status SignatureStatus
-	// Signer is the signer's certificate; Chain the certification path from
-	// it to an anchor (signer first, anchor last), or as far as it was built.
-	// Revocation (OCSP, CRL) is the caller's to check with these. The
-	// certificates of the SignedData are read by the certificate profile
-	// (README 2.10), not by crypto/x509: only the fields the profile reads
-	// are set (and Subject and Issuer); x509.ParseCertificate(c.Raw) reads
-	// the others, if it accepts the certificate.
-	Signer *x509.Certificate
-	Chain  []*x509.Certificate
-	// SigningTime is the signing-time attribute, zero without one: what the
-	// signer claims, not used for validation.
-	SigningTime time.Time
-	// Timestamp is the genTime of the RFC 3161 timestamp, zero without one;
-	// TSAChain the path of the timestamp authority's certificate.
-	Timestamp time.Time
-	TSAChain  []*x509.Certificate
-	// ValidatedAt is the time the signer's path was validated at:
-	// Timestamp if there is one, else VerifyOptions.Time.
-	ValidatedAt time.Time
-}
-
-// VerifyWith checks a signature as Verify does; a CMS signature also against
-// the trust anchors and at the time of opts (README 2.10). A SignedData that
-// does not decode or is over a limit gives ErrCorrupt, one outside the
-// profile ErrUnsupportedVersion.
-func (c *Container) VerifyWith(ctx context.Context, id ID, opts VerifyOptions) (result Verification, err error) {
-	if len(opts.Anchors) > 0 && opts.Time.IsZero() {
-		return result, errors.New("amqhora: VerifyOptions with anchors needs a time")
-	}
+// as it is now. Whether the key is trusted is the app's decision.
+func (g Signatures) Verify(ctx context.Context, id ID) (status SignatureStatus, err error) {
+	c := g.c
 	err = c.view(ctx, func() error {
 		found, err := c.signatures(ctx, "WHERE id = ?", id[:])
 		if err != nil {
@@ -254,21 +177,16 @@ func (c *Container) VerifyWith(ctx context.Context, id ID, opts VerifyOptions) (
 				}
 			}
 		}
-		now := func() (SignatureStatus, error) { return c.payloadStatus(ctx, g, v) }
-		switch g.Scheme {
-		case schemeEd25519:
-			result.Status = SignatureInvalid
-			if verifyEd25519(g.PublicKey, g.Payload, g.Signature) {
-				result.Status, err = now()
-			}
-			return err
-		case schemeCMS:
-			result, err = verifyCMS(g.Signature, g.Payload, opts, now)
-			return err
+		if g.Scheme != schemeEd25519 {
+			return fail(CodeUnsupportedVersion, "%s signatures need a newer version of this package", g.Scheme)
 		}
-		return fail(CodeUnsupportedVersion, "%s signatures need a newer version of this package", g.Scheme)
+		status = SignatureInvalid
+		if verifyEd25519(g.PublicKey, g.Payload, g.Signature) {
+			status, err = c.payloadStatus(ctx, g, v)
+		}
+		return err
 	})
-	return result, err
+	return status, err
 }
 
 // payloadStatus compares a correct signature's payload with the container as
@@ -293,8 +211,9 @@ func (c *Container) payloadStatus(ctx context.Context, g Signature, v Version) (
 	return status, nil
 }
 
-// Signatures returns every signature, oldest first.
-func (c *Container) Signatures(ctx context.Context) (found []Signature, err error) {
+// All returns every signature, oldest first.
+func (g Signatures) All(ctx context.Context) (found []Signature, err error) {
+	c := g.c
 	err = c.view(ctx, func() error {
 		found, err = c.signatures(ctx, "ORDER BY created_at, id")
 		return err
@@ -302,8 +221,9 @@ func (c *Container) Signatures(ctx context.Context) (found []Signature, err erro
 	return found, err
 }
 
-// VersionSignatures returns the signatures of one version, oldest first.
-func (c *Container) VersionSignatures(ctx context.Context, version ID) (found []Signature, err error) {
+// OfVersion returns the signatures of one version, oldest first.
+func (g Signatures) OfVersion(ctx context.Context, version ID) (found []Signature, err error) {
+	c := g.c
 	err = c.view(ctx, func() error {
 		if _, err := c.version(ctx, version); err != nil {
 			return err
@@ -375,12 +295,8 @@ func checkSigner(signer string) error {
 	return nil
 }
 
-func (c *Container) addSignature(ctx context.Context, sid ID, version *ID, scheme string, pub, sig []byte,
+func (c *Container) addSignature(ctx context.Context, sid ID, version *ID, pub, sig []byte,
 	signer string, payload []byte, now int64) error {
-	var publicKey any // NULL for CMS
-	if pub != nil {
-		publicKey = pub
-	}
 	var v any
 	if version != nil {
 		v = version[:]
@@ -392,7 +308,7 @@ func (c *Container) addSignature(ctx context.Context, sid ID, version *ID, schem
 	_, err := c.conn.ExecContext(ctx,
 		"INSERT INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, created_at) "+
 			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		sid[:], scope, v, scheme, nullIfEmpty(signer), publicKey, payload, sig, now)
+		sid[:], scope, v, schemeEd25519, nullIfEmpty(signer), pub, payload, sig, now)
 	return err
 }
 

@@ -125,6 +125,14 @@ theorem setProperty_previews {key value s s'} (h : setProperty key value s = .ok
     s'.previews = s.previews := by simp only [setProperty] at h; same_previews h
 theorem removeProperty_previews {key s s'} (h : removeProperty key s = .ok s') :
     s'.previews = s.previews := by simp only [removeProperty] at h; same_previews h
+theorem setNodeProperty_previews {id key value s s'} (h : setNodeProperty id key value s = .ok s') :
+    s'.previews = s.previews := by simp only [setNodeProperty] at h; same_previews h
+theorem removeNodeProperty_previews {id key s s'} (h : removeNodeProperty id key s = .ok s') :
+    s'.previews = s.previews := by simp only [removeNodeProperty] at h; same_previews h
+theorem registerExtension_previews {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') :
+    s'.previews = s.previews := by simp only [registerExtension] at h; same_previews h
+theorem removeExtension_previews {name s s'} (h : removeExtension name s = .ok s') :
+    s'.previews = s.previews := by simp only [removeExtension] at h; same_previews h
 theorem softDeleteVersion_previews {file version now s s'} (h : softDeleteVersion file version now s = .ok s') :
     s'.previews = s.previews := by
   obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h; rfl
@@ -138,8 +146,7 @@ theorem signVersion_previews {file version sid signer key now s s'}
 theorem signContainer_previews {sid signer key now s s'}
     (h : signContainer sid signer key now s = .ok s') : s'.previews = s.previews := by
   simp only [signContainer] at h; same_previews h
-theorem augmentSignature_previews {sid a s s'} (h : augmentSignature sid a s = .ok s') :
-    s'.previews = s.previews := by rw [augmentSignature_shape h]
+
 theorem addKey_previews {wid secret label dataKey keyId now s s'}
     (h : addKey wid secret label dataKey keyId now s = .ok s') : s'.previews = s.previews := by
   simp only [addKey] at h; same_previews h
@@ -284,6 +291,10 @@ theorem op_previewInv {op : Op} {s s' : State} (inv : TreeInv s) (pi : PreviewIn
     rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩
     · exact pi
     · exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
+  | moveAs =>
+    rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩
+    · exact pi
+    · exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
   | softDelete =>
     obtain ⟨_, _, _, rfl⟩ := softDelete_checks h
     exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
@@ -365,13 +376,16 @@ theorem op_previewInv {op : Op} {s s' : State} (inv : TreeInv s) (pi : PreviewIn
   | copy => exact copy_previewInv pi h
   | setProperty => exact pi.of_eq (setProperty_previews h) (ids_mem_refl (setProperty_ok h).1)
   | removeProperty => exact pi.of_eq (removeProperty_previews h) (ids_mem_refl (removeProperty_ok h).1)
+  | setNodeProperty => exact pi.of_eq (setNodeProperty_previews h) (ids_mem_refl (setNodeProperty_ok h).1)
+  | removeNodeProperty => exact pi.of_eq (removeNodeProperty_previews h) (ids_mem_refl (removeNodeProperty_ok h).1)
+  | registerExtension => exact pi.of_eq (registerExtension_previews h) (ids_mem_refl (registerExtension_ok h).1)
+  | removeExtension => exact pi.of_eq (removeExtension_previews h) (ids_mem_refl (removeExtension_ok h).1)
   | softDeleteVersion => exact pi.of_eq (softDeleteVersion_previews h) (ids_mem_refl (softDeleteVersion_ok h).1)
   | restoreVersion => exact pi.of_eq (restoreVersion_previews h) (ids_mem_refl (restoreVersion_ok h).1)
   | gcBlobs => exact pi.of_eq (gcBlobs_previews h) (ids_mem_refl (gcBlobs_ok h).1)
   | signVersion => exact pi.of_eq (signVersion_previews h) (ids_mem_refl (signVersion_ok h).1)
   | signContainer => exact pi.of_eq (signContainer_previews h) (ids_mem_refl (signContainer_ok h).1)
   | verify => exact verify_ok h ▸ pi
-  | augmentSignature => exact pi.of_eq (augmentSignature_previews h) (ids_mem_refl (augmentSignature_ok h).1)
   | addKey => exact pi.of_eq (addKey_previews h) (ids_mem_refl (addKey_ok h).1)
   | unlock => exact pi.of_eq (unlock_previews h) (ids_mem_refl (unlock_ok h).1)
   | lock => exact pi.of_eq (lock_previews h) (ids_mem_refl (lock_ok h).1)

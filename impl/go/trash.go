@@ -6,13 +6,22 @@ import (
 	"fmt"
 )
 
+// Trash is the container's trash: deleting nodes and versions, restoring and
+// purging them, and emptying the trash. Get it with Container.Trash; it holds
+// no state of its own.
+type Trash struct{ c *Container }
+
+// Trash returns the container's trash group.
+func (c *Container) Trash() Trash { return Trash{c} }
+
 // KeepAll as a file's KeepCopies keeps every version: nothing is pruned.
 const KeepAll = -1
 
-// SoftDeleteVersion moves one version of a file to the trash. It returns
+// DeleteVersion moves one version of a file to the trash. It returns
 // ErrInTrash if the version is there already or the file is in the trash,
 // ErrNotWritable for a read-only file, and ErrIsHead for the current version.
-func (c *Container) SoftDeleteVersion(ctx context.Context, file, version ID) error {
+func (g Trash) DeleteVersion(ctx context.Context, file, version ID) error {
+	c := g.c
 	return c.change(ctx, func(now int64) error {
 		n, err := c.file(ctx, file)
 		if err != nil {
@@ -38,7 +47,8 @@ func (c *Container) SoftDeleteVersion(ctx context.Context, file, version ID) err
 
 // RestoreVersion takes one version of a file out of the trash. It returns
 // ErrNotInTrash unless the version is soft-deleted.
-func (c *Container) RestoreVersion(ctx context.Context, file, version ID) error {
+func (g Trash) RestoreVersion(ctx context.Context, file, version ID) error {
+	c := g.c
 	return c.change(ctx, func(int64) error {
 		n, err := c.file(ctx, file)
 		if err != nil {
@@ -97,12 +107,13 @@ func (c *Container) SetKeepCopies(ctx context.Context, file ID, copies int) erro
 	})
 }
 
-// EmptyTrash deletes for good everything in the trash that can be: every
+// Empty deletes for good everything in the trash that can be: every
 // soft-deleted node with everything inside it (unless something inside was
 // made non-deletable), then every soft-deleted version of a writable file
 // outside the trash. Their IDs are kept as tombstones. Content stays until
-// GCBlobs.
-func (c *Container) EmptyTrash(ctx context.Context) error {
+// CollectGarbage.
+func (g Trash) Empty(ctx context.Context) error {
+	c := g.c
 	return c.change(ctx, func(int64) error {
 		deleted, err := c.selectIDs(ctx, "SELECT id FROM nodes WHERE deleted_at IS NOT NULL")
 		if err != nil {
@@ -145,9 +156,10 @@ func (c *Container) EmptyTrash(ctx context.Context) error {
 	})
 }
 
-// GCBlobs deletes the content that no version uses any more, also no version
+// CollectGarbage deletes the content that no version uses any more, also no version
 // in the trash.
-func (c *Container) GCBlobs(ctx context.Context) error {
+func (g Maintenance) CollectGarbage(ctx context.Context) error {
+	c := g.c
 	return c.change(ctx, func(int64) error {
 		_, err := c.conn.ExecContext(ctx,
 			"DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)")
