@@ -27,3 +27,6 @@ bench/rust/target
 
 # macOS
 .DS_Store
+
+# containers made while trying the command line at the root
+/*.amqhora

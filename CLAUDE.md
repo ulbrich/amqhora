@@ -66,8 +66,8 @@ flowchart LR
   l["Lean model<br/>spec/Amqhora"] --> p["Proofs build"] --> v["Vectors.lean<br/>scenarios"] --> c["make conformance"] --> d["Dart"] --> g["Go"] --> doc["SPECIFICATION, README, TODO"] --> k["make check"]
 ```
 
-Checklist for a new operation, error code or limit (each item has been missed
-before):
+Checklist for a new operation, error code or limit (each item is easy to
+miss):
 
 1. **Lean.** `Basic.lean`: the `Error` case and its `code`, constants,
    validity functions, new `State` fields. `Tree.lean`, `Content.lean` or
@@ -83,10 +83,11 @@ before):
    error and every boundary (limit and limit + 1), the check order against
    neighbouring errors, and the slice's codes (`treeCodes`, `contentCodes`, …). The generator fails
    if a listed code is never produced or an invariant breaks after any step.
-4. **Implementations.** All three: the error code (`errors.dart`, `errors.go`,
-   `error.rs`), the operation with the same check order, the dump, and the
-   conformance runner (`test/conformance_test.dart`, `conformance_test.go`,
-   `src/tests.rs`). Add unit tests for
+4. **Implementations.** All four: the error code (`errors.dart`, `errors.go`,
+   `error.rs`, `Errors.kt`), the operation with the same check order, the
+   dump, and the conformance runner (`test/conformance_test.dart`,
+   `conformance_test.go`, `tests/conformance.rs`, `ConformanceTest.kt`). If
+   the command line (`cli/`) uses the operation, update it and its tests. Add unit tests for
    what the conformance tests cannot reach (opening damaged files, rollback).
 5. **Docs.** SPECIFICATION.md: concepts (section 2), operation table (3.1),
    error table (3.2), check order (3.3), limits (R13), the status counts in

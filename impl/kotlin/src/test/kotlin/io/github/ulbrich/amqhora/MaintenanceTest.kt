@@ -139,7 +139,7 @@ class MaintenanceTest {
         }
     }
 
-    // A file written before the optimisation indexes were added opens; check reports each one missing, repair creates
+    // A file without the optimisation indexes opens; check reports each one missing, repair creates
     // it as the schema has it, and the file then has the schema of a new one.
     @Test
     fun missingOptimisationIndexesAreAcceptedAndRepaired() {

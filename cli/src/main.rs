@@ -32,7 +32,7 @@ fn main() -> ExitCode {
         Cmd::Init(a) => commands::init(&file, a),
         command => match amqhora::Container::open(&file, amqhora::OpenOptions::new()) {
             Err(e) => Err(Failure::from(e).at(&file.display().to_string())),
-            Ok(c) => run(&c, command),
+            Ok(c) => run(&c, command).map_err(|f| f.with_paths(&c)),
         },
     };
     match result {

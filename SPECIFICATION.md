@@ -890,15 +890,16 @@ the row says so, by unit tests); 📐 designed in this document, not implemented
 | Extension tables | `register_extension`, `remove_extension`, `extension`, `extensions` (2.14) | ✅ |
 | Search | `search(query, limit)`, `refresh_search`, `drop_search` (2.14) | ✅ |
 | Reading the tree | `node`, `children`, `is_in_trash`, `node_at(path)`, `path_of` | ✅ |
+| Reading the tree | `role(id)`: the node's role, if any; `CORRUPT` for one that is not UTF-8; unit-tested | ✅ |
 | Changing the tree | `create_folder`, `create_file`, `rename`, `move` | ✅ |
-| Changing the tree | `move_as(id, into, name)`: `move` and `rename` in one change (2.1) | Go ✅; Dart, Rust, Kotlin 📐 |
+| Changing the tree | `move_as(id, into, name)`: `move` and `rename` in one change (2.1) | ✅ |
 | Trash | `soft_delete`, `restore`, `purge` | ✅ |
 | Trash | `empty_trash`, `gc_blobs` | ✅ |
 | Flags | `set_writable`, `set_deletable` | ✅ |
 | Content | `write`, `read` (head or any version), `version`, `versions` | ✅ |
 | Content | `create_file_with_content`: `create_file` and its first `write` in one transaction | ✅ |
 | Content | Streaming reads (a byte range) and writes (2.4) | ✅ |
-| Content | Streamed creation: `create_file_with_content` with the content in pieces (2.4) | Go ✅; Rust partly; Dart, Kotlin 📐 |
+| Content | Streamed creation: `create_file_with_content` with the content in pieces (2.4) | ✅ |
 | Content | `copy` (a file, or a folder with what is inside) | ✅ |
 | Versions | `set_head`, `revert` | ✅ |
 | Versions | `soft_delete_version`, `restore_version`, `set_keep_copies` (pruning) | ✅ |
@@ -1786,8 +1787,8 @@ CREATE TABLE nodes (
 CREATE UNIQUE INDEX nodes_one_root    ON nodes(type) WHERE type = 'root';
 CREATE UNIQUE INDEX nodes_unique_name ON nodes(parent_id, coalesce(name_mac, name)) WHERE deleted_at IS NULL;
 CREATE INDEX        nodes_trash       ON nodes(deleted_at) WHERE deleted_at IS NOT NULL;
--- Optimisation only: subtree walks and the foreign key checks on parent_id and head_version_id. A file may lack
--- these two (written before they were added); readers accept that and `repair` adds them.
+-- Optimisation only: subtree walks and the foreign key checks on parent_id and head_version_id. A file without
+-- these two is still a container (R9); `check` reports them missing and `repair` adds them.
 CREATE INDEX        nodes_parent      ON nodes(parent_id);
 CREATE INDEX        nodes_head        ON nodes(head_version_id);
 

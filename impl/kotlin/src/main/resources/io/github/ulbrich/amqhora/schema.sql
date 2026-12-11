@@ -53,8 +53,8 @@ CREATE TABLE nodes (
 CREATE UNIQUE INDEX nodes_one_root    ON nodes(type) WHERE type = 'root';
 CREATE UNIQUE INDEX nodes_unique_name ON nodes(parent_id, coalesce(name_mac, name)) WHERE deleted_at IS NULL;
 CREATE INDEX        nodes_trash       ON nodes(deleted_at) WHERE deleted_at IS NOT NULL;
--- Optimisation only: subtree walks and the foreign key checks on parent_id and head_version_id. A file may lack
--- these two (written before they were added); readers accept that and `repair` adds them.
+-- Optimisation only: subtree walks and the foreign key checks on parent_id and head_version_id. A file without
+-- these two is still a container (R9); `check` reports them missing and `repair` adds them.
 CREATE INDEX        nodes_parent      ON nodes(parent_id);
 CREATE INDEX        nodes_head        ON nodes(head_version_id);
 

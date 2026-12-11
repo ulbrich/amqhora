@@ -168,8 +168,8 @@ func schemaSQL(t *testing.T, path string) map[string]string {
 	return out
 }
 
-// A file written before the optimisation indexes nodes_parent and
-// nodes_head were added opens; Check reports each missing one, and Repair
+// A file without the optimisation indexes nodes_parent and
+// nodes_head opens; Check reports each missing one, and Repair
 // creates it.
 func TestMissingOptimisationIndexesAreAcceptedAndRepaired(t *testing.T) {
 	ctx := context.Background()

@@ -168,7 +168,7 @@ fn foreign_schema_objects_are_refused() {
     open(&t.path).unwrap().close().unwrap();
 }
 
-// A file written before the two optimisation indexes were added opens; any
+// A file without the two optimisation indexes opens; any
 // other change of them is still refused.
 #[test]
 fn optimisation_indexes_may_be_missing() {

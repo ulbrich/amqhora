@@ -165,9 +165,9 @@ made non-deletable. The generator checks every merge instead: the result is
 copy or with itself changes nothing and reports no conflict (`Merge.isNew`:
 a merge reports only what it changed in the copy merged into). Cases with
 three copies merge them in between, so the result of one merge meets the
-others again. The check found that renumbering could
-give a version string longer than 255 bytes; such a version now gets a
-shorter string by a fallback rule (`Merge.renumber`, conflict `too_long`).
+others again. Renumbering can give a version string longer than 255 bytes;
+such a version gets a shorter string by a fallback rule (`Merge.renumber`,
+conflict `too_long`).
 
 "Proven for every container" means: the new container has the property, and
 every operation keeps it (`Reachable` in `Proofs.lean`). "Checked" means

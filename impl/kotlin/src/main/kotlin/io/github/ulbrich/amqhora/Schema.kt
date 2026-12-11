@@ -44,8 +44,8 @@ private fun canonicalPair(): Pair<Map<String, SchemaObject>, Map<String, String>
     canonicalSchema.getOrElse { throw InternalException("the canonical schema does not build", it) }
 
 /**
- * The indexes of the canonical schema that only make queries faster. A file written before they were added lacks
- * them; it is accepted (R12), [Maintenance.check] reports them and [Maintenance.repair] creates them.
+ * The indexes of the canonical schema that only make queries faster. A file without them is accepted (R9),
+ * [Maintenance.check] reports them and [Maintenance.repair] creates them.
  */
 internal val OPTIMISATION_INDEXES: List<String> = listOf("nodes_parent", "nodes_head", "tombstones_version")
 
@@ -140,7 +140,7 @@ internal fun Session.checkSchema() {
         }
     }
     for ((name, want) in canonical) {
-        // a file written before the optimisation indexes were added
+        // a file without the optimisation indexes
         if (name in OPTIMISATION_INDEXES && name !in found) continue
         if (found[name] != want) throw fail(Code.NOT_A_CONTAINER, "schema object $name is missing or changed")
     }

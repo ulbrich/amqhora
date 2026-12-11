@@ -60,8 +60,8 @@ transaction, so a failed write leaves no empty file behind;
 
 The tree and the content are methods of `Container`: `create_folder`,
 `create_file` (and `…_with` variants that take `NodeOptions`),
-`create_file_with_content`, `create_file_from`, `rename`, `move_node`, `copy`,
-`copy_as`, `root`, `node`, `role`, `children`, `all_children`, `node_at`,
+`create_file_with_content`, `create_file_from`, `rename`, `move_node`, `move_as`
+(a move under a new name, in one transaction), `copy`, `root`, `node`, `role` (the app's role of a node, if any), `children`, `all_children`, `node_at`,
 `path_of`, `set_writable`,
 `set_deletable`, `write`, `write_from`, `read`, `read_version`, `open_reader`
 (with `ReadOptions`), `version`, `versions`, `set_head`, `revert`,

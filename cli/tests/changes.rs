@@ -38,7 +38,8 @@ fn cp_into_a_folder_or_to_a_new_name() {
     e.ok(&["cp", "/a.txt", "/b ü.txt"]);
     e.ok(&["cp", "a.txt", "Other/c.txt"]);
     assert_eq!(e.ok(&["cat", "/Other/c.txt"]), "a2");
-    e.fails(&["cp", "/a.txt", "/b ü.txt"], "NAME_TAKEN");
+    // onto an existing file: a new version of it (cp_onto_an_existing_file_writes_a_new_version)
+    assert!(e.ok(&["cp", "/a.txt", "/b ü.txt"]).contains("updated /b ü.txt"));
     e.fails(&["cp", "/a.txt", "/Nope/c.txt"], "NOT_FOUND");
     e.fails(&["cp", "/nope", "/c"], "NOT_FOUND");
     e.fails(&["cp", "/a.txt", "/a.txt/c"], "NOT_A_FOLDER");
@@ -160,4 +161,119 @@ fn rmdir_trashes_only_empty_folders() {
     assert_eq!(v["trashed"][1]["path"], "/Other");
     assert_eq!(e.ok(&["ls", "-a", "/Docs"]), "Sub/ (in trash)\n");
     assert_eq!(e.ok(&["ls", "-a"]), "Docs/\nOther/ (in trash)\na.txt\n");
+}
+
+/// True if `s` holds something shaped like a UUID (8-4-4-4-12 hex digits).
+fn has_uuid(s: &str) -> bool {
+    let b = s.as_bytes();
+    (0..b.len().saturating_sub(35)).any(|i| {
+        b[i..i + 36]
+            .iter()
+            .enumerate()
+            .all(|(j, c)| if [8, 13, 18, 23].contains(&j) { *c == b'-' } else { c.is_ascii_hexdigit() })
+    })
+}
+
+#[test]
+fn errors_name_folders_by_path_not_by_id() {
+    let e = sample();
+    e.ok(&["cp", "/a.txt", "/Docs/a.txt"]);
+    // a new name in another folder, taken there: the folder is shown as /Docs
+    let err = e.fails(&["mv", "/Docs/Sub/x.txt", "/Docs/a.txt"], "NAME_TAKEN");
+    assert!(!has_uuid(&err), "{err}");
+    assert!(err.contains("/Docs"), "{err}");
+    // the root is shown as /
+    e.ok(&["cp", "/Docs/a.txt", "/b.txt"]);
+    let err = e.fails(&["mv", "/b.txt", "/a.txt"], "NAME_TAKEN");
+    assert!(!has_uuid(&err), "{err}");
+    // the same with --json
+    let out = e.run(&["--json", "mv", "/b.txt", "/a.txt"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("NAME_TAKEN") && !has_uuid(&err), "{err}");
+}
+
+#[test]
+fn cp_onto_itself_says_so_and_changes_nothing() {
+    let e = sample();
+    let before = e.ok(&["ls", "-a", "/"]);
+    let cases: [&[&str]; 4] = [
+        &["cp", "/a.txt", "/a.txt"],
+        &["cp", "a.txt", "/a.txt"],
+        &["cp", "/a.txt", "/"],
+        &["cp", "-r", "/Docs/Sub", "/Docs"],
+    ];
+    for args in cases {
+        let err = e.fails(args, "SAME_FILE");
+        assert!(err.contains("same"), "{args:?}: {err}");
+        assert!(!has_uuid(&err), "{err}");
+    }
+    assert_eq!(e.ok(&["ls", "-a", "/"]), before);
+    assert_eq!(e.ok(&["ls", "-a", "/Docs"]), "Sub/\n");
+}
+
+#[test]
+fn cp_of_a_folder_into_itself_copies_it_as_it_was() {
+    let e = sample();
+    e.ok(&["cp", "-r", "/Docs", "/Docs"]);
+    assert_eq!(e.ok(&["ls", "/Docs"]), "Docs/\nSub/\n");
+    assert_eq!(e.ok(&["ls", "/Docs/Docs"]), "Sub/\n");
+}
+
+#[test]
+fn cp_onto_an_existing_file_writes_a_new_version() {
+    let e = sample();
+    e.ok(&["cp", "/Docs/Sub/x.txt", "/b.txt"]);
+    let id_before = id(&e, "/b.txt");
+    // a.txt holds "a2"; b.txt holds "x"
+    let out = e.ok(&["cp", "-m", "from a", "--author", "Jo", "/a.txt", "/b.txt"]);
+    assert!(out.contains("/b.txt") && out.contains("version 2"), "{out}");
+    assert_eq!(e.ok(&["cat", "/b.txt"]), "a2");
+    assert_eq!(id(&e, "/b.txt"), id_before, "the same file, not a new one");
+    let stat = e.json(&["stat", "/b.txt"]);
+    assert_eq!(stat["head"]["label"], "2", "{stat}");
+    assert_eq!(stat["head"]["comment"], "from a", "{stat}");
+    assert_eq!(stat["head"]["author"], "Jo", "{stat}");
+    // the source is unchanged
+    assert_eq!(e.ok(&["cat", "/a.txt"]), "a2");
+}
+
+#[test]
+fn cp_into_a_folder_replaces_a_file_of_the_same_name() {
+    let e = sample();
+    e.ok(&["cp", "/a.txt", "/Other/"]);
+    e.ok(&["cp", "/Docs/Sub/x.txt", "/x.txt"]);
+    e.ok(&["mv", "/x.txt", "/a2.txt"]);
+    // /Other/a.txt exists: a second cp into /Other/ makes a version, not NAME_TAKEN
+    e.ok(&["cp", "/a.txt", "/Other/"]);
+    assert_eq!(e.json(&["stat", "/Other/a.txt"])["head"]["label"], "2");
+}
+
+#[test]
+fn cp_onto_an_existing_file_with_json_reports_the_version() {
+    let e = sample();
+    e.ok(&["cp", "/Docs/Sub/x.txt", "/b.txt"]);
+    let j = e.json(&["cp", "/a.txt", "/b.txt"]);
+    let f = &j["files"][0];
+    assert_eq!(f["action"], "updated", "{j}");
+    assert_eq!(f["path"], "/b.txt", "{j}");
+    assert_eq!(f["version"], "2", "{j}");
+}
+
+#[test]
+fn cp_of_a_folder_onto_a_file_fails_and_changes_nothing() {
+    let e = sample();
+    e.fails(&["cp", "-r", "/Docs", "/a.txt"], "NOT_A_FOLDER");
+    assert_eq!(e.ok(&["cat", "/a.txt"]), "a2");
+}
+
+#[test]
+fn cp_onto_a_file_that_keeps_its_versions_keeps_the_old_content() {
+    let e = sample();
+    e.ok(&["cp", "/Docs/Sub/x.txt", "/b.txt"]);
+    let c = e.container();
+    let b = c.node_at("b.txt").unwrap().id;
+    c.set_keep_copies(b, None).unwrap();
+    drop(c);
+    e.ok(&["cp", "/a.txt", "/b.txt"]);
+    assert_eq!(e.json(&["stat", "/b.txt"])["versions"], 2);
 }

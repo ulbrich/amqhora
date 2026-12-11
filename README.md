@@ -423,7 +423,9 @@ has the details and the test counts.
 `ls`, `tree`, `stat`, `cat`, `cp`, `mv`, `mkdir`, `rmdir` and `rm`, with
 `--json` output and the library's error codes. `cp` addresses the local file
 system as in `scp`, with `host:PATH`; copying to an existing file writes a new
-version. `rm` moves to the trash.
+version, both from `host:` and within the container. `rm` moves to the trash.
+Error messages name nodes by path. `amqhora completion bash|zsh|fish|powershell`
+writes a shell completion script.
 
 ```sh
 make cli-install   # or: cargo install --path cli

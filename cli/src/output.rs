@@ -53,6 +53,26 @@ impl Failure {
         self
     }
 
+    /// The same failure with every node ID in its message replaced by the
+    /// node's path (`/` for the root), which says more to a person. An ID
+    /// whose node cannot be found stays as it is.
+    pub fn with_paths(mut self, c: &amqhora::Container) -> Failure {
+        let mut out = String::with_capacity(self.message.len());
+        let mut rest = self.message.as_str();
+        while let Some(i) = uuid_at(rest) {
+            out.push_str(&rest[..i]);
+            let text = &rest[i..i + 36];
+            match amqhora::Id::parse(text).and_then(|id| c.path_of(id)) {
+                Ok(path) => out.push_str(&shown(&path)),
+                Err(_) => out.push_str(text),
+            }
+            rest = &rest[i + 36..];
+        }
+        out.push_str(rest);
+        self.message = out;
+        self
+    }
+
     /// Writes the failure to stderr.
     pub fn print(&self, as_json: bool) {
         let mut err = io::stderr().lock();
@@ -140,6 +160,17 @@ impl Failure {
         self.message = format!("{}: {}", path.display(), self.message);
         self
     }
+}
+
+/// Where the first UUID-shaped text (8-4-4-4-12 hex digits) starts in `s`.
+fn uuid_at(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    (0..b.len().saturating_sub(35)).find(|&i| {
+        b[i..i + 36]
+            .iter()
+            .enumerate()
+            .all(|(j, c)| if [8, 13, 18, 23].contains(&j) { *c == b'-' } else { c.is_ascii_hexdigit() })
+    })
 }
 
 #[cfg(test)]

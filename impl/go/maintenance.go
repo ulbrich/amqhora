@@ -38,8 +38,8 @@ const (
 	// ProblemDamagedContent: chunks missing, of the wrong size, or not
 	// matching the content's hash.
 	ProblemDamagedContent ProblemKind = "damaged_content"
-	// ProblemMissingIndex: an index that only speeds things up is missing
-	// (files written before it was added); Repair creates it.
+	// ProblemMissingIndex: an index that only speeds things up is missing;
+	// the file is still a container (R9). Repair creates it.
 	ProblemMissingIndex ProblemKind = "missing_index"
 	// ProblemMissingExtensionTable: the register of extension tables names a
 	// table the file does not have. Registering may come before the table

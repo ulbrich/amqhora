@@ -124,7 +124,7 @@ From the run of 10 December 2026 in `results.md` (Linux VM on Apple Silicon,
 mains power, nothing else running). A peak is a median more than 3× that of
 the fastest language. **There is none.**
 
-**The largest ratios left, all below 3×:**
+**The largest ratios, all below 3×:**
 
 | Workload | Language | × fastest | Cause |
 |---|---|--:|---|
@@ -134,25 +134,23 @@ the fastest language. **There is none.**
 | 11 open | Go | 1.8× | `PRAGMA quick_check` in modernc's SQLite (translated C) |
 | 6b unlock | Go, Kotlin | 1.6× | Argon2id without SIMD (no arm64 assembly in Go; Bouncy Castle is plain Java) |
 
-**Changes since the run of 9 December (median):**
+**Trade-offs by design:**
 
-| Workload | Before | Now | Why |
-|---|---|---|---|
-| 4 large read, Dart | 563 ms | 146 ms | SHA-256 from the system's library (OpenSSL here, CommonCrypto on Apple), which uses the CPU's SHA instructions |
-| 4 large write, Dart | 737 ms | 351 ms | The same |
-| 12 check, Dart | 20.3 ms | 13.0 ms | The same |
-| 9 export-zip, all | 70–137 ms | 88–151 ms | Slower by design: the export streams each file and reads it twice (CRC-32 and size, then the data), so memory no longer grows with the file |
-| 10 merge, Dart, Rust, Kotlin | 55–137 ms | 68–156 ms | About 15–25 % slower: the report now compares each conflict with the copy merged into (only what this merge changed); the tree fix builds its depth-first order on every merge |
+- **ZIP export** reads each file twice, once for its CRC-32 and size and once
+  for the data, so that memory stays flat however large a file is.
+- **Merge** compares each conflict with the copy merged into, so that the
+  report holds only what this merge changed, and builds the depth-first order
+  of the tree on every merge.
+- **Dart hashing** uses the system's SHA-256 (OpenSSL, or CommonCrypto on
+  Apple), which uses the CPU's SHA instructions.
 
 **Growth with size.** `seal`, `merge` and `check` grow linearly with the size
-of the workload (scale 0.5 → 1 → 2, all four languages, measured on
-9 December after the indexes `nodes_parent` and `nodes_head`). The merge tree
-fix is O(n log n) also on the crafted shape that was quadratic before
-(tests in each language's merge tests).
+of the workload (scale 0.5 → 1 → 2, all four languages). Repairing the tree
+in a merge is O(n log n), also on a crafted shape that a naive walk makes
+quadratic (tests in each language's merge tests).
 
 **Spread between runs.** Workloads 1, 2, 6a (write) and 8 (sign) commit one
 durable transaction per operation and spend about two thirds of their time
 waiting for `fsync`. Their spread (up to 1.5× between fastest and slowest
 run) moves all languages at once: it comes from the host's storage, not from
-the libraries. Run the benchmark on mains power: on battery the timings were
-visibly distorted.
+the libraries. Run the benchmark on mains power: on battery the timings are distorted.

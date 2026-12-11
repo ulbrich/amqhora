@@ -187,8 +187,10 @@ fn options_of_the_other_direction_are_usage_errors() {
     let l = host(e.local("a.txt", b"A"));
     e.ok(&["cp", &l, "/a.txt"]);
     for args in [
-        &["cp", "-m", "x", "/a.txt", "/b.txt"][..],
+        &["cp", "-m", "x", "/a.txt", &host(e.path("x"))][..],
         &["cp", "-p", "/a.txt", &host(e.path("x"))],
+        &["cp", "-p", "/a.txt", "/b.txt"],
+        &["cp", "--type", "text/plain", "/a.txt", "/b.txt"],
         &["cp", "--type", "text/plain", "/a.txt", &host(e.path("x"))],
         &["cp", "-f", &l, "/a.txt"],
         &["cp", "-f", "/a.txt", "/c.txt"],

@@ -16,7 +16,7 @@ prefix; only host: is known. Write a container path whose first name contains
 
 Environment:
   AMQHORA_FILE     The container, if -f/--file is not given
-  AMQHORA_AUTHOR   The author of new versions (cp from host:), if --author is not given
+  AMQHORA_AUTHOR   The author of new versions cp writes, if --author is not given
 
 Exit codes:
   0  success
@@ -77,7 +77,8 @@ Locations: a plain path is in the container; host:PATH is on the local file
 system (relative to the current directory; host:- is stdin or stdout). A
 container path whose first name contains ':' must start with '/' (/host:notes).
 
-Within the container: the library's copy (new IDs, one version, no history).
+Within the container: the library's copy (new IDs, one version, no history);
+onto an existing file, the source's content becomes a new version of it.
 From host: DEST an existing file gets a new version; into an existing folder DEST
 (or one written with a trailing /) files are created or updated by name;
 otherwise a new file is made at DEST.
@@ -108,7 +109,7 @@ Example:
     /// Move empty folders to the trash
     #[command(after_help = "\
 A folder counts as empty if everything in it is in the trash already.
-Nothing is deleted for good; the trash commands will follow.
+Nothing is deleted for good; trash commands are planned.
 
 Example:
   amqhora rmdir /Old")]
@@ -117,7 +118,7 @@ Example:
     /// Move files (with -r also folders) to the trash
     #[command(after_help = "\
 Nothing is deleted for good: rm moves nodes to the trash, from where they can be
-restored. The trash commands (list, restore, purge, empty) will follow.
+restored. Trash commands (list, restore, purge, empty) are planned.
 
 Example:
   amqhora rm -r /Docs/old")]
@@ -277,10 +278,10 @@ pub struct CpArgs {
     /// To host: overwrite existing local files
     #[arg(short = 'f', long)]
     pub force: bool,
-    /// From host: the version comment
+    /// The comment of new versions (copies into the container)
     #[arg(short = 'm', long = "message", value_name = "TEXT")]
     pub message: Option<String>,
-    /// From host: the author of the new versions
+    /// The author of new versions (copies into the container)
     #[arg(long, value_name = "TEXT", env = "AMQHORA_AUTHOR")]
     pub author: Option<String>,
     /// From host: the media type [default: the file's current one, else guessed from the extension]

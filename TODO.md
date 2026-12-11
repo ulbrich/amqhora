@@ -53,7 +53,7 @@ each with `--json`, tests that run the binary, and a row in `cli/README.md`:
   claim and makes a new empty folder between that check and the rename still
   has theirs replaced. Closing it needs `renameat2` through FFM (Java 22+,
   `--enable-native-access`) or JNI. Other platforms
-  check first and then rename, as before.
+  check first and then rename.
 - Folder import opens each listed file without following a link and checks
   that it is the file listed (device and inode). Dart, Go and Rust open
   every folder on the way with `openat` and check it on Linux and macOS, and

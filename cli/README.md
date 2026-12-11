@@ -58,7 +58,7 @@ the container is `AMQHORA_FILE`; with neither, it is a usage error.
 | Variable | Meaning |
 |---|---|
 | `AMQHORA_FILE` | The container, if `-f/--file` is not given |
-| `AMQHORA_AUTHOR` | The author of the versions `cp` from `host:` writes, if `--author` is not given; else none |
+| `AMQHORA_AUTHOR` | The author of the versions `cp` writes, if `--author` is not given; else none |
 
 ## Paths
 
@@ -86,7 +86,7 @@ trash are not found by path; `ls -a` shows them.
   `a:b`.
 
 The other commands work on container paths only; a `host:` path there is a
-usage error. `mv` between `host:` and the container is not supported yet.
+usage error. `mv` between `host:` and the container is 📐.
 
 ## Commands
 
@@ -109,17 +109,21 @@ usage error. `mv` between `host:` and the container is not supported yet.
 
 | Direction | What it does |
 |---|---|
-| Container to container | The library's copy (new IDs, one version, no history). Into DEST if it is an existing folder, else to DEST's parent under DEST's name |
+| Container to container | The library's copy (new IDs, one version, no history). Into DEST if it is an existing folder, else to DEST's parent under DEST's name. If a file of that name is there already, the source's current content becomes a new version of it, with the source's media type (`-m`, `--author`), as `cp host:` does |
 | `cp host:SRC... DEST` | An existing file DEST gets a new version; into an existing folder DEST (or one written with a trailing `/`) files are created or updated by name; otherwise a new file is made at DEST. `host:-` reads stdin. `-m` comment, `--author`, `--type`, `-p` creates missing folders, `-r` copies directories |
 | `cp SRC... host:DEST` | Copies files out; `host:-` is stdout. `-r` copies folders to local directories. Existing local files are never overwritten without `-f/--force` |
 | `cp host:A host:B` | A usage error: use your shell |
 
-`-m`, `--type` and `-p` only apply from `host:`, and `-f` only to `host:`;
-elsewhere they are usage errors.
+`--type` and `-p` only apply from `host:`, `-m` and `--author` only into the
+container, and `-f` only to `host:`; elsewhere they are usage errors.
+
+A file keeps its previous versions only as its `keep_copies` setting says; new
+files keep none (SPECIFICATION 2.3), so writing a new version over a file
+replaces its content unless the file keeps copies.
 
 Nothing is deleted for good: `rm` and `rmdir` move nodes to the trash, with
 everything in them. Commands for the trash, history, properties, search,
-exchange, maintenance and keys follow ([TODO.md](../TODO.md)).
+exchange, maintenance and keys are 📐 ([TODO.md](../TODO.md)).
 
 Details:
 
@@ -161,7 +165,7 @@ A value that is not set is `null`. These field names are stable:
 | `ls` | `path`, `entries`: `name`, `path`, `id`, `type` (`root`, `folder`, `file`), `size`, `version`, `media_type`, `modified`, `read_only`, `protected`, `sealed`, `in_trash` |
 | `tree` | The node: `name`, `type`, `id`, and for folders `children`, each the same; the top one adds `path` |
 | `stat` | `id`, `type`, `name`, `path`, `role`, `read_only`, `protected`, `sealed_name`, `in_trash`, `keep_copies`, `change_count`, `created_at`, `updated_at`, `changed_at`, `versions` (a count), `head` (`id`, `label`, `size`, `media_type`, `author`, `comment`, `created_at`, `sealed`, `hash`), `properties` |
-| `cp` within the container | `files`: `source`, `path`, `id` |
+| `cp` within the container | `files`: `source`, `path`, `id`, `action` (`copied`, or `updated` with `version`, `size`, `media_type`, `same_content` as for `cp host:`) |
 | `cp` from `host:` | `files`: `local` (`-` for stdin), `path`, `id`, `action` (`created`, `updated`), `version`, `size`, `media_type`, `same_content` |
 | `cp` to `host:` | `files`: `path`, `local`, `size` |
 | `mv` | `source`, `path`, `id` |
@@ -184,13 +188,15 @@ implementation: `NOT_FOUND`, `NAME_TAKEN`, `IN_TRASH`, `NOT_A_FOLDER`,
 `INVALID_NAME`, `INVALID_MEDIA_TYPE`, `LOCKED`, `NOT_A_CONTAINER`,
 `CORRUPT` and the others of
 [SPECIFICATION.md, section 3.2](../SPECIFICATION.md#3-operations-and-errors).
-The command line adds its own for what the format does not cover:
+Messages name nodes by their path (`/` for the root), never by ID. The
+command line adds its own for what the format does not cover:
 
 | Code | Meaning |
 |---|---|
 | `EXISTS` | A local file (or the container for `init`) exists; `cp` to `host:` needs `-f/--force` |
 | `IS_A_FOLDER` | A folder or local directory without `-r`, or a folder copied to `host:-` |
 | `NOT_EMPTY` | `rmdir` of a folder with something in it that is not in the trash |
+| `SAME_FILE` | `cp` within the container to the place the source already is (`cp /a /a`, or `cp /a /` for a file in the root); nothing is copied |
 | `IO` | A local file or the container file cannot be read or written |
 | `INVALID_ARGUMENT` | An option the library refuses, such as a chunk size of 0 |
 | `SQLITE`, `CONTENT_CHANGED`, `INTERNAL` | The library's errors outside the format |

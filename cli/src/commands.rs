@@ -292,6 +292,12 @@ fn destination(c: &Container, dest: &str) -> Result<(Node, Option<String>), Fail
     Ok((paths::folder(c, parent)?, Some(name.to_string())))
 }
 
+/// Where a copy named `name` in `folder` would be, as a path.
+fn shown_dest(c: &Container, folder: Id, name: Option<&String>) -> Result<String, Failure> {
+    let parent = paths::path_of(c, folder)?;
+    Ok(paths::join(&parent, name.map_or("", String::as_str)))
+}
+
 fn moved(c: &Container, source: String, id: Id) -> Result<Report, Failure> {
     Ok(Report::new("", json!({"source": source, "path": paths::path_of(c, id)?, "id": id.to_string()})))
 }
@@ -319,12 +325,17 @@ pub fn cp(c: &Container, a: CpArgs) -> Result<Report, Failure> {
             content::put(c, &a, &hosts, dest)
         }
         (false, dest) => {
-            if a.message.is_some() || a.media_type.is_some() || a.parents {
-                output::usage("-m, --type and -p apply only when copying from host:");
+            if a.media_type.is_some() || a.parents {
+                output::usage("--type and -p apply only when copying from host:");
             }
             let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
             match dest {
-                Location::Host(local) => content::get(c, &a, &sources, local),
+                Location::Host(local) => {
+                    if a.message.is_some() || a.author.is_some() {
+                        output::usage("-m and --author apply only when copying into the container");
+                    }
+                    content::get(c, &a, &sources, local)
+                }
                 Location::Container(dest) => {
                     if a.force {
                         output::usage("-f/--force applies only when copying to host:");
@@ -346,14 +357,76 @@ fn copy(c: &Container, a: &CpArgs, sources: &[&str], dest: &str) -> Result<Repor
         }
         let source = paths::path_of(c, src.id)?;
         let (folder, name) = if sources.len() > 1 { (paths::folder(c, dest)?, None) } else { destination(c, dest)? };
+        // the copy would take the source's own place: say so rather than NAME_TAKEN
+        let target = name.as_ref().or(src.name.as_ref());
+        if src.parent == Some(folder.id) && target.is_some() && target == src.name.as_ref() {
+            return Err(Failure::new(
+                "SAME_FILE",
+                format!("{source} and {} are the same; nothing copied", shown_dest(c, folder.id, target)?),
+            ));
+        }
+        // a file of that name is there already: replacing it writes a new version
+        let target_path = shown_dest(c, folder.id, target)?;
+        if target.is_some()
+            && let Some(existing) = paths::find(c, &target_path)?
+        {
+            if !(existing.is_file() && src.is_file()) {
+                let what = if existing.is_file() { "a file" } else { "a folder" };
+                return Err(Failure::new(
+                    "NOT_A_FOLDER",
+                    format!("{target_path} is {what}; cannot copy {source} onto it"),
+                ));
+            }
+            files.push(replace(c, a, &src, &source, &existing, &target_path)?);
+            continue;
+        }
         let id = match &name {
             None => c.copy(src.id, folder.id),
             Some(name) => c.copy_as(src.id, folder.id, name),
         }
         .map_err(|e| Failure::from(e).at(dest))?;
-        files.push(json!({"source": source, "path": paths::path_of(c, id)?, "id": id.to_string()}));
+        files.push(json!({"source": source, "path": paths::path_of(c, id)?, "id": id.to_string(), "action": "copied"}));
     }
-    Ok(Report::new("", json!({"files": files})))
+    let mut text = String::new();
+    for f in files.iter().filter(|f| f["action"] == "updated") {
+        let same = if f["same_content"] == true { " (same content as before)" } else { "" };
+        text.push_str(&format!(
+            "updated {}: version {}, {} bytes{same}\n",
+            f["path"].as_str().unwrap_or(""),
+            f["version"].as_str().unwrap_or(""),
+            f["size"]
+        ));
+    }
+    Ok(Report::new(&text, json!({"files": files})))
+}
+
+/// `cp` of a file onto an existing file: the source's current content,
+/// streamed, becomes a new version of the target, with the source's media
+/// type. The target keeps its ID and history.
+fn replace(c: &Container, a: &CpArgs, src: &Node, source: &str, target: &Node, path: &str) -> Result<Value, Failure> {
+    let Some(head) = src.head else {
+        return Err(Failure::new("NOT_FOUND", format!("{source} has no content; nothing copied")));
+    };
+    let from = c.version(head).map_err(|e| Failure::from(e).at(source))?;
+    let previous = match target.head {
+        Some(h) => Some(c.version(h).map_err(|e| Failure::from(e).at(path))?),
+        None => None,
+    };
+    let mut options = amqhora::VersionOptions::new();
+    if let Some(m) = &a.message {
+        options = options.comment(m.clone());
+    }
+    if let Some(author) = &a.author {
+        options = options.author(author.clone());
+    }
+    let reader = c.open_reader(src.id, amqhora::ReadOptions::new()).map_err(|e| Failure::from(e).at(source))?;
+    let version = c.write_from(target.id, reader, &from.media_type, options).map_err(|e| Failure::from(e).at(path))?;
+    let v = c.version(version)?;
+    let same = previous.as_ref().is_some_and(|p| p.hash == v.hash);
+    Ok(json!({
+        "source": source, "path": path, "id": target.id.to_string(), "action": "updated",
+        "version": v.label, "size": v.size, "media_type": v.media_type, "same_content": same,
+    }))
 }
 
 pub fn mv(c: &Container, a: MvArgs) -> Result<Report, Failure> {

@@ -17,8 +17,8 @@ pub const SCHEMA_VERSION: i64 = 1;
 pub(crate) const SCHEMA_SQL: &str = include_str!("../schema.sql");
 
 /// The indexes of the canonical schema that only make queries faster, in
-/// the schema's order. A file written before they were added lacks them: it
-/// is accepted (R12), [`crate::Maintenance::check`] reports them and
+/// the schema's order. A file without them is accepted (R9),
+/// [`crate::Maintenance::check`] reports them and
 /// [`crate::Maintenance::repair`] creates them.
 pub(crate) const OPTIMISATION_INDEXES: [&str; 3] = ["nodes_parent", "nodes_head", "tombstones_version"];
 
@@ -130,7 +130,7 @@ impl Inner {
             }
         }
         for (name, want) in canonical {
-            // a file written before the optimisation indexes were added
+            // a file without the optimisation indexes
             if OPTIMISATION_INDEXES.contains(&name.as_str()) && !found.contains_key(name) {
                 continue;
             }

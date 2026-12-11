@@ -55,13 +55,16 @@ Container.create(Path.of("notes.amqhora")).use { c -> // Container.open for an e
 ```
 
 `createFileWithContent` creates a file with its first version in one
-transaction, so a failed write leaves no empty file behind.
+transaction, so a failed write leaves no empty file behind;
+`createFileFrom` does the same with content streamed from an `InputStream`, as
+`writeFrom` writes it.
 
 ## API groups
 
 The tree and the content are methods of `Container`: `createFolder`,
-`createFile`, `createFileWithContent`, `rename`, `move`, `copy`, `root`,
-`node`, `children`, `allChildren`, `nodeAt`, `pathOf`, `setWritable`,
+`createFile`, `createFileWithContent`, `createFileFrom`, `rename`, `move`
+(with a `name`, a move under a new name in one transaction), `copy`, `root`,
+`node`, `role` (the app's role of a node, if any), `children`, `allChildren`, `nodeAt`, `pathOf`, `setWritable`,
 `setDeletable`, `write`, `writeFrom`, `read`, `readVersion`, `openReader`
 (with `ReadOptions`), `version`, `versions`, `setHead`, `revert`,
 `setKeepCopies`, `export`, `import`, `merge` and `info`. The rest is grouped:

@@ -25,8 +25,8 @@ enum AmqhoraProblemKind {
   /// Chunks missing, of the wrong size, or not matching the content's hash.
   damagedContent('damaged_content'),
 
-  /// An index that only makes queries faster is missing (a file written
-  /// before it was added); [AmqhoraMaintenance.repair] creates it.
+  /// An index that only makes queries faster is missing; the file is still
+  /// a container (R9). [AmqhoraMaintenance.repair] creates it.
   missingIndex('missing_index'),
 
   /// The register of extension tables names a table the file does not

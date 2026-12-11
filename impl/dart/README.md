@@ -59,13 +59,16 @@ void main() {
 ```
 
 `createFileWithContent` creates a file with its first version in one
-transaction, so a failed write leaves no empty file behind.
+transaction, so a failed write leaves no empty file behind;
+`createFileFrom` does the same with content from a `Stream<List<int>>`, as
+`writeStream` writes it.
 
 ## API groups
 
 The tree and the content are methods of `AmqhoraContainer`: `createFolder`,
-`createFile`, `createFileWithContent`, `rename`, `move`, `copy`, `node`,
-`root`, `children`, `nodeAt`, `pathOf`, `setWritable`, `setDeletable`,
+`createFile`, `createFileWithContent`, `createFileFrom`, `rename`, `move`
+(with `newName:`, a move under a new name in one transaction), `copy`, `node`,
+`role` (the app's role of a node, if any), `root`, `children`, `nodeAt`, `pathOf`, `setWritable`, `setDeletable`,
 `write`, `writeStream`, `read`, `openRead` (a byte range as a `Stream`),
 `version`, `versions`, `setHead`, `revert`, `setKeepCopies`, `exportTo`,
 `importFrom`, `merge` and `info`. The rest is grouped:

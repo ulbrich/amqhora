@@ -27,7 +27,7 @@ public enum class ProblemKind(
     /** Chunks missing, of the wrong size, or not matching the content's hash. */
     DAMAGED_CONTENT("damaged_content"),
 
-    /** An index that only makes queries faster is missing (a file written before it was added); [Maintenance.repair] creates it. */
+    /** An index that only makes queries faster is missing; the file is still a container (R9). [Maintenance.repair] creates it. */
     MISSING_INDEX("missing_index"),
 
     /**

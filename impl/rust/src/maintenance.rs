@@ -30,8 +30,8 @@ pub enum ProblemKind {
     OrphanedBlob,
     /// Chunks missing, of the wrong size, or not matching the content's hash.
     DamagedContent,
-    /// An index that only makes queries faster is missing, as in a file
-    /// written before it was added; [`Maintenance::repair`] creates it.
+    /// An index that only makes queries faster is missing; the file is still
+    /// a container (R9). [`Maintenance::repair`] creates it.
     MissingIndex,
     /// The register of extension tables names a table the file does not
     /// have, as when an app registers it before a migration makes it;
