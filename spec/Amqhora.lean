@@ -1,4 +1,6 @@
 import Amqhora.Basic
+import Amqhora.CheckAttr
+import Amqhora.Check
 import Amqhora.Sha256
 import Amqhora.Tree
 import Amqhora.Content
@@ -12,6 +14,7 @@ import Amqhora.Metadata
 import Amqhora.Merge
 import Amqhora.Ops
 import Amqhora.Invariants
+import Amqhora.Frame
 import Amqhora.Proofs
 import Amqhora.ProofsTree
 import Amqhora.ProofsContent
@@ -23,3 +26,6 @@ import Amqhora.ProofsPreviews
 import Amqhora.ProofsSignatures
 import Amqhora.ProofsEncryption
 import Amqhora.ProofsVersionStrings
+import Amqhora.ProofsBuried
+import Amqhora.ProofsAll
+import Amqhora.ProofsChecks

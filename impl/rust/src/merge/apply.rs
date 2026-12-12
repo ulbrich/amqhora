@@ -2,17 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::params;
-
 use crate::container::Inner;
-use crate::encryption::{CIPHER, name_context};
-use crate::error::{Code, Result, fail};
-use crate::id::Id;
+use crate::encryption::{CIPHER, DataKey, SEALED_OVERHEAD, key_if, name_context, open_with};
+use crate::error::{Code, Db, Error, Result};
+use crate::id::{ContentHash, Id, OptionSql};
 use crate::previews::preview_context;
 use crate::rows::{RowExt, SqlValue};
 
 use super::compute::{MergeResult, compare_keys};
-use super::values::{MNode, MVersion, MergeCopy, Side};
+use super::values::{MBlob, MNode, MVersion, MergeCopy, Side};
 
 /// The triggers that do not hold halfway through a merge (a new file in a
 /// folder in the trash, a version for a read-only file); they come back,
@@ -31,52 +29,110 @@ pub(crate) const MERGE_GUARDS: [&str; 8] = [
 impl Inner {
     /// Writes `m` over this copy (`a`), only what differs; new content comes
     /// from `other` (`b`).
-    pub(super) fn apply_merge(&self, m: &MergeResult<'_>, a: &MergeCopy, b: &MergeCopy, other: &Inner) -> Result<()> {
+    /// The last checks of a merge, after the copies are loaded and `m` is
+    /// computed: every trigger a merge suspends is there (the schema check
+    /// on open makes sure of it), and the content only `b` has, which is
+    /// copied, has the data of every chunk (`CORRUPT`).
+    pub(super) fn check_merge_writes(
+        &self,
+        m: &MergeResult<'_>,
+        a: &MergeCopy,
+        b: &MergeCopy,
+        other: &Inner,
+    ) -> Result<()> {
+        let guards = self.merge_guards()?.len();
+        let all = MERGE_GUARDS.len();
+        ensure!(guards == all, Code::Corrupt, "{} of the {all} triggers a merge suspends are missing", all - guards);
+        for (hash, blob) in &b.blobs {
+            if a.blobs.contains_key(hash) || m.dropped_blobs.contains(hash) {
+                continue;
+            }
+            other.check_chunks_to_copy(hash, blob)?;
+        }
+        Ok(())
+    }
+
+    /// `CORRUPT` unless the chunks of `blob` in this copy can be copied as
+    /// they are: numbered from 0 without gaps, each with its data, the data
+    /// of an uncompressed chunk as long as its size (plus the sealing's
+    /// overhead if sealed), and the sizes adding up to the blob's.
+    fn check_chunks_to_copy(&self, hash: &ContentHash, blob: &MBlob) -> Result<()> {
+        // what an uncompressed chunk adds to its size; compressed ones are not checked
+        let overhead = match (&blob.compression, blob.sealed) {
+            (SqlValue::Null, false) => Some(0),
+            (SqlValue::Null, true) => Some(SEALED_OVERHEAD as i64),
+            _ => None,
+        };
+        let chunks = self.rows(
+            "SELECT seq, size, typeof(data) IN ('blob', 'text'), length(data) FROM blob_chunks \
+             WHERE blob_hash = ? ORDER BY seq",
+            [hash.sql()],
+            |r| Ok((r.col::<i64>(0)?, r.col::<i64>(1)?, r.col::<bool>(2)?, r.col::<Option<i64>>(3)?)),
+        )?;
+        let mut total: u64 = 0;
+        for (expected, (seq, size, has_data, length)) in (0_i64..).zip(chunks) {
+            ensure!(seq == expected, Code::Corrupt, "chunk {expected} of {hash} is missing in the other copy");
+            ensure!(has_data, Code::Corrupt, "chunk {seq} of {hash} is missing in the other copy");
+            let fits = overhead.is_none_or(|o| length == size.checked_add(o));
+            ensure!(fits, Code::Corrupt, "chunk {seq} of {hash} is damaged in the other copy");
+            total = total.saturating_add(u64::try_from(size).unwrap_or(u64::MAX));
+        }
+        ensure!(total == blob.size, Code::Corrupt, "the chunks of {hash} in the other copy do not add up to its size");
+        Ok(())
+    }
+
+    /// The SQL of the triggers a merge suspends.
+    fn merge_guards(&self) -> Result<Vec<String>> {
         let placeholders = vec!["?"; MERGE_GUARDS.len()].join(", ");
-        let saved = self.rows(
+        self.rows(
             &format!("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name IN ({placeholders})"),
             rusqlite::params_from_iter(MERGE_GUARDS),
             |r| r.col::<String>(0),
-        )?;
-        // the schema check on open makes sure every guard is there
-        if saved.len() != MERGE_GUARDS.len() {
-            return Err(fail(
-                Code::Corrupt,
-                format!(
-                    "{} of the {} triggers a merge suspends are missing",
-                    MERGE_GUARDS.len() - saved.len(),
-                    MERGE_GUARDS.len()
-                ),
-            ));
-        }
+        )
+    }
+
+    /// `key` is the data key the merge works with, if either copy is unlocked.
+    pub(super) fn apply_merge(
+        &self,
+        m: &MergeResult<'_>,
+        a: &MergeCopy,
+        b: &MergeCopy,
+        other: &Inner,
+        key: Option<&DataKey>,
+    ) -> Result<()> {
+        let saved = self.merge_guards()?;
         for g in MERGE_GUARDS {
-            self.conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {g}"))?;
+            self.conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {g}")).db()?;
         }
         self.merge_content(m, a, b, other)?; // first: versions refer to it
-        self.merge_node_rows(m, a)?;
+        self.merge_node_rows(m, a, key)?;
         for (k, v) in &m.node_properties {
             if a.node_properties.get(k).is_some_and(|x| x.sqlite_cmp(v).is_eq()) {
                 continue;
             }
             self.conn
-                .prepare_cached("INSERT OR REPLACE INTO node_properties (node_id, key, value) VALUES (?, ?, ?)")?
-                .execute(params![k.0, k.1, v])?;
+                .prepare_cached("INSERT OR REPLACE INTO node_properties (node_id, key, value) VALUES (?, ?, ?)")
+                .db()?
+                .execute(params![k.0, k.1, v])
+                .db()?;
         }
         self.merge_version_rows(m, a)?;
         for hash in &m.dropped_blobs {
             if a.blobs.contains_key(hash) {
-                self.conn.prepare_cached("DELETE FROM blobs WHERE hash = ?")?.execute([hash])?;
+                self.conn.prepare_cached("DELETE FROM blobs WHERE hash = ?").db()?.execute([hash.sql()]).db()?;
             }
         }
-        self.merge_preview_rows(m, a)?;
+        self.merge_preview_rows(m, a, key)?;
         self.merge_signature_rows(m, a)?;
         for (k, v) in &m.properties {
             if a.properties.get(k) == Some(v) {
                 continue;
             }
             self.conn
-                .prepare_cached("INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)")?
-                .execute([k, v])?;
+                .prepare_cached("INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)")
+                .db()?
+                .execute([k, v])
+                .db()?;
         }
         for (name, e) in &m.extensions {
             if a.extensions.get(name) == Some(e) {
@@ -85,8 +141,10 @@ impl Inner {
             self.conn
                 .prepare_cached(
                     "INSERT OR REPLACE INTO extension_tables (name, purpose, owner, changed_at) VALUES (?, ?, ?, ?)",
-                )?
-                .execute(params![name, e.purpose, e.owner, e.changed_at])?;
+                )
+                .db()?
+                .execute(params![name, e.purpose, e.owner, e.changed_at])
+                .db()?;
         }
         for (id, k) in &b.keys {
             if let Some(mine) = a.keys.get(id) {
@@ -94,8 +152,10 @@ impl Inner {
                 // result is the same in both directions
                 if label_order(&k.label, &mine.label) == std::cmp::Ordering::Greater {
                     self.conn
-                        .prepare_cached("UPDATE encryption_keys SET label = ? WHERE id = ?")?
-                        .execute(params![k.label, k.id])?;
+                        .prepare_cached("UPDATE encryption_keys SET label = ? WHERE id = ?")
+                        .db()?
+                        .execute(params![k.label, k.id])
+                        .db()?;
                 }
                 continue;
             }
@@ -103,12 +163,14 @@ impl Inner {
                 .prepare_cached(
                     "INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) \
                      VALUES (?, ?, ?, ?, ?, ?, ?)",
-                )?
-                .execute(params![k.id, k.key_id, k.kdf, k.kdf_params, k.wrapped, k.label, k.created_at])?;
+                )
+                .db()?
+                .execute(params![k.id, k.key_id, k.kdf, k.kdf_params, k.wrapped, k.label, k.created_at])
+                .db()?;
         }
         self.merge_tombstone_rows(m, a)?;
         for s in saved {
-            self.conn.execute_batch(&s)?;
+            self.conn.execute_batch(&s).db()?;
         }
         Ok(())
     }
@@ -124,21 +186,26 @@ impl Inner {
             // read as stored, so it fits
             let size = blob.size as i64;
             self.conn
-                .prepare_cached("INSERT INTO blobs (hash, size, compression, encryption) VALUES (?, ?, ?, ?)")?
-                .execute(params![hash, size, blob.compression, encryption])?;
-            let mut insert =
-                self.conn.prepare_cached("INSERT INTO blob_chunks (blob_hash, seq, size, data) VALUES (?, ?, ?, ?)")?;
+                .prepare_cached("INSERT INTO blobs (hash, size, compression, encryption) VALUES (?, ?, ?, ?)")
+                .db()?
+                .execute(params![hash, size, blob.compression, encryption])
+                .db()?;
+            let mut insert = self
+                .conn
+                .prepare_cached("INSERT INTO blob_chunks (blob_hash, seq, size, data) VALUES (?, ?, ?, ?)")
+                .db()?;
             let mut stmt = other
                 .conn
-                .prepare_cached("SELECT seq, size, data FROM blob_chunks WHERE blob_hash = ? ORDER BY seq")?;
-            let mut rows = stmt.query([hash])?;
-            while let Some(r) = rows.next()? {
+                .prepare_cached("SELECT seq, size, data FROM blob_chunks WHERE blob_hash = ? ORDER BY seq")
+                .db()?;
+            let mut rows = stmt.query([hash.sql()]).db()?;
+            while let Some(r) = rows.next().db()? {
                 let (seq, size): (i64, i64) = (r.col(0)?, r.col(1)?);
                 let data: SqlValue = r.col(2)?;
                 let Some(data) = data.bytes() else {
-                    return Err(fail(Code::Corrupt, format!("chunk {seq} of {hash} is missing in the other copy")));
+                    return Err(Error::Internal(format!("chunk {seq} of {hash} went in the other copy")));
                 };
-                insert.execute(params![hash, seq, size, data])?;
+                insert.execute(params![hash, seq, size, data]).db()?;
             }
         }
         Ok(())
@@ -147,7 +214,7 @@ impl Inner {
     /// Writes steps 3 and 4: nodes. What moves, is renamed, changes its
     /// trash state or goes is first taken out of the unique names
     /// (`deleted_at` -1, with the guards off), so no step trips over them.
-    fn merge_node_rows(&self, m: &MergeResult<'_>, a: &MergeCopy) -> Result<()> {
+    fn merge_node_rows(&self, m: &MergeResult<'_>, a: &MergeCopy, key: Option<&DataKey>) -> Result<()> {
         for n in a.nodes.values() {
             if n.is_root() {
                 continue;
@@ -160,7 +227,11 @@ impl Inner {
             };
             if moves {
                 // out of the unique names until its final row is written
-                self.conn.prepare_cached("UPDATE nodes SET deleted_at = -1 WHERE id = ?")?.execute([n.id])?;
+                self.conn
+                    .prepare_cached("UPDATE nodes SET deleted_at = -1 WHERE id = ?")
+                    .db()?
+                    .execute([n.id.sql()])
+                    .db()?;
             }
         }
         let mut depth: HashMap<Id, usize> = HashMap::new();
@@ -171,30 +242,31 @@ impl Inner {
                 .prepare_cached(
                     "INSERT INTO nodes (id, parent_id, type, name, role, created_at, updated_at, changed_at, deleted_at) \
                      VALUES (?, ?, ?, 'merge', ?, ?, ?, ?, -1)",
-                )?
+                ).db()?
                 .execute(params![
                     n.id,
-                    n.parent,
+                    n.parent.sql(),
                     n.kind,
                     n.role,
                     n.created_at,
                     n.updated_at,
                     n.changed_at
-                ])?;
+                ]).db()?;
         }
         for (id, n) in &m.nodes {
             if a.nodes.get(id).is_some_and(|x| n.same_row(x)) {
                 continue;
             }
-            let (name, mac) = self.stored_merge_name(n)?;
+            let (name, mac) = self.stored_merge_name(n, key)?;
             self.conn
                 .prepare_cached(
                     "UPDATE nodes SET parent_id = ?, name = ?, name_mac = ?, role = ?, keep_copies = ?, \
                      is_writable = ?, is_deletable = ?, change_count = ?, created_at = ?, updated_at = ?, \
                      changed_at = ?, deleted_at = ? WHERE id = ?",
-                )?
+                )
+                .db()?
                 .execute(params![
-                    n.parent,
+                    n.parent.sql(),
                     name,
                     mac,
                     n.role,
@@ -207,11 +279,12 @@ impl Inner {
                     n.changed_at,
                     n.deleted_at,
                     id
-                ])?;
+                ])
+                .db()?;
         }
         for id in a.nodes.keys() {
             if !m.nodes.contains_key(id) {
-                self.conn.prepare_cached("DELETE FROM nodes WHERE id = ?")?.execute([id])?;
+                self.conn.prepare_cached("DELETE FROM nodes WHERE id = ?").db()?.execute([id.sql()]).db()?;
             }
         }
         Ok(())
@@ -219,18 +292,18 @@ impl Inner {
 
     /// The `name` and `name_mac` to store: the row's own if the name did not
     /// change, else sealed anew or plain.
-    fn stored_merge_name(&self, n: &MNode) -> Result<(SqlValue, Option<Vec<u8>>)> {
-        let same = match &n.stored_name {
-            SqlValue::Text(s) => !n.sealed && *s == n.name.as_bytes(),
-            SqlValue::Blob(b) if n.sealed => {
-                self.open(&name_context(n.id), b).is_ok_and(|plain| plain == n.name.as_bytes())
+    fn stored_merge_name(&self, n: &MNode, key: Option<&DataKey>) -> Result<(SqlValue, Option<Vec<u8>>)> {
+        let same = match (&n.stored_name, key) {
+            (SqlValue::Text(s), _) => !n.sealed && *s == n.name.as_bytes(),
+            (SqlValue::Blob(b), Some(k)) if n.sealed => {
+                open_with(&k.seal, &k.id, &name_context(n.id), b).is_some_and(|plain| plain == n.name.as_bytes())
             }
             _ => false,
         };
         if same {
             return Ok((n.stored_name.clone(), n.stored_mac.clone()));
         }
-        self.stored_name(n.id, &n.name, n.sealed)
+        self.stored_name(n.id, &n.name, key_if(key, n.sealed)?)
     }
 
     /// Writes steps 5 to 8: versions and heads. A version string that
@@ -249,8 +322,10 @@ impl Inner {
                     temporary += 1;
                 }
                 self.conn
-                    .prepare_cached("UPDATE versions SET version = ? WHERE id = ?")?
-                    .execute(params![format!("1.{temporary}"), v.id])?;
+                    .prepare_cached("UPDATE versions SET version = ? WHERE id = ?")
+                    .db()?
+                    .execute(params![format!("1.{temporary}"), v.id])
+                    .db()?;
             }
         }
         let mut added: Vec<&MVersion> = m.versions.values().filter(|v| !a.versions.contains_key(&v.id)).collect();
@@ -260,7 +335,7 @@ impl Inner {
                 .prepare_cached(
                     "INSERT INTO versions (id, node_id, parent_id, version, blob_hash, media_type, comment, created_by, \
                      created_at, deleted_at) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)",
-                )?
+                ).db()?
                 .execute(params![
                     v.id,
                     v.node,
@@ -271,7 +346,7 @@ impl Inner {
                     v.raw_created_by,
                     v.created_at,
                     v.deleted_at
-                ])?;
+                ]).db()?;
         }
         for (id, v) in &m.versions {
             if a.versions.get(id).is_some_and(|x| v.same_row(x)) {
@@ -281,30 +356,38 @@ impl Inner {
                 .prepare_cached(
                     "UPDATE versions SET parent_id = ?, version = ?, blob_hash = ?, comment = ?, created_by = ?, \
                      deleted_at = ? WHERE id = ?",
-                )?
-                .execute(params![v.parent, v.version, v.hash, v.raw_comment, v.raw_created_by, v.deleted_at, id])?;
+                )
+                .db()?
+                .execute(params![v.parent.sql(), v.version, v.hash, v.raw_comment, v.raw_created_by, v.deleted_at, id])
+                .db()?;
         }
         for (id, n) in &m.nodes {
             let old = a.nodes.get(id).and_then(|x| x.head);
             if n.is_file() && n.head != old {
                 self.conn
-                    .prepare_cached("UPDATE nodes SET head_version_id = ? WHERE id = ?")?
-                    .execute(params![n.head, id])?;
+                    .prepare_cached("UPDATE nodes SET head_version_id = ? WHERE id = ?")
+                    .db()?
+                    .execute(params![n.head.sql(), id])
+                    .db()?;
             }
         }
         let gone: Vec<Id> = a.versions.keys().filter(|id| !m.versions.contains_key(id)).copied().collect();
         for id in &gone {
-            self.conn.prepare_cached("UPDATE versions SET parent_id = NULL WHERE id = ?")?.execute([id])?;
+            self.conn
+                .prepare_cached("UPDATE versions SET parent_id = NULL WHERE id = ?")
+                .db()?
+                .execute([id.sql()])
+                .db()?;
         }
         for id in &gone {
-            self.conn.prepare_cached("DELETE FROM versions WHERE id = ?")?.execute([id])?;
+            self.conn.prepare_cached("DELETE FROM versions WHERE id = ?").db()?.execute([id.sql()]).db()?;
         }
         Ok(())
     }
 
     /// Writes step 9, previews: what differs from this copy's; previews of
     /// sealed content are sealed.
-    fn merge_preview_rows(&self, m: &MergeResult<'_>, a: &MergeCopy) -> Result<()> {
+    fn merge_preview_rows(&self, m: &MergeResult<'_>, a: &MergeCopy, key: Option<&DataKey>) -> Result<()> {
         let mut keep = HashSet::new();
         for p in &m.previews {
             let k = (p.node, p.max_px);
@@ -317,21 +400,27 @@ impl Inner {
             if p.sealed {
                 encryption = Some(CIPHER);
                 if !p.raw_sealed {
-                    data = self.seal(&preview_context(p.node, p.max_px), &p.image)?;
+                    let key =
+                        key.ok_or_else(|| Error::Internal("a sealed preview was planned without the key".into()))?;
+                    data = self.seal_for(key, &preview_context(p.node, p.max_px), &p.image)?;
                 }
             }
             self.conn
                 .prepare_cached(
                     "INSERT OR REPLACE INTO previews (node_id, max_px, media_type, encryption, data, created_at) \
                      VALUES (?, ?, ?, ?, ?, ?)",
-                )?
-                .execute(params![p.node, p.max_px, p.media_type, encryption, data, p.created_at])?;
+                )
+                .db()?
+                .execute(params![p.node, p.max_px, p.media_type, encryption, data, p.created_at])
+                .db()?;
         }
         for k in a.previews.keys() {
             if !keep.contains(k) {
                 self.conn
-                    .prepare_cached("DELETE FROM previews WHERE node_id = ? AND max_px = ?")?
-                    .execute(params![k.0, k.1])?;
+                    .prepare_cached("DELETE FROM previews WHERE node_id = ? AND max_px = ?")
+                    .db()?
+                    .execute(params![k.0, k.1])
+                    .db()?;
             }
         }
         Ok(())
@@ -340,7 +429,7 @@ impl Inner {
     fn merge_signature_rows(&self, m: &MergeResult<'_>, a: &MergeCopy) -> Result<()> {
         for id in a.signatures.keys() {
             if !m.signatures.contains_key(id) {
-                self.conn.prepare_cached("DELETE FROM signatures WHERE id = ?")?.execute([id])?;
+                self.conn.prepare_cached("DELETE FROM signatures WHERE id = ?").db()?.execute([id.sql()]).db()?;
             }
         }
         for (id, g) in &m.signatures {
@@ -349,24 +438,26 @@ impl Inner {
             }
             if a.signatures.contains_key(id) {
                 // this copy's row of the same signature
-                self.conn.prepare_cached("DELETE FROM signatures WHERE id = ?")?.execute([id])?;
+                self.conn.prepare_cached("DELETE FROM signatures WHERE id = ?").db()?.execute([id.sql()]).db()?;
             }
             self.conn
                 .prepare_cached(
                     "INSERT INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, \
                      created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                )?
+                )
+                .db()?
                 .execute(params![
                     id,
                     g.scope,
-                    g.version,
+                    g.version.sql(),
                     g.scheme,
                     g.signer,
                     g.public_key,
                     g.raw_payload,
                     g.signature,
                     g.created_at
-                ])?;
+                ])
+                .db()?;
         }
         Ok(())
     }
@@ -387,8 +478,10 @@ impl Inner {
                 Some(_) => ("version", Some(t.version.as_str())),
             };
             self.conn
-                .prepare_cached("INSERT OR REPLACE INTO tombstones (id, kind, node_id, version) VALUES (?, ?, ?, ?)")?
-                .execute(params![t.id, kind, t.node, version])?;
+                .prepare_cached("INSERT OR REPLACE INTO tombstones (id, kind, node_id, version) VALUES (?, ?, ?, ?)")
+                .db()?
+                .execute(params![t.id, kind, t.node.sql(), version])
+                .db()?;
         }
         Ok(())
     }

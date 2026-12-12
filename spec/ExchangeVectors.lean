@@ -15,6 +15,7 @@ import the archive again.
 -/
 import Amqhora
 import Lean.Data.Json
+import Vectors.Json
 
 open Lean (Json ToJson toJson)
 open Amqhora
@@ -471,7 +472,7 @@ def importStep (s : State) (fmt : String) (archive : Json) (into now : Nat) (ite
   | .error code =>
     (s, { steps := out.steps.push (Json.mkObj (fields ++ [("expect", toJson code)])), codes := code :: out.codes })
 
-def runCase (stateJson : State → Json) (opJson : Op → List (String × Json)) (c : Case) :
+def runCase (c : Case) :
     Except String (Json × List String) := do
   let mut s := State.empty created c.chunkSize
   let mut out : Out := {}
@@ -486,8 +487,8 @@ def runCase (stateJson : State → Json) (opJson : Op → List (String × Json))
       match op.apply s with
       | .ok s' =>
         unless s'.wellFormed do throw s!"invariant broken in '{c.name}'"
+        out := { out with steps := out.steps.push (Json.mkObj (opJson s op ++ [("expect", toJson "ok")])) }
         s := s'
-        out := { out with steps := out.steps.push (Json.mkObj (opJson op ++ [("expect", toJson "ok")])) }
       | .error e => throw s!"setup step fails in '{c.name}': {e.code}"
     | .zip into bytes items directory whole sealed =>
       (s, out) := importStep s "zip" (toJson (hex bytes)) into now items directory whole sealed out
@@ -1083,7 +1084,7 @@ def selfCheck : Except String Unit := do
   unless (dosTime 315532800000) == (0x21, 0) do throw "MS-DOS time of 1980-01-01 is wrong"
   unless civil 0 == (1970, 1, 1) && civil 11016 == (2000, 2, 29) do throw "the calendar is wrong"
 
-def generate (dir : String) (stateJson : State → Json) (opJson : Op → List (String × Json)) : IO Bool := do
+def generate (dir : String) : IO Bool := do
   if let .error msg := selfCheck then
     IO.eprintln msg
     return false
@@ -1092,7 +1093,7 @@ def generate (dir : String) (stateJson : State → Json) (opJson : Op → List (
   let mut steps := 0
   let all := zipCases ++ sqlarCases ++ exportCases ++ moreCases
   for c in all do
-    match runCase stateJson opJson c with
+    match runCase c with
     | .error msg =>
       IO.eprintln msg
       return false

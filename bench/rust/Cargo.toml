@@ -9,7 +9,7 @@ name = "bench"
 path = "src/main.rs"
 
 [dependencies]
-amqhora = { path = "../../impl/rust" }
+amqhora = { path = "../../impl/rust", features = ["testing"] }
 serde_json = "1"
 sha2 = "0.11"
 

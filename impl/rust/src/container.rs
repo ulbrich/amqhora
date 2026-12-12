@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
-use rusqlite::{Connection, ErrorCode, OpenFlags, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use crate::encryption::DataKey;
-use crate::error::{Code, Error, Result, fail, sqlite_code};
+use crate::error::{Code, Db, Error, Result, fail, sqlite, sqlite_code};
 use crate::groups::Properties;
 use crate::id::Id;
 use crate::node::Kind;
@@ -41,6 +41,7 @@ const MAX_SQL_BYTES: i32 = 1 << 20;
 /// What the format records about a container (the `meta` table). It never
 /// changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Info {
     /// Identity of this container; copies of it share it.
     pub container_id: Id,
@@ -62,7 +63,7 @@ pub struct Info {
 /// connection, each in its own transaction: one either succeeds completely or
 /// changes nothing. A container can be shared between threads.
 pub struct Container {
-    inner: Mutex<Inner>,
+    pub(crate) inner: Mutex<Inner>,
     info: Info,
     /// The order in which an operation on two containers locks them.
     pub(crate) serial: u64,
@@ -83,9 +84,6 @@ pub(crate) struct Inner {
     /// `PRAGMA data_version`).
     pub(crate) search_trusted: bool,
     pub(crate) search_data_version: i64,
-    /// Inside [`Inner::dry_run`]: what is sealed is rolled back, so sealing
-    /// draws nothing from `random` and the draws stay those of the real run.
-    pub(crate) checks_only: std::cell::Cell<bool>,
 }
 
 impl std::fmt::Debug for Container {
@@ -148,7 +146,7 @@ pub(crate) fn sqlite_uri(path: &Path) -> Result<String> {
 
 /// Opens the SQLite file at `path`, always as a file (see [`sqlite_uri`]).
 pub(crate) fn open_database(path: &Path, flags: OpenFlags) -> Result<Connection> {
-    Ok(Connection::open_with_flags(sqlite_uri(path)?, flags | OpenFlags::SQLITE_OPEN_URI)?)
+    Connection::open_with_flags(sqlite_uri(path)?, flags | OpenFlags::SQLITE_OPEN_URI).db()
 }
 
 impl Container {
@@ -218,11 +216,12 @@ impl Container {
         Container { inner: Mutex::new(inner), info, serial: CONTAINERS.fetch_add(1, Ordering::Relaxed) + 1 }
     }
 
-    /// Closes the container. Dropping it closes it too, without reporting
+    /// Closes the container and wipes the data key. It takes the container,
+    /// so no call can follow. Dropping it closes it too, without reporting
     /// errors.
     pub fn close(self) -> Result<()> {
         let inner = self.inner.into_inner().unwrap_or_else(PoisonError::into_inner);
-        inner.conn.close().map_err(|(_, e)| Error::Sqlite(e))
+        inner.conn.close().map_err(|(_, e)| sqlite(e))
     }
 
     /// What the format records about this container.
@@ -241,7 +240,7 @@ impl Container {
 
     /// Runs `body` in a write transaction with the time of the call.
     pub(crate) fn change<T>(&self, body: impl FnOnce(&Inner, i64) -> Result<T>) -> Result<T> {
-        let inner = self.guard();
+        let mut inner = self.guard();
         let now = inner.now();
         inner.transaction(true, |i| body(i, now))
     }
@@ -252,11 +251,14 @@ impl Container {
         self.guard().transaction(false, body)
     }
 
-    /// Runs `body` in a write transaction with a new ID, after checking that
-    /// the ID is unused, and returns the ID.
+    /// Runs `body` in a write transaction with a new ID and the time of the
+    /// call, and returns the ID. `body` checks the ID first.
     pub(crate) fn insert_new(&self, body: impl FnOnce(&Inner, Id, i64) -> Result<()>) -> Result<Id> {
-        let inner = self.guard();
-        inner.insert_new_locked(body)
+        let mut inner = self.guard();
+        let id = inner.ids.next_id();
+        let now = inner.now();
+        inner.transaction(true, |i| body(i, id, now))?;
+        Ok(id)
     }
 }
 
@@ -280,17 +282,13 @@ impl Properties<'_> {
     /// Sets an app property. Keys have 1 to 255 bytes, values at most 64 KiB;
     /// otherwise it fails with `INVALID_PROPERTY`.
     pub fn set(&self, key: &str, value: &str) -> Result<()> {
-        if key.is_empty() || key.len() > MAX_PROPERTY_KEY_BYTES {
-            return Err(fail(Code::InvalidProperty, format!("invalid property key ({} bytes)", key.len())));
-        }
-        if value.len() > MAX_PROPERTY_VALUE_BYTES {
-            return Err(fail(Code::InvalidProperty, format!("property value of {} bytes", value.len())));
-        }
-        self.c.change(|inner, _| {
-            inner
-                .conn
-                .prepare_cached("INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)")?
-                .execute([key, value])?;
+        self.c.change(|i, _| {
+            check_set_property(key, value)?;
+            i.conn
+                .prepare_cached("INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)")
+                .db()?
+                .execute([key, value])
+                .db()?;
             Ok(())
         })
     }
@@ -298,10 +296,29 @@ impl Properties<'_> {
     /// Removes an app property; nothing happens if it is not set.
     pub fn remove(&self, key: &str) -> Result<()> {
         self.c.change(|inner, _| {
-            inner.conn.prepare_cached("DELETE FROM container_properties WHERE key = ?")?.execute([key])?;
+            inner.conn.prepare_cached("DELETE FROM container_properties WHERE key = ?").db()?.execute([key]).db()?;
             Ok(())
         })
     }
+}
+
+/// The checks of [`Properties::set`]; order: SPECIFICATION 3.3,
+/// `set_property`.
+fn check_set_property(key: &str, value: &str) -> Result<()> {
+    check_property(key, value)
+}
+
+/// `INVALID_PROPERTY` unless the key has 1 to 255 bytes and the value at
+/// most 64 KiB: the check of a property of the container and of a node.
+pub(crate) fn check_property(key: &str, value: &str) -> Result<()> {
+    ensure!(
+        !key.is_empty() && key.len() <= MAX_PROPERTY_KEY_BYTES,
+        Code::InvalidProperty,
+        "invalid property key ({} bytes)",
+        key.len()
+    );
+    ensure!(value.len() <= MAX_PROPERTY_VALUE_BYTES, Code::InvalidProperty, "property value of {} bytes", value.len());
+    Ok(())
 }
 
 /// Rolls a transaction back unless it was committed: on an error and on a
@@ -322,18 +339,18 @@ impl Drop for Rollback<'_> {
 impl Inner {
     pub(crate) fn connect(path: Option<&Path>, s: Sources) -> Result<Inner> {
         let conn = match path {
-            None => Connection::open_in_memory()?,
+            None => Connection::open_in_memory().db()?,
             Some(p) => open_database(p, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?,
         };
         // Rule R10: defensive, bounded. Settings every connection needs;
         // SQLite does not store them in the file. busy_timeout: wait up to
         // 5 s for another connection's write instead of failing at once.
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
-        conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES)?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;")?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).db()?;
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false).db()?;
+        conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES).db()?;
+        conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES).db()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;").db()?;
+        conn.busy_timeout(Duration::from_secs(5)).db()?;
         Ok(Inner {
             conn,
             clock: s.clock,
@@ -344,13 +361,12 @@ impl Inner {
             key: None,
             search_trusted: false,
             search_data_version: 0,
-            checks_only: std::cell::Cell::new(false),
         })
     }
 
     /// Writes the schema, `meta` and the root into a new, empty database.
     fn initialize(&mut self, o: &CreateOptions) -> Result<Info> {
-        let objects: i64 = self.conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))?;
+        let objects: i64 = self.conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0)).db()?;
         if objects != 0 {
             return Err(Error::Internal("a new container needs an empty database".into()));
         }
@@ -374,15 +390,17 @@ impl Inner {
         // it. Create always starts from a new database, where it takes effect.
         self.incremental_vacuum()?;
         self.transaction(true, |i| {
-            i.conn.execute_batch(SCHEMA_SQL)?;
+            i.conn.execute_batch(SCHEMA_SQL).db()?;
             for (k, v) in &meta {
-                i.conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", [k, v])?;
+                i.conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", [k, v]).db()?;
             }
-            i.conn.execute(
-                "INSERT INTO nodes (id, parent_id, type, name, created_at, updated_at, changed_at) \
+            i.conn
+                .execute(
+                    "INSERT INTO nodes (id, parent_id, type, name, created_at, updated_at, changed_at) \
                  VALUES (?, NULL, ?, '', ?, ?, ?)",
-                params![Id::ROOT, Kind::Root.as_str(), now, now, now],
-            )?;
+                    params![Id::ROOT, Kind::Root.as_str(), now, now, now],
+                )
+                .db()?;
             Ok(())
         })?;
         let info = read_info(&meta)?;
@@ -391,8 +409,8 @@ impl Inner {
     }
 
     fn incremental_vacuum(&self) -> Result<()> {
-        self.conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL")?;
-        let mode: i64 = self.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+        self.conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL").db()?;
+        let mode: i64 = self.conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).db()?;
         if mode != 2 {
             return Err(Error::Internal(format!("auto_vacuum is {mode}, not incremental")));
         }
@@ -402,11 +420,11 @@ impl Inner {
     /// Checks that the database is a container this library can read (rules
     /// R8–R10, R12) and returns its [`Info`].
     fn check(mut self) -> Result<(Self, Info)> {
-        let app_id: i64 = self.conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+        let app_id: i64 = self.conn.query_row("PRAGMA application_id", [], |r| r.get(0)).db()?;
         if app_id != APPLICATION_ID {
             return Err(fail(Code::NotAContainer, format!("wrong application ID {app_id:x}")));
         }
-        let version: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let version: i64 = self.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).db()?;
         if version > SCHEMA_VERSION {
             return Err(fail(
                 Code::UnsupportedVersion,
@@ -433,7 +451,7 @@ impl Inner {
     /// [`Inner::integrity_pragmas`] lays it out.
     fn quick_check(&self) -> Result<()> {
         for q in self.integrity_pragmas("quick_check")? {
-            let integrity: String = self.conn.query_row(&q, [], |r| r.get(0))?;
+            let integrity: String = self.conn.query_row(&q, [], |r| r.get(0)).db()?;
             if integrity != "ok" {
                 return Err(fail(Code::Corrupt, format!("PRAGMA quick_check: {integrity}")));
             }
@@ -451,21 +469,27 @@ impl Inner {
     /// themselves are never read before `cache_search` is dropped and built
     /// again ([`crate::Search`]).
     pub(crate) fn integrity_pragmas(&self, pragma: &str) -> Result<Vec<String>> {
-        let virtual_table: bool = self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND sql LIKE 'create virtual%')",
-            [],
-            |r| r.get(0),
-        )?;
+        let virtual_table: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND sql LIKE 'create virtual%')",
+                [],
+                |r| r.get(0),
+            )
+            .db()?;
         if !virtual_table {
             return Ok(vec![format!("PRAGMA {pragma}")]);
         }
         let mut checks = vec![format!("PRAGMA {pragma}(sqlite_schema)")];
-        let mut stmt = self.conn.prepare(
-            "SELECT name FROM sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'create virtual%' ORDER BY name",
-        )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
-            let name = match r.get_ref(0)? {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'create virtual%' ORDER BY name",
+            )
+            .db()?;
+        let mut rows = stmt.query([]).db()?;
+        while let Some(r) = rows.next().db()? {
+            let name = match r.get_ref(0).db()? {
                 rusqlite::types::ValueRef::Text(b) => String::from_utf8_lossy(b).into_owned(),
                 _ => continue,
             };
@@ -477,7 +501,7 @@ impl Inner {
     /// The `meta` table; a key or value that is not UTF-8 means the database
     /// is not a container.
     fn meta(&self) -> Result<HashMap<String, String>> {
-        let pairs = collect(&mut self.conn.prepare("SELECT key, value FROM meta")?, [], |r| {
+        let pairs = collect(&mut self.conn.prepare("SELECT key, value FROM meta").db()?, [], |r| {
             let malformed = |_| fail(Code::NotAContainer, "meta has text that is not UTF-8");
             Ok((r.col(0).map_err(malformed)?, r.col(1).map_err(malformed)?))
         })?;
@@ -489,56 +513,61 @@ impl Inner {
     }
 
     /// Runs `body` in `BEGIN IMMEDIATE` (write) or a deferred transaction and
-    /// rolls back on an error or a panic.
-    pub(crate) fn transaction<T>(&self, write: bool, body: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
-        self.conn.execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" })?;
+    /// rolls back on an error or a panic. A stale data key is forgotten first
+    /// ([`Inner::forget_stale_key`]), so that `body` finds the container
+    /// locked.
+    pub(crate) fn transaction<T>(&mut self, write: bool, body: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
+        self.run_transaction(write, true, body)
+    }
+
+    /// [`Inner::transaction`] for a merge, whose copies hold a key that may
+    /// be the other copy's: it keeps the key, and the merge's own checks
+    /// compare it with the copies' key IDs.
+    pub(crate) fn transaction_keeping_key<T>(
+        &mut self,
+        write: bool,
+        body: impl FnOnce(&Inner) -> Result<T>,
+    ) -> Result<T> {
+        self.run_transaction(write, false, body)
+    }
+
+    fn run_transaction<T>(&mut self, write: bool, forget: bool, body: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
+        self.conn.execute_batch(if write { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }).db()?;
+        if let Err(e) = if forget { self.forget_stale_key() } else { Ok(()) } {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            return Err(e);
+        }
         let mut guard = Rollback { conn: &self.conn, done: false };
         let value = body(self)?;
-        self.conn.execute_batch("COMMIT")?;
+        self.conn.execute_batch("COMMIT").db()?;
         guard.done = true;
         Ok(value)
     }
 
-    /// Runs `body` in a write transaction that is always rolled back: the
-    /// checks of an operation before work that takes time.
-    pub(crate) fn dry_run<T>(&self, body: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let _guard = Rollback { conn: &self.conn, done: false };
-        self.checks_only.set(true);
-        let value = body(self);
-        self.checks_only.set(false);
-        value
+    /// Wipes and forgets the data key if its ID is no longer in
+    /// `encryption_keys`: another connection made a new one (SPECIFICATION
+    /// 2.11). Whatever then needs the key fails with `LOCKED`.
+    pub(crate) fn forget_stale_key(&mut self) -> Result<()> {
+        if let Some(k) = &self.key {
+            let held = self
+                .conn
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE key_id = ?)")
+                .db()?
+                .query_row([&k.id[..]], |r| r.get::<_, bool>(0))
+                .db()?;
+            if !held {
+                self.key = None; // dropping wipes it
+            }
+        }
+        Ok(())
     }
 
-    /// [`Container::insert_new`] for a caller that holds the lock already.
-    pub(crate) fn insert_new_locked(&self, body: impl FnOnce(&Inner, Id, i64) -> Result<()>) -> Result<Id> {
-        let id = self.ids.next_id();
-        let now = self.now();
-        self.transaction(true, |i| {
-            i.check_new_id(id)?;
-            body(i, id, now)
-        })?;
-        Ok(id)
-    }
-
-    /// [`Container::insert_new`] inside a write transaction the caller runs.
-    pub(crate) fn insert_new_in(&self, body: impl FnOnce(&Inner, Id, i64) -> Result<()>) -> Result<Id> {
-        let id = self.ids.next_id();
-        let now = self.now();
-        self.check_new_id(id)?;
-        body(self, id, now)?;
-        Ok(id)
-    }
-
-    /// `ID_TAKEN` if a node, version, signature or key wrapping has the ID,
-    /// `HARD_DELETED` if it belonged to a purged node or version.
+    /// The first checks of an operation that makes something new with the
+    /// ID `id`: `ID_TAKEN` if a node, version, signature or key wrapping has
+    /// it, `HARD_DELETED` if it belonged to a purged node or version.
     pub(crate) fn check_new_id(&self, id: Id) -> Result<()> {
-        if self.id_used(id)? {
-            return Err(fail(Code::IdTaken, format!("ID {id} is in use")));
-        }
-        if self.id_buried(id)? {
-            return Err(fail(Code::HardDeleted, format!("ID {id} was hard-deleted")));
-        }
+        ensure!(!self.id_used(id)?, Code::IdTaken, @id, "ID {id} is in use");
+        ensure!(!self.id_buried(id)?, Code::HardDeleted, @id, "ID {id} was hard-deleted");
         Ok(())
     }
 
@@ -547,13 +576,13 @@ impl Inner {
         self.flag(
             "SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1) OR EXISTS (SELECT 1 FROM versions WHERE id = ?1) \
              OR EXISTS (SELECT 1 FROM signatures WHERE id = ?1) OR EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?1)",
-            [id],
+            [id.sql()],
         )
     }
 
     /// Whether the ID belonged to a purged node or version.
     pub(crate) fn id_buried(&self, id: Id) -> Result<bool> {
-        self.flag("SELECT EXISTS (SELECT 1 FROM tombstones WHERE id = ?)", [id])
+        self.flag("SELECT EXISTS (SELECT 1 FROM tombstones WHERE id = ?)", [id.sql()])
     }
 
     /// The clock, IDs, random bytes and Argon2id cost of this container, for

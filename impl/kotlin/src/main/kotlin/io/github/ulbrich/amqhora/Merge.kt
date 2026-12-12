@@ -52,8 +52,14 @@ public enum class ConflictKind(
  * @property kind What happened.
  * @property id The node, version or signature.
  */
-public data class Conflict(val kind: ConflictKind, val id: Id) {
+public class Conflict internal constructor(public val kind: ConflictKind, public val id: Id) {
     override fun toString(): String = "$kind $id"
+
+    private fun parts(): List<Any?> = listOf(kind, id)
+
+    override fun equals(other: Any?): Boolean = this === other || other is Conflict && parts() == other.parts()
+
+    override fun hashCode(): Int = parts().hashCode()
 }
 
 /** The ID of the data key of a copy; `null` without one. */
@@ -74,41 +80,57 @@ private fun Session.mergeRootSound(): Boolean = flag(
  * [Container.merge] with both locks held: merges [theirs] into [mine], in one transaction of [mine]. The merged copy
  * works with this copy's key, else the other's; on failure it is locked again.
  */
-internal fun mergeSessions(mine: Session, theirs: Session, sameContainer: Boolean): List<Conflict> {
-    val theirKey = theirs.key
-    val tookKey = mine.key == null && theirKey != null
-    if (tookKey) mine.key = DataKey.of(theirKey.id, theirKey.key)
+internal fun mergeSessions(
+    mine: Session,
+    theirs: Session,
+    sameContainer: Boolean,
+    beforeApply: (() -> Unit)? = null,
+): List<Conflict> {
+    var tookKey = false
     var done = false
     try {
         val result =
+            // each transaction starts by forgetting a key that is no longer stored in its copy (stale)
             mine.write { i ->
-                if (!sameContainer) throw fail(Code.OTHER_CONTAINER, "the copies belong to different containers")
-                if (!i.mergeRootSound() || !theirs.read { it.mergeRootSound() }) {
-                    throw fail(Code.CORRUPT, "the root of a copy is damaged")
-                }
-                val ours = i.mergeKeyId()
-                val otherKey = theirs.mergeKeyId()
-                if (ours != null && otherKey != null && !ours.contentEquals(otherKey)) {
-                    throw fail(Code.WRONG_KEY, "the copies have different data keys")
-                }
-                if ((ours != null || otherKey != null) && i.key == null) {
-                    throw fail(Code.LOCKED, "both copies are locked")
-                }
-                val a = i.loadMergeCopy()
-                // opens what is sealed in either copy
-                val own = theirs.key
-                theirs.key = i.key?.let { DataKey.of(it.id, it.key) }
-                val b =
-                    try {
-                        theirs.read { t -> t.loadMergeCopy().asOther() }
-                    } finally {
-                        theirs.key?.wipe()
-                        theirs.key = own
+                // one snapshot of the other copy for everything read from it: its rows, key ID and chunks
+                theirs.read { t ->
+                    val theirKey = t.key
+                    if (i.key == null && theirKey != null) {
+                        i.key = DataKey.of(theirKey.id, theirKey.key)
+                        tookKey = true
                     }
-                val m = MergeResult(a, b, i.key?.content)
-                m.run()
-                i.applyMerge(m, a, b, theirs)
-                m.conflicts.toList()
+                    if (!sameContainer) throw fail(Code.OTHER_CONTAINER, "the copies belong to different containers")
+                    if (!i.mergeRootSound() || !t.mergeRootSound()) {
+                        throw fail(Code.CORRUPT, "the root of a copy is damaged")
+                    }
+                    // every wrapping of a copy has the same key ID (rule R4), and a key held is one of them
+                    val ours = i.mergeKeyId()
+                    val otherKey = t.mergeKeyId()
+                    if (ours != null && otherKey != null && !ours.contentEquals(otherKey)) {
+                        throw fail(Code.WRONG_KEY, "the copies have different data keys")
+                    }
+                    if ((ours != null || otherKey != null) && i.key == null) {
+                        throw fail(Code.LOCKED, "both copies are locked")
+                    }
+                    val a = i.loadMergeCopy()
+                    // opens what is sealed in either copy
+                    val own = t.key
+                    t.key = i.key?.let { DataKey.of(it.id, it.key) }
+                    val b =
+                        try {
+                            t.loadMergeCopy().asOther()
+                        } finally {
+                            t.key?.wipe()
+                            t.key = own
+                        }
+                    val m = MergeResult(a, b, i.key?.content)
+                    m.run()
+                    val guards = i.checkMergeGuards() // CORRUPT
+                    t.checkMergeChunks(m, a, b) // CORRUPT
+                    beforeApply?.invoke()
+                    i.applyMerge(m, a, b, t, guards)
+                    m.conflicts.toList()
+                }
             }
         done = true
         return result
@@ -117,5 +139,36 @@ internal fun mergeSessions(mine: Session, theirs: Session, sameContainer: Boolea
             mine.key?.wipe()
             mine.key = null
         }
+    }
+}
+
+/**
+ * `CORRUPT` unless every blob the merge copies from this copy (the other one) has all its chunks, as stored: numbered
+ * 0, 1, 2, … without gaps, adding up to the blob's size, and each, unless compressed, as many bytes as its size says
+ * (sealed: and the overhead of sealing). A damaged copy cannot give a blob without its content, and the writes never
+ * meet this.
+ */
+internal fun Session.checkMergeChunks(m: MergeResult, a: MergeCopy, b: MergeCopy) {
+    for ((hash, blob) in b.blobs) {
+        if (hash in a.blobs || hash in m.droppedBlobs) continue
+        // the stored length of a compressed chunk says nothing about its size
+        val overhead = if (blob.compression !== SqlValue.Null) {
+            null
+        } else if (blob.sealed) {
+            SEAL_OVERHEAD
+        } else {
+            0
+        }
+        val sound =
+            flag(
+                "SELECT count(*) = coalesce(max(seq), -1) + 1 AND coalesce(min(seq), 0) = 0 " +
+                    "AND coalesce(sum(size), 0) = ?1 " +
+                    "AND (?2 IS NULL OR coalesce(sum(length(data) != size + ?2), 0) = 0) " +
+                    "FROM blob_chunks WHERE blob_hash = ?3",
+                blob.size,
+                overhead,
+                hash,
+            )
+        ensure(sound, Code.CORRUPT) { "the chunks of $hash are incomplete or damaged in the other copy" }
     }
 }

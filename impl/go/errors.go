@@ -1,6 +1,9 @@
 package amqhora
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // Code identifies why an operation failed. The values are the same in every
 // implementation of the format.
@@ -41,20 +44,31 @@ const (
 	CodeInvalidQuery       Code = "INVALID_QUERY"   // a search query or limit that cannot be run
 )
 
-// Error is a failed operation. The container is unchanged.
+// Error is a failed operation that broke a rule of the format, with the code
+// of the rule. The container is unchanged.
 //
 // Compare with the Err values using errors.Is, or read Code with errors.As.
+// Err, if set, is the error behind the code, such as SQLite's error about a
+// damaged file; errors.Is and errors.As reach it too.
 type Error struct {
 	Code    Code
 	Message string
+	Err     error
 }
 
 func (e *Error) Error() string {
-	if e.Message == "" {
-		return "amqhora: " + string(e.Code)
+	s := "amqhora: " + string(e.Code)
+	if e.Message != "" {
+		s += ": " + e.Message
 	}
-	return fmt.Sprintf("amqhora: %s: %s", e.Code, e.Message)
+	if e.Err != nil {
+		s += ": " + e.Err.Error()
+	}
+	return s
 }
+
+// Unwrap returns the error behind the code, if any.
+func (e *Error) Unwrap() error { return e.Err }
 
 // Is reports whether target is an *Error with the same code, so that
 // errors.Is(err, ErrNameTaken) works for every NAME_TAKEN error.
@@ -99,6 +113,33 @@ var (
 	ErrInvalidQuery       = &Error{Code: CodeInvalidQuery}
 )
 
+// ErrInvalidArgument is the cause of an error about an argument that no
+// container could accept, such as an option out of range or a byte range
+// outside the content: errors.Is(err, ErrInvalidArgument). It is not an
+// *Error: the format has no code for it. Most are found before anything is
+// read from the container; a signer whose signature does not verify with
+// its public key only after the signing checks, since the signer runs after
+// them.
+var ErrInvalidArgument = errors.New("amqhora: invalid argument")
+
+// invalidArgument returns an error about an argument that matches
+// ErrInvalidArgument.
+func invalidArgument(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalidArgument, fmt.Sprintf(format, args...))
+}
+
+// ErrClosed is returned after Close by every method of a container, or of
+// its groups, that returns an error, except Close itself, which does
+// nothing the second time. Encryption.Lock does nothing and
+// Encryption.IsUnlocked reports false; Info still returns what it did. It
+// is not an *Error: it says nothing about the file.
+var ErrClosed = errors.New("amqhora: the container is closed")
+
 func fail(code Code, format string, args ...any) error {
 	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+// failWith is fail with the error behind the code.
+func failWith(code Code, cause error, format string, args ...any) error {
+	return &Error{Code: code, Message: fmt.Sprintf(format, args...), Err: cause}
 }

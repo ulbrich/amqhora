@@ -234,6 +234,41 @@ fn sealed_content_is_locked() {
     assert_eq!(v["entries"][0]["sealed"], true);
 }
 
+// A file whose head is sealed stays sealed: every write onto it asks the
+// library to seal, which refuses while the container is locked, and the
+// file keeps its versions.
+#[test]
+fn writes_onto_sealed_content_stay_sealed() {
+    let e = Env::init();
+    let c = e.container();
+    c.encryption().add_key(&[7; 32], "test").unwrap();
+    let f = c
+        .create_file_with_content(
+            Id::ROOT,
+            "secret",
+            b"hidden",
+            "text/plain",
+            NodeOptions::new(),
+            VersionOptions::new().sealed(true),
+        )
+        .unwrap();
+    c.create_file_with_content(Id::ROOT, "plain", b"open", "text/plain", NodeOptions::new(), VersionOptions::new())
+        .unwrap();
+    drop(c);
+    let before = e.json(&["stat", "/secret"]);
+    let local = e.local("x", b"new");
+    let message = e.fails(&["cp", &host(&local), "/secret"], "LOCKED");
+    assert!(message.contains("/secret") && message.contains("sealed"), "{message}");
+    e.fails(&["cp", "/plain", "/secret"], "LOCKED");
+    e.fails(&["cp", "host:-", "/secret"], "LOCKED");
+    // into the folder under the local file's name
+    e.fails(&["cp", &host(e.local("dir/secret", b"new")), "/"], "LOCKED");
+    assert_eq!(e.json(&["stat", "/secret"]), before);
+    let c = e.container();
+    assert_eq!(c.versions(f).unwrap().len(), 1);
+    assert!(c.version(c.node(f).unwrap().head.unwrap()).unwrap().sealed);
+}
+
 #[test]
 fn cp_to_host_copies_out() {
     let e = Env::init();
@@ -408,4 +443,256 @@ fn large_put_and_cat_stream_through_pipes() {
     let mut tail = Vec::new();
     r.read_to_end(&mut tail).unwrap();
     assert_eq!(tail, data[SIZE - 3..]);
+}
+
+// Names from the container become local names only if they are portable
+// file names, by the rules of an export to a folder, on every platform: a
+// name with `\` or `:`, one Windows reserves, one ending in a dot or space,
+// a sealed name shown as `?<ID>` and two names differing only in case all
+// fail with UNPORTABLE_NAME before anything is written.
+#[test]
+fn cp_to_host_refuses_unportable_names() {
+    let e = Env::init();
+    let c = e.container();
+    let file = |parent: Id, name: &str| {
+        c.create_file_with_content(parent, name, b"x", "text/plain", NodeOptions::new(), VersionOptions::new()).unwrap()
+    };
+    let names = ["a\\b", "c:d", "C:", "CON", "nul.txt", "com1", "dot.", "space ", "q?", "..\\up"];
+    for name in names {
+        file(Id::ROOT, name);
+    }
+    let d = e.path("into");
+    fs::create_dir(&d).unwrap();
+    for name in names {
+        e.fails(&["cp", &format!("/{name}"), &host(&d)], "UNPORTABLE_NAME");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0, "{name}");
+        // a local name of the caller's own choosing is fine
+        e.ok(&["cp", "--force", &format!("/{name}"), &host(d.join("ok"))]);
+        fs::remove_file(d.join("ok")).unwrap();
+    }
+    // in a folder copied with -r: nothing is written, not even the folder
+    let tree = c.create_folder(Id::ROOT, "tree").unwrap();
+    file(tree, "fine.txt");
+    e.fails(&["cp", "/tree/fine.txt", "/CON", &host(&d)], "UNPORTABLE_NAME");
+    assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+    let sub = c.create_folder(tree, "sub").unwrap();
+    file(sub, "aux.c");
+    let out = e.path("out");
+    e.fails(&["cp", "-r", "/tree", &host(&out)], "UNPORTABLE_NAME");
+    assert!(!out.exists());
+    c.trash().delete(sub).unwrap();
+    // names that differ only in case
+    file(tree, "Fine.TXT");
+    e.fails(&["cp", "-r", "/tree", &host(&out)], "UNPORTABLE_NAME");
+    assert!(!out.exists());
+    fs::create_dir(&out).unwrap();
+    e.fails(&["cp", "/tree/fine.txt", "/tree/Fine.TXT", &host(&out)], "UNPORTABLE_NAME");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+    // a sealed name the locked container shows as ?<ID>
+    let hidden = c.create_folder(Id::ROOT, "hidden").unwrap();
+    c.encryption().add_key(&[7; 32], "test").unwrap();
+    c.create_file_with(hidden, "secret name", NodeOptions::new().sealed_name(true)).unwrap();
+    drop(c);
+    let out = e.path("hidden-out");
+    e.fails(&["cp", "-r", "/hidden", &host(&out)], "UNPORTABLE_NAME");
+    assert!(!out.exists());
+}
+
+// --force replaces a local file only once the copy is complete: a copy that
+// fails halfway leaves the file as it was, and no temporary file.
+#[test]
+fn cp_force_keeps_the_local_file_when_the_copy_fails() {
+    let e = Env::new();
+    e.ok(&["init", "--chunk-size", "4"]);
+    e.ok(&["cp", &host(e.local("in", b"abcdefghij")), "/f"]);
+    let db = rusqlite::Connection::open(&e.file).unwrap();
+    db.execute_batch("UPDATE blob_chunks SET data = x'00' WHERE seq = 2").unwrap();
+    drop(db);
+    let d = e.path("d");
+    fs::create_dir(&d).unwrap();
+    let target = d.join("f");
+    fs::write(&target, b"keep me").unwrap();
+    e.fails(&["cp", "--force", "/f", &host(&target)], "CORRUPT");
+    assert_eq!(fs::read(&target).unwrap(), b"keep me");
+    assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "a temporary file is left");
+    e.fails(&["cp", "--force", "/f", &host(&d)], "CORRUPT");
+    assert_eq!(fs::read(&target).unwrap(), b"keep me");
+    assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "a temporary file is left");
+}
+
+// With --force the temporary name is short, so a long name still works.
+#[test]
+fn cp_force_to_host_with_a_long_name() {
+    let e = Env::init();
+    let name = "n".repeat(250);
+    e.ok(&["cp", &host(e.local("a", b"A")), &format!("/{name}")]);
+    fs::create_dir(e.path("out")).unwrap();
+    let target = e.path("out").join(&name);
+    fs::write(&target, b"old").unwrap();
+    e.ok(&["cp", "--force", &format!("/{name}"), &host(e.path("out"))]);
+    assert_eq!(fs::read(&target).unwrap(), b"A");
+    assert_eq!(fs::read_dir(e.path("out")).unwrap().count(), 1, "a temporary file is left");
+}
+
+// Without --force an existing local file anywhere in the plan stops the copy
+// before the first write, and no local path is planned twice.
+#[test]
+fn cp_to_host_checks_every_target_first() {
+    let e = Env::init();
+    e.local("src/a.txt", b"a");
+    e.local("src/sub/b.txt", b"b");
+    e.ok(&["cp", "-r", &host(e.path("src")), "/"]);
+    let out = e.path("out");
+    // out exists: /src goes to out/src
+    e.local("out/src/sub/b.txt", b"mine");
+    e.fails(&["cp", "-r", "/src", &host(&out)], "EXISTS");
+    assert!(!out.join("src/a.txt").exists(), "a file was written before the check");
+    assert_eq!(fs::read(out.join("src/sub/b.txt")).unwrap(), b"mine");
+    // the root and a folder in it both reach dir/src
+    fs::create_dir(e.path("dir")).unwrap();
+    e.fails(&["cp", "-r", "/", "/src", &host(e.path("dir"))], "INVALID_ARGUMENT");
+    assert_eq!(fs::read_dir(e.path("dir")).unwrap().count(), 0, "something was written");
+}
+
+// cp -r from the host does not follow links inside a directory, and checks
+// every name before the first write.
+#[cfg(unix)]
+#[test]
+fn cp_r_from_host_skips_links_and_checks_names_first() {
+    let e = Env::init();
+    e.local("src/a.txt", b"a");
+    std::os::unix::fs::symlink(e.path("src"), e.path("src/loop")).unwrap();
+    std::os::unix::fs::symlink(e.path("src/a.txt"), e.path("src/link.txt")).unwrap();
+    e.ok(&["cp", "-r", &host(e.path("src")), "/"]);
+    assert_eq!(e.ok(&["ls", "/src"]), "a.txt\n");
+    e.local("bad/a.txt", b"a");
+    e.local("bad/sub/x\u{1}y", b"x");
+    e.fails(&["cp", "-r", &host(e.path("bad")), "/"], "INVALID_NAME");
+    e.fails(&["ls", "/bad"], "NOT_FOUND");
+    use std::os::unix::ffi::OsStrExt;
+    let odd = e.path("odd");
+    fs::create_dir(&odd).unwrap();
+    fs::write(odd.join("a.txt"), b"a").unwrap();
+    fs::write(odd.join(std::ffi::OsStr::from_bytes(b"\xff")), b"x").unwrap();
+    e.fails(&["cp", "-r", &host(&odd), "/"], "INVALID_NAME");
+    e.fails(&["ls", "/odd"], "NOT_FOUND");
+}
+
+// cp to host: never writes over the open container, by its own path, a link
+// to it, or (on Unix) a hard link; with or without --force.
+#[test]
+fn cp_to_host_refuses_the_container_itself() {
+    let e = Env::init();
+    e.ok(&["cp", &host(e.local("x", b"x")), "/x"]);
+    let before = fs::read(&e.file).unwrap();
+    let mut targets = vec![e.file.clone()];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&e.file, e.path("link.amqhora")).unwrap();
+        fs::hard_link(&e.file, e.path("hard.amqhora")).unwrap();
+        targets.push(e.path("link.amqhora"));
+        targets.push(e.path("hard.amqhora"));
+    }
+    for t in &targets {
+        e.fails(&["cp", "-f", "/x", &host(t)], "SAME_FILE");
+        e.fails(&["cp", "/x", &host(t)], "SAME_FILE");
+    }
+    assert_eq!(fs::read(&e.file).unwrap(), before);
+    assert_eq!(e.ok(&["cat", "/x"]), "x");
+}
+
+// cp from host: never reads the open container into itself, by its own
+// path, a link to it, a hard link (on Unix), or in a directory copied with
+// -r; nothing is copied.
+#[test]
+fn cp_from_host_refuses_the_container_itself() {
+    let e = Env::init();
+    let before = e.ok(&["ls", "-a", "/"]);
+    let mut sources = vec![e.file.clone()];
+    let inner = e.path("inner");
+    fs::create_dir(&inner).unwrap();
+    fs::write(inner.join("a.txt"), b"a").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&e.file, e.path("link.amqhora")).unwrap();
+        fs::hard_link(&e.file, inner.join("hard.amqhora")).unwrap();
+        sources.push(e.path("link.amqhora"));
+        sources.push(inner.join("hard.amqhora"));
+    }
+    for s in &sources {
+        e.fails(&["cp", &host(s), "/"], "SAME_FILE");
+        e.fails(&["cp", &host(s), "/copy.amqhora"], "SAME_FILE");
+    }
+    e.fails(&["cp", "-r", &host(e.dir.path()), "/"], "SAME_FILE");
+    #[cfg(unix)]
+    e.fails(&["cp", "-r", &host(&inner), "/"], "SAME_FILE");
+    assert_eq!(e.ok(&["ls", "-a", "/"]), before);
+}
+
+// cp to host: never writes the container's journal, WAL or shared-memory
+// file, with or without --force.
+#[test]
+fn cp_to_host_refuses_the_containers_side_files() {
+    let e = Env::init();
+    e.ok(&["cp", &host(e.local("x", b"x")), "/x"]);
+    let name = e.file.file_name().unwrap().to_str().unwrap().to_string();
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let side = e.path(&format!("{name}{suffix}"));
+        e.fails(&["cp", "-f", "/x", &host(&side)], "SAME_FILE");
+        e.fails(&["cp", "/x", &host(&side)], "SAME_FILE");
+        assert!(!side.exists(), "{suffix} written");
+        fs::write(&side, b"").unwrap();
+        e.fails(&["cp", "-f", "/x", &host(&side)], "SAME_FILE");
+        assert_eq!(fs::read(&side).unwrap(), b"", "{suffix} overwritten");
+        fs::remove_file(&side).unwrap();
+    }
+    // into a directory: the planned name is checked too
+    e.ok(&["mkdir", "/d"]);
+    e.ok(&["cp", "/x", &format!("/d/{name}-wal")]);
+    e.fails(&["cp", "-f", &format!("/d/{name}-wal"), &host(e.dir.path())], "SAME_FILE");
+    assert!(!e.path(&format!("{name}-wal")).exists());
+    assert_eq!(e.ok(&["cat", "/x"]), "x");
+}
+
+// cp host:… into a folder checks what it can before the first write: no
+// two sources with the same name, a directory not meeting a file, the depth.
+#[test]
+fn cp_from_host_checks_targets_first() {
+    let e = Env::init();
+    let a = host(e.local("a/x", b"a"));
+    let b = host(e.local("b/x", b"b"));
+    e.ok(&["mkdir", "/in"]);
+    e.fails(&["cp", &a, &b, "/in"], "INVALID_ARGUMENT");
+    assert_eq!(e.ok(&["ls", "/in"]), "");
+    e.fails(&["cp", "-p", &a, &b, "/new/"], "INVALID_ARGUMENT");
+    e.fails(&["ls", "/new"], "NOT_FOUND");
+    // a local directory meets a file deep inside: nothing written
+    e.local("d/a.txt", b"a");
+    e.local("d/sub/b.txt", b"b");
+    e.local("d/sub2/c.txt", b"c");
+    e.ok(&["mkdir", "/d", "/d/sub"]);
+    e.ok(&["cp", &host(e.local("f", b"f")), "/d/sub2"]);
+    e.fails(&["cp", "-r", &host(e.path("d")), "/"], "NOT_A_FOLDER");
+    assert_eq!(e.ok(&["ls", "/d"]), "sub/\nsub2\n");
+    assert_eq!(e.ok(&["ls", "/d/sub"]), "");
+    // too deep: nothing written
+    let deep = "/q".repeat(254);
+    e.ok(&["mkdir", "-p", &deep]);
+    e.local("t/u/v.txt", b"v");
+    e.fails(&["cp", "-r", &host(e.path("t")), &deep], "NESTED_TOO_DEEP");
+    e.fails(&["ls", &format!("{deep}/t")], "NOT_FOUND");
+}
+
+// --force keeps the permission bits of the file it replaces.
+#[cfg(unix)]
+#[test]
+fn cp_force_keeps_the_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::init();
+    e.ok(&["cp", &host(e.local("in", b"new")), "/f"]);
+    let target = e.local("out", b"old");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    e.ok(&["cp", "-f", "/f", &host(&target)]);
+    assert_eq!(fs::read(&target).unwrap(), b"new");
+    assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o640);
 }

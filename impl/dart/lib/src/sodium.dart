@@ -95,7 +95,7 @@ typedef _Verify = int Function(Pointer<Uint8> sig, Pointer<Uint8> m, int mLen, P
 /// The first libsodium loaded also computes SHA-256 and HMAC-SHA-256; without
 /// one, `package:crypto` does, in Dart.
 final class Sodium {
-  Sodium._(DynamicLibrary lib)
+  Sodium._(DynamicLibrary lib, this._path)
     : _encrypt = lib.lookupFunction<_AeadEncryptC, _AeadEncrypt>('crypto_aead_xchacha20poly1305_ietf_encrypt'),
       _decrypt = lib.lookupFunction<_AeadDecryptC, _AeadDecrypt>('crypto_aead_xchacha20poly1305_ietf_decrypt'),
       _pwhash = lib.lookupFunction<_PwhashC, _Pwhash>('crypto_pwhash'),
@@ -106,6 +106,18 @@ final class Sodium {
       throw StateError('libsodium failed to start');
     }
     useNativeHashing(lib);
+  }
+
+  /// Where it was loaded from, to load it again on another isolate: a
+  /// [DynamicLibrary] cannot be sent there.
+  final String _path;
+
+  /// Hashes with this libsodium on the current isolate, unless one was
+  /// found there before. Loading does it on the isolate that loads; a
+  /// container calls it on the isolate it is opened on, which may be another
+  /// ([AmqhoraIsolate]).
+  void _useForHashing() {
+    if (!hasNativeHashing) useNativeHashing(DynamicLibrary.open(_path));
   }
 
   /// libsodium from where the system usually has it, loaded on first use.
@@ -124,7 +136,7 @@ final class Sodium {
         : ['libsodium.so', 'libsodium.so.26', 'libsodium.so.23'];
     for (final candidate in candidates) {
       try {
-        return Sodium._(DynamicLibrary.open(candidate));
+        return Sodium._(DynamicLibrary.open(candidate), candidate);
       } on ArgumentError {
         continue;
       }
@@ -259,3 +271,6 @@ final class Sodium {
     if (bytes.length != length) throw ArgumentError.value(bytes.length, name, 'Must be $length bytes');
   }
 }
+
+/// [Sodium._useForHashing], for the container.
+void useSodiumForHashing(Sodium sodium) => sodium._useForHashing();

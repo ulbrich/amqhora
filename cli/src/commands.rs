@@ -1,14 +1,15 @@
 //! The commands on the tree: init, info, ls, tree, stat, cp, mv, mkdir,
 //! rmdir and rm.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use amqhora::{Code, Container, CreateOptions, Id, Info, Node, Version};
-use serde_json::{Value, json};
+use amqhora::{Code, Container, CreateOptions, Id, Info, Node, Version, VersionOptions};
+use serde::Serialize;
 
 use crate::args::*;
 use crate::content;
-use crate::output::{self, Failure, Report, iso};
+use crate::output::{ErrorCode, Failure, Report, iso};
 use crate::paths;
 
 /// The creator `init` writes by default.
@@ -25,50 +26,96 @@ pub fn init(file: &Path, a: InitArgs) -> Result<Report, Failure> {
         o = o.document_type(t);
     }
     let c = Container::create(file, o).map_err(|e| Failure::from(e).at(&file.display().to_string()))?;
-    let mut v = info_json(&c)?;
-    v["file"] = json!(file.display().to_string());
+    let report = InitReport { info: InfoReport::of(&c)?, file: file.display().to_string() };
     let text = format!("created {} (container {})", file.display(), c.info().container_id);
     c.close()?;
-    Ok(Report::new(text, v))
+    Report::new(text, &report)
 }
 
-fn info_json(c: &Container) -> Result<Value, Failure> {
-    let i: &Info = c.info();
-    Ok(json!({
-        "container_id": i.container_id.to_string(),
-        "format_version": i.format_version,
-        "min_reader_version": i.min_reader_version,
-        "created_at": iso(i.created_at),
-        "created_by": i.created_by,
-        "document_type": i.document_type,
-        "chunk_size": i.chunk_size,
-        "title": c.properties().get("title")?,
-        "purpose": c.properties().get("purpose")?,
-    }))
+/// What `init` reports: what `info` reports, and the file.
+#[derive(Serialize)]
+struct InitReport {
+    #[serde(flatten)]
+    info: InfoReport,
+    file: String,
+}
+
+/// What `info` reports.
+#[derive(Serialize)]
+struct InfoReport {
+    container_id: String,
+    format_version: String,
+    min_reader_version: String,
+    created_at: String,
+    created_by: String,
+    document_type: Option<String>,
+    chunk_size: u64,
+    title: Option<String>,
+    purpose: Option<String>,
+}
+
+impl InfoReport {
+    fn of(c: &Container) -> Result<InfoReport, Failure> {
+        let i: &Info = c.info();
+        Ok(InfoReport {
+            container_id: i.container_id.to_string(),
+            format_version: i.format_version.clone(),
+            min_reader_version: i.min_reader_version.clone(),
+            created_at: iso(i.created_at),
+            created_by: i.created_by.clone(),
+            document_type: i.document_type.clone(),
+            chunk_size: i.chunk_size,
+            title: c.properties().get("title")?,
+            purpose: c.properties().get("purpose")?,
+        })
+    }
+
+    /// One line per field that has a value.
+    fn text(&self) -> String {
+        let chunk_size = self.chunk_size.to_string();
+        let lines = [
+            ("container id", Some(&self.container_id)),
+            ("format version", Some(&self.format_version)),
+            ("min reader version", Some(&self.min_reader_version)),
+            ("created at", Some(&self.created_at)),
+            ("created by", Some(&self.created_by)),
+            ("document type", self.document_type.as_ref()),
+            ("chunk size", Some(&chunk_size)),
+            ("title", self.title.as_ref()),
+            ("purpose", self.purpose.as_ref()),
+        ];
+        lines.into_iter().filter_map(|(k, v)| v.map(|v| format!("{:<19}{v}\n", format!("{k}:")))).collect()
+    }
 }
 
 pub fn info(c: &Container) -> Result<Report, Failure> {
-    let v = info_json(c)?;
-    let mut text = String::new();
-    for key in [
-        "container_id",
-        "format_version",
-        "min_reader_version",
-        "created_at",
-        "created_by",
-        "document_type",
-        "chunk_size",
-        "title",
-        "purpose",
-    ] {
-        let value = match &v[key] {
-            Value::Null => continue,
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        text.push_str(&format!("{:<19}{value}\n", format!("{}:", key.replace('_', " "))));
-    }
-    Ok(Report::new(text, v))
+    let report = InfoReport::of(c)?;
+    Report::new(report.text(), &report)
+}
+
+/// What `ls` reports.
+#[derive(Serialize)]
+struct LsReport {
+    path: String,
+    entries: Vec<EntryReport>,
+}
+
+/// One node of [`LsReport`].
+#[derive(Serialize)]
+struct EntryReport {
+    name: Option<String>,
+    path: String,
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    size: Option<u64>,
+    version: Option<String>,
+    media_type: Option<String>,
+    modified: String,
+    read_only: bool,
+    protected: bool,
+    sealed: bool,
+    in_trash: bool,
 }
 
 /// One node as `ls` shows it.
@@ -91,22 +138,22 @@ impl Entry {
         self.node.name_sealed || self.head.as_ref().is_some_and(|v| v.sealed)
     }
 
-    fn json(&self) -> Value {
+    fn report(&self) -> EntryReport {
         let n = &self.node;
-        json!({
-            "name": n.name,
-            "path": self.path,
-            "id": n.id.to_string(),
-            "type": n.kind.as_str(),
-            "size": self.head.as_ref().map(|v| v.size),
-            "version": self.head.as_ref().map(|v| v.label.clone()),
-            "media_type": self.head.as_ref().map(|v| v.media_type.clone()),
-            "modified": iso(n.updated_at),
-            "read_only": !n.is_writable,
-            "protected": !n.is_deletable,
-            "sealed": self.sealed(),
-            "in_trash": n.is_deleted(),
-        })
+        EntryReport {
+            name: n.name.clone(),
+            path: self.path.clone(),
+            id: n.id.to_string(),
+            kind: n.kind.as_str(),
+            size: self.head.as_ref().map(|v| v.size),
+            version: self.head.as_ref().map(|v| v.label.clone()),
+            media_type: self.head.as_ref().map(|v| v.media_type.clone()),
+            modified: iso(n.updated_at),
+            read_only: !n.is_writable,
+            protected: !n.is_deletable,
+            sealed: self.sealed(),
+            in_trash: n.is_deleted(),
+        }
     }
 
     /// The name, with `/` after a folder's.
@@ -153,23 +200,37 @@ pub fn ls(c: &Container, a: LsArgs) -> Result<Report, Failure> {
             .collect::<Result<Vec<_>, _>>()?
     };
     let text: String = entries.iter().map(|e| format!("{}\n", if a.long { e.long() } else { e.short() })).collect();
-    let json = json!({"path": path, "entries": entries.iter().map(Entry::json).collect::<Vec<_>>()});
-    Ok(Report::new(text, json))
+    Report::new(text, &LsReport { path, entries: entries.iter().map(Entry::report).collect() })
+}
+
+/// What `tree` reports: a node with everything in it; the top one has its
+/// path, a folder its children.
+#[derive(Serialize)]
+struct TreeReport {
+    name: Option<String>,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    children: Option<Vec<TreeReport>>,
 }
 
 pub fn tree(c: &Container, a: TreeArgs) -> Result<Report, Failure> {
     let n = paths::lookup(c, &a.path)?;
     let path = paths::path_of(c, n.id)?;
     let mut text = format!("{path}\n");
-    let mut json = tree_json(c, &n, "", &mut text)?;
-    json["path"] = json!(path);
-    Ok(Report::new(text, json))
+    let mut report = tree_report(c, &n, "", &mut text)?;
+    report.path = Some(path);
+    Report::new(text, &report)
 }
 
-/// The JSON of `n` and everything in it; appends the lines below `n` to
+/// The report of `n` and everything in it; appends the lines below `n` to
 /// `text`. The depth is at most 255 levels, as the format allows.
-fn tree_json(c: &Container, n: &Node, indent: &str, text: &mut String) -> Result<Value, Failure> {
-    let mut v = json!({"name": n.name, "type": n.kind.as_str(), "id": n.id.to_string()});
+fn tree_report(c: &Container, n: &Node, indent: &str, text: &mut String) -> Result<TreeReport, Failure> {
+    let mut v =
+        TreeReport { name: n.name.clone(), kind: n.kind.as_str(), id: n.id.to_string(), path: None, children: None };
     if n.is_file() {
         return Ok(v);
     }
@@ -180,10 +241,47 @@ fn tree_json(c: &Container, n: &Node, indent: &str, text: &mut String) -> Result
         let slash = if child.is_file() { "" } else { "/" };
         text.push_str(&format!("{indent}{}{}{slash}\n", if last { "└── " } else { "├── " }, paths::name(child)));
         let deeper = format!("{indent}{}", if last { "    " } else { "│   " });
-        list.push(tree_json(c, child, &deeper, text)?);
+        list.push(tree_report(c, child, &deeper, text)?);
     }
-    v["children"] = Value::Array(list);
+    v.children = Some(list);
     Ok(v)
+}
+
+/// What `stat` reports.
+#[derive(Serialize)]
+struct StatReport {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    name: Option<String>,
+    path: String,
+    role: Option<String>,
+    read_only: bool,
+    protected: bool,
+    sealed_name: bool,
+    in_trash: bool,
+    keep_copies: Option<u64>,
+    change_count: i64,
+    created_at: String,
+    updated_at: String,
+    changed_at: String,
+    versions: usize,
+    head: Option<HeadReport>,
+    properties: BTreeMap<String, String>,
+}
+
+/// The current version in [`StatReport`].
+#[derive(Serialize)]
+struct HeadReport {
+    id: String,
+    label: String,
+    size: u64,
+    media_type: String,
+    author: Option<String>,
+    comment: Option<String>,
+    created_at: String,
+    sealed: bool,
+    hash: String,
 }
 
 pub fn stat(c: &Container, a: StatArgs) -> Result<Report, Failure> {
@@ -195,42 +293,42 @@ pub fn stat(c: &Container, a: StatArgs) -> Result<Report, Failure> {
     };
     let versions = if n.is_file() { c.versions(n.id)?.len() } else { 0 };
     let properties = c.node_properties().all(n.id)?;
-    let json = json!({
-        "id": n.id.to_string(),
-        "type": n.kind.as_str(),
-        "name": n.name,
-        "path": path,
-        "role": c.role(n.id)?,
-        "read_only": !n.is_writable,
-        "protected": !n.is_deletable,
-        "sealed_name": n.name_sealed,
-        "in_trash": c.trash().contains(n.id)?,
-        "keep_copies": n.keep_copies,
-        "change_count": n.change_count,
-        "created_at": iso(n.created_at),
-        "updated_at": iso(n.updated_at),
-        "changed_at": iso(n.changed_at),
-        "versions": versions,
-        "head": head.as_ref().map(|v| json!({
-            "id": v.id.to_string(),
-            "label": v.label,
-            "size": v.size,
-            "media_type": v.media_type,
-            "author": v.created_by,
-            "comment": v.comment,
-            "created_at": iso(v.created_at),
-            "sealed": v.sealed,
-            "hash": v.hash.hex(),
-        })),
-        "properties": properties,
-    });
+    let report = StatReport {
+        id: n.id.to_string(),
+        kind: n.kind.as_str(),
+        name: n.name.clone(),
+        path: path.clone(),
+        role: c.role(n.id)?,
+        read_only: !n.is_writable,
+        protected: !n.is_deletable,
+        sealed_name: n.name_sealed,
+        in_trash: c.trash().contains(n.id)?,
+        keep_copies: n.keep_copies,
+        change_count: n.change_count,
+        created_at: iso(n.created_at),
+        updated_at: iso(n.updated_at),
+        changed_at: iso(n.changed_at),
+        versions,
+        head: head.as_ref().map(|v| HeadReport {
+            id: v.id.to_string(),
+            label: v.label.clone(),
+            size: v.size,
+            media_type: v.media_type.clone(),
+            author: v.created_by.clone(),
+            comment: v.comment.clone(),
+            created_at: iso(v.created_at),
+            sealed: v.sealed,
+            hash: v.hash.hex(),
+        }),
+        properties,
+    };
     let mut text = String::new();
     let mut line = |k: &str, v: &str| text.push_str(&format!("{:<16}{v}\n", format!("{k}:")));
     line("path", &path);
     line("id", &n.id.to_string());
     line("type", n.kind.as_str());
-    if let Ok(Some(role)) = c.role(n.id) {
-        line("role", &role);
+    if let Some(role) = &report.role {
+        line("role", role);
     }
     let yes_no = |b: bool| if b { "yes" } else { "no" };
     line("read-only", yes_no(!n.is_writable));
@@ -256,10 +354,23 @@ pub fn stat(c: &Container, a: StatArgs) -> Result<Report, Failure> {
         }
         line("written", &iso(v.created_at));
     }
-    for (k, v) in &properties {
+    for (k, v) in &report.properties {
         line(&format!("property {k}"), v);
     }
-    Ok(Report::new(text, json))
+    Report::new(text, &report)
+}
+
+/// A node a command made, moved or put in the trash.
+#[derive(Serialize)]
+struct NodeReport {
+    path: String,
+    id: String,
+}
+
+/// What `mkdir` reports.
+#[derive(Serialize)]
+struct MkdirReport {
+    created: Vec<NodeReport>,
 }
 
 pub fn mkdir(c: &Container, a: MkdirArgs) -> Result<Report, Failure> {
@@ -270,14 +381,14 @@ pub fn mkdir(c: &Container, a: MkdirArgs) -> Result<Report, Failure> {
             continue;
         }
         let Some((parent, name)) = paths::split(path) else {
-            return Err(Failure::new(Code::IsRoot.as_str(), "the root exists").at(path));
+            return Err(Failure::new(Code::IsRoot, "the root exists").at(path));
         };
         let p = paths::folder(c, parent)?;
         let id = c.create_folder(p.id, name).map_err(|e| Failure::from(e).at(path))?;
         created.push((paths::path_of(c, id)?, id));
     }
-    let list: Vec<Value> = created.iter().map(|(p, id)| json!({"path": p, "id": id.to_string()})).collect();
-    Ok(Report::new("", json!({"created": list})))
+    let created = created.into_iter().map(|(path, id)| NodeReport { path, id: id.to_string() }).collect();
+    Report::new("", &MkdirReport { created })
 }
 
 /// Where `cp` and `mv` put SRC: into DEST under SRC's name if DEST is an
@@ -298,52 +409,119 @@ fn shown_dest(c: &Container, folder: Id, name: Option<&String>) -> Result<String
     Ok(paths::join(&parent, name.map_or("", String::as_str)))
 }
 
-fn moved(c: &Container, source: String, id: Id) -> Result<Report, Failure> {
-    Ok(Report::new("", json!({"source": source, "path": paths::path_of(c, id)?, "id": id.to_string()})))
+/// What `mv` reports.
+#[derive(Serialize)]
+struct MovedReport {
+    source: String,
+    path: String,
+    id: String,
 }
 
-pub fn cp(c: &Container, a: CpArgs) -> Result<Report, Failure> {
-    use paths::{Location, locate};
-    let (dest, sources) = a.args.split_last().expect("clap requires two arguments");
+fn moved(c: &Container, source: String, id: Id) -> Result<Report, Failure> {
+    Report::new("", &MovedReport { source, path: paths::path_of(c, id)?, id: id.to_string() })
+}
+
+/// The options of a new version: the comment and author from `-m` and
+/// `--author`, and sealed if the version it follows is sealed, so that
+/// writing never unseals a file. The command line cannot unlock, so the
+/// library refuses a sealed write with `LOCKED` (see [`sealed_failure`]).
+pub fn version_options(a: &CpArgs, previous: Option<&Version>) -> VersionOptions {
+    let mut options = VersionOptions::new().sealed(previous.is_some_and(|v| v.sealed));
+    if let Some(m) = &a.message {
+        options = options.comment(m.clone());
+    }
+    if let Some(author) = &a.author {
+        options = options.author(author.clone());
+    }
+    options
+}
+
+/// `cp SRC... DEST`, with the locations of its arguments, the last DEST;
+/// `file` is the container's own file, which `cp … host:` never writes.
+pub fn cp(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>) -> Result<Report, Failure> {
+    use paths::Location;
+    let Some((dest, sources)) = locations.split_last() else {
+        return Err(Failure::usage("cp needs SRC and DEST"));
+    };
     let hosts: Vec<&str> = sources
         .iter()
-        .filter_map(|s| match locate(s) {
-            Location::Host(p) => Some(p),
+        .filter_map(|s| match s {
+            Location::Host(p) => Some(p.as_str()),
             Location::Container(_) => None,
         })
         .collect();
     if !hosts.is_empty() && hosts.len() != sources.len() {
-        output::usage("the sources of one cp must all be in the container or all on host:");
+        return Err(Failure::usage("the sources of one cp must all be in the container or all on host:"));
     }
     let from_host = !hosts.is_empty();
-    match (from_host, locate(dest)) {
-        (true, Location::Host(_)) => output::usage("use your shell to copy between host paths"),
+    match (from_host, dest) {
+        (true, Location::Host(_)) => Err(Failure::usage("use your shell to copy between host paths")),
         (true, Location::Container(dest)) => {
             if a.force {
-                output::usage("-f/--force applies only when copying to host:");
+                return Err(Failure::usage("-f/--force applies only when copying to host:"));
             }
-            content::put(c, &a, &hosts, dest)
+            content::put(c, file, &a, &hosts, dest)
         }
         (false, dest) => {
             if a.media_type.is_some() || a.parents {
-                output::usage("--type and -p apply only when copying from host:");
+                return Err(Failure::usage("--type and -p apply only when copying from host:"));
             }
-            let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+            let sources: Vec<&str> = sources
+                .iter()
+                .map(|s| match s {
+                    Location::Container(p) | Location::Host(p) => p.as_str(),
+                })
+                .collect();
             match dest {
                 Location::Host(local) => {
                     if a.message.is_some() || a.author.is_some() {
-                        output::usage("-m and --author apply only when copying into the container");
+                        return Err(Failure::usage("-m and --author apply only when copying into the container"));
                     }
-                    content::get(c, &a, &sources, local)
+                    content::get(c, file, &a, &sources, local)
                 }
                 Location::Container(dest) => {
                     if a.force {
-                        output::usage("-f/--force applies only when copying to host:");
+                        return Err(Failure::usage("-f/--force applies only when copying to host:"));
                     }
                     copy(c, &a, &sources, dest)
                 }
             }
         }
+    }
+}
+
+/// What `cp` within the container reports.
+#[derive(Serialize)]
+struct CopyReport {
+    files: Vec<Copied>,
+}
+
+/// What `cp` within the container did with one source.
+#[derive(Serialize)]
+struct Copied {
+    source: String,
+    path: String,
+    id: String,
+    #[serde(flatten)]
+    action: CopyAction,
+}
+
+/// A copy, or a new version of the file that was there.
+#[derive(Serialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+enum CopyAction {
+    Copied,
+    Updated { version: String, size: u64, media_type: String, same_content: bool },
+}
+
+impl Copied {
+    /// The line text mode prints: only an update says something.
+    fn text(&self) -> Option<String> {
+        let CopyAction::Updated { version, size, same_content, .. } = &self.action else {
+            return None;
+        };
+        let same = if *same_content { " (same content as before)" } else { "" };
+        Some(format!("updated {}: version {version}, {size} bytes{same}\n", self.path))
     }
 }
 
@@ -353,7 +531,7 @@ fn copy(c: &Container, a: &CpArgs, sources: &[&str], dest: &str) -> Result<Repor
     for src_path in sources {
         let src = paths::lookup(c, src_path)?;
         if !src.is_file() && !a.recursive {
-            return Err(Failure::new("IS_A_FOLDER", "is a folder; use -r").at(src_path));
+            return Err(Failure::new(ErrorCode::IsAFolder, "is a folder; use -r").at(src_path));
         }
         let source = paths::path_of(c, src.id)?;
         let (folder, name) = if sources.len() > 1 { (paths::folder(c, dest)?, None) } else { destination(c, dest)? };
@@ -361,7 +539,7 @@ fn copy(c: &Container, a: &CpArgs, sources: &[&str], dest: &str) -> Result<Repor
         let target = name.as_ref().or(src.name.as_ref());
         if src.parent == Some(folder.id) && target.is_some() && target == src.name.as_ref() {
             return Err(Failure::new(
-                "SAME_FILE",
+                ErrorCode::SameFile,
                 format!("{source} and {} are the same; nothing copied", shown_dest(c, folder.id, target)?),
             ));
         }
@@ -371,11 +549,11 @@ fn copy(c: &Container, a: &CpArgs, sources: &[&str], dest: &str) -> Result<Repor
             && let Some(existing) = paths::find(c, &target_path)?
         {
             if !(existing.is_file() && src.is_file()) {
+                // a folder cannot go onto a file; anything else takes a
+                // name in the folder that another node has
+                let code = if existing.is_file() { Code::NotAFolder } else { Code::NameTaken };
                 let what = if existing.is_file() { "a file" } else { "a folder" };
-                return Err(Failure::new(
-                    "NOT_A_FOLDER",
-                    format!("{target_path} is {what}; cannot copy {source} onto it"),
-                ));
+                return Err(Failure::new(code, format!("{target_path} is {what}; cannot copy {source} onto it")));
             }
             files.push(replace(c, a, &src, &source, &existing, &target_path)?);
             continue;
@@ -385,48 +563,46 @@ fn copy(c: &Container, a: &CpArgs, sources: &[&str], dest: &str) -> Result<Repor
             Some(name) => c.copy_as(src.id, folder.id, name),
         }
         .map_err(|e| Failure::from(e).at(dest))?;
-        files.push(json!({"source": source, "path": paths::path_of(c, id)?, "id": id.to_string(), "action": "copied"}));
+        let path = paths::path_of(c, id)?;
+        files.push(Copied { source, path, id: id.to_string(), action: CopyAction::Copied });
     }
-    let mut text = String::new();
-    for f in files.iter().filter(|f| f["action"] == "updated") {
-        let same = if f["same_content"] == true { " (same content as before)" } else { "" };
-        text.push_str(&format!(
-            "updated {}: version {}, {} bytes{same}\n",
-            f["path"].as_str().unwrap_or(""),
-            f["version"].as_str().unwrap_or(""),
-            f["size"]
-        ));
-    }
-    Ok(Report::new(&text, json!({"files": files})))
+    let text: String = files.iter().filter_map(Copied::text).collect();
+    Report::new(text, &CopyReport { files })
 }
 
 /// `cp` of a file onto an existing file: the source's current content,
 /// streamed, becomes a new version of the target, with the source's media
 /// type. The target keeps its ID and history.
-fn replace(c: &Container, a: &CpArgs, src: &Node, source: &str, target: &Node, path: &str) -> Result<Value, Failure> {
+fn replace(c: &Container, a: &CpArgs, src: &Node, source: &str, target: &Node, path: &str) -> Result<Copied, Failure> {
     let Some(head) = src.head else {
-        return Err(Failure::new("NOT_FOUND", format!("{source} has no content; nothing copied")));
+        return Err(Failure::new(ErrorCode::NoContent, format!("{source} has no content; nothing copied")));
     };
     let from = c.version(head).map_err(|e| Failure::from(e).at(source))?;
     let previous = match target.head {
         Some(h) => Some(c.version(h).map_err(|e| Failure::from(e).at(path))?),
         None => None,
     };
-    let mut options = amqhora::VersionOptions::new();
-    if let Some(m) = &a.message {
-        options = options.comment(m.clone());
-    }
-    if let Some(author) = &a.author {
-        options = options.author(author.clone());
-    }
+    let options = version_options(a, previous.as_ref());
     let reader = c.open_reader(src.id, amqhora::ReadOptions::new()).map_err(|e| Failure::from(e).at(source))?;
-    let version = c.write_from(target.id, reader, &from.media_type, options).map_err(|e| Failure::from(e).at(path))?;
+    let version = c
+        .write_from(target.id, reader, &from.media_type, options)
+        .map_err(|e| sealed_failure(Failure::from(e), previous.as_ref()).at(path))?;
     let v = c.version(version)?;
-    let same = previous.as_ref().is_some_and(|p| p.hash == v.hash);
-    Ok(json!({
-        "source": source, "path": path, "id": target.id.to_string(), "action": "updated",
-        "version": v.label, "size": v.size, "media_type": v.media_type, "same_content": same,
-    }))
+    let same_content = previous.as_ref().is_some_and(|p| p.hash == v.hash);
+    Ok(Copied {
+        source: source.to_string(),
+        path: path.to_string(),
+        id: target.id.to_string(),
+        action: CopyAction::Updated { version: v.label, size: v.size, media_type: v.media_type, same_content },
+    })
+}
+
+/// A failed write onto a file whose head is sealed: `LOCKED` says why.
+pub fn sealed_failure(mut f: Failure, previous: Option<&Version>) -> Failure {
+    if f.code == ErrorCode::Format(Code::Locked) && previous.is_some_and(|v| v.sealed) {
+        f.message = "the content is sealed; a new version must be sealed too, which needs the key".into();
+    }
+    f
 }
 
 pub fn mv(c: &Container, a: MvArgs) -> Result<Report, Failure> {
@@ -442,10 +618,18 @@ pub fn mv(c: &Container, a: MvArgs) -> Result<Report, Failure> {
     moved(c, source, src.id)
 }
 
-fn trashed(c: &Container, n: &Node, path: &str) -> Result<Value, Failure> {
+/// What `rmdir` and `rm` report; `missing` only for `rm`.
+#[derive(Serialize)]
+struct TrashedReport {
+    trashed: Vec<NodeReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing: Option<Vec<String>>,
+}
+
+fn trashed(c: &Container, n: &Node, path: &str) -> Result<NodeReport, Failure> {
     let shown = paths::path_of(c, n.id)?;
     c.trash().delete(n.id).map_err(|e| Failure::from(e).at(path))?;
-    Ok(json!({"path": shown, "id": n.id.to_string()}))
+    Ok(NodeReport { path: shown, id: n.id.to_string() })
 }
 
 pub fn rmdir(c: &Container, a: RmdirArgs) -> Result<Report, Failure> {
@@ -453,14 +637,14 @@ pub fn rmdir(c: &Container, a: RmdirArgs) -> Result<Report, Failure> {
     for path in &a.paths {
         let n = paths::folder(c, path)?;
         if n.is_root() {
-            return Err(Failure::new(Code::IsRoot.as_str(), "the root cannot be deleted").at(path));
+            return Err(Failure::new(Code::IsRoot, "the root cannot be deleted").at(path));
         }
         if !c.children(n.id)?.is_empty() {
-            return Err(Failure::new("NOT_EMPTY", "the folder is not empty").at(path));
+            return Err(Failure::new(ErrorCode::NotEmpty, "the folder is not empty").at(path));
         }
         done.push(trashed(c, &n, path)?);
     }
-    Ok(Report::new("", json!({"trashed": done})))
+    Report::new("", &TrashedReport { trashed: done, missing: None })
 }
 
 pub fn rm(c: &Container, a: RmArgs) -> Result<Report, Failure> {
@@ -475,9 +659,9 @@ pub fn rm(c: &Container, a: RmArgs) -> Result<Report, Failure> {
             None => paths::lookup(c, path)?, // the library's NOT_FOUND
         };
         if !n.is_file() && !a.recursive {
-            return Err(Failure::new("IS_A_FOLDER", "is a folder; use -r").at(path));
+            return Err(Failure::new(ErrorCode::IsAFolder, "is a folder; use -r").at(path));
         }
         done.push(trashed(c, &n, path)?);
     }
-    Ok(Report::new("", json!({"trashed": done, "missing": missing})))
+    Report::new("", &TrashedReport { trashed: done, missing: Some(missing) })
 }

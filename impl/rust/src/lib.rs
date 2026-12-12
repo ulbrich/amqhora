@@ -33,9 +33,16 @@
 //! ```
 //!
 //! A [`Container`] can be shared between threads; its operations run one at
-//! a time. The callbacks it calls while it holds its lock, [`Clock`],
-//! [`IdSource`], [`RandomSource`] and [`Ed25519Signer::sign`], must not
-//! call that container.
+//! a time. The sources it may call while it holds its lock, [`Clock`],
+//! [`IdSource`] and [`RandomSource`], must not call that container.
+//! [`Ed25519Signer::sign`], the reader of a streamed write and Argon2id run
+//! without the lock: other calls go on meanwhile.
+//!
+//! Every operation that changes the container first runs its checks, in
+//! the order of SPECIFICATION 3.3, reading only; then it writes, which
+//! cannot fail with a code of the format. Long work (staging a stream,
+//! signing, deriving a key from a password) runs between a first pass of
+//! the checks in a read transaction and a second in the write transaction.
 
 #![warn(missing_docs)]
 
@@ -48,10 +55,56 @@ macro_rules! child_step {
     };
 }
 
+/// One check of an operation: returns the broken rule `code` (with the
+/// message, formatted only then) unless `cond` holds. `@ id` names the ID the
+/// check is about, which [`Error::subject`] returns.
+macro_rules! ensure {
+    ($cond:expr, $code:expr, @ $subject:expr, $($msg:tt)+) => {
+        if !$cond {
+            return Err($crate::error::fail_at($code, $subject, std::fmt::format(format_args!($($msg)+))));
+        }
+    };
+    ($cond:expr, $code:expr, $($msg:tt)+) => {
+        if !$cond {
+            return Err($crate::error::fail($code, std::fmt::format(format_args!($($msg)+))));
+        }
+    };
+}
+
+/// One check of an operation that finds something: the value inside
+/// `option`, else the broken rule `code`, as [`ensure!`] makes it.
+macro_rules! need {
+    ($option:expr, $code:expr, @ $subject:expr, $($msg:tt)+) => {
+        match $option {
+            Some(v) => v,
+            None => return Err($crate::error::fail_at($code, $subject, std::fmt::format(format_args!($($msg)+)))),
+        }
+    };
+    ($option:expr, $code:expr, $($msg:tt)+) => {
+        match $option {
+            Some(v) => v,
+            None => return Err($crate::error::fail($code, std::fmt::format(format_args!($($msg)+)))),
+        }
+    };
+}
+
+/// The parameters of a statement, as rusqlite's `params!` takes them; IDs
+/// and hashes, which implement no trait of rusqlite (the public API has none),
+/// bind as their bytes through [`rows::Param`].
+macro_rules! params {
+    () => {
+        &[] as &[&dyn rusqlite::ToSql]
+    };
+    ($($param:expr),+ $(,)?) => {
+        &[$($crate::rows::Param::param(&$param)),+] as &[&dyn rusqlite::ToSql]
+    };
+}
+
 mod chains;
 mod container;
 mod content;
 mod copy;
+#[cfg(any(test, feature = "testing"))]
 mod dump;
 mod encryption;
 mod error;
@@ -81,14 +134,15 @@ mod tests;
 
 pub use container::{APPLICATION_ID, Container, FORMAT_VERSION, Info};
 pub use content::{Version, VersionOptions};
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
 pub use dump::{
     Dump, DumpBlob, DumpExtension, DumpKey, DumpNode, DumpNodeProperty, DumpPreview, DumpProperty, DumpSignature,
     DumpTombstone, DumpVersion,
 };
-pub use ed25519_dalek::SigningKey;
 pub use encryption::{DATA_KEY_SIZE, Kdf, KeyInfo, MAX_PASSWORD_BYTES};
-pub use error::{Code, Error, Result};
-pub use exchange::{Archive, CleanCopyOptions, ImportOptions};
+pub use error::{Code, Error, Result, SqliteError};
+pub use exchange::{Archive, CleanCopyOptions, ImportOptions, portable_name, portable_name_key};
 pub use groups::{
     Encryption, Extensions, Maintenance, NodeProperties, Previews, Properties, Search, Signatures, Trash,
 };
@@ -107,7 +161,7 @@ pub use options::{
 pub use previews::{MAX_PREVIEW_PX, MIN_PREVIEW_PX, Preview, preview_media_type};
 pub use schema::SCHEMA_VERSION;
 pub use search::{DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchHit};
-pub use signatures::{Ed25519Signer, Scheme, Signature, SignatureStatus};
+pub use signatures::{Ed25519Signer, Scheme, Signature, SignatureStatus, SignerError, SigningKey};
 pub use sources::{Clock, IdSource, OsRandom, RandomSource, SystemClock, UuidV7Source};
 pub use streaming::{ContentReader, ReadOptions};
 pub use validation::{valid_media_type, valid_name};

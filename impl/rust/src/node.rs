@@ -5,6 +5,10 @@ use std::fmt;
 use crate::id::Id;
 
 /// What a node is.
+///
+/// Exhaustive on purpose: these are the only values of `nodes.type` that
+/// the schema allows, and another would need a new version of the format.
+/// A `match` on it needs no wildcard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// The root folder; exactly one per container.
@@ -44,6 +48,7 @@ impl fmt::Display for Kind {
 /// One entry of the tree: the root, a folder or a file. Times are Unix
 /// milliseconds, UTC.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Node {
     /// The node's ID.
     pub id: Id,

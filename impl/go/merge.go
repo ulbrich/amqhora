@@ -80,9 +80,23 @@ func (c Conflict) String() string { return c.Kind.String() + " " + c.ID.String()
 // missing, has a tombstone, is not the root or has a parent, ErrWrongKey if
 // the copies have different data keys, and ErrLocked if either has keys but
 // neither is unlocked. Afterwards this container is unlocked if either
-// was: it takes the other's key if needed.
+// was: it takes the other's key if needed. Before all of these it returns
+// ErrClosed if either is closed, and ErrInvalidArgument if other is nil.
+//
+// other is read in one read transaction that lasts the whole merge: with
+// SQLite's rollback journal, another connection that writes to other's file
+// waits for it, up to its busy timeout.
 func (c *Container) Merge(ctx context.Context, other *Container) ([]Conflict, error) {
-	if other == c {
+	if other == nil || other == c {
+		// ErrClosed first, as from every other call
+		unlock, err := c.lock(ctx)
+		if err != nil {
+			return nil, err
+		}
+		unlock()
+		if other == nil {
+			return nil, invalidArgument("the other copy is nil")
+		}
 		return nil, nil
 	}
 	// a fixed order, so that a.Merge(b) and b.Merge(a) at once cannot deadlock
@@ -90,78 +104,188 @@ func (c *Container) Merge(ctx context.Context, other *Container) ([]Conflict, er
 	if other.serial < c.serial {
 		first, second = other, c
 	}
-	first.mu.Lock()
-	defer first.mu.Unlock()
-	second.mu.Lock()
-	defer second.mu.Unlock()
-
-	before := c.key
-	var conflicts []Conflict
-	err := c.transaction(ctx, true, func() error {
-		if c.info.ContainerID != other.info.ContainerID {
-			return fail(CodeOtherContainer, "the copies belong to different containers")
-		}
-		for _, x := range []*Container{c, other} {
-			if err := checkMergeRoot(ctx, x); err != nil {
-				return err
-			}
-		}
-		mine, err := mergeKeyID(ctx, c)
-		if err != nil {
-			return err
-		}
-		theirs, err := mergeKeyID(ctx, other)
-		if err != nil {
-			return err
-		}
-		if mine != nil && theirs != nil && !bytes.Equal(mine, theirs) {
-			return fail(CodeWrongKey, "the copies have different data keys")
-		}
-		key := c.key
-		if key == nil {
-			key = other.key
-		}
-		if (mine != nil || theirs != nil) && key == nil {
-			return fail(CodeLocked, "both copies are locked")
-		}
-		if c.key == nil && key != nil {
-			if c.key, err = newDataKey(key.id, bytes.Clone(key.key)); err != nil {
-				return err
-			}
-		}
-		a, err := loadMergeCopy(ctx, c)
-		if err != nil {
-			return err
-		}
-		own := other.key
-		other.key = c.key // opens what is sealed in either copy
-		var b *mergeCopy
-		err = other.transaction(ctx, false, func() error {
-			b, err = loadMergeCopy(ctx, other)
-			return err
-		})
-		other.key = own
-		if err != nil {
-			return err
-		}
-		m := newMergeResult(a, b, c)
-		m.run()
-		if m.err != nil {
-			return m.err
-		}
-		conflicts = m.conflicts
-		return c.applyMerge(ctx, m, a, b, other)
-	})
+	unlockFirst, err := first.lock(ctx)
 	if err != nil {
-		if c.key != before {
+		return nil, err
+	}
+	defer unlockFirst()
+	unlockSecond, err := second.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockSecond()
+
+	// checkMerge may give c other's key; it goes again on failure or panic.
+	// before is c's key once the transaction has dropped a stale one.
+	var before *dataKey
+	armed, done := false, false
+	defer func() {
+		if armed && !done && c.key != before {
 			if c.key != nil {
 				c.key.wipe()
 			}
 			c.key = before
 		}
+	}()
+	var conflicts []Conflict
+	err = c.transaction(ctx, true, func() error {
+		before, armed = c.key, true
+		// one snapshot of other for the checks and the writes, so that
+		// another connection cannot purge or rekey it in between; it ends
+		// before c commits, so other may even be c's own file
+		return other.transaction(ctx, false, func() error {
+			p, err := c.checkMerge(ctx, other)
+			if err != nil {
+				return err
+			}
+			conflicts = p.m.conflicts
+			return c.applyMerge(ctx, p, other)
+		})
+	})
+	if err != nil {
 		return nil, err
 	}
+	done = true
 	return conflicts, nil
+}
+
+// mergePlan is a checked Merge: both copies as loaded and the merged
+// result, with its conflicts.
+type mergePlan struct {
+	a, b   *mergeCopy
+	m      *mergeResult
+	guards []string // the SQL of mergeGuards, to put them back
+}
+
+// mergeHook, if set, runs in checkMerge once both copies are loaded; for
+// tests.
+var mergeHook func()
+
+// checkMerge runs the checks of Merge, loads both copies and merges them in
+// memory; the caller holds both locks, runs the write transaction of c and
+// a read transaction of other that lasts until applyMerge is done.
+// If c is locked and other is not, c takes other's data key; Merge gives it
+// back on failure. Order: SPECIFICATION 3.3, merge.
+func (c *Container) checkMerge(ctx context.Context, other *Container) (mergePlan, error) {
+	if err := ensure(c.info.ContainerID == other.info.ContainerID, CodeOtherContainer,
+		"the copies belong to different containers"); err != nil {
+		return mergePlan{}, err
+	}
+	for _, x := range []*Container{c, other} {
+		if err := checkMergeRoot(ctx, x); err != nil { // CORRUPT
+			return mergePlan{}, err
+		}
+	}
+	mine, err := mergeKeyID(ctx, c)
+	if err != nil {
+		return mergePlan{}, err
+	}
+	theirs, err := mergeKeyID(ctx, other)
+	if err != nil {
+		return mergePlan{}, err
+	}
+	if err := ensure(mine == nil || theirs == nil || bytes.Equal(mine, theirs), CodeWrongKey,
+		"the copies have different data keys"); err != nil {
+		return mergePlan{}, err
+	}
+	key := c.key
+	if key == nil {
+		key = other.key
+	}
+	if err := ensure((mine == nil && theirs == nil) || key != nil, CodeLocked, "both copies are locked"); err != nil {
+		return mergePlan{}, err
+	}
+	if c.key == nil && key != nil {
+		taken, err := newDataKey(key.id, bytes.Clone(key.key)) // wipes the clone on failure
+		if err != nil {
+			return mergePlan{}, err
+		}
+		c.key = taken
+	}
+	a, err := loadMergeCopy(ctx, c, c.key) // CORRUPT, UNSUPPORTED_VERSION
+	if err != nil {
+		return mergePlan{}, err
+	}
+	b, err := loadMergeCopy(ctx, other, c.key) // c's key opens what is sealed in either copy
+	if err != nil {
+		return mergePlan{}, err
+	}
+	if mergeHook != nil {
+		mergeHook()
+	}
+	m := newMergeResult(a, b, c)
+	m.run()
+	if m.err != nil {
+		return mergePlan{}, m.err
+	}
+	if err := checkMergeChunks(ctx, m, a, b, other); err != nil { // CORRUPT
+		return mergePlan{}, err
+	}
+	guards, err := mergeGuardSQL(ctx, c) // CORRUPT
+	if err != nil {
+		return mergePlan{}, err
+	}
+	return mergePlan{a: a, b: b, m: m, guards: guards}, nil
+}
+
+// checkMergeChunks returns ErrCorrupt unless every blob the merge copies
+// from other has all its chunks, intact as far as can be told without
+// opening them: seq 0, 1, 2, … without gaps, whose sizes add up to the
+// blob's, and, for a blob stored without compression, each chunk's data as
+// long as its size (plus the sealing's overhead if sealed). A damaged copy
+// cannot give a blob without content, and applyMerge copies the chunks as
+// they are.
+func checkMergeChunks(ctx context.Context, m *mergeResult, a, b *mergeCopy, other *Container) error {
+	for hash, blob := range b.blobs {
+		if _, ok := a.blobs[hash]; ok || m.droppedBlobs[hash] {
+			continue
+		}
+		// -1: the length of compressed data says nothing
+		overhead := int64(-1)
+		if blob.compression == nil {
+			overhead = 0
+			if blob.sealed {
+				overhead = sealedOverhead
+			}
+		}
+		var n, total, last, wrongLength int64
+		err := other.conn.QueryRowContext(ctx, "SELECT count(*), coalesce(sum(size), 0), coalesce(max(seq), -1), "+
+			"coalesce(sum(?1 >= 0 AND length(data) != size + ?1), 0) FROM blob_chunks WHERE blob_hash = ?2",
+			overhead, hashBytes(hash)).Scan(&n, &total, &last, &wrongLength)
+		if err != nil {
+			return err
+		}
+		if total != blob.size || last != n-1 || wrongLength != 0 {
+			return fail(CodeCorrupt, "the chunks of %s are incomplete or damaged in the other copy", hash)
+		}
+	}
+	return nil
+}
+
+// mergeGuardSQL returns the SQL of mergeGuards, or ErrCorrupt if one is
+// missing (the schema check on open makes sure every guard is there).
+func mergeGuardSQL(ctx context.Context, c *Container) ([]string, error) {
+	names := make([]any, len(mergeGuards))
+	for i, g := range mergeGuards {
+		names[i] = g
+	}
+	var saved []string
+	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(mergeGuards)), ", ")
+	err := c.eachRow(ctx, "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name IN ("+placeholders+")",
+		names, func(rows *sql.Rows) error {
+			var s string
+			err := rows.Scan(&s)
+			saved = append(saved, s)
+			return err
+		})
+	if err != nil {
+		return nil, err
+	}
+	if len(saved) != len(mergeGuards) {
+		return nil, fail(CodeCorrupt, "%d of the %d triggers a merge suspends are missing",
+			len(mergeGuards)-len(saved), len(mergeGuards))
+	}
+	return saved, nil
 }
 
 // checkMergeRoot returns ErrCorrupt unless the node with the root's ID is
@@ -354,14 +478,18 @@ type mergeCopy struct {
 	nodeProperties    map[nodePropertyKey]any
 	extensions        map[string]mExtension
 	keys              map[ID]mKey
+
+	key *dataKey // opens what is sealed, while loading
 }
 
-// loadMergeCopy reads c with c.key, inside a transaction the caller runs.
-func loadMergeCopy(ctx context.Context, c *Container) (*mergeCopy, error) {
+// loadMergeCopy reads c, opening what is sealed with key (nil: as locked),
+// inside a transaction the caller runs.
+func loadMergeCopy(ctx context.Context, c *Container, key *dataKey) (*mergeCopy, error) {
 	m := &mergeCopy{nodes: map[ID]*mNode{}, versions: map[ID]*mVersion{}, nodeTombstones: map[ID]bool{},
 		versionTombstones: map[ID]mTombstone{}, blobs: map[string]mBlob{}, previews: map[previewKey]*mPreview{},
 		signatures: map[ID]*mSignature{}, properties: map[string]string{}, nodeProperties: map[nodePropertyKey]any{},
-		extensions: map[string]mExtension{}, keys: map[ID]mKey{}}
+		extensions: map[string]mExtension{}, keys: map[ID]mKey{}, key: key}
+	defer func() { m.key = nil }()
 	for _, load := range []func(context.Context, *Container) error{
 		m.loadNodes, m.loadVersions, m.loadTombstones, m.loadBlobs, m.loadPreviews, m.loadSignatures,
 		m.loadProperties, m.loadNodeProperties, m.loadExtensions, m.loadKeys,
@@ -394,7 +522,7 @@ func (m *mergeCopy) loadNodes(ctx context.Context, c *Container) error {
 		if n.head, err = optionalID(head); err != nil {
 			return err
 		}
-		if n.name, n.sealed, err = c.openName(id, n.storedName); err != nil {
+		if n.name, n.sealed, err = openNameWith(m.key, id, n.storedName); err != nil {
 			return err
 		}
 		n.keep, n.deletedAt = nullInt(keep), nullInt(deleted)
@@ -425,10 +553,10 @@ func (m *mergeCopy) loadVersions(ctx context.Context, c *Container) error {
 			if v.parent, err = optionalID(parent); err != nil {
 				return err
 			}
-			if v.comment, _, err = c.openText(sealContext("versions.comment", id), v.rawComment); err != nil {
+			if v.comment, _, err = openTextWith(m.key, sealContext("versions.comment", id), v.rawComment); err != nil {
 				return err
 			}
-			if v.createdBy, _, err = c.openText(sealContext("versions.created_by", id), v.rawCreatedBy); err != nil {
+			if v.createdBy, _, err = openTextWith(m.key, sealContext("versions.created_by", id), v.rawCreatedBy); err != nil {
 				return err
 			}
 			if err := storedText(v.version, v.mediaType); err != nil {
@@ -500,7 +628,7 @@ func (m *mergeCopy) loadPreviews(ctx context.Context, c *Container) error {
 			}
 			p.sealed, p.image, p.src = p.rawSealed, p.rawData, p
 			if p.sealed {
-				if p.image, err = c.open(sealContext("previews.data", node, be32(p.maxPx)), p.rawData); err != nil {
+				if p.image, err = openWithKey(m.key, sealContext("previews.data", node, be32(p.maxPx)), p.rawData); err != nil {
 					return err
 				}
 			}
@@ -1902,27 +2030,8 @@ var mergeGuards = []string{
 
 // applyMerge writes m over this copy (a), only what differs; new content
 // comes from other (b).
-func (c *Container) applyMerge(ctx context.Context, m *mergeResult, a, b *mergeCopy, other *Container) error {
-	var saved []string
-	names := make([]any, len(mergeGuards))
-	for i, g := range mergeGuards {
-		names[i] = g
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?, ", len(mergeGuards)), ", ")
-	err := c.eachRow(ctx, "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name IN ("+placeholders+")",
-		names, func(rows *sql.Rows) error {
-			var s string
-			err := rows.Scan(&s)
-			saved = append(saved, s)
-			return err
-		})
-	if err != nil {
-		return err
-	}
-	// the schema check on open makes sure every guard is there
-	if len(saved) != len(mergeGuards) {
-		return fail(CodeCorrupt, "%d of the %d triggers a merge suspends are missing", len(mergeGuards)-len(saved), len(mergeGuards))
-	}
+func (c *Container) applyMerge(ctx context.Context, p mergePlan, other *Container) error {
+	m, a, b, saved := p.m, p.a, p.b, p.guards
 	// SQLite would prepare the cached statements again after the schema
 	// change; dropping them makes that explicit, before and after.
 	c.conn.forget()
@@ -2070,9 +2179,6 @@ func (c *Container) mergeContent(ctx context.Context, m *mergeResult, a, b *merg
 				var data []byte
 				if err := rows.Scan(&seq, &size, &data); err != nil {
 					return err
-				}
-				if data == nil {
-					return fail(CodeCorrupt, "chunk %d of %s is missing in the other copy", seq, hash)
 				}
 				_, err := insert.ExecContext(ctx, h, seq, size, data)
 				return err
@@ -2291,7 +2397,7 @@ func (c *Container) mergePreviewRows(ctx context.Context, m *mergeResult, a *mer
 			encryption = "xchacha20poly1305"
 			if !p.src.rawSealed {
 				var err error
-				if data, err = c.seal(sealContext("previews.data", p.node[:], be32(p.maxPx)), p.image); err != nil {
+				if data, err = c.seal(c.random, sealContext("previews.data", p.node[:], be32(p.maxPx)), p.image); err != nil {
 					return err
 				}
 			}

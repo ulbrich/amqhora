@@ -1,0 +1,329 @@
+// AmqhoraIsolate: the container on an isolate of its own, and the same API
+// inline on the calling isolate.
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
+import 'dart:typed_data';
+
+import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/src/testing.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqlite3/sqlite3.dart';
+import 'package:test/test.dart';
+
+Uint8List bytes(String s) => Uint8List.fromList(utf8.encode(s));
+
+/// IDs 1, 2, 3, … : deterministic, as tests inject them.
+final class CountingIds implements IdSource {
+  var _n = 0;
+
+  @override
+  NodeId next() => NodeId.fromBytes(Uint8List(16)..[15] = ++_n);
+}
+
+final class FixedClock implements Clock {
+  const FixedClock();
+
+  @override
+  DateTime now() => DateTime.fromMillisecondsSinceEpoch(1700000000000, isUtc: true);
+}
+
+/// Bytes 1, 2, 3, … : deterministic random bytes.
+final class CountingRandom implements RandomSource {
+  var _n = 0;
+
+  @override
+  Uint8List bytes(int length) => Uint8List.fromList([for (var i = 0; i < length; i++) ++_n & 0xff]);
+}
+
+AmqhoraContainer inMemory() => AmqhoraContainer.create(
+  sqlite3.openInMemory(),
+  ownsDatabase: true,
+  clock: const FixedClock(),
+  ids: CountingIds(),
+  random: CountingRandom(),
+  chunkSize: 4,
+  argon2MemoryKiB: 8,
+  argon2Passes: 1,
+);
+
+/// A container whose close fails, on the isolate that opens it.
+AmqhoraContainer _failingClose() {
+  closeForTesting = () => throw StateError('close failed');
+  return inMemory();
+}
+
+final throwsClosed = throwsA(isA<ContainerClosedException>());
+
+Matcher throwsAmqhora(AmqhoraErrorCode code) => throwsA(isA<AmqhoraException>().having((e) => e.code, 'code', code));
+
+Future<List<int>> collect(Stream<List<int>> s) => s.fold(<int>[], (a, b) => a..addAll(b));
+
+/// The same script on any [AmqhoraIsolate]: what it returns must not
+/// depend on where the container runs.
+Future<Map<String, Object?>> script(AmqhoraIsolate c) async {
+  final docs = await c.createFolder('Docs');
+  final f = await c.createFileWithContent('a.txt', bytes('hello world'), into: docs, mediaType: 'text/plain');
+  await c.setKeepCopies(f, null);
+  final v2 = await c.write(f, bytes('second'), mediaType: 'text/plain', comment: 'two');
+  await c.nodeProperties.set(f, 'title', 'A');
+  await c.properties.set('app', 'test');
+  final copy = await c.copy(f, into: NodeId.root, newName: 'b.txt');
+  await c.trash.delete(copy);
+  final streamed = await c.writeStream(
+    f,
+    Stream.fromIterable([bytes('par'), bytes('ts '), bytes('in pieces')]),
+    mediaType: 'text/plain',
+  );
+  final fromStream = await c.createFileFrom('c.txt', Stream.value(bytes('xyz')), mediaType: 'text/plain');
+  final versions = await c.versions(f);
+  await c.setHead(f, v2);
+  await c.encryption.addPassword('pw');
+  await c.encryption.seal(docs);
+  return {
+    'root': (await c.root).id,
+    'children': [for (final n in await c.children(NodeId.root, includeDeleted: true)) n.name],
+    'path': await c.pathOf(f),
+    'at': (await c.nodeAt('Docs/a.txt'))?.id,
+    'read': await c.read(f),
+    'range': await collect(c.openRead(f, version: streamed, start: 2, end: 9)),
+    'whole': await collect(c.openRead(fromStream)),
+    'versions': [for (final v in versions) v.label],
+    'property': await c.nodeProperties.get(f, 'title'),
+    'properties': await c.properties.all,
+    'inTrash': await c.trash.contains(copy),
+    'unlocked': await c.encryption.isUnlocked,
+    'dump': await c.maintenance.dump(),
+  };
+}
+
+void main() {
+  late Directory dir;
+  setUp(() => dir = Directory.systemTemp.createTempSync('amqhora_isolate_'));
+  tearDown(() => dir.deleteSync(recursive: true));
+
+  test('the container on its own isolate does what it does inline, with the same sources', () async {
+    final inline = AmqhoraIsolate.inline(inMemory());
+    final spawned = await AmqhoraIsolate.spawn(inMemory);
+    addTearDown(inline.close);
+    addTearDown(spawned.close);
+    expect(spawned.info.containerId, inline.info.containerId); // the same ID source
+    final a = await script(inline), b = await script(spawned);
+    expect(b, a);
+    expect(b['read'], bytes('second'));
+    expect(b['range'], utf8.encode('rts in '));
+    expect(b['whole'], utf8.encode('xyz'));
+  });
+
+  test('errors cross as the same exceptions with the same code; nothing changes', () async {
+    final c = await AmqhoraIsolate.spawn(inMemory);
+    addTearDown(c.close);
+    final f = await c.createFile('f');
+    await expectLater(c.createFile('f'), throwsAmqhora(AmqhoraErrorCode.nameTaken));
+    await expectLater(c.write(f, bytes('x'), mediaType: 'nope'), throwsAmqhora(AmqhoraErrorCode.invalidMediaType));
+    await expectLater(c.encryption.unlock('pw'), throwsAmqhora(AmqhoraErrorCode.notEncrypted));
+    await expectLater(c.run((_) => throw ArgumentError('mine')), throwsArgumentError);
+    await expectLater(c.run((_) => ReceivePort()), throwsA(anything), reason: 'a result that cannot be sent');
+    expect([for (final n in await c.children(NodeId.root)) n.name], ['f']);
+    // a failing stream comes through as it is, and makes nothing
+    await expectLater(
+      c.createFileFrom('g', Stream<List<int>>.error(const FormatException('broken')), mediaType: 'text/plain'),
+      throwsFormatException,
+    );
+    await expectLater(collect(c.openRead(NodeId.root)), throwsAmqhora(AmqhoraErrorCode.notAFile));
+    expect([for (final n in await c.children(NodeId.root)) n.name], ['f']);
+  });
+
+  test('a large file streams in and out, one piece at a time', () async {
+    final path = p.join(dir.path, 'big.amqhora');
+    final c = await AmqhoraIsolate.create(path, chunkSize: 64 * 1024);
+    addTearDown(c.close);
+    const pieces = 64, size = 50000;
+    final f = await c.createFileFrom(
+      'big',
+      Stream.fromIterable([for (var i = 0; i < pieces; i++) Uint8List(size)..fillRange(0, size, i)]),
+      mediaType: 'application/octet-stream',
+    );
+    var total = 0, chunks = 0;
+    await for (final chunk in c.openRead(f)) {
+      total += chunk.length;
+      chunks++;
+    }
+    expect(total, pieces * size);
+    expect(chunks, (pieces * size / (64 * 1024)).ceil());
+    // a stream given up partway is closed on the other side too
+    await c.openRead(f).first;
+    expect((await c.version((await c.node(f))!.head!))!.size, pieces * size);
+  });
+
+  test('a file opens read-only; close ends the isolate and later calls fail', () async {
+    final path = p.join(dir.path, 'r.amqhora');
+    final w = await AmqhoraIsolate.create(path);
+    final f = await w.createFileWithContent('a', bytes('text'), mediaType: 'text/plain');
+    await w.close();
+    await expectLater(w.root, throwsClosed);
+
+    final r = await AmqhoraIsolate.open(path, readOnly: true);
+    expect(await r.read(f), bytes('text'));
+    await expectLater(r.rename(f, 'b'), throwsA(isA<SqliteException>()));
+    await r.close();
+    await r.close(); // twice is fine
+    await expectLater(r.read(f), throwsClosed);
+  });
+
+  test('a file that is not a container fails to open, and no isolate stays', () async {
+    final path = p.join(dir.path, 'x.amqhora');
+    File(path).writeAsStringSync('not a database at all, not even close');
+    await expectLater(AmqhoraIsolate.open(path), throwsAmqhora(AmqhoraErrorCode.notAContainer));
+  });
+
+  test('an open that cannot be sent fails spawn once, with no uncaught error', () async {
+    final port = ReceivePort();
+    addTearDown(port.close);
+    final uncaught = <Object>[];
+    final caught = <Object>[];
+    await runZonedGuarded(() async {
+      try {
+        await AmqhoraIsolate.spawn(() {
+          port.hashCode; // captures what cannot be sent
+          return inMemory();
+        });
+      } catch (e) {
+        caught.add(e);
+      }
+    }, (e, _) => uncaught.add(e));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(uncaught, isEmpty);
+    expect(caught, [isArgumentError]);
+  });
+
+  test('two closes at once both finish', () async {
+    final c = await AmqhoraIsolate.spawn(inMemory);
+    await Future.wait([c.close(), c.close(), c.close()]).timeout(const Duration(seconds: 10));
+    await expectLater(c.root, throwsClosed);
+  });
+
+  for (final (name, make) in [
+    ('spawned', () => AmqhoraIsolate.spawn(inMemory)),
+    ('inline', () async => AmqhoraIsolate.inline(inMemory())),
+  ]) {
+    test('$name: close fails the calls still running; one close for all', () async {
+      final c = await make();
+      final f = await c.createFileWithContent('f', bytes('abcdefgh'), mediaType: 'text/plain');
+      final waiting = c.run((_) => Completer<int>().future);
+      final reading = StreamIterator(c.openRead(f));
+      expect(await reading.moveNext(), isTrue);
+      final source = StreamController<List<int>>();
+      final writing = c.writeStream(f, source.stream, mediaType: 'text/plain');
+      source.add(bytes('abc'));
+      final failures = [
+        expectLater(waiting, throwsClosed),
+        expectLater(reading.moveNext(), throwsClosed),
+        expectLater(writing, throwsClosed),
+      ];
+      final closing = c.close();
+      expect(c.close(), same(closing));
+      await closing;
+      await Future.wait(failures);
+      await source.close();
+      await expectLater(c.root, throwsClosed);
+    });
+  }
+
+  for (final (name, make) in [
+    ('spawned', () => AmqhoraIsolate.spawn(inMemory)),
+    ('inline', () async => AmqhoraIsolate.inline(inMemory())),
+  ]) {
+    test('$name: a synchronous call made before close keeps its result or error', () async {
+      final c = await make();
+      final f = await c.createFile('f');
+      final written = c.write(f, bytes('abc'), mediaType: 'text/plain');
+      final missing = c.write(
+        NodeId.parse('00000000-0000-0000-0000-0000000000ff'),
+        bytes('x'),
+        mediaType: 'text/plain',
+      );
+      final failures = [
+        expectLater(written, completion(isA<VersionId>())),
+        expectLater(missing, throwsAmqhora(AmqhoraErrorCode.notFound)),
+      ];
+      await c.close();
+      await Future.wait(failures);
+    });
+  }
+
+  for (final (name, make) in [
+    ('spawned', () => AmqhoraIsolate.spawn(inMemory)),
+    ('inline', () async => AmqhoraIsolate.inline(inMemory())),
+  ]) {
+    test('$name: an action or result that cannot be sent fails the call, not run', () async {
+      final c = await make();
+      addTearDown(c.close);
+      final port = ReceivePort();
+      addTearDown(port.close);
+      late Future<int> call;
+      expect(() => call = c.run((_) => port.hashCode), returnsNormally);
+      await expectLater(call, throwsArgumentError);
+      await expectLater(c.run((_) => ReceivePort()), throwsA(anything));
+      expect((await c.root).id, NodeId.root, reason: 'the container still serves');
+    });
+  }
+
+  for (final (name, make) in [
+    ('spawned', () => AmqhoraIsolate.spawn(inMemory)),
+    ('inline', () async => AmqhoraIsolate.inline(inMemory())),
+  ]) {
+    test('$name: a streamed write that fails before reading cancels its input', () async {
+      final c = await make();
+      addTearDown(c.close);
+      var cancelled = false;
+      final source = StreamController<List<int>>(onCancel: () => cancelled = true);
+      await expectLater(
+        c.writeStream(NodeId.parse('00000000-0000-0000-0000-0000000000ff'), source.stream, mediaType: 'text/plain'),
+        throwsAmqhora(AmqhoraErrorCode.notFound),
+      );
+      await pumpEventQueue();
+      expect(cancelled, isTrue, reason: 'the stream is listened to and cancelled');
+      expect(source.hasListener, isFalse);
+    });
+  }
+
+  for (final (name, make) in [
+    ('spawned', () => AmqhoraIsolate.spawn(_failingClose)),
+    ('inline', () async => AmqhoraIsolate.inline(_failingClose())),
+  ]) {
+    test('$name: an error of closing the container reaches the caller', () async {
+      addTearDown(() => closeForTesting = null);
+      final c = await make();
+      await expectLater(c.close(), throwsA(isA<StateError>().having((e) => e.message, 'message', 'close failed')));
+      await expectLater(c.root, throwsClosed);
+    });
+  }
+
+  test('the libsodium given as sodium also hashes on the container\'s isolate', () async {
+    final Sodium sodium;
+    try {
+      sodium = Sodium.open();
+    } on ArgumentError {
+      markTestSkipped('no libsodium');
+      return;
+    }
+    final c = await AmqhoraIsolate.create(p.join(dir.path, 's.amqhora'), sodium: sodium);
+    addTearDown(c.close);
+    expect(nativeHashingLibraryForTesting, isNot(0));
+    expect(await c.run((_) => nativeHashingLibraryForTesting), nativeHashingLibraryForTesting);
+  });
+
+  test('run batches several reads in one transaction', () async {
+    final c = await AmqhoraIsolate.spawn(inMemory);
+    addTearDown(c.close);
+    for (final name in ['a', 'b', 'c']) {
+      await c.createFile(name);
+    }
+    final names = await c.run(
+      (c) => c.readTransaction(() => [for (final n in c.children(NodeId.root)) c.pathOf(n.id)]),
+    );
+    expect(names, ['a', 'b', 'c']);
+  });
+}

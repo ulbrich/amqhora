@@ -68,7 +68,7 @@ void main() {
       c.trash.delete(f);
       props.set(f, 'k', 'in the trash');
       c.trash.restore(f);
-      final copy = c.copy(f, into: NodeId.root, name: 'b.txt');
+      final copy = c.copy(f, into: NodeId.root, newName: 'b.txt');
       expect(props.all(copy)['k'], 'in the trash');
       c.trash.purge(f);
       expect((c.maintenance.dump()['node_properties'] as List).where((e) => (e as Map)['node'] == f.hex), isEmpty);
@@ -213,7 +213,7 @@ void main() {
     test('finds names, properties and content; follows changes', () {
       final c = memory();
       final docs = c.createFolder('Docs');
-      final f = c.createFile('notes.md', parent: docs);
+      final f = c.createFile('notes.md', into: docs);
       final v = c.write(f, bytes('Meeting about the invoice'), mediaType: 'text/markdown; charset=utf-8');
       c.nodeProperties.set(docs, propertyPurpose, 'Where Café Über keeps its papers');
       final hits = c.search.query('invoice', limit: 10);

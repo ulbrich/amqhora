@@ -3,7 +3,6 @@ package amqhora
 import (
 	"context"
 	"database/sql"
-	"fmt"
 )
 
 // Trash is the container's trash: deleting nodes and versions, restoring and
@@ -23,26 +22,32 @@ const KeepAll = -1
 func (g Trash) DeleteVersion(ctx context.Context, file, version ID) error {
 	c := g.c
 	return c.change(ctx, func(now int64) error {
-		n, err := c.file(ctx, file)
-		if err != nil {
+		if err := c.checkDeleteVersion(ctx, file, version); err != nil {
 			return err
 		}
-		v, err := c.versionOf(ctx, n, version)
-		if err != nil {
-			return err
-		}
-		if v.IsDeleted() {
-			return fail(CodeInTrash, "version %s is in the trash already", version)
-		}
-		if err := c.checkWritable(ctx, n); err != nil {
-			return err
-		}
-		if n.Head != nil && *n.Head == version {
-			return fail(CodeIsHead, "version %s is the current one", version)
-		}
-		_, err = c.conn.ExecContext(ctx, "UPDATE versions SET deleted_at = ? WHERE id = ?", now, version[:])
+		_, err := c.conn.ExecContext(ctx, "UPDATE versions SET deleted_at = ? WHERE id = ?", now, version[:])
 		return err
 	})
+}
+
+// checkDeleteVersion runs the checks of Trash.DeleteVersion. Order:
+// SPECIFICATION 3.3, soft_delete_version.
+func (c *Container) checkDeleteVersion(ctx context.Context, file, version ID) error {
+	n, err := c.file(ctx, file) // NOT_FOUND, NOT_A_FILE
+	if err != nil {
+		return err
+	}
+	v, err := c.versionOf(ctx, n, version) // NOT_FOUND
+	if err != nil {
+		return err
+	}
+	if err := ensure(!v.IsDeleted(), CodeInTrash, "version %s is in the trash already", version); err != nil {
+		return err
+	}
+	if err := c.checkWritable(ctx, n); err != nil { // IN_TRASH, NOT_WRITABLE
+		return err
+	}
+	return ensure(n.Head == nil || *n.Head != version, CodeIsHead, "version %s is the current one", version)
 }
 
 // RestoreVersion takes one version of a file out of the trash. It returns
@@ -50,23 +55,29 @@ func (g Trash) DeleteVersion(ctx context.Context, file, version ID) error {
 func (g Trash) RestoreVersion(ctx context.Context, file, version ID) error {
 	c := g.c
 	return c.change(ctx, func(int64) error {
-		n, err := c.file(ctx, file)
-		if err != nil {
+		if err := c.checkRestoreVersion(ctx, file, version); err != nil {
 			return err
 		}
-		v, err := c.versionOf(ctx, n, version)
-		if err != nil {
-			return err
-		}
-		if !v.IsDeleted() {
-			return fail(CodeNotInTrash, "version %s is not in the trash", version)
-		}
-		if err := c.checkWritable(ctx, n); err != nil {
-			return err
-		}
-		_, err = c.conn.ExecContext(ctx, "UPDATE versions SET deleted_at = NULL WHERE id = ?", version[:])
+		_, err := c.conn.ExecContext(ctx, "UPDATE versions SET deleted_at = NULL WHERE id = ?", version[:])
 		return err
 	})
+}
+
+// checkRestoreVersion runs the checks of Trash.RestoreVersion. Order:
+// SPECIFICATION 3.3, restore_version.
+func (c *Container) checkRestoreVersion(ctx context.Context, file, version ID) error {
+	n, err := c.file(ctx, file) // NOT_FOUND, NOT_A_FILE
+	if err != nil {
+		return err
+	}
+	v, err := c.versionOf(ctx, n, version) // NOT_FOUND
+	if err != nil {
+		return err
+	}
+	if err := ensure(v.IsDeleted(), CodeNotInTrash, "version %s is not in the trash", version); err != nil {
+		return err
+	}
+	return c.checkWritable(ctx, n) // IN_TRASH, NOT_WRITABLE
 }
 
 // SetKeepCopies sets how many previous versions per branch a file keeps
@@ -74,37 +85,47 @@ func (g Trash) RestoreVersion(ctx context.Context, file, version ID) error {
 // only the current version and the tip of every branch. Every Write and Revert
 // prunes too. The current version, the branch tips and versions in the trash
 // are never pruned. Like a content change, it needs a writable file outside
-// the trash.
+// the trash. A negative number other than KeepAll returns ErrInvalidArgument.
 func (c *Container) SetKeepCopies(ctx context.Context, file ID, copies int) error {
 	if copies < 0 && copies != KeepAll {
-		return fmt.Errorf("amqhora: keep copies %d is negative", copies)
+		return invalidArgument("keep copies %d is negative", copies)
 	}
 	return c.change(ctx, func(now int64) error {
-		n, err := c.existing(ctx, file)
-		if err != nil {
+		p, err := c.checkSetKeepCopies(ctx, file, copies, now)
+		if err != nil || p.assignments == "" {
 			return err
 		}
-		if n.IsRoot() {
-			return fail(CodeIsRoot, "the root has no versions")
-		}
-		if !n.IsFile() {
-			return fail(CodeNotAFile, "node %s is not a file", n.ID)
-		}
-		if err := c.checkWritable(ctx, n); err != nil {
-			return err
-		}
-		if n.KeepCopies == copies {
-			return nil
-		}
-		var value any
-		if copies != KeepAll {
-			value = copies
-		}
-		if err := c.modify(ctx, file, "keep_copies = ?, changed_at = ?", value, now); err != nil {
+		if err := c.applyNodeChange(ctx, p); err != nil {
 			return err
 		}
 		return c.prune(ctx, file)
 	})
+}
+
+// checkSetKeepCopies runs the checks of SetKeepCopies. Order:
+// SPECIFICATION 3.3, set_keep_copies.
+func (c *Container) checkSetKeepCopies(ctx context.Context, file ID, copies int, now int64) (nodeChange, error) {
+	n, err := c.existing(ctx, file) // NOT_FOUND
+	if err != nil {
+		return nodeChange{}, err
+	}
+	if err := ensure(!n.IsRoot(), CodeIsRoot, "the root has no versions"); err != nil {
+		return nodeChange{}, err
+	}
+	if err := ensure(n.IsFile(), CodeNotAFile, "node %s is not a file", n.ID); err != nil {
+		return nodeChange{}, err
+	}
+	if err := c.checkWritable(ctx, n); err != nil { // IN_TRASH, NOT_WRITABLE
+		return nodeChange{}, err
+	}
+	if n.KeepCopies == copies {
+		return nodeChange{}, nil
+	}
+	var value any
+	if copies != KeepAll {
+		value = copies
+	}
+	return nodeChange{id: file, assignments: "keep_copies = ?, changed_at = ?", args: []any{value, now}}, nil
 }
 
 // Empty deletes for good everything in the trash that can be: every
@@ -168,7 +189,7 @@ func (g Maintenance) CollectGarbage(ctx context.Context) error {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers; the caller holds c.mu.
+// Helpers; the caller holds the lock.
 
 // versionLink is what pruning needs to know about a version.
 type versionLink struct {

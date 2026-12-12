@@ -14,7 +14,21 @@ import java.util.concurrent.atomic.AtomicLong
  * @property start The first byte to read.
  * @property end Where to stop, not including it; `null` for the end of the content.
  */
-public data class ReadOptions(val version: Id? = null, val start: Long = 0, val end: Long? = null)
+public class ReadOptions
+    @JvmOverloads
+    public constructor(
+        public val version: Id? = null,
+        public val start: Long = 0,
+        public val end: Long? = null,
+    ) {
+        private fun parts(): List<Any?> = listOf(version, start, end)
+
+        override fun equals(other: Any?): Boolean = this === other || other is ReadOptions && parts() == other.parts()
+
+        override fun hashCode(): Int = parts().hashCode()
+
+        override fun toString(): String = describe("ReadOptions", "version" to version, "start" to start, "end" to end)
+    }
 
 /**
  * The failure of a read of a [ContentReader]: an [IOException], as [InputStream] has them, whose [error] (also its
@@ -115,7 +129,7 @@ public class ContentReader internal constructor(
     }
 
     /** Reads and opens one chunk: [ContentChangedException] if the content is gone, `CORRUPT` if only the chunk is. */
-    private fun chunk(src: ReaderSource, seq: Long, size: Long): ByteArray = src.container.locked { s ->
+    private fun chunk(src: ReaderSource, seq: Long, size: Long): ByteArray = src.container.view { s ->
         val stored =
             s.chunkData(src.hash, seq) ?: run {
                 if (!s.flag("SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)", src.hash)) {
@@ -192,69 +206,148 @@ private val STAGING_TABLES = AtomicLong()
 /** The staging cipher's random keys; never the container's random source. */
 private val STAGING_RANDOM = SecureRandom()
 
-/** The 12-byte nonce of staged chunk [seq]: the key is new for every call, so a counter is a safe nonce. */
-private fun stagingNonce(seq: Long): ByteArray = java.nio.ByteBuffer
+/**
+ * The 12-byte nonce of staged chunk [seq] of [item]: the key is new for every table, so the two numbers are a safe
+ * nonce.
+ */
+private fun stagingNonce(item: Int, seq: Long): ByteArray = java.nio.ByteBuffer
     .allocate(12)
-    .putInt(0)
+    .putInt(item)
     .putLong(seq)
     .array()
 
-/** Content staged in a temporary table of the container's connection, as the source of a new version. */
-private class Staged(
-    private val table: String,
-    /** The throw-away key the chunks are staged with; `null` for plain content. */
-    private val staging: ByteArray?,
-    /** The data key the content was hashed with, if sealed. */
-    private val keyId: ByteArray?,
-    private val sum: ContentHash,
-    private val chunks: Long,
-) : ContentSource {
-    override fun hash(session: Session, sealed: Boolean): ContentHash {
-        if (keyId != null && !session.key().id.contentEquals(keyId)) {
-            throw fail(Code.LOCKED, "the data key changed")
+/**
+ * A temporary table of the container's connection that holds content to be stored, chunk by chunk, for one or more
+ * items: sealed with a throw-away key if [sealed], since temporary tables can reach the disk. It draws nothing from
+ * the container's random source. [close] drops it. Each insert takes the container's lock for itself only.
+ */
+internal class StagingTable(private val container: Container, sealed: Boolean) : AutoCloseable {
+    private val table = "temp.amqhora_staging_${STAGING_TABLES.incrementAndGet()}"
+    private val staging: ByteArray? = if (sealed) ByteArray(32).also(STAGING_RANDOM::nextBytes) else null
+    private var created = false
+
+    /** Stores [n] bytes of [buf] as chunk [seq] of [item]. */
+    fun insert(item: Int, seq: Long, buf: ByteArray, n: Int) {
+        val plain = buf.copyOf(n)
+        val data =
+            if (staging == null) {
+                plain
+            } else {
+                chaCha20Poly1305(true, staging, stagingNonce(item, seq), ByteArray(0), plain)
+                    ?: throw InternalException("a chunk could not be staged")
+            }
+        container.locked { s ->
+            if (!created) {
+                s.conn.exec(
+                    "CREATE TABLE $table (item INTEGER, seq INTEGER, data BLOB NOT NULL, PRIMARY KEY (item, seq))",
+                )
+                created = true
+            }
+            s.conn.prepareStatement("INSERT INTO $table (item, seq, data) VALUES (?, ?, ?)").use { st ->
+                st.setInt(1, item)
+                st.setLong(2, seq)
+                st.setBytes(3, data)
+                st.executeUpdate()
+            }
         }
-        return sum
     }
 
-    override fun chunks(session: Session, chunkSize: Int, emit: (ByteArray, Int, Int) -> Unit) {
-        session.conn.prepareStatement("SELECT data FROM $table WHERE seq = ?").use { st ->
-            for (seq in 0 until chunks) {
-                st.setLong(1, seq)
-                val stored =
-                    st.executeQuery().use { rs ->
-                        if (!rs.next()) throw InternalException("staged chunk $seq is missing")
-                        rs.getBytes(1) ?: ByteArray(0)
-                    }
-                val data =
-                    if (staging == null) {
-                        stored
-                    } else {
-                        chaCha20Poly1305(false, staging, stagingNonce(seq), ByteArray(0), stored)
-                            ?: throw fail(Code.CORRUPT, "a staged chunk does not open")
-                    }
-                emit(data, 0, data.size)
+    /**
+     * The [chunks] chunks of [item] as the source of a new version: [sum] is their hash, keyed with the data key
+     * whose ID is [keyId] for sealed content; [failure], if any, is what reading the item threw, which the source's
+     * check throws again in its place.
+     */
+    fun source(item: Int, keyId: ByteArray?, sum: ContentHash?, chunks: Long, failure: Throwable?): ContentSource =
+        Staged(item, keyId, sum, chunks, failure)
+
+    override fun close() {
+        staging?.fill(0)
+        if (created) runCatching { container.locked { it.conn.exec("DROP TABLE IF EXISTS $table") } }
+    }
+
+    /** Content staged in the table. */
+    private inner class Staged(
+        private val item: Int,
+        /** The data key the content was hashed with, if sealed. */
+        private val keyId: ByteArray?,
+        private val sum: ContentHash?,
+        private val chunks: Long,
+        private val failure: Throwable?,
+    ) : ContentSource {
+        /**
+         * What reading the content threw, then: the data key must be the one the content was hashed with. Sealed
+         * content staged while the container was locked (an import) was hashed with no key; [hash] hashes it now.
+         */
+        override fun check(key: DataKey?) {
+            failure?.let { throw it }
+            val unhashed = staging != null && keyId == null
+            ensure(
+                unhashed ||
+                    (staging == null) == (keyId == null) && (keyId == null || key?.id?.contentEquals(keyId) == true),
+                Code.LOCKED,
+            ) { "the data key changed" }
+        }
+
+        override fun hash(session: Session, key: DataKey?): ContentHash {
+            if (staging == null || keyId != null) return sum ?: throw InternalException("staged content without a hash")
+            // staged while locked: hashed with the data key the checks required
+            val k = key ?: throw InternalException("sealed content without the data key")
+            val hashing = Hasher(k.content)
+            chunks(session, 0) { data, offset, length -> hashing.update(data, offset, length) }
+            return hashing.finish()
+        }
+
+        override fun chunks(session: Session, chunkSize: Int, emit: (ByteArray, Int, Int) -> Unit) {
+            // empty content made no table
+            if (chunks == 0L) return
+            session.conn.prepareStatement("SELECT data FROM $table WHERE item = ? AND seq = ?").use { st ->
+                for (seq in 0 until chunks) {
+                    st.setInt(1, item)
+                    st.setLong(2, seq)
+                    val stored =
+                        st.executeQuery().use { rs ->
+                            if (!rs.next()) throw InternalException("staged chunk $seq is missing")
+                            rs.getBytes(1) ?: ByteArray(0)
+                        }
+                    val data =
+                        if (staging == null) {
+                            stored
+                        } else {
+                            // the table is this call's own, on this connection: not the container's damage
+                            chaCha20Poly1305(false, staging, stagingNonce(item, seq), ByteArray(0), stored)
+                                ?: throw InternalException("a staged chunk does not open")
+                        }
+                    emit(data, 0, data.size)
+                }
             }
         }
     }
 }
 
-/** The data key's ID and a copy of its content MAC key, for content written with [options]; `null` if plain. */
-private fun Session.stagingKey(options: VersionOptions): Pair<ByteArray, ByteArray>? =
-    if (!options.sealed) null else key().let { it.id.copyOf() to it.content.copyOf() }
+/** The data key's ID and a copy of its content MAC key, for the content of [p]; `null` if plain. */
+private fun stagingKey(p: VersionPlan): Pair<ByteArray, ByteArray>? =
+    p.key?.let { it.id.copyOf() to it.content.copyOf() }
 
-/** [Container.writeFrom]: the checks, the staging, then the version. */
+/**
+ * [Container.writeFrom], in two passes: the new ID and the time, the checks in a read transaction, the staging without
+ * the lock, then the checks again and the version in one write transaction.
+ */
 internal fun Container.writeStaged(file: Id, input: InputStream, mediaType: String, options: VersionOptions): Id {
+    var vid = Id.ROOT
+    var now = 0L
     val key =
-        view { s ->
-            s.checkWrite(file, mediaType, options)
-            s.stagingKey(options)
+        locked { s ->
+            vid = s.ids.nextId()
+            now = s.now()
+            s.read { stagingKey(s.checkWrite(file, vid, mediaType, options)) }
         }
     return staged(input, key) { source, size ->
-        insertNew { s, vid, now -> s.writeBody(file, size, mediaType, options, source, vid, now) }
+        locked { s -> s.write { s.applyWrite(s.checkWrite(file, vid, mediaType, options, source), size, source, now) } }
+        vid
     }
 }
 
-/** [Container.createFileFrom]: the IDs and the time, the checks in a dry run, the staging, then the file. */
+/** [Container.createFileFrom], in two passes as [writeStaged]. */
 internal fun Container.createStaged(
     parent: Id,
     name: String,
@@ -267,28 +360,21 @@ internal fun Container.createStaged(
     var vid = Id.ROOT
     var now = 0L
 
-    /** The checks of createFileWithContent up to the version's. */
-    fun Session.create() {
-        checkNewId(id)
-        createBody(Kind.FILE, parent, name, nodeOptions.sealedName, id, now)
-        checkNewId(vid)
-    }
+    fun Session.check(source: ContentSource?) =
+        checkCreateFileWithContent(parent, name, mediaType, nodeOptions, versionOptions, id, vid, source)
     val key =
         locked { s ->
             id = s.ids.nextId()
             vid = s.ids.nextId()
             now = s.now()
-            s.dryRun {
-                s.create()
-                s.checkWrite(id, mediaType, versionOptions)
-                s.stagingKey(versionOptions)
-            }
+            s.read { stagingKey(s.check(null).second) }
         }
     return staged(input, key) { source, size ->
         locked { s ->
             s.write {
-                s.create()
-                s.writeBody(id, size, mediaType, versionOptions, source, vid, now)
+                val (file, version) = s.check(source)
+                s.applyCreate(file, now)
+                s.applyWrite(version, size, source, now)
             }
         }
         id
@@ -296,9 +382,9 @@ internal fun Container.createStaged(
 }
 
 /**
- * Reads [input] to its end into a new temporary table, sealed with a throw-away key if [key] (the data key's ID and a
+ * Reads [input] to its end into a new [StagingTable], sealed with a throw-away key if [key] (the data key's ID and a
  * copy of its content MAC key, which is cleared) is given, then calls [finish] with the staged content and its size;
- * the table is dropped at the end. It draws nothing from the container's random source.
+ * the table is dropped at the end.
  */
 private fun <T> Container.staged(
     input: InputStream,
@@ -311,41 +397,24 @@ private fun <T> Container.staged(
         } finally {
             key?.second?.fill(0)
         }
-    val staging = key?.let { ByteArray(32).also(STAGING_RANDOM::nextBytes) }
-    val table = "temp.amqhora_staging_${STAGING_TABLES.incrementAndGet()}"
     val chunkSize = info.chunkSize
     val buf = ByteArray(chunkSize)
     try {
-        locked { it.conn.exec("CREATE TABLE $table (seq INTEGER PRIMARY KEY, data BLOB NOT NULL)") }
-        var chunks = 0L
-        var size = 0L
-        while (true) {
-            val n = translate { input.readNBytes(buf, 0, chunkSize) }
-            if (n == 0) break
-            hashing.update(buf, 0, n)
-            val plain = buf.copyOf(n)
-            val data =
-                if (staging == null) {
-                    plain
-                } else {
-                    chaCha20Poly1305(true, staging, stagingNonce(chunks), ByteArray(0), plain)
-                        ?: throw InternalException("a chunk could not be staged")
-                }
-            locked { s ->
-                s.conn.prepareStatement("INSERT INTO $table (seq, data) VALUES (?, ?)").use { st ->
-                    st.setLong(1, chunks)
-                    st.setBytes(2, data)
-                    st.executeUpdate()
-                }
+        StagingTable(this, sealed = key != null).use { table ->
+            var chunks = 0L
+            var size = 0L
+            while (true) {
+                val n = translate { input.readNBytes(buf, 0, chunkSize) }
+                if (n == 0) break
+                hashing.update(buf, 0, n)
+                table.insert(0, chunks, buf, n)
+                chunks++
+                size += n
+                if (n < chunkSize) break
             }
-            chunks++
-            size += n
-            if (n < chunkSize) break
+            return finish(table.source(0, key?.first, hashing.finish(), chunks, null), size)
         }
-        return finish(Staged(table, staging, key?.first, hashing.finish(), chunks), size)
     } finally {
-        staging?.fill(0)
         buf.fill(0)
-        runCatching { locked { it.conn.exec("DROP TABLE IF EXISTS $table") } }
     }
 }

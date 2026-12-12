@@ -10,12 +10,6 @@ import java.sql.SQLException
 
 // Opening SQLite databases, and creating and checking containers: rules R8 to R10 and R12, and the `meta` table.
 
-/** `PRAGMA application_id` of every container: `AMQ1`. */
-public const val APPLICATION_ID: Long = 0x414D5131
-
-/** The specification version this library implements (`meta.format_version`). */
-public const val FORMAT_VERSION: String = "1.0"
-
 /** The largest time, in milliseconds, a container may record. */
 private const val MAX_TIME = 8_640_000_000_000_000L
 
@@ -40,15 +34,33 @@ private const val SQLITE_NOTADB = 26
  * @property documentType E.g. `application/vnd.example.project`.
  * @property chunkSize Size in bytes of the chunks new content is split into.
  */
-public data class Info(
-    val containerId: Id,
-    val formatVersion: String,
-    val minReaderVersion: String,
-    val createdAt: Long,
-    val createdBy: String,
-    val documentType: String?,
-    val chunkSize: Int,
-)
+public class Info internal constructor(
+    public val containerId: Id,
+    public val formatVersion: String,
+    public val minReaderVersion: String,
+    public val createdAt: Long,
+    public val createdBy: String,
+    public val documentType: String?,
+    public val chunkSize: Int,
+) {
+    private fun parts(): List<Any?> =
+        listOf(containerId, formatVersion, minReaderVersion, createdAt, createdBy, documentType, chunkSize)
+
+    override fun equals(other: Any?): Boolean = this === other || other is Info && parts() == other.parts()
+
+    override fun hashCode(): Int = parts().hashCode()
+
+    override fun toString(): String = describe(
+        "Info",
+        "containerId" to containerId,
+        "formatVersion" to formatVersion,
+        "minReaderVersion" to minReaderVersion,
+        "createdAt" to createdAt,
+        "createdBy" to createdBy,
+        "documentType" to documentType,
+        "chunkSize" to chunkSize,
+    )
+}
 
 /** Removes an SQLite file and its journals; errors are ignored. */
 internal fun removeDatabaseFiles(path: Path) {

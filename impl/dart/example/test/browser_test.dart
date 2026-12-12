@@ -1,8 +1,12 @@
+import 'dart:async';
+
 import 'package:amqhora/amqhora.dart';
 import 'package:amqhora_example/main.dart';
 import 'package:amqhora_example/src/container_source.dart';
 import 'package:amqhora_example/src/example_content.dart';
 import 'package:amqhora_example/src/providers.dart';
+import 'package:amqhora_example/src/ui/browser_page.dart';
+import 'package:amqhora_example/src/ui/tree_pane.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -12,7 +16,9 @@ import 'example_container.dart';
 /// The app with the example container in memory instead of the asset.
 Widget app({Future<OpenedContainer> Function(ContainerSource)? opener}) => ProviderScope(
   overrides: [
-    openerProvider.overrideWithValue(opener ?? (source) async => OpenedContainer(buildExampleInMemory(), source)),
+    openerProvider.overrideWithValue(
+      opener ?? (source) async => OpenedContainer(AmqhoraIsolate.inline(buildExampleInMemory()), source),
+    ),
   ],
   child: const AmqhoraBrowserApp(),
 );
@@ -39,6 +45,34 @@ void main() {
       expect(find.text(name), findsNothing, reason: '$name is in the trash, which starts hidden');
     }
     expect(find.text('Design notes.md'), findsNothing, reason: 'folders start closed');
+    expect(find.text('Value limits'), findsOneWidget, reason: 'whether a hostile file can make SQLite allocate 1 GB');
+  });
+
+  testWidgets('the tree shows progress, not an empty container, until it first loads', (tester) async {
+    final rows = Completer<List<TreeRow>>();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          openerProvider.overrideWithValue(
+            (source) async => OpenedContainer(AmqhoraIsolate.inline(buildExampleInMemory()), source),
+          ),
+          treeRowsProvider.overrideWith((ref) => rows.future),
+        ],
+        child: const AmqhoraBrowserApp(),
+      ),
+    );
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(find.byKey(const Key('tree-root')), findsOneWidget, reason: 'the container is open');
+    expect(find.text('The container is empty.'), findsNothing);
+    expect(
+      find.descendant(of: find.byType(TreePane), matching: find.byType(CircularProgressIndicator)),
+      findsOneWidget,
+    );
+    rows.complete(const []);
+    await tester.pumpAndSettle();
+    expect(find.text('The container is empty.'), findsOneWidget);
   });
 
   testWidgets('a file shows its version tree, and a version its content', (tester) async {
@@ -117,13 +151,28 @@ void main() {
     expect(find.text('scratch.txt'), findsNothing);
   });
 
+  testWidgets('a read that fails is shown, not hidden, and not retried', (tester) async {
+    final container = AmqhoraIsolate.inline(buildExampleInMemory());
+    await tester.pumpWidget(app(opener: (source) async => OpenedContainer(container, source)));
+    await tester.pumpAndSettle();
+    expect(find.text('Docs'), findsOneWidget);
+
+    await container.close(); // every read fails from now on
+    await tester.tap(find.byTooltip('Tree options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show the trash'));
+    await tester.pumpAndSettle();
+    expect(find.text('Docs'), findsNothing);
+    expect(find.textContaining('The container is closed'), findsOneWidget);
+  });
+
   testWidgets('a file that is not a container is explained, with a way back', (tester) async {
     var opens = 0;
     await tester.pumpWidget(
       app(
         opener: (source) async {
           if (++opens == 1) throw AmqhoraException(AmqhoraErrorCode.notAContainer, 'Wrong application ID 0');
-          return OpenedContainer(buildExampleInMemory(), source);
+          return OpenedContainer(AmqhoraIsolate.inline(buildExampleInMemory()), source);
         },
       ),
     );
@@ -160,7 +209,7 @@ void main() {
     Widget recordingApp(List<ContainerSource> opened) => app(
       opener: (source) async {
         opened.add(source);
-        return OpenedContainer(buildExampleInMemory(), source);
+        return OpenedContainer(AmqhoraIsolate.inline(buildExampleInMemory()), source);
       },
     );
 
@@ -201,5 +250,111 @@ void main() {
       expect(opened.last, isA<Download>().having((d) => '${d.url}', 'url', 'https://example.com/files/report.amqhora'));
       expect(find.text('report.amqhora'), findsOneWidget, reason: 'the app bar names the source');
     });
+  });
+
+  group('opening again', () {
+    testWidgets('the same source again shows progress, never the closed container, then the new one', (tester) async {
+      final next = Completer<OpenedContainer>();
+      var opens = 0;
+      await tester.pumpWidget(
+        app(
+          opener: (source) => opens++ == 0
+              ? Future.value(OpenedContainer(AmqhoraIsolate.inline(buildExampleInMemory()), source))
+              : next.future,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final page = tester.element(find.byType(BrowserPage));
+      final scope = ProviderScope.containerOf(page);
+      final first = scope.read(containerProvider)!;
+
+      openContainerSource(page as WidgetRef, const BundledExample());
+      await tester.pump();
+      expect(scope.read(containerProvider), isNull, reason: 'the closed container is not offered');
+      expect(find.byType(TreePane), findsNothing);
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+      await expectLater(first.root, throwsA(isA<ContainerClosedException>()));
+
+      next.complete(OpenedContainer(AmqhoraIsolate.inline(buildExampleInMemory()), const BundledExample()));
+      await tester.pumpAndSettle();
+      expect(scope.read(containerProvider), isNot(same(first)));
+      expect(find.text('README.md'), findsOneWidget);
+    });
+
+    testWidgets('a retry after a failed open shows progress, not the old error', (tester) async {
+      final next = Completer<OpenedContainer>();
+      var opens = 0;
+      await tester.pumpWidget(
+        app(
+          opener: (source) =>
+              opens++ == 0 ? Future.error(AmqhoraException(AmqhoraErrorCode.notAContainer, 'not one')) : next.future,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('This is not an Amqhora container'), findsOneWidget);
+
+      await tester.tap(find.text('Open the bundled example'));
+      await tester.pump();
+      expect(find.text('This is not an Amqhora container'), findsNothing, reason: 'the old error is gone');
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+      next.complete(OpenedContainer(AmqhoraIsolate.inline(buildExampleInMemory()), const BundledExample()));
+      await tester.pumpAndSettle();
+      expect(find.text('README.md'), findsOneWidget);
+    });
+
+    testWidgets('a pane that failed to read shows progress, not the old error, while it reads again', (tester) async {
+      final failing = AmqhoraException(AmqhoraErrorCode.corrupt, 'damaged tree');
+      final second = Completer<List<TreeRow>>();
+      var loads = 0;
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            openerProvider.overrideWithValue(
+              (source) async => OpenedContainer(AmqhoraIsolate.inline(buildExampleInMemory()), source),
+            ),
+            treeRowsProvider.overrideWith((ref) {
+              ref.watch(showTrashProvider);
+              return loads++ == 0 ? Future.error(failing) : second.future;
+            }),
+          ],
+          child: const AmqhoraBrowserApp(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('damaged tree'), findsOneWidget);
+
+      ProviderScope.containerOf(tester.element(find.byType(BrowserPage))).read(showTrashProvider.notifier).toggle();
+      await tester.pump();
+      expect(find.text('damaged tree'), findsNothing, reason: 'the old error is gone');
+      expect(
+        find.descendant(of: find.byType(TreePane), matching: find.byType(CircularProgressIndicator)),
+        findsOneWidget,
+      );
+      second.complete(const []);
+      await tester.pumpAndSettle();
+      expect(find.text('The container is empty.'), findsOneWidget);
+    });
+  });
+
+  testWidgets('expand all shows a failed read in a snackbar', (tester) async {
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          openerProvider.overrideWithValue(
+            (source) async => OpenedContainer(AmqhoraIsolate.inline(buildExampleInMemory()), source),
+          ),
+          allFolderIdsProvider.overrideWith((ref) => Future.error(AmqhoraException(AmqhoraErrorCode.locked, 'locked'))),
+        ],
+        child: const AmqhoraBrowserApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Tree options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Expand all'));
+    await tester.pumpAndSettle();
+    expect(find.text('LOCKED: locked'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

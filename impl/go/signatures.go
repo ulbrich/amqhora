@@ -59,7 +59,7 @@ type Signature struct {
 // ed25519.PrivateKey, and returns the signature's ID. signer is a display
 // name (at most 1 KiB; empty means none). A version in the trash cannot be
 // signed (ErrInTrash). A signed version is never pruned. A key that is not
-// Ed25519 returns a plain error.
+// Ed25519 returns an error matching ErrInvalidArgument.
 func (g Signatures) SignVersion(ctx context.Context, file, version ID, key crypto.Signer, signer string) (ID, error) {
 	c := g.c
 	pub, err := ed25519Public(key)
@@ -67,52 +67,60 @@ func (g Signatures) SignVersion(ctx context.Context, file, version ID, key crypt
 		return ID{}, err
 	}
 	return c.signTwice(ctx, &version, signer, key, pub, func(int64) ([]byte, error) {
-		if err := checkSigner(signer); err != nil {
-			return nil, err
-		}
-		n, err := c.file(ctx, file)
-		if err != nil {
-			return nil, err
-		}
-		v, err := c.versionOf(ctx, n, version)
-		if err != nil {
-			return nil, err
-		}
-		if v.IsDeleted() {
-			return nil, fail(CodeInTrash, "version %s is in the trash", version)
-		}
-		if v.Sealed && v.hasText {
-			if err := c.requireKey(ctx); err != nil {
-				return nil, err
-			}
-		}
-		return c.versionPayload(v)
+		return c.checkSignVersion(ctx, file, version, signer)
 	})
 }
 
-// signTwice runs the checks of a signing operation (after the new ID's) in a
-// read transaction, signs the payload with key outside any transaction, so
-// that a slow signer (a hardware key, a remote service) holds no lock of the
-// file, and then runs
-// the same checks again in the write transaction before storing. A check
-// that fails there wins, and the signature is discarded; so is one of a
-// payload that changed in between.
+// checkSignVersion runs the checks of SignVersion after the new ID's and
+// returns the payload to sign. Order: SPECIFICATION 3.3, sign_version.
+func (c *Container) checkSignVersion(ctx context.Context, file, version ID, signer string) ([]byte, error) {
+	if err := checkSigner(signer); err != nil { // INVALID_TEXT
+		return nil, err
+	}
+	n, err := c.file(ctx, file) // NOT_FOUND, NOT_A_FILE
+	if err != nil {
+		return nil, err
+	}
+	v, err := c.versionOf(ctx, n, version) // NOT_FOUND
+	if err != nil {
+		return nil, err
+	}
+	if err := ensure(!v.IsDeleted(), CodeInTrash, "version %s is in the trash", version); err != nil {
+		return nil, err
+	}
+	if v.Sealed && v.hasText {
+		if err := c.requireKey(ctx); err != nil { // NOT_ENCRYPTED, LOCKED
+			return nil, err
+		}
+	}
+	return c.versionPayload(v)
+}
+
+// signTwice runs the checks of a signing operation in a read transaction,
+// signs the payload with key without the container's lock, so that a slow
+// signer (a hardware key, a remote service) blocks no other caller, and then
+// runs the same checks again in the write transaction before storing. A
+// check that fails there wins, and the signature is discarded; so is one of
+// a payload that changed in between. The signature's ID and the time are
+// drawn once, before the first check.
 func (c *Container) signTwice(ctx context.Context, version *ID, signer string, key crypto.Signer, pub []byte,
 	checks func(now int64) ([]byte, error)) (ID, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	sid := c.ids.NextID()
-	now := c.now()
+	var sid ID
+	var now int64
 	var payload []byte
-	pass := func() error {
-		if err := c.checkNewID(ctx, sid); err != nil {
+	check := func() error {
+		if err := c.checkNewID(ctx, sid); err != nil { // ID_TAKEN, HARD_DELETED
 			return err
 		}
 		var err error
 		payload, err = checks(now)
 		return err
 	}
-	if err := c.transaction(ctx, false, pass); err != nil {
+	if err := c.view(ctx, func() error {
+		runFirstPassHook()
+		sid, now = c.ids.NextID(), c.now()
+		return check()
+	}); err != nil {
 		return ID{}, err
 	}
 	signed := payload
@@ -120,12 +128,15 @@ func (c *Container) signTwice(ctx context.Context, version *ID, signer string, k
 	if err != nil {
 		return ID{}, err
 	}
-	err = c.transaction(ctx, true, func() error {
-		if err := pass(); err != nil {
+	if !verifyEd25519(pub, signed, sig) {
+		return ID{}, invalidArgument("the signer's signature does not verify with its public key")
+	}
+	err = c.writeTx(ctx, func() error {
+		if err := check(); err != nil {
 			return err
 		}
 		if !bytes.Equal(payload, signed) {
-			return errors.New("amqhora: the container changed while signing; sign again")
+			return ErrSignedChanged
 		}
 		return c.addSignature(ctx, sid, version, pub, sig, signer, payload, now)
 	})
@@ -134,6 +145,10 @@ func (c *Container) signTwice(ctx context.Context, version *ID, signer string, k
 	}
 	return sid, nil
 }
+
+// ErrSignedChanged is returned by SignVersion and SignContainer if what they
+// signed changed while the signer ran: sign again. It is not an *Error.
+var ErrSignedChanged = errors.New("amqhora: the container changed while signing; sign again")
 
 // SignContainer signs the whole container as it is now with an Ed25519 key:
 // every file outside the trash that has content, with its current version.
@@ -146,7 +161,7 @@ func (g Signatures) SignContainer(ctx context.Context, key crypto.Signer, signer
 		return ID{}, err
 	}
 	return c.signTwice(ctx, nil, signer, key, pub, func(now int64) ([]byte, error) {
-		if err := checkSigner(signer); err != nil {
+		if err := checkSigner(signer); err != nil { // INVALID_TEXT: SPECIFICATION 3.3, sign_container
 			return nil, err
 		}
 		return c.containerPayload(ctx, now)
@@ -235,15 +250,15 @@ func (g Signatures) OfVersion(ctx context.Context, version ID) (found []Signatur
 }
 
 // ---------------------------------------------------------------------------
-// Helpers; the caller holds c.mu.
+// Helpers; the caller holds the lock.
 
 func ed25519Public(key crypto.Signer) (ed25519.PublicKey, error) {
 	if key == nil {
-		return nil, errors.New("amqhora: no signing key")
+		return nil, invalidArgument("no signing key")
 	}
 	pub, ok := key.Public().(ed25519.PublicKey)
 	if !ok || len(pub) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("amqhora: the signing key is not an Ed25519 key")
+		return nil, invalidArgument("the signing key is not an Ed25519 key")
 	}
 	return pub, nil
 }

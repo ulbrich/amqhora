@@ -25,6 +25,9 @@ public class Id private constructor(
     /** 32 lowercase hex digits, the form of the conformance tests. */
     public fun hex(): String = toHex(toBytes())
 
+    /** The same 16 bytes as a [java.util.UUID]. */
+    public fun toUuid(): java.util.UUID = java.util.UUID(high, low)
+
     /** Whether this is [ROOT]. */
     public val isRoot: Boolean get() = high == 0L && low == 0L
 
@@ -72,6 +75,10 @@ public class Id private constructor(
         /** The ID of two longs, the first 8 and the last 8 bytes. */
         @JvmStatic
         public fun of(high: Long, low: Long): Id = Id(high, low)
+
+        /** The ID with the same 16 bytes as [uuid]. */
+        @JvmStatic
+        public fun of(uuid: java.util.UUID): Id = Id(uuid.mostSignificantBits, uuid.leastSignificantBits)
 
         /** The ID of 16 bytes; [InvalidArgumentException] for any other length. */
         @JvmStatic

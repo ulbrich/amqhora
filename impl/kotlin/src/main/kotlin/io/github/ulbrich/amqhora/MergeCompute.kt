@@ -632,7 +632,7 @@ internal class MergeResult(
                 .toHashSet()
         for (p in mergeMaps(a.previews, b.previews, ::pickPreview).values) {
             if (p.node !in nodes) continue
-            previews.add(p.copy(sealed = p.sealed || p.node in sealedNodes))
+            previews.add(p.withSealed(p.sealed || p.node in sealedNodes))
         }
     }
 

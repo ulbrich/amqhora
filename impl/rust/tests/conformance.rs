@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use amqhora::{
-    Archive, Code, Container, CreateOptions, Error, Id, ImportOptions, OpenOptions, ReadOptions, SignatureStatus,
-    SigningKey, VersionOptions,
+    Archive, Code, Container, CreateOptions, Ed25519Signer, Error, Id, ImportOptions, OpenOptions, ReadOptions,
+    SignatureStatus, SigningKey, VersionOptions,
 };
 use common::{ScriptedClock, ScriptedIds, ScriptedRandom, hex, unhex};
 use serde_json::Value;
@@ -39,7 +39,7 @@ fn string(v: &Value) -> &str {
 fn test_key(step: &Value) -> SigningKey {
     let seed: [u8; 32] = unhex(string(&step["private_key"])).try_into().expect("a 32-byte seed");
     let key = SigningKey::from_bytes(&seed);
-    assert_eq!(hex(key.verifying_key().as_bytes()), string(&step["public_key"]), "the test key");
+    assert_eq!(hex(&key.public_key()), string(&step["public_key"]), "the test key");
     key
 }
 

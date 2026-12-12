@@ -2,6 +2,7 @@ package io.github.ulbrich.amqhora
 
 import java.sql.Connection
 import java.sql.PreparedStatement
+import java.sql.SQLException
 
 /** The columns of a node, in the order [Session.nodes] reads them. */
 internal val NODE_COLUMNS =
@@ -70,9 +71,6 @@ internal class Session(val conn: Connection, sources: Sources) {
     /** The size of the chunks new content is split into. */
     var chunkSize: Int = 0
 
-    /** Checks only, in a transaction that is rolled back: sealing draws nothing from [random] ([dryRun]). */
-    var dryRun: Boolean = false
-
     /** The data key; `null` while locked. */
     var key: DataKey? = null
 
@@ -82,15 +80,40 @@ internal class Session(val conn: Connection, sources: Sources) {
     /** `PRAGMA data_version` when cache_search was last made or refreshed: another connection's commit changes it. */
     var searchDataVersion: Long = 0
 
-    private val statements = HashMap<String, PreparedStatement>()
+    /** The prepared statements, by SQL; see [withStatement]. */
+    val statements = HashMap<String, PreparedStatement>()
 
-    /** A prepared statement, cached; every caller reads its rows completely or closes them before the next use. */
-    fun prepare(sql: String): PreparedStatement =
-        statements[sql]?.takeUnless { it.isClosed } ?: conn.prepareStatement(sql).also { statements[sql] = it }
+    /** The SQL of the cached statements in use now: a nested use of one of them prepares a statement of its own. */
+    val inUse = HashSet<String>()
 
-    /** [prepare] for [sql] with [params] bound; stored text among them is bound as its bytes ([withTextCasts]). */
-    fun bound(sql: String, params: Array<out Any?>): PreparedStatement =
-        prepare(withTextCasts(sql, params)).also { it.bindAll(params) }
+    /**
+     * Runs [body] with a statement of [sql] and [params] bound; stored text among them is bound as its bytes
+     * ([withTextCasts]). The statement is the cached one unless that is in use, e.g. by a loop over its rows that
+     * calls this again: running a statement again closes its open result set, which would end such a loop early. A
+     * nested use gets a new statement, closed at the end.
+     *
+     * A cached statement that fails is closed and dropped: after most errors (all but BUSY, LOCKED, CONSTRAINT and
+     * MISUSE) sqlite-jdbc frees its native statement while `isClosed()` stays false, so that every later use would fail
+     * with "statement is not executing".
+     */
+    inline fun <T> withStatement(sql: String, params: Array<out Any?>, body: (PreparedStatement) -> T): T {
+        val text = withTextCasts(sql, params)
+        if (!inUse.add(text)) return conn.prepareStatement(text).use { body(it.also { st -> st.bindAll(params) }) }
+        try {
+            val st = statements[text]?.takeUnless { it.isClosed }
+                ?: conn.prepareStatement(text).also { statements[text] = it }
+            try {
+                st.bindAll(params)
+                return body(st)
+            } catch (e: SQLException) {
+                statements.remove(text)
+                runCatching { st.close() }
+                throw e
+            }
+        } finally {
+            inUse.remove(text)
+        }
+    }
 
     fun now(): Long = clock.nowMillis()
 
@@ -107,11 +130,11 @@ internal class Session(val conn: Connection, sources: Sources) {
     // Queries
 
     /** Runs a statement that changes rows and returns how many. */
-    fun execute(sql: String, vararg params: Any?): Int = bound(sql, params).executeUpdate()
+    fun execute(sql: String, vararg params: Any?): Int = withStatement(sql, params) { it.executeUpdate() }
 
     /** Passes each row of `SELECT` [columns] [rest] to [f], every column with its type. */
     inline fun each(columns: List<String>, rest: String, vararg params: Any?, f: (Row) -> Unit) {
-        bound(typedQuery(columns, rest), params).eachRow(columns.size, f)
+        withStatement(typedQuery(columns, rest), params) { it.eachRow(columns.size, f) }
     }
 
     /** The rows of `SELECT` [columns] [rest], each turned into a value. */
@@ -132,7 +155,7 @@ internal class Session(val conn: Connection, sources: Sources) {
 
     /** The integer the first row of a query selects (`count`, `max`, `EXISTS`); 0 for `NULL` or no rows. */
     fun long(sql: String, vararg params: Any?): Long =
-        bound(sql, params).executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0 }
+        withStatement(sql, params) { st -> st.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else 0 } }
 
     /** The IDs of `SELECT` [column] [rest]. */
     fun selectIds(column: String, rest: String, vararg params: Any?): List<Id> =
@@ -203,13 +226,17 @@ internal class Session(val conn: Connection, sources: Sources) {
     /** Runs [body] in a write transaction (`BEGIN IMMEDIATE`); rolls back on any exception. */
     fun <T> write(body: (Session) -> T): T = transaction("BEGIN IMMEDIATE", body)
 
-    /** Runs [body] in a read transaction, so that it sees one state of the container; rolls back at the end. */
+    /**
+     * Runs [body] in a read transaction (`BEGIN DEFERRED`), so that it sees one state of the container; commits at the
+     * end, rolls back on any exception.
+     */
     fun <T> read(body: (Session) -> T): T = transaction("BEGIN DEFERRED", body)
 
     private fun <T> transaction(begin: String, body: (Session) -> T): T {
         conn.exec(begin)
         var done = false
         try {
+            forgetStaleKey()
             val value = body(this)
             conn.exec("COMMIT")
             done = true
@@ -220,18 +247,16 @@ internal class Session(val conn: Connection, sources: Sources) {
     }
 
     /**
-     * Runs [body] in a write transaction that is always rolled back, with [dryRun] set: the checks of an operation
-     * without its effects, and without drawing from [random].
+     * Forgets the data key, wiped, if no wrapping of it is stored any more: another connection replaced it (rekey).
+     * Sealing with it would store what the container's secrets cannot open, so it counts as never unlocked, and every
+     * operation that needs it fails with `LOCKED` where the check for the key sits (SPECIFICATION 2.11). Runs at the
+     * start of every transaction, so that each operation sees the key that fits the state it reads.
      */
-    fun <T> dryRun(body: (Session) -> T): T {
-        conn.exec("BEGIN IMMEDIATE")
-        dryRun = true
-        try {
-            return body(this)
-        } finally {
-            dryRun = false
-            rollback()
-        }
+    private fun forgetStaleKey() {
+        val k = key ?: return
+        if (flag("SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE key_id = ?)", k.id)) return
+        k.wipe()
+        key = null
     }
 
     /** Rolls back the open transaction, if SQLite did not already; errors are ignored. */
@@ -239,14 +264,14 @@ internal class Session(val conn: Connection, sources: Sources) {
         runCatching { conn.exec("ROLLBACK") }
     }
 
-    /** Takes a new ID and the time, then runs [body] in a write transaction after checking that the ID is unused. */
+    /**
+     * Takes a new ID and the time, then runs [body] in a write transaction; [body] checks the ID first (`checkNewId`),
+     * as every operation that creates something does.
+     */
     fun writeWithNewId(body: (Session, Id, Long) -> Unit): Id {
         val id = ids.nextId()
         val now = now()
-        write {
-            checkNewId(id)
-            body(this, id, now)
-        }
+        write { body(this, id, now) }
         return id
     }
 
@@ -254,15 +279,14 @@ internal class Session(val conn: Connection, sources: Sources) {
     fun withNewId(body: (Session, Id, Long) -> Unit): Id {
         val id = ids.nextId()
         val now = now()
-        checkNewId(id)
         body(this, id, now)
         return id
     }
 
-    /** `ID_TAKEN` if a node, version, signature or key wrapping has the ID, `HARD_DELETED` if it was purged. */
+    /** The first checks of every operation that creates something (SPECIFICATION 3.3, rule 1). */
     fun checkNewId(id: Id) {
-        if (idUsed(id)) throw fail(Code.ID_TAKEN, "ID $id is in use")
-        if (idBuried(id)) throw fail(Code.HARD_DELETED, "ID $id was hard-deleted")
+        ensure(!idUsed(id), Code.ID_TAKEN) { "ID $id is in use" }
+        ensure(!idBuried(id), Code.HARD_DELETED) { "ID $id was hard-deleted" }
     }
 
     /** Whether a node, version, signature or key wrapping has the ID. */

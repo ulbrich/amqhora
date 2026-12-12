@@ -119,13 +119,119 @@ enum AmqhoraErrorCode {
   final String value;
 }
 
+/// Every failure this library reports by a class of its own: a broken rule
+/// of the format ([AmqhoraException], with a code), and the failures the
+/// format does not cover ([ContainerClosedException],
+/// [ChangedWhileSigningException], [ContentChangedException],
+/// [DamagedArchiveException], [UnportableNameException],
+/// [TooLargeForZipException]). Catch it to catch them all; SQLite and file
+/// system errors pass through as `SqliteException` and `FileSystemException`.
+///
+/// A wrong argument the library detects (an option, a range) is an
+/// [ArgumentError] or [RangeError] instead, as Dart's own libraries throw:
+/// a programming error to fix, not a failure to catch, so it is not one of
+/// these. Kotlin's `InvalidArgumentException` covers the same case.
+///
+/// Sealed: a `switch` over it covers every case.
+sealed class AmqhoraFailure implements Exception {
+  const AmqhoraFailure();
+
+  /// What went wrong, for people; not part of the API.
+  String get message;
+}
+
 /// An operation failed. Nothing was changed.
-final class AmqhoraException implements Exception {
+final class AmqhoraException extends AmqhoraFailure {
   AmqhoraException(this.code, this.message);
 
   final AmqhoraErrorCode code;
+  @override
   final String message;
 
   @override
   String toString() => 'AmqhoraException(${code.value}): $message';
+}
+
+/// The container is closed: any call after [close], also one that was
+/// running and needs the container again after a pass without the lock (a
+/// streamed write, signing). It says nothing about the file.
+///
+/// [close]: AmqhoraContainer.close
+final class ContainerClosedException extends AmqhoraFailure {
+  const ContainerClosedException();
+
+  @override
+  String get message => 'the container is closed';
+
+  @override
+  String toString() => 'ContainerClosedException: $message';
+}
+
+/// The container changed while a signer signed, so that what it signed is
+/// out of date: sign again. Nothing was stored.
+final class ChangedWhileSigningException extends AmqhoraFailure {
+  const ChangedWhileSigningException();
+
+  @override
+  String get message => 'the container changed while signing; sign again';
+
+  @override
+  String toString() => 'ChangedWhileSigningException: $message';
+}
+
+/// The content a stream reads went while it read: sealing, a new data key or
+/// collecting garbage after a change replaced or removed it. The container
+/// is fine; read again to get what is there now.
+final class ContentChangedException extends AmqhoraFailure {
+  const ContentChangedException();
+
+  @override
+  String get message => 'the content changed while it was read';
+
+  @override
+  String toString() => 'ContentChangedException: $message';
+}
+
+/// An archive to import is damaged or not supported: an entry that inflates
+/// to more or less than it declares, a ZIP file this library cannot read, an
+/// SQLite Archive whose `sqlar` is not a table or holds values of the wrong
+/// type. Nothing was imported.
+final class DamagedArchiveException extends AmqhoraFailure {
+  const DamagedArchiveException(this.message);
+
+  @override
+  final String message;
+
+  @override
+  String toString() => 'DamagedArchiveException: $message';
+}
+
+/// An export to a folder refused a name that not every file system can
+/// hold: one with `\ : * ? " < > |`, ending in a dot or space, a name
+/// Windows reserves (`CON`, `nul.txt`), two that differ only in case, or one
+/// that clashes with another in this file system. Nothing was written.
+final class UnportableNameException extends AmqhoraFailure {
+  const UnportableNameException(this.message, this.path);
+
+  @override
+  final String message;
+
+  /// The folder that was to be written.
+  final String path;
+
+  @override
+  String toString() => 'UnportableNameException: $message ($path)';
+}
+
+/// An export to a ZIP file would need ZIP64, which this library does not
+/// write: an entry or the file of 4 GiB or more, 65,535 entries or more, or
+/// a path longer than 65,535 bytes. Nothing was written.
+final class TooLargeForZipException extends AmqhoraFailure {
+  const TooLargeForZipException(this.message);
+
+  @override
+  final String message;
+
+  @override
+  String toString() => 'TooLargeForZipException: $message';
 }

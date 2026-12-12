@@ -8,7 +8,7 @@ use rusqlite::types::ValueRef;
 use crate::container::Inner;
 use crate::content::open_chunk;
 use crate::encryption::{Hasher, SEALED_OVERHEAD};
-use crate::error::Result;
+use crate::error::{Db, Result};
 use crate::groups::Maintenance;
 use crate::id::{ContentHash, Id, to_hex};
 use crate::rows::{RowExt, SqlValue};
@@ -63,6 +63,7 @@ impl fmt::Display for ProblemKind {
 
 /// One problem [`Maintenance::check`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Problem {
     /// What kind of problem.
     pub kind: ProblemKind,
@@ -117,14 +118,16 @@ impl Maintenance<'_> {
             for name in i.missing_indexes()? {
                 i.create_index(name)?;
             }
-            i.conn.execute_batch(
-                "REINDEX;
+            i.conn
+                .execute_batch(
+                    "REINDEX;
                  DELETE FROM blob_chunks WHERE blob_hash NOT IN (SELECT hash FROM blobs);
                  DELETE FROM node_properties WHERE node_id NOT IN (SELECT id FROM nodes);
                  DELETE FROM previews WHERE node_id NOT IN (SELECT id FROM nodes);
                  DELETE FROM signatures WHERE version_id IS NOT NULL AND version_id NOT IN (SELECT id FROM versions);
                  DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash);",
-            )?;
+                )
+                .db()?;
             Ok(())
         })?;
         self.check(options)
@@ -137,13 +140,13 @@ impl Maintenance<'_> {
     pub fn compact(&self) -> Result<u64> {
         let inner = self.c.guard();
         let pragma =
-            |name: &str| -> Result<i64> { Ok(inner.conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?) };
+            |name: &str| -> Result<i64> { inner.conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0)).db() };
         let page_size = pragma("page_size")?;
         let before = pragma("page_count")?;
         // it frees one page per step: every row must be read
-        let mut stmt = inner.conn.prepare("PRAGMA incremental_vacuum")?;
-        let mut rows = stmt.query([])?;
-        while rows.next()?.is_some() {}
+        let mut stmt = inner.conn.prepare("PRAGMA incremental_vacuum").db()?;
+        let mut rows = stmt.query([]).db()?;
+        while rows.next().db()?.is_some() {}
         drop(rows);
         drop(stmt);
         let after = pragma("page_count")?;
@@ -165,32 +168,32 @@ impl Inner {
         // table by table with a virtual table in the file: never FTS5's own
         // checks on an index the library did not build
         for q in self.integrity_pragmas("integrity_check")? {
-            let mut stmt = self.conn.prepare(&q)?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let line = lossy(r.get_ref(0)?);
+            let mut stmt = self.conn.prepare(&q).db()?;
+            let mut rows = stmt.query([]).db()?;
+            while let Some(r) = rows.next().db()? {
+                let line = lossy(r.get_ref(0).db()?);
                 if line != "ok" {
                     add(ProblemKind::Integrity, line);
                 }
             }
         }
         {
-            let mut stmt = self.conn.prepare("SELECT \"table\", rowid, parent FROM pragma_foreign_key_check")?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let row = match r.get_ref(1)? {
+            let mut stmt = self.conn.prepare("SELECT \"table\", rowid, parent FROM pragma_foreign_key_check").db()?;
+            let mut rows = stmt.query([]).db()?;
+            while let Some(r) = rows.next().db()? {
+                let row = match r.get_ref(1).db()? {
                     ValueRef::Integer(n) => n.to_string(),
                     _ => "null".to_owned(),
                 };
-                let (table, parent) = (lossy(r.get_ref(0)?), lossy(r.get_ref(2)?));
+                let (table, parent) = (lossy(r.get_ref(0).db()?), lossy(r.get_ref(2).db()?));
                 add(ProblemKind::ForeignKey, format!("{table} row {row} refers to a missing {parent}"));
             }
         }
         {
-            let mut stmt = self.conn.prepare(UNREACHABLE_SQL)?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                let raw = bytes(r.get_ref(0)?);
+            let mut stmt = self.conn.prepare(UNREACHABLE_SQL).db()?;
+            let mut rows = stmt.query([]).db()?;
+            while let Some(r) = rows.next().db()? {
+                let raw = bytes(r.get_ref(0).db()?);
                 match Id::from_slice(&raw) {
                     Some(id) => add(ProblemKind::UnreachableNode, format!("node {id}")),
                     None => add(ProblemKind::UnreachableNode, format!("node {}", to_hex(&raw))),
@@ -198,26 +201,32 @@ impl Inner {
             }
         }
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT hash FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash) \
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT hash FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash) \
                  ORDER BY hash",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                add(ProblemKind::OrphanedBlob, format!("blob {}", to_hex(&bytes(r.get_ref(0)?))));
+                )
+                .db()?;
+            let mut rows = stmt.query([]).db()?;
+            while let Some(r) = rows.next().db()? {
+                add(ProblemKind::OrphanedBlob, format!("blob {}", to_hex(&bytes(r.get_ref(0).db()?))));
             }
         }
         for name in self.missing_indexes()? {
             add(ProblemKind::MissingIndex, format!("index {name}"));
         }
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT name FROM extension_tables WHERE name NOT IN \
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT name FROM extension_tables WHERE name NOT IN \
                  (SELECT name FROM sqlite_schema WHERE type = 'table') ORDER BY name",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(r) = rows.next()? {
-                add(ProblemKind::MissingExtensionTable, format!("table {}", lossy(r.get_ref(0)?)));
+                )
+                .db()?;
+            let mut rows = stmt.query([]).db()?;
+            while let Some(r) = rows.next().db()? {
+                add(ProblemKind::MissingExtensionTable, format!("table {}", lossy(r.get_ref(0).db()?)));
             }
         }
         if !content {
@@ -226,7 +235,7 @@ impl Inner {
         let blobs = self.rows(
             "SELECT hash, size, encryption IS NOT NULL, compression IS NOT NULL FROM blobs ORDER BY hash",
             [],
-            |r| Ok((bytes(r.get_ref(0)?), r.col::<i64>(1)?, r.col::<bool>(2)?, r.col::<bool>(3)?)),
+            |r| Ok((bytes(r.get_ref(0).db()?), r.col::<i64>(1)?, r.col::<bool>(2)?, r.col::<bool>(3)?)),
         )?;
         for (hash, size, sealed, compressed) in blobs {
             if let Some(damage) = self.blob_damage(&hash, size, sealed, compressed)? {
@@ -248,12 +257,13 @@ impl Inner {
         let mut hashing = Hasher::new(key.map(|k| &k.content[..]));
         let overhead = if sealed { SEALED_OVERHEAD as i64 } else { 0 };
         let mut total: i64 = 0;
-        let mut stmt = self.conn.prepare("SELECT seq, size, data FROM blob_chunks WHERE blob_hash = ? ORDER BY seq")?;
-        let mut rows = stmt.query([hash])?;
+        let mut stmt =
+            self.conn.prepare("SELECT seq, size, data FROM blob_chunks WHERE blob_hash = ? ORDER BY seq").db()?;
+        let mut rows = stmt.query([hash.sql()]).db()?;
         let mut i: i64 = 0;
-        while let Some(r) = rows.next()? {
+        while let Some(r) = rows.next().db()? {
             let (seq, chunk_size): (i64, i64) = (r.col(0)?, r.col(1)?);
-            let data = bytes(r.get_ref(2)?);
+            let data = bytes(r.get_ref(2).db()?);
             if seq != i {
                 return Ok(Some(format!("chunk {i} is missing")));
             }

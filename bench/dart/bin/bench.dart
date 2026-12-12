@@ -180,7 +180,7 @@ final class _DigestSink implements Sink<Digest> {
   var parent = NodeId.root;
   for (var i = 0; i < n; i++) {
     if (folders && i % 100 == 0) parent = c.createFolder(folderName(i ~/ 100));
-    final f = c.createFile(fileName(i), parent: parent);
+    final f = c.createFile(fileName(i), into: parent);
     files.add(f);
     versions.add(c.write(f, content(1, i, 4096), mediaType: mediaType));
   }
@@ -195,7 +195,7 @@ void tree() {
     for (var f = 0; f < folders; f++) {
       final id = c.createFolder(folderName(f));
       for (var j = 0; j < 99; j++) {
-        c.createFile(fileName(j), parent: id);
+        c.createFile(fileName(j), into: id);
       }
     }
   });
@@ -224,7 +224,7 @@ void history() {
   final p = path('history.amqhora');
   final c = Sources(1, t0).create(p);
   final f = c.createFile('history.bin');
-  c.setKeepCopies(f, copies: 10);
+  c.setKeepCopies(f, 10);
   final n = scaled(500, 12);
   final data = [for (var i = 0; i < n; i++) content(3, i, 16384)];
   timed('write', n, n * 16384, () {
@@ -368,10 +368,10 @@ void exchange() {
   ];
   for (final (k, (name, format, file)) in formats.indexed) {
     final out = path(file);
-    final exported = timed('export-$name', n, n * 4096, () => c.exportTo(out, format: format, from: NodeId.root));
+    final exported = timed('export-$name', n, n * 4096, () => c.exchange.exportTo(out, format: format, from: NodeId.root));
     if (format != AmqhoraArchive.folder) size(name, out);
     final d = Sources(10 + k, t0).create(path('import-$name.amqhora'));
-    final imported = timed('import-$name', n, n * 4096, () => d.importFrom(out, format: format, into: NodeId.root));
+    final imported = timed('import-$name', n, n * 4096, () => d.exchange.importFrom(out, format: format, into: NodeId.root));
     checks.add('$name=$exported/$imported');
     takeDump('import-$name', d);
     d.close();
@@ -422,7 +422,7 @@ void open() {
   for (var f = 0; f < folders; f++) {
     final id = c.createFolder(folderName(f));
     for (var j = 0; j < 99; j++) {
-      final file = c.createFile(fileName(j), parent: id);
+      final file = c.createFile(fileName(j), into: id);
       if (written < versions) {
         c.write(file, content(1, written, 4096), mediaType: mediaType);
         written++;

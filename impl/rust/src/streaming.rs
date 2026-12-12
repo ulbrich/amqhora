@@ -9,13 +9,13 @@ use zeroize::Zeroizing;
 
 use crate::container::{Container, Inner};
 use crate::content::{ContentSource, VersionOptions, open_chunk};
-use crate::encryption::{Hasher, KEY_ID_SIZE};
-use crate::error::{Code, Error, Result, fail};
+use crate::encryption::{DataKey, Hasher, KEY_ID_SIZE};
+use crate::error::{Code, Db, Error, Result, fail};
 use crate::exchange::fill;
 use crate::id::{ContentHash, Id};
-use crate::node::Kind;
 use crate::options::NodeOptions;
 use crate::rows::{RowExt, unsigned};
+use crate::zip::damaged;
 
 /// Which version, and which part of it, [`Container::open_reader`] reads.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,9 +77,10 @@ impl Container {
             let v = i.version_of(&n, id)?;
             let sealed = i.blob_of(&v)?;
             let mac_key = if sealed { Some(Zeroizing::new(i.key()?.content)) } else { None };
-            let sizes = i.rows("SELECT size FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", [v.hash], |r| {
-                unsigned(r.col(0)?, "a chunk size")
-            })?;
+            let sizes =
+                i.rows("SELECT size FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", [v.hash.sql()], |r| {
+                    unsigned(r.col(0)?, "a chunk size")
+                })?;
             Ok(Some((v.hash, v.size, mac_key, sizes)))
         })?;
         let Some((hash, size, mac_key, sizes)) = found else {
@@ -125,19 +126,35 @@ impl Container {
     /// `write` run before the first byte is read and again when the version
     /// is made; until then the content waits in a temporary table of this
     /// container's connection, and other operations can run. Sealed content
-    /// waits there sealed with a throw-away key of this call, since temporary
-    /// tables can reach the disk; staging draws nothing from the container's
-    /// random source. If the data key changes meanwhile, sealed content fails
-    /// with `LOCKED`. An error of `reader` is returned as [`Error::Io`].
+    /// waits there sealed with a throw-away key of this call from the
+    /// operating system, since temporary tables can reach the disk; the key
+    /// and what it seals are never stored, so staging draws nothing from
+    /// the container's random source. If the data key changes
+    /// meanwhile, sealed content fails with `LOCKED`. An error of `reader` is
+    /// returned as [`Error::Io`]. The ID of the version and the time are
+    /// drawn once, before the first check.
     pub fn write_from(&self, file: Id, reader: impl Read, media_type: &str, options: VersionOptions) -> Result<Id> {
+        let (vid, now) = {
+            let inner = self.guard();
+            (inner.ids.next_id(), inner.now())
+        };
         // the chunk size the container checked when it was opened
         let (key, chunk_size) = self.view(|i| {
-            i.check_write(file, media_type, &options)?;
-            Ok((staging_key(i, &options)?, i.chunk_size))
+            let plan = i.check_write(vid, file, media_type, &options)?;
+            Ok((staging_key(plan.key), i.chunk_size))
         })?;
-        let mut source = Staged::read(self, reader, key, chunk_size)?;
+        let staging = Staging::create(self, key, chunk_size)?;
+        let mut source = staging.stage(reader, None).map_err(|e| e.into_error(Error::Io))?;
         let size = source.size;
-        self.insert_new(|i, vid, now| i.write_body(file, size, media_type, &options, &mut source, vid, now))
+        let written = self.guard().transaction(true, |i| {
+            let plan = i.check_write(vid, file, media_type, &options)?;
+            staging.check_key(plan.key)?;
+            i.apply_write(&plan, size, &mut source, now)
+        });
+        // dropping the table takes the lock, which the transaction released
+        drop(staging);
+        written?;
+        Ok(vid)
     }
 
     /// [`Container::create_file_with_content`] with content read from
@@ -146,7 +163,8 @@ impl Container {
     /// order, before the first byte is read and again when the file is made;
     /// if either fails, or `reader` does, there is no new file. The IDs of
     /// the file and its version, and the time, are drawn once, before the
-    /// first check.
+    /// first check. It returns the file's ID, as `create_file_with_content`
+    /// does; the version is the file's head.
     pub fn create_file_from(
         &self,
         parent: Id,
@@ -156,41 +174,39 @@ impl Container {
         node: NodeOptions,
         version: VersionOptions,
     ) -> Result<Id> {
-        let (id, vid, now, key, chunk_size) = {
+        let (id, vid, now) = {
             let inner = self.guard();
-            let (id, vid, now) = (inner.ids.next_id(), inner.ids.next_id(), inner.now());
-            let key = inner.dry_run(|i| {
-                i.check_new_id(id)?;
-                i.create_body(Kind::File, parent, name, node.sealed_name, id, now)?;
-                i.check_new_id(vid)?;
-                i.check_write(id, media_type, &version)?;
-                staging_key(i, &version)
-            })?;
-            (id, vid, now, key, inner.chunk_size)
+            (inner.ids.next_id(), inner.ids.next_id(), inner.now())
         };
-        let mut source = Staged::read(self, reader, key, chunk_size)?;
+        let check = |i: &Inner| {
+            i.check_create_file_with_content(id, vid, parent, name, node.sealed_name, media_type, &version)
+                .map(|(_, write)| (staging_key(write.key), i.chunk_size))
+        };
+        let (key, chunk_size) = self.view(check)?;
+        let staging = Staging::create(self, key, chunk_size)?;
+        let mut source = staging.stage(reader, None).map_err(|e| e.into_error(Error::Io))?;
         let size = source.size;
-        self.guard().transaction(true, |i| {
-            i.check_new_id(id)?;
-            i.create_body(Kind::File, parent, name, node.sealed_name, id, now)?;
-            i.check_new_id(vid)?;
-            i.write_body(id, size, media_type, &version, &mut source, vid, now)
-        })?;
+        let created = self.guard().transaction(true, |i| {
+            let (create, write) =
+                i.check_create_file_with_content(id, vid, parent, name, node.sealed_name, media_type, &version)?;
+            staging.check_key(write.key)?;
+            i.apply_create(&create, now)?;
+            i.apply_write(&write, size, &mut source, now)
+        });
+        // dropping the table takes the lock, which the transaction released
+        drop(staging);
+        created?;
         Ok(id)
     }
 }
 
 /// The ID and content key of the data key that staged content is hashed
 /// with.
-type StagingKey = ([u8; KEY_ID_SIZE], Zeroizing<[u8; 32]>);
+pub(crate) type StagingKey = ([u8; KEY_ID_SIZE], Zeroizing<[u8; 32]>);
 
-/// The [`StagingKey`] if the content is to be sealed.
-fn staging_key(i: &Inner, options: &VersionOptions) -> Result<Option<StagingKey>> {
-    if !options.sealed {
-        return Ok(None);
-    }
-    let k = i.key()?;
-    Ok(Some((k.id, Zeroizing::new(k.content))))
+/// The [`StagingKey`] of content sealed with `key`.
+pub(crate) fn staging_key(key: Option<&DataKey>) -> Option<StagingKey> {
+    key.map(|k| (k.id, Zeroizing::new(k.content)))
 }
 
 /// The nonce of staged chunk `seq`.
@@ -204,24 +220,132 @@ fn nonce(seq: i64) -> XNonce {
 static STAGING_TABLES: AtomicU64 = AtomicU64::new(0);
 
 /// A temporary table of the container's connection that holds content
-/// until the version is made; dropped with this value.
-struct Staging<'a> {
+/// read without the container's lock until the version is made, and drops
+/// with this value. Its methods take the lock only for a moment; dropping
+/// it takes the lock too, so drop it after the write transaction, not
+/// inside it.
+///
+/// Content to be sealed waits in the table sealed with a throw-away key of
+/// its own, from the operating system (`getrandom`) and not from the
+/// container's [`RandomSource`](crate::RandomSource): the key and what it
+/// seals never reach the container (the table is temporary and dropped),
+/// so no stored byte depends on it, and drawing it from the injected
+/// source would shift the draws that the stored bytes do depend on
+/// (`conformance/README.md`, "Random bytes"). Chunks are numbered across
+/// the table, so a counter is a safe nonce.
+pub(crate) struct Staging<'a> {
     c: &'a Container,
     name: String,
+    /// The throw-away key, if the content is to be sealed.
+    cipher: Option<XChaCha20Poly1305>,
+    /// The data key whose content key hashes the content, if sealed.
+    key: Option<StagingKey>,
+    chunk_size: usize,
+    /// The number of chunks staged so far.
+    next: std::cell::Cell<i64>,
+}
+
+/// Why staging failed: the reader's error, or another (SQLite's, or the
+/// content not as long as declared).
+pub(crate) enum StagingError {
+    Read(io::Error),
+    Other(Error),
+}
+
+impl StagingError {
+    /// The error, with `read` for an error of the reader.
+    pub(crate) fn into_error(self, read: impl FnOnce(io::Error) -> Error) -> Error {
+        match self {
+            StagingError::Read(e) => read(e),
+            StagingError::Other(e) => e,
+        }
+    }
+}
+
+impl From<Error> for StagingError {
+    fn from(e: Error) -> Self {
+        StagingError::Other(e)
+    }
 }
 
 impl<'a> Staging<'a> {
-    fn create(c: &'a Container) -> Result<Staging<'a>> {
+    /// A new, empty table for content hashed with `key`'s content key (and
+    /// sealed while it waits) if it is given, in chunks of `chunk_size`.
+    pub(crate) fn create(c: &'a Container, key: Option<StagingKey>, chunk_size: usize) -> Result<Staging<'a>> {
+        let cipher = match key {
+            None => None,
+            Some(_) => {
+                let mut k = Zeroizing::new([0u8; 32]);
+                getrandom::fill(k.as_mut()).map_err(io::Error::other)?;
+                Some(XChaCha20Poly1305::new(&(*k).into()))
+            }
+        };
         let name = format!("temp.amqhora_staging_{}", STAGING_TABLES.fetch_add(1, Ordering::Relaxed) + 1);
-        c.guard().conn.execute_batch(&format!("CREATE TABLE {name} (seq INTEGER PRIMARY KEY, data BLOB NOT NULL)"))?;
-        Ok(Staging { c, name })
+        c.guard()
+            .conn
+            .execute_batch(&format!("CREATE TABLE {name} (seq INTEGER PRIMARY KEY, data BLOB NOT NULL)"))
+            .db()?;
+        Ok(Staging { c, name, cipher, key, chunk_size, next: std::cell::Cell::new(0) })
     }
 
-    fn insert(&self, seq: i64, data: &[u8]) -> Result<()> {
+    /// Reads `reader` to its end into the table. With `declared`, the
+    /// content must be exactly that long: longer fails as soon as it is
+    /// read, shorter at the end, with [`Error::DamagedArchive`].
+    pub(crate) fn stage(
+        &self,
+        mut reader: impl Read,
+        declared: Option<u64>,
+    ) -> std::result::Result<Staged<'_, 'a>, StagingError> {
+        let mut hashing = Hasher::new(self.key.as_ref().map(|(_, k)| &k[..]));
+        let piece = match declared {
+            // one byte more than declared shows content that is too long
+            Some(size) => (self.chunk_size as u64).min(size.saturating_add(1)).max(1) as usize,
+            None => self.chunk_size,
+        };
+        let mut buf = vec![0u8; piece];
+        let first = self.next.get();
+        let mut size = 0u64;
+        let wrong_length = || damaged("content changed or is not as long as declared");
+        loop {
+            let (n, eof) = fill(&mut reader, &mut buf).map_err(StagingError::Read)?;
+            size += n as u64;
+            if declared.is_some_and(|d| size > d) {
+                return Err(wrong_length().into());
+            }
+            if n > 0 {
+                hashing.update(&buf[..n]);
+                self.insert(&buf[..n])?;
+            }
+            if eof || (declared.is_none() && n < buf.len()) {
+                break;
+            }
+        }
+        if declared.is_some_and(|d| size != d) {
+            return Err(wrong_length().into());
+        }
+        Ok(Staged { table: self, first, chunks: self.next.get() - first, sum: hashing.finish(), size })
+    }
+
+    /// Adds the next chunk.
+    fn insert(&self, chunk: &[u8]) -> Result<()> {
+        let seq = self.next.get();
+        let mut data = chunk.to_vec();
+        if let Some(cipher) = &self.cipher {
+            cipher
+                .encrypt_in_place(&nonce(seq), &[], &mut data)
+                .map_err(|_| Error::Internal("a chunk is too long to stage".into()))?;
+        }
         let inner = self.c.guard();
-        inner
-            .conn
-            .execute(&format!("INSERT INTO {} (seq, data) VALUES (?, ?)", self.name), rusqlite::params![seq, data])?;
+        inner.conn.execute(&format!("INSERT INTO {} (seq, data) VALUES (?, ?)", self.name), params![seq, data]).db()?;
+        self.next.set(seq + 1);
+        Ok(())
+    }
+
+    /// The check of a staged write in its write transaction, after those of
+    /// the write: the content is to be sealed with the data key it was
+    /// hashed with, else `LOCKED`.
+    pub(crate) fn check_key(&self, key: Option<&DataKey>) -> Result<()> {
+        ensure!(self.key.as_ref().map(|(id, _)| *id) == key.map(|k| k.id), Code::Locked, "the data key changed");
         Ok(())
     }
 }
@@ -232,75 +356,29 @@ impl Drop for Staging<'_> {
     }
 }
 
-/// Staged content as the source of a new version. Dropping it drops its
-/// table, which takes the container's lock: drop it after the transaction.
-struct Staged<'a> {
-    table: Staging<'a>,
-    staging: Option<XChaCha20Poly1305>,
-    /// The data key the content was hashed with, if sealed.
-    key_id: Option<[u8; KEY_ID_SIZE]>,
-    sum: ContentHash,
+/// Content of a [`Staging`] table as the source of a new version.
+pub(crate) struct Staged<'s, 'a> {
+    table: &'s Staging<'a>,
+    /// Its first chunk in the table.
+    first: i64,
     chunks: i64,
-    size: u64,
+    sum: ContentHash,
+    pub(crate) size: u64,
 }
 
-impl<'a> Staged<'a> {
-    /// Reads `reader` to its end into a new staging table, sealed with a
-    /// throw-away key if `key` is given.
-    fn read(c: &'a Container, mut reader: impl Read, key: Option<StagingKey>, chunk_size: usize) -> Result<Staged<'a>> {
-        // The staging key never reaches the file and seals for this call
-        // only, so a counter is a safe nonce.
-        let staging = match key {
-            None => None,
-            Some(_) => {
-                let mut k = Zeroizing::new([0u8; 32]);
-                getrandom::fill(k.as_mut()).map_err(io::Error::other)?;
-                Some(XChaCha20Poly1305::new(&(*k).into()))
-            }
-        };
-        let table = Staging::create(c)?;
-        let mut hashing = Hasher::new(key.as_ref().map(|(_, k)| &k[..]));
-        let mut buf = vec![0u8; chunk_size];
-        let (mut chunks, mut size) = (0i64, 0u64);
-        loop {
-            let (n, _) = fill(&mut reader, &mut buf).map_err(Error::Io)?;
-            if n == 0 {
-                break;
-            }
-            hashing.update(&buf[..n]);
-            let mut data = buf[..n].to_vec();
-            if let Some(s) = &staging {
-                s.encrypt_in_place(&nonce(chunks), &[], &mut data)
-                    .map_err(|_| Error::Internal("a chunk is too long to stage".into()))?;
-            }
-            table.insert(chunks, &data)?;
-            chunks += 1;
-            size += n as u64;
-            if n < buf.len() {
-                break;
-            }
-        }
-        Ok(Staged { table, staging, key_id: key.map(|(id, _)| id), sum: hashing.finish(), chunks, size })
-    }
-}
-
-impl ContentSource for Staged<'_> {
-    fn hash(&mut self, inner: &Inner, _: bool) -> Result<ContentHash> {
-        if let Some(id) = self.key_id
-            && inner.key()?.id != id
-        {
-            return Err(fail(Code::Locked, "the data key changed"));
-        }
+impl ContentSource for Staged<'_, '_> {
+    fn hash(&mut self, _: Option<&DataKey>) -> Result<ContentHash> {
         Ok(self.sum)
     }
 
     fn chunks(&mut self, inner: &Inner, _: usize, emit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         let sql = format!("SELECT data FROM {} WHERE seq = ?", self.table.name);
-        for seq in 0..self.chunks {
-            let mut data: Vec<u8> = inner.conn.query_row(&sql, [seq], |r| r.get(0))?;
-            if let Some(s) = &self.staging {
-                s.decrypt_in_place(&nonce(seq), &[], &mut data)
-                    .map_err(|_| fail(Code::Corrupt, "a staged chunk does not open"))?;
+        for seq in self.first..self.first + self.chunks {
+            let mut data: Vec<u8> = inner.conn.query_row(&sql, [seq], |r| r.get(0)).db()?;
+            if let Some(cipher) = &self.table.cipher {
+                cipher
+                    .decrypt_in_place(&nonce(seq), &[], &mut data)
+                    .map_err(|_| Error::Internal("a staged chunk does not open".into()))?;
             }
             emit(&data)?;
         }
@@ -391,23 +469,26 @@ impl ContentReader<'_> {
         Ok(())
     }
 
-    /// Reads and opens one chunk: [`Error::ContentChanged`] if the content
-    /// is gone, `CORRUPT` if only the chunk is.
+    /// Reads and opens one chunk, in one read transaction (which forgets a
+    /// stale data key first): [`Error::ContentChanged`] if the content is
+    /// gone, `CORRUPT` if only the chunk is.
     fn chunk(&self, seq: usize, size: u64) -> Result<Vec<u8>> {
-        let inner = self.c.ok_or_else(|| Error::Internal("an empty reader reads no chunks".into()))?.guard();
+        let mut inner = self.c.ok_or_else(|| Error::Internal("an empty reader reads no chunks".into()))?.guard();
         let seq = i64::try_from(seq).map_err(|_| Error::Internal("too many chunks".into()))?;
-        let Some(data) = inner.chunk_data(&self.hash, seq)? else {
-            if !inner.flag("SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)", [self.hash])? {
-                return Err(Error::ContentChanged);
+        inner.transaction(false, |i| {
+            let Some(data) = i.chunk_data(&self.hash, seq)? else {
+                if !i.flag("SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)", [self.hash.sql()])? {
+                    return Err(Error::ContentChanged);
+                }
+                return Err(fail(Code::Corrupt, format!("chunk {seq} of {} is missing", self.hash)));
+            };
+            let key = if self.sealed { Some(i.key()?) } else { None };
+            let data = open_chunk(key, &self.hash, seq, &data)?.into_owned();
+            if data.len() as u64 != size {
+                return Err(fail(Code::Corrupt, format!("chunk {seq} of {} is damaged", self.hash)));
             }
-            return Err(fail(Code::Corrupt, format!("chunk {seq} of {} is missing", self.hash)));
-        };
-        let key = if self.sealed { Some(inner.key()?) } else { None };
-        let data = open_chunk(key, &self.hash, seq, &data)?.into_owned();
-        if data.len() as u64 != size {
-            return Err(fail(Code::Corrupt, format!("chunk {seq} of {} is damaged", self.hash)));
-        }
-        Ok(data)
+            Ok(data)
+        })
     }
 
     /// Checks the hash after a whole read.

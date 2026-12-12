@@ -2,9 +2,6 @@ package io.github.ulbrich.amqhora
 
 import java.sql.DriverManager
 
-/** The schema version this library writes and reads (`PRAGMA user_version`). */
-public const val SCHEMA_VERSION: Long = 1
-
 /** A copy of `schema/amqhora-1.sql`, kept in step by `scripts/schema-sync.sh`. */
 internal val SCHEMA_SQL: String by lazy {
     val stream =

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:amqhora/amqhora.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -12,12 +13,11 @@ import 'format.dart';
 class PreviewView extends ConsumerWidget {
   const PreviewView({super.key});
 
-  /// Text and hex dumps show at most this much.
-  static const limit = 64 * 1024;
-
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final preview = ref.watch(previewProvider);
+    final loaded = ref.watch(previewProvider);
+    if (currentError(loaded) case final error?) return ReadFailed(error: error);
+    final preview = loaded.value;
     if (preview == null) return const SizedBox.shrink();
     final v = preview.version;
     final theme = Theme.of(context);
@@ -27,9 +27,11 @@ class PreviewView extends ConsumerWidget {
     if (preview.error case final error?) {
       body = ListTile(
         leading: Icon(Icons.error_outline, color: theme.colorScheme.error),
-        title: Text(error.code.value),
+        title: Text(error is AmqhoraException ? error.code.value : 'Cannot be read'),
         subtitle: Text(error.message),
       );
+    } else if (preview.tooLarge) {
+      body = Text('This picture is larger than ${formatBinaryBytes(previewImageBytes)} and is not shown.');
     } else if (content!.isEmpty) {
       body = const Text('Empty content.');
     } else {
@@ -44,8 +46,8 @@ class PreviewView extends ConsumerWidget {
             ),
           ),
         ),
-        ContentKind.text => _Scrollable(text: _text(content)),
-        ContentKind.binary => _Scrollable(text: _hexDump(content)),
+        ContentKind.text => _Scrollable(text: _text(content, v.size)),
+        ContentKind.binary => _Scrollable(text: _hexDump(content, v.size)),
       };
     }
 
@@ -69,17 +71,17 @@ class PreviewView extends ConsumerWidget {
     );
   }
 
-  static String _text(Uint8List content) {
-    final text = utf8.decode(content.length > limit ? content.sublist(0, limit) : content, allowMalformed: true);
-    return content.length > limit ? '$text\n… (${formatBytes(content.length - limit)} more)' : text;
+  /// [content] is the first bytes of content of [size] bytes.
+  static String _text(Uint8List content, int size) {
+    final text = utf8.decode(content, allowMalformed: true);
+    return size > content.length ? '$text\n… (${formatBytes(size - content.length)} more)' : text;
   }
 
   /// `00000000  89 50 4e 47 …  .PNG…`, 16 bytes a line.
-  static String _hexDump(Uint8List content) {
+  static String _hexDump(Uint8List content, int size) {
     final out = StringBuffer();
-    final end = min(content.length, limit);
-    for (var offset = 0; offset < end; offset += 16) {
-      final line = content.sublist(offset, min(offset + 16, end));
+    for (var offset = 0; offset < content.length; offset += 16) {
+      final line = content.sublist(offset, min(offset + 16, content.length));
       out
         ..write(offset.toRadixString(16).padLeft(8, '0'))
         ..write('  ')
@@ -87,7 +89,7 @@ class PreviewView extends ConsumerWidget {
         ..write(' ')
         ..writeln(String.fromCharCodes(line.map((b) => b >= 0x20 && b < 0x7f ? b : 0x2e)));
     }
-    if (content.length > limit) out.write('… (${formatBytes(content.length - limit)} more)');
+    if (size > content.length) out.write('… (${formatBytes(size - content.length)} more)');
     return out.toString();
   }
 }

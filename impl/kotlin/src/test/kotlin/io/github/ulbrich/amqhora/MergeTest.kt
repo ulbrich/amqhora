@@ -5,6 +5,7 @@ import java.security.MessageDigest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -84,6 +85,74 @@ class MergeTest {
         }
     }
 
+    // The other copy is read in one snapshot: a change to it from another connection while the merge runs (here,
+    // its chunks deleted between reading its rows and copying its content) cannot make the merge commit a blob without
+    // its chunks.
+    @Test
+    fun mergeReadsTheOtherCopyInOneSnapshot() {
+        val dir = tempDir()
+        val c = Container.create(dir.resolve("base.amqhora"))
+        val f = c.createFile(Id.ROOT, "f")
+        val a = copyOf(c, dir.resolve("a.amqhora"))
+        val bPath = dir.resolve("b.amqhora")
+        val b = copyOf(c, bPath)
+        c.close()
+        val content = "only in b, ".repeat(1000).toByteArray()
+        b.write(f, content, "text/plain")
+        var changed: Boolean? = null
+        a.beforeMergeApply = {
+            changed =
+                try {
+                    rawDb(bPath) { db ->
+                        db.createStatement().use { st ->
+                            st.executeUpdate("PRAGMA busy_timeout = 0")
+                            st.executeUpdate("DELETE FROM blob_chunks")
+                        }
+                    }
+                    true
+                } catch (_: java.sql.SQLException) {
+                    false // the merge's read transaction holds the file
+                }
+        }
+        a.merge(b)
+        a.beforeMergeApply = null
+        assertEquals(false, changed, "the other copy changed while the merge read it")
+        assertContentEquals(content, a.read(f))
+        listOf(a, b).forEach { it.close() }
+    }
+
+    // Content of the other copy whose chunks are missing or do not add up to its size is CORRUPT, and nothing is
+    // written.
+    @Test
+    fun mergeRefusesContentWithMissingChunks() {
+        val dir = tempDir()
+        val c = Container.create(dir.resolve("base.amqhora"), CreateOptions(chunkSize = 1024))
+        val f = c.createFile(Id.ROOT, "f")
+        val a = copyOf(c, dir.resolve("a.amqhora"))
+        c.close()
+        val damages =
+            listOf(
+                "DELETE FROM blob_chunks",
+                "DELETE FROM blob_chunks WHERE seq = 1",
+                "UPDATE blob_chunks SET data = substr(data, 1, 10) WHERE seq = 1",
+                "UPDATE blob_chunks SET seq = seq + 10",
+                "UPDATE blob_chunks SET size = size - 1 WHERE seq = 1",
+            )
+        var applied = false
+        a.beforeMergeApply = { applied = true }
+        for ((i, damage) in damages.withIndex()) {
+            val bPath = dir.resolve("b$i.amqhora")
+            a.locked { s -> s.execute("VACUUM INTO ?", bPath.toAbsolutePath().toString()) }
+            Container.open(bPath).use { it.write(f, ByteArray(3000) { k -> k.toByte() }, "text/plain") }
+            rawSql(bPath, damage)
+            val dump = a.maintenance.dump()
+            Container.open(bPath).use { b -> assertCode(Code.CORRUPT, damage) { a.merge(b) } }
+            assertEquals(dump, a.maintenance.dump(), "the failed merge changed something")
+            assertFalse(applied, "$damage: the damage came out after the checks")
+        }
+        a.close()
+    }
+
     @Test
     fun mergeKeyErrors() {
         val dir = tempDir()
@@ -131,7 +200,7 @@ class MergeTest {
 
         fun props(on: Container): List<String> = on.locked { s ->
             s
-                .prepare(
+                .conn.prepareStatement(
                     "SELECT lower(hex(node_id)), key, quote(value) FROM node_properties ORDER BY 1, 2",
                 ).executeQuery()
                 .use { rs ->
@@ -185,7 +254,7 @@ class MergeTest {
                 "SELECT typeof(signer) || ' ' || hex(signer) FROM signatures ORDER BY id",
                 "SELECT typeof(label) || ' ' || hex(label) || ' ' || hex(kdf_params) FROM encryption_keys ORDER BY id",
             )) {
-                s.prepare(q).executeQuery().use { rs -> while (rs.next()) out.add(rs.getString(1)) }
+                s.conn.prepareStatement(q).executeQuery().use { rs -> while (rs.next()) out.add(rs.getString(1)) }
             }
             out
         }
@@ -813,5 +882,17 @@ class MergeTest {
         val labels = a.versions(f).map { it.label }
         assertEquals((listOf("5") + (1 until versions).map { "5.$it.1" }).sorted(), labels.sorted())
         listOf(a, b, c).forEach { it.close() }
+    }
+
+    @Test
+    fun mergeOnAClosedContainer() {
+        val dir = tempDir()
+        val c = Container.create(dir.resolve("base.amqhora"))
+        val other = copyOf(c, dir.resolve("other.amqhora"))
+        c.close()
+        assertFailsWith<ContainerClosedException>("with itself") { c.merge(c) }
+        assertFailsWith<ContainerClosedException>("into a closed one") { c.merge(other) }
+        assertFailsWith<ContainerClosedException>("from a closed one") { other.merge(c) }
+        other.close()
     }
 }

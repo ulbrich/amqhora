@@ -9,7 +9,8 @@ import 'dart:typed_data';
 import 'package:amqhora/amqhora.dart';
 import 'package:amqhora/src/connection.dart' show connectionLimit;
 import 'package:amqhora/src/encryption.dart' show DataKey, openWith, sealContext, sealWith;
-import 'package:amqhora/src/inflate.dart' show InflateBackend, availableInflateBackends, debugUseInflateBackend;
+import 'package:amqhora/src/inflate.dart' show InflateBackend, availableInflateBackends;
+import 'package:amqhora/src/testing.dart' show unlockDerivedForTesting, useInflateBackendForTesting;
 import 'package:amqhora/src/safe_files.dart';
 import 'package:amqhora/src/zip.dart';
 import 'package:path/path.dart' as p;
@@ -17,6 +18,20 @@ import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
 
 Matcher throwsAmqhora(AmqhoraErrorCode code) => throwsA(isA<AmqhoraException>().having((e) => e.code, 'code', code));
+
+extension on Stream<List<int>> {
+  /// This stream, calling [f] when it is listened to.
+  Stream<List<int>> doOnListen(void Function() f) {
+    late StreamController<List<int>> out;
+    out = StreamController(
+      onListen: () {
+        f();
+        out.addStream(this).whenComplete(out.close);
+      },
+    );
+    return out.stream;
+  }
+}
 
 Uint8List bytes(String s) => Uint8List.fromList(utf8.encode(s));
 
@@ -62,9 +77,12 @@ void main() {
         for (final piece in inflate([compressed], raw: true, size: 1000)) {
           seen += piece.length;
         }
-      }, throwsFormatException);
+      }, throwsA(isA<DamagedArchiveException>()));
       expect(seen, lessThanOrEqualTo(1000));
-      expect(() => inflate([compressed], raw: true, size: (16 << 20) + 1).toList(), throwsFormatException);
+      expect(
+        () => inflate([compressed], raw: true, size: (16 << 20) + 1).toList(),
+        throwsA(isA<DamagedArchiveException>()),
+      );
       expect(inflate([compressed], raw: true, size: 16 << 20).fold(0, (n, p) => n + p.length), 16 << 20);
     });
 
@@ -72,7 +90,7 @@ void main() {
       final c = create('c.amqhora');
       addTearDown(c.close);
       final path = bomb('bomb.zip', 32 << 20, declared: 1000);
-      expect(() => c.importFrom(path, format: AmqhoraArchive.zip), throwsFormatException);
+      expect(() => c.exchange.importFrom(path, format: AmqhoraArchive.zip), throwsA(isA<DamagedArchiveException>()));
       expect(c.children(NodeId.root), isEmpty);
     });
 
@@ -87,7 +105,7 @@ void main() {
       File(path).writeAsBytesSync(data);
       final zip = ZipReader(path);
       addTearDown(zip.close);
-      expect(zip.check, throwsFormatException);
+      expect(zip.check, throwsA(isA<DamagedArchiveException>()));
     });
 
     test('names without the UTF-8 flag are UTF-8 if valid, else Latin-1', () {
@@ -112,7 +130,7 @@ void main() {
       File(at('names.zip')).writeAsBytesSync(raw);
       final c = create('names.amqhora');
       addTearDown(c.close);
-      expect(c.importFrom(at('names.zip'), format: AmqhoraArchive.zip), 2);
+      expect(c.exchange.importFrom(at('names.zip'), format: AmqhoraArchive.zip), 2);
       expect(c.nodeAt('café.txt'), isNotNull);
       expect(c.nodeAt('é'), isNotNull);
     });
@@ -123,11 +141,17 @@ void main() {
       (ZipWriter(at('ok.zip'))..add(ZipEntry('a.txt', 1704067200000, bytes('x')))).close();
       final good = File(at('ok.zip')).readAsBytesSync();
       File(at('front.zip')).writeAsBytesSync([...List.filled(100, 0), ...good]);
-      expect(() => c.importFrom(at('front.zip'), format: AmqhoraArchive.zip), throwsFormatException);
+      expect(
+        () => c.exchange.importFrom(at('front.zip'), format: AmqhoraArchive.zip),
+        throwsA(isA<DamagedArchiveException>()),
+      );
       // a comment that does not reach the end of the file
       final short = Uint8List.fromList(good)..[good.length - 2] = 5;
       File(at('comment.zip')).writeAsBytesSync(short);
-      expect(() => c.importFrom(at('comment.zip'), format: AmqhoraArchive.zip), throwsFormatException);
+      expect(
+        () => c.exchange.importFrom(at('comment.zip'), format: AmqhoraArchive.zip),
+        throwsA(isA<DamagedArchiveException>()),
+      );
       expect(c.children(NodeId.root), isEmpty);
     });
 
@@ -136,10 +160,10 @@ void main() {
       addTearDown(c.close);
       final content = Uint8List.fromList(List.generate(300000, (i) => (i * 31) % 251));
       (ZipWriter(at('big.zip'))..add(ZipEntry('d/big.bin', 1704067200000, content))).close();
-      expect(c.importFrom(at('big.zip'), format: AmqhoraArchive.zip), 1);
+      expect(c.exchange.importFrom(at('big.zip'), format: AmqhoraArchive.zip), 1);
       expect(c.read(c.nodeAt('d/big.bin')!.id), content);
       _writeFolder(at('src'), {'x/y.txt': 'from a folder'});
-      expect(c.importFrom(at('src'), format: AmqhoraArchive.folder), 1);
+      expect(c.exchange.importFrom(at('src'), format: AmqhoraArchive.folder), 1);
       expect(utf8.decode(c.read(c.nodeAt('x/y.txt')!.id)!), 'from a folder');
     });
 
@@ -161,7 +185,10 @@ void main() {
           ZLibCodec().encode(Uint8List(32 << 20)),
         ])
         ..close();
-      expect(() => c.importFrom(at('bomb.sqlar'), format: AmqhoraArchive.sqlar), throwsFormatException);
+      expect(
+        () => c.exchange.importFrom(at('bomb.sqlar'), format: AmqhoraArchive.sqlar),
+        throwsA(isA<DamagedArchiveException>()),
+      );
       expect(c.children(NodeId.root), isEmpty);
     });
 
@@ -171,7 +198,10 @@ void main() {
       final view = sqlite3.open(at('view.sqlar'))
         ..execute("CREATE VIEW sqlar AS SELECT 'a' AS name, 33188 AS mode, 0 AS mtime, 1 AS sz, x'41' AS data");
       view.close();
-      expect(() => c.importFrom(at('view.sqlar'), format: AmqhoraArchive.sqlar), throwsFormatException);
+      expect(
+        () => c.exchange.importFrom(at('view.sqlar'), format: AmqhoraArchive.sqlar),
+        throwsA(isA<DamagedArchiveException>()),
+      );
       for (final (i, row) in [
         ['a', 'not a mode', 0, 1, Uint8List(1)],
         [Uint8List(1), 0x81a4, 0, 1, Uint8List(1)],
@@ -185,7 +215,11 @@ void main() {
         sqlar(name)
           ..execute('INSERT INTO sqlar VALUES (?, ?, ?, ?, ?)', row)
           ..close();
-        expect(() => c.importFrom(at(name), format: AmqhoraArchive.sqlar), throwsFormatException, reason: '$row');
+        expect(
+          () => c.exchange.importFrom(at(name), format: AmqhoraArchive.sqlar),
+          throwsA(isA<DamagedArchiveException>()),
+          reason: '$row',
+        );
       }
       expect(c.children(NodeId.root), isEmpty);
     });
@@ -219,7 +253,7 @@ void main() {
           // no such columns
         }
         db.close();
-        expect(c.importFrom(at('nocase$k.sqlar'), format: AmqhoraArchive.sqlar), 3, reason: table);
+        expect(c.exchange.importFrom(at('nocase$k.sqlar'), format: AmqhoraArchive.sqlar), 3, reason: table);
         for (final (name, data) in [('a.txt', 'lower'), ('A.TXT', 'UPPER'), ('A.txt', 'mixed')]) {
           expect(utf8.decode(c.read(c.nodeAt(name)!.id)!), data, reason: '$table: $name');
         }
@@ -233,7 +267,10 @@ void main() {
         )
         ..execute("INSERT INTO sqlar VALUES ('a', 33188, 0, 1, x'41', 1), ('a', 33188, 0, 1, x'42', 2)")
         ..close();
-      expect(() => c.importFrom(at('twice.sqlar'), format: AmqhoraArchive.sqlar), throwsFormatException);
+      expect(
+        () => c.exchange.importFrom(at('twice.sqlar'), format: AmqhoraArchive.sqlar),
+        throwsA(isA<DamagedArchiveException>()),
+      );
       expect(c.children(NodeId.root), isEmpty);
     });
   });
@@ -255,7 +292,11 @@ void main() {
       ('dirs.zip', AmqhoraArchive.zip),
       ('deep.sqlar', AmqhoraArchive.sqlar),
     ]) {
-      expect(() => c.importFrom(at(name), format: format), throwsAmqhora(AmqhoraErrorCode.nestedTooDeep), reason: name);
+      expect(
+        () => c.exchange.importFrom(at(name), format: format),
+        throwsAmqhora(AmqhoraErrorCode.nestedTooDeep),
+        reason: name,
+      );
       expect(c.children(NodeId.root), isEmpty, reason: name);
     }
   });
@@ -298,6 +339,24 @@ void main() {
       expect(() => c.encryption.unlock('pw'), throwsAmqhora(AmqhoraErrorCode.corrupt));
     });
 
+    test('keys that change at every derivation: the third unlock runs under the lock and succeeds', () {
+      final b = create('u.amqhora')..encryption.addPassword('pw');
+      addTearDown(b.close);
+      final c = AmqhoraContainer.open(sqlite3.open(at('u.amqhora')), ownsDatabase: true);
+      addTearDown(c.close);
+      var derived = 0;
+      unlockDerivedForTesting = () {
+        derived++;
+        b.encryption.rekeyWithPassword('pw'); // another connection replaces the key every time
+      };
+      addTearDown(() => unlockDerivedForTesting = null);
+      c.encryption.unlock('pw');
+      expect(derived, 2, reason: 'two tries without the lock, then one with it');
+      final f = b.createFile('f');
+      b.write(f, bytes('secret'), mediaType: 'text/plain', sealed: true);
+      expect(c.read(f), bytes('secret'), reason: 'the key installed is the current one');
+    });
+
     test('replacing or creating the data key inside a caller transaction is refused', () {
       create('k.amqhora').close();
       final (kdb, k) = openWithDb('k.amqhora');
@@ -327,7 +386,10 @@ void main() {
       final y = openContainer(at('b.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1)..encryption.unlock('pw');
       addTearDown(y.close);
       db.execute('BEGIN');
-      expect(() => x.merge(y), throwsStateError);
+      expect(
+        () => x.merge(y),
+        throwsA(isA<StateError>().having((e) => e.message, 'message', contains('inside a transaction'))),
+      );
       db.execute('ROLLBACK');
       expect(x.encryption.isUnlocked, isFalse);
       x.merge(y);
@@ -349,7 +411,7 @@ void main() {
       random.draws.clear();
       c.encryption.addKey(Uint8List(32));
       expect(random.draws, [(24, true)]);
-      expect(c.encryption.keys(), hasLength(3));
+      expect(c.encryption.keys, hasLength(3));
       c.encryption.lock();
       c.encryption.unlock('second');
       c.encryption.unlock('pw');
@@ -367,7 +429,7 @@ void main() {
       random.draws.clear();
       expect(() => c.encryption.addPassword('more'), throwsAmqhora(AmqhoraErrorCode.locked));
       expect(random.draws, isEmpty);
-      expect(c.encryption.keys(), hasLength(1));
+      expect(c.encryption.keys, hasLength(1));
     });
 
     test('rekey derives before taking the write lock: data key, key ID, salt, nonce, then sealing again', () {
@@ -402,7 +464,7 @@ void main() {
       expect(() => c.encryption.rekeyWithPassword('new'), throwsAmqhora(AmqhoraErrorCode.locked));
       expect(random.draws, isEmpty);
       c.encryption.unlock('pw');
-      expect(c.encryption.keys(), hasLength(1));
+      expect(c.encryption.keys, hasLength(1));
     });
   });
 
@@ -455,7 +517,7 @@ void main() {
         final labels = [for (final v in versions) c.version(v)!.label];
         switch (random.nextInt(10)) {
           case 0 || 1 when versions.isNotEmpty:
-            c.setHead(f, to: versions[random.nextInt(versions.length)]);
+            c.setHead(f, versions[random.nextInt(versions.length)]);
           case 2 || 3 when labels.isNotEmpty:
             final l = labels[random.nextInt(labels.length)];
             bury(switch (random.nextInt(4)) {
@@ -541,6 +603,53 @@ void main() {
       expect(() => db.select('SELECT length(zeroblob(?))', [(256 << 20) + 1]), throwsA(isA<SqliteException>()));
       expect(() => db.select("SELECT '${'x' * (1 << 20)}'"), throwsA(isA<SqliteException>()));
     });
+
+    test('the info says whether the lengths are bounded; requireLimits refuses a file without', () {
+      create('l.amqhora').close();
+      final (db, c) = openWithDb('l.amqhora');
+      final bounded = connectionLimit(db, 'length') != null;
+      expect(c.info.limitsEnforced, bounded);
+      c.close();
+      if (bounded) {
+        openContainer(at('l.amqhora'), requireLimits: true).close();
+      } else {
+        expect(() => openContainer(at('l.amqhora'), requireLimits: true), throwsUnsupportedError);
+      }
+      // a database of another kind has no limits to set
+      final memory = sqlite3.openInMemory();
+      addTearDown(memory.close);
+      expect(AmqhoraContainer.create(memory).info.limitsEnforced, bounded);
+    });
+  });
+
+  group('read-only', () {
+    test('a container opened read-only reads and refuses every change', () {
+      final c = create('r.amqhora');
+      final f = c.createFileWithContent('a', bytes('text'), mediaType: 'text/plain');
+      c.close();
+      final before = File(at('r.amqhora')).readAsBytesSync();
+      final r = openContainer(at('r.amqhora'), readOnly: true);
+      addTearDown(r.close);
+      expect(r.read(f), bytes('text'));
+      expect(r.children(NodeId.root).single.name, 'a');
+      expect(() => r.rename(f, 'b'), throwsA(isA<SqliteException>()));
+      expect(() => r.createFolder('x'), throwsA(isA<SqliteException>()));
+      expect(r.read(f), bytes('text'));
+      expect(File(at('r.amqhora')).readAsBytesSync(), before);
+    });
+
+    test('streamed writes fail before they read the stream', () async {
+      final c = create('r.amqhora');
+      final f = c.createFile('a');
+      c.close();
+      final r = openContainer(at('r.amqhora'), readOnly: true);
+      addTearDown(r.close);
+      var listened = 0;
+      Stream<List<int>> content() => Stream.value(bytes('text')).doOnListen(() => listened++);
+      await expectLater(r.writeStream(f, content(), mediaType: 'text/plain'), throwsA(isA<SqliteException>()));
+      await expectLater(r.createFileFrom('b', content(), mediaType: 'text/plain'), throwsA(isA<SqliteException>()));
+      expect(listened, 0);
+    });
   });
 
   group('streams', () {
@@ -600,6 +709,23 @@ void main() {
       expect(r2.count, r1.count);
     });
 
+    test('a staged chunk changed on the way fails as a StateError, not as a broken file', () async {
+      create('s.amqhora')
+        ..encryption.addPassword('pw')
+        ..close();
+      final (db, c) = openWithDb('s.amqhora');
+      addTearDown(c.close);
+      c.encryption.unlock('pw');
+      final f = c.createFile('f');
+      final result = await streamWith(c, f, () {
+        final table = db.select("SELECT name FROM sqlite_temp_master WHERE type = 'table'").single['name'];
+        db.execute('UPDATE temp."$table" SET data = zeroblob(length(data))');
+      });
+      expect(result, isA<StateError>());
+      expect(c.versions(f), isEmpty);
+      expect(db.select("SELECT name FROM sqlite_temp_master WHERE type = 'table'"), isEmpty);
+    });
+
     test('content that goes while it is read is reported as changed, not damaged', () async {
       final c = create('c.amqhora')..encryption.addPassword('pw');
       addTearDown(c.close);
@@ -614,7 +740,7 @@ void main() {
       } catch (e) {
         error = e;
       }
-      expect(error, isA<StateError>());
+      expect(error, isA<ContentChangedException>());
       expect(utf8.decode(await all(c.openRead(f))), '0123456789abcdef');
     });
   });
@@ -670,13 +796,13 @@ void main() {
       }
     });
 
-    test('pieces that do not add up to the size are a FormatException', () {
+    test('pieces that do not add up to the size are a StateError', () {
       final z = ZipWriter(at('bad.zip'));
       addTearDown(z.abort);
       final data = text(1000);
-      expect(() => z.add(ZipEntry.pieces('short', 0, 1001, () => [data])), throwsFormatException);
-      expect(() => z.add(ZipEntry.pieces('long', 0, 999, () => [data])), throwsFormatException);
-      expect(() => z.add(ZipEntry.pieces('random', 0, 99, () => [rnd(100)])), throwsFormatException);
+      expect(() => z.add(ZipEntry.pieces('short', 0, 1001, () => [data])), throwsStateError);
+      expect(() => z.add(ZipEntry.pieces('long', 0, 999, () => [data])), throwsStateError);
+      expect(() => z.add(ZipEntry.pieces('random', 0, 99, () => [rnd(100)])), throwsStateError);
     });
 
     test('a damaged chunk found while streaming leaves no file behind', () {
@@ -686,7 +812,10 @@ void main() {
       final f = c.createFile('f');
       c.write(f, text(100), mediaType: 'text/plain'); // 25 chunks of 4 bytes
       db.execute("UPDATE blob_chunks SET data = x'00000000' WHERE seq = 20");
-      expect(() => c.exportTo(at('z.zip'), format: AmqhoraArchive.zip), throwsAmqhora(AmqhoraErrorCode.corrupt));
+      expect(
+        () => c.exchange.exportTo(at('z.zip'), format: AmqhoraArchive.zip),
+        throwsAmqhora(AmqhoraErrorCode.corrupt),
+      );
       expect(File(at('z.zip')).existsSync(), isFalse);
     });
   });
@@ -721,17 +850,17 @@ void main() {
       File(at('other')).writeAsBytesSync([2, 2]);
       File(path).deleteSync();
       Link(path).createSync(at('other'));
-      expect(() => readListedFile(path, listed.key, 4).toList(), throwsFormatException);
-      expect(() => listFile(path), throwsFormatException);
+      expect(() => readListedFile(path, listed.key, 4).toList(), throwsA(isA<DamagedArchiveException>()));
+      expect(() => listFile(path), throwsA(isA<DamagedArchiveException>()));
       // another regular file renamed over it
       Link(path).deleteSync();
       File(at('other')).renameSync(path);
-      expect(() => readListedFile(path, listed.key, 4).toList(), throwsFormatException);
+      expect(() => readListedFile(path, listed.key, 4).toList(), throwsA(isA<DamagedArchiveException>()));
       File(path).deleteSync(); // gone: the platform's error, as before
       expect(() => readListedFile(path, listed.key, 4).toList(), throwsA(isA<FileSystemException>()));
       // a FIFO is refused without waiting for a writer
       expect(Process.runSync('mkfifo', [at('fifo')]).exitCode, 0);
-      expect(() => listFile(at('fifo')), throwsFormatException);
+      expect(() => listFile(at('fifo')), throwsA(isA<DamagedArchiveException>()));
     }, testOn: '!windows');
 
     test('every folder on the way to a listed file must be the one listed', () {
@@ -748,23 +877,23 @@ void main() {
       // the root may be named by a link; a folder inside may not
       Link(at('rootlink')).createSync(root.path);
       expect(listFolder(at('rootlink'), root: true), folders.first.key);
-      expect(() => listFolder(at('rootlink')), throwsFormatException);
+      expect(() => listFolder(at('rootlink')), throwsA(isA<DamagedArchiveException>()));
       // the middle folder swapped for a link to itself, moved: the file at the
       // end is the same file
       Directory(p.join(root.path, 'a')).renameSync(at('moved'));
       Link(p.join(root.path, 'a')).createSync(at('moved'));
       expect(listFile(path)!.key, key);
-      expect(() => readListedFile(path, key, 4, folders: folders).toList(), throwsFormatException);
+      expect(() => readListedFile(path, key, 4, folders: folders).toList(), throwsA(isA<DamagedArchiveException>()));
       // another folder put there, with the file moved into it
       Link(p.join(root.path, 'a')).deleteSync();
       Directory(p.join(root.path, 'a')).createSync();
       Directory(p.join(at('moved'), 'b')).renameSync(p.join(root.path, 'a', 'b'));
       expect(listFile(path)!.key, key);
-      expect(() => readListedFile(path, key, 4, folders: folders).toList(), throwsFormatException);
+      expect(() => readListedFile(path, key, 4, folders: folders).toList(), throwsA(isA<DamagedArchiveException>()));
       // a file where a folder was listed
       Directory(p.join(root.path, 'a')).renameSync(at('moved2'));
       File(p.join(root.path, 'a')).writeAsStringSync('x');
-      expect(() => readListedFile(path, key, 4, folders: folders).toList(), throwsFormatException);
+      expect(() => readListedFile(path, key, 4, folders: folders).toList(), throwsA(isA<DamagedArchiveException>()));
       // the listed folders back in place
       File(p.join(root.path, 'a')).deleteSync();
       Directory(at('moved')).renameSync(p.join(root.path, 'a'));
@@ -778,7 +907,7 @@ void main() {
       Link(p.join(src.path, 'link')).createSync(p.join(src.path, 'a.txt'));
       final c = create('i.amqhora', chunkSize: 1 << 20);
       addTearDown(c.close);
-      c.importFrom(src.path, format: AmqhoraArchive.folder);
+      c.exchange.importFrom(src.path, format: AmqhoraArchive.folder);
       expect(c.children(NodeId.root).map((n) => n.name), ['a.txt']);
       expect(c.read(c.nodeAt('a.txt')!.id)!.length, 5000000);
       // in a subfolder, and from a root named by a link
@@ -787,7 +916,7 @@ void main() {
       Link(at('srclink')).createSync(src.path);
       final d = create('j.amqhora');
       addTearDown(d.close);
-      d.importFrom(at('srclink'), format: AmqhoraArchive.folder);
+      d.exchange.importFrom(at('srclink'), format: AmqhoraArchive.folder);
       expect(d.read(d.nodeAt('sub/b.txt')!.id), utf8.encode('b'));
     }, testOn: '!windows');
   });
@@ -797,7 +926,7 @@ void main() {
       final c = create('perm.amqhora');
       addTearDown(c.close);
       c.createFolder('x');
-      c.exportTo(at('perm'), format: AmqhoraArchive.folder);
+      c.exchange.exportTo(at('perm'), format: AmqhoraArchive.folder);
       final probe = Directory(at('probe'))..createSync();
       expect(FileStat.statSync(at('perm')).mode & 0x1ff, FileStat.statSync(probe.path).mode & 0x1ff);
     }, testOn: '!windows');
@@ -821,13 +950,13 @@ void main() {
         try {
           c.write(c.createFile(name), bytes('x'), mediaType: 'text/plain');
           expect(
-            () => c.exportTo(at('out'), format: AmqhoraArchive.folder),
-            throwsA(isA<FileSystemException>()),
+            () => c.exchange.exportTo(at('out'), format: AmqhoraArchive.folder),
+            throwsA(isA<UnportableNameException>()),
             reason: name,
           );
           expect(FileSystemEntity.typeSync(at('out')), FileSystemEntityType.notFound, reason: name);
           // an archive keeps any name
-          c.exportTo(at('out.zip'), format: AmqhoraArchive.zip);
+          c.exchange.exportTo(at('out.zip'), format: AmqhoraArchive.zip);
           File(at('out.zip')).deleteSync();
         } finally {
           c.close();
@@ -839,9 +968,12 @@ void main() {
       final c = create('c.amqhora');
       addTearDown(c.close);
       final d = c.createFolder('Docs');
-      c.write(c.createFile('Read.me', parent: d), bytes('1'), mediaType: 'text/plain');
-      c.write(c.createFile('read.ME', parent: d), bytes('2'), mediaType: 'text/plain');
-      expect(() => c.exportTo(at('out'), format: AmqhoraArchive.folder), throwsA(isA<FileSystemException>()));
+      c.write(c.createFile('Read.me', into: d), bytes('1'), mediaType: 'text/plain');
+      c.write(c.createFile('read.ME', into: d), bytes('2'), mediaType: 'text/plain');
+      expect(
+        () => c.exchange.exportTo(at('out'), format: AmqhoraArchive.folder),
+        throwsA(isA<UnportableNameException>()),
+      );
       expect(FileSystemEntity.typeSync(at('out')), FileSystemEntityType.notFound);
     });
 
@@ -851,7 +983,7 @@ void main() {
       c.write(c.createFile('a'), bytes('a'), mediaType: 'text/plain');
       _writeFolder(at('out'), {'keep.txt': 'mine'});
       for (final format in AmqhoraArchive.values) {
-        expect(() => c.exportTo(at('out'), format: format), throwsA(isA<FileSystemException>()));
+        expect(() => c.exchange.exportTo(at('out'), format: format), throwsA(isA<FileSystemException>()));
         expect(File(p.join(at('out'), 'keep.txt')).readAsStringSync(), 'mine');
       }
       File(at('taken.zip')).writeAsStringSync('mine');
@@ -864,10 +996,10 @@ void main() {
       final c = create('c.amqhora');
       addTearDown(c.close);
       final d = c.createFolder('d');
-      c.write(c.createFile('a', parent: d), bytes('a'), mediaType: 'text/plain');
+      c.write(c.createFile('a', into: d), bytes('a'), mediaType: 'text/plain');
       c.trash.delete(d);
       expect(
-        () => c.exportTo(at('out'), format: AmqhoraArchive.folder, from: d),
+        () => c.exchange.exportTo(at('out'), format: AmqhoraArchive.folder, from: d),
         throwsAmqhora(AmqhoraErrorCode.inTrash),
       );
       expect(FileSystemEntity.typeSync(at('out')), FileSystemEntityType.notFound);
@@ -1008,15 +1140,15 @@ void main() {
       bdb.execute("UPDATE signatures SET payload = x'ff'");
       // a never had the signature: nothing to report there; b loses it
       expect(a.merge(b), isEmpty);
-      expect(a.signatures.all(), isEmpty);
+      expect(a.signatures.all, isEmpty);
       expect(b.merge(a), [AmqhoraConflict(AmqhoraConflictKind.unsigned, sid)]);
-      expect(b.signatures.all(), isEmpty);
+      expect(b.signatures.all, isEmpty);
     });
 
     test('version strings with numbers of any size', () {
       final c = create('base.amqhora');
       final f = c.createFile('f');
-      c.setKeepCopies(f, copies: null);
+      c.setKeepCopies(f, null);
       c.write(f, bytes('1'), mediaType: 'text/plain');
       c.close();
       final db = sqlite3.open(at('base.amqhora'));
@@ -1115,7 +1247,7 @@ void main() {
       c.setWritable(file, writable: false);
       final c2 = c.createFile('other');
       for (final op in <void Function()>[
-        () => c.createFile('x', parent: file),
+        () => c.createFile('x', into: file),
         () => c.read(secret),
         () => c.write(file, bytes('x'), mediaType: 'text/plain'),
         () => c.copy(c2, into: file),
@@ -1177,7 +1309,7 @@ void main() {
       expect(c.version(v)!.createdBy, '${bom}me');
       final sid = c.signatures.signVersion(f, v, AmqhoraSigningKey(Uint8List(32)), signer: '${bom}signer');
       expect(c.signatures.verify(sid), SignatureStatus.valid);
-      expect(c.signatures.all().single.signer, '${bom}signer');
+      expect(c.signatures.all.single.signer, '${bom}signer');
       final s = c.createFile('s');
       final w = c.write(s, bytes('y'), mediaType: 'text/plain', comment: '${bom}sealed', sealed: true);
       expect(c.version(w)!.comment, '${bom}sealed');
@@ -1189,7 +1321,7 @@ void main() {
       c.properties.set('k', 'w');
       expect(c.properties.all, {'k': 'w', '${bom}k': '${bom}v'});
       expect(c.properties.get('${bom}k'), '${bom}v');
-      expect(c.encryption.keys().single.label, '${bom}label');
+      expect(c.encryption.keys.single.label, '${bom}label');
     });
 
     test('replacing the data key keeps a sealed name with it', () {
@@ -1246,8 +1378,8 @@ void main() {
         expect(a.node(s)!.name, '${bom}secret');
         expect(a.version(v)!.comment, '${bom}note');
         expect(a.properties.all, {'${bom}k': '${bom}v'});
-        expect(a.encryption.keys().single.label, '${bom}label');
-        expect(a.signatures.all().single.signer, '${bom}signer');
+        expect(a.encryption.keys.single.label, '${bom}label');
+        expect(a.signatures.all.single.signer, '${bom}signer');
         expect(hexOf(adb, 'SELECT hex(role) FROM nodes WHERE id = ?', [f.bytes]), startsWith('EFBBBF'));
         expect(hexOf(adb, 'SELECT hex(key) || hex(value) FROM node_properties', []), 'EFBBBF6BEFBBBF76');
         final after = changes();
@@ -1268,13 +1400,13 @@ void main() {
       final c = create('c.amqhora');
       addTearDown(c.close);
       final into = c.createFolder('sqlar');
-      expect(c.importFrom(at('in.sqlar'), format: AmqhoraArchive.sqlar, into: into), 2);
+      expect(c.exchange.importFrom(at('in.sqlar'), format: AmqhoraArchive.sqlar, into: into), 2);
       expect({for (final n in c.children(into)) n.name}, {'${bom}a.txt', 'a.txt'});
-      c.exportTo(at('out.zip'), format: AmqhoraArchive.zip, from: into);
+      c.exchange.exportTo(at('out.zip'), format: AmqhoraArchive.zip, from: into);
       final zipped = c.createFolder('zip');
-      expect(c.importFrom(at('out.zip'), format: AmqhoraArchive.zip, into: zipped), 2);
+      expect(c.exchange.importFrom(at('out.zip'), format: AmqhoraArchive.zip, into: zipped), 2);
       expect({for (final n in c.children(zipped)) n.name}, {'${bom}a.txt', 'a.txt'});
-      c.exportTo(at('out.sqlar'), format: AmqhoraArchive.sqlar, from: into);
+      c.exchange.exportTo(at('out.sqlar'), format: AmqhoraArchive.sqlar, from: into);
       final out = sqlite3.open(at('out.sqlar'));
       addTearDown(out.close);
       expect(
@@ -1462,7 +1594,7 @@ void main() {
         final (_, x) = openWithDb('x.amqhora');
         final (_, y) = openWithDb('y.amqhora');
         expect(x.merge(y), isEmpty);
-        results.add(x.signatures.all().single.signer!);
+        results.add(x.signatures.all.single.signer!);
         x.close();
         y.close();
         File(at('x.amqhora')).deleteSync();
@@ -1700,10 +1832,14 @@ void main() {
         ]) {
           final zip = ZipReader(zipOf(name, data));
           addTearDown(zip.close);
-          expect(() => zip.read(zip.entries.single).toList(), throwsFormatException, reason: name);
+          expect(() => zip.read(zip.entries.single).toList(), throwsA(isA<DamagedArchiveException>()), reason: name);
           final c = create('$name.amqhora');
           addTearDown(c.close);
-          expect(() => c.importFrom(at(name), format: AmqhoraArchive.zip), throwsFormatException, reason: name);
+          expect(
+            () => c.exchange.importFrom(at(name), format: AmqhoraArchive.zip),
+            throwsA(isA<DamagedArchiveException>()),
+            reason: name,
+          );
           expect(c.children(NodeId.root), isEmpty);
         }
         final zip = ZipReader(zipOf('ok.zip', deflated));
@@ -1716,7 +1852,7 @@ void main() {
         expect(inflate([z], raw: false, size: content.length).expand((p) => p).length, content.length);
         expect(
           () => inflate([z.sublist(0, z.length - 1)], raw: false, size: content.length).toList(),
-          throwsFormatException,
+          throwsA(isA<DamagedArchiveException>()),
         );
         expect(
           () => inflate(
@@ -1727,7 +1863,7 @@ void main() {
             raw: false,
             size: content.length,
           ).toList(),
-          throwsFormatException,
+          throwsA(isA<DamagedArchiveException>()),
         );
         // in pieces of any size, also empty ones
         final pieces = [
@@ -1754,7 +1890,7 @@ void main() {
             raw: true,
             size: 0,
           ).toList(),
-          throwsFormatException,
+          throwsA(isA<DamagedArchiveException>()),
         );
         expect(
           () => inflate(
@@ -1764,15 +1900,15 @@ void main() {
             raw: true,
             size: 10,
           ).toList(),
-          throwsFormatException,
+          throwsA(isA<DamagedArchiveException>()),
         );
       });
     }
 
     for (final backend in InflateBackend.values) {
       group('inflating with ${backend.name}', () {
-        setUp(() => debugUseInflateBackend(backend));
-        tearDown(() => debugUseInflateBackend(null));
+        setUp(() => useInflateBackendForTesting(backend));
+        tearDown(() => useInflateBackendForTesting(null));
         tests();
       }, skip: availableInflateBackends.contains(backend) ? false : '${backend.name} is not available here');
     }
@@ -1810,7 +1946,7 @@ void main() {
       final path = zipWith('z.zip', ['a'], (d, v) => zip64Tag(d, v, 0x02014b50));
       expect(
         () => ZipReader(path),
-        throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('ZIP64'))),
+        throwsA(isA<DamagedArchiveException>().having((e) => e.message, 'message', contains('ZIP64'))),
       );
     });
 
@@ -1819,8 +1955,8 @@ void main() {
       final c = create('c.amqhora');
       addTearDown(c.close);
       expect(
-        () => c.importFrom(path, format: AmqhoraArchive.zip),
-        throwsA(isA<FormatException>().having((e) => e.message, 'message', contains('ZIP64'))),
+        () => c.exchange.importFrom(path, format: AmqhoraArchive.zip),
+        throwsA(isA<DamagedArchiveException>().having((e) => e.message, 'message', contains('ZIP64'))),
       );
       expect(c.children(NodeId.root), isEmpty);
     });
@@ -1833,7 +1969,7 @@ void main() {
           view.setUint16(end + 8, count, Endian.little);
           view.setUint16(end + 10, count, Endian.little);
         });
-        expect(() => ZipReader(path), throwsFormatException, reason: '$count');
+        expect(() => ZipReader(path), throwsA(isA<DamagedArchiveException>()), reason: '$count');
       }
     });
   });
@@ -1844,7 +1980,7 @@ void main() {
       addTearDown(c.close);
       final folder = _writeFolder(at('in'), {'a.txt': 'a', 'd/b.txt': 'b'});
       final seen = <String, int>{};
-      c.importFrom(
+      c.exchange.importFrom(
         folder,
         format: AmqhoraArchive.folder,
         mediaTypeOf: (path) {
@@ -1864,7 +2000,7 @@ void main() {
       );
       addTearDown(c.close);
       c.write(c.createFile('f'), bytes('x'), mediaType: 'text/plain');
-      c.exportTo(at('out.sqlar'), format: AmqhoraArchive.sqlar);
+      c.exchange.exportTo(at('out.sqlar'), format: AmqhoraArchive.sqlar);
       final out = sqlite3.open(at('out.sqlar'));
       addTearDown(out.close);
       expect(out.select('SELECT mtime FROM sqlar').single['mtime'], -2);

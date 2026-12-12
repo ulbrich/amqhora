@@ -14,7 +14,7 @@ enum AmqhoraArchive {
 
 /// Exchanging content with the file system and other archive formats, and
 /// clean copies to share.
-extension AmqhoraExchange on AmqhoraContainer {
+extension _Exchange on AmqhoraContainer {
   void _exportCleanCopy(String path, {bool history = false}) {
     if (!_db.autocommit) throw StateError('Export a clean copy outside a transaction');
     try {
@@ -94,24 +94,8 @@ extension AmqhoraExchange on AmqhoraContainer {
     }
   }
 
-  /// Writes the current content of everything in [from] (the root by
-  /// default) to [path]: a folder with files and subfolders, a ZIP file or an
-  /// SQLite Archive. A file without content becomes an empty file; times are
-  /// those of the current versions. Sealed names and content need the key
-  /// (`LOCKED`). Returns the number of files written.
-  ///
-  /// [from] and what is exported must not be in the trash: `IN_TRASH` if
-  /// [from] is, and what is inside a folder in the trash is left out.
-  ///
-  /// Throws a [FileSystemException] if [path] exists. For a folder it also
-  /// throws one, before anything is written, if a name is not a portable file
-  /// name (one of `\ : * ? " < > |`, a dot or space at the end, a name
-  /// Windows reserves such as `CON` or `nul.txt`) or two names in one folder
-  /// differ only in case. The folder is filled under a temporary name next to
-  /// [path] and renamed at the end; ZIP and SQLite Archive files are created
-  /// only if [path] does not exist. On failure nothing is left at [path], and
-  /// nothing that was there before is touched.
-  int exportTo(String path, {required AmqhoraArchive format, NodeId? from}) => _transaction(write: false, () {
+  /// [AmqhoraExchange.exportTo].
+  int _exportTo(String path, {required AmqhoraArchive format, NodeId? from}) => _transaction(write: false, () {
     final folder = _existing(from ?? NodeId.root);
     if (folder.isFile) _fail(AmqhoraErrorCode.notAFolder, 'Node ${folder.id} is a file');
     if (_isInTrash(folder.id)) _fail(AmqhoraErrorCode.inTrash, 'Node ${folder.id} is in the trash');
@@ -130,29 +114,8 @@ extension AmqhoraExchange on AmqhoraContainer {
     return items.where((i) => i.content != null).length;
   });
 
-  /// Imports a folder of the file system, a ZIP file or an SQLite Archive
-  /// into the folder [into] (the root by default), in one transaction: all
-  /// of it or nothing. Folders that exist already are reused; a file whose
-  /// name is taken fails with `NAME_TAKEN`, a name that breaks the rules
-  /// (2.2) with `INVALID_NAME`. Every file gets one version with its content
-  /// and the media type [mediaTypeOf] gives for its path, by default
-  /// `application/octet-stream`. [mediaTypeOf] runs for every file before
-  /// the import starts, so it sees the container as it was before and may
-  /// use it. With [sealed], names and content are sealed. Symbolic links are
-  /// skipped. Returns the number of files.
-  ///
-  /// First the archive is opened and its directory read, then [into] is
-  /// checked, then the structure of the whole archive, then each entry in
-  /// archive order (a folder's entries by the bytes of their names): its
-  /// names, depth and content. A name that is not UTF-8 is `INVALID_NAME` at
-  /// its entry; [mediaTypeOf] sees such a name with a lone surrogate.
-  ///
-  /// Archives are untrusted: content is read, inflated and stored one piece
-  /// at a time, so a large entry never has to fit in memory. A damaged
-  /// archive, an entry that inflates to more or less than it declares, and an
-  /// SQLite Archive whose `sqlar` is not a table or holds values of the wrong
-  /// type throw a [FormatException].
-  int importFrom(
+  /// [AmqhoraExchange.importFrom].
+  int _importFrom(
     String path, {
     required AmqhoraArchive format,
     NodeId? into,
@@ -194,7 +157,7 @@ extension AmqhoraExchange on AmqhoraContainer {
                       [parent.bytes, name, _nameMac(name)],
                     );
               return existing.isEmpty
-                  ? createFolder(name, parent: parent, sealedName: sealed)
+                  ? createFolder(name, into: parent, sealedName: sealed)
                   : _id(existing.first['id']);
             }();
           }
@@ -209,7 +172,7 @@ extension AmqhoraExchange on AmqhoraContainer {
             folderAt(parts);
             continue;
           }
-          final file = createFile(parts.last, parent: folderAt(parts.sublist(0, parts.length - 1)), sealedName: sealed);
+          final file = createFile(parts.last, into: folderAt(parts.sublist(0, parts.length - 1)), sealedName: sealed);
           _writePieces(file, item.size, pieces, mediaType: mediaTypes[i]!, sealed: sealed);
           files++;
         }
@@ -221,9 +184,9 @@ extension AmqhoraExchange on AmqhoraContainer {
   }
 
   /// [write] for content of [size] bytes that comes in [pieces] of any size,
-  /// read twice if it is larger than a chunk: once for the hash, once to
-  /// store it chunk by chunk. A FormatException if the content is not [size]
-  /// bytes long.
+  /// read twice if it is larger than a chunk: once for the hash, once to store
+  /// it chunk by chunk. A [DamagedArchiveException] if the content is not
+  /// [size] bytes long.
   VersionId _writePieces(
     NodeId file,
     int size,
@@ -231,7 +194,7 @@ extension AmqhoraExchange on AmqhoraContainer {
     required String mediaType,
     required bool sealed,
   }) {
-    Never changed() => throw const FormatException('Content changed or is not as long as declared');
+    Never changed() => throw const DamagedArchiveException('Content changed or is not as long as declared');
     if (size <= info.chunkSize) {
       final all = BytesBuilder(copy: false);
       for (final piece in pieces()) {
@@ -382,11 +345,11 @@ void _exportFolder(String path, List<_ExportItem> items) {
   for (final item in items) {
     final name = item.path.substring(item.path.lastIndexOf('/') + 1);
     if (_unportable.hasMatch(name) || name.endsWith('.') || name.endsWith(' ') || _reservedName.hasMatch(name)) {
-      throw FileSystemException('The name of node ${item.id} is not a portable file name', path);
+      throw UnportableNameException('The name of node ${item.id} is not a portable file name', path);
     }
     // the parent's path is checked already, so a clash is between siblings
     if (!seen.add(_simpleLower(item.path))) {
-      throw FileSystemException('The name of node ${item.id} differs from another only in case', path);
+      throw UnportableNameException('The name of node ${item.id} differs from another only in case', path);
     }
   }
   // a temporary folder is private (0700); the export inside it gets the usual
@@ -403,7 +366,7 @@ void _exportFolder(String path, List<_ExportItem> items) {
       final target = [out.path, ...parts].join(Platform.pathSeparator);
       // a file system that folds case or normalises names otherwise
       if (FileSystemEntity.typeSync(target, followLinks: false) != FileSystemEntityType.notFound) {
-        throw FileSystemException('The name of node ${item.id} clashes with another in the file system', path);
+        throw UnportableNameException('The name of node ${item.id} clashes with another in the file system', path);
       }
       if (item.content == null) {
         Directory(target).createSync();
@@ -434,7 +397,7 @@ void _exportFolder(String path, List<_ExportItem> items) {
 void _exportZip(String path, List<_ExportItem> items) {
   // what needs ZIP64 fails before anything is written or read
   Never tooLarge(String what) =>
-      throw FileSystemException('The export is too large for a ZIP file without ZIP64: $what');
+      throw TooLargeForZipException('The export is too large for a ZIP file without ZIP64: $what');
   if (items.length >= 0xffff) tooLarge('${items.length} entries');
   var directory = 0;
   for (final item in items) {
@@ -622,7 +585,7 @@ _ImportSource _sqlarSource(String path) {
     try {
       return body();
     } on SqliteException catch (e) {
-      throw FormatException('Not an SQLite Archive: ${e.message}');
+      throw DamagedArchiveException('Not an SQLite Archive: ${e.message}');
     }
   }
 
@@ -630,7 +593,7 @@ _ImportSource _sqlarSource(String path) {
     final items = guarded(() {
       archive.execute('PRAGMA trusted_schema = OFF');
       final type = archive.select("SELECT type FROM sqlite_schema WHERE name = 'sqlar' COLLATE NOCASE").firstOrNull;
-      if (type?['type'] != 'table') throw const FormatException('Not an SQLite Archive: no table sqlar');
+      if (type?['type'] != 'table') throw const DamagedArchiveException('Not an SQLite Archive: no table sqlar');
       final rowid = _sqlarRowid(archive);
       return [
         for (final row in archive.select(
@@ -670,18 +633,18 @@ String? _sqlarRowid(CommonDatabase archive) {
 Object? _sqlarData(CommonDatabase archive, String name, String? rowid, Object? key) {
   if (rowid != null && key is int) {
     final found = archive.select('SELECT data FROM sqlar WHERE $rowid = ?', [key]);
-    if (found.isEmpty) throw FormatException('The archive entry "$name" is not a BLOB');
+    if (found.isEmpty) throw DamagedArchiveException('The archive entry "$name" is not a BLOB');
     return found.first['data'];
   }
   // the exact bytes, whatever collation the column has
   final found = archive.select('SELECT data FROM sqlar WHERE name = ? COLLATE BINARY', [name]);
-  if (found.isEmpty) throw FormatException('The archive entry "$name" is not a BLOB');
-  if (found.length > 1) throw FormatException('Two archive entries are named "$name"');
+  if (found.isEmpty) throw DamagedArchiveException('The archive entry "$name" is not a BLOB');
+  if (found.length > 1) throw DamagedArchiveException('Two archive entries are named "$name"');
   return found.first['data'];
 }
 
-/// One row of `sqlar` as an item, `null` for a link; a [FormatException] for
-/// a value of the wrong type.
+/// One row of `sqlar` as an item, `null` for a link; a
+/// [DamagedArchiveException] for a value of the wrong type.
 _ImportItem? _sqlarItem(
   CommonDatabase archive,
   Map<String, Object?> row,
@@ -691,15 +654,17 @@ _ImportItem? _sqlarItem(
   final (raw, mode, mtime, size, dataType) = (row['name'], row['mode'], row['mtime'], row['sz'], row['data_type']);
   final key = row['row_key'];
   if (row['name_is_text'] != 1 || raw is! Uint8List || mode is! int || mtime is! int || size is! int || size < 0) {
-    throw const FormatException('An SQLite Archive row has a value of the wrong type');
+    throw const DamagedArchiveException('An SQLite Archive row has a value of the wrong type');
   }
   // a name that is not UTF-8 fails at its entry
   final name = _decodePath(raw);
-  if (dataType != 'blob' && dataType != 'null') throw FormatException('The archive entry "$name" is not a BLOB');
+  if (dataType != 'blob' && dataType != 'null') {
+    throw DamagedArchiveException('The archive entry "$name" is not a BLOB');
+  }
   // ±8.64e15 ms, as every implementation reads it (abs() of the smallest
   // integer is negative)
   if (mtime > 8640000000000 || mtime < -8640000000000) {
-    throw FormatException('The archive entry "$name" has an invalid time');
+    throw DamagedArchiveException('The archive entry "$name" has an invalid time');
   }
   final kind = mode & 0xf000;
   if (kind != 0x4000 && kind != 0x8000) return null;
@@ -710,7 +675,7 @@ _ImportItem? _sqlarItem(
         ? null
         : () sync* {
             final data = guarded(() => _sqlarData(archive, name, rowid, key));
-            if (data is! Uint8List?) throw FormatException('The archive entry "$name" is not a BLOB');
+            if (data is! Uint8List?) throw DamagedArchiveException('The archive entry "$name" is not a BLOB');
             final stored = data ?? Uint8List(0);
             // zlib-compressed unless it is as long as the file
             if (stored.length == size) {
@@ -718,8 +683,8 @@ _ImportItem? _sqlarItem(
             } else {
               try {
                 yield* inflate([stored], raw: false, size: size);
-              } on FormatException {
-                throw FormatException('The archive entry "$name" is damaged');
+              } on DamagedArchiveException {
+                throw DamagedArchiveException('The archive entry "$name" is damaged');
               }
             }
           },

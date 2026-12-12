@@ -85,8 +85,8 @@ internal data class MVersion(
 /** A hard-deleted node ([node] is `null`) or version. */
 internal data class MTombstone(val id: Id, val node: Id?, val version: String)
 
-/** A preview, with what its stored row holds. */
-internal data class MPreview(
+/** A preview, with what its stored row holds. A plain class: it holds arrays and changes. */
+internal class MPreview(
     val node: Id,
     val maxPx: Long,
     val mediaType: String,
@@ -98,10 +98,17 @@ internal data class MPreview(
     var side: Side,
     val rawData: ByteArray,
     val rawSealed: Boolean,
-)
+) {
+    /** A copy that is [sealed] or not. */
+    fun withSealed(sealed: Boolean): MPreview =
+        MPreview(node, maxPx, mediaType, image, createdAt, sealed, side, rawData, rawSealed)
+}
 
-/** A signature; [payload] is `null` if it is not UTF-8, so it matches nothing. */
-internal data class MSignature(
+/**
+ * A signature; [payload] is `null` if it is not UTF-8, so it matches nothing. A plain class: it holds arrays and
+ * changes.
+ */
+internal class MSignature(
     val version: Id?,
     val payload: ByteArray?,
     val scope: String,
@@ -114,8 +121,8 @@ internal data class MSignature(
     var side: Side,
 )
 
-/** A key wrapping, as stored. */
-internal data class MKey(
+/** A key wrapping, as stored. A plain class: its values hold arrays. */
+internal class MKey(
     val id: SqlValue,
     val keyId: SqlValue,
     val kdf: SqlValue,

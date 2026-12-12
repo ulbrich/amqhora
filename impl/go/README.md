@@ -88,23 +88,80 @@ versions, `SealedName()` for nodes, `ImportSealed()` for imports, and
 
 ## Errors
 
+Errors come in three kinds:
+
 - A broken rule of the format returns an `*amqhora.Error`. Its `Code` (such
   as `NAME_TAKEN`) is the same in every implementation. Compare with
-  `errors.Is(err, amqhora.ErrNameTaken)`, or read it with `errors.As`.
-- Other errors come from the file system, SQLite or the context.
-- A failed operation changes nothing. An operation that would change nothing
-  (renaming to the same name) succeeds without a new timestamp or change
-  count.
+  `errors.Is(err, amqhora.ErrNameTaken)`, or read it with `errors.As`. Its
+  `Err` field holds the error behind the code, if any, such as SQLite's
+  error about a damaged file; `errors.Is` and `errors.As` reach it.
+- An argument that no container accepts (an option out of range, a byte
+  range outside the content, an unknown archive format, a key that is not
+  Ed25519, a signer whose signature does not verify with its public key)
+  matches `amqhora.ErrInvalidArgument`. It is not an `*Error`.
+- Everything else comes from the file system, SQLite or the context, or is
+  one of the package's other sentinels: `ErrClosed` after `Close`,
+  `ErrContentChanged` for a reader whose content went, `ErrSignedChanged`
+  when the container changed while a signer ran, and the archive errors
+  (`ErrDamagedArchive`, `ErrUnportableName`, `ErrTooLargeForZIP`).
+
+A failed operation changes nothing. An operation that would change nothing
+(renaming to the same name) succeeds without a new timestamp or change count.
+
+Every operation that changes the container runs its checks first, in the
+order of SPECIFICATION 3.3, in a function of its own (`checkMove`,
+`checkWrite`, …) that only reads. Its writes follow in the same transaction
+and draw IDs and random bytes only then. Nothing is written to be rolled
+back.
 
 ## Concurrency
 
 - Every operation takes a `context.Context`; cancelling it rolls the
-  operation back.
+  operation back. A caller waiting for another operation returns
+  `ctx.Err()` as soon as its context ends.
 - A `Container` is safe for concurrent use. Its operations run one at a time
-  on one SQLite connection.
-- Signing calls the key outside any transaction of the file: the checks run
-  in a read transaction, the key signs, and the checks run again in the write
-  transaction. Argon2id runs outside the write transaction in the same way.
+  on one SQLite connection. After `Close`, which waits for the operation
+  that runs, every method that returns an error returns `ErrClosed`, except
+  `Close`, which does nothing the second time. `Encryption().Lock()` then
+  does nothing, `Encryption().IsUnlocked()` reports false, and `Info()`
+  still returns what it did.
+- Work that takes long runs without the container's lock, so other callers
+  go on meanwhile:
+  - `WriteFrom` and `CreateFileFrom` draw their IDs and the time, check in a
+    read transaction, read the stream into a temporary table, then check
+    again and write in one write transaction.
+  - `Import` checks the target folder in a read transaction, reads and
+    inflates the archive into a temporary table, then checks and writes
+    entry by entry in one write transaction. An error reading an entry comes
+    at the place it would in one transaction.
+  - Signing checks in a read transaction, calls the key, then checks again
+    and stores the signature.
+  - Argon2id runs outside any transaction, after a check of the context.
+    `AddPassword` and `RekeyWithPassword` check in a read transaction, draw
+    the new data key (if any) and the salt, derive once, then check again
+    and read the data key to wrap again in the write transaction: the
+    key-encryption key depends only on the password and the salt they drew,
+    so they never derive twice nor under the lock. `Unlock` derives at most
+    twice without the lock, each time checking afterwards that the wrapping
+    it opened is unchanged; if it changed both times, the third derivation
+    runs holding the lock, in a read transaction. So `Unlock` never gives
+    up, but can hold the lock for one derivation when keys change
+    concurrently.
+  - `Merge` reads the other copy in one read transaction that lasts until
+    its writes are done, so another connection cannot purge or rekey it in
+    between. It holds a read lock on the other file all that time: with
+    SQLite's rollback journal, a writer to that file waits for the merge, up
+    to its busy timeout (5 s for this package), and then fails with
+    `SQLITE_BUSY`.
+- A connection that holds the data key checks, in each operation, that
+  the key is still stored. If another connection has rekeyed, it forgets
+  the key and the operation fails with `ErrLocked`: unlock again with the
+  new secret.
+- The lock is released also when an operation panics. `Close` wipes the
+  data key.
+- `OpenReader` returns a reader whose later `Read` calls use the context
+  given to `OpenReader`: cancelling it ends them. Each chunk is read in
+  its own read transaction.
 
 ## Platform notes
 

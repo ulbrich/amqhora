@@ -13,11 +13,11 @@ void main() {
   final container = createContainer(path, documentType: 'application/vnd.example.notes');
   try {
     final docs = container.createFolder('Docs');
-    final readme = container.createFile('readme.md', parent: docs);
+    final readme = container.createFile('readme.md', into: docs);
 
     final first = container.write(readme, utf8.encode('# Notes'), mediaType: 'text/markdown');
     container.write(readme, utf8.encode('# Notes\n\nMore.'), mediaType: 'text/markdown', createdBy: 'Jane');
-    container.setHead(readme, to: first); // go back; the next write starts a branch
+    container.setHead(readme, first); // go back; the next write starts a branch
     container.write(readme, utf8.encode('# Other notes'), mediaType: 'text/markdown');
 
     for (final v in container.versions(readme)) {

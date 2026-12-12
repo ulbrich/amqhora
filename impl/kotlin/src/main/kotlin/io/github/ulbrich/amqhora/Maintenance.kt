@@ -46,8 +46,14 @@ public enum class ProblemKind(
  * @property kind What kind of problem.
  * @property detail What is wrong, for people: a table and row, a hash or SQLite's message.
  */
-public data class Problem(val kind: ProblemKind, val detail: String) {
+public class Problem internal constructor(public val kind: ProblemKind, public val detail: String) {
     override fun toString(): String = "$kind: $detail"
+
+    private fun parts(): List<Any?> = listOf(kind, detail)
+
+    override fun equals(other: Any?): Boolean = this === other || other is Problem && parts() == other.parts()
+
+    override fun hashCode(): Int = parts().hashCode()
 }
 
 /**
@@ -56,7 +62,17 @@ public data class Problem(val kind: ProblemKind, val detail: String) {
  * @property content Also reads every blob's chunks and checks its hash, which reads the whole file. Without it, only
  *   the structure of the file is checked.
  */
-public data class CheckOptions(val content: Boolean = false)
+public class CheckOptions
+    @JvmOverloads
+    public constructor(public val content: Boolean = false) {
+        private fun parts(): List<Any?> = listOf(content)
+
+        override fun equals(other: Any?): Boolean = this === other || other is CheckOptions && parts() == other.parts()
+
+        override fun hashCode(): Int = parts().hashCode()
+
+        override fun toString(): String = describe("CheckOptions", "content" to content)
+    }
 
 /** Every problem of the container's file; the content of blobs only with [content]. */
 internal fun Session.problems(content: Boolean): List<Problem> {
@@ -72,12 +88,15 @@ internal fun Session.problems(content: Boolean): List<Problem> {
             }
         }
     }
-    prepare("SELECT \"table\", typeof(rowid), rowid, parent FROM pragma_foreign_key_check").executeQuery().use { rs ->
-        while (rs.next()) {
-            val row = if (rs.getString(2) == "integer") rs.getLong(3).toString() else "null"
-            val table = lossy(rs.getBytes(1))
-            val parent = lossy(rs.getBytes(4))
-            problems.add(Problem(ProblemKind.FOREIGN_KEY, "$table row $row refers to a missing $parent"))
+    // a statement of its own, as for integrity_check: no cached one, whatever runs it now
+    conn.prepareStatement("SELECT \"table\", typeof(rowid), rowid, parent FROM pragma_foreign_key_check").use { st ->
+        st.executeQuery().use { rs ->
+            while (rs.next()) {
+                val row = if (rs.getString(2) == "integer") rs.getLong(3).toString() else "null"
+                val table = lossy(rs.getBytes(1))
+                val parent = lossy(rs.getBytes(4))
+                problems.add(Problem(ProblemKind.FOREIGN_KEY, "$table row $row refers to a missing $parent"))
+            }
         }
     }
     val unreachable =
@@ -127,7 +146,7 @@ private fun Session.blobDamage(b: BlobRow): String? {
     val hash = ContentHash(b.hash)
     val key = if (b.sealed) key else null
     val hashing = Hasher(key?.content)
-    val overhead = if (b.sealed) SEALED_OVERHEAD.toLong() else 0L
+    val overhead = if (b.sealed) SEAL_OVERHEAD.toLong() else 0L
     var total = 0L
     var i = 0L
     each(CHUNK_COLUMNS, "FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", hash) { r ->
@@ -252,6 +271,13 @@ public class Maintenance internal constructor(private val container: Container) 
     /** Deletes the content that no version uses any more, also no version in the trash. */
     public fun collectGarbage(): Unit = container.change { s, _ -> s.gcBlobs() }
 
-    /** The container's state in the canonical form of the conformance tests (I4). */
-    public fun dump(): Dump = container.view { it.dump() }
+    /**
+     * The container's state as JSON text, in the canonical form of the conformance tests (I4, `conformance/README.md`):
+     * IDs as 32 hex digits, times as Unix milliseconds, every table sorted. Meant for tests and tools that compare
+     * containers, also across implementations.
+     */
+    public fun dumpJson(): String = dump().toJson()
+
+    /** The canonical dump as values, for this library's tests. */
+    internal fun dump(): Dump = container.view { it.dump() }
 }

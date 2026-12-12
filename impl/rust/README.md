@@ -54,7 +54,7 @@ fn main() -> amqhora::Result<()> {
 `create_file_with_content` creates a file with its first version in one
 transaction, so a failed write leaves no empty file behind;
 `create_file_from` does the same with content streamed from a reader, as
-`write_from` writes it.
+`write_from` writes it. Both return the file's ID; the version is its head.
 
 ## API groups
 
@@ -75,10 +75,10 @@ grouped:
 | `node_properties()` | `get`, `all`, `set`, `remove`: metadata per node; keys `PROPERTY_TITLE`, `PROPERTY_PURPOSE`, … |
 | `previews()` | `set`, `get`, `all`, `remove`, `set_container`, `container`, `use_as_container` |
 | `encryption()` | `add_password`, `add_key`, `unlock`, `unlock_with_key`, `lock`, `is_unlocked`, `keys`, `remove_key`, `seal`, `rekey_with_password`, `rekey_with_key` |
-| `signatures()` | `sign_version`, `sign_container` (any `Ed25519Signer`, such as `SigningKey`), `verify`, `all`, `of_version` |
+| `signatures()` | `sign_version`, `sign_container` (any `Ed25519Signer`, such as the crate's `SigningKey`), `verify`, `all`, `of_version` |
 | `extensions()` | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables |
 | `search()` | `query`, `refresh`, `drop` |
-| `maintenance()` | `check`, `repair`, `compact`, `clean_copy`, `collect_garbage`, `dump` |
+| `maintenance()` | `check`, `repair`, `compact`, `clean_copy`, `collect_garbage`; `dump` with the `testing` feature |
 
 Options are builders passed by value as the last argument: `VersionOptions`,
 `NodeOptions`, `ImportOptions`, `CleanCopyOptions`, `CreateOptions` and
@@ -86,13 +86,42 @@ Options are builders passed by value as the last argument: `VersionOptions`,
 `CreateOptions::from` takes the `OpenOptions` of a new container.
 `Container::create_in_memory` makes a container in memory.
 
+The public API uses no types or traits of its dependencies: `SigningKey`,
+`SignerError` and `SqliteError` are the crate's own, and `Id`,
+`ContentHash`, `Scheme` and `Kdf` implement no trait of `rusqlite` (the
+conversions to and from SQL are crate-private). Result structs (`Node`,
+`Version`, `Info`, `Signature`, …) and the enums `Error`, `Code`,
+`ConflictKind`, `SignatureStatus`, `Scheme`, `Kdf` and `Archive` are
+`#[non_exhaustive]`, so fields and variants can be added without a
+breaking change. The `testing` feature adds `maintenance().dump()` and
+`Dump::to_json`, the canonical state the conformance tests compare.
+
 ## Errors
 
 - A broken rule of the format is `Error::Format`; `Error::code` gives its
   `Code` (such as `NAME_TAKEN`), the same in every implementation, and
-  `err.is(Code::NameTaken)` checks it.
-- Other errors come from SQLite, the file system, a wrong argument, or a
-  damaged archive on import.
+  `err.is(Code::NameTaken)` checks it. `Error::subject` gives the ID of the
+  node the error is about, if there is one, so that a caller can name it
+  by path.
+- Other errors come from SQLite (`Error::Sqlite`, with the primary result
+  code in `SqliteError::code`), the file system, a wrong argument, a
+  damaged archive on import (`Error::DamagedArchive`), an export
+  (`UnportableName`, `TooLargeForZip`) or signing: `Error::Signer` carries
+  the error of an `Ed25519Signer` (its `sign` returns a `SignerError`, any
+  boxed error) as its source; `Error::Signing` is a signature discarded
+  because the container changed while the signer ran. A signer whose
+  signature does not verify against its own public key fails with
+  `Error::InvalidArgument` before anything is stored. A `ContentReader`
+  whose content another call replaced or removed while it read (sealing, a
+  new data key, `gc_blobs`) fails with `Error::ContentChanged`; open a new
+  reader. A reader's errors arrive inside an `io::Error`; `Error::from`
+  takes the library's error out again.
+- `portable_name` and `portable_name_key` are the rules an export to a
+  folder applies to each name, on every platform: a name it accepts, and
+  the key two names in one folder must not share. A caller that makes
+  local file names from container names itself (as the command line's
+  `cp … host:` does) can apply the same rules.
+- Messages carry no prefix such as `amqhora:`; the caller adds its own.
 - A failed operation changes nothing. An operation that would change nothing
   succeeds without a new timestamp or change count.
 - Files are untrusted: damage is `CORRUPT`, never a panic, and no walk over a
@@ -102,11 +131,50 @@ Options are builders passed by value as the last argument: `VersionOptions`,
 
 - The API is synchronous. A `Container` is `Send` and `Sync`; its operations
   run one at a time on one SQLite connection.
-- The clock, the ID and random sources and `Ed25519Signer::sign` are called
-  while the container's lock is held: they must not call that container.
-- A signer runs between the read transaction that checks and the write
-  transaction that checks again and stores, so a slow key holds no lock of
-  the file.
+- Every changing operation checks first and then applies: the checks read,
+  the writes come after the last check, in one write transaction.
+- The clock and the ID and random sources are called while the container's
+  lock is held: they must not call that container.
+- Slow work runs without the container's lock and outside any transaction:
+  an `Ed25519Signer`, the reader of `create_file_from` and `write_from`,
+  reading and inflating an archive in `import`, and Argon2id in `unlock`,
+  `add_password` and `rekey_with_password`. The operation checks in a read
+  transaction, does the slow work, then checks again and stores in one
+  write transaction; if the state changed in between, the second check
+  decides. `import` checks its target first, then reads every file into a
+  temporary table, then creates the entries in order in one write
+  transaction, each with its checks where they were: an entry's checks
+  depend on the entries before it, so they cannot all run before the
+  content is read. `add_password`, `add_key` and `rekey_*` derive once,
+  without the lock: the key-encryption key depends only on the secret and
+  the salt they draw. The data key to wrap is read again in the write
+  transaction, which also draws the wrapping's nonce. `unlock` derives at
+  most twice without the lock, re-checking the wrapping that matched; if
+  it changed both times, the third derivation runs inside the transaction,
+  so `unlock` can hold the lock for one derivation when keys change
+  concurrently, and never fails as "busy".
+- `merge` reads the other copy in one read transaction, held from its
+  first check to the last chunk it copies: a change to the other file
+  through another connection meanwhile is not seen at all. Its checks
+  read every chunk it will copy (numbered from 0 without gaps, uncompressed
+  data as long as its size, plus 57 bytes if sealed, sizes adding up to the
+  content's), so damaged content is `CORRUPT` before anything is written. A panic inside a merge gives
+  both copies back the keys they had.
+- While this connection holds the data key, every transaction, each chunk
+  a `ContentReader` reads and `is_unlocked` first check that the key's ID
+  is still in `encryption_keys`. If another connection made a new data key
+  (`rekey_*`), this connection wipes and forgets its key, and what needs
+  the key fails with `LOCKED` (SPECIFICATION 2.11); unlock again with a
+  current secret. A merge compares the key it works with against both
+  copies' key IDs in its checks, and wipes it in both copies if it is
+  stale.
+- `close` takes the `Container`, so no call can follow it, and wipes the
+  data key. Dropping a `Container` does the same without reporting errors.
+- Streamed and imported content waits in a temporary table, sealed (if it
+  is to be sealed) with a throw-away key from the operating system. That
+  key is the one random value not drawn from the `RandomSource`: neither it
+  nor what it seals is ever stored, and drawing it from the source would
+  shift the draws that stored bytes depend on.
 
 ## Platform notes
 

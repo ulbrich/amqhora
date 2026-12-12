@@ -2,7 +2,6 @@ package io.github.ulbrich.amqhora
 
 import org.sqlite.SQLiteConnection
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
@@ -11,13 +10,28 @@ import java.nio.file.LinkOption
 import java.nio.file.NotDirectoryException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
-import java.security.MessageDigest
 import java.sql.SQLException
 import java.util.zip.Inflater
 
 // Import from a folder, a ZIP file or an SQLite Archive (SPECIFICATION 2.13). Archives are untrusted.
 
-/** [Container.import]. */
+/**
+ * What [f] gives for [path]. `null`, which only Java can return, is the caller's mistake: [IllegalArgumentException],
+ * not `application/octet-stream`.
+ */
+private fun mediaTypeFrom(f: MediaTypeOf, path: String): String {
+    val type: String? = f.mediaTypeOf(path)
+    return requireNotNull(type) { "mediaTypeOf gave null for $path" }
+}
+
+/**
+ * [Container.import], in two passes as [Container.createFileFrom]: the target's checks in a read transaction and what
+ * the archive declares; then, without the lock, the content of every file read, inflated and hashed into a staging
+ * table, one piece at a time; then, in one write transaction, the target checked again and the entries imported in
+ * order, each with its checks. Reading an entry may fail (a damaged entry, an I/O error): the failure is kept and
+ * thrown at that entry's turn inside the transaction, so that an earlier entry's error still wins and the IDs drawn do
+ * not depend on when the entry was read. Nothing after a failed entry is read.
+ */
 internal fun Container.importFrom(path: Path, format: Archive, into: Id, options: ImportOptions): Long {
     val source: ImportSource =
         translate {
@@ -37,37 +51,115 @@ internal fun Container.importFrom(path: Path, format: Archive, into: Id, options
                     item.size == null -> ""
                     // a name that is not UTF-8 fails at its entry, before the media type counts
                     name == null -> ""
-                    else -> options.mediaTypeOf?.invoke(name) ?: OCTET_STREAM
+                    else -> options.mediaTypeOf?.let { mediaTypeFrom(it, name) } ?: OCTET_STREAM
                 }
             }
         val sealed = options.sealed
-        return locked { s ->
-            s.write { t ->
-                val top = t.existing(into)
-                if (top.isFile) throw fail(Code.NOT_A_FOLDER, "node $into is a file")
-                // damage the directory declares, before anything is written
-                source.check()
-                val folders = HashMap<String, Id>()
-                folders[""] = top.id
-                var files = 0L
-                for ((k, item) in items.withIndex()) {
-                    val size = item.size
-                    if (size == null) {
-                        t.folderAt(folders, item.path, sealed)
-                        continue
-                    }
-                    val slash = item.path.lastIndexOf('/'.code.toByte())
-                    val above = if (slash < 0) ByteArray(0) else item.path.copyOfRange(0, slash)
-                    val parent = t.folderAt(folders, above, sealed)
-                    val name = utf8Name(item.path.copyOfRange(slash + 1, item.path.size))
-                    val file = t.withNewId { u, id, now -> u.createBody(Kind.FILE, parent, name, sealed, id, now) }
-                    t.writeItem(file, size, { source.open(k) }, mediaTypes[k], sealed)
-                    files++
+        // the data key's ID and a copy of its content MAC key, to hash sealed content; without it, sealed content
+        // is not hashed, and the first file fails as it always did (`NOT_ENCRYPTED`, `LOCKED`)
+        val key =
+            locked { s ->
+                s.read { t ->
+                    t.checkImportTarget(into)
+                    if (sealed) t.key?.let { it.id.copyOf() to it.content.copyOf() } else null
                 }
-                files
             }
+        try {
+            // damage the directory declares, before anything is read
+            source.check()
+            StagingTable(this, sealed).use { table ->
+                val staged = stageItems(source, items, table, key, info.chunkSize, beforeImportRead)
+                return locked { s ->
+                    s.write { t ->
+                        val top = t.checkImportTarget(into)
+                        val folders = HashMap<String, Id>()
+                        folders[""] = top
+                        var files = 0L
+                        for ((k, item) in items.withIndex()) {
+                            val size = item.size
+                            if (size == null) {
+                                t.folderAt(folders, item.path, sealed)
+                                continue
+                            }
+                            val slash = item.path.lastIndexOf('/'.code.toByte())
+                            val above = if (slash < 0) ByteArray(0) else item.path.copyOfRange(0, slash)
+                            val parent = t.folderAt(folders, above, sealed)
+                            val name = utf8Name(item.path.copyOfRange(slash + 1, item.path.size))
+                            val file =
+                                t.withNewId { u, id, now -> u.createBody(Kind.FILE, parent, name, sealed, id, now) }
+                            val content = staged[k] ?: throw InternalException("entry $k was not read")
+                            // content of one chunk at most was read before the version's ID, larger content once
+                            // its checks passed
+                            if (size <= t.chunkSize) content.failure?.let { throw it }
+                            val note = VersionOptions(sealed = sealed)
+                            t.withNewId { u, vid, now ->
+                                u.writeBody(file, size, mediaTypes[k], note, content.source, vid, now)
+                            }
+                            files++
+                        }
+                        files
+                    }
+                }
+            }
+        } finally {
+            key?.second?.fill(0)
         }
     }
+}
+
+/** The checks of the target of `import`, in the order of SPECIFICATION 3.3: it exists and is a folder. */
+private fun Session.checkImportTarget(into: Id): Id {
+    val top = existing(into) // NOT_FOUND
+    ensure(!top.isFile, Code.NOT_A_FOLDER) { "node $into is a file" }
+    return top.id
+}
+
+/** The content of one entry, staged: its source, and what reading it threw, if it failed. */
+private class StagedItem(val source: ContentSource, val failure: Throwable?)
+
+/**
+ * Reads the content of every file among [items] into [table], in order, in chunks of [chunkSize] bytes, with no lock
+ * held but for each insert; stops after the first entry that fails to read. Sealed content ([key] given) is hashed with
+ * the data key's content MAC key. The result has an entry for every file read, failed or not.
+ */
+private fun stageItems(
+    source: ImportSource,
+    items: List<ImportItem>,
+    table: StagingTable,
+    key: Pair<ByteArray, ByteArray>?,
+    chunkSize: Int,
+    beforeRead: ((Int) -> Unit)?,
+): Map<Int, StagedItem> {
+    val staged = HashMap<Int, StagedItem>()
+    for ((k, item) in items.withIndex()) {
+        val size = item.size ?: continue
+        beforeRead?.invoke(k)
+        val hashing = Hasher(key?.second)
+        var chunks = 0L
+        // an error of the table (a closed container) is not the entry's
+        var ours: Throwable? = null
+        val failure =
+            try {
+                eachPiece({ source.open(k) }, size, chunkSize) { b, n ->
+                    try {
+                        hashing.update(b, 0, n)
+                        table.insert(k, chunks, b, n)
+                        chunks++
+                    } catch (e: Throwable) {
+                        ours = e
+                        throw e
+                    }
+                }
+                null
+            } catch (e: Exception) {
+                ours?.let { throw it }
+                e
+            }
+        val sum = if (failure == null) hashing.finish() else null
+        staged[k] = StagedItem(table.source(k, key?.first, sum, chunks, failure), failure)
+        if (failure != null) break
+    }
+    return staged
 }
 
 /** A part of an imported path as a name: `INVALID_NAME` unless it is UTF-8. Creating the node checks the rest. */
@@ -116,52 +208,7 @@ private fun Session.folderAt(folders: HashMap<String, Id>, path: ByteArray, seal
     return parent
 }
 
-/**
- * [Container.write] for an imported file's content, inside the caller's transaction. Content larger than a chunk is
- * read twice: once for the hash, once to store it chunk by chunk. The second pass hashes again and fails with
- * [DamagedArchiveException] unless it read what the first hashed, which rolls back what it stored.
- */
-internal fun Session.writeItem(file: Id, size: Long, open: () -> InputStream, mediaType: String, sealed: Boolean) {
-    val note = VersionOptions(sealed = sealed)
-    if (size <= chunkSize) {
-        val content = ByteArrayOutputStream(size.toInt())
-        eachPiece(open, size, chunkSize) { b, n -> content.write(b, 0, n) }
-        val bytes = content.toByteArray()
-        val source = BytesSource(bytes, MessageDigest.getInstance("SHA-256").digest(bytes))
-        withNewId { s, vid, now -> s.writeBody(file, size, mediaType, note, source, vid, now) }
-    } else {
-        val source = TwoPasses(open, size)
-        withNewId { s, vid, now -> s.writeBody(file, size, mediaType, note, source, vid, now) }
-    }
-}
-
 internal fun changed(): DamagedArchiveException = damaged("content changed or is not as long as declared")
-
-/** Content read twice: once for the hash, once to store it. */
-private class TwoPasses(private val open: () -> InputStream, private val size: Long) : ContentSource {
-    /** Whether the hash is keyed: sealed content. */
-    private var sealed = false
-    private var first: ContentHash? = null
-
-    /** The hash of the pieces that pass to [emit]. */
-    private fun hashed(session: Session, chunkSize: Int, emit: (ByteArray, Int, Int) -> Unit): ContentHash {
-        val hashing = Hasher(if (sealed) session.key().content else null)
-        eachPiece(open, size, chunkSize) { b, n ->
-            hashing.update(b, 0, n)
-            emit(b, 0, n)
-        }
-        return hashing.finish()
-    }
-
-    override fun hash(session: Session, sealed: Boolean): ContentHash {
-        this.sealed = sealed
-        return hashed(session, session.chunkSize) { _, _, _ -> }.also { first = it }
-    }
-
-    override fun chunks(session: Session, chunkSize: Int, emit: (ByteArray, Int, Int) -> Unit) {
-        if (hashed(session, chunkSize, emit) != first) throw changed()
-    }
-}
 
 /**
  * Reads content in pieces of [pieceSize] bytes (the last may be shorter) and fails once it is longer, or at the end

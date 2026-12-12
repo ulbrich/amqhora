@@ -1,7 +1,5 @@
 //! The format's limits and the checks of names, media types and text.
 
-use crate::error::{Code, Result, fail};
-
 /// Longest name, in bytes of UTF-8.
 pub(crate) const MAX_NAME_BYTES: usize = 255;
 /// Longest media type, in bytes.
@@ -45,14 +43,6 @@ fn media_type_name(s: &str) -> bool {
     !b.is_empty()
         && b[0].is_ascii_alphanumeric()
         && b.iter().all(|&c| c.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&c))
-}
-
-pub(crate) fn check_name(name: &str) -> Result<()> {
-    if valid_name(name) {
-        Ok(())
-    } else {
-        Err(fail(Code::InvalidName, format!("invalid name ({} UTF-8 bytes)", name.len())))
-    }
 }
 
 #[cfg(test)]

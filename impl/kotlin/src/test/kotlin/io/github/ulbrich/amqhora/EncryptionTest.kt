@@ -2,11 +2,13 @@ package io.github.ulbrich.amqhora
 
 import java.nio.file.Files
 import java.sql.DriverManager
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -541,6 +543,26 @@ class EncryptionTest {
         Container.open(path, cheapOpen()).use { c -> assertFalse(c.encryption.isUnlocked) }
     }
 
+    // If the check for a stale key cannot read (another connection holds the file locked), isUnlocked answers from
+    // the key in memory rather than throwing, as in Go and Rust.
+    @Test
+    fun isUnlockedAnswersFromTheKeyWhenItCannotRead() {
+        val path = tempPath("b.amqhora")
+        Container.create(path, cheap(4)).use { c ->
+            c.locked { it.conn.exec("PRAGMA busy_timeout = 0") }
+            DriverManager.getConnection("jdbc:sqlite:" + path.toAbsolutePath()).use { other ->
+                other.exec("BEGIN EXCLUSIVE")
+                assertFalse(c.encryption.isUnlocked, "locked")
+                other.exec("ROLLBACK")
+                c.encryption.addPassword("pw")
+                other.exec("BEGIN EXCLUSIVE")
+                assertTrue(c.encryption.isUnlocked, "unlocked")
+                other.exec("ROLLBACK")
+            }
+            assertTrue(c.encryption.isUnlocked)
+        }
+    }
+
     // JSON allows escapes of lone surrogates; in a member a reader ignores they do not make kdf_params invalid (D8).
     @Test
     fun kdfParamsWithALoneSurrogateElsewhere() {
@@ -620,7 +642,12 @@ class EncryptionTest {
                 s.execute("UPDATE nodes SET name = ? WHERE id = ?", bad, f)
                 bad
             }
+        // the damage is found before Argon2id runs
+        var derived = 0
+        c.encryption.beforeDerive = { derived++ }
         assertCode(Code.CORRUPT) { c.encryption.rekeyWithPassword("pw2") }
+        assertEquals(0, derived, "Argon2id ran before the damage was found")
+        c.encryption.beforeDerive = null
         val stored = c.locked { s -> s.row(listOf("name"), "FROM nodes WHERE id = ?", f) { it.blob(0) } }
         assertContentEquals(bad, stored, "the failed rekey changed the name")
         c.encryption.lock()
@@ -727,8 +754,9 @@ class EncryptionTest {
         }
     }
 
-    // Argon2id of a new password, and the wrapping of the key, run before the write transaction; the random source
-    // sees the data key and its ID, the salt, then the nonce of the wrapping, and nothing when a check fails.
+    // The checks of a new password run in a read transaction, Argon2id without the lock, then the checks again and the
+    // wrapping in the write transaction: the random source sees the data key and its ID and the salt before it, the
+    // nonce of the wrapping in it, and nothing when a check fails.
     @Test
     fun addPasswordDerivesOutsideTheWriteTransaction() {
         val path = tempPath("probe.amqhora")
@@ -748,12 +776,12 @@ class EncryptionTest {
 
             ids.push(Id.parse("00000000-0000-0000-0000-000000000002"))
             c.encryption.addPassword("first")
-            assertEquals(listOf(32 to true, 16 to true, 16 to true, 24 to true), probe.draws)
+            assertEquals(listOf(32 to true, 16 to true, 16 to true, 24 to false), probe.draws)
             probe.draws.clear()
 
             ids.push(Id.parse("00000000-0000-0000-0000-000000000003"))
             c.encryption.addPassword("second")
-            assertEquals(listOf(16 to true, 24 to true), probe.draws)
+            assertEquals(listOf(16 to true, 24 to false), probe.draws)
             probe.draws.clear()
 
             c.encryption.lock()
@@ -765,17 +793,17 @@ class EncryptionTest {
             assertEquals(emptyList(), probe.draws)
             ids.push(Id.parse("00000000-0000-0000-0000-000000000005"))
             c.encryption.addKey(ByteArray(32) { 1 })
-            assertEquals(listOf(24 to true), probe.draws)
+            assertEquals(listOf(24 to false), probe.draws)
             probe.draws.clear()
 
-            // a rekey: the new data key, its ID, the salt and the wrapping's nonce before the write transaction, then a
-            // nonce for every value it seals again (one name here)
+            // a rekey: the new data key, its ID and the salt before the write transaction, then the wrapping's nonce and
+            // a nonce for every value it seals again (one name here)
             ids.push(Id.parse("00000000-0000-0000-0000-000000000007"))
             c.createFolder(Id.ROOT, "secret", NodeOptions(sealedName = true))
             probe.draws.clear()
             ids.push(Id.parse("00000000-0000-0000-0000-000000000006"))
             c.encryption.rekeyWithPassword("new")
-            assertEquals(listOf(32 to true, 16 to true, 16 to true, 24 to true, 24 to false), probe.draws)
+            assertEquals(listOf(32 to true, 16 to true, 16 to true, 24 to false, 24 to false), probe.draws)
             probe.draws.clear()
             // a rekey that fails its checks draws nothing
             c.encryption.lock()
@@ -788,6 +816,218 @@ class EncryptionTest {
             assertCode(Code.WRONG_KEY) { c.encryption.unlock("first") }
             c.encryption.unlock("new")
             assertEquals(1, c.encryption.keys().size)
+        }
+    }
+
+    // Argon2id runs without the container's lock, for a new password and for unlocking: other calls go ahead while it
+    // runs.
+    @Test
+    fun argon2RunsWithoutTheLock() {
+        val salted = java.util.concurrent.CountDownLatch(1)
+        val random = RandomSource { buf ->
+            OsRandom.fill(buf)
+            if (buf.size == SALT_SIZE) salted.countDown()
+        }
+        val slow = OpenOptions(random = random, argon2MemoryKib = 1 shl 17, argon2Passes = 8)
+        Container.createInMemory(CreateOptions(open = slow)).use { c ->
+            var failure: Throwable? = null
+            val adding = thread {
+                try {
+                    c.encryption.addPassword("slow")
+                } catch (e: Throwable) {
+                    failure = e
+                }
+            }
+            assertTrue(salted.await(30, java.util.concurrent.TimeUnit.SECONDS))
+            c.createFolder(Id.ROOT, "meanwhile")
+            assertTrue(adding.isAlive, "the folder waited for Argon2id of a new password")
+            adding.join()
+            failure?.let { throw it }
+            assertTrue(c.encryption.isUnlocked)
+
+            c.encryption.lock()
+            val unlocking = thread { c.encryption.unlock("slow") }
+            Thread.sleep(100)
+            c.root()
+            assertTrue(unlocking.isAlive, "the call waited for Argon2id of unlocking")
+            unlocking.join()
+            assertTrue(c.encryption.isUnlocked)
+        }
+    }
+
+    @Test
+    fun unlockTriesAgainOnlyIfItsWrappingChangedAndAtMostThreeTimes() {
+        val path = tempPath("u.amqhora")
+        testContainer(path).first.use { it.encryption.addPassword("pw") }
+        openCheap(path).use { c ->
+            openCheap(path).use { other ->
+                other.encryption.unlock("pw")
+                var calls = 0
+
+                fun between(change: () -> Unit) {
+                    calls = 0
+                    c.encryption.afterDerive = {
+                        // a loop without end would never fail
+                        check(++calls <= 5) { "unlock tries again without end" }
+                        change()
+                    }
+                }
+                // another password meanwhile: the wrapping found is still there as it was
+                between { other.encryption.addPassword("more $calls") }
+                c.encryption.unlock("pw")
+                assertEquals(1, calls)
+                assertTrue(c.encryption.isUnlocked)
+                c.encryption.lock()
+
+                // a new data key once: the wrapping found is gone, so it reads them again
+                between { if (calls == 1) other.encryption.rekeyWithPassword("pw") }
+                c.encryption.unlock("pw")
+                assertEquals(2, calls)
+                assertTrue(c.encryption.isUnlocked)
+                c.encryption.lock()
+
+                // a new data key every time: two tries without the lock, then the third derives holding it
+                between { other.encryption.rekeyWithPassword("pw") }
+                c.encryption.unlock("pw")
+                assertEquals(2, calls)
+                assertTrue(c.encryption.isUnlocked)
+                c.encryption.afterDerive = null
+                // the key it installed is the one the container has now
+                val f = other.createFile(Id.ROOT, "sealed", NodeOptions(sealedName = true))
+                assertEquals("sealed", c.node(f).name)
+            }
+        }
+    }
+
+    @Test
+    fun addingAndRekeyingStopBeforeArgon2idWhenInterrupted() {
+        val c = Container.createInMemory(cheap(4 shl 20))
+        c.encryption.addPassword("pw")
+        val before = c.encryption.keys()
+        for (call in listOf<() -> Any>({
+            c.encryption.addPassword("more")
+        }, { c.encryption.rekeyWithPassword("new") })) {
+            var derived = 0
+            c.encryption.beforeDerive = { derived++ }
+            Thread.currentThread().interrupt()
+            try {
+                assertFailsWith<InterruptedOperationException> { call() }
+                assertTrue(Thread.currentThread().isInterrupted, "the interrupt stays set")
+            } finally {
+                Thread.interrupted()
+            }
+            c.encryption.beforeDerive = null
+            assertEquals(before, c.encryption.keys(), "an interrupted call changed the keys")
+        }
+        c.encryption.lock()
+        c.encryption.unlock("pw")
+    }
+
+    @Test
+    fun unlockStopsBetweenWrappingsWhenInterrupted() {
+        val path = tempPath("i.amqhora")
+        testContainer(path).first.use {
+            it.encryption.addPassword("first")
+            it.encryption.addPassword("second")
+        }
+        openCheap(path).use { c ->
+            var calls = 0
+            c.encryption.afterDerive = { calls++ }
+            Thread.currentThread().interrupt()
+            try {
+                val e = assertFailsWith<InterruptedOperationException> { c.encryption.unlock("second") }
+                assertIs<AmqhoraException>(e)
+                // the interrupt stays set for the caller
+                assertTrue(Thread.currentThread().isInterrupted)
+            } finally {
+                Thread.interrupted()
+            }
+            assertEquals(0, calls)
+            assertFalse(c.encryption.isUnlocked)
+            c.encryption.unlock("second")
+            assertTrue(c.encryption.isUnlocked)
+        }
+    }
+
+    // toString never shows what sealing hides: a sealed name, comment or author.
+    @Test
+    fun toStringHidesSealedText() {
+        val c = Container.createInMemory(cheap(4 shl 20))
+        c.encryption.addPassword("pw")
+        val f = c.createFile(Id.ROOT, "secret-name.txt", sealedName)
+        val v = c.write(f, "x".toByteArray(), "text/plain", sealed.copy(comment = "hush", author = "Smith"))
+        val shown = c.node(f).toString() + c.version(v).toString()
+        for (secret in listOf("secret-name", "hush", "Smith")) assertFalse(secret in shown, shown)
+        assertTrue("<sealed>" in shown, shown)
+        val plain = c.createFile(Id.ROOT, "plain.txt")
+        assertTrue("plain.txt" in c.node(plain).toString())
+        val options = ImportOptions(sealed = true, mediaTypeOf = { "text/plain" })
+        assertEquals("ImportOptions(sealed=true, mediaTypeOf=<function>)", options.toString())
+        assertEquals("ImportOptions(sealed=false, mediaTypeOf=null)", ImportOptions().toString())
+    }
+
+    // Another connection's rekey leaves this connection's data key stale: every operation that needs it fails with
+    // LOCKED where the check for the key sits, writes nothing and forgets the key (SPECIFICATION 2.11).
+    @Test
+    fun aKeyAnotherConnectionReplacedIsLocked() {
+        val (a, path) = testContainer()
+        a.encryption.addPassword("pw0")
+        val f = a.createFile(Id.ROOT, "f", sealedName)
+        val v = a.write(f, "secret".toByteArray(), "text/plain", VersionOptions(comment = "note", sealed = true))
+        val plainFile = a.createFile(Id.ROOT, "plain")
+        val b = openCheap(path)
+        var n = 0
+
+        // a holds the key of pw<n>, b replaces it with pw<n+1>
+        fun stale() {
+            a.encryption.unlock("pw$n")
+            assertTrue(a.encryption.isUnlocked)
+            b.encryption.unlock("pw$n")
+            n++
+            b.encryption.rekeyWithPassword("pw$n")
+            b.encryption.lock()
+        }
+
+        val copyPath = tempDir().resolve("copy.amqhora")
+        val operations =
+            listOf<Pair<String, () -> Any?>>(
+                "write" to { a.write(f, "more".toByteArray(), "text/plain", sealed) },
+                "read" to { a.read(f) },
+                "create with a sealed name" to { a.createFile(Id.ROOT, "g", sealedName) },
+                "seal" to { a.encryption.seal(plainFile) },
+                "add_password" to { a.encryption.addPassword("other") },
+                "add_key" to { a.encryption.addKey(ByteArray(32) { 1 }) },
+                "rekey" to { a.encryption.rekeyWithPassword("other") },
+                "remove_key" to { a.encryption.removeKey(a.encryption.keys()[0].id) },
+                "merge" to {
+                    b.locked { s -> s.execute("VACUUM INTO ?", copyPath.toAbsolutePath().toString()) }
+                    openCheap(copyPath).use { other -> a.merge(other) }
+                },
+            )
+        for ((what, op) in operations) {
+            stale()
+            Files.deleteIfExists(copyPath)
+            val before = dbSnapshot(path)
+            assertCode(Code.LOCKED, what) { op() }
+            assertEquals(before, dbSnapshot(path), "$what changed the file")
+            assertFalse(a.encryption.isUnlocked, "$what left the stale key")
+        }
+        // reads forget the stale key and give sealed text as null, as while locked
+        stale()
+        assertNull(a.node(f).name, "a name opened with the stale key")
+        assertFalse(a.encryption.isUnlocked, "node left the stale key")
+        stale()
+        assertNull(a.version(v).comment, "a comment opened with the stale key")
+        assertFalse(a.encryption.isUnlocked, "version left the stale key")
+        stale()
+        assertFalse(a.encryption.isUnlocked, "the stale key counts as unlocked")
+        a.encryption.unlock("pw$n")
+        a.write(f, "after".toByteArray(), "text/plain", sealed)
+        listOf(a, b).forEach { it.close() }
+        openCheap(path).use { c ->
+            c.encryption.unlock("pw$n")
+            assertContentEquals("after".toByteArray(), c.read(f))
+            assertEquals("f", c.node(f).name)
         }
     }
 }

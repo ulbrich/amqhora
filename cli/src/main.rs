@@ -19,22 +19,7 @@ fn main() -> ExitCode {
     if let Cmd::Completion(a) = &cli.command {
         return completion(a.shell);
     }
-    let Some(file) = cli.file.clone() else {
-        Cli::command()
-            .error(
-                clap::error::ErrorKind::MissingRequiredArgument,
-                "no container file: give -f/--file PATH or set the environment variable AMQHORA_FILE",
-            )
-            .exit();
-    };
-    check_locations(&cli.command);
-    let result = match cli.command {
-        Cmd::Init(a) => commands::init(&file, a),
-        command => match amqhora::Container::open(&file, amqhora::OpenOptions::new()) {
-            Err(e) => Err(Failure::from(e).at(&file.display().to_string())),
-            Ok(c) => run(&c, command).map_err(|f| f.with_paths(&c)),
-        },
-    };
+    let result = execute(cli.file, cli.command);
     match result {
         Ok(Report::Done { text, json }) => {
             output::print(cli.json, &text, &json);
@@ -43,8 +28,26 @@ fn main() -> ExitCode {
         Ok(Report::Streamed) => ExitCode::SUCCESS,
         Err(f) => {
             f.print(cli.json);
-            ExitCode::from(1)
+            ExitCode::from(f.code.exit_code())
         }
+    }
+}
+
+/// Runs a command on the container `file`: the usage checks first, then
+/// the container is opened (created by `init`), then the command runs.
+fn execute(file: Option<std::path::PathBuf>, command: Cmd) -> Result<Report, Failure> {
+    let Some(file) = file else {
+        return Err(Failure::usage(
+            "no container file: give -f/--file PATH or set the environment variable AMQHORA_FILE",
+        ));
+    };
+    let locations = check_locations(&command)?;
+    match command {
+        Cmd::Init(a) => commands::init(&file, a),
+        command => match amqhora::Container::open(&file, amqhora::OpenOptions::new()) {
+            Err(e) => Err(Failure::from(e).at(&file.display().to_string())),
+            Ok(c) => run(&c, &file, command, locations).map_err(|f| f.with_paths(&c)),
+        },
     }
 }
 
@@ -73,36 +76,40 @@ fn completion(shell: args::CompletionShell) -> ExitCode {
 
 /// Usage errors for location prefixes, before the container is opened:
 /// unknown prefixes anywhere, `host:` where only container paths go.
-fn check_locations(command: &Cmd) {
+/// Returns the locations of `cp`'s arguments, each read once here.
+fn check_locations(command: &Cmd) -> Result<Vec<paths::Location>, Failure> {
     use paths::{Location, in_container, locate};
-    let only = |name: &str, args: &[&String]| {
-        for a in args {
-            in_container(name, a);
-        }
-    };
+    let only = |name: &str, args: &[&String]| args.iter().try_for_each(|a| in_container(name, a));
     match command {
         Cmd::Init(_) | Cmd::Info | Cmd::Completion(_) => {}
-        Cmd::Ls(a) => only("ls", &[&a.path]),
-        Cmd::Tree(a) => only("tree", &[&a.path]),
-        Cmd::Stat(a) => only("stat", &[&a.path]),
-        Cmd::Cat(a) => only("cat", &a.paths.iter().collect::<Vec<_>>()),
-        Cmd::Mkdir(a) => only("mkdir", &a.paths.iter().collect::<Vec<_>>()),
-        Cmd::Rmdir(a) => only("rmdir", &a.paths.iter().collect::<Vec<_>>()),
-        Cmd::Rm(a) => only("rm", &a.paths.iter().collect::<Vec<_>>()),
+        Cmd::Ls(a) => only("ls", &[&a.path])?,
+        Cmd::Tree(a) => only("tree", &[&a.path])?,
+        Cmd::Stat(a) => only("stat", &[&a.path])?,
+        Cmd::Cat(a) => only("cat", &a.paths.iter().collect::<Vec<_>>())?,
+        Cmd::Mkdir(a) => only("mkdir", &a.paths.iter().collect::<Vec<_>>())?,
+        Cmd::Rmdir(a) => only("rmdir", &a.paths.iter().collect::<Vec<_>>())?,
+        Cmd::Rm(a) => only("rm", &a.paths.iter().collect::<Vec<_>>())?,
         Cmd::Mv(a) => {
-            if [&a.src, &a.dest].iter().any(|p| matches!(locate(p), Location::Host(_))) {
-                output::usage("mv between host: and the container is not yet supported; use cp, then rm");
+            for p in [&a.src, &a.dest] {
+                if matches!(locate(p)?, Location::Host(_)) {
+                    return Err(Failure::usage(
+                        "mv between host: and the container is not yet supported; use cp, then rm",
+                    ));
+                }
             }
         }
-        Cmd::Cp(a) => {
-            for p in &a.args {
-                locate(p);
-            }
-        }
+        Cmd::Cp(a) => return a.args.iter().map(|p| locate(p)).collect(),
     }
+    Ok(Vec::new())
 }
 
-fn run(c: &amqhora::Container, command: Cmd) -> Result<Report, Failure> {
+/// Runs `command` on the container `c`, opened from `file`.
+fn run(
+    c: &amqhora::Container,
+    file: &std::path::Path,
+    command: Cmd,
+    locations: Vec<paths::Location>,
+) -> Result<Report, Failure> {
     match command {
         Cmd::Init(_) | Cmd::Completion(_) => unreachable!("handled before opening"),
         Cmd::Info => commands::info(c),
@@ -110,7 +117,7 @@ fn run(c: &amqhora::Container, command: Cmd) -> Result<Report, Failure> {
         Cmd::Tree(a) => commands::tree(c, a),
         Cmd::Stat(a) => commands::stat(c, a),
         Cmd::Cat(a) => content::cat(c, a),
-        Cmd::Cp(a) => commands::cp(c, a),
+        Cmd::Cp(a) => commands::cp(c, file, a, locations),
         Cmd::Mv(a) => commands::mv(c, a),
         Cmd::Mkdir(a) => commands::mkdir(c, a),
         Cmd::Rmdir(a) => commands::rmdir(c, a),

@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::id::Id;
+
 /// Why an operation failed, as the format defines it (SPECIFICATION 3.2). The
 /// strings of [`Code::as_str`] are the same in every implementation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -128,14 +130,21 @@ impl fmt::Display for Code {
 #[non_exhaustive]
 pub enum Error {
     /// A rule of the format; `message` never contains a name, which may be sealed.
+    #[non_exhaustive]
     Format {
         /// The code, the same in every implementation.
         code: Code,
         /// What happened, for people; free text.
         message: String,
+        /// The node, version, signature or key wrapping the check was
+        /// about, where the library knows it: for `NOT_FOUND` the missing
+        /// ID, for `NAME_TAKEN` the folder that has the name, for `IN_TRASH`
+        /// or `NOT_WRITABLE` the node or version. [`Error::subject`]
+        /// returns it.
+        subject: Option<Id>,
     },
     /// An error of SQLite that is not about the format: a busy or full database, for example.
-    Sqlite(rusqlite::Error),
+    Sqlite(SqliteError),
     /// An error of the file system.
     Io(std::io::Error),
     /// A wrong argument or option that the format does not cover, such as a chunk size of 0.
@@ -164,6 +173,40 @@ pub enum Error {
     /// A signature was discarded: the container changed while the signer
     /// ran, so that what it signed is out of date (sign again).
     Signing(String),
+    /// The [`Ed25519Signer`](crate::Ed25519Signer) failed, e.g. a token
+    /// that was unplugged; its error is the
+    /// [`source`](std::error::Error::source). Nothing was stored.
+    Signer(crate::SignerError),
+}
+
+/// An error of SQLite: its message, and the error SQLite's binding gave as
+/// [`std::error::Error::source`].
+pub struct SqliteError(pub(crate) rusqlite::Error);
+
+impl SqliteError {
+    /// SQLite's primary result code, e.g. 5 for `SQLITE_BUSY`; `None` for an
+    /// error of the binding that SQLite did not report.
+    pub fn code(&self) -> Option<i32> {
+        self.0.sqlite_error().map(|e| e.extended_code & 0xff)
+    }
+}
+
+impl fmt::Debug for SqliteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+impl fmt::Display for SqliteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for SqliteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
 }
 
 impl Error {
@@ -173,6 +216,15 @@ impl Error {
     pub fn code(&self) -> Option<Code> {
         match self {
             Error::Format { code, .. } => Some(*code),
+            _ => None,
+        }
+    }
+
+    /// The ID a broken rule of the format is about, where the library knows
+    /// it (see [`Error::Format`]); `None` otherwise.
+    pub fn subject(&self) -> Option<Id> {
+        match self {
+            Error::Format { subject, .. } => *subject,
             _ => None,
         }
     }
@@ -192,19 +244,18 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Format { code, message } if message.is_empty() => write!(f, "amqhora: {code}"),
-            Error::Format { code, message } => write!(f, "amqhora: {code}: {message}"),
-            Error::Sqlite(e) => write!(f, "amqhora: sqlite: {e}"),
-            Error::Io(e) => write!(f, "amqhora: {e}"),
-            Error::InvalidArgument(m) => write!(f, "amqhora: {m}"),
-            Error::Internal(m) => write!(f, "amqhora: internal error: {m}"),
-            Error::ContentChanged => write!(f, "amqhora: the content changed while it was read"),
-            Error::DamagedArchive(m) => write!(f, "amqhora: damaged or unsupported archive: {m}"),
-            Error::UnportableName(m) => write!(f, "amqhora: not a portable file name: {m}"),
-            Error::TooLargeForZip(m) => {
-                write!(f, "amqhora: the export is too large for a ZIP file without ZIP64: {m}")
-            }
-            Error::Signing(m) => write!(f, "amqhora: signature discarded: {m}"),
+            Error::Format { code, message, .. } if message.is_empty() => write!(f, "{code}"),
+            Error::Format { code, message, .. } => write!(f, "{code}: {message}"),
+            Error::Sqlite(e) => write!(f, "sqlite: {e}"),
+            Error::Io(e) => write!(f, "{e}"),
+            Error::InvalidArgument(m) => write!(f, "{m}"),
+            Error::Internal(m) => write!(f, "internal error: {m}"),
+            Error::ContentChanged => write!(f, "the content changed while it was read"),
+            Error::DamagedArchive(m) => write!(f, "damaged or unsupported archive: {m}"),
+            Error::UnportableName(m) => write!(f, "not a portable file name: {m}"),
+            Error::TooLargeForZip(m) => write!(f, "the export is too large for a ZIP file without ZIP64: {m}"),
+            Error::Signing(m) => write!(f, "signature discarded: {m}"),
+            Error::Signer(e) => write!(f, "the signer failed: {e}"),
         }
     }
 }
@@ -214,19 +265,41 @@ impl std::error::Error for Error {
         match self {
             Error::Sqlite(e) => Some(e),
             Error::Io(e) => Some(e),
+            Error::Signer(e) => Some(e.as_ref()),
             _ => None,
         }
     }
 }
 
-impl From<rusqlite::Error> for Error {
-    fn from(e: rusqlite::Error) -> Self {
-        Error::Sqlite(e)
+/// The library's error for an error of SQLite's binding. A function, not a
+/// `From`, so that no type of the binding is part of the public API.
+pub(crate) fn sqlite(e: rusqlite::Error) -> Error {
+    Error::Sqlite(SqliteError(e))
+}
+
+/// `?` for a result of SQLite's binding: `.db()?`.
+pub(crate) trait Db<T> {
+    /// The result with the library's error.
+    fn db(self) -> Result<T>;
+}
+
+impl<T> Db<T> for rusqlite::Result<T> {
+    fn db(self) -> Result<T> {
+        self.map_err(sqlite)
     }
 }
 
+/// An I/O error as it is, or the [`Error`] inside one: the error of a read
+/// of a [`ContentReader`](crate::ContentReader) converts back into the
+/// library's error.
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
+        if e.get_ref().is_some_and(|inner| inner.is::<Error>()) {
+            match e.into_inner().map(|inner| inner.downcast::<Error>()) {
+                Some(Ok(inner)) => return *inner,
+                _ => unreachable!("checked to hold an Error"),
+            }
+        }
         Error::Io(e)
     }
 }
@@ -236,7 +309,12 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// A broken rule of the format.
 pub(crate) fn fail(code: Code, message: impl Into<String>) -> Error {
-    Error::Format { code, message: message.into() }
+    Error::Format { code, message: message.into(), subject: None }
+}
+
+/// A broken rule of the format about `subject`.
+pub(crate) fn fail_at(code: Code, subject: Id, message: impl Into<String>) -> Error {
+    Error::Format { code, message: message.into(), subject: Some(subject) }
 }
 
 impl Error {
@@ -245,10 +323,12 @@ impl Error {
     /// their codes and kinds, and their messages as text.
     pub(crate) fn duplicate(&self) -> Error {
         match self {
-            Error::Format { code, message } => Error::Format { code: *code, message: message.clone() },
-            Error::Sqlite(e) => {
+            Error::Format { code, message, subject } => {
+                Error::Format { code: *code, message: message.clone(), subject: *subject }
+            }
+            Error::Sqlite(SqliteError(e)) => {
                 let code = e.sqlite_error().copied().unwrap_or(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR));
-                Error::Sqlite(rusqlite::Error::SqliteFailure(code, Some(e.to_string())))
+                sqlite(rusqlite::Error::SqliteFailure(code, Some(e.to_string())))
             }
             Error::Io(e) => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
             Error::InvalidArgument(m) => Error::InvalidArgument(m.clone()),
@@ -258,6 +338,7 @@ impl Error {
             Error::UnportableName(m) => Error::UnportableName(m.clone()),
             Error::TooLargeForZip(m) => Error::TooLargeForZip(m.clone()),
             Error::Signing(m) => Error::Signing(m.clone()),
+            Error::Signer(e) => Error::Signer(e.to_string().into()),
         }
     }
 }
@@ -265,7 +346,7 @@ impl Error {
 /// The SQLite error code of `e`, if it is one.
 pub(crate) fn sqlite_code(e: &Error) -> Option<rusqlite::ErrorCode> {
     match e {
-        Error::Sqlite(e) => e.sqlite_error_code(),
+        Error::Sqlite(e) => e.0.sqlite_error_code(),
         _ => None,
     }
 }

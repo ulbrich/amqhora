@@ -12,7 +12,11 @@ class DetailsPane extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final details = ref.watch(selectedNodeDetailsProvider);
+    // the last details stay on screen while the next ones load
+    final loaded = ref.watch(selectedNodeDetailsProvider);
+    if (currentError(loaded) case final error?) return ReadFailed(error: error);
+    if (loaded.isLoading && !loaded.hasValue) return const Center(child: CircularProgressIndicator());
+    final details = loaded.value;
     return details == null ? const _ContainerOverview() : _NodeView(details: details);
   }
 }
@@ -82,7 +86,9 @@ class _ContainerOverview extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final summary = ref.watch(containerSummaryProvider);
+    final loaded = ref.watch(containerSummaryProvider);
+    if (currentError(loaded) case final error?) return ReadFailed(error: error);
+    final summary = loaded.value;
     if (summary == null) return const SizedBox.shrink();
     final info = summary.info;
     return ListView(
@@ -97,6 +103,16 @@ class _ContainerOverview extends ConsumerWidget {
             _Field('Container ID', '${info.containerId}', monospace: true),
             _Field('Format version', '${info.formatVersion} (readers need ${info.minReaderVersion})'),
             _Field('Chunk size', formatBinaryBytes(info.chunkSize)),
+            // the app opens files without requireLimits, since the SQLite
+            // package:sqlite3 bundles cannot bound values (see openSource);
+            // this tells the user what that means for the open file
+            _Field(
+              'Value limits',
+              info.limitsEnforced
+                  ? 'Enforced (rule R10)'
+                  : 'Not enforced: this SQLite cannot bound values, so a damaged or hostile file can make it '
+                        'allocate up to 1 GB per value',
+            ),
           ],
         ),
         _Section(

@@ -103,4 +103,141 @@ def Op.apply : Op → State → Except Error State
   | .registerExtension name purpose owner now => Amqhora.registerExtension name purpose owner now
   | .removeExtension name => Amqhora.removeExtension name
 
+/-- Every operation's checks in state `s`, in order: `apply` fails with the
+error of the first that fails (`Op.apply_runChecks`). No wildcard: a new
+constructor must list its checks here. -/
+def Op.checks : Op → State → List Check
+  | .createFolder id parent name _, s => createNode.checks id parent name false s
+  | .createFile id parent name _, s => createNode.checks id parent name false s
+  | .rename id name _, s => rename.checks id name s
+  | .move id parent _, s => move.checks id parent s
+  | .moveAs id parent name _, s => moveAs.checks id parent name s
+  | .softDelete id _, s => softDelete.checks id s
+  | .restore id newName _, s => restore.checks id newName s
+  | .purge id, s => purge.checks id s
+  | .setDeletable id _ _, s => setDeletable.checks id s
+  | .setWritable id _ _, s => setWritable.checks id s
+  | .write file vid _ mediaType comment createdBy _, s =>
+    writeAs.checks false file vid mediaType comment createdBy s
+  | .setHead file version _, s => setHead.checks file version s
+  | .revert file version vid comment createdBy _, s => revert.checks file version vid comment createdBy s
+  | .setProperty key value, _ => setProperty.checks key value
+  | .removeProperty _, _ => []
+  | .softDeleteVersion file version _, s => softDeleteVersion.checks file version s
+  | .restoreVersion file version, s => restoreVersion.checks file version s
+  | .setKeepCopies file _ _, s => setKeepCopies.checks file s
+  | .emptyTrash, _ => []
+  | .gcBlobs, _ => []
+  | .setPreview node image maxPx _, s => setPreview.checks node image maxPx s
+  | .useAsContainerPreview node _, s => useAsContainerPreview.checks node s
+  | .removePreviews node, s => removePreviews.checks node s
+  | .signVersion file version sid signer _ _, s => signVersion.checks file version sid signer s
+  | .signContainer sid signer _ _, s => signContainer.checks sid signer s
+  | .verify sid, s => verify.checks sid s
+  | .addKey wid secret label _ _ _, s => addKey.checks wid secret label s
+  | .unlock secret, s => unlock.checks secret s
+  | .lock, _ => []
+  | .removeKey wid, s => removeKey.checks wid s
+  | .createSealed _ id parent name _, s => createNode.checks id parent name true s
+  | .writeSealed file vid _ mediaType comment createdBy _, s =>
+    writeAs.checks true file vid mediaType comment createdBy s
+  | .copy id parent name ids _, s => copy.checks id parent name ids s
+  | .sealNode id, s => sealNode.checks id s
+  | .rekey wid secret label _ _ _, s => rekey.checks wid secret label s
+  | .createFileWithContent id parent name nameSealed vid _ mediaType comment createdBy sealed now, s =>
+    createFileWithContent.checks id parent name nameSealed vid mediaType comment createdBy sealed now s
+  | .setNodeProperty id key value, s => setNodeProperty.checks id key value s
+  | .removeNodeProperty id _, s => removeNodeProperty.checks id s
+  | .registerExtension name purpose owner _, _ => registerExtension.checks name purpose owner
+  | .removeExtension _, _ => []
+
+/-- Every operation is its checks and an effect. -/
+theorem Op.apply_runChecks (op : Op) (s : State) :
+    ∃ effect, op.apply s = runChecks (op.checks s) effect := by
+  cases op <;> first | exact ⟨_, rfl⟩ | exact ⟨fun _ => _, rfl⟩
+
+/-- An operation fails with `e` exactly when one of its checks fails with `e`
+and every check before it passes. -/
+theorem Op.apply_error_iff {op : Op} {s : State} {e : Error} :
+    op.apply s = .error e ↔
+      ∃ i, ∃ h : i < (op.checks s).length, (op.checks s)[i].fails = true ∧ (op.checks s)[i].error = e ∧
+        ∀ j (hj : j < i), (op.checks s)[j].fails = false := by
+  obtain ⟨effect, h⟩ := op.apply_runChecks s
+  rw [h, runChecks_error_iff]
+
+/-- An operation succeeds exactly when none of its checks fails. -/
+theorem Op.apply_ok_iff {op : Op} {s : State} :
+    (∃ s', op.apply s = .ok s') ↔ ∀ c ∈ op.checks s, c.fails = false := by
+  obtain ⟨effect, h⟩ := op.apply_runChecks s
+  rw [h]
+  constructor
+  · rintro ⟨s', hs⟩; exact (runChecks_ok_iff.1 hs).1
+  · intro hc; exact ⟨effect (), runChecks_ok_iff.2 ⟨hc, rfl⟩⟩
+
+/-- The name of an operation's constructor. No wildcard: a new constructor
+needs a name, and `Op.mem_names` then needs it in `Op.names`. The conformance
+generator fails unless a step of every name ran (`Coverage.ran`). The
+check-order table of SPECIFICATION 3.3 has a row per test name, not per
+constructor: `createSealed` shares `create_folder` and `create_file` with
+`createFolder` and `createFile`, and `writeSealed` shares `write` with
+`write`. One run of `createSealed`, of either kind, counts for it. -/
+def Op.name : Op → String
+  | .createFolder .. => "createFolder"
+  | .createFile .. => "createFile"
+  | .rename .. => "rename"
+  | .move .. => "move"
+  | .moveAs .. => "moveAs"
+  | .softDelete .. => "softDelete"
+  | .restore .. => "restore"
+  | .purge .. => "purge"
+  | .setDeletable .. => "setDeletable"
+  | .setWritable .. => "setWritable"
+  | .write .. => "write"
+  | .setHead .. => "setHead"
+  | .revert .. => "revert"
+  | .setProperty .. => "setProperty"
+  | .removeProperty .. => "removeProperty"
+  | .softDeleteVersion .. => "softDeleteVersion"
+  | .restoreVersion .. => "restoreVersion"
+  | .setKeepCopies .. => "setKeepCopies"
+  | .emptyTrash .. => "emptyTrash"
+  | .gcBlobs .. => "gcBlobs"
+  | .setPreview .. => "setPreview"
+  | .useAsContainerPreview .. => "useAsContainerPreview"
+  | .removePreviews .. => "removePreviews"
+  | .signVersion .. => "signVersion"
+  | .signContainer .. => "signContainer"
+  | .verify .. => "verify"
+  | .addKey .. => "addKey"
+  | .unlock .. => "unlock"
+  | .lock .. => "lock"
+  | .removeKey .. => "removeKey"
+  | .createSealed .. => "createSealed"
+  | .writeSealed .. => "writeSealed"
+  | .copy .. => "copy"
+  | .sealNode .. => "sealNode"
+  | .rekey .. => "rekey"
+  | .createFileWithContent .. => "createFileWithContent"
+  | .setNodeProperty .. => "setNodeProperty"
+  | .removeNodeProperty .. => "removeNodeProperty"
+  | .registerExtension .. => "registerExtension"
+  | .removeExtension .. => "removeExtension"
+
+/-- Every operation's name, once. -/
+def Op.names : List String :=
+  ["createFolder", "createFile", "rename", "move", "moveAs", "softDelete", "restore", "purge", "setDeletable",
+   "setWritable", "write", "setHead", "revert", "setProperty", "removeProperty", "softDeleteVersion",
+   "restoreVersion", "setKeepCopies", "emptyTrash", "gcBlobs", "setPreview", "useAsContainerPreview",
+   "removePreviews", "signVersion", "signContainer", "verify", "addKey", "unlock", "lock", "removeKey",
+   "createSealed", "writeSealed", "copy", "sealNode", "rekey", "createFileWithContent", "setNodeProperty",
+   "removeNodeProperty", "registerExtension", "removeExtension"]
+
+/-- `Op.names` is complete: a new constructor breaks the build until it is listed. -/
+theorem Op.mem_names (op : Op) : op.name ∈ Op.names := by
+  cases op <;> simp [Op.name, Op.names]
+
+/-- No two constructors share a name. -/
+theorem Op.names_nodup : Op.names.Nodup := by
+  decide
+
 end Amqhora

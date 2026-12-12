@@ -68,6 +68,46 @@ class StreamingTest {
     }
 
     @Test
+    fun readAfterCloseIsAContentReadException() {
+        val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+        val f = c.createFile(Id.ROOT, "f")
+        c.write(f, text, "text/plain")
+        val r = c.openReader(f)
+        assertEquals('0'.code, r.read())
+        c.close()
+        // the first chunk is read; the next needs the container
+        r.readNBytes(3)
+        val e = assertFailsWith<ContentReadException> { r.read() }
+        assertIs<ContainerClosedException>(e.error)
+        // and stays failed
+        assertFailsWith<ContentReadException> { r.read(ByteArray(4)) }
+    }
+
+    @Test
+    fun closedBetweenThePassesOfAStreamedWrite() {
+        // the stream closes the container while it is read: the next step that needs the lock fails
+        fun closing(c: Container, after: Int): InputStream = object : InputStream() {
+            var left = after
+
+            override fun read(): Int {
+                if (left-- == 0) c.close()
+                return if (left < -1) -1 else 'x'.code
+            }
+        }
+        for (after in listOf(0, 1, 9)) {
+            val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+            val f = c.createFile(Id.ROOT, "f")
+            assertFailsWith<ContainerClosedException>("after $after") {
+                c.writeFrom(f, closing(c, after), "text/plain")
+            }
+            val (d, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+            assertFailsWith<ContainerClosedException>("after $after") {
+                d.createFileFrom(Id.ROOT, "g", closing(d, after), "text/plain")
+            }
+        }
+    }
+
+    @Test
     fun singleBytesAndSkips() {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {

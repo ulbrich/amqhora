@@ -3,9 +3,6 @@
 use std::fmt;
 use std::str::FromStr;
 
-use rusqlite::ToSql;
-use rusqlite::types::{FromSql, FromSqlResult, ToSqlOutput, ValueRef};
-
 use crate::error::{Error, Result};
 
 /// Identifies a node, version, signature or key: a UUID, stored as 16 bytes.
@@ -105,17 +102,10 @@ impl FromStr for Id {
     }
 }
 
-impl ToSql for Id {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(&self.0)))
-    }
-}
-
-/// A stored ID: a BLOB of 16 bytes. Anything else is damage, which
-/// the library reports as `CORRUPT`.
-impl FromSql for Id {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        <[u8; 16]>::column_result(value).map(Id)
+impl Id {
+    /// The ID as an SQL parameter: its 16 bytes as a BLOB.
+    pub(crate) fn sql(&self) -> &[u8; 16] {
+        &self.0
     }
 }
 
@@ -148,16 +138,34 @@ impl fmt::Debug for ContentHash {
     }
 }
 
-impl ToSql for ContentHash {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::Borrowed(ValueRef::Blob(&self.0)))
+impl ContentHash {
+    /// The hash as an SQL parameter: its 32 bytes as a BLOB.
+    pub(crate) fn sql(&self) -> &[u8; 32] {
+        &self.0
     }
 }
 
-/// A stored hash: a BLOB of 32 bytes.
-impl FromSql for ContentHash {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        <[u8; 32]>::column_result(value).map(ContentHash)
+/// An optional ID or hash as an SQL parameter: `NULL` for `None`. The
+/// conversions are crate-private, so that no trait of SQLite's binding is
+/// part of the public API.
+pub(crate) trait OptionSql {
+    /// The bytes bound as a BLOB.
+    type Bytes;
+    /// The bytes, or `NULL`.
+    fn sql(&self) -> Option<&Self::Bytes>;
+}
+
+impl OptionSql for Option<Id> {
+    type Bytes = [u8; 16];
+    fn sql(&self) -> Option<&[u8; 16]> {
+        self.as_ref().map(|id| &id.0)
+    }
+}
+
+impl OptionSql for Option<ContentHash> {
+    type Bytes = [u8; 32];
+    fn sql(&self) -> Option<&[u8; 32]> {
+        self.as_ref().map(|h| &h.0)
     }
 }
 

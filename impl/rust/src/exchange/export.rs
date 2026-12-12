@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::write::ZlibEncoder;
-use rusqlite::{OpenFlags, params};
+use rusqlite::OpenFlags;
 
 use super::{Archive, SQLAR_DIRECTORY, SQLAR_FILE, must_not_exist, random_suffix, rename_no_replace};
 use crate::container::{Container, Inner, open_database, remove_database_files};
 use crate::content::Version;
-use crate::error::{Code, Error, Result, fail};
+use crate::error::{Code, Db, Error, Result, fail, fail_at, sqlite};
 use crate::id::Id;
 use crate::node::Node;
 use crate::validation::{MAX_DEPTH, valid_name};
@@ -117,10 +117,10 @@ impl Container {
         self.view(|i| {
             let folder = i.existing(from)?;
             if folder.is_file() {
-                return Err(fail(Code::NotAFolder, format!("node {from} is a file")));
+                return Err(fail_at(Code::NotAFolder, from, format!("node {from} is a file")));
             }
             if i.in_trash(from)? {
-                return Err(fail(Code::InTrash, format!("node {from} is in the trash")));
+                return Err(fail_at(Code::InTrash, from, format!("node {from} is in the trash")));
             }
             let items = i.export_items(from)?;
             must_not_exist(path)?;
@@ -210,8 +210,12 @@ fn reserved_name(name: &str) -> bool {
     }
 }
 
-/// Whether a name can be a file name everywhere.
-fn portable(name: &str) -> bool {
+/// Whether a name can be a file name everywhere, as an export to a folder
+/// requires: none of `\ : * ? " < > |`, no dot or space at the end, not a
+/// name Windows reserves such as `CON` or `nul.txt`. The rule is the same on
+/// every platform. Two names in one folder must also differ in
+/// [`portable_name_key`].
+pub fn portable_name(name: &str) -> bool {
     !(name.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
         || name.ends_with('.')
         || name.ends_with(' ')
@@ -248,8 +252,9 @@ fn temp_folder(path: &Path) -> Result<TempFolder> {
 
 /// `name` with every character replaced by its simple lowercase mapping
 /// (`UnicodeData.txt`, field 13): one character for one, without the rule
-/// for a final sigma, so `İ` (U+0130) becomes `i`.
-fn simple_lowercase(name: &str) -> String {
+/// for a final sigma, so `İ` (U+0130) becomes `i`. Two names in one folder
+/// that map to the same key clash in an export to a folder.
+pub fn portable_name_key(name: &str) -> String {
     name.chars()
         .map(|c| {
             let mut lower = c.to_lowercase();
@@ -269,11 +274,11 @@ fn export_folder(i: &Inner, path: &Path, items: &[ExportItem]) -> Result<()> {
     let mut seen = HashSet::new();
     for item in items {
         let name = item.path.rsplit('/').next().unwrap_or_default();
-        if !portable(name) {
+        if !portable_name(name) {
             return Err(Error::UnportableName(format!("the name of node {}", item.id)));
         }
         // the parent's path is checked already, so a clash is between siblings
-        if !seen.insert(simple_lowercase(&item.path)) {
+        if !seen.insert(portable_name_key(&item.path)) {
             return Err(Error::UnportableName(format!(
                 "the name of node {} differs from another only in case",
                 item.id
@@ -351,10 +356,11 @@ fn export_sqlar(i: &Inner, path: &Path, items: &[ExportItem]) -> Result<()> {
     fs::OpenOptions::new().write(true).create_new(true).open(path)?;
     let written = (|| -> Result<()> {
         let mut db = open_database(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-        db.execute_batch("CREATE TABLE sqlar(name TEXT PRIMARY KEY, mode INT, mtime INT, sz INT, data BLOB)")?;
-        let tx = db.transaction()?;
+        db.execute_batch("CREATE TABLE sqlar(name TEXT PRIMARY KEY, mode INT, mtime INT, sz INT, data BLOB)").db()?;
+        let tx = db.transaction().db()?;
         {
-            let mut insert = tx.prepare("INSERT INTO sqlar (name, mode, mtime, sz, data) VALUES (?, ?, ?, ?, ?)")?;
+            let mut insert =
+                tx.prepare("INSERT INTO sqlar (name, mode, mtime, sz, data) VALUES (?, ?, ?, ?, ?)").db()?;
             for item in items {
                 let (mut mode, mut size, mut data) = (SQLAR_DIRECTORY, 0, None);
                 if item.is_file() {
@@ -370,11 +376,11 @@ fn export_sqlar(i: &Inner, path: &Path, items: &[ExportItem]) -> Result<()> {
                     }
                     data = Some(if !packed.is_empty() && packed.len() < content.len() { packed } else { content });
                 }
-                insert.execute(params![item.path, mode, item.modified.div_euclid(1000), size, data])?;
+                insert.execute(params![item.path, mode, item.modified.div_euclid(1000), size, data]).db()?;
             }
         }
-        tx.commit()?;
-        db.close().map_err(|(_, e)| Error::Sqlite(e))
+        tx.commit().db()?;
+        db.close().map_err(|(_, e)| sqlite(e))
     })();
     if written.is_err() {
         remove_database_files(path);
@@ -408,12 +414,12 @@ mod tests {
     // character (decision D4).
     #[test]
     fn simple_lowercase_mapping() {
-        assert_eq!(simple_lowercase("ABC"), "abc");
-        assert_eq!(simple_lowercase("\u{130}"), "i"); // İ: one character, not two
-        assert_eq!(simple_lowercase("ΟΔΟΣ"), "οδοσ"); // no final sigma
-        assert_eq!(simple_lowercase("ς"), "ς");
-        assert_eq!(simple_lowercase("ẞ"), "ß");
-        assert_ne!(simple_lowercase("ß"), simple_lowercase("ss"));
+        assert_eq!(portable_name_key("ABC"), "abc");
+        assert_eq!(portable_name_key("\u{130}"), "i"); // İ: one character, not two
+        assert_eq!(portable_name_key("ΟΔΟΣ"), "οδοσ"); // no final sigma
+        assert_eq!(portable_name_key("ς"), "ς");
+        assert_eq!(portable_name_key("ẞ"), "ß");
+        assert_ne!(portable_name_key("ß"), portable_name_key("ss"));
     }
 
     // An export that would need ZIP64 fails before anything is written.

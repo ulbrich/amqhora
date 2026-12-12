@@ -46,14 +46,13 @@ int? _limit(Database db, int id, int value) {
 /// Rule R10 on [db]: defensive (the schema cannot be written directly, nor
 /// the file damaged through SQL), no trusted schema, and, where the SQLite
 /// library allows it, bounded lengths of values and SQL. SQLite keeps none
-/// of this in the file.
-void makeDefensive(CommonDatabase db) {
+/// of this in the file. Returns whether the lengths are bounded: not if the
+/// SQLite library lacks `sqlite3_limit`.
+bool makeDefensive(CommonDatabase db) {
   db.config.setIntConfig(_dbconfigDefensive, 1);
   db.config.setIntConfig(_dbconfigTrustedSchema, 0);
-  if (db is Database) {
-    _limit(db, _limitLength, maxValueBytes);
-    _limit(db, _limitSqlLength, maxSqlBytes);
-  }
+  if (db is! Database) return false;
+  return _limit(db, _limitLength, maxValueBytes) != null && _limit(db, _limitSqlLength, maxSqlBytes) != null;
 }
 
 /// The current value of a length limit of [db], for tests: `length` or

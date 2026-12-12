@@ -6,6 +6,13 @@ defaultTargets = ["Amqhora", "vectors"]
 [[lean_lib]]
 name = "Amqhora"
 
+# The generator's modules (`Vectors/`): JSON, the harness, pseudo-random
+# sequences, crypto vectors and one file of scenarios per slice.
+[[lean_lib]]
+name = "VectorsLib"
+roots = ["Vectors"]
+globs = ["Vectors.+"]
+
 # The generator of conformance/exchange.json (SPECIFICATION 2.13), which `vectors` calls.
 [[lean_lib]]
 name = "ExchangeVectors"

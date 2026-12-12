@@ -67,8 +67,11 @@ func (g Search) Query(ctx context.Context, query string, limit int) (hits []Sear
 	if limit < 1 || limit > MaxSearchLimit {
 		return nil, fail(CodeInvalidQuery, "the limit %d is not between 1 and %d", limit, MaxSearchLimit)
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	hits = []SearchHit{}
 	err = c.refreshSearch(ctx, func() error {
 		rows, err := c.conn.QueryContext(ctx,
@@ -114,7 +117,7 @@ func queryError(ctx context.Context, err error) error {
 	}
 	var se interface{ Code() int }
 	if errors.As(err, &se) && se.Code()&0xff == 1 { // SQLITE_ERROR
-		return fail(CodeInvalidQuery, "%v", err)
+		return failWith(CodeInvalidQuery, err, "SQLite refuses the query")
 	}
 	return err
 }
@@ -123,16 +126,22 @@ func queryError(ctx context.Context, err error) error {
 // this by itself; Refresh lets an app do it at a time of its choosing.
 func (g Search) Refresh(ctx context.Context) error {
 	c := g.c
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return c.refreshSearch(ctx, nil)
 }
 
 // Drop removes the index from the file; the next search builds it again.
 func (g Search) Drop(ctx context.Context) error {
 	c := g.c
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	c.searchTrusted = false
 	defer c.conn.forget()
 	return c.transaction(ctx, true, func() error { return c.dropSearch(ctx) })
@@ -166,7 +175,7 @@ func (d searchDoc) sameRow(e searchDoc) bool {
 
 // refreshSearch brings cache_search up to date, then runs then, all in one
 // write transaction, so that no other connection can write the index in
-// between; the caller holds c.mu. An index the library did not make or
+// between; the caller holds the lock. An index the library did not make or
 // refresh on this connection, with other SQL, or that another connection may
 // have written since (PRAGMA data_version, read under the write lock), is
 // not trusted: it is dropped and built from scratch, so a damaged table in

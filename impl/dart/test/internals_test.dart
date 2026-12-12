@@ -7,7 +7,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
-import 'package:amqhora/src/container.dart' show debugBlobChecks;
+import 'package:amqhora/src/testing.dart';
 import 'package:amqhora/src/hashing.dart';
 import 'package:crypto/crypto.dart' as dart_crypto;
 import 'package:path/path.dart' as p;
@@ -34,7 +34,7 @@ Uint8List pattern(int length) => Uint8List.fromList([for (var i = 0; i < length;
 
 void main() {
   group('hashing', () {
-    tearDown(() => debugUseHashBackend(null));
+    tearDown(() => useHashBackendForTesting(null));
 
     test('the backend with hardware SHA is chosen where there is one', () {
       Sodium.instance;
@@ -52,7 +52,7 @@ void main() {
 
     test('a backend that is not here cannot be chosen', () {
       for (final b in HashBackend.values) {
-        if (!availableHashBackends.contains(b)) expect(() => debugUseHashBackend(b), throwsStateError);
+        if (!availableHashBackends.contains(b)) expect(() => useHashBackendForTesting(b), throwsStateError);
       }
     });
 
@@ -64,7 +64,7 @@ void main() {
             markTestSkipped('${backend.name} is not available here');
             return;
           }
-          debugUseHashBackend(backend);
+          useHashBackendForTesting(backend);
         });
 
         bool skip() => !availableHashBackends.contains(backend);
@@ -189,18 +189,18 @@ void main() {
 
         test('closing frees the native context', () {
           if (skip()) return;
-          final before = debugOpenHashContexts;
+          final before = openHashContextsForTesting;
           final open = [for (var i = 0; i < 50; i++) i.isEven ? Sha256Hasher() : Sha256Hasher.hmac(pattern(i))];
           for (final h in open) {
             h.add(pattern(100));
           }
           if (backend == HashBackend.commonCrypto || backend == HashBackend.libcrypto) {
-            expect(debugOpenHashContexts, before + 50);
+            expect(openHashContextsForTesting, before + 50);
           }
           for (final h in open) {
             h.close();
           }
-          expect(debugOpenHashContexts, before);
+          expect(openHashContextsForTesting, before);
         });
       });
     }
@@ -215,7 +215,7 @@ void main() {
       c.write(plain, pattern(4321), mediaType: 'application/octet-stream');
       c.write(sealed, pattern(2500), mediaType: 'application/octet-stream', sealed: true);
       final dump = c.maintenance.dump();
-      debugUseHashBackend(HashBackend.dart);
+      useHashBackendForTesting(HashBackend.dart);
       expect(c.read(plain), pattern(4321));
       expect(c.read(sealed), pattern(2500));
       expect(c.maintenance.check(), isEmpty);
@@ -260,7 +260,7 @@ void main() {
       final x = openContainer(p.join(dir.path, 'a.amqhora')), y = openContainer(p.join(dir.path, 'b.amqhora'));
       addTearDown(x.close);
       addTearDown(y.close);
-      y.createFile('new', parent: folder);
+      y.createFile('new', into: folder);
       x.trash.delete(folder);
       x.merge(y);
       expect(x.maintenance.check(), isEmpty);
@@ -291,9 +291,9 @@ void main() {
         c.write(c.createFile('f$i'), pattern(1000), mediaType: 'text/plain');
       }
       c.write(c.createFile('other'), Uint8List.fromList(utf8.encode('other')), mediaType: 'text/plain');
-      final before = debugBlobChecks;
+      final before = blobChecksForTesting;
       c.encryption.seal(NodeId.root);
-      expect(debugBlobChecks - before, 2);
+      expect(blobChecksForTesting - before, 2);
       expect(c.maintenance.check(), isEmpty);
       for (final n in c.children(NodeId.root)) {
         expect(c.read(n.id), n.name == 'other' ? utf8.encode('other') : pattern(1000));

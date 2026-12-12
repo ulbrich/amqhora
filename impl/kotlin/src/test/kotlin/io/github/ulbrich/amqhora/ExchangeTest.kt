@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 import java.util.zip.Deflater
+import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -839,6 +840,31 @@ class ExchangeTest {
         }
     }
 
+    // `null` from a Java `mediaTypeOf` is the caller's mistake, not application/octet-stream, and imports nothing.
+    @Test
+    fun importNullMediaTypeFails() {
+        val dir = tempDir()
+        Files.writeString(dir.resolve("a"), "x")
+        // what a Java lambda returning null gives
+        val javaNull =
+            java.lang.reflect.Proxy.newProxyInstance(
+                MediaTypeOf::class.java.classLoader,
+                arrayOf(MediaTypeOf::class.java),
+            ) {
+                _,
+                _,
+                _,
+                ->
+                null
+            } as MediaTypeOf
+        testContainer(tempDir().resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            assertFailsWith<IllegalArgumentException> {
+                c.import(dir, Archive.FOLDER, Id.ROOT, ImportOptions(mediaTypeOf = javaNull))
+            }
+            assertEquals(emptyList(), c.children(Id.ROOT))
+        }
+    }
+
     // The `mediaTypeOf` callback runs before `import` takes the container's lock, so it may call the container, also
     // from another thread.
     @Test
@@ -1127,23 +1153,62 @@ class ExchangeTest {
         assertNotEquals(simpleLowercase("ss"), simpleLowercase("ß"))
     }
 
-    // An import entry larger than a chunk that changes between the pass that hashes it and the pass that stores it
-    // fails, and nothing is stored under the first pass's hash.
+    // An import reads the archive with no lock held: other calls run between its entries.
     @Test
-    fun importedContentThatChangesFails() {
-        Container.createInMemory(CreateOptions(chunkSize = 4)).use { c ->
-            val f = c.createFile(Id.ROOT, "f")
+    fun importReadsTheArchiveWithoutTheLock() {
+        val src = writeFiles(tempDir().resolve("src"), "a.txt" to "a", "d/b.txt" to "b")
+        Container.createInMemory().use { c ->
+            var others = 0
+            c.beforeImportRead = { _ ->
+                val other = thread { c.root().also { others++ } }
+                other.join(10_000)
+                assertFalse(other.isAlive, "the import held the lock while it read")
+            }
+            assertEquals(2, c.import(src, Archive.FOLDER))
+            assertEquals(2, others)
+            assertEquals("b", String(c.read(c.nodeAt("d/b.txt").id)!!))
+        }
+    }
+
+    // A sealed import into a container that is unlocked while the import reads: the content staged while it was locked
+    // is hashed with the data key when it is stored, not refused with LOCKED.
+    @Test
+    fun sealedImportUnlockedWhileReading() {
+        val src = writeFiles(tempDir().resolve("src"), "a.txt" to "a", "d/b.txt" to "b")
+        Container.createInMemory(cheap(4 shl 20)).use { c ->
+            c.encryption.addPassword("pw")
+            c.encryption.lock()
+            c.beforeImportRead = { k -> if (k == 0) c.encryption.unlock("pw") }
+            assertEquals(2, c.import(src, Archive.FOLDER, Id.ROOT, ImportOptions(sealed = true)))
+            c.beforeImportRead = null
+            val b = c.nodeAt("d/b.txt")
+            assertTrue(b.nameSealed)
+            assertEquals("b", String(c.read(b.id)!!))
+            assertEquals(emptyList(), c.maintenance.check())
+        }
+    }
+
+    // An entry that fails to read fails the import where it is: nothing after it is read, and an earlier entry's error
+    // wins.
+    @Test
+    fun importStopsReadingAtAFailedEntry() {
+        val src = writeFiles(tempDir().resolve("src"), "a.txt" to "a", "b.txt" to "b", "c.txt" to "c")
+        Container.createInMemory().use { c ->
+            val read = ArrayList<Int>()
+            c.beforeImportRead = { k ->
+                read.add(k)
+                // longer than listed: content that changed
+                if (k == 1) Files.writeString(src.resolve("b.txt"), "longer")
+            }
             val before = c.maintenance.dump()
-            var opened = 0
-            val open = {
-                opened++
-                val content = if (opened == 1) "0123456789" else "abcdefghij"
-                ByteArrayInputStream(content.toByteArray()) as InputStream
-            }
-            assertFailsWith<DamagedArchiveException> {
-                c.change { s, _ -> s.writeItem(f, 10, open, "text/plain", false) }
-            }
-            assertEquals(before, c.maintenance.dump(), "the failed import left changes")
+            assertDamaged("b.txt grew") { c.import(src, Archive.FOLDER) }
+            assertEquals(listOf(0, 1), read)
+            assertEquals(before, c.maintenance.dump(), "the failed import changed something")
+            Files.writeString(src.resolve("b.txt"), "b")
+            c.createFile(Id.ROOT, "a.txt")
+            read.clear()
+            assertCode(Code.NAME_TAKEN) { c.import(src, Archive.FOLDER) }
+            assertEquals(listOf(0, 1), read)
         }
     }
 

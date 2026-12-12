@@ -1,14 +1,42 @@
 part of 'container.dart';
 
-/// For tests: how many times the content of a blob has been checked before
-/// it is sealed or sealed again.
-int debugBlobChecks = 0;
+/// How many times the content of a blob has been checked before it is
+/// sealed or sealed again; tests read it ([blobChecksForTesting]).
+int _blobChecks = 0;
+
+/// For tests only, not exported: how many times the content of a blob has
+/// been checked before it is sealed or sealed again.
+@visibleForTesting
+int get blobChecksForTesting => _blobChecks;
+
+/// What [_Sealing._checkSeal] finds: everything plain in a subtree, checked.
+typedef _SealPlan = ({
+  List<NodeId> subtree,
+  List<({VersionId id, NodeId node, Uint8List hash, Object? comment, Object? createdBy})> versions,
+  Map<String, Uint8List> sealedHashes,
+  List<AmqhoraNode> names,
+});
+
+/// What [_Sealing._checkRekey] finds: everything sealed, opened with the
+/// data key.
+typedef _RekeyPlan = ({
+  List<({Uint8List id, String name})> names,
+  List<({Uint8List id, String column, Uint8List plain})> texts,
+  List<Uint8List> blobs,
+  List<({Uint8List node, int maxPx, Uint8List plain})> previews,
+});
 
 /// Sealing what is already stored, and replacing the data key.
 extension _Sealing on AmqhoraContainer {
-  void _sealNode(NodeId node) => _transaction(() {
-    _existing(node);
-    _requireKey();
+  void _sealNode(NodeId node) => _transaction(() => _applySeal(_checkSeal(node)));
+
+  /// Order: SPECIFICATION 3.3, `seal`, then the damage that sealing would
+  /// meet (`CORRUPT`), before anything is written: the content, sealed
+  /// comments and authors, sealed names.
+  _SealPlan _checkSeal(NodeId node) {
+    _need(this.node(node), AmqhoraErrorCode.notFound, 'No node $node');
+    _ensure(_hasKey, AmqhoraErrorCode.notEncrypted, AmqhoraContainer._noKeys);
+    _ensure(_key != null, AmqhoraErrorCode.locked, AmqhoraContainer._locked);
     // the order of the random draws (conformance/README.md): comments and
     // authors by version ID, names by node ID, content by hash, previews by
     // node ID and size
@@ -22,43 +50,50 @@ extension _Sealing on AmqhoraContainer {
         ))
           (id: _id(row['id']), node: id, hash: row['blob_hash'] as Uint8List),
     ]..sort((x, y) => x.id.compareTo(y.id));
-    for (final v in plain) {
-      if (_isSigned(v.id)) _fail(AmqhoraErrorCode.signed, 'Version ${v.id} is signed');
-    }
-    // the content is checked before anything is written
+    _ensure(!plain.any((v) => _isSigned(v.id)), AmqhoraErrorCode.signed, 'A version to seal is signed');
     final sealedHashes = <String, Uint8List>{};
     for (final v in plain) {
-      sealedHashes.putIfAbsent(_hex(v.hash), () => _resealedHash(v.hash, from: null, to: _key!));
+      sealedHashes.putIfAbsent(_hex(v.hash), () => _resealedHash(v.hash, from: null, to: _key!)!);
     }
-    // as stored: plain text is sealed, a value sealed already kept if it
-    // opens as text (else CORRUPT)
-    Object? sealColumn(String column, VersionId id, Object? value) {
-      final context = sealContext('versions.$column', [id.bytes]);
-      if (value is String) return _seal(context, utf8.encode(value));
-      _openText(context, value);
-      return value;
-    }
-
-    final texts = <({Object? comment, Object? createdBy})>[];
+    // as stored; a value sealed already is kept if it opens as text
+    final versions = <({VersionId id, NodeId node, Uint8List hash, Object? comment, Object? createdBy})>[];
     for (final v in plain) {
       final row = _select('SELECT comment, created_by FROM versions WHERE id = ?', [v.id.bytes]).single;
-      texts.add((
-        comment: sealColumn('comment', v.id, row['comment']),
-        createdBy: sealColumn('created_by', v.id, row['created_by']),
-      ));
+      _openText(sealContext('versions.comment', [v.id.bytes]), row['comment']);
+      _openText(sealContext('versions.created_by', [v.id.bytes]), row['created_by']);
+      versions.add((id: v.id, node: v.node, hash: v.hash, comment: row['comment'], createdBy: row['created_by']));
     }
+    final names = [for (final id in sub) this.node(id)!];
+    return (
+      subtree: sub,
+      versions: versions,
+      sealedHashes: sealedHashes,
+      names: [
+        for (final n in names)
+          if (!n.isRoot && !n.isNameSealed) n,
+      ],
+    );
+  }
+
+  void _applySeal(_SealPlan plan) {
+    final (:subtree, :versions, :sealedHashes, :names) = plan;
+    // plain text is sealed, a value sealed already kept
+    Object? sealColumn(String column, VersionId id, Object? value) =>
+        value is String ? _seal(sealContext('versions.$column', [id.bytes]), utf8.encode(value)) : value;
+    final texts = [
+      for (final v in versions)
+        (comment: sealColumn('comment', v.id, v.comment), createdBy: sealColumn('created_by', v.id, v.createdBy)),
+    ];
     final changed = <NodeId>{};
-    for (final id in sub) {
-      final n = this.node(id)!;
-      if (n.isRoot || n.isNameSealed) continue;
-      final (value, mac) = _storedName(id, n.name, true);
-      _run('UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?', [value, mac, id.bytes]);
-      changed.add(id);
+    for (final n in names) {
+      final (value, mac) = _storedName(n.id, n.name, true);
+      _run('UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?', [value, mac, n.id.bytes]);
+      changed.add(n.id);
     }
     for (final old in sealedHashes.keys.toList()..sort()) {
-      _storeResealed(_hexToBytes(old), sealedHashes[old]!, from: null);
+      _storeResealed(_hexToBytes(old), sealedHashes[old]!, from: null, to: _key!);
     }
-    for (final (i, v) in plain.indexed) {
+    for (final (i, v) in versions.indexed) {
       _run('UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?', [
         sealedHashes[_hex(v.hash)]!,
         texts[i].comment,
@@ -72,7 +107,7 @@ extension _Sealing on AmqhoraContainer {
         _hexToBytes(old),
       ]);
     }
-    for (final id in sub) {
+    for (final id in subtree) {
       if (_previewRows(id).any((p) => !p.isSealed)) {
         _sealPreviews(id);
         changed.add(id);
@@ -81,7 +116,7 @@ extension _Sealing on AmqhoraContainer {
     for (final id in changed) {
       _run('UPDATE nodes SET change_count = $_nextChangeCount WHERE id = ?', [id.bytes]);
     }
-  });
+  }
 
   NodeId _rekeyWithPassword(String password, {String? label}) {
     final bytes = utf8.encode(password);
@@ -90,115 +125,130 @@ extension _Sealing on AmqhoraContainer {
 
   NodeId _rekeyWithKey(Uint8List key, {String? label}) => _rekey(null, key.length == dataKeySize ? key : null, label);
 
+  /// Replacing the data key runs in two passes. The checks in a read
+  /// transaction; then, with no lock held, the new data key and its
+  /// wrapping (data key, key ID, salt, Argon2id, the wrapping's nonce); then,
+  /// in one write transaction, the checks again and the writes, which draw
+  /// the nonces of sealing again. The content is checked again only if
+  /// another connection wrote meanwhile (`PRAGMA data_version`).
   NodeId _rekey(Uint8List? password, Uint8List? raw, String? label) {
     if (!_db.autocommit) throw StateError('Replace the data key outside a transaction');
     final wid = _ids.next();
     final now = _now();
-    final old = _key;
-    void check() {
-      _checkNewId(wid);
-      _checkSecret(password, raw, label);
-      _requireKey();
-      if (_flag(
+    final checkedAt = _transaction(write: false, () {
+      _checkRekey(wid, password, raw, label, content: true);
+      return _dataVersion();
+    });
+    final old = _key!;
+    final fresh = _newDataKey();
+    try {
+      final wrapping = _wrap(wid, fresh, password, raw);
+      _transaction(() {
+        final plan = _checkRekey(wid, password, raw, label, content: _dataVersion() != checkedAt);
+        _applyRekey(plan, old, fresh);
+        _run('DELETE FROM encryption_keys');
+        _storeWrapping(wid, fresh, wrapping, label, now);
+      });
+    } catch (_) {
+      fresh.wipe();
+      rethrow;
+    }
+    old.wipe();
+    _key = fresh;
+    return wid;
+  }
+
+  /// Order: SPECIFICATION 3.3, `rekey`, then the damage that sealing again
+  /// would meet (`CORRUPT`), before anything is written: sealed names,
+  /// comments and authors, previews and, with [content], the content.
+  _RekeyPlan _checkRekey(NodeId wid, Uint8List? password, Uint8List? raw, String? label, {required bool content}) {
+    _ensure(!_idUsed(wid), AmqhoraErrorCode.idTaken, 'ID $wid is in use');
+    _ensure(!_idBuried(wid), AmqhoraErrorCode.hardDeleted, 'ID $wid was hard-deleted');
+    _ensure(password != null || raw != null, AmqhoraErrorCode.invalidKey, AmqhoraContainer._invalidSecret);
+    _ensure(AmqhoraContainer._validLabel(label), AmqhoraErrorCode.invalidText, AmqhoraContainer._invalidLabel);
+    _ensure(_hasKey, AmqhoraErrorCode.notEncrypted, AmqhoraContainer._noKeys);
+    _ensure(_key != null, AmqhoraErrorCode.locked, AmqhoraContainer._locked);
+    _ensure(
+      !_flag(
         'SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash '
         'JOIN signatures g ON g.version_id = v.id WHERE b.encryption IS NOT NULL)',
         [],
-      )) {
-        _fail(AmqhoraErrorCode.signed, 'A sealed version is signed');
+      ),
+      AmqhoraErrorCode.signed,
+      'A sealed version is signed',
+    );
+    final names = [
+      for (final row in _select("SELECT id, name FROM nodes WHERE typeof(name) = 'blob' ORDER BY id"))
+        (id: row['id'] as Uint8List, name: _openName(row['id'] as Uint8List, row['name'])!),
+    ];
+    // only what is sealed: plain text is not read here
+    final texts = <({Uint8List id, String column, Uint8List plain})>[];
+    for (final row in _select(
+      "SELECT id, CASE typeof(comment) WHEN 'blob' THEN comment END AS comment, "
+      "CASE typeof(created_by) WHEN 'blob' THEN created_by END AS created_by FROM versions ORDER BY id",
+    )) {
+      for (final column in ['comment', 'created_by']) {
+        final value = row[column];
+        if (value is! Uint8List) continue;
+        final context = sealContext('versions.$column', [row['id'] as Uint8List]);
+        _openText(context, value); // CORRUPT unless it is text
+        texts.add((id: row['id'] as Uint8List, column: column, plain: _open(context, value)));
       }
     }
-
-    DataKey? created;
-    _Wrapping? wrapping;
-    try {
-      // The new data key and its wrapping come first: data key, key ID,
-      // salt, the wrapping's nonce, then the nonces of sealing again. When
-      // the checks pass they are made before the write lock is taken, so
-      // Argon2id does not hold it; when one fails, nothing is drawn and the
-      // transaction reports the first error.
-      if (_passes(check)) {
-        created = _newDataKey();
-        wrapping = _wrap(wid, created, password, raw);
+    final blobs = [
+      for (final row in _select('SELECT hash FROM blobs WHERE encryption IS NOT NULL ORDER BY hash'))
+        row['hash'] as Uint8List,
+    ];
+    if (content) {
+      for (final hash in blobs) {
+        _resealedHash(hash, from: _key, to: null);
       }
-      _transaction(() {
-        check(); // again: another connection may have written meanwhile
-        final fresh = created ??= _newDataKey();
-        wrapping ??= _wrap(wid, fresh, password, raw);
-        // everything sealed: open with the old key, seal with the new one;
-        // the content is checked before anything is written
-        final names = _select("SELECT id, name FROM nodes WHERE typeof(name) = 'blob' ORDER BY id");
-        // only what is sealed: plain text is not read here
-        final texts = _select(
-          "SELECT id, CASE typeof(comment) WHEN 'blob' THEN comment END AS comment, "
-          "CASE typeof(created_by) WHEN 'blob' THEN created_by END AS created_by FROM versions ORDER BY id",
-        );
-        final blobs = [
-          for (final row in _select('SELECT hash FROM blobs WHERE encryption IS NOT NULL ORDER BY hash'))
-            (hash: row['hash'] as Uint8List, resealed: _resealedHash(row['hash'] as Uint8List, from: old, to: fresh)),
-        ];
-        final previews = _select(
-          'SELECT node_id, max_px, data FROM previews WHERE encryption IS NOT NULL ORDER BY node_id, max_px',
-        );
-        Uint8List reseal(Uint8List context, Uint8List value) {
-          _key = old;
-          final plain = _open(context, value);
-          _key = fresh;
-          return _seal(context, plain);
-        }
-
-        for (final row in names) {
-          final context = sealContext('nodes.name', [row['id'] as Uint8List]);
-          _key = old;
-          final String name;
-          try {
-            name = decodeUtf8(_open(context, row['name'] as Uint8List));
-          } on FormatException {
-            _fail(AmqhoraErrorCode.corrupt, 'A sealed name is not valid UTF-8');
-          }
-          if (!isValidName(name)) _fail(AmqhoraErrorCode.corrupt, 'A sealed name is not a valid name');
-          _key = fresh;
-          _run('UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?', [
-            _seal(context, utf8.encode(name)),
-            _nameMac(name),
-            row['id'],
-          ]);
-        }
-        for (final row in texts) {
-          for (final column in ['comment', 'created_by']) {
-            final value = row[column];
-            if (value is! Uint8List) continue;
-            final context = sealContext('versions.$column', [row['id'] as Uint8List]);
-            _key = old;
-            _openText(context, value); // CORRUPT unless it is text
-            _run('UPDATE versions SET $column = ? WHERE id = ?', [reseal(context, value), row['id']]);
-          }
-        }
-        _key = fresh; // _storeResealed seals with the current key
-        for (final (:hash, :resealed) in blobs) {
-          if (_sameBytes(resealed, hash)) continue; // the same key again
-          _storeResealed(hash, resealed, from: old);
-          _run('UPDATE versions SET blob_hash = ? WHERE blob_hash = ?', [resealed, hash]);
-          _run('DELETE FROM blobs WHERE hash = ?', [hash]);
-        }
-        for (final row in previews) {
-          final context = sealContext('previews.data', [row['node_id'] as Uint8List, be32(row['max_px'] as int)]);
-          _run('UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?', [
-            reseal(context, row['data'] as Uint8List),
-            row['node_id'],
-            row['max_px'],
-          ]);
-        }
-        _run('DELETE FROM encryption_keys');
-        _storeWrapping(wid, fresh, wrapping!, label, now);
-      });
-    } catch (_) {
-      _key = old;
-      created?.wipe();
-      rethrow;
     }
-    old?.wipe();
-    _key = created;
-    return wid;
+    final previews = [
+      for (final row in _select(
+        'SELECT node_id, max_px, data FROM previews WHERE encryption IS NOT NULL ORDER BY node_id, max_px',
+      ))
+        (
+          node: row['node_id'] as Uint8List,
+          maxPx: row['max_px'] as int,
+          plain: _open(
+            sealContext('previews.data', [row['node_id'] as Uint8List, be32(row['max_px'] as int)]),
+            row['data'] as Uint8List,
+          ),
+        ),
+    ];
+    return (names: names, texts: texts, blobs: blobs, previews: previews);
+  }
+
+  /// Seals everything in [plan] again, sealed with [old] now, with [fresh].
+  void _applyRekey(_RekeyPlan plan, DataKey old, DataKey fresh) {
+    for (final (:id, :name) in plan.names) {
+      _run('UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?', [
+        _sealWith(fresh, sealContext('nodes.name', [id]), utf8.encode(name)),
+        AmqhoraContainer._nameMacWith(fresh, name),
+        id,
+      ]);
+    }
+    for (final (:id, :column, :plain) in plan.texts) {
+      _run('UPDATE versions SET $column = ? WHERE id = ?', [
+        _sealWith(fresh, sealContext('versions.$column', [id]), plain),
+        id,
+      ]);
+    }
+    for (final hash in plan.blobs) {
+      final resealed = _resealedHash(hash, from: old, to: fresh)!;
+      if (_sameBytes(resealed, hash)) continue; // the same key again
+      _storeResealed(hash, resealed, from: old, to: fresh);
+      _run('UPDATE versions SET blob_hash = ? WHERE blob_hash = ?', [resealed, hash]);
+      _run('DELETE FROM blobs WHERE hash = ?', [hash]);
+    }
+    for (final (:node, :maxPx, :plain) in plan.previews) {
+      _run('UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?', [
+        _sealWith(fresh, sealContext('previews.data', [node, be32(maxPx)]), plain),
+        node,
+        maxPx,
+      ]);
+    }
   }
 
   /// The hash the content of the blob [hash] gets sealed with [to]: the
@@ -208,8 +258,8 @@ extension _Sealing on AmqhoraContainer {
   /// size, and the content matching [hash]; else `CORRUPT`. Compressed
   /// content needs a newer version of this library (`UNSUPPORTED_VERSION`).
   /// One chunk at a time is in memory.
-  Uint8List _resealedHash(Uint8List hash, {required DataKey? from, required DataKey to}) {
-    debugBlobChecks++;
+  Uint8List? _resealedHash(Uint8List hash, {required DataKey? from, required DataKey? to}) {
+    _blobChecks++;
     final blob = _select('SELECT size, compression FROM blobs WHERE hash = ?', [hash]).first;
     if (blob['compression'] != null) {
       _fail(AmqhoraErrorCode.unsupportedVersion, 'Compressed content needs a newer version of this library');
@@ -221,12 +271,12 @@ extension _Sealing on AmqhoraContainer {
     }
     if (total != blob['size']) _fail(AmqhoraErrorCode.corrupt, 'The chunks of ${_hex(hash)} do not add up to its size');
     final checking = from == null ? Sha256Hasher() : Sha256Hasher.hmac(from.content);
-    final hashing = Sha256Hasher.hmac(to.content);
+    final hashing = to == null ? null : Sha256Hasher.hmac(to.content);
     for (final piece in _plainChunks(hash, from)) {
       checking.add(piece);
-      hashing.add(piece);
+      hashing?.add(piece);
     }
-    final resealed = hashing.close();
+    final resealed = hashing?.close();
     if (!_sameBytes(checking.close(), hash)) {
       _fail(AmqhoraErrorCode.corrupt, 'Content ${_hex(hash)} does not match its hash');
     }
@@ -234,10 +284,10 @@ extension _Sealing on AmqhoraContainer {
   }
 
   /// Stores the content of the blob [hash], checked by [_resealedHash], as
-  /// [newHash] sealed with the current key, in the same chunks.
-  void _storeResealed(Uint8List hash, Uint8List newHash, {required DataKey? from}) {
+  /// [newHash] sealed with [to], in the same chunks.
+  void _storeResealed(Uint8List hash, Uint8List newHash, {required DataKey? from, required DataKey to}) {
     final size = _select('SELECT size FROM blobs WHERE hash = ?', [hash]).first['size'] as int;
-    _storeBlob(newHash, size, _plainChunks(hash, from), true);
+    _storeBlob(newHash, size, _plainChunks(hash, from), true, key: to);
   }
 
   /// The plain chunks of the blob [hash], sealed with [from] or plain; each

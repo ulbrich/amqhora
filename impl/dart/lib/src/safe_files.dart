@@ -10,6 +10,8 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import 'errors.dart';
+
 typedef _RenameAt2C = Int32 Function(Int32, Pointer<Utf8>, Int32, Pointer<Utf8>, Uint32);
 typedef _RenameAt2 = int Function(int, Pointer<Utf8>, int, Pointer<Utf8>, int);
 typedef _RenamexC = Int32 Function(Pointer<Utf8>, Pointer<Utf8>, Uint32);
@@ -178,9 +180,9 @@ final class _Posix {
   /// error.
   Never _openFailed(String path, {required bool folder}) {
     final type = FileSystemEntity.typeSync(path, followLinks: false);
-    if (type == FileSystemEntityType.link) throw FormatException('A symbolic link replaced $path');
+    if (type == FileSystemEntityType.link) throw DamagedArchiveException('A symbolic link replaced $path');
     if (folder && type != FileSystemEntityType.notFound && type != FileSystemEntityType.directory) {
-      throw FormatException('Something else than a folder replaced $path');
+      throw DamagedArchiveException('Something else than a folder replaced $path');
     }
     throw FileSystemException(folder ? 'Cannot open the folder' : 'Cannot open the file', path);
   }
@@ -201,7 +203,7 @@ final class _Posix {
       try {
         final (type, key, _) = _stat(fd, folder.path, arena);
         if (type != 0x4000 || key != folder.key) {
-          throw FormatException('Another folder replaced ${folder.path} while it was imported');
+          throw DamagedArchiveException('Another folder replaced ${folder.path} while it was imported');
         }
       } catch (_) {
         close(fd);
@@ -228,7 +230,7 @@ final class _Posix {
       if (fd < 0) _openFailed(path, folder: false);
       try {
         final (type, key, size) = _stat(fd, path, arena);
-        if (type != 0x8000) throw FormatException('Something else than a regular file replaced $path');
+        if (type != 0x8000) throw DamagedArchiveException('Something else than a regular file replaced $path');
         return body(fd, key, size);
       } finally {
         close(fd);
@@ -243,7 +245,7 @@ String _baseName(String path) => path.substring(path.lastIndexOf(Platform.pathSe
 /// Opens the folder at [path] and gives its key; `null` where this is not
 /// supported. A [root] (of an import) may be a symbolic link to a folder;
 /// for any other folder, a link or anything but a folder there is a
-/// [FormatException].
+/// [DamagedArchiveException].
 FileKey? listFolder(String path, {bool root = false}) {
   final posix = _Posix.instance;
   if (posix == null) return null;
@@ -252,7 +254,7 @@ FileKey? listFolder(String path, {bool root = false}) {
     if (dir < 0) posix._openFailed(path, folder: true);
     try {
       final (type, key, _) = posix._stat(dir, path, arena);
-      if (type != 0x4000) throw FormatException('Something else than a folder replaced $path');
+      if (type != 0x4000) throw DamagedArchiveException('Something else than a folder replaced $path');
       return key;
     } finally {
       posix.close(dir);
@@ -260,22 +262,22 @@ FileKey? listFolder(String path, {bool root = false}) {
   });
 }
 
-/// Opens [path] without following a symbolic link and gives its key and
-/// size; `null` where this is not supported (then use `dart:io`). Throws a
-/// [FormatException], as for content that changes while it is imported, for
-/// a link or anything but a regular file there.
+/// Opens [path] without following a symbolic link and gives its key and size;
+/// `null` where this is not supported (then use `dart:io`). Throws a
+/// [DamagedArchiveException], as for content that changes while it is imported,
+/// for a link or anything but a regular file there.
 ListedFile? listFile(String path) => _Posix.instance?.withFile(path, (_, key, size) => (key: key, size: size));
 
-/// The content of the file at [path], [pieceSize] bytes at a time. The file
-/// is open only while a piece is read, so stopping early leaves nothing
-/// open; each time it is opened without following a symbolic link, and it
-/// must be the file [key] identifies (a [FormatException] otherwise, as for
-/// content that changes while it is imported). With [folders], the folders
-/// from the root of the import to the one [path] is in, as listed, it is
-/// opened from the first of them down, each folder on the way without
-/// following a link and checked to be the folder listed, so that no folder
-/// swapped for a link or another folder since is followed.
-/// Without [key] (where [listFile] gives `null`) it reads with `dart:io`.
+/// The content of the file at [path], [pieceSize] bytes at a time. The file is
+/// open only while a piece is read, so stopping early leaves nothing open; each
+/// time it is opened without following a symbolic link, and it must be the file
+/// [key] identifies (a [DamagedArchiveException] otherwise, as for content that
+/// changes while it is imported). With [folders], the folders from the root of
+/// the import to the one [path] is in, as listed, it is opened from the first
+/// of them down, each folder on the way without following a link and checked to
+/// be the folder listed, so that no folder swapped for a link or another folder
+/// since is followed. Without [key] (where [listFile] gives `null`) it reads
+/// with `dart:io`.
 Iterable<Uint8List> readListedFile(
   String path,
   FileKey? key,
@@ -295,7 +297,7 @@ Iterable<Uint8List> readListedFile(
       }
     } else {
       piece = posix.withFile(path, folders: folders, (fd, found, _) {
-        if (found != key) throw FormatException('Another file replaced $path while it was imported');
+        if (found != key) throw DamagedArchiveException('Another file replaced $path while it was imported');
         return using((arena) {
           final buffer = arena<Uint8>(pieceSize);
           var n = 0;

@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'errors.dart';
 import 'inflate.dart';
 import 'text.dart';
 
@@ -24,8 +25,8 @@ final class ZipEntry {
       _rawName = null;
 
   /// A file to write whose [size] bytes [pieces] gives, piece by piece, each
-  /// time it is called; [ZipWriter] may call it twice. A [FormatException]
-  /// if the pieces do not add up to [size].
+  /// time it is called; [ZipWriter] may call it twice. A [StateError] if
+  /// the pieces do not add up to [size].
   ZipEntry.pieces(this.name, this.modified, this.size, Iterable<Uint8List> Function() pieces)
     : isDirectory = false,
       content = null,
@@ -125,14 +126,14 @@ final class ZipWriter {
     final content = entry.content;
     final pieces = entry._pieces ?? () => [?content];
     if (name.length > _maxName) {
-      throw const FileSystemException('A name is too long for a ZIP file (more than 65,535 bytes)');
+      throw const TooLargeForZipException('A name is too long for a ZIP file (more than 65,535 bytes)');
     }
     if (size >= _maxSize || ++_count >= _maxEntries) {
-      throw const FileSystemException('The export is too large for a ZIP file without ZIP64');
+      throw const TooLargeForZipException('The export is too large for a ZIP file without ZIP64');
     }
     final (time, date) = _dosTime(entry.modified);
     final offset = _file.positionSync();
-    if (offset >= _maxSize) throw const FileSystemException('The export is too large for a ZIP file without ZIP64');
+    if (offset >= _maxSize) throw const TooLargeForZipException('The export is too large for a ZIP file without ZIP64');
     final extra = _timestampExtra(entry.modified);
     Uint8List header(int signature, {required bool central, required int method, required int crc, required int data}) {
       final b = _Out()
@@ -185,7 +186,7 @@ final class ZipWriter {
         deflater.close();
       }
       if (!sink.full) {
-        if (read != size) throw FormatException('The content of ${entry.name} is not $size bytes long');
+        if (read != size) throw StateError('The content of ${entry.name} is not $size bytes long');
         method = _deflated;
         written = sink.count;
       } else {
@@ -201,7 +202,7 @@ final class ZipWriter {
           crc = _crcUpdate(crc, piece);
           _file.writeFromSync(piece);
         }
-        if (read != size) throw FormatException('The content of ${entry.name} is not $size bytes long');
+        if (read != size) throw StateError('The content of ${entry.name} is not $size bytes long');
         written = size;
       }
     }
@@ -221,7 +222,7 @@ final class ZipWriter {
       final start = _file.positionSync();
       final central = _central.takeBytes();
       if (start >= _maxSize || central.length >= _maxSize) {
-        throw const FileSystemException('The export is too large for a ZIP file without ZIP64');
+        throw const TooLargeForZipException('The export is too large for a ZIP file without ZIP64');
       }
       _file
         ..writeFromSync(central)
@@ -253,8 +254,8 @@ final class ZipWriter {
 
 /// Reads a ZIP file: the directory at once, the content of each entry on
 /// demand and piece by piece, so a large entry never has to fit in memory.
-/// Throws a [FormatException] for a damaged file or one this reader does not
-/// support.
+/// Throws a [DamagedArchiveException] for a damaged file or one this reader
+/// does not support.
 final class ZipReader {
   ZipReader(String path) : _file = File(path).openSync() {
     try {
@@ -289,7 +290,7 @@ final class ZipReader {
           break;
         }
       }
-      if (end < 0) throw const FormatException('Not a ZIP file');
+      if (end < 0) throw const DamagedArchiveException('Not a ZIP file');
       final e = _In(tail, end + 10);
       final count = e.u16();
       final size = e.u32();
@@ -298,14 +299,16 @@ final class ZipReader {
       // one layout only, so that every reader sees the same entries: the end
       // record's comment reaches the end of the file, the directory ends where
       // the end record starts, and (below) the first entry starts the file
-      if (end + 22 + commentLength != tail.length) throw const FormatException('Damaged ZIP end record');
-      if (start + size != length - tailLength + end) throw const FormatException('The ZIP directory is out of range');
+      if (end + 22 + commentLength != tail.length) throw const DamagedArchiveException('Damaged ZIP end record');
+      if (start + size != length - tailLength + end) {
+        throw const DamagedArchiveException('The ZIP directory is out of range');
+      }
       _file.setPositionSync(start);
       final central = _In(_file.readSync(size), 0);
       final entries = <ZipEntry>[];
       var first = start; // the smallest local header offset
       for (var i = 0; i < count; i++) {
-        if (central.u32() != _centralHeader) throw const FormatException('Damaged ZIP directory');
+        if (central.u32() != _centralHeader) throw const DamagedArchiveException('Damaged ZIP directory');
         central.skip(4);
         final flags = central.u16();
         final method = central.u16();
@@ -319,18 +322,18 @@ final class ZipReader {
         final nameBytes = central.bytes(nameLength);
         final extra = central.bytes(extraLength);
         central.skip(commentLength);
-        if (central.remaining < 0) throw const FormatException('Damaged ZIP directory');
-        if (flags & 1 != 0) throw const FormatException('Encrypted ZIP entries are not supported');
+        if (central.remaining < 0) throw const DamagedArchiveException('Damaged ZIP directory');
+        if (flags & 1 != 0) throw const DamagedArchiveException('Encrypted ZIP entries are not supported');
         if (compressed == _maxSize || uncompressed == _maxSize || offset == _maxSize || _hasZip64(extra)) {
-          throw const FormatException('ZIP64 is not supported');
+          throw const DamagedArchiveException('ZIP64 is not supported');
         }
         // without the flag: UTF-8 if it is valid (many tools omit the flag),
         // else Latin-1
-        final name = flags & _utf8Flag != 0 ? decodeUtf8(nameBytes) : _utf8OrLatin1(nameBytes);
+        final name = flags & _utf8Flag != 0 ? _flaggedUtf8(nameBytes) : _utf8OrLatin1(nameBytes);
         if (name.endsWith('/')) {
           // a folder holds no data, and no reader may see a method it lacks
           if ((method != _stored && method != _deflated) || compressed != 0 || uncompressed != 0) {
-            throw const FormatException('A ZIP folder entry has data');
+            throw const DamagedArchiveException('A ZIP folder entry has data');
           }
           entries.add(
             ZipEntry._read(
@@ -351,7 +354,7 @@ final class ZipReader {
         // what the entry declares is checked before anything is read; its
         // sizes by [check]
         if (method != _stored && method != _deflated) {
-          throw FormatException('ZIP compression method $method is not supported');
+          throw DamagedArchiveException('ZIP compression method $method is not supported');
         }
         entries.add(
           ZipEntry._read(
@@ -370,13 +373,13 @@ final class ZipReader {
       }
       // the directory holds exactly the entries the end record counts: a
       // reader that goes by the directory would see other entries
-      if (central.remaining != 0) throw const FormatException('The ZIP directory holds more than its entries');
+      if (central.remaining != 0) throw const DamagedArchiveException('The ZIP directory holds more than its entries');
       // nothing in front of the first entry: no prepended data whose offsets
       // other readers would shift
-      if (first != 0 && count > 0) throw const FormatException('The ZIP file has data before its first entry');
+      if (first != 0 && count > 0) throw const DamagedArchiveException('The ZIP file has data before its first entry');
       return entries;
     } on RangeError {
-      throw const FormatException('Damaged ZIP file');
+      throw const DamagedArchiveException('Damaged ZIP file');
     }
   }
 
@@ -386,37 +389,37 @@ final class ZipReader {
   /// of 0 only for empty content (no other CRC-32 is 0 so rarely), a local
   /// header (and data descriptor) that repeats the directory, and no entry,
   /// its local header, data and data descriptor, reaching into the next one
-  /// (also two entries that share a local header). A [FormatException]
+  /// (also two entries that share a local header). A [DamagedArchiveException]
   /// otherwise.
   void check() {
     for (final e in entries) {
       if (e.isDirectory) continue;
       if (e._method == _stored && e._compressed != e.size) {
-        throw FormatException('The ZIP entry "${e.name}" is damaged');
+        throw DamagedArchiveException('The ZIP entry "${e.name}" is damaged');
       }
       if (e._offset + 30 + e._compressed > _directory) {
-        throw FormatException('The ZIP entry "${e.name}" is out of range');
+        throw DamagedArchiveException('The ZIP entry "${e.name}" is out of range');
       }
-      if (e._crc == 0 && e.size > 0) throw FormatException('The ZIP entry "${e.name}" has no CRC-32');
+      if (e._crc == 0 && e.size > 0) throw DamagedArchiveException('The ZIP entry "${e.name}" has no CRC-32');
     }
     final order = [...entries]..sort((a, b) => a._offset.compareTo(b._offset));
     for (final (k, e) in order.indexed) {
       final next = k + 1 < order.length ? order[k + 1]._offset : _directory;
-      if (_localEnd(e, next) > next) throw FormatException('The ZIP entry "${e.name}" overlaps another');
+      if (_localEnd(e, next) > next) throw DamagedArchiveException('The ZIP entry "${e.name}" overlaps another');
     }
   }
 
   /// Where [entry] ends: its local header, data and data descriptor. A
-  /// [FormatException] if its local header does not repeat what the
+  /// [DamagedArchiveException] if its local header does not repeat what the
   /// directory says (name, method, the flags in [_sameFlags], and, without a
   /// data descriptor, CRC-32 and sizes), or its data descriptor does not.
   /// Reads at most up to [limit].
   int _localEnd(ZipEntry entry, int limit) {
-    Never differs() => throw FormatException('The local header of the ZIP entry "${entry.name}" differs');
+    Never differs() => throw DamagedArchiveException('The local header of the ZIP entry "${entry.name}" differs');
     try {
       _file.setPositionSync(entry._offset);
       final h = _In(_file.readSync(30), 0);
-      if (h.u32() != _localHeader) throw const FormatException('Damaged ZIP entry');
+      if (h.u32() != _localHeader) throw const DamagedArchiveException('Damaged ZIP entry');
       h.skip(2);
       final flags = h.u16(), method = h.u16();
       h.skip(4);
@@ -448,48 +451,48 @@ final class ZipReader {
       if (repeats(0)) return end + 12;
       differs();
     } on RangeError {
-      throw const FormatException('Damaged ZIP entry');
+      throw const DamagedArchiveException('Damaged ZIP entry');
     }
   }
 
-  /// Where the extra field of [entry]'s local header starts, and where its
-  /// data starts and ends; a [FormatException] if the local header is not
+  /// Where the extra field of [entry]'s local header starts, and where its data
+  /// starts and ends; a [DamagedArchiveException] if the local header is not
   /// there.
   (int, int, int) _dataRange(ZipEntry entry) {
     try {
       _file.setPositionSync(entry._offset);
       final header = _In(_file.readSync(30), 0);
-      if (header.u32() != _localHeader) throw const FormatException('Damaged ZIP entry');
+      if (header.u32() != _localHeader) throw const DamagedArchiveException('Damaged ZIP entry');
       header.skip(22);
       final nameLength = header.u16(), extraLength = header.u16();
       final extra = entry._offset + 30 + nameLength;
       return (extra, extra + extraLength, extra + extraLength + entry._compressed);
     } on RangeError {
-      throw const FormatException('Damaged ZIP entry');
+      throw const DamagedArchiveException('Damaged ZIP entry');
     }
   }
 
   /// The content of a file [entry], in pieces of at most a few MiB. Throws a
-  /// [FormatException] as soon as it would be longer than the entry declares,
-  /// and at the end if it is shorter or its CRC does not match.
+  /// [DamagedArchiveException] as soon as it would be longer than the entry
+  /// declares, and at the end if it is shorter or its CRC does not match.
   Iterable<Uint8List> read(ZipEntry entry) sync* {
     if (entry.isDirectory) return;
     try {
       final (extra, start, _) = _dataRange(entry);
       _file.setPositionSync(extra);
-      if (_hasZip64(_file.readSync(start - extra))) throw const FormatException('ZIP64 is not supported');
+      if (_hasZip64(_file.readSync(start - extra))) throw const DamagedArchiveException('ZIP64 is not supported');
       // the shortest deflate stream, of empty content, takes 2 bytes
       if (entry._method == _deflated && entry._compressed < 2) {
-        throw FormatException('The ZIP entry "${entry.name}" is damaged');
+        throw DamagedArchiveException('The ZIP entry "${entry.name}" is damaged');
       }
       if (start + entry._compressed > _directory) {
-        throw FormatException('The ZIP entry "${entry.name}" is out of range');
+        throw DamagedArchiveException('The ZIP entry "${entry.name}" is out of range');
       }
       Iterable<Uint8List> stored() sync* {
         for (var at = start, left = entry._compressed; left > 0;) {
           _file.setPositionSync(at);
           final piece = _file.readSync(left < _step ? left : _step);
-          if (piece.isEmpty) throw FormatException('The ZIP entry "${entry.name}" is cut off');
+          if (piece.isEmpty) throw DamagedArchiveException('The ZIP entry "${entry.name}" is cut off');
           at += piece.length;
           left -= piece.length;
           yield piece;
@@ -501,31 +504,33 @@ final class ZipReader {
       for (final piece in pieces) {
         crc = _crcUpdate(crc, piece);
         total += piece.length;
-        if (total > entry.size) throw FormatException('The ZIP entry "${entry.name}" is longer than it declares');
+        if (total > entry.size) {
+          throw DamagedArchiveException('The ZIP entry "${entry.name}" is longer than it declares');
+        }
         yield piece;
       }
       if (total != entry.size || crc ^ 0xffffffff != entry._crc) {
-        throw FormatException('The ZIP entry "${entry.name}" is damaged');
+        throw DamagedArchiveException('The ZIP entry "${entry.name}" is damaged');
       }
     } on RangeError {
-      throw FormatException('The ZIP entry "${entry.name}" is damaged');
+      throw DamagedArchiveException('The ZIP entry "${entry.name}" is damaged');
     }
   }
 }
 
-/// Inflates zlib data ([raw]: raw deflate, as in ZIP) that should give
-/// exactly [size] bytes, piece by piece. Throws a [FormatException] as soon as
-/// the output exceeds [size] (a "zip bomb" stops there), and at the end if
-/// the output is shorter or the data is damaged: cut off before the end of
-/// the compressed stream, or going on after it, included.
+/// Inflates zlib data ([raw]: raw deflate, as in ZIP) that should give exactly
+/// [size] bytes, piece by piece. Throws a [DamagedArchiveException] as soon as
+/// the output exceeds [size] (a "zip bomb" stops there), and at the end if the
+/// output is shorter or the data is damaged: cut off before the end of the
+/// compressed stream, or going on after it, included.
 Iterable<Uint8List> inflate(Iterable<List<int>> input, {required bool raw, required int size}) sync* {
   var total = 0;
   for (final piece in inflateExactly(input, raw: raw, step: _step)) {
     total += piece.length;
-    if (total > size) throw const FormatException('Compressed data is longer than declared');
+    if (total > size) throw const DamagedArchiveException('Compressed data is longer than declared');
     yield piece;
   }
-  if (total != size) throw const FormatException('Compressed data is shorter than declared');
+  if (total != size) throw const DamagedArchiveException('Compressed data is shorter than declared');
 }
 
 /// The CRC-32 of ZIP (and gzip, PNG).
@@ -645,6 +650,15 @@ bool _hasZip64(Uint8List extra) {
     r.skip(size);
   }
   return false;
+}
+
+/// A name whose flag says it is UTF-8.
+String _flaggedUtf8(List<int> bytes) {
+  try {
+    return decodeUtf8(bytes);
+  } on FormatException {
+    throw const DamagedArchiveException('A ZIP entry name is not valid UTF-8 despite its flag');
+  }
 }
 
 String _utf8OrLatin1(List<int> bytes) {

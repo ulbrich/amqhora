@@ -195,16 +195,22 @@ fn info() {
     .unwrap();
     let info = c.info();
     assert_eq!(
-        *info,
-        amqhora::Info {
-            container_id: info.container_id,
-            format_version: FORMAT_VERSION.into(),
-            min_reader_version: FORMAT_VERSION.into(),
-            created_at: created,
-            created_by: "ExampleApp 2.3.0".into(),
-            document_type: Some("application/vnd.example.project".into()),
-            chunk_size: amqhora::DEFAULT_CHUNK_SIZE,
-        }
+        (
+            info.format_version.as_str(),
+            info.min_reader_version.as_str(),
+            info.created_at,
+            info.created_by.as_str(),
+            info.document_type.as_deref(),
+            info.chunk_size,
+        ),
+        (
+            FORMAT_VERSION,
+            FORMAT_VERSION,
+            created,
+            "ExampleApp 2.3.0",
+            Some("application/vnd.example.project"),
+            amqhora::DEFAULT_CHUNK_SIZE,
+        )
     );
     assert_eq!(&info.container_id.hex()[..12], format!("{created:012x}"), "not a UUIDv7 of the creation time");
 
@@ -329,4 +335,26 @@ fn role_reads_the_nodes_role() {
     let c = open(&t.path).unwrap();
     assert_eq!(code(c.role(f)), Code::Corrupt);
     assert_eq!(c.role(Id::ROOT).unwrap(), None);
+}
+
+// A broken rule names what it is about where the library knows it, and
+// its message starts with the code.
+#[test]
+fn errors_name_their_subject() {
+    let c = Container::create_in_memory(CreateOptions::new()).unwrap();
+    let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
+    c.create_file(docs, "a").unwrap();
+    let e = c.create_file(docs, "a").unwrap_err();
+    assert!(e.is(Code::NameTaken));
+    assert_eq!(e.subject(), Some(docs));
+    assert!(e.to_string().starts_with("NAME_TAKEN"), "{e}");
+    let missing = Id::parse("00000000000000000000000000000042").unwrap();
+    let e = c.rename(missing, "b").unwrap_err();
+    assert_eq!((e.code(), e.subject()), (Some(Code::NotFound), Some(missing)));
+    let e = c.move_node(docs, missing).unwrap_err();
+    assert_eq!((e.code(), e.subject()), (Some(Code::NotFound), Some(missing)));
+    let e = c.write(docs, b"x", "text/plain", amqhora::VersionOptions::new()).unwrap_err();
+    assert_eq!((e.code(), e.subject()), (Some(Code::NotAFile), Some(docs)));
+    let e = c.create_file(Id::ROOT, "a/b").unwrap_err();
+    assert_eq!((e.code(), e.subject()), (Some(Code::InvalidName), None));
 }

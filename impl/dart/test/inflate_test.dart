@@ -6,7 +6,9 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
-import 'package:amqhora/src/inflate.dart';
+import 'package:amqhora/src/errors.dart' show DamagedArchiveException;
+import 'package:amqhora/src/inflate.dart' hide openInflateContextsForTesting, useInflateBackendForTesting;
+import 'package:amqhora/src/testing.dart' show openInflateContextsForTesting, useInflateBackendForTesting;
 import 'package:test/test.dart';
 
 /// Writes deflate bit streams by hand (RFC 1951): fields LSB first, Huffman
@@ -79,7 +81,7 @@ Uint8List _random(int n, int seed) {
 List<int> _all(Iterable<Uint8List> pieces) => [for (final p in pieces) ...p];
 
 void main() {
-  tearDown(() => debugUseInflateBackend(null));
+  tearDown(() => useInflateBackendForTesting(null));
 
   test('the system zlib is used where there is one, the Dart inflater otherwise', () {
     expect(availableInflateBackends.last, InflateBackend.dart);
@@ -89,13 +91,13 @@ void main() {
 
   for (final backend in InflateBackend.values) {
     group(backend.name, () {
-      setUp(() => debugUseInflateBackend(backend));
+      setUp(() => useInflateBackendForTesting(backend));
 
       Iterable<Uint8List> run(List<int> data, {bool raw = true, int step = 4096}) =>
           inflateExactly([data], raw: raw, step: step);
 
       void fails(List<int> data, {bool raw = true, String? reason}) =>
-          expect(() => run(data, raw: raw).toList(), throwsFormatException, reason: reason);
+          expect(() => run(data, raw: raw).toList(), throwsA(isA<DamagedArchiveException>()), reason: reason);
 
       test('stored, fixed and dynamic blocks, raw and zlib', () {
         final text = Uint8List.fromList(List.generate(300000, (i) => 'abcdefghij'.codeUnitAt((i * i) % 10)));
@@ -257,7 +259,7 @@ void main() {
             raw: true,
             step: 4096,
           ).toList(),
-          throwsFormatException,
+          throwsA(isA<DamagedArchiveException>()),
           reason: 'a byte after the end, in the next piece',
         );
       });
@@ -277,10 +279,10 @@ void main() {
       ZLibEncoder(raw: true, level: 6).convert([..._random(2000, 9), ..._random(2000, 9)]),
     ];
     Object outcome(InflateBackend b, List<int> data, bool raw) {
-      debugUseInflateBackend(b);
+      useInflateBackendForTesting(b);
       try {
         return _all(inflateExactly([data], raw: raw, step: 64));
-      } on FormatException {
+      } on DamagedArchiveException {
         return 'damaged';
       }
     }
@@ -302,8 +304,8 @@ void main() {
       markTestSkipped('No system zlib');
       return;
     }
-    debugUseInflateBackend(InflateBackend.zlib);
-    final before = debugOpenInflateContexts;
+    useInflateBackendForTesting(InflateBackend.zlib);
+    final before = openInflateContextsForTesting;
     final data = ZLibEncoder(raw: true).convert(_random(1 << 20, 10));
     void abandon() {
       for (var i = 0; i < 20; i++) {
@@ -313,17 +315,20 @@ void main() {
     }
 
     abandon();
-    expect(debugOpenInflateContexts, before + 20);
+    expect(openInflateContextsForTesting, before + 20);
     // a reader read to the end, or failing, frees at once
     _all(inflateExactly([data], raw: true, step: 4096));
-    expect(() => inflateExactly([data.sublist(0, 1000)], raw: true, step: 4096).toList(), throwsFormatException);
-    expect(debugOpenInflateContexts, before + 20);
+    expect(
+      () => inflateExactly([data.sublist(0, 1000)], raw: true, step: 4096).toList(),
+      throwsA(isA<DamagedArchiveException>()),
+    );
+    expect(openInflateContextsForTesting, before + 20);
     // the abandoned ones are freed once collected
-    for (var i = 0; i < 200 && debugOpenInflateContexts > before; i++) {
+    for (var i = 0; i < 200 && openInflateContextsForTesting > before; i++) {
       final garbage = [for (var j = 0; j < 64; j++) Uint8List(1 << 16)];
       expect(garbage, hasLength(64));
       await Future<void>.delayed(const Duration(milliseconds: 5));
     }
-    expect(debugOpenInflateContexts, before);
+    expect(openInflateContextsForTesting, before);
   });
 }

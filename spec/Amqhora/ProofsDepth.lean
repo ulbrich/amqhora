@@ -11,7 +11,7 @@ depth of its original shifted the same way, and their checks bound the
 deepest node of the subtree (`State.height`). Every operation keeps it
 (`op_depthInv`), so every container has it (`reachable_depthValid`).
 -/
-import Amqhora.ProofsBlobs
+import Amqhora.ProofsVersions
 
 namespace Amqhora
 
@@ -173,7 +173,7 @@ theorem DepthInv.append {s s' : State} (inv : TreeInv s) (inv' : TreeInv s') (di
 
 theorem createNode_depth {kind id parent name sealed now s s'}
     (h : createNode kind id parent name sealed now s = .ok s') : s.depth parent + 1 ≤ maxDepth := by
-  simp only [createNode, requireKey] at h
+  simp only [createNode] at h
   op_cases h
   all_goals omega
 
@@ -204,7 +204,7 @@ theorem createNode_depthInv {kind id parent name sealed now s s'} (hk : kind ≠
 
 theorem move_depth {id parent now s s'} (h : move id parent now s = .ok s') :
     s' = s ∨ s.depth parent + 1 + s.height id ≤ maxDepth := by
-  simp only [move, requireKey] at h
+  simp only [move] at h
   op_cases h
   all_goals first | exact .inl h.symm | (right; omega)
 
@@ -285,7 +285,7 @@ theorem move_depthInv {id parent now s s'} (inv : TreeInv s) (di : DepthInv s)
 
 theorem moveAs_depth {id parent name now s s'} (h : moveAs id parent name now s = .ok s') :
     s' = s ∨ s.depth parent + 1 + s.height id ≤ maxDepth := by
-  simp only [moveAs, requireKey] at h
+  simp only [moveAs] at h
   op_cases h
   all_goals first | exact .inl h.symm | (right; omega)
 
@@ -360,8 +360,7 @@ theorem moveAs_depthInv {id parent name now s s'} (inv : TreeInv s) (di : DepthI
 theorem copy_depth {id parent name ids now s s'} (h : copy id parent name ids now s = .ok s') :
     s.depth parent + 1 + (((assignIds (s.copyPlan (s.nodes.length + 1) id) ids).map
       fun e => s.depth e.1.id).foldl max 0 - s.depth id) ≤ maxDepth := by
-  simp only [copy, requireKey] at h
-  generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at h ⊢
+  simp only [copy] at h
   op_cases h
   all_goals omega
 
@@ -376,7 +375,7 @@ theorem copy_depthInv {id parent name ids now s s'} (inv : TreeInv s) (di : Dept
   have hfst : (assignIds L ids).map (·.1) = L := assignIds_fst L ids
   generalize assignIds L ids = plan at hfr hs hfst hb
   generalize name.getD n.name = newName at hs
-  obtain ⟨hfresh, hfnd⟩ := checkFresh_ok hfr
+  obtain ⟨hfresh, hfnd⟩ := hfr
   have hpk2 : (plan.map (·.2.1)).Nodup := hfnd.sublist (map_sublist_freshIds plan)
   have hinL : ∀ e ∈ plan, e.1 ∈ L := fun e he => hfst ▸ List.mem_map_of_mem he
   have hnew : ∀ e ∈ plan, s.find? e.2.1 = none := by
@@ -455,83 +454,64 @@ theorem copy_depthInv {id parent name ids now s s'} (inv : TreeInv s) (di : Dept
 theorem op_depthInv {op : Op} {s s' : State} (inv : TreeInv s) (di : DepthInv s) (h : op.apply s = .ok s') :
     DepthInv s' := by
   have inv' := op_treeInv inv h
-  cases op with
-  | createFolder => exact createNode_depthInv (by decide) inv di h
-  | createFile => exact createNode_depthInv (by decide) inv di h
-  | createSealed kind => exact createNode_depthInv (by cases kind <;> decide) inv di h
-  | move => exact move_depthInv inv di h
-  | moveAs => exact moveAs_depthInv inv di h
-  | copy => exact copy_depthInv inv di h
-  | rename =>
+  cases op
+  case createFolder => exact createNode_depthInv (by decide) inv di h
+  case createFile => exact createNode_depthInv (by decide) inv di h
+  case createSealed kind _ _ _ _ => exact createNode_depthInv (by cases kind <;> decide) inv di h
+  case move => exact move_depthInv inv di h
+  case moveAs => exact moveAs_depthInv inv di h
+  case copy => exact copy_depthInv inv di h
+  case rename =>
     rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩
     · exact di
     · exact di.modify inv inv' rfl (fun _ => ⟨rfl, rfl⟩)
-  | softDelete =>
+  case softDelete =>
     obtain ⟨_, _, _, rfl⟩ := softDelete_checks h
     exact di.modify inv inv' rfl (fun _ => ⟨rfl, rfl⟩)
-  | restore =>
+  case restore =>
     obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h
     exact di.modify inv inv' rfl (fun _ => ⟨rfl, rfl⟩)
-  | setDeletable =>
+  case setDeletable =>
     rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩
     · exact di
     · exact di.modify inv inv' rfl (fun _ => ⟨rfl, rfl⟩)
-  | setWritable =>
+  case setWritable =>
     rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩
     · exact di
     · exact di.modify inv inv' rfl (fun _ => ⟨rfl, rfl⟩)
-  | write | writeSealed =>
+  case write | writeSealed =>
     obtain ⟨_, _, _, hn⟩ := writeAs_checks h
     exact di.modify inv inv' hn (fun _ => ⟨rfl, rfl⟩)
-  | revert =>
+  case revert =>
     obtain ⟨_, _, _, hn⟩ := revert_checks h
     exact di.modify inv inv' hn (fun _ => ⟨rfl, rfl⟩)
-  | setHead =>
+  case setHead =>
     rcases setHead_checks h with rfl | ⟨_, _, _, rfl⟩
     · exact di
     · exact di.modify inv inv' rfl (fun _ => ⟨rfl, rfl⟩)
-  | setKeepCopies =>
+  case setKeepCopies =>
     rcases setKeepCopies_checks h with rfl | ⟨_, _, _, hn⟩
     · exact di
     · exact di.modify inv inv' hn (fun _ => ⟨rfl, rfl⟩)
-  | purge =>
+  case purge =>
     obtain ⟨-, rfl⟩ := purge_ok h
     exact di.filter inv inv' rfl
-  | emptyTrash =>
+  case emptyTrash =>
     rw [emptyTrash_eq h] at inv' ⊢
     exact di.filter inv inv' rfl
-  | sealNode =>
+  case sealNode =>
     obtain ⟨f, hf, hn⟩ := sealNode_nodes h
     refine di.sub inv inv' fun n' hn' => ?_
     rw [hn] at hn'
     obtain ⟨n, hn, rfl⟩ := List.mem_map.1 hn'
     exact ⟨n, hn, (hf n).1.symm, (hf n).2.1.symm⟩
-  | createFileWithContent =>
+  case createFileWithContent =>
     obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
     have inv1 := createNode_tree (by decide) inv h1
     have di1 := createNode_depthInv (by decide) inv di h1
     obtain ⟨_, _, _, hn⟩ := writeAs_checks h2
     exact di1.modify inv1 inv' hn (fun _ => ⟨rfl, rfl⟩)
-  | setProperty => exact di.of_nodes inv inv' (setProperty_ok h).1
-  | removeProperty => exact di.of_nodes inv inv' (removeProperty_ok h).1
-  | setNodeProperty => exact di.of_nodes inv inv' (setNodeProperty_ok h).1
-  | removeNodeProperty => exact di.of_nodes inv inv' (removeNodeProperty_ok h).1
-  | registerExtension => exact di.of_nodes inv inv' (registerExtension_ok h).1
-  | removeExtension => exact di.of_nodes inv inv' (removeExtension_ok h).1
-  | softDeleteVersion => exact di.of_nodes inv inv' (softDeleteVersion_ok h).1
-  | restoreVersion => exact di.of_nodes inv inv' (restoreVersion_ok h).1
-  | gcBlobs => exact di.of_nodes inv inv' (gcBlobs_ok h).1
-  | setPreview => exact di.of_nodes inv inv' (setPreview_ok h).1
-  | useAsContainerPreview => exact di.of_nodes inv inv' (useAsContainerPreview_ok h).1
-  | removePreviews => exact di.of_nodes inv inv' (removePreviews_ok h).1
-  | signVersion => exact di.of_nodes inv inv' (signVersion_ok h).1
-  | signContainer => exact di.of_nodes inv inv' (signContainer_ok h).1
-  | verify => exact verify_ok h ▸ di
-  | addKey => exact di.of_nodes inv inv' (addKey_ok h).1
-  | unlock => exact di.of_nodes inv inv' (unlock_ok h).1
-  | lock => exact di.of_nodes inv inv' (lock_ok h).1
-  | removeKey => exact di.of_nodes inv inv' (removeKey_ok h).1
-  | rekey => exact di.of_nodes inv inv' (rekey_ok h).1
+  all_goals exact di.of_nodes inv inv' ((Op.frame h).nodes (by untouched))
 
 theorem empty_depthInv (now : Time) (chunkSize : Nat) : DepthInv (State.empty now chunkSize) := by
   intro n hn
@@ -540,16 +520,5 @@ theorem empty_depthInv (now : Time) (chunkSize : Nat) : DepthInv (State.empty no
   have := (empty_treeInv now chunkSize).depth_root
   simp only [Node.new] at this ⊢
   rw [this]; decide
-
-theorem reachable_depthInv {s : State} (h : Reachable s) : DepthInv s := by
-  induction h with
-  | empty now chunkSize _ => exact empty_depthInv now chunkSize
-  | step _ hr hop ih => exact op_depthInv (reachable_treeInv hr) ih hop
-
-/-- In every container no node is deeper than `maxDepth`: the depth check of
-`State.wellFormed`. -/
-theorem reachable_depthValid {s : State} (h : Reachable s) : s.depthValid = true := by
-  simp only [State.depthValid, List.all_eq_true, decide_eq_true_eq]
-  exact reachable_depthInv h
 
 end Amqhora

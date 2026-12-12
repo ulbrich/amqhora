@@ -137,18 +137,49 @@ Details:
   in memory: into the container through the library's `create_file_from` and
   `write_from`, out through its `open_reader`. A new file and its first
   version are made in one transaction, so a failed copy in leaves no empty
-  file; a failed copy out removes the local file it began.
+  file; a failed copy out removes the local file it began. With
+  `-f/--force` a file is written under a short temporary name
+  (`.amq-` and 8 hex digits) in the same directory and renamed over the old one only when complete, so a failed
+  copy leaves the old file as it was. The new file keeps the old one's
+  permission bits (on Unix) but not its owner, and a hard link to the old
+  file keeps the old content; the directory is synced after the rename.
+  The rename replaces a symbolic link at the target with the file; what
+  the link pointed to stays as it was.
+- **Local names from the container.** `cp … host:` makes local names from
+  container names only if an export to a folder could (on every platform):
+  no `\ : * ? " < > |`, no dot or space at the end, no name Windows
+  reserves such as `CON` or `nul.txt`, and no two names in one folder that
+  differ only in case. A sealed name shown as `?<ID>` is never one. Any
+  other name fails with `UNPORTABLE_NAME` before anything is written; a
+  local name of your own (`cp /CON host:con.txt`) is fine.
 - **Several paths.** `cat`, `cp`, `mkdir`, `rmdir` and `rm` work through
   their paths in order and stop at the first error; what came before it is
-  done.
+  done. `cp` with `host:` is the exception. `cp … host:` finds every
+  source and checks every local path before it writes the first file: no
+  path twice (`cp -r / /x host:dir` reaches `dir/x` twice and fails with
+  `INVALID_ARGUMENT`), and without `-f/--force` no file that exists
+  (`EXISTS`), and no file that is the container itself (`SAME_FILE`, also
+  through a link) or its `-journal`, `-wal` or `-shm` file (`SAME_FILE`,
+  also with `-f/--force`). `cp host:… DEST` never reads the container
+  itself, also not inside a directory copied with `-r` (`SAME_FILE`).
+  It reads every local directory and checks
+  every name in it (`INVALID_NAME`) before it writes, and also that no
+  two sources have the same name (`INVALID_ARGUMENT`), that no local
+  directory meets a file (`NOT_A_FOLDER`) or local file a folder
+  (`NOT_A_FILE`), and that nothing would be more than 255 levels deep
+  (`NESTED_TOO_DEEP`).
 - **`mv` to a new name** is one operation of the library, `move_as`, also
   into another folder: it succeeds whole or changes nothing, and only the
   target folder's names count.
 - **Encrypted containers.** Sealed names show as `?<ID>` while the container
-  is locked, and reading sealed content fails with `LOCKED`. Unlocking comes
-  with the key commands.
-- **Directories in `cp -r host:…`** are read in name order; links are followed, and
-  anything that is neither a file nor a directory is skipped.
+  is locked, and reading sealed content fails with `LOCKED`. Writing never
+  unseals: `cp` onto a file whose current version is sealed writes a sealed
+  version, which needs the key, so it fails with `LOCKED` and changes
+  nothing. Unlocking comes with the key commands (📐).
+- **Directories in `cp -r host:…`** are read in name order. A link given
+  on the command line is followed; links inside a directory are not (one
+  to a directory could lead back up) and are skipped, as is anything that
+  is neither a file nor a directory.
 
 ## Output and `--json`
 
@@ -182,6 +213,11 @@ A sealed name read while locked is `null`.
 | 1 | The operation failed: `amqhora: CODE: message` on stderr, or `{"error":{"code":…,"message":…}}` with `--json` |
 | 2 | Wrong usage (unknown option, missing argument, no container file, an unknown location prefix, `host:` where it does not belong) |
 
+Usage errors are written as clap writes its own (`error: …`). Those the
+command line finds itself, such as a location prefix where it does not
+belong, come as `{"error":{"code":"USAGE",…}}` with `--json`; clap's own
+(an unknown option, a missing argument) stay as clap writes them.
+
 CODE is the library's code wherever the format has one, the same in every
 implementation: `NOT_FOUND`, `NAME_TAKEN`, `IN_TRASH`, `NOT_A_FOLDER`,
 `NOT_A_FILE`, `NOT_WRITABLE`, `NOT_DELETABLE`, `IS_ROOT`, `CYCLE`,
@@ -196,10 +232,21 @@ command line adds its own for what the format does not cover:
 | `EXISTS` | A local file (or the container for `init`) exists; `cp` to `host:` needs `-f/--force` |
 | `IS_A_FOLDER` | A folder or local directory without `-r`, or a folder copied to `host:-` |
 | `NOT_EMPTY` | `rmdir` of a folder with something in it that is not in the trash |
-| `SAME_FILE` | `cp` within the container to the place the source already is (`cp /a /a`, or `cp /a /` for a file in the root); nothing is copied |
+| `SAME_FILE` | `cp` within the container to the place the source already is (`cp /a /a`, or `cp /a /` for a file in the root), `cp … host:` onto the container's own file or its `-journal`, `-wal` or `-shm` file, or `cp host:…` of the container's own file (also inside a directory); nothing is copied |
+| `NO_CONTENT` | `cp` within the container of a file without content onto a file; nothing is copied |
 | `IO` | A local file or the container file cannot be read or written |
 | `INVALID_ARGUMENT` | An option the library refuses, such as a chunk size of 0 |
-| `SQLITE`, `CONTENT_CHANGED`, `INTERNAL` | The library's errors outside the format |
+| `DAMAGED_ARCHIVE` 📐 | An archive to import is damaged or not supported |
+| `UNPORTABLE_NAME` | `cp` to `host:` of a name that is not a portable file name (above); nothing is written |
+| `TOO_LARGE_FOR_ZIP` 📐 | An export to a ZIP file cannot hold a name or the size |
+| `SIGNING`, `SIGNER` 📐 | A signature was discarded because the container changed while signing, or the signer failed |
+| `SQLITE`, `CONTENT_CHANGED`, `INTERNAL` | The library's errors outside the format, also when a content reader reports them |
+| `USAGE` | Wrong usage found by the command line, with `--json` (see above) |
+
+When `cp` within the container finds a node of the target name: a file
+onto a file writes a new version; a folder onto a file is `NOT_A_FOLDER`;
+anything onto a folder of that name (`cp -r /A /B` with `/B/A` there) is
+`NAME_TAKEN`, as the library reports a name taken in a folder.
 
 ## Tests
 

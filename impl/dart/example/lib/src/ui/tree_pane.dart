@@ -1,3 +1,4 @@
+import 'package:amqhora/amqhora.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -17,7 +18,8 @@ class TreePane extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final rows = ref.watch(treeRowsProvider);
+    final loaded = ref.watch(treeRowsProvider);
+    final rows = loaded.value ?? const <TreeRow>[];
     final expanded = ref.watch(expandedProvider);
     final selected = ref.watch(selectedNodeProvider);
     final theme = Theme.of(context);
@@ -39,7 +41,12 @@ class TreePane extends ConsumerWidget {
         ),
         const Divider(height: 1),
         Expanded(
-          child: rows.isEmpty
+          child: currentError(loaded) != null
+              ? ReadFailed(error: currentError(loaded)!)
+              // the first load; later ones keep the last rows on screen
+              : !loaded.hasValue
+              ? const Center(child: CircularProgressIndicator())
+              : rows.isEmpty
               ? const Center(child: Text('The container is empty.'))
               : ListView.builder(
                   itemCount: rows.length,
@@ -136,7 +143,19 @@ class _TreeMenu extends ConsumerWidget {
       menuChildren: [
         MenuItemButton(
           leadingIcon: const Icon(Icons.unfold_more),
-          onPressed: () => ref.read(expandedProvider.notifier).expandAll(ref.read(allFolderIdsProvider)),
+          onPressed: () async {
+            final List<NodeId> ids;
+            try {
+              ids = await ref.read(allFolderIdsProvider.future);
+            } catch (e) {
+              if (!context.mounted) return;
+              final (title, detail) = describeReadError(e);
+              ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text('$title: $detail')));
+              return;
+            }
+            if (!context.mounted) return;
+            ref.read(expandedProvider.notifier).expandAll(ids);
+          },
           child: const Text('Expand all'),
         ),
         MenuItemButton(

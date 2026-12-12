@@ -203,7 +203,7 @@ void main() {
         expect(() => c.node(f), throwsAmqhora(AmqhoraErrorCode.corrupt), reason: bad);
         for (final format in AmqhoraArchive.values) {
           expect(
-            () => c.exportTo(at('out/e'), format: format),
+            () => c.exchange.exportTo(at('out/e'), format: format),
             throwsAmqhora(AmqhoraErrorCode.corrupt),
             reason: '$bad $format',
           );
@@ -251,11 +251,11 @@ void main() {
       final c = createContainer(at('c.amqhora'), clock: _FixedClock(-1001));
       addTearDown(c.close);
       c.write(c.createFile('f'), bytes('x'), mediaType: 'text/plain');
-      c.exportTo(at('out.zip'), format: AmqhoraArchive.zip);
+      c.exchange.exportTo(at('out.zip'), format: AmqhoraArchive.zip);
       final zip = File(at('out.zip')).readAsBytesSync();
       // the extended timestamp holds -2 seconds
       expect(hex(zip), contains('5554050001feffffff'));
-      c.exportTo(at('out'), format: AmqhoraArchive.folder);
+      c.exchange.exportTo(at('out'), format: AmqhoraArchive.folder);
       expect(FileStat.statSync(at('out/f')).modified.millisecondsSinceEpoch, -1001);
     });
 
@@ -286,7 +286,7 @@ void main() {
     test('a version that is its own parent and a huge keepCopies: pruning ends', () {
       final c = create('c.amqhora');
       final f = c.createFile('f');
-      c.setKeepCopies(f, copies: null);
+      c.setKeepCopies(f, null);
       for (final s in ['a', 'b', 'c']) {
         c.write(f, bytes(s), mediaType: 'text/plain');
       }
@@ -296,7 +296,7 @@ void main() {
       final head = d.node(f)!.head!;
       db.execute('UPDATE versions SET parent_id = id WHERE id = ?', [head.bytes]);
       final before = d.versions(f).map((v) => v.id).toList();
-      d.setKeepCopies(f, copies: 9223372036854775807);
+      d.setKeepCopies(f, 9223372036854775807);
       expect(d.versions(f).map((v) => v.id).toList(), before);
     });
 
@@ -394,7 +394,7 @@ void main() {
       final c = create('c.amqhora');
       var parent = NodeId.root;
       for (var i = 0; i < 255; i++) {
-        parent = c.createFolder('d', parent: parent);
+        parent = c.createFolder('d', into: parent);
       }
       c.close();
       final (db, d) = reopen('c.amqhora');
@@ -405,7 +405,7 @@ void main() {
         [parent.bytes],
       );
       for (final format in AmqhoraArchive.values) {
-        expect(() => d.exportTo(at('out'), format: format), throwsAmqhora(AmqhoraErrorCode.corrupt));
+        expect(() => d.exchange.exportTo(at('out'), format: format), throwsAmqhora(AmqhoraErrorCode.corrupt));
         expect(FileSystemEntity.typeSync(at('out')), FileSystemEntityType.notFound);
       }
     });
@@ -419,7 +419,7 @@ void main() {
       for (final from in [NodeId.root, chainId(100), chainId(260)]) {
         for (final format in AmqhoraArchive.values) {
           expect(
-            () => c.exportTo(at('out'), format: format, from: from),
+            () => c.exchange.exportTo(at('out'), format: format, from: from),
             throwsAmqhora(AmqhoraErrorCode.corrupt),
             reason: '$format from $from',
           );
@@ -440,14 +440,17 @@ void main() {
         c.createFile(a);
         c.createFile(b);
         if (clash) {
-          expect(() => c.exportTo(at('out'), format: AmqhoraArchive.folder), throwsA(isA<FileSystemException>()));
+          expect(
+            () => c.exchange.exportTo(at('out'), format: AmqhoraArchive.folder),
+            throwsA(isA<UnportableNameException>()),
+          );
         } else {
           // the simple mapping lets the pair through; a file system that folds more (APFS on macOS treats `ς` and
           // `σ` as one name) refuses it, and the export fails without leaving anything behind
           try {
-            expect(c.exportTo(at('out'), format: AmqhoraArchive.folder), 2);
+            expect(c.exchange.exportTo(at('out'), format: AmqhoraArchive.folder), 2);
             Directory(at('out')).deleteSync(recursive: true);
-          } on FileSystemException catch (e) {
+          } on UnportableNameException catch (e) {
             expect(e.message, contains('clashes with another in the file system'), reason: '$a and $b');
           }
         }
@@ -465,14 +468,17 @@ void main() {
       final (db, d) = reopen('c.amqhora');
       addTearDown(d.close);
       db.execute('UPDATE blobs SET size = 4294967295');
-      expect(() => d.exportTo(at('out.zip'), format: AmqhoraArchive.zip), throwsA(isA<FileSystemException>()));
+      expect(
+        () => d.exchange.exportTo(at('out.zip'), format: AmqhoraArchive.zip),
+        throwsA(isA<TooLargeForZipException>()),
+      );
       expect(File(at('out.zip')).existsSync(), isFalse);
     });
 
     test('a ZIP entry name longer than 65,535 bytes is refused', () {
       expect(
         () => ZipWriter(at('long.zip')).add(ZipEntry('a' * 65536, 0, bytes('x'))),
-        throwsA(isA<FileSystemException>()),
+        throwsA(isA<TooLargeForZipException>()),
       );
     });
   });
@@ -514,7 +520,11 @@ void main() {
       });
       for (final path in [shared, overlap]) {
         final c = createContainer(at('c.amqhora'));
-        expect(() => c.importFrom(path, format: AmqhoraArchive.zip), throwsFormatException, reason: path);
+        expect(
+          () => c.exchange.importFrom(path, format: AmqhoraArchive.zip),
+          throwsA(isA<DamagedArchiveException>()),
+          reason: path,
+        );
         expect(c.children(NodeId.root), isEmpty);
         c.close();
         File(at('c.amqhora')).deleteSync();
@@ -529,10 +539,10 @@ void main() {
       });
       final c = createContainer(at('c.amqhora'));
       addTearDown(c.close);
-      expect(() => c.importFrom(path, format: AmqhoraArchive.zip), throwsFormatException);
+      expect(() => c.exchange.importFrom(path, format: AmqhoraArchive.zip), throwsA(isA<DamagedArchiveException>()));
       final empty = at('empty.zip');
       (ZipWriter(empty)..add(ZipEntry('e', 0, Uint8List(0)))).close();
-      expect(c.importFrom(empty, format: AmqhoraArchive.zip), 1);
+      expect(c.exchange.importFrom(empty, format: AmqhoraArchive.zip), 1);
     });
 
     test('a deflated entry without data is a damaged archive', () {
@@ -582,7 +592,7 @@ void main() {
       File(path).writeAsBytesSync(out.takeBytes());
       final c = createContainer(at('c.amqhora'));
       addTearDown(c.close);
-      expect(() => c.importFrom(path, format: AmqhoraArchive.zip), throwsFormatException);
+      expect(() => c.exchange.importFrom(path, format: AmqhoraArchive.zip), throwsA(isA<DamagedArchiveException>()));
     });
 
     test('the target is checked before the damage the archive declares', () {
@@ -595,10 +605,13 @@ void main() {
       addTearDown(c.close);
       final f = c.createFile('f');
       expect(
-        () => c.importFrom(path, format: AmqhoraArchive.zip, into: NodeId.parse('01' * 16)),
+        () => c.exchange.importFrom(path, format: AmqhoraArchive.zip, into: NodeId.parse('01' * 16)),
         throwsAmqhora(AmqhoraErrorCode.notFound),
       );
-      expect(() => c.importFrom(path, format: AmqhoraArchive.zip, into: f), throwsAmqhora(AmqhoraErrorCode.notAFolder));
+      expect(
+        () => c.exchange.importFrom(path, format: AmqhoraArchive.zip, into: f),
+        throwsAmqhora(AmqhoraErrorCode.notAFolder),
+      );
     });
 
     test('a name that is not UTF-8 is INVALID_NAME at its entry: after the target and earlier entries', () {
@@ -620,15 +633,18 @@ void main() {
         addTearDown(c.close);
         final f = c.createFile('f');
         expect(
-          () => c.importFrom(path, format: format, into: NodeId.parse('01' * 16)),
+          () => c.exchange.importFrom(path, format: format, into: NodeId.parse('01' * 16)),
           throwsAmqhora(AmqhoraErrorCode.notFound),
         );
-        expect(() => c.importFrom(path, format: format, into: f), throwsAmqhora(AmqhoraErrorCode.notAFolder));
+        expect(() => c.exchange.importFrom(path, format: format, into: f), throwsAmqhora(AmqhoraErrorCode.notAFolder));
         // 'a' comes first
         final taken = c.createFolder('taken');
-        c.createFile('a', parent: taken);
-        expect(() => c.importFrom(path, format: format, into: taken), throwsAmqhora(AmqhoraErrorCode.nameTaken));
-        expect(() => c.importFrom(path, format: format), throwsAmqhora(AmqhoraErrorCode.invalidName));
+        c.createFile('a', into: taken);
+        expect(
+          () => c.exchange.importFrom(path, format: format, into: taken),
+          throwsAmqhora(AmqhoraErrorCode.nameTaken),
+        );
+        expect(() => c.exchange.importFrom(path, format: format), throwsAmqhora(AmqhoraErrorCode.invalidName));
         expect(c.children(NodeId.root).map((n) => n.name), unorderedEquals(['f', 'taken']));
       }
     });
@@ -637,7 +653,7 @@ void main() {
       final c = createContainer(at('c.amqhora'));
       addTearDown(c.close);
       for (final (name, mtime, matcher) in [
-        ("'a'", -9223372036854775808, throwsFormatException),
+        ("'a'", -9223372036854775808, throwsA(isA<DamagedArchiveException>())),
         ("CAST(x'61ff' AS TEXT)", 0, throwsAmqhora(AmqhoraErrorCode.invalidName)),
       ]) {
         final path = at('$mtime.sqlar');
@@ -645,7 +661,7 @@ void main() {
           ..execute('CREATE TABLE sqlar(name TEXT PRIMARY KEY, mode INT, mtime INT, sz INT, data BLOB)')
           ..execute("INSERT INTO sqlar VALUES ($name, 33188, $mtime, 5, CAST('hello' AS BLOB))")
           ..close();
-        expect(() => c.importFrom(path, format: AmqhoraArchive.sqlar), matcher, reason: name);
+        expect(() => c.exchange.importFrom(path, format: AmqhoraArchive.sqlar), matcher, reason: name);
         expect(c.children(NodeId.root), isEmpty);
       }
     });
@@ -663,9 +679,9 @@ void main() {
           ..execute('INSERT INTO sqlar VALUES $rows')
           ..close();
         if (matcher is int) {
-          expect(c.importFrom(path, format: AmqhoraArchive.sqlar), matcher);
+          expect(c.exchange.importFrom(path, format: AmqhoraArchive.sqlar), matcher);
         } else {
-          expect(() => c.importFrom(path, format: AmqhoraArchive.sqlar), matcher);
+          expect(() => c.exchange.importFrom(path, format: AmqhoraArchive.sqlar), matcher);
         }
       }
       expect(c.children(NodeId.root).map((n) => n.name), ['a']);

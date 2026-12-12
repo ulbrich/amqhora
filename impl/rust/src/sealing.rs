@@ -3,13 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::params;
 use rusqlite::types::ValueRef;
 
 use crate::container::{Container, Inner};
 use crate::content::{ContentSource, open_chunk};
-use crate::encryption::{DataKey, Hasher, Secret, check_opened_name, check_secret, name_context, open_with};
-use crate::error::{Code, Result, fail};
+use crate::encryption::{DataKey, Hasher, Secret, check_opened_name, name_context, open_with};
+use crate::error::{Code, Db, Error, Result, fail};
 use crate::groups::Encryption;
 use crate::id::{ContentHash, Id};
 use crate::previews::preview_context;
@@ -33,17 +32,25 @@ impl CheckedBlob<'_> {
     }
 }
 
-/// The chunks of a checked blob, read and checked again one at a time.
+/// The chunks of a checked blob as the source of its resealed copy: each
+/// read and opened once more with the key the plan carries, since the plan
+/// keeps only their sizes and hashes, not the plain content. The hash is the
+/// one the check computed. The check found every chunk sound in this
+/// transaction, so a failure here is a bug, not damage: never `CORRUPT`.
 struct Resealed<'a, 'k>(&'a CheckedBlob<'k>);
 
 impl ContentSource for Resealed<'_, '_> {
-    fn hash(&mut self, _: &Inner, _: bool) -> Result<ContentHash> {
+    fn hash(&mut self, _: Option<&DataKey>) -> Result<ContentHash> {
         Ok(self.0.new_hash)
     }
 
     fn chunks(&mut self, inner: &Inner, _: usize, emit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         for &(seq, size) in &self.0.chunks {
-            emit(&inner.checked_chunk(self.0, seq, size)?)?;
+            let data = inner.checked_chunk(self.0, seq, size).map_err(|e| match e {
+                Error::Format { .. } => Error::Internal(format!("checked content changed: {e}")),
+                e => e,
+            })?;
+            emit(&data)?;
         }
         Ok(())
     }
@@ -56,44 +63,68 @@ struct PlainVersion {
     hash: ContentHash,
 }
 
-/// What sealing writes, all of it checked before the first write.
+/// A comment or author of a version that sealing seals: the plain text to
+/// seal, or the value to keep (`NULL`, or sealed already).
+enum TextPlan {
+    Seal(Vec<u8>),
+    Keep(SqlValue),
+}
+
+/// What sealing writes, all of it checked by [`Inner::check_seal`].
 struct SealPlan<'k> {
+    key: &'k DataKey,
     versions: Vec<PlainVersion>,
     /// The plain content of `versions`, by hash, in the order first used.
     blobs: Vec<CheckedBlob<'k>>,
-    /// The sealed comment and author of each of `versions`.
-    texts: Vec<(SqlValue, SqlValue)>,
+    /// The comment and author of each of `versions`.
+    texts: Vec<(TextPlan, TextPlan)>,
+    /// The plain names to seal, by node ID; never the root's.
+    names: Vec<(Id, String)>,
+    /// The nodes with plain previews, by ID.
+    previews: Vec<Id>,
+}
+
+/// What a rekey writes, all of it checked and opened by
+/// [`Inner::check_reseal`]: every sealed value in plain, by ID (previews
+/// by node and size), to seal again with the new key.
+struct ResealPlan<'k> {
+    blobs: Vec<CheckedBlob<'k>>,
+    names: Vec<(Id, String)>,
+    /// A version, the column (`comment` or `created_by`) and the text.
+    texts: Vec<(Id, &'static str, Vec<u8>)>,
+    /// A node, the size and the image.
+    previews: Vec<(Id, u32, Vec<u8>)>,
 }
 
 impl Container {
+    /// Replaces the data key in two passes: the checks in a read
+    /// transaction; the new data key and the key-encryption key (for a
+    /// password: the salt and Argon2id) without the lock; then the checks
+    /// again, those of the stored values, the wrapping (drawing its nonce)
+    /// and the writes, in one write transaction. The key-encryption key
+    /// depends only on the secret and the salt, so it is derived once.
     fn rekey(&self, secret: Option<Secret<'_>>, label: &str) -> Result<Id> {
+        let (wid, now, wrapper) = {
+            let inner = self.guard();
+            (inner.ids.next_id(), inner.now(), inner.wrapper())
+        };
+        let checked = self.view(|i| i.check_rekey(wid, secret, label).map(|(s, _)| s))?;
+        let new = wrapper.new_data_key()?;
+        let kek = wrapper.kek(checked)?;
         // the lock is held across the transaction and the key swap: no other
         // call sees the new key before the commit, or the old one after it
         let mut inner = self.guard();
-        let (wid, now) = (inner.ids.next_id(), inner.now());
-        // Argon2id takes long: if the checks pass now, draw the new key and
-        // wrap it before the write lock; the transaction checks again. The
-        // wrapping does not depend on the file.
-        let mut early = match inner.transaction(false, |i| i.rekey_checks(wid, secret, label).map(|(s, _)| s)) {
-            Ok(secret) => Some(inner.new_wrapped_key(wid, secret)?),
-            Err(_) => None,
-        };
-        let mut fresh: Option<DataKey> = None;
         inner.transaction(true, |i| {
-            let (secret, old) = i.rekey_checks(wid, secret, label)?;
-            let (new, w) = match early.take() {
-                Some(e) => e,
-                None => i.new_wrapped_key(wid, secret)?,
-            };
-            i.reseal_all(old, &new)?;
-            i.conn.execute("DELETE FROM encryption_keys", [])?;
-            i.insert_wrapping(&w, label, now)?;
-            fresh = Some(new);
-            Ok(())
+            let (_, old) = i.check_rekey(wid, secret, label)?;
+            let plan = i.check_reseal(old, &new)?;
+            let w = i.wrap_with(wid, &new, &kek)?;
+            i.apply_reseal(&plan, &new)?;
+            i.conn.execute("DELETE FROM encryption_keys", []).db()?;
+            i.insert_wrapping(&w, label, now)
         })?;
         // the old key is dropped, and so wiped; a new key that was not
-        // committed is wiped when `fresh` goes
-        inner.key = fresh;
+        // committed is wiped when it goes out of scope
+        inner.key = Some(new);
         Ok(wid)
     }
 }
@@ -109,21 +140,8 @@ impl Encryption<'_> {
     /// Every node with something sealed counts a change; no time changes.
     pub fn seal(&self, id: Id) -> Result<()> {
         self.c.change(|i, _| {
-            i.existing(id)?;
-            let key = i.require_key()?;
-            // the order of the random draws (conformance/README.md): nodes,
-            // versions and content by ID or hash, previews by node and size
-            let mut sub = i.subtree_ids(id)?;
-            sub.sort_unstable();
-            let plan = i.plan_seal(&sub, key)?;
-            // one change per node, however much of it is sealed
-            let mut changed: HashSet<Id> = i.seal_names(&sub)?.into_iter().collect();
-            changed.extend(i.seal_versions(&plan, key)?);
-            changed.extend(i.seal_subtree_previews(&sub)?);
-            for n in changed {
-                i.conn.prepare_cached(&format!("UPDATE nodes SET {COUNT_CHANGE} WHERE id = ?"))?.execute([n])?;
-            }
-            Ok(())
+            let plan = i.check_seal(id)?;
+            i.apply_seal(&plan)
         })
     }
 
@@ -146,19 +164,18 @@ impl Encryption<'_> {
 }
 
 impl Inner {
-    /// The checks of [`Encryption::rekey_with_password`] in the model's
-    /// order; returns the secret and the current data key.
-    fn rekey_checks<'a>(&self, wid: Id, secret: Option<Secret<'a>>, label: &str) -> Result<(Secret<'a>, &DataKey)> {
-        self.check_new_id(wid)?;
-        let secret = check_secret(secret, label)?;
-        let old = self.require_key()?;
-        if self.flag(
+    /// The checks of [`Encryption::rekey_with_password`], in the order of
+    /// SPECIFICATION 3.3, `rekey`; returns the secret and the current data
+    /// key. [`Inner::check_reseal`] checks the stored values.
+    fn check_rekey<'a>(&self, wid: Id, secret: Option<Secret<'a>>, label: &str) -> Result<(Secret<'a>, &DataKey)> {
+        let secret = self.check_new_wrapping(wid, secret, label)?; // ID_TAKEN, HARD_DELETED, INVALID_KEY, INVALID_TEXT
+        let old = self.require_key()?; // NOT_ENCRYPTED, LOCKED
+        let signed = self.flag(
             "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash \
              JOIN signatures g ON g.version_id = v.id WHERE b.encryption IS NOT NULL)",
             [],
-        )? {
-            return Err(fail(Code::Signed, "a sealed version is signed"));
-        }
+        )?;
+        ensure!(!signed, Code::Signed, "a sealed version is signed");
         Ok((secret, old))
     }
 }
@@ -169,224 +186,241 @@ pub(crate) const SUBTREE_SQL: &str =
 
 impl Inner {
     // -----------------------------------------------------------------------
-    // Sealing: the steps of `seal`
+    // Sealing
 
-    /// The checks of sealing the nodes `sub`, in the model's order, and what
-    /// it then writes: the plain versions (`SIGNED` if one is signed), their
-    /// content checked against its hash, then their comments and authors
-    /// sealed.
-    fn plan_seal<'k>(&self, sub: &[Id], key: &'k DataKey) -> Result<SealPlan<'k>> {
+    /// The checks of [`Encryption::seal`], in the order of SPECIFICATION
+    /// 3.3, `seal`, and what it then writes: the plain versions (`SIGNED`
+    /// if one is signed), their content checked against its hash, their
+    /// comments and authors, then the names, every stored value checked as
+    /// when it is read (`CORRUPT`).
+    fn check_seal(&self, id: Id) -> Result<SealPlan<'_>> {
+        need!(self.find(id)?, Code::NotFound, @id, "no node {id}");
+        let key = self.require_key()?; // NOT_ENCRYPTED, LOCKED
+        // the order of the random draws (conformance/README.md): nodes,
+        // versions and content by ID or hash, previews by node and size
+        let mut sub = self.subtree_ids(id)?;
+        sub.sort_unstable();
         let mut versions = Vec::new();
-        for &n in sub {
+        for &n in &sub {
             versions.extend(self.rows(
                 "SELECT v.id, v.blob_hash FROM versions v JOIN blobs b ON b.hash = v.blob_hash \
                  WHERE v.node_id = ? AND b.encryption IS NULL",
-                [n],
+                [n.sql()],
                 |r| Ok(PlainVersion { id: r.col(0)?, node: n, hash: r.col(1)? }),
             )?);
         }
         versions.sort_unstable_by_key(|v| v.id);
         for v in &versions {
-            if self.flag("SELECT EXISTS (SELECT 1 FROM signatures WHERE version_id = ?)", [v.id])? {
-                return Err(fail(Code::Signed, format!("version {} is signed", v.id)));
-            }
+            let signed = self.flag("SELECT EXISTS (SELECT 1 FROM signatures WHERE version_id = ?)", [v.id.sql()])?;
+            ensure!(!signed, Code::Signed, @v.id, "version {} is signed", v.id);
         }
         let mut hashes: Vec<ContentHash> = versions.iter().map(|v| v.hash).collect();
         hashes.sort_unstable();
         hashes.dedup();
-        let blobs = hashes.iter().map(|h| self.check_blob(h, None, key)).collect::<Result<Vec<_>>>()?;
+        let blobs = hashes.iter().map(|h| self.check_blob(h, None, key)).collect::<Result<Vec<_>>>()?; // CORRUPT
         let mut texts = Vec::with_capacity(versions.len());
         for v in &versions {
             let (comment, created_by): (SqlValue, SqlValue) = self
-                .row("SELECT comment, created_by FROM versions WHERE id = ?", [v.id], |r| Ok((r.col(0)?, r.col(1)?)))?
-                .ok_or_else(|| fail(Code::NotFound, format!("no version {}", v.id)))?;
-            texts
-                .push((self.seal_column("comment", v.id, comment)?, self.seal_column("created_by", v.id, created_by)?));
+                .row("SELECT comment, created_by FROM versions WHERE id = ?", [v.id.sql()], |r| {
+                    Ok((r.col(0)?, r.col(1)?))
+                })?
+                .ok_or_else(|| Error::Internal(format!("version {} went", v.id)))?;
+            texts.push((self.text_plan("comment", v.id, comment)?, self.text_plan("created_by", v.id, created_by)?));
         }
-        Ok(SealPlan { versions, blobs, texts })
-    }
-
-    /// Seals the plain names of the nodes `sub`, never the root's; returns
-    /// the nodes it changed.
-    fn seal_names(&self, sub: &[Id]) -> Result<Vec<Id>> {
-        let mut changed = Vec::new();
-        for &n in sub {
-            let node = self.existing(n)?;
-            if node.is_root() || node.name_sealed {
-                continue;
-            }
-            let (value, mac) = self.stored_name(n, node.name_or_empty(), true)?;
-            self.conn
-                .prepare_cached("UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?")?
-                .execute(params![value, mac, n])?;
-            changed.push(n);
-        }
-        Ok(changed)
-    }
-
-    /// Stores the planned content sealed and moves the versions to it, with
-    /// their sealed comments and authors; deletes the plain content no
-    /// version uses any more. Returns the files it changed.
-    fn seal_versions(&self, plan: &SealPlan<'_>, key: &DataKey) -> Result<Vec<Id>> {
-        let blobs: HashMap<ContentHash, &CheckedBlob<'_>> = plan.blobs.iter().map(|b| (b.hash, b)).collect();
-        for b in &plan.blobs {
-            self.store_resealed(b, key)?;
-        }
-        let mut changed = Vec::new();
-        for (v, (comment, created_by)) in plan.versions.iter().zip(&plan.texts) {
-            let b = blobs[&v.hash];
-            self.conn
-                .prepare_cached("UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?")?
-                .execute(params![b.new_hash, comment, created_by, v.id])?;
-            changed.push(v.node);
-        }
-        for b in &plan.blobs {
-            self.conn
-                .prepare_cached(
-                    "DELETE FROM blobs WHERE hash = ?1 AND NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = ?1)",
-                )?
-                .execute([b.hash])?;
-        }
-        Ok(changed)
-    }
-
-    /// Seals the plain previews of the nodes `sub`; returns the nodes it
-    /// changed.
-    fn seal_subtree_previews(&self, sub: &[Id]) -> Result<Vec<Id>> {
-        let mut changed = Vec::new();
-        for &n in sub {
-            if self.flag("SELECT EXISTS (SELECT 1 FROM previews WHERE node_id = ? AND encryption IS NULL)", [n])? {
-                self.seal_previews(n)?;
-                changed.push(n);
+        let mut names = Vec::new();
+        for &n in &sub {
+            let node = self.existing(n)?; // CORRUPT for a sealed name that does not open
+            if !node.is_root() && !node.name_sealed {
+                names.push((n, node.name.unwrap_or_default()));
             }
         }
-        Ok(changed)
+        let mut previews = Vec::new();
+        for &n in &sub {
+            if self
+                .flag("SELECT EXISTS (SELECT 1 FROM previews WHERE node_id = ? AND encryption IS NULL)", [n.sql()])?
+            {
+                previews.push(n);
+            }
+        }
+        Ok(SealPlan { key, versions, blobs, texts, names, previews })
     }
 
-    /// Seals a version's comment or author if it is plain text. Plain text
-    /// that is not UTF-8, or a value sealed already that does not open as
-    /// text, is damage (`CORRUPT`), as when the version is read.
-    fn seal_column(&self, column: &str, version: Id, value: SqlValue) -> Result<SqlValue> {
-        let place = version_context(column, version);
+    /// A version's comment or author as sealing plans it. Plain text that
+    /// is not UTF-8, or a value sealed already that does not open as text,
+    /// is damage (`CORRUPT`), as when the version is read.
+    fn text_plan(&self, column: &str, version: Id, value: SqlValue) -> Result<TextPlan> {
         match value {
             SqlValue::Text(text) => {
-                if std::str::from_utf8(&text).is_err() {
-                    return Err(fail(Code::Corrupt, format!("the {column} of version {version} is not valid UTF-8")));
-                }
-                Ok(SqlValue::Blob(self.seal(&place, &text)?))
+                let utf8 = std::str::from_utf8(&text).is_ok();
+                ensure!(utf8, Code::Corrupt, @version, "the {column} of version {version} is not valid UTF-8");
+                Ok(TextPlan::Seal(text))
             }
-            SqlValue::Null => Ok(SqlValue::Null),
+            SqlValue::Null => Ok(TextPlan::Keep(SqlValue::Null)),
             SqlValue::Blob(b) => {
-                self.open_text(&place, ValueRef::Blob(&b))?;
-                Ok(SqlValue::Blob(b))
+                self.open_text(&version_context(column, version), ValueRef::Blob(&b))?;
+                Ok(TextPlan::Keep(SqlValue::Blob(b)))
             }
             SqlValue::Integer(_) | SqlValue::Real(_) => Err(fail(Code::Corrupt, "a text column holds a number")),
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Rekeying: the steps of `rekey`
-
-    /// Opens everything sealed with `from` and seals it again with `to`, in
-    /// the steps of a rekey; the caller runs the transaction. Each step reads
-    /// its rows before it writes. Every sealed blob is checked first, as in
-    /// the other implementations, so that a file with several faults fails
-    /// with the same error everywhere.
-    fn reseal_all(&self, from: &DataKey, to: &DataKey) -> Result<()> {
-        let blobs = self.check_sealed_blobs(from, to)?;
-        self.reseal_names(from, to)?;
-        self.reseal_texts(from, to)?;
-        self.reseal_blobs(&blobs, to)?;
-        self.reseal_previews(from, to)
-    }
-
-    /// Opens a sealed value with `from` and seals it with `to`. Sealed
-    /// text that does not open as UTF-8 is `CORRUPT`, as it is when read.
-    fn reseal(&self, from: &DataKey, to: &DataKey, place: &[u8], value: &[u8], text: bool) -> Result<Vec<u8>> {
-        let plain = open_with(&from.seal, &from.id, place, value)
-            .ok_or_else(|| fail(Code::Corrupt, "a sealed value does not open"))?;
-        if text && std::str::from_utf8(&plain).is_err() {
-            return Err(fail(Code::Corrupt, "sealed text is not valid UTF-8"));
+    /// Seals as [`Inner::check_seal`] planned, drawing nonces in this
+    /// order: the comments and authors, the names, the content, the
+    /// previews. Every node with something sealed counts one change.
+    fn apply_seal(&self, plan: &SealPlan<'_>) -> Result<()> {
+        let key = plan.key;
+        let mut texts = Vec::with_capacity(plan.texts.len());
+        for (v, (comment, created_by)) in plan.versions.iter().zip(&plan.texts) {
+            let mut sealed = [SqlValue::Null, SqlValue::Null];
+            for (out, (column, text)) in sealed.iter_mut().zip([("comment", comment), ("created_by", created_by)]) {
+                *out = match text {
+                    TextPlan::Seal(plain) => {
+                        SqlValue::Blob(self.seal_for(key, &version_context(column, v.id), plain)?)
+                    }
+                    TextPlan::Keep(value) => value.clone(),
+                };
+            }
+            texts.push(sealed);
         }
-        self.seal_for(to, place, &plain)
-    }
-
-    /// Seals the sealed names again, with their new MACs. A name that does
-    /// not open as a valid name is `CORRUPT`.
-    fn reseal_names(&self, from: &DataKey, to: &DataKey) -> Result<()> {
-        let names = self.rows("SELECT id, name FROM nodes WHERE typeof(name) = 'blob' ORDER BY id", [], |r| {
-            Ok((r.col::<Id>(0)?, r.col::<Vec<u8>>(1)?))
-        })?;
-        for (id, value) in names {
-            let place = name_context(id);
-            let name = open_with(&from.seal, &from.id, &place, &value)
-                .and_then(|n| String::from_utf8(n).ok())
-                .ok_or_else(|| fail(Code::Corrupt, "a sealed name does not open"))?;
-            check_opened_name(&name)?;
-            let sealed = self.seal_for(to, &place, name.as_bytes())?;
-            self.conn.prepare_cached("UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?")?.execute(params![
-                sealed,
-                to.name_mac(name.as_bytes()),
-                id
-            ])?;
+        let mut changed: HashSet<Id> = HashSet::new();
+        for (n, name) in &plan.names {
+            let (value, mac) = self.stored_name(*n, name, Some(key))?;
+            self.conn
+                .prepare_cached("UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?")
+                .db()?
+                .execute(params![value, mac, n])
+                .db()?;
+            changed.insert(*n);
+        }
+        let blobs: HashMap<ContentHash, &CheckedBlob<'_>> = plan.blobs.iter().map(|b| (b.hash, b)).collect();
+        for b in &plan.blobs {
+            self.store_resealed(b, key)?;
+        }
+        for (v, [comment, created_by]) in plan.versions.iter().zip(&texts) {
+            let b = blobs[&v.hash];
+            self.conn
+                .prepare_cached("UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?")
+                .db()?
+                .execute(params![b.new_hash, comment, created_by, v.id])
+                .db()?;
+            changed.insert(v.node);
+        }
+        for b in &plan.blobs {
+            self.conn
+                .prepare_cached(
+                    "DELETE FROM blobs WHERE hash = ?1 AND NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = ?1)",
+                )
+                .db()?
+                .execute([b.hash.sql()])
+                .db()?;
+        }
+        for &n in &plan.previews {
+            self.seal_previews(n, key)?;
+            changed.insert(n);
+        }
+        for n in changed {
+            self.conn
+                .prepare_cached(&format!("UPDATE nodes SET {COUNT_CHANGE} WHERE id = ?"))
+                .db()?
+                .execute([n.sql()])
+                .db()?;
         }
         Ok(())
     }
 
-    /// Seals the sealed comments and authors of versions again.
-    fn reseal_texts(&self, from: &DataKey, to: &DataKey) -> Result<()> {
-        let texts = self.rows(
-            "SELECT id, comment, created_by FROM versions WHERE typeof(comment) = 'blob' OR typeof(created_by) = 'blob' \
-             ORDER BY id",
+    // -----------------------------------------------------------------------
+    // Rekeying
+
+    /// The checks of a rekey on the stored values, after
+    /// [`Inner::check_rekey`]: every sealed value opens with `from` (else
+    /// `CORRUPT`), in this order: the content (checked against its hash),
+    /// the names (each a valid name), the comments and authors (UTF-8), the
+    /// previews. Every sealed blob is checked first, as in the other
+    /// implementations, so that a file with several faults fails with the
+    /// same error everywhere. `to` is the new key, which gives the content
+    /// its new hashes.
+    fn check_reseal<'k>(&self, from: &'k DataKey, to: &DataKey) -> Result<ResealPlan<'k>> {
+        let hashes = self.rows("SELECT hash FROM blobs WHERE encryption IS NOT NULL ORDER BY hash", [], |r| {
+            r.col::<ContentHash>(0)
+        })?;
+        let blobs = hashes.iter().map(|h| self.check_blob(h, Some(from), to)).collect::<Result<Vec<_>>>()?;
+        let mut names = Vec::new();
+        let stored = self.rows("SELECT id, name FROM nodes WHERE typeof(name) = 'blob' ORDER BY id", [], |r| {
+            Ok((r.col::<Id>(0)?, r.col::<Vec<u8>>(1)?))
+        })?;
+        for (id, value) in stored {
+            let name =
+                open_with(&from.seal, &from.id, &name_context(id), &value).and_then(|n| String::from_utf8(n).ok());
+            let name = need!(name, Code::Corrupt, @id, "a sealed name does not open");
+            check_opened_name(&name)?; // CORRUPT
+            names.push((id, name));
+        }
+        let mut texts = Vec::new();
+        let stored = self.rows(
+            "SELECT id, comment, created_by FROM versions \
+             WHERE typeof(comment) = 'blob' OR typeof(created_by) = 'blob' ORDER BY id",
             [],
             |r| Ok((r.col::<Id>(0)?, r.col::<SqlValue>(1)?, r.col::<SqlValue>(2)?)),
         )?;
-        for (id, comment, created_by) in texts {
+        for (id, comment, created_by) in stored {
             for (column, value) in [("comment", comment), ("created_by", created_by)] {
                 let SqlValue::Blob(value) = value else {
                     continue;
                 };
-                let sealed = self.reseal(from, to, &version_context(column, id), &value, true)?;
-                self.conn
-                    .prepare_cached(&format!("UPDATE versions SET {column} = ? WHERE id = ?"))?
-                    .execute(params![sealed, id])?;
+                let plain = open_with(&from.seal, &from.id, &version_context(column, id), &value);
+                let plain = need!(plain, Code::Corrupt, @id, "a sealed value does not open");
+                ensure!(std::str::from_utf8(&plain).is_ok(), Code::Corrupt, @id, "sealed text is not valid UTF-8");
+                texts.push((id, column, plain));
             }
         }
-        Ok(())
+        let mut previews = Vec::new();
+        for p in self.previews_where("WHERE encryption IS NOT NULL ORDER BY node_id, max_px", [])? {
+            let plain = open_with(&from.seal, &from.id, &preview_context(p.node, p.max_px), &p.image);
+            let plain = need!(plain, Code::Corrupt, @p.node, "a sealed value does not open");
+            previews.push((p.node, p.max_px, plain));
+        }
+        Ok(ResealPlan { blobs, names, texts, previews })
     }
 
-    /// Checks every sealed blob, sealed with `from`, as
-    /// [`Inner::check_blob`] does.
-    fn check_sealed_blobs<'k>(&self, from: &'k DataKey, to: &DataKey) -> Result<Vec<CheckedBlob<'k>>> {
-        let hashes = self.rows("SELECT hash FROM blobs WHERE encryption IS NOT NULL ORDER BY hash", [], |r| {
-            r.col::<ContentHash>(0)
-        })?;
-        hashes.iter().map(|h| self.check_blob(h, Some(from), to)).collect()
-    }
-
-    /// Stores checked sealed content again under its new hash and moves the
-    /// versions to it.
-    fn reseal_blobs(&self, blobs: &[CheckedBlob<'_>], to: &DataKey) -> Result<()> {
-        for b in blobs {
+    /// Seals everything again with `to`, as [`Inner::check_reseal`]
+    /// planned, drawing nonces in this order: the names, the comments and
+    /// authors, the content, the previews.
+    fn apply_reseal(&self, plan: &ResealPlan<'_>, to: &DataKey) -> Result<()> {
+        for (id, name) in &plan.names {
+            let sealed = self.seal_for(to, &name_context(*id), name.as_bytes())?;
+            self.conn
+                .prepare_cached("UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?")
+                .db()?
+                .execute(params![sealed, to.name_mac(name.as_bytes()), id])
+                .db()?;
+        }
+        for (id, column, plain) in &plan.texts {
+            let sealed = self.seal_for(to, &version_context(column, *id), plain)?;
+            self.conn
+                .prepare_cached(&format!("UPDATE versions SET {column} = ? WHERE id = ?"))
+                .db()?
+                .execute(params![sealed, id])
+                .db()?;
+        }
+        for b in &plan.blobs {
             if b.new_hash == b.hash {
                 continue; // the same key again
             }
             self.store_resealed(b, to)?;
             self.conn
-                .prepare_cached("UPDATE versions SET blob_hash = ? WHERE blob_hash = ?")?
-                .execute(params![b.new_hash, b.hash])?;
-            self.conn.prepare_cached("DELETE FROM blobs WHERE hash = ?")?.execute([b.hash])?;
+                .prepare_cached("UPDATE versions SET blob_hash = ? WHERE blob_hash = ?")
+                .db()?
+                .execute(params![b.new_hash, b.hash])
+                .db()?;
+            self.conn.prepare_cached("DELETE FROM blobs WHERE hash = ?").db()?.execute([b.hash.sql()]).db()?;
         }
-        Ok(())
-    }
-
-    /// Seals the sealed previews again.
-    fn reseal_previews(&self, from: &DataKey, to: &DataKey) -> Result<()> {
-        for p in self.previews_where("WHERE encryption IS NOT NULL ORDER BY node_id, max_px", [])? {
-            let sealed = self.reseal(from, to, &preview_context(p.node, p.max_px), &p.image, false)?;
+        for (node, max_px, plain) in &plan.previews {
+            let sealed = self.seal_for(to, &preview_context(*node, *max_px), plain)?;
             self.conn
-                .prepare_cached("UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?")?
-                .execute(params![sealed, p.node, p.max_px])?;
+                .prepare_cached("UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?")
+                .db()?
+                .execute(params![sealed, node, max_px])
+                .db()?;
         }
         Ok(())
     }
@@ -408,7 +442,7 @@ impl Inner {
         to: &DataKey,
     ) -> Result<CheckedBlob<'k>> {
         let (size, compressed): (i64, bool) = self
-            .row("SELECT size, compression IS NOT NULL FROM blobs WHERE hash = ?", [hash], |r| {
+            .row("SELECT size, compression IS NOT NULL FROM blobs WHERE hash = ?", [hash.sql()], |r| {
                 Ok((r.col(0)?, r.col(1)?))
             })?
             .ok_or_else(|| fail(Code::Corrupt, format!("the content {hash} is missing")))?;
@@ -416,9 +450,10 @@ impl Inner {
             return Err(fail(Code::UnsupportedVersion, "compressed content needs a newer version of this library"));
         }
         let size = crate::rows::unsigned(size, "a content size")?;
-        let chunks = self.rows("SELECT seq, size FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", [hash], |r| {
-            Ok((r.col(0)?, r.col(1)?))
-        })?;
+        let chunks =
+            self.rows("SELECT seq, size FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", [hash.sql()], |r| {
+                Ok((r.col(0)?, r.col(1)?))
+            })?;
         let mut b = CheckedBlob { hash: *hash, new_hash: ContentHash([0; 32]), size, from, chunks };
         let mut old = Hasher::new(from.map(|k| &k.content[..]));
         let mut new = Hasher::new(Some(&to.content));
@@ -458,6 +493,6 @@ impl Inner {
 
     /// The node and everything below it, also what is in the trash.
     pub(crate) fn subtree_ids(&self, id: Id) -> Result<Vec<Id>> {
-        self.select_ids(SUBTREE_SQL, [id])
+        self.select_ids(SUBTREE_SQL, [id.sql()])
     }
 }

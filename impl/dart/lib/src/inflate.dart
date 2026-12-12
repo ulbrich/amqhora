@@ -8,7 +8,11 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart' show visibleForTesting;
+
 import 'package:ffi/ffi.dart';
+
+import 'errors.dart';
 
 part 'inflate_dart.dart';
 
@@ -99,7 +103,8 @@ InflateBackend? _forced;
 /// For tests: inflate with [backend] from now on, or with the usual one
 /// again (`null`). Throws a [StateError] for a backend that is not
 /// available.
-void debugUseInflateBackend(InflateBackend? backend) {
+@visibleForTesting
+void useInflateBackendForTesting(InflateBackend? backend) {
   if (backend != null && !availableInflateBackends.contains(backend)) {
     throw StateError('${backend.name} is not available here');
   }
@@ -109,7 +114,8 @@ void debugUseInflateBackend(InflateBackend? backend) {
 /// For tests: how many zlib streams are open. Reading to the end, or
 /// failing, frees a stream at once; one whose reader stops partway is freed
 /// once the reader is collected.
-int get debugOpenInflateContexts => _openStreams;
+@visibleForTesting
+int get openInflateContextsForTesting => _openStreams;
 int _openStreams = 0;
 
 /// A zlib stream and its buffers in one native block. If its reader gives
@@ -161,10 +167,10 @@ final class _Started {
   var value = false;
 }
 
-/// Inflates [input] (raw deflate if [raw], else the zlib format), [step]
-/// bytes of it at a time, in pieces of at most 64 KiB, with
-/// [inflateBackend]. Throws a [FormatException] for damaged data, data that
-/// ends before the end of the compressed stream, and data after its end.
+/// Inflates [input] (raw deflate if [raw], else the zlib format), [step] bytes
+/// of it at a time, in pieces of at most 64 KiB, with [inflateBackend]. Throws
+/// a [DamagedArchiveException] for damaged data, data that ends before the end
+/// of the compressed stream, and data after its end.
 Iterable<Uint8List> inflateExactly(Iterable<List<int>> input, {required bool raw, required int step}) =>
     switch (inflateBackend) {
       InflateBackend.zlib => _inflate(_Zlib.instance!, input, raw: raw, step: step),
@@ -179,7 +185,7 @@ Iterable<Uint8List> _inflate(_Zlib zlib, Iterable<List<int>> input, {required bo
     for (final piece in input) {
       for (var i = 0; i < piece.length; i += step) {
         final n = i + step < piece.length ? step : piece.length - i;
-        if (ended) throw const FormatException('Data follows the end of the compressed data');
+        if (ended) throw const DamagedArchiveException('Data follows the end of the compressed data');
         inBuffer.asTypedList(n).setRange(0, n, piece, i);
         z.ref
           ..nextIn = inBuffer
@@ -193,25 +199,25 @@ Iterable<Uint8List> _inflate(_Zlib zlib, Iterable<List<int>> input, {required bo
           final produced = _outStep - z.ref.availOut;
           if (result != _zOk && result != _zStreamEnd && result != _zBufError) {
             final message = z.ref.msg == nullptr ? 'error $result' : z.ref.msg.toDartString();
-            throw FormatException('Damaged compressed data: $message');
+            throw DamagedArchiveException('Damaged compressed data: $message');
           }
           if (produced > 0) yield Uint8List.fromList(outBuffer.asTypedList(produced));
           if (result == _zStreamEnd) {
             ended = true;
-            if (z.ref.availIn > 0) throw const FormatException('Data follows the end of the compressed data');
+            if (z.ref.availIn > 0) throw const DamagedArchiveException('Data follows the end of the compressed data');
             break;
           }
           // more output may wait while the output buffer was filled
           if (z.ref.availIn == 0 && produced < _outStep) break;
           if (produced == 0) {
             // zlib takes no more of the input and gives nothing
-            if (z.ref.availIn > 0) throw const FormatException('Damaged compressed data');
+            if (z.ref.availIn > 0) throw const DamagedArchiveException('Damaged compressed data');
             break;
           }
         }
       }
     }
-    if (!ended) throw const FormatException('The compressed data is cut off');
+    if (!ended) throw const DamagedArchiveException('The compressed data is cut off');
   } finally {
     stream.close();
   }

@@ -296,8 +296,11 @@ func (g Maintenance) Repair(ctx context.Context, content bool) ([]Problem, error
 // size, not privacy. It changes nothing a reader sees.
 func (g Maintenance) Compact(ctx context.Context) (int64, error) {
 	c := g.c
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
 	var pageSize, before, after int64
 	if err := c.conn.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
 		return 0, err

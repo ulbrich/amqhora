@@ -8,11 +8,12 @@
 //! merged state and [`apply`] writes it.
 
 use std::fmt;
+use std::panic::AssertUnwindSafe;
 
 use zeroize::Zeroizing;
 
 use crate::container::{Container, Inner};
-use crate::error::{Code, Result, fail};
+use crate::error::{Code, Db, Result};
 use crate::id::Id;
 use crate::rows::SqlValue;
 
@@ -28,6 +29,7 @@ use values::MergeCopy;
 /// What a merge fixed. [`ConflictKind::as_str`] gives the name every
 /// implementation uses, e.g. `too_deep`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum ConflictKind {
     /// A file was changed in both copies. The head is one copy's version;
     /// the other's stays a branch tip.
@@ -79,6 +81,7 @@ impl fmt::Display for ConflictKind {
 /// A conflict that [`Container::merge`] fixed: what happened, and to which
 /// node, version or signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct Conflict {
     /// What happened.
     pub kind: ConflictKind,
@@ -105,6 +108,10 @@ impl Container {
     /// tombstone, not of type root, or with a parent), `WRONG_KEY` if the copies have different data keys, and `LOCKED` if
     /// either has keys but neither is unlocked. Afterwards this container is
     /// unlocked if either was: it takes the other's key if needed.
+    ///
+    /// Everything it reads from `other` comes from one read transaction
+    /// there, so a change to `other` through another connection meanwhile
+    /// is not seen at all (or waits for the merge).
     pub fn merge(&self, other: &Container) -> Result<Vec<Conflict>> {
         if std::ptr::eq(self, other) {
             return Ok(Vec::new());
@@ -117,46 +124,88 @@ impl Container {
             let mine = self.guard();
             (mine, other.guard())
         };
+        // a key another connection replaced is forgotten (and the checks
+        // find a key that goes stale from here on)
+        mine.forget_stale_key()?;
+        theirs.forget_stale_key()?;
+        #[cfg(test)]
+        BEFORE_CHECK.with(|h| h.borrow().as_ref().map(|h| h()));
         // the merged copy works with this copy's key, else the other's; on
         // failure it is locked again
         let took_key = mine.key.is_none() && theirs.key.is_some();
         if took_key {
             mine.key = theirs.key.as_ref().map(|k| k.duplicate());
         }
-        let (same_container, theirs) = (self.info().container_id == other.info().container_id, &mut *theirs);
-        let result = mine.transaction(true, |i| {
-            if !same_container {
-                return Err(fail(Code::OtherContainer, "the copies belong to different containers"));
-            }
-            if !root_sound(i)? || !root_sound(theirs)? {
-                return Err(fail(Code::Corrupt, "the root of a copy is damaged"));
-            }
-            let ours = merge_key_id(i)?;
-            let other_key = merge_key_id(theirs)?;
-            if let (Some(x), Some(y)) = (&ours, &other_key)
-                && x != y
-            {
-                return Err(fail(Code::WrongKey, "the copies have different data keys"));
-            }
-            if (ours.is_some() || other_key.is_some()) && i.key.is_none() {
-                return Err(fail(Code::Locked, "both copies are locked"));
-            }
-            let a = i.load_merge_copy()?;
-            // opens what is sealed in either copy
-            let own = std::mem::replace(&mut theirs.key, i.key.as_ref().map(|k| k.duplicate()));
-            let b = theirs.transaction(false, |t| t.load_merge_copy().map(MergeCopy::into_other));
-            theirs.key = own;
-            let b = b?;
-            let mut m = MergeResult::new(&a, &b, i.key.as_ref().map(|k| Zeroizing::new(k.content)));
-            m.run()?;
-            i.apply_merge(&m, &a, &b, theirs)?;
-            Ok(m.conflicts)
-        });
-        if result.is_err() && took_key {
+        let same_container = self.info().container_id == other.info().container_id;
+        // what is sealed in either copy opens with the merged copy's key
+        let own = std::mem::replace(&mut theirs.key, mine.key.as_ref().map(|k| k.duplicate()));
+        // everything read from the other copy (the checks, its rows, the
+        // chunks copied) comes from one read transaction there: one snapshot,
+        // which ends before this copy commits. A panic, too, gives both
+        // copies their own keys back (the keys dropped on the way are wiped).
+        let mut stale = false;
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            mine.transaction_keeping_key(true, |i| {
+                theirs.transaction_keeping_key(false, |t| {
+                    check_merge(i, t, same_container, &mut stale)?;
+                    let a = i.load_merge_copy()?;
+                    let b = t.load_merge_copy().map(MergeCopy::into_other)?;
+                    #[cfg(test)]
+                    AFTER_LOAD.with(|h| h.borrow().as_ref().map(|h| h()));
+                    let mut m = MergeResult::new(&a, &b, i.key.as_ref().map(|k| Zeroizing::new(k.content)));
+                    m.run()?;
+                    i.check_merge_writes(&m, &a, &b, t)?;
+                    i.apply_merge(&m, &a, &b, t, i.key.as_ref())?;
+                    Ok(m.conflicts)
+                })
+            })
+        }));
+        // a key the checks found stale is wiped, in both copies
+        let stale_id = mine.key.as_ref().filter(|_| stale).map(|k| k.id);
+        theirs.key = own.filter(|k| stale_id != Some(k.id));
+        if !matches!(result, Ok(Ok(_))) && (took_key || stale) {
             mine.key = None;
         }
-        result
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in a merge after the stale keys are forgotten, before its
+    /// transactions begin: a test makes a new data key there.
+    static BEFORE_CHECK: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in a merge after both copies are loaded, before the content is
+    /// copied: a test changes the other copy there.
+    static AFTER_LOAD: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The first checks of [`Container::merge`] of the copy `theirs` into
+/// `mine`, in the order of SPECIFICATION 3.3, `merge`.
+/// `stale` is set if the key the merge works with is no longer the copies'.
+fn check_merge(mine: &Inner, theirs: &Inner, same_container: bool, stale: &mut bool) -> Result<()> {
+    ensure!(same_container, Code::OtherContainer, "the copies belong to different containers");
+    ensure!(root_sound(mine)? && root_sound(theirs)?, Code::Corrupt, "the root of a copy is damaged");
+    let ours = merge_key_id(mine)?;
+    let other_key = merge_key_id(theirs)?;
+    let same_key = match (&ours, &other_key) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    };
+    ensure!(same_key, Code::WrongKey, "the copies have different data keys");
+    // the key the merge works with must still be the copies' (another
+    // connection may have made a new one)
+    let held = match ours.as_ref().or(other_key.as_ref()) {
+        None => true,
+        Some(id) => mine.key.as_ref().is_some_and(|k| k.id[..] == id[..]),
+    };
+    *stale = !held && mine.key.is_some();
+    ensure!(held, Code::Locked, "both copies are locked");
+    Ok(())
 }
 
 /// Whether the node with the root's ID is there, has no tombstone, is of
@@ -166,15 +215,15 @@ fn root_sound(i: &Inner) -> Result<bool> {
     let sound = i.row(
         "SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1 AND type = 'root' AND parent_id IS NULL) \
          AND NOT EXISTS (SELECT 1 FROM tombstones WHERE id = ?1 AND kind = 'node')",
-        [Id::ROOT],
-        |r| Ok(r.get::<_, bool>(0)?),
+        [Id::ROOT.sql()],
+        |r| r.get::<_, bool>(0).db(),
     )?;
     Ok(sound == Some(true))
 }
 
 /// The ID of the data key of a copy; `None` without one.
 fn merge_key_id(i: &Inner) -> Result<Option<Vec<u8>>> {
-    let found = i.row("SELECT key_id FROM encryption_keys LIMIT 1", [], |r| Ok(SqlValue::from(r.get_ref(0)?)))?;
+    let found = i.row("SELECT key_id FROM encryption_keys LIMIT 1", [], |r| Ok(SqlValue::from(r.get_ref(0).db()?)))?;
     Ok(match found {
         None | Some(SqlValue::Null) => None,
         Some(v) => Some(v.bytes().unwrap_or_default().to_vec()),
@@ -188,7 +237,6 @@ mod tests {
     use super::*;
     use crate::content::increment_label;
     use crate::{CheckOptions, CreateOptions, NodeOptions, OpenOptions, SigningKey, VersionOptions};
-    use rusqlite::params;
     use std::collections::BTreeSet;
     use std::path::Path;
     use std::time::Instant;
@@ -283,6 +331,41 @@ mod tests {
         assert_eq!(z.maintenance().check(CheckOptions::new().content(true)).unwrap(), []);
     }
 
+    // Everything a merge reads from the other copy comes from one snapshot:
+    // a change to the other file from another connection while the merge
+    // runs (here: all its chunks deleted, after the copies are loaded) never
+    // makes this copy commit content without its chunks.
+    #[test]
+    fn merge_reads_the_other_copy_in_one_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Container::create_in_memory(CreateOptions::new()).unwrap();
+        let a = copy_of(&c, &dir.path().join("a.amqhora"), OpenOptions::new());
+        let b_path = dir.path().join("b.amqhora");
+        let b = copy_of(&c, &b_path, OpenOptions::new());
+        let f = b.create_file_with_content(
+            Id::ROOT,
+            "f",
+            b"only in b",
+            "text/plain",
+            NodeOptions::new(),
+            VersionOptions::new(),
+        );
+        let f = f.unwrap();
+        AFTER_LOAD.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let other = rusqlite::Connection::open(&b_path).unwrap();
+                other.busy_timeout(std::time::Duration::ZERO).unwrap();
+                // refused while the merge holds its snapshot of b
+                let _ = other.execute("DELETE FROM blob_chunks", []);
+            }))
+        });
+        let merged = a.merge(&b);
+        AFTER_LOAD.with(|h| h.borrow_mut().take());
+        merged.unwrap();
+        assert_eq!(a.read(f).unwrap().unwrap(), b"only in b");
+        assert_eq!(a.maintenance().check(CheckOptions::new().content(true)).unwrap(), []);
+    }
+
     #[test]
     fn merge_key_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -298,6 +381,62 @@ mod tests {
         b.encryption().lock();
         assert_eq!(code(b.merge(&a)), Code::WrongKey, "two data keys");
         assert!(!b.encryption().is_unlocked(), "a failed merge left b unlocked");
+    }
+
+    // A key that goes stale after the merge forgot stale keys (other
+    // connections changed the copies' key ID) is found by the merge's key check:
+    // LOCKED, and the key is wiped and forgotten, whichever copy held it.
+    #[test]
+    fn a_merge_forgets_a_key_found_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Container::create_in_memory(CreateOptions::from(cheap())).unwrap();
+        c.encryption().add_password("pw", "").unwrap();
+        for (n, holds) in [(true, false), (false, true), (true, true)].into_iter().enumerate() {
+            let a_path = dir.path().join(format!("a{n}.amqhora"));
+            let b_path = dir.path().join(format!("b{n}.amqhora"));
+            let a = copy_of(&c, &a_path, cheap());
+            let b = copy_of(&c, &b_path, cheap());
+            for (holder, unlocked) in [(&a, holds.0), (&b, holds.1)] {
+                if unlocked {
+                    holder.encryption().unlock("pw").unwrap();
+                }
+            }
+            // both copies get another key ID, the same, from other connections
+            BEFORE_CHECK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    for path in [&a_path, &b_path] {
+                        let other = rusqlite::Connection::open(path).unwrap();
+                        other.execute("UPDATE encryption_keys SET key_id = zeroblob(16)", []).unwrap();
+                    }
+                }))
+            });
+            let merged = a.merge(&b);
+            BEFORE_CHECK.with(|h| h.borrow_mut().take());
+            assert_eq!(code(merged), Code::Locked, "{holds:?}");
+            assert!(a.guard().key.is_none() && b.guard().key.is_none(), "{holds:?}: a stale key is held");
+        }
+    }
+
+    // A panic in a merge leaves both copies with the keys they had: the
+    // locked one stays locked, in either direction.
+    #[test]
+    fn a_panic_in_a_merge_restores_both_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Container::create_in_memory(CreateOptions::from(cheap())).unwrap();
+        c.encryption().add_password("pw", "").unwrap();
+        let a = copy_of(&c, &dir.path().join("a.amqhora"), cheap());
+        let b = copy_of(&c, &dir.path().join("b.amqhora"), cheap());
+        a.encryption().unlock("pw").unwrap();
+        AFTER_LOAD.with(|h| *h.borrow_mut() = Some(Box::new(|| panic!("in the merge"))));
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| x.merge(y)));
+            assert!(r.is_err(), "no panic");
+            assert!(a.encryption().is_unlocked(), "a lost its key");
+            assert!(!b.encryption().is_unlocked(), "b kept a key it did not have");
+        }
+        AFTER_LOAD.with(|h| h.borrow_mut().take());
+        b.merge(&a).unwrap();
+        assert!(b.encryption().is_unlocked());
     }
 
     /// Runs `stmts` on `c` without the checks that would stop them.
@@ -523,24 +662,24 @@ mod tests {
                         "INSERT INTO nodes (id, parent_id, type, name, created_at, updated_at, changed_at, change_count) \
                          VALUES (?, ?, 'file', ?, 0, ?, 0, ?)",
                         params![f, Id::ROOT, format!("f{k}"), n, n],
-                    )?;
+                    ).db()?;
                     for w in 1..WRITES {
                         i.conn.execute(
                             "INSERT INTO tombstones VALUES (?, 'version', ?, ?)",
                             params![id(FILES + k * WRITES + w), f, w.to_string()],
-                        )?;
+                        ).db()?;
                     }
                     let content = format!("{k} {WRITES}").into_bytes();
                     let hash = sha2::Sha256::digest(&content).to_vec();
                     let v = id(FILES + k * WRITES + WRITES);
-                    i.conn.execute("INSERT INTO blobs (hash, size) VALUES (?, ?)", params![hash, content.len() as i64])?;
-                    i.conn.execute("INSERT INTO blob_chunks VALUES (?, 0, ?, ?)", params![hash, content.len() as i64, content])?;
+                    i.conn.execute("INSERT INTO blobs (hash, size) VALUES (?, ?)", params![hash, content.len() as i64]).db()?;
+                    i.conn.execute("INSERT INTO blob_chunks VALUES (?, 0, ?, ?)", params![hash, content.len() as i64, content]).db()?;
                     i.conn.execute(
                         "INSERT INTO versions (id, node_id, version, blob_hash, media_type, created_at) \
                          VALUES (?, ?, ?, ?, 'text/plain', ?)",
                         params![v, f, WRITES.to_string(), hash, n],
-                    )?;
-                    i.conn.execute("UPDATE nodes SET head_version_id = ? WHERE id = ?", params![v, f])?;
+                    ).db()?;
+                    i.conn.execute("UPDATE nodes SET head_version_id = ? WHERE id = ?", params![v, f]).db()?;
                 }
                 Ok(())
             })
@@ -593,6 +732,64 @@ mod tests {
         assert_eq!(code(y.merge(&x)), Code::Corrupt);
     }
 
+    // Content only the other copy has is copied chunk by chunk; the check
+    // step finds every damage of its chunks first: a gap, a missing last
+    // chunk, a chunk whose data is not as long as its size, sizes that do not
+    // add up to the blob's. CORRUPT, and nothing changes.
+    #[test]
+    fn merge_checks_the_other_copys_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let c = Container::create(at("base.amqhora"), CreateOptions::new().chunk_size(4)).unwrap();
+        let f = c.create_file(Id::ROOT, "f").unwrap();
+        let x = copy_of(&c, &at("x.amqhora"), OpenOptions::new());
+        c.write(f, b"abcdefghij", "text/plain", VersionOptions::new()).unwrap();
+        let cases = [
+            "DELETE FROM blob_chunks WHERE seq = 1",
+            "DELETE FROM blob_chunks WHERE seq = 2",
+            "DELETE FROM blob_chunks WHERE seq = 0",
+            "UPDATE blob_chunks SET seq = seq + 10",
+            "UPDATE blob_chunks SET size = 3 WHERE seq = 0",
+            "UPDATE blob_chunks SET data = x'01' WHERE seq = 2",
+            "UPDATE blobs SET size = 11",
+            "UPDATE blobs SET size = 9",
+        ];
+        for (n, stmts) in cases.iter().enumerate() {
+            let y = copy_of(&c, &at(&format!("y{n}.amqhora")), OpenOptions::new());
+            damage(&y, stmts);
+            let before = total_changes(&x);
+            assert_eq!(x.merge(&y).map_err(|e| e.code()).err(), Some(Some(Code::Corrupt)), "{stmts}");
+            assert_eq!(total_changes(&x), before, "{stmts}");
+        }
+        let y = copy_of(&c, &at("y.amqhora"), OpenOptions::new());
+        x.merge(&y).unwrap();
+        assert_eq!(x.read(f).unwrap().unwrap(), b"abcdefghij");
+    }
+
+    // A sealed chunk stored uncompressed is its size plus the sealing's
+    // overhead long; a sealed chunk of another length is CORRUPT for a merge.
+    #[test]
+    fn merge_checks_the_length_of_sealed_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let c = Container::create(at("base.amqhora"), CreateOptions::from(cheap()).chunk_size(4)).unwrap();
+        c.encryption().add_password("pw", "").unwrap();
+        let f = c.create_file(Id::ROOT, "f").unwrap();
+        let x = copy_of(&c, &at("x.amqhora"), cheap());
+        x.encryption().unlock("pw").unwrap();
+        c.write(f, b"abcdefghij", "text/plain", VersionOptions::new().sealed(true)).unwrap();
+        for (n, stmts) in ["UPDATE blob_chunks SET data = substr(data, 2) WHERE seq = 1"].iter().enumerate() {
+            let y = copy_of(&c, &at(&format!("y{n}.amqhora")), cheap());
+            damage(&y, stmts);
+            let before = total_changes(&x);
+            assert_eq!(x.merge(&y).map_err(|e| e.code()).err(), Some(Some(Code::Corrupt)), "{stmts}");
+            assert_eq!(total_changes(&x), before, "{stmts}");
+        }
+        let y = copy_of(&c, &at("y.amqhora"), cheap());
+        x.merge(&y).unwrap();
+        assert_eq!(x.read(f).unwrap().unwrap(), b"abcdefghij");
+    }
+
     // A signature in both copies with the same ID but different rows: the
     // merge chooses by data, not by side. The row whose payload matches the
     // merged version wins in both directions, and merging again changes
@@ -608,7 +805,7 @@ mod tests {
         for intact_into in [true, false] {
             let intact = copy_of(&c, &dir.path().join(format!("intact-{intact_into}.amqhora")), OpenOptions::new());
             let damaged = copy_of(&c, &dir.path().join(format!("damaged-{intact_into}.amqhora")), OpenOptions::new());
-            sql(&damaged, "UPDATE signatures SET payload = CAST(x'ff' || payload AS BLOB) WHERE id = ?", [sid]);
+            sql(&damaged, "UPDATE signatures SET payload = CAST(x'ff' || payload AS BLOB) WHERE id = ?", [sid.sql()]);
             let (into, from) = if intact_into { (&intact, &damaged) } else { (&damaged, &intact) };
             assert_eq!(into.merge(from).unwrap(), [], "intact into {intact_into}");
             assert!(into.signatures().all().unwrap() == want, "intact into {intact_into}: signatures");

@@ -4,12 +4,6 @@ import java.sql.SQLException
 
 // Full-text search (README, "The search index"): the derived FTS5 table cache_search.
 
-/** The number of hits apps ask for when they have no reason to ask for another. */
-public const val DEFAULT_SEARCH_LIMIT: Int = 50
-
-/** The most hits one query returns. */
-public const val MAX_SEARCH_LIMIT: Int = 1000
-
 /** The longest query, in bytes of UTF-8. */
 private const val MAX_QUERY_BYTES = 4096
 
@@ -42,7 +36,26 @@ private val SEARCH_SHADOW_TABLES =
  * @property path As in the view `live_nodes`: names from the root, a sealed name as `{32 hex digits}`.
  * @property snippet The best-matching part of a column, the match in `[` and `]`.
  */
-public data class SearchHit(val node: Id, val version: Id?, val path: String, val snippet: String)
+public class SearchHit internal constructor(
+    public val node: Id,
+    public val version: Id?,
+    public val path: String,
+    public val snippet: String,
+) {
+    private fun parts(): List<Any?> = listOf(node, version, path, snippet)
+
+    override fun equals(other: Any?): Boolean = this === other || other is SearchHit && parts() == other.parts()
+
+    override fun hashCode(): Int = parts().hashCode()
+
+    override fun toString(): String = describe(
+        "SearchHit",
+        "node" to node,
+        "version" to version,
+        "path" to path,
+        "snippet" to snippet,
+    )
+}
 
 /**
  * Full-text search over names, the node properties [PROPERTY_TITLE], [PROPERTY_DESCRIPTION], [PROPERTY_PURPOSE] and

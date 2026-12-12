@@ -64,3 +64,32 @@ IconData nodeIcon(AmqhoraNode node, {String? mediaType, bool expanded = false}) 
   if (contentKind(mediaType) == ContentKind.text) return Icons.description_outlined;
   return Icons.memory_outlined;
 }
+
+/// A title and a detail for an error of a read.
+(String, String) describeReadError(Object error) => switch (error) {
+  AmqhoraException(:final code, :final message) => (code.value, message),
+  ContainerClosedException() => ('Cannot be read', 'The container is closed'),
+  ContentChangedException() => ('Cannot be read', 'The content changed while it was read'),
+  AmqhoraFailure(:final message) => ('Cannot be read', message),
+  StateError(:final message) => ('Cannot be read', message),
+  _ => ('Cannot be read', '$error'),
+};
+
+/// Why something the pane shows could not be read: a container that is
+/// damaged, closed, or locked.
+class ReadFailed extends StatelessWidget {
+  const ReadFailed({super.key, required this.error});
+
+  final Object error;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final (title, detail) = describeReadError(error);
+    return ListTile(
+      leading: Icon(Icons.error_outline, color: theme.colorScheme.error),
+      title: Text(title),
+      subtitle: Text(detail),
+    );
+  }
+}

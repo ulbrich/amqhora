@@ -8,9 +8,12 @@ import (
 // VacuumInto writes a copy of the container's database to path, as a test
 // makes a second copy of a container to merge with.
 func (c *Container) VacuumInto(ctx context.Context, path string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_, err := c.conn.ExecContext(ctx, "VACUUM INTO ?", path)
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = c.conn.ExecContext(ctx, "VACUUM INTO ?", path)
 	return err
 }
 
@@ -24,8 +27,11 @@ var VerifyEd25519 = verifyEd25519
 // conformance/README.md, which the conformance runners compare across the
 // implementations (make conformance-cross).
 func (c *Container) RawDump(ctx context.Context) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	tables, err := c.selectStrings(ctx, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "+
 		"AND name NOT LIKE 'cache\\_%' ESCAPE '\\' ORDER BY name")
 	if err != nil {

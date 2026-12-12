@@ -968,3 +968,67 @@ func ancestors(m *mergeResult, id ID) []ID {
 	}
 	return out
 }
+
+// Merge reads the other copy in one snapshot: a purge of the other file by
+// another connection while the merge runs cannot leave it with a version
+// whose content has no chunks. The purge waits for the merge to end.
+func TestMergeReadsTheOtherCopyInOneSnapshot(t *testing.T) {
+	ctx, at := mergeFixture(t)
+	c := get[*Container](t)(Create(ctx, Memory))
+	defer c.Close()
+	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
+	a := copyOf(t, ctx, c, at("a.amqhora"))
+	b := copyOf(t, ctx, c, at("b.amqhora"))
+	get[ID](t)(b.Write(ctx, f, []byte("only in b"), "text/plain"))
+	purger := get[*Container](t)(Open(ctx, at("b.amqhora")))
+	defer purger.Close()
+	purged := make(chan error, 1)
+	mergeHook = func() {
+		mergeHook = nil
+		go func() {
+			err := purger.Trash().Delete(ctx, f)
+			if err == nil {
+				err = purger.Trash().Purge(ctx, f)
+			}
+			if err == nil {
+				err = purger.Maintenance().CollectGarbage(ctx)
+			}
+			purged <- err
+		}()
+		// without one snapshot the purge ends here, before the merge writes
+		select {
+		case err := <-purged:
+			purged <- err
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	defer func() { mergeHook = nil }()
+	get[[]Conflict](t)(a.Merge(ctx, b))
+	ok(t, <-purged)
+	if got := string(get[[]byte](t)(a.Read(ctx, f))); got != "only in b" {
+		t.Fatalf("read %q", got)
+	}
+	if problems := get[[]Problem](t)(a.Maintenance().Check(ctx, true)); len(problems) != 0 {
+		t.Fatalf("problems %v", problems)
+	}
+}
+
+// A blob the merge would copy whose chunks are incomplete in the other copy
+// is refused before anything is written.
+func TestMergeRefusesABlobWithMissingChunks(t *testing.T) {
+	ctx, at := mergeFixture(t)
+	c := get[*Container](t)(Create(ctx, Memory))
+	defer c.Close()
+	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
+	a := copyOf(t, ctx, c, at("a.amqhora"))
+	b := copyOf(t, ctx, c, at("b.amqhora"))
+	get[ID](t)(b.Write(ctx, f, []byte("only in b"), "text/plain"))
+	damage(t, ctx, b, "DELETE FROM blob_chunks")
+	before := totalChanges(t, ctx, a)
+	if _, err := a.Merge(ctx, b); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("got %v", err)
+	}
+	if totalChanges(t, ctx, a) != before {
+		t.Fatal("a failed merge wrote")
+	}
+}

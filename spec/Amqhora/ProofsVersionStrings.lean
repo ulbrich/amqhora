@@ -14,7 +14,7 @@ applies (`free_branch_exists`). Every operation keeps the invariant
 Not proven here: that version strings are valid, at most 255 bytes, have an
 odd number of parts and descend from their parent's.
 -/
-import Amqhora.ProofsEncryption
+import Amqhora.ProofsVersions
 
 namespace Amqhora
 
@@ -356,7 +356,7 @@ theorem VStrInv.copy {id parent name ids now s s'} (vi : VStrInv s) (vinv : Vers
   obtain ⟨n, p, -, -, -, -, hfr, -, -, hs⟩ := copy_checks h
   generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at hfr hs hvs
   generalize name.getD n.name = newName at hs
-  obtain ⟨hfresh, hfnd⟩ := checkFresh_ok hfr
+  obtain ⟨hfresh, hfnd⟩ := hfr
   have hpk2 : (plan.map (·.2.1)).Nodup := hfnd.sublist (map_sublist_freshIds plan)
   have hfreshN : ∀ e ∈ plan, s.idUsed e.2.1 = false ∧ s.idBuried e.2.1 = false :=
     fun e he => hfresh _ ((map_sublist_freshIds plan).subset (List.mem_map_of_mem he))
@@ -441,7 +441,7 @@ theorem rekey_vstr {wid secret label dataKey keyId now s s'}
     ∃ g : Version → Version, (∀ v, (g v).node = v.node ∧ (g v).version = v.version) ∧
       s'.versions = s.versions.map g ∧ s'.nodes = s.nodes ∧ s'.tombstones = s.tombstones ∧
       s'.versionTombstones = s.versionTombstones := by
-  simp only [rekey, requireKey] at h
+  simp only [rekey] at h
   op_cases h
   all_goals (subst h; refine ⟨_, ?_, rfl, rfl, rfl, rfl⟩; intro v; exact ⟨rfl, rfl⟩)
 
@@ -449,101 +449,65 @@ theorem op_vstrInv {op : Op} {s s' : State} (vinv : VersionInv s) (vi : VStrInv 
     VStrInv s' := by
   have hm : ∀ {x : Id} {g : Node → Node}, (∀ n, (g n).id = n.id ∧ (g n).head = n.head) → VStrInv (s.modify x g) :=
     fun hg => vi.modify _ _ fun n => ⟨(hg n).1, fun e => (hg n).2 ▸ e⟩
-  cases op with
-  | createFolder | createFile | createSealed => exact vi.createNode h
-  | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
-  | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
-  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
-  | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact hm fun _ => ⟨rfl, rfl⟩
-  | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact hm fun _ => ⟨rfl, rfl⟩
-  | setDeletable => rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
-  | setWritable => rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
-  | setHead =>
+  cases op
+  case createFolder | createFile | createSealed => exact vi.createNode h
+  case rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
+  case move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
+  case moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
+  case softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact hm fun _ => ⟨rfl, rfl⟩
+  case restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact hm fun _ => ⟨rfl, rfl⟩
+  case setDeletable => rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
+  case setWritable => rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩; exact vi; exact hm fun _ => ⟨rfl, rfl⟩
+  case setHead =>
     rcases setHead_checks h with rfl | ⟨_, _, _, rfl⟩
     · exact vi
     · exact vi.modify _ _ fun _ => ⟨rfl, fun e => by simp at e⟩
-  | setKeepCopies file value now =>
+  case setKeepCopies file value now =>
     rcases setKeepCopies_shape h with rfl | rfl
     · exact vi
     · unfold prune
       exact (hm (x := file) (g := fun n => { n with keepCopies := value, changedAt := now })
         fun _ => ⟨rfl, rfl⟩).removeVersions (vinv.modify file _ fun _ => ⟨rfl, rfl, rfl⟩) _
-  | write | writeSealed =>
+  case write | writeSealed =>
     obtain ⟨n, blob, hn, hk, hu, hb, rfl⟩ := writeAs_shape h
     unfold prune
     exact (vi.write vinv hn blob _ _ _ _).removeVersions (vinv.addVersion hn hk hu hb blob _ _ _ _) _
-  | revert =>
+  case revert =>
     obtain ⟨n, blob, mt, hn, hk, hu, hb, rfl⟩ := revert_shape h
     unfold prune
     exact (vi.write vinv hn blob _ _ _ _).removeVersions (vinv.addVersion hn hk hu hb blob _ _ _ _) _
-  | createFileWithContent =>
+  case createFileWithContent =>
     obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
     have vi1 := vi.createNode h1
     have vinv1 := createNode_versions vinv h1
     obtain ⟨n, blob, hn, hk, hu, hb, rfl⟩ := writeAs_shape h2
     unfold prune
     exact (vi1.write vinv1 hn blob _ _ _ _).removeVersions (vinv1.addVersion hn hk hu hb blob _ _ _ _) _
-  | purge => obtain ⟨-, rfl⟩ := purge_ok h; exact vi.removeNodes _
-  | emptyTrash =>
+  case purge => obtain ⟨-, rfl⟩ := purge_ok h; exact vi.removeNodes _
+  case emptyTrash =>
     rw [emptyTrash_eq h]
     have v1 := vinv.removeNodes (s.trashedNodes.map (·.id)) fun i hi => by
       obtain ⟨m, hm, rfl⟩ := List.mem_map.1 hi
       exact ⟨m, (List.mem_filter.1 hm).1, rfl⟩
     exact (vi.removeNodes _).removeVersions v1 _
-  | softDeleteVersion =>
+  case softDeleteVersion =>
     obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h
     exact vi.setVersionDeleted _ _
-  | restoreVersion => rw [restoreVersion_shape h]; exact vi.setVersionDeleted _ _
-  | setProperty => exact vi.of_same (setProperty_same h)
-  | removeProperty => exact vi.of_same (removeProperty_same h)
-  | setNodeProperty => exact vi.of_same (setNodeProperty_same h)
-  | removeNodeProperty => exact vi.of_same (removeNodeProperty_same h)
-  | registerExtension => exact vi.of_same (registerExtension_same h)
-  | removeExtension => exact vi.of_same (removeExtension_same h)
-  | gcBlobs => exact vi.of_same (gcBlobs_same h)
-  | setPreview => exact vi.of_same (setPreview_same h)
-  | useAsContainerPreview => exact vi.of_same (useAsContainerPreview_same h)
-  | removePreviews => exact vi.of_same (removePreviews_same h)
-  | signVersion => exact vi.of_same (signVersion_same h)
-  | signContainer => exact vi.of_same (signContainer_same h)
-  | verify => exact verify_ok h ▸ vi
-  | addKey => exact vi.of_same (addKey_same h)
-  | unlock => exact vi.of_same (unlock_same h)
-  | lock => exact vi.of_same (lock_same h)
-  | removeKey => exact vi.of_same (removeKey_same h)
-  | rekey =>
+  case restoreVersion => rw [restoreVersion_shape h]; exact vi.setVersionDeleted _ _
+  case rekey =>
     obtain ⟨g, hg, hv, hn, ht, hvt⟩ := rekey_vstr h
     exact vi.map id g (by rw [hn, List.map_id]) (fun _ => ⟨rfl, id⟩) hv hg ht hvt
-  | sealNode =>
+  case sealNode =>
     obtain ⟨f, hf, hn⟩ := sealNode_nodes h
     obtain ⟨-, hv, -⟩ := sealNode_shape h
     obtain ⟨ht, hvt⟩ := sealNode_tombstones h
     refine vi.map f _ hn (fun n => ⟨(hf n).1, fun e => (hf n).2.2.2.2.2 ▸ e⟩) hv ?_ ht hvt
     intro v; constructor <;> split <;> rfl
-  | copy => exact vi.copy vinv h
+  case copy => exact vi.copy vinv h
+  all_goals exact vi.of_same (SameTree.of_frame (Op.frame h) (by untouched))
 
 theorem empty_vstrInv (now : Time) (chunkSize : Nat) : VStrInv (State.empty now chunkSize) :=
   ⟨fun _ => by simp [State.empty, State.usedVersions, State.versionsOf], by simp [State.empty],
     by simp [State.empty]⟩
-
-theorem reachable_vstrInv {s : State} (h : Reachable s) : VStrInv s := by
-  induction h with
-  | empty now chunkSize _ => exact empty_vstrInv now chunkSize
-  | step _ hr hop ih => exact op_vstrInv (reachable_versionInv hr).2 ih hop
-
-/-- In every container version strings are unique per file, also against the
-strings of hard-deleted versions: that check of `versionsValid`. -/
-theorem reachable_versionStrings_unique {s : State} (h : Reachable s) :
-    s.versions.all (fun v => ((s.usedVersions v.node).filter (· == v.version)).length == 1) = true := by
-  have vi := reachable_vstrInv h
-  simp only [List.all_eq_true, beq_iff_eq]
-  intro v hv
-  have hmem : v.version ∈ s.usedVersions v.node := by
-    simp only [State.usedVersions, State.versionsOf, List.mem_append, List.mem_map, List.mem_filter, beq_iff_eq]
-    exact .inl ⟨v, ⟨hv, rfl⟩, rfl⟩
-  refine length_eq_one_of_all_eq ((vi.unique v.node).sublist List.filter_sublist)
-    (List.mem_filter.2 ⟨hmem, by simp⟩) ?_
-  intro x hx
-  simpa using (List.mem_filter.1 hx).2
 
 end Amqhora

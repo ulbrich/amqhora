@@ -58,40 +58,59 @@ func PreviewMediaType(image []byte) string {
 func (g Previews) Set(ctx context.Context, node ID, image []byte, maxPx int) error {
 	c := g.c
 	return c.change(ctx, func(now int64) error {
-		if _, err := c.existing(ctx, node); err != nil {
+		p, err := c.checkSetPreview(ctx, node, image, maxPx)
+		if err != nil || p.same {
 			return err
 		}
-		if maxPx < MinPreviewPx || maxPx > MaxPreviewPx {
-			return fail(CodeInvalidPreview, "a preview has %d to %d pixels, not %d", MinPreviewPx, MaxPreviewPx, maxPx)
-		}
-		mediaType := PreviewMediaType(image)
-		if mediaType == "" {
-			return fail(CodeInvalidPreview, "a preview is a PNG, JPEG or WebP image")
-		}
-		sealed, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash "+
-			"WHERE v.node_id = ? AND b.encryption IS NOT NULL)", node[:])
-		if err != nil {
-			return err
-		}
-		if sealed {
-			if err := c.requireKey(ctx); err != nil {
-				return err
-			}
-		}
-		stored, err := c.previewRows(ctx, node)
-		if err != nil {
-			return err
-		}
-		for _, p := range stored {
-			if p.MaxPx == maxPx && p.Sealed == sealed {
-				plain, err := c.previewImage(p)
-				if err != nil || bytes.Equal(plain, image) {
-					return err
-				}
-			}
-		}
-		return c.insertPreview(ctx, node, maxPx, mediaType, image, sealed, now)
+		return c.insertPreview(ctx, node, maxPx, p.mediaType, image, p.sealed, now)
 	})
+}
+
+// previewPlan is a checked Previews.Set.
+type previewPlan struct {
+	mediaType    string
+	sealed, same bool // same: the preview is stored already
+}
+
+// checkSetPreview runs the checks of Previews.Set. Order: SPECIFICATION
+// 3.3, set_preview.
+func (c *Container) checkSetPreview(ctx context.Context, node ID, image []byte, maxPx int) (previewPlan, error) {
+	var p previewPlan
+	if _, err := c.existing(ctx, node); err != nil { // NOT_FOUND
+		return p, err
+	}
+	if err := ensure(maxPx >= MinPreviewPx && maxPx <= MaxPreviewPx, CodeInvalidPreview,
+		"a preview has %d to %d pixels, not %d", MinPreviewPx, MaxPreviewPx, maxPx); err != nil {
+		return p, err
+	}
+	p.mediaType = PreviewMediaType(image)
+	if err := ensure(p.mediaType != "", CodeInvalidPreview, "a preview is a PNG, JPEG or WebP image"); err != nil {
+		return p, err
+	}
+	var err error
+	if p.sealed, err = c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash "+
+		"WHERE v.node_id = ? AND b.encryption IS NOT NULL)", node[:]); err != nil {
+		return p, err
+	}
+	if p.sealed {
+		if err := c.requireKey(ctx); err != nil { // NOT_ENCRYPTED, LOCKED
+			return p, err
+		}
+	}
+	stored, err := c.previewRows(ctx, node)
+	if err != nil {
+		return p, err
+	}
+	for _, q := range stored {
+		if q.MaxPx == maxPx && q.Sealed == p.sealed {
+			plain, err := c.previewImage(q) // CORRUPT
+			if err != nil {
+				return p, err
+			}
+			p.same = bytes.Equal(plain, image)
+		}
+	}
+	return p, nil
 }
 
 // SetContainer is Set for the container: the root's preview.
@@ -106,46 +125,57 @@ func (g Previews) SetContainer(ctx context.Context, image []byte, maxPx int) err
 func (g Previews) UseAsContainer(ctx context.Context, node ID) error {
 	c := g.c
 	return c.change(ctx, func(now int64) error {
-		n, err := c.existing(ctx, node)
-		if err != nil {
-			return err
-		}
-		if n.IsRoot() {
-			return fail(CodeIsRoot, "the root's previews are the container's already")
-		}
-		theirs, err := c.previewRows(ctx, node)
-		if err != nil {
-			return err
-		}
-		for _, p := range theirs {
-			if p.Sealed {
-				if err := c.requireKey(ctx); err != nil {
-					return err
-				}
-				break
-			}
-		}
-		ours, err := c.previewRows(ctx, RootID)
-		if err != nil {
-			return err
-		}
-		if same, err := c.samePreviews(theirs, ours); err != nil || same {
+		theirs, same, err := c.checkUseAsContainer(ctx, node)
+		if err != nil || same {
 			return err
 		}
 		if _, err := c.conn.ExecContext(ctx, "DELETE FROM previews WHERE node_id = ?", RootID[:]); err != nil {
 			return err
 		}
 		for _, p := range theirs {
-			plain, err := c.previewImage(p)
-			if err != nil {
-				return err
-			}
-			if err := c.insertPreview(ctx, RootID, p.MaxPx, p.MediaType, plain, p.Sealed, now); err != nil {
+			if err := c.insertPreview(ctx, RootID, p.MaxPx, p.MediaType, p.Image, p.Sealed, now); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// checkUseAsContainer runs the checks of Previews.UseAsContainer and
+// returns the node's previews with their images opened; same is true if
+// the root has them already. Order: SPECIFICATION 3.3, use_as_container_preview.
+func (c *Container) checkUseAsContainer(ctx context.Context, node ID) (theirs []Preview, same bool, err error) {
+	n, err := c.existing(ctx, node) // NOT_FOUND
+	if err != nil {
+		return nil, false, err
+	}
+	if err := ensure(!n.IsRoot(), CodeIsRoot, "the root's previews are the container's already"); err != nil {
+		return nil, false, err
+	}
+	if theirs, err = c.previewRows(ctx, node); err != nil {
+		return nil, false, err
+	}
+	for _, p := range theirs {
+		if p.Sealed {
+			if err := c.requireKey(ctx); err != nil { // NOT_ENCRYPTED, LOCKED
+				return nil, false, err
+			}
+			break
+		}
+	}
+	ours, err := c.previewRows(ctx, RootID)
+	if err != nil {
+		return nil, false, err
+	}
+	if same, err = c.samePreviews(theirs, ours); err != nil || same { // CORRUPT
+		return nil, same, err
+	}
+	for i := range theirs {
+		if theirs[i].Image, err = c.previewImage(theirs[i]); err != nil { // CORRUPT
+			return nil, false, err
+		}
+	}
+	return theirs, false, nil
 }
 
 // samePreviews reports whether two nodes' previews have the same images at the
@@ -213,7 +243,7 @@ func (g Previews) All(ctx context.Context, node ID) (found []Preview, err error)
 func (g Previews) Remove(ctx context.Context, node ID) error {
 	c := g.c
 	return c.change(ctx, func(int64) error {
-		if _, err := c.existing(ctx, node); err != nil {
+		if _, err := c.existing(ctx, node); err != nil { // NOT_FOUND: SPECIFICATION 3.3, remove_previews
 			return err
 		}
 		_, err := c.conn.ExecContext(ctx, "DELETE FROM previews WHERE node_id = ?", node[:])
@@ -222,7 +252,7 @@ func (g Previews) Remove(ctx context.Context, node ID) error {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers; the caller holds c.mu.
+// Helpers; the caller holds the lock.
 
 func (c *Container) nodePreviews(ctx context.Context, node ID) ([]Preview, error) {
 	if _, err := c.existing(ctx, node); err != nil {
@@ -253,7 +283,7 @@ func (c *Container) insertPreview(ctx context.Context, node ID, maxPx int, media
 	var encryption any
 	if sealed {
 		var err error
-		if image, err = c.seal(sealContext("previews.data", node[:], be32(maxPx)), image); err != nil {
+		if image, err = c.seal(c.random, sealContext("previews.data", node[:], be32(maxPx)), image); err != nil {
 			return err
 		}
 		encryption = "xchacha20poly1305"
@@ -264,17 +294,14 @@ func (c *Container) insertPreview(ctx context.Context, node ID, maxPx int, media
 	return err
 }
 
-// sealPreviews seals the previews of a file that are not sealed yet.
-func (c *Container) sealPreviews(ctx context.Context, node ID) error {
-	stored, err := c.previewRows(ctx, node)
-	if err != nil {
-		return err
-	}
+// sealPreviews seals the previews of a node that are not sealed yet; stored
+// are its previews (previewRows).
+func (c *Container) sealPreviews(ctx context.Context, node ID, stored []Preview) error {
 	for _, p := range stored {
 		if p.Sealed {
 			continue
 		}
-		data, err := c.seal(sealContext("previews.data", node[:], be32(p.MaxPx)), p.Image)
+		data, err := c.seal(c.random, sealContext("previews.data", node[:], be32(p.MaxPx)), p.Image)
 		if err != nil {
 			return err
 		}

@@ -16,8 +16,8 @@ version descriptions and the flags of folders valid.
 `FlagsInv`: folders and the root are writable and keep `keepCopies = some 0`.
 
 Every operation keeps them (`op_shapeInv`, `op_flagsInv`), so every container
-has them (`reachable_shapeInv`, `reachable_flagsInv`), and with them the
-Boolean checks of `State.wellFormed` (`reachable_parents_wellFormed`).
+has them (`reachable_allInv`), and with them the Boolean checks of
+`State.wellFormed` (`reachable_parents_wellFormed`).
 -/
 import Amqhora.ProofsVersions
 
@@ -246,13 +246,13 @@ theorem ShapeInv.addVersion {s : State} (si : ShapeInv s) (vinv : VersionInv s) 
 theorem writeAs_valid {sealed file vid content mediaType comment createdBy now s s'}
     (h : writeAs sealed file vid content mediaType comment createdBy now s = .ok s') :
     validMediaType mediaType = true ∧ comment.all validComment = true ∧ createdBy.all validCreatedBy = true := by
-  simp only [writeAs, checkWritable, checkVersionLength, requireKey] at h
+  simp only [writeAs] at h
   op_cases h
 
 theorem revert_valid {file version vid comment createdBy now s s'}
     (h : revert file version vid comment createdBy now s = .ok s') :
     comment.all validComment = true ∧ createdBy.all validCreatedBy = true := by
-  simp only [revert, checkWritable, checkVersionLength, requireKey] at h
+  simp only [revert] at h
   op_cases h
 
 /-- `revert` takes the media type of a version of the file. -/
@@ -260,16 +260,16 @@ theorem revert_media {file version vid comment createdBy now s s'}
     (h : revert file version vid comment createdBy now s = .ok s') :
     ∃ v blob, s.findVersion? version = some v ∧
       s' = prune file (addVersion file vid blob v.mediaType comment createdBy now s) := by
-  simp only [revert, checkWritable, checkVersionLength, requireKey] at h
+  simp only [revert] at h
   op_cases h
-  all_goals exact ⟨_, (versionOf_ok ‹_›).1, _, h.symm⟩
+  all_goals exact ⟨_, h.symm⟩
 
 theorem rekey_versions {wid secret label dataKey keyId now s s'}
     (h : rekey wid secret label dataKey keyId now s = .ok s') :
     ∃ g : Version → Version, (∀ v, (g v).id = v.id ∧ (g v).node = v.node ∧ (g v).parent = v.parent ∧
       (g v).mediaType = v.mediaType ∧ (g v).comment = v.comment ∧ (g v).createdBy = v.createdBy) ∧
       s'.versions = s.versions.map g := by
-  simp only [rekey, requireKey] at h
+  simp only [rekey] at h
   op_cases h
   all_goals (subst h; refine ⟨_, ?_, rfl⟩; intro v; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩)
 
@@ -293,66 +293,40 @@ theorem copiedVersion_shape {s : State} {now : Time} {e : Node × Id × Option I
 /-- Every operation keeps version parents and descriptions valid. -/
 theorem op_shapeInv {op : Op} {s s' : State} (vinv : VersionInv s) (si : ShapeInv s)
     (h : op.apply s = .ok s') : ShapeInv s' := by
-  cases op with
-  | createFolder | createFile | createSealed => obtain ⟨-, -, rfl⟩ := createNode_ok h; exact si.of_eq rfl
-  | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩ <;> exact si.of_eq rfl
-  | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩ <;> exact si.of_eq rfl
-  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ <;> exact si.of_eq rfl
-  | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact si.of_eq rfl
-  | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact si.of_eq rfl
-  | purge => obtain ⟨-, rfl⟩ := purge_ok h; exact si.removeNodes _
-  | setDeletable => rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩ <;> exact si.of_eq rfl
-  | setWritable => rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩ <;> exact si.of_eq rfl
-  | write | writeSealed =>
+  cases op
+  case purge => obtain ⟨-, rfl⟩ := purge_ok h; exact si.removeNodes _
+  case write | writeSealed =>
     have hval := writeAs_valid h
     obtain ⟨n, blob, hn, hk, hu, hb, rfl⟩ := writeAs_shape h
     exact (si.addVersion vinv hn hu blob _ _ _ _ hval.1 hval.2.1 hval.2.2).removeVersions
       (vinv.addVersion hn hk hu hb blob _ _ _ _) _
-  | setHead => rcases setHead_shape h with rfl | ⟨_, _, _, _, _, _, _, rfl⟩ <;> exact si.of_eq rfl
-  | revert =>
+  case revert =>
     obtain ⟨n, _, _, hn, hk, hu, hb, -⟩ := revert_shape h
     have hval := revert_valid h
     obtain ⟨v, blob, hv, rfl⟩ := revert_media h
     exact (si.addVersion vinv hn hu blob _ _ _ _ (si.fields v (List.mem_of_find?_eq_some hv)).1 hval.1
       hval.2).removeVersions (vinv.addVersion hn hk hu hb blob _ _ _ _) _
-  | setProperty => exact si.of_eq (setProperty_same h).2.1
-  | removeProperty => exact si.of_eq (removeProperty_same h).2.1
-  | setNodeProperty => exact si.of_eq (setNodeProperty_same h).2.1
-  | removeNodeProperty => exact si.of_eq (removeNodeProperty_same h).2.1
-  | registerExtension => exact si.of_eq (registerExtension_same h).2.1
-  | removeExtension => exact si.of_eq (removeExtension_same h).2.1
-  | softDeleteVersion =>
+  case softDeleteVersion =>
     obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h
     refine si.map _ ?_ rfl
     intro v; split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
-  | restoreVersion =>
+  case restoreVersion =>
     rw [restoreVersion_shape h]
     refine si.map _ ?_ rfl
     intro v; split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
-  | setKeepCopies file value now =>
+  case setKeepCopies file value now =>
     rcases setKeepCopies_shape h with rfl | rfl
     · exact si
     · have si1 : ShapeInv (s.modify file fun n => { n with keepCopies := value, changedAt := now }) := si.of_eq rfl
       exact si1.removeVersions
         (vinv.modify file (fun n => { n with keepCopies := value, changedAt := now }) fun _ => ⟨rfl, rfl, rfl⟩) _
-  | emptyTrash =>
+  case emptyTrash =>
     rw [emptyTrash_eq h]
     have v1 := vinv.removeNodes (s.trashedNodes.map (·.id)) fun i hi => by
       obtain ⟨m, hm, rfl⟩ := List.mem_map.1 hi
       exact ⟨m, (List.mem_filter.1 hm).1, rfl⟩
     exact (si.removeNodes _).removeVersions v1 _
-  | gcBlobs => exact si.of_eq (gcBlobs_same h).2.1
-  | setPreview => exact si.of_eq (setPreview_same h).2.1
-  | useAsContainerPreview => exact si.of_eq (useAsContainerPreview_same h).2.1
-  | removePreviews => exact si.of_eq (removePreviews_same h).2.1
-  | signVersion => exact si.of_eq (signVersion_same h).2.1
-  | signContainer => exact si.of_eq (signContainer_same h).2.1
-  | verify => exact verify_ok h ▸ si
-  | addKey => exact si.of_eq (addKey_same h).2.1
-  | unlock => exact si.of_eq (unlock_same h).2.1
-  | lock => exact si.of_eq (lock_same h).2.1
-  | removeKey => exact si.of_eq (removeKey_same h).2.1
-  | copy =>
+  case copy =>
     obtain ⟨hvs, -, -⟩ := copy_rest h
     rw [copyVersions_eq] at hvs
     refine si.append _ (fun v hv => ?_) hvs
@@ -360,14 +334,14 @@ theorem op_shapeInv {op : Op} {s s' : State} (vinv : VersionInv s) (si : ShapeIn
     obtain ⟨w, hw, hp, hm, hc, hcb⟩ := copiedVersion_shape he
     obtain ⟨f1, -, -⟩ := si.fields w hw
     exact ⟨hp, by rw [hm]; exact f1, by rw [hc]; rfl, by rw [hcb]; rfl⟩
-  | sealNode =>
+  case sealNode =>
     obtain ⟨-, hv, -⟩ := sealNode_shape h
     refine si.map _ ?_ hv
     intro v; split <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
-  | rekey =>
+  case rekey =>
     obtain ⟨g, hg, hv⟩ := rekey_versions h
     exact si.map g hg hv
-  | createFileWithContent =>
+  case createFileWithContent =>
     obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
     have vinv1 := createNode_versions vinv h1
     have si1 : ShapeInv s1 := by obtain ⟨-, -, rfl⟩ := createNode_ok h1; exact si.of_eq rfl
@@ -375,14 +349,10 @@ theorem op_shapeInv {op : Op} {s s' : State} (vinv : VersionInv s) (si : ShapeIn
     obtain ⟨n, blob, hn, hk, hu, hb, rfl⟩ := writeAs_shape h2
     exact (si1.addVersion vinv1 hn hu blob _ _ _ _ hval.1 hval.2.1 hval.2.2).removeVersions
       (vinv1.addVersion hn hk hu hb blob _ _ _ _) _
+  all_goals exact si.of_eq ((Op.frame h).versions (by untouched))
 
 theorem empty_shapeInv (now : Time) (chunkSize : Nat) : ShapeInv (State.empty now chunkSize) :=
   ⟨⟨fun _ => 0, by simp [ParentsRanked, State.empty]⟩, by simp [State.empty]⟩
-
-theorem reachable_shapeInv {s : State} (h : Reachable s) : ShapeInv s := by
-  induction h with
-  | empty now chunkSize _ => exact empty_shapeInv now chunkSize
-  | step _ hr hop ih => exact op_shapeInv (reachable_versionInv hr).2 ih hop
 
 /-! ### Flags of folders and the root -/
 
@@ -434,13 +404,13 @@ theorem setWritable_kind {id value now s s'} (h : setWritable id value now s = .
 
 theorem setKeepCopies_kind {file value now s s'} (h : setKeepCopies file value now s = .ok s') :
     s' = s ∨ ∃ n, s.find? file = some n ∧ n.kind = .file := by
-  simp only [setKeepCopies, checkWritable] at h
+  simp only [setKeepCopies] at h
   op_cases h
 
 theorem sealNode_flags {id s s'} (h : sealNode id s = .ok s') :
     ∃ f : Node → Node, (∀ n, (f n).kind = n.kind ∧ (f n).isWritable = n.isWritable ∧
       (f n).keepCopies = n.keepCopies) ∧ s'.nodes = s.nodes.map f := by
-  simp only [sealNode, requireKey] at h
+  simp only [sealNode] at h
   op_cases h
   all_goals (subst h; exact ⟨_, fun n => by split <;> simp, rfl⟩)
 
@@ -460,85 +430,64 @@ theorem FlagsInv.writeAs {sealed file vid content mediaType comment createdBy no
 /-- Every operation keeps folders writable with `keepCopies = some 0`. -/
 theorem op_flagsInv {op : Op} {s s' : State} (inv : TreeInv s) (fi : FlagsInv s)
     (h : op.apply s = .ok s') : FlagsInv s' := by
-  cases op with
-  | createFolder | createFile | createSealed =>
+  cases op
+  case createFolder | createFile | createSealed =>
     obtain ⟨-, -, rfl⟩ := createNode_ok h
     intro m hm
     rcases List.mem_append.1 hm with hm | hm
     · exact fi m hm
     · simp only [List.mem_singleton] at hm; subst hm; exact .inr ⟨rfl, rfl⟩
-  | rename =>
+  case rename =>
     rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩
     · exact fi
     · exact fi.modify_same _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | move =>
+  case move =>
     rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩
     · exact fi
     · exact fi.modify_same _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | moveAs =>
+  case moveAs =>
     rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩
     · exact fi
     · exact fi.modify_same _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | softDelete =>
+  case softDelete =>
     obtain ⟨_, _, _, rfl⟩ := softDelete_checks h
     exact fi.modify_same _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | restore =>
+  case restore =>
     obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h
     exact fi.modify_same _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | purge =>
+  case purge =>
     obtain ⟨-, rfl⟩ := purge_ok h
     exact fun m hm => fi m (List.mem_filter.1 hm).1
-  | setDeletable =>
+  case setDeletable =>
     rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩
     · exact fi
     · exact fi.modify_same _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | setWritable =>
+  case setWritable =>
     rcases setWritable_kind h with rfl | ⟨n, hn, hk⟩
     · exact fi
     · rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩
       · exact fi
       · exact fi.modify_file inv hn hk _ fun _ => rfl
-  | write | writeSealed => exact fi.writeAs h
-  | setHead =>
+  case write | writeSealed => exact fi.writeAs h
+  case setHead =>
     rcases setHead_shape h with rfl | ⟨_, _, _, _, _, _, _, rfl⟩
     · exact fi
     · exact fi.modify_same _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | revert file version vid comment createdBy now =>
+  case revert file version vid comment createdBy now =>
     obtain ⟨_, _, _, hs⟩ := revert_checks h
     exact (fi.modify_same file (fun n => { n with head := some vid, updatedAt := now })
       fun _ => ⟨rfl, rfl, rfl⟩).of_nodes hs
-  | setProperty => exact fi.of_nodes (setProperty_same h).1
-  | removeProperty => exact fi.of_nodes (removeProperty_same h).1
-  | setNodeProperty => exact fi.of_nodes (setNodeProperty_same h).1
-  | removeNodeProperty => exact fi.of_nodes (removeNodeProperty_same h).1
-  | registerExtension => exact fi.of_nodes (registerExtension_same h).1
-  | removeExtension => exact fi.of_nodes (removeExtension_same h).1
-  | softDeleteVersion =>
-    obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h
-    exact fi.of_nodes rfl
-  | restoreVersion => rw [restoreVersion_shape h]; exact fi.of_nodes rfl
-  | setKeepCopies file value now =>
+  case setKeepCopies file value now =>
     rcases setKeepCopies_kind h with rfl | ⟨n, hn, hk⟩
     · exact fi
     · rcases setKeepCopies_shape h with rfl | rfl
       · exact fi
       · exact (fi.modify_file inv hn hk (fun n => { n with keepCopies := value, changedAt := now })
           fun _ => rfl).of_nodes rfl
-  | emptyTrash =>
+  case emptyTrash =>
     rw [emptyTrash_eq h]
     exact fun m hm => fi m (List.mem_filter.1 hm).1
-  | gcBlobs => exact fi.of_nodes (gcBlobs_same h).1
-  | setPreview => exact fi.of_nodes (setPreview_same h).1
-  | useAsContainerPreview => exact fi.of_nodes (useAsContainerPreview_same h).1
-  | removePreviews => exact fi.of_nodes (removePreviews_same h).1
-  | signVersion => exact fi.of_nodes (signVersion_same h).1
-  | signContainer => exact fi.of_nodes (signContainer_same h).1
-  | verify => exact verify_ok h ▸ fi
-  | addKey => exact fi.of_nodes (addKey_same h).1
-  | unlock => exact fi.of_nodes (unlock_same h).1
-  | lock => exact fi.of_nodes (lock_same h).1
-  | removeKey => exact fi.of_nodes (removeKey_same h).1
-  | copy id parent name ids now =>
+  case copy id parent name ids now =>
     obtain ⟨n, p, -, -, -, -, -, -, -, hs⟩ := copy_checks h
     intro m hm
     rw [hs] at hm
@@ -551,7 +500,7 @@ theorem op_flagsInv {op : Op} {s s' : State} (inv : TreeInv s) (fi : FlagsInv s)
       rcases fi e.1 he1 with h1 | ⟨h1, h2⟩
       · exact .inl (hk.trans h1)
       · exact .inr ⟨hw.trans h1, hc.trans h2⟩
-  | sealNode =>
+  case sealNode =>
     obtain ⟨f, hf, hs⟩ := sealNode_flags h
     intro m hm
     rw [hs] at hm
@@ -560,16 +509,14 @@ theorem op_flagsInv {op : Op} {s s' : State} (inv : TreeInv s) (fi : FlagsInv s)
     rcases fi n hn with h | ⟨h4, h5⟩
     · exact .inl (h1.trans h)
     · exact .inr ⟨h2.trans h4, h3.trans h5⟩
-  | rekey =>
-    obtain ⟨_, _, hn, -⟩ := rekey_shape h
-    exact fi.of_nodes hn
-  | createFileWithContent =>
+  case createFileWithContent =>
     obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
     obtain ⟨-, -, rfl⟩ := createNode_ok h1
     refine FlagsInv.writeAs (fun m hm => ?_) h2
     rcases List.mem_append.1 hm with hm | hm
     · exact fi m hm
     · simp only [List.mem_singleton] at hm; subst hm; exact .inr ⟨rfl, rfl⟩
+  all_goals exact fi.of_nodes ((Op.frame h).nodes (by untouched))
 
 theorem empty_flagsInv (now : Time) (chunkSize : Nat) : FlagsInv (State.empty now chunkSize) := by
   intro n hn
@@ -577,42 +524,6 @@ theorem empty_flagsInv (now : Time) (chunkSize : Nat) : FlagsInv (State.empty no
   subst hn
   exact .inr ⟨rfl, rfl⟩
 
-theorem reachable_flagsInv {s : State} (h : Reachable s) : FlagsInv s := by
-  induction h with
-  | empty now chunkSize _ => exact empty_flagsInv now chunkSize
-  | step _ hr hop ih => exact op_flagsInv (reachable_treeInv hr) ih hop
-
 /-! ### The Boolean checks -/
-
-/-- In every container: version parents are versions of the same file (the
-parent check of `versionsValid`), parent chains have no cycles, media types,
-comments and authors are valid (those checks of `versionsValid`), and
-`flagsValid` holds. -/
-theorem reachable_parents_wellFormed {s : State} (h : Reachable s) :
-    s.versions.all (fun v => match v.parent with
-      | none => true
-      | some p => (s.findVersion? p).any (·.node == v.node)) = true ∧
-    (∃ r : Id → Nat, ∀ v ∈ s.versions, ∀ p, v.parent = some p → r p < r v.id) ∧
-    s.versions.all (fun v => v.comment.all (fun c => !c.isEmpty && validComment c) &&
-      v.createdBy.all (fun c => !c.isEmpty && validCreatedBy c) && validMediaType v.mediaType) = true ∧
-    s.flagsValid = true := by
-  have vinv := (reachable_versionInv h).2
-  obtain ⟨⟨r, hr⟩, hf⟩ := reachable_shapeInv h
-  have fi := reachable_flagsInv h
-  refine ⟨?_, ⟨r, fun v hv p hp => (hr v hv p hp).elim fun w hw => hw.2.2.2⟩, ?_, ?_⟩
-  · simp only [List.all_eq_true]
-    intro v hv
-    cases hp : v.parent with
-    | none => rfl
-    | some p =>
-      obtain ⟨w, hw, rfl, hwn, -⟩ := hr v hv p hp
-      simp [vinv.findVersion hw, hwn]
-  · simp only [List.all_eq_true, Bool.and_eq_true]
-    intro v hv
-    obtain ⟨a, b, c⟩ := hf v hv
-    exact ⟨⟨b, c⟩, a⟩
-  · simp only [State.flagsValid, List.all_eq_true, Bool.or_eq_true, beq_iff_eq, Bool.and_eq_true]
-    intro n hn
-    exact fi n hn
 
 end Amqhora

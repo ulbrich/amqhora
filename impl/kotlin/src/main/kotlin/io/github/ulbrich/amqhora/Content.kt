@@ -12,8 +12,11 @@ import javax.crypto.spec.SecretKeySpec
  * content is not stored yet. Streaming writes and resealing give their own.
  */
 internal interface ContentSource {
-    /** The hash of the plain content (keyed if [sealed]). */
-    fun hash(session: Session, sealed: Boolean): ContentHash
+    /** The last check of a write of this content with [key] (`null`: plain), after those of [Session.checkWrite]. */
+    fun check(key: DataKey?) {}
+
+    /** The hash of the plain content: keyed with [key]'s content key if it is given (sealed content). */
+    fun hash(session: Session, key: DataKey?): ContentHash
 
     /** Gives the content in chunks of [chunkSize] bytes: each as an array, an offset and a length. */
     fun chunks(session: Session, chunkSize: Int, emit: (ByteArray, Int, Int) -> Unit)
@@ -21,8 +24,8 @@ internal interface ContentSource {
 
 /** Content in memory whose SHA-256 is known. */
 internal class BytesSource(private val content: ByteArray, private val sum: ByteArray) : ContentSource {
-    override fun hash(session: Session, sealed: Boolean): ContentHash =
-        if (sealed) session.contentMac(content) else ContentHash(sum)
+    override fun hash(session: Session, key: DataKey?): ContentHash =
+        if (key != null) ContentHash(hmacSha256(key.content, content)) else ContentHash(sum)
 
     override fun chunks(session: Session, chunkSize: Int, emit: (ByteArray, Int, Int) -> Unit) {
         var offset = 0
@@ -48,7 +51,108 @@ internal class Hasher(key: ByteArray?) {
     fun finish(): ContentHash = ContentHash(digest?.digest() ?: mac!!.doFinal())
 }
 
-/** What a write does with the new version's ID inside its transaction. */
+// Every operation that changes content or versions is a check function, which only reads, and an apply function,
+// which only writes, as in Tree.kt.
+
+/** A new version on top of a file's head, checked by [Session.checkWrite] or [Session.checkRevert]. */
+internal class VersionPlan(
+    val file: Node,
+    val vid: Id,
+    val label: String,
+    val mediaType: String,
+    val comment: String,
+    val author: String,
+    /** The data key that seals the version; `null` for a plain one. */
+    val key: DataKey?,
+    /** The file's previews that are not sealed yet, which a sealed version seals; none for a plain one. */
+    val previews: List<PreviewRow>,
+    /** What pruning the file reads, before the new version. */
+    val prune: PruneInput,
+) {
+    val sealed: Boolean get() = key != null
+}
+
+/**
+ * The checks of `write`, in the order of SPECIFICATION 3.3, with [source]'s own last; [file] may be a file that
+ * [created] is about to create (`create_file_with_content`), whose lookup and state need no checks.
+ */
+internal fun Session.checkWrite(
+    file: Id,
+    vid: Id,
+    mediaType: String,
+    note: VersionOptions,
+    source: ContentSource? = null,
+    created: CreatePlan? = null,
+): VersionPlan {
+    if (created == null) {
+        checkNewId(vid) // ID_TAKEN, HARD_DELETED
+    } else {
+        // the version's ID, also when it is the new file's
+        ensure(vid != created.id, Code.ID_TAKEN) { "ID $vid is in use" }
+        checkNewId(vid) // ID_TAKEN, HARD_DELETED
+    }
+    ensure(isValidMediaType(mediaType), Code.INVALID_MEDIA_TYPE) { "invalid media type" }
+    note.check() // INVALID_TEXT
+    val n = created?.let { newFile(it) } ?: file(file) // NOT_FOUND, NOT_A_FILE
+    if (created == null) checkWritable(n) // IN_TRASH, NOT_WRITABLE
+    val key = if (note.sealed) requireKey() else null // NOT_ENCRYPTED, LOCKED
+    val label = checkedLabel(n) // VERSION_TOO_LONG
+    source?.check(key)
+    return VersionPlan(n, vid, label, mediaType, note.comment, note.author, key, unsealedPreviews(n, key), pruneOf(n))
+}
+
+/** The previews of [n] that a version sealed with [key] seals: those not sealed yet; none for a plain version. */
+private fun Session.unsealedPreviews(n: Node, key: DataKey?): List<PreviewRow> =
+    if (key == null) emptyList() else previewRows(n.id).filter { !it.sealed }
+
+/** What pruning the file [n] reads. */
+private fun Session.pruneOf(n: Node): PruneInput = pruneInput(n.id, n.keepCopies, n.head)
+
+/**
+ * The checks of `create_file_with_content`, in the order of SPECIFICATION 3.3: those of `create_file`, then those of
+ * `write` on the new file.
+ */
+internal fun Session.checkCreateFileWithContent(
+    parent: Id,
+    name: String,
+    mediaType: String,
+    nodeOptions: NodeOptions,
+    versionOptions: VersionOptions,
+    id: Id,
+    vid: Id,
+    source: ContentSource? = null,
+): Pair<CreatePlan, VersionPlan> {
+    val file = checkCreate(Kind.FILE, parent, name, nodeOptions.sealedName, id)
+    return file to checkWrite(id, vid, mediaType, versionOptions, source, created = file)
+}
+
+/** The node [p] creates, as it reads once created. */
+private fun newFile(p: CreatePlan): Node = Node(
+    id = p.id,
+    parent = p.parent,
+    kind = Kind.FILE,
+    name = p.name,
+    nameSealed = p.sealed,
+    head = null,
+    isWritable = true,
+    isDeletable = true,
+    keepCopies = 0,
+    changeCount = 0,
+    createdAt = 0,
+    updatedAt = 0,
+    changedAt = 0,
+    deletedAt = null,
+)
+
+/** Stores [source] as the content of the version [p], which becomes the file's head, then prunes the file. */
+internal fun Session.applyWrite(p: VersionPlan, size: Long, source: ContentSource, now: Long) {
+    val hash = source.hash(this, p.key)
+    storeBlob(hash, size, source, p.key)
+    addVersion(p, hash, now)
+    applyPrune(p.file.id, p.prune.withNewHead(p.vid))
+}
+
+/** A write inside the caller's write transaction: [checkWrite], then [applyWrite]. */
 internal fun Session.writeBody(
     file: Id,
     size: Long,
@@ -58,64 +162,73 @@ internal fun Session.writeBody(
     vid: Id,
     now: Long,
 ) {
-    val n = checkWrite(file, mediaType, note)
-    val label = nextLabel(n)
-    val hash = source.hash(this, note.sealed)
-    val key = if (note.sealed) key() else null
-    storeBlob(hash, size, source, key)
-    addVersion(n, vid, label, hash, mediaType, note, now)
-    prune(file)
+    applyWrite(checkWrite(file, vid, mediaType, note, source), size, source, now)
 }
 
-/** The checks of a write after the new ID's; returns the file. */
-internal fun Session.checkWrite(file: Id, mediaType: String, note: VersionOptions): Node {
-    if (!isValidMediaType(mediaType)) throw fail(Code.INVALID_MEDIA_TYPE, "invalid media type")
-    note.check()
-    val n = file(file)
-    checkWritable(n)
-    if (note.sealed) requireKey()
-    return n
+/** The checks of `set_head`, in the order of SPECIFICATION 3.3; whether it changes the file. */
+internal fun Session.checkSetHead(file: Id, to: Id): Boolean {
+    val n = file(file) // NOT_FOUND, NOT_A_FILE
+    val v = versionOf(n, to) // NOT_FOUND
+    checkWritable(n) // IN_TRASH, NOT_WRITABLE
+    ensure(!v.isDeleted, Code.IN_TRASH) { "version $to is in the trash" }
+    return n.head != to
 }
 
-internal fun Session.setHead(file: Id, to: Id, now: Long) {
-    val n = file(file)
-    val v = versionOf(n, to)
-    checkWritable(n)
-    if (v.isDeleted) throw fail(Code.IN_TRASH, "version $to is in the trash")
-    if (n.head == to) return
+internal fun Session.applySetHead(file: Id, to: Id, now: Long) {
     modify(file, "head_version_id = ?, updated_at = ?", to, now)
 }
 
-internal fun Session.revert(file: Id, to: Id, options: VersionOptions, vid: Id, now: Long) {
-    options.check()
-    val n = file(file)
-    val old = versionOf(n, to)
-    checkWritable(n)
-    val note = options.copy(sealed = old.sealed)
-    if (old.sealed) requireKey()
-    val label = nextLabel(n)
-    addVersion(n, vid, label, old.hash, old.mediaType, note, now)
-    prune(file)
+/** A revert, checked by [checkRevert]: a new version with the content of [old]. */
+internal class RevertPlan(val version: VersionPlan, val old: Version)
+
+/** The checks of `revert`, in the order of SPECIFICATION 3.3. */
+internal fun Session.checkRevert(file: Id, to: Id, options: VersionOptions, vid: Id): RevertPlan {
+    checkNewId(vid) // ID_TAKEN, HARD_DELETED
+    options.check() // INVALID_TEXT
+    val n = file(file) // NOT_FOUND, NOT_A_FILE
+    val old = versionOf(n, to) // NOT_FOUND
+    checkWritable(n) // IN_TRASH, NOT_WRITABLE
+    // the copy of a sealed version is sealed
+    val key = if (old.sealed) requireKey() else null // NOT_ENCRYPTED, LOCKED
+    val label = checkedLabel(n) // VERSION_TOO_LONG
+    val version =
+        VersionPlan(
+            n,
+            vid,
+            label,
+            old.mediaType,
+            options.comment,
+            options.author,
+            key,
+            unsealedPreviews(n, key),
+            pruneOf(n),
+        )
+    return RevertPlan(version, old)
+}
+
+internal fun Session.applyRevert(p: RevertPlan, now: Long) {
+    addVersion(p.version, p.old.hash, now)
+    applyPrune(p.version.file.id, p.version.prune.withNewHead(p.version.vid))
 }
 
 /** The first checks of every content operation: the node exists and is a file. */
 internal fun Session.file(id: Id): Node {
-    val n = existing(id)
-    if (!n.isFile) throw fail(Code.NOT_A_FILE, "node $id is not a file")
+    val n = need(nodeOrNull(id), Code.NOT_FOUND) { "no node $id" }
+    ensure(n.isFile, Code.NOT_A_FILE) { "node $id is not a file" }
     return n
 }
 
 /** The version [id] of the file [n], or `NOT_FOUND`. */
 internal fun Session.versionOf(n: Node, id: Id): Version {
-    val v = version(id)
-    if (v.file != n.id) throw fail(Code.NOT_FOUND, "no version $id of ${n.id}")
+    val v = need(versionRows("WHERE v.id = ?", id).firstOrNull(), Code.NOT_FOUND) { "no version $id" }.version
+    ensure(v.file == n.id, Code.NOT_FOUND) { "no version $id of ${n.id}" }
     return v
 }
 
 /** The last checks of every content change: outside the trash and writable. */
 internal fun Session.checkWritable(n: Node) {
-    if (inTrash(n.id)) throw fail(Code.IN_TRASH, "the file is in the trash")
-    if (!n.isWritable) throw fail(Code.NOT_WRITABLE, "file ${n.id} is read-only")
+    ensure(!inTrash(n.id), Code.IN_TRASH) { "the file is in the trash" }
+    ensure(n.isWritable, Code.NOT_WRITABLE) { "file ${n.id} is read-only" }
 }
 
 /** One version, or `NOT_FOUND`. */
@@ -237,40 +350,32 @@ internal fun chunkContext(hash: ContentHash, seq: Long): ByteArray = sealContext
         .array(),
 )
 
-/** Adds the version [label] on top of the file's head and makes it the head. */
-internal fun Session.addVersion(
-    file: Node,
-    vid: Id,
-    label: String,
-    hash: ContentHash,
-    mediaType: String,
-    note: VersionOptions,
-    now: Long,
-) {
-    val comment = sealText(note.sealed, versionContext("comment", vid), note.comment)
-    val createdBy = sealText(note.sealed, versionContext("created_by", vid), note.author)
+/** Adds the version [p] with the content [hash] on top of the file's head and makes it the head. */
+internal fun Session.addVersion(p: VersionPlan, hash: ContentHash, now: Long) {
+    val comment = sealText(p.key, versionContext("comment", p.vid), p.comment)
+    val createdBy = sealText(p.key, versionContext("created_by", p.vid), p.author)
     execute(
         "INSERT INTO versions (id, node_id, parent_id, version, blob_hash, media_type, comment, created_by, " +
             "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        vid,
-        file.id,
-        file.head,
-        label,
+        p.vid,
+        p.file.id,
+        p.file.head,
+        p.label,
         hash,
-        mediaType,
+        p.mediaType,
         comment,
         createdBy,
         now,
     )
-    if (note.sealed) sealPreviews(file.id)
-    modify(file.id, "head_version_id = ?, updated_at = ?", vid, now)
+    if (p.key != null) sealPreviews(p.file.id, p.previews, p.key)
+    modify(p.file.id, "head_version_id = ?, updated_at = ?", p.vid, now)
 }
 
 /** The version string of a new version on top of the file's head, or `VERSION_TOO_LONG` past 255 bytes. */
-internal fun Session.nextLabel(file: Node): String {
+internal fun Session.checkedLabel(file: Node): String {
     val label = nextLabelOf(file)
-    if (label.toByteArray(Charsets.UTF_8).size > MAX_VERSION_BYTES) {
-        throw fail(Code.VERSION_TOO_LONG, "version string longer than $MAX_VERSION_BYTES bytes")
+    ensure(label.toByteArray(Charsets.UTF_8).size <= MAX_VERSION_BYTES, Code.VERSION_TOO_LONG) {
+        "version string longer than $MAX_VERSION_BYTES bytes"
     }
     return label
 }
@@ -331,11 +436,11 @@ internal fun incrementLabel(label: String): String {
     return label.substring(0, start) + digits
 }
 
-/** Seals the previews of a node that are not sealed yet. */
-internal fun Session.sealPreviews(node: Id) {
-    for (p in previewsWhere("WHERE node_id = ? ORDER BY max_px", node)) {
+/** Seals [previews] of [node], read by the check, that are not sealed yet, with [key]. */
+private fun Session.sealPreviews(node: Id, previews: List<PreviewRow>, key: DataKey) {
+    for (p in previews) {
         if (p.sealed) continue
-        val data = seal(previewContext(node, p.maxPx), p.image)
+        val data = sealFor(key, previewContext(node, p.maxPx), p.image)
         execute(
             "UPDATE previews SET data = ?, encryption = ? WHERE node_id = ? AND max_px = ?",
             data,

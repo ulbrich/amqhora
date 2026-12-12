@@ -46,7 +46,7 @@ theorem rekey_keeps_plain {wid secret label dataKey keyId now s s'}
     (hblobs : ∀ v ∈ s.versions, ∃ b ∈ s.blobs, b.hash = v.blob)
     (huniq : (s'.blobs.map (·.hash)).Nodup) :
     ∀ v ∈ s.versions, ∃ v' ∈ s'.versions, v'.content = v.content ∧ s'.plainContent v' = s.plainContent v := by
-  simp only [rekey, requireKey] at h
+  simp only [rekey] at h
   op_cases h
   all_goals (
     subst h
@@ -78,9 +78,12 @@ theorem sealNode_shape {id s s'} (h : sealNode id s = .ok s') :
             { v with blob := (((s.blobs.find? (·.hash == v.blob)).map (Blob.sealWith s.dataKey)).getD default).hash,
                      sealed := true }
           else v)).any (·.blob == b.hash)) := by
-  simp only [sealNode, requireKey, throw, throwThe, MonadExceptOf.throw, bind, Except.bind, pure, Except.pure] at h
-  repeat' split at h
-  all_goals first | (injection h with h; subst h; exact ⟨rfl, rfl, rfl⟩) | (cases h) | skip
+  obtain ⟨hc, h⟩ := runChecks_ok_iff.1 h
+  have : (s.find? id).isNone = false :=
+    hc (existsCheck "id" id s) (by simp only [sealNode.checks, List.cons_append, List.mem_cons, true_or])
+  split at h
+  · subst h; exact ⟨rfl, rfl, rfl⟩
+  · simp_all
 
 
 /-- `sealNode` keeps the plain content of every version. -/

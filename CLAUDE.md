@@ -17,7 +17,7 @@ implementations that must behave identically:
 | `SPECIFICATION.md` | The format in detail: concepts, operations, errors, rules R1–R13, merging | Yes, except the schema appendix |
 | `schema/amqhora-1.sql` | The canonical schema | Yes, the only place to change the schema |
 | `spec/Amqhora/*.lean` | Executable Lean 4 model of every operation, invariants, proofs | Yes |
-| `spec/Vectors.lean` | Generator of the conformance tests | Yes |
+| `spec/Vectors.lean`, `spec/Vectors/*.lean` | Generator of the conformance tests: JSON, harness, random steps, one file of scenarios per slice | Yes |
 | `spec/ExchangeVectors.lean` | Generator of `conformance/exchange.json`: archives built byte by byte, imports as model operations | Yes |
 | `conformance/*.json` | Generated tests | **No**: `make conformance` |
 | `SPECIFICATION.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql`, `impl/rust/schema.sql`, `impl/kotlin/src/main/resources/io/github/ulbrich/amqhora/schema.sql` | Copies of the schema | **No**: `make schema-sync` |
@@ -63,26 +63,51 @@ Every change to what an operation does goes through the same steps, in order:
 
 ```mermaid
 flowchart LR
-  l["Lean model<br/>spec/Amqhora"] --> p["Proofs build"] --> v["Vectors.lean<br/>scenarios"] --> c["make conformance"] --> d["Dart"] --> g["Go"] --> doc["SPECIFICATION, README, TODO"] --> k["make check"]
+  l["Lean model<br/>spec/Amqhora"] --> p["Proofs build"] --> v["spec/Vectors<br/>scenarios"] --> c["make conformance"] --> d["Dart"] --> g["Go"] --> doc["SPECIFICATION, README, TODO"] --> k["make check"]
 ```
 
 Checklist for a new operation, error code or limit (each item is easy to
 miss):
 
 1. **Lean.** `Basic.lean`: the `Error` case and its `code`, constants,
-   validity functions, new `State` fields. `Tree.lean`, `Content.lean` or
-   `Trash.lean`: the operation, with its checks in the order rule of SPECIFICATION
-   3.3. `Ops.lean`: the
-   `Op` case and `Op.apply`. `Invariants.lean`: extend `State.wellFormed`.
-2. **Proofs.** `Proofs.lean`: an `_ok` lemma for the new operation and a case
-   in `theorem outcome` (an existing `Outcome` constructor, or a new one plus a
-   case in every theorem that matches on it). New `simp only [...]` lists may
-   need the new helper names.
-3. **Generator.** `Vectors.lean`: `opJson` (the JSON name and fields),
-   `stateJson` if the dump changes, hand-written scenarios that hit every new
-   error and every boundary (limit and limit + 1), the check order against
-   neighbouring errors, and the slice's codes (`treeCodes`, `contentCodes`, …). The generator fails
-   if a listed code is never produced or an invariant breaks after any step.
+   validity functions, new `State` fields. `Tree.lean`, `Content.lean`,
+   `Trash.lean` or the file of its subject: the operation as
+   `runChecks (X.checks …) fun _ => effect`, with `@[checks] abbrev X.checks`
+   a list of named `Check`s in the order rule of SPECIFICATION 3.3.
+   `Ops.lean`: the `Op` case, `Op.apply`, `Op.checks`, `Op.name` and its
+   entry in `Op.names` (`Op.mem_names` fails without it). `ProofsChecks.lean`:
+   its case in `Op.keyOnlyForSealed` and in `Op.pairs` (the shared helpers
+   with a proven pair that its checks contain, as `PairKind`s carrying the
+   helper's arguments; `PairKind.checks` computes the checks from them). `Frame.lean`: its
+   `Op.touches` (no wildcard) and its name in the `simp only` list of
+   `Op.frame`. `Invariants.lean`: extend `State.wellFormed`.
+2. **Proofs.** `Proofs.lean`: a case in `theorem outcome` (an existing
+   `Outcome` constructor, or a new one plus a case in every theorem that
+   matches on it); an operation touching neither nodes nor versions is
+   `.keeps (KeepsNodes.of_frame …)`. Each `op_…Inv` in the `Proofs*.lean`
+   files needs a case only if the operation touches its parts; the frame
+   closes the rest. A new invariant is a field of `AllInv` (`ProofsAll.lean`).
+3. **Generator.** `Vectors/Json.lean`: `opJson` (the JSON name and fields),
+   `stateJson` if the dump changes. The slice's file in `Vectors/`:
+   hand-written scenarios that hit every new error and every boundary (limit
+   and limit + 1), a step failing each pair of neighbouring checks, and the
+   slice's codes (`treeCodes`, `contentCodes`, …). The generator fails if a
+   listed code is never produced, an `Error` case is in no slice's codes
+   (unless `noSliceCode` says why), an invariant breaks after any step, a
+   check is never the first failing check of a step (unless it is in
+   `neverFails` or `writeOnNewFile`), or a pair of neighbouring checks is
+   neither covered nor marked unreachable (`unreachable`, `neverFails` in
+   `Vectors/Harness.lean`, with the reason), if a step fails a check of
+   `neverFails`, if an operation's checks differ between steps, or if no step
+   runs some `Op` constructor (`Op.names`). A new `neverFails` or
+   `unreachable` claim needs a theorem under `AllInv` in `ProofsChecks.lean`
+   that names the checks and proves they exist, added to `make spec-axioms`;
+   a pair is exempt only through a helper listed in `Op.pairs`, never by
+   names alone. A claim without a theorem must say "checked only" in its
+   comment, with the reason (as `merge`'s `roots.intact` does).
+   `container.encrypted` passes for the operations of
+   `Op.keyOnlyForSealed`, which the generator reads.
+   `make conformance` rewrites the check-order table of SPECIFICATION 3.3.
 4. **Implementations.** All four: the error code (`errors.dart`, `errors.go`,
    `error.rs`, `Errors.kt`), the operation with the same check order, the
    dump, and the conformance runner (`test/conformance_test.dart`,
@@ -90,7 +115,7 @@ miss):
    the command line (`cli/`) uses the operation, update it and its tests. Add unit tests for
    what the conformance tests cannot reach (opening damaged files, rollback).
 5. **Docs.** SPECIFICATION.md: concepts (section 2), operation table (3.1),
-   error table (3.2), check order (3.3), limits (R13), the status counts in
+   error table (3.2), check order (3.3, generated), limits (R13), the status counts in
    8.6 (from the output of `make conformance`). README.md when users see the
    change: the API tour, errors, the implementations table.
    `conformance/README.md` for new op fields or dump keys; `spec/README.md`

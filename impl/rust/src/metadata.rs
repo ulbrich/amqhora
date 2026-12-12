@@ -3,14 +3,11 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::params;
-
-use crate::container::Inner;
-use crate::error::{Code, Result, fail};
+use crate::container::{Inner, check_property};
+use crate::error::{Code, Db, Result};
 use crate::groups::{Extensions, NodeProperties};
 use crate::id::Id;
 use crate::rows::RowExt;
-use crate::validation::{MAX_PROPERTY_KEY_BYTES, MAX_PROPERTY_VALUE_BYTES};
 
 /// Recommended property key (README 2.8): a human title in one line, when
 /// the name is not enough. The recommended keys are for
@@ -65,9 +62,11 @@ impl NodeProperties<'_> {
     pub fn all(&self, node: Id) -> Result<BTreeMap<String, String>> {
         let pairs = self.c.view(|i| {
             i.existing(node)?;
-            i.rows("SELECT key, value FROM node_properties WHERE node_id = ? AND typeof(value) = 'text'", [node], |r| {
-                Ok((r.col::<String>(0)?, r.col::<String>(1)?))
-            })
+            i.rows(
+                "SELECT key, value FROM node_properties WHERE node_id = ? AND typeof(value) = 'text'",
+                [node.sql()],
+                |r| Ok((r.col::<String>(0)?, r.col::<String>(1)?)),
+            )
         })?;
         Ok(pairs.into_iter().collect())
     }
@@ -82,23 +81,14 @@ impl NodeProperties<'_> {
     /// are plain text, never encrypted: keep no secrets there.
     pub fn set(&self, node: Id, key: &str, value: &str) -> Result<()> {
         self.c.change(|i, _| {
-            i.existing(node)?;
-            if key.is_empty() || key.len() > MAX_PROPERTY_KEY_BYTES {
-                return Err(fail(Code::InvalidProperty, format!("invalid property key ({} bytes)", key.len())));
-            }
-            if value.len() > MAX_PROPERTY_VALUE_BYTES {
-                return Err(fail(Code::InvalidProperty, format!("property value of {} bytes", value.len())));
-            }
-            if i.flag(
-                "SELECT EXISTS (SELECT 1 FROM node_properties WHERE node_id = ? AND key = ? \
-                 AND typeof(value) = 'text' AND value = ?)",
-                params![node, key, value],
-            )? {
+            if !i.check_set_node_property(node, key, value)? {
                 return Ok(());
             }
             i.conn
-                .prepare_cached("INSERT OR REPLACE INTO node_properties (node_id, key, value) VALUES (?, ?, ?)")?
-                .execute(params![node, key, value])?;
+                .prepare_cached("INSERT OR REPLACE INTO node_properties (node_id, key, value) VALUES (?, ?, ?)")
+                .db()?
+                .execute(params![node, key, value])
+                .db()?;
             Ok(())
         })
     }
@@ -107,10 +97,12 @@ impl NodeProperties<'_> {
     /// `NOT_FOUND` for an unknown node.
     pub fn remove(&self, node: Id, key: &str) -> Result<()> {
         self.c.change(|i, _| {
-            i.existing(node)?;
+            i.check_remove_node_property(node)?;
             i.conn
-                .prepare_cached("DELETE FROM node_properties WHERE node_id = ? AND key = ?")?
-                .execute(params![node, key])?;
+                .prepare_cached("DELETE FROM node_properties WHERE node_id = ? AND key = ?")
+                .db()?
+                .execute(params![node, key])
+                .db()?;
             Ok(())
         })
     }
@@ -119,6 +111,7 @@ impl NodeProperties<'_> {
 /// One entry of the register of extension tables: what an app-defined
 /// table is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Extension {
     /// `x_…` or `cache_…`.
     pub name: String,
@@ -148,23 +141,9 @@ impl Extensions<'_> {
     /// no owner. The entry's time comes from the clock; registering the same
     /// purpose and owner again changes nothing. The table need not exist yet.
     pub fn register(&self, name: &str, purpose: &str, owner: &str) -> Result<()> {
-        if !valid_extension_name(name) {
-            return Err(fail(Code::InvalidTable, format!("{name:?} is not x_… or cache_… with a-z, 0-9 and _")));
-        }
-        if purpose.is_empty() || purpose.len() > MAX_EXTENSION_PURPOSE_BYTES {
-            return Err(fail(
-                Code::InvalidProperty,
-                format!("the purpose of {name} must have 1 to {MAX_EXTENSION_PURPOSE_BYTES} bytes"),
-            ));
-        }
-        if owner.len() > MAX_EXTENSION_OWNER_BYTES {
-            return Err(fail(
-                Code::InvalidProperty,
-                format!("the owner of {name} must have at most {MAX_EXTENSION_OWNER_BYTES} bytes"),
-            ));
-        }
-        let owner = (!owner.is_empty()).then_some(owner);
         self.c.change(|i, now| {
+            check_register(name, purpose, owner)?;
+            let owner = (!owner.is_empty()).then_some(owner);
             if i.flag(
                 "SELECT EXISTS (SELECT 1 FROM extension_tables WHERE name = ? AND purpose = ? AND owner IS ?)",
                 params![name, purpose, owner],
@@ -174,8 +153,10 @@ impl Extensions<'_> {
             i.conn
                 .prepare_cached(
                     "INSERT OR REPLACE INTO extension_tables (name, purpose, owner, changed_at) VALUES (?, ?, ?, ?)",
-                )?
-                .execute(params![name, purpose, owner, now])?;
+                )
+                .db()?
+                .execute(params![name, purpose, owner, now])
+                .db()?;
             Ok(())
         })
     }
@@ -194,13 +175,50 @@ impl Extensions<'_> {
     /// itself stays: dropping it is the app's business.
     pub fn remove(&self, name: &str) -> Result<()> {
         self.c.change(|i, _| {
-            i.conn.prepare_cached("DELETE FROM extension_tables WHERE name = ?")?.execute([name])?;
+            i.conn.prepare_cached("DELETE FROM extension_tables WHERE name = ?").db()?.execute([name]).db()?;
             Ok(())
         })
     }
 }
 
+/// The checks of [`Extensions::register`], in the order of SPECIFICATION
+/// 3.3, `register_extension`.
+fn check_register(name: &str, purpose: &str, owner: &str) -> Result<()> {
+    ensure!(valid_extension_name(name), Code::InvalidTable, "{name:?} is not x_… or cache_… with a-z, 0-9 and _");
+    ensure!(
+        !purpose.is_empty() && purpose.len() <= MAX_EXTENSION_PURPOSE_BYTES,
+        Code::InvalidProperty,
+        "the purpose of {name} must have 1 to {MAX_EXTENSION_PURPOSE_BYTES} bytes"
+    );
+    ensure!(
+        owner.len() <= MAX_EXTENSION_OWNER_BYTES,
+        Code::InvalidProperty,
+        "the owner of {name} must have at most {MAX_EXTENSION_OWNER_BYTES} bytes"
+    );
+    Ok(())
+}
+
 impl Inner {
+    /// The checks of [`NodeProperties::remove`], in the order of
+    /// SPECIFICATION 3.3, `remove_node_property`.
+    fn check_remove_node_property(&self, node: Id) -> Result<()> {
+        need!(self.find(node)?, Code::NotFound, @node, "no node {node}");
+        Ok(())
+    }
+
+    /// The checks of [`NodeProperties::set`], in the order of SPECIFICATION
+    /// 3.3, `set_node_property`; returns whether the value changes.
+    fn check_set_node_property(&self, node: Id, key: &str, value: &str) -> Result<bool> {
+        need!(self.find(node)?, Code::NotFound, @node, "no node {node}");
+        check_property(key, value)?; // INVALID_PROPERTY
+        let same = self.flag(
+            "SELECT EXISTS (SELECT 1 FROM node_properties WHERE node_id = ? AND key = ? \
+             AND typeof(value) = 'text' AND value = ?)",
+            params![node, key, value],
+        )?;
+        Ok(!same)
+    }
+
     fn extensions(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<Extension>> {
         self.rows(&format!("SELECT name, purpose, owner, changed_at FROM extension_tables{filter}"), params, |r| {
             Ok(Extension { name: r.col(0)?, purpose: r.col(1)?, owner: r.col(2)?, changed_at: r.col(3)? })

@@ -1,17 +1,5 @@
 package io.github.ulbrich.amqhora
 
-/** The default size of the chunks content is stored in: 4 MiB. */
-public const val DEFAULT_CHUNK_SIZE: Int = 4 shl 20
-
-/** The largest allowed chunk size: 64 MiB. */
-public const val MAX_CHUNK_SIZE: Int = 64 shl 20
-
-/** The default memory cost of new passwords, in KiB (Argon2id). */
-public const val DEFAULT_ARGON2_MEMORY_KIB: Int = 64 shl 10
-
-/** The default number of passes of new passwords (Argon2id). */
-public const val DEFAULT_ARGON2_PASSES: Int = 3
-
 /** The Argon2id costs a reader accepts from a file (rules R10 and R13), and so the only ones a new password may get. */
 internal const val MIN_ARGON2_MEMORY_KIB: Int = 8
 internal const val MAX_ARGON2_MEMORY_KIB: Int = 1 shl 20
@@ -29,27 +17,44 @@ internal const val MAX_ARGON2_PASSES: Int = 16
  *   with [InvalidArgumentException].
  * @property argon2Passes The passes of new passwords, 1 to 16.
  */
-public data class OpenOptions(
-    val clock: Clock? = null,
-    val idSource: IdSource? = null,
-    val random: RandomSource? = null,
-    val argon2MemoryKib: Int = DEFAULT_ARGON2_MEMORY_KIB,
-    val argon2Passes: Int = DEFAULT_ARGON2_PASSES,
-) {
-    internal fun resolve(): Sources {
-        if (argon2MemoryKib !in MIN_ARGON2_MEMORY_KIB..MAX_ARGON2_MEMORY_KIB) {
-            throw InvalidArgumentException(
-                "an Argon2id memory cost of $argon2MemoryKib KiB is not between $MIN_ARGON2_MEMORY_KIB and " +
-                    "$MAX_ARGON2_MEMORY_KIB",
-            )
+public class OpenOptions
+    @JvmOverloads
+    public constructor(
+        public val clock: Clock? = null,
+        public val idSource: IdSource? = null,
+        public val random: RandomSource? = null,
+        public val argon2MemoryKib: Int = DEFAULT_ARGON2_MEMORY_KIB,
+        public val argon2Passes: Int = DEFAULT_ARGON2_PASSES,
+    ) {
+        internal fun resolve(): Sources {
+            if (argon2MemoryKib !in MIN_ARGON2_MEMORY_KIB..MAX_ARGON2_MEMORY_KIB) {
+                throw InvalidArgumentException(
+                    "an Argon2id memory cost of $argon2MemoryKib KiB is not between $MIN_ARGON2_MEMORY_KIB and " +
+                        "$MAX_ARGON2_MEMORY_KIB",
+                )
+            }
+            if (argon2Passes !in 1..MAX_ARGON2_PASSES) {
+                throw InvalidArgumentException("$argon2Passes Argon2id passes are not between 1 and $MAX_ARGON2_PASSES")
+            }
+            val clock = clock ?: SystemClock
+            return Sources(clock, idSource ?: UuidV7Source(clock), random ?: OsRandom, argon2MemoryKib, argon2Passes)
         }
-        if (argon2Passes !in 1..MAX_ARGON2_PASSES) {
-            throw InvalidArgumentException("$argon2Passes Argon2id passes are not between 1 and $MAX_ARGON2_PASSES")
-        }
-        val clock = clock ?: SystemClock
-        return Sources(clock, idSource ?: UuidV7Source(clock), random ?: OsRandom, argon2MemoryKib, argon2Passes)
+
+        private fun parts(): List<Any?> = listOf(clock, idSource, random, argon2MemoryKib, argon2Passes)
+
+        override fun equals(other: Any?): Boolean = this === other || other is OpenOptions && parts() == other.parts()
+
+        override fun hashCode(): Int = parts().hashCode()
+
+        override fun toString(): String = describe(
+            "OpenOptions",
+            "clock" to clock,
+            "idSource" to idSource,
+            "random" to random,
+            "argon2MemoryKib" to argon2MemoryKib,
+            "argon2Passes" to argon2Passes,
+        )
     }
-}
 
 /**
  * Options of [Container.create]: those of [OpenOptions] and what is fixed when a container is made.
@@ -61,12 +66,28 @@ public data class OpenOptions(
  * @property chunkSize `meta.chunk_size`: the size in bytes of the chunks content is stored in, 1 byte to
  *   [MAX_CHUNK_SIZE].
  */
-public data class CreateOptions(
-    val open: OpenOptions = OpenOptions(),
-    val createdBy: String = "amqhora-kotlin $PACKAGE_VERSION",
-    val documentType: String? = null,
-    val chunkSize: Int = DEFAULT_CHUNK_SIZE,
-)
+public class CreateOptions
+    @JvmOverloads
+    public constructor(
+        public val open: OpenOptions = OpenOptions(),
+        public val createdBy: String = "amqhora-kotlin $PACKAGE_VERSION",
+        public val documentType: String? = null,
+        public val chunkSize: Int = DEFAULT_CHUNK_SIZE,
+    ) {
+        private fun parts(): List<Any?> = listOf(open, createdBy, documentType, chunkSize)
+
+        override fun equals(other: Any?): Boolean = this === other || other is CreateOptions && parts() == other.parts()
+
+        override fun hashCode(): Int = parts().hashCode()
+
+        override fun toString(): String = describe(
+            "CreateOptions",
+            "open" to open,
+            "createdBy" to createdBy,
+            "documentType" to documentType,
+            "chunkSize" to chunkSize,
+        )
+    }
 
 /**
  * How [Container.createFolder] and [Container.createFile] create a node.
@@ -74,7 +95,17 @@ public data class CreateOptions(
  * @property sealedName Seals the new node's name, and every later one: it needs the container unlocked
  *   (`NOT_ENCRYPTED` without any key, `LOCKED`).
  */
-public data class NodeOptions(val sealedName: Boolean = false)
+public class NodeOptions
+    @JvmOverloads
+    public constructor(public val sealedName: Boolean = false) {
+        private fun parts(): List<Any?> = listOf(sealedName)
+
+        override fun equals(other: Any?): Boolean = this === other || other is NodeOptions && parts() == other.parts()
+
+        override fun hashCode(): Int = parts().hashCode()
+
+        override fun toString(): String = describe("NodeOptions", "sealedName" to sealedName)
+    }
 
 /**
  * Optional fields of a new version.
@@ -85,15 +116,35 @@ public data class NodeOptions(val sealedName: Boolean = false)
  *   needs the container unlocked: `NOT_ENCRYPTED` without any key, `LOCKED`. Only for [Container.write]:
  *   [Container.revert] copies whether the old version is sealed.
  */
-public data class VersionOptions(val comment: String = "", val author: String = "", val sealed: Boolean = false) {
-    internal fun check() {
-        val c = utf8OrNull(comment)
-        val a = utf8OrNull(author)
-        if (c == null || a == null || c.size > MAX_COMMENT_BYTES || a.size > MAX_CREATED_BY_BYTES) {
-            throw fail(Code.INVALID_TEXT, "comment or author too long or not valid Unicode")
+public class VersionOptions
+    @JvmOverloads
+    public constructor(
+        public val comment: String = "",
+        public val author: String = "",
+        public val sealed: Boolean = false,
+    ) {
+        internal fun check() {
+            val c = utf8OrNull(comment)
+            val a = utf8OrNull(author)
+            if (c == null || a == null || c.size > MAX_COMMENT_BYTES || a.size > MAX_CREATED_BY_BYTES) {
+                throw fail(Code.INVALID_TEXT, "comment or author too long or not valid Unicode")
+            }
         }
+
+        private fun parts(): List<Any?> = listOf(comment, author, sealed)
+
+        override fun equals(other: Any?): Boolean =
+            this === other || other is VersionOptions && parts() == other.parts()
+
+        override fun hashCode(): Int = parts().hashCode()
+
+        override fun toString(): String = describe(
+            "VersionOptions",
+            "comment" to comment,
+            "author" to author,
+            "sealed" to sealed,
+        )
     }
-}
 
 /** The resolved sources of a container. */
 internal class Sources(

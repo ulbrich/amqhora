@@ -2,54 +2,66 @@ package io.github.ulbrich.amqhora
 
 // Copies of a file or a folder (SPECIFICATION 2.12). The checks, and their order, follow `spec/Amqhora/Copy.lean`.
 
-/** One node of a copy with its new ID and, for a file with content, its new version's ID. */
-private class Copied(val node: Node, val id: Id, val version: Id?)
+/**
+ * One node of a copy with its new ID and, for a file with content, its new version's ID; [previews] are its previews
+ * with their images opened, filled in by [Session.checkCopy].
+ */
+private class Copied(val node: Node, val id: Id, val version: Id?) {
+    var previews: List<Pair<PreviewRow, ByteArray>> = emptyList()
+}
 
-/** Copies [id] into the folder [into], as [name] or under its own name; returns the copy's ID. */
+/**
+ * Copies [id] into the folder [into], as [name] or under its own name; returns the copy's ID. How many IDs it needs
+ * depends on what it copies, so the IDs are drawn between the lookups and the other checks (SPECIFICATION 3.3).
+ */
 internal fun Session.copy(id: Id, into: Id, name: String?, now: Long): Id {
-    val plan = checkCopy(id, into, name)
-    val newIds = plan.associate { it.node.id to it.id }
-    for (e in plan) {
-        if (e.node.id == id) {
-            copyNode(e, into, name ?: e.node.nameOrEmpty, now)
-        } else {
-            val parent =
-                e.node.parent?.let { newIds[it] } ?: throw InternalException("a copied node lost its parent")
-            copyNode(e, parent, e.node.nameOrEmpty, now)
-        }
-    }
+    val nodes = checkCopyLookups(id, into)
+    // the order of the specification: a node, then its new version's ID
+    val plan = nodes.map { m -> Copied(m, ids.nextId(), if (m.head != null) ids.nextId() else null) }
+    checkCopy(plan, into, name)
+    applyCopy(plan, into, name, now)
     return plan[0].id
 }
 
-/** Runs the checks of a copy of [id] into the folder [into], in the order of the specification; returns its plan. */
-private fun Session.checkCopy(id: Id, into: Id, name: String?): List<Copied> {
-    val n = existing(id)
-    if (n.isRoot) throw fail(Code.IS_ROOT, "the root cannot be copied")
-    val p = existing(into)
-    if (p.isFile) throw fail(Code.NOT_A_FOLDER, "node $into is a file")
-    // the order of the specification: a node, then its new version's ID
-    val plan = ArrayList<Copied>()
-    val fresh = ArrayList<Id>()
-    for (m in copyPlan(id)) {
-        val new = ids.nextId()
-        fresh.add(new)
-        val version = if (m.head != null) ids.nextId().also { fresh.add(it) } else null
-        plan.add(Copied(m, new, version))
-    }
-    checkFresh(fresh)
-    if (name != null) checkName(name)
-    for (t in listOf(id, into)) {
-        if (inTrash(t)) throw fail(Code.IN_TRASH, "the node or the folder is in the trash")
-    }
+/** The first checks of `copy`, the lookups, in the order of SPECIFICATION 3.3; returns what it copies. */
+private fun Session.checkCopyLookups(id: Id, into: Id): List<Node> {
+    val n = need(nodeOrNull(id), Code.NOT_FOUND) { "no node $id" }
+    ensure(!n.isRoot, Code.IS_ROOT) { "the root cannot be copied" }
+    val p = need(nodeOrNull(into), Code.NOT_FOUND) { "no node $into" }
+    ensure(!p.isFile, Code.NOT_A_FOLDER) { "node $into is a file" }
+    return copyPlan(id) // CORRUPT for a node inside itself
+}
+
+/** The other checks of `copy`, after the new IDs are drawn, in the order of SPECIFICATION 3.3. */
+private fun Session.checkCopy(plan: List<Copied>, into: Id, name: String?) {
+    val n = plan[0].node
     val top = plan[0].id
-    if (copyNeedsKey(plan)) requireKey()
-    keyForName(false, into, n.nameSealed, top)
+    checkFresh(plan.flatMap { listOfNotNull(it.id, it.version) }) // ID_TAKEN, HARD_DELETED
+    ensure(name == null || isValidName(name), Code.INVALID_NAME) { "invalid name" }
+    ensure(!inTrash(n.id), Code.IN_TRASH) { "the node is in the trash" }
+    ensure(!inTrash(into), Code.IN_TRASH) { "the folder is in the trash" }
+    if (copyNeedsKey(plan)) requireKey() // NOT_ENCRYPTED, LOCKED
+    if (keyNeededForName(false, into, n.nameSealed, top)) requireKey() // NOT_ENCRYPTED, LOCKED
     val (plain, mac) = if (name != null) name to nameMac(name) else ownName(n)
-    if (nameTaken(into, plain, mac, top)) throw fail(Code.NAME_TAKEN, "the name exists in $into")
-    if (depth(into) + 1 + planHeight(plan) > MAX_DEPTH) {
-        throw fail(Code.NESTED_TOO_DEEP, "the copy would be more than $MAX_DEPTH levels deep")
+    ensure(!nameTaken(into, plain, mac, top), Code.NAME_TAKEN) { "the name exists in $into" }
+    ensure(depth(into) + 1 + planHeight(plan) <= MAX_DEPTH, Code.NESTED_TOO_DEEP) {
+        "the copy would be more than $MAX_DEPTH levels deep"
     }
-    return plan
+    // a sealed preview that does not open is damage (CORRUPT)
+    for (e in plan) e.previews = previewRows(e.node.id).map { it to previewImage(it) }
+}
+
+/** Writes a copy checked by [checkCopy]. */
+private fun Session.applyCopy(plan: List<Copied>, into: Id, name: String?, now: Long) {
+    val newIds = plan.associate { it.node.id to it.id }
+    for ((i, e) in plan.withIndex()) {
+        if (i == 0) {
+            copyNode(e, into, name ?: e.node.nameOrEmpty, now)
+        } else {
+            val parent = e.node.parent?.let { newIds[it] } ?: throw InternalException("a copied node lost its parent")
+            copyNode(e, parent, e.node.nameOrEmpty, now)
+        }
+    }
 }
 
 /** Whether a copy plan holds a sealed name or a sealed preview, which are sealed again for their copies. */
@@ -97,7 +109,7 @@ private fun Session.copyNode(e: Copied, parent: Id, name: String, now: Long) {
         e.id,
         m.id,
     )
-    for (q in previewRows(m.id)) insertPreview(e.id, q.maxPx, q.mediaType, previewImage(q), q.sealed, now)
+    for ((q, image) in e.previews) insertPreview(e.id, q.maxPx, q.mediaType, image, q.sealed, now)
 }
 
 /**
@@ -124,15 +136,9 @@ private fun Session.copyPlan(id: Id): List<Node> {
 /** `ID_TAKEN` if a new ID is in use or two are the same, `HARD_DELETED` if one belonged to a purged node or version. */
 private fun Session.checkFresh(fresh: List<Id>) {
     val seen = HashSet<Id>()
-    for (id in fresh) {
-        if (!seen.add(id)) throw fail(Code.ID_TAKEN, "ID $id is used twice")
-    }
-    for (id in fresh) {
-        if (idUsed(id)) throw fail(Code.ID_TAKEN, "ID $id is in use")
-    }
-    for (id in fresh) {
-        if (idBuried(id)) throw fail(Code.HARD_DELETED, "ID $id belonged to a purged node or version")
-    }
+    for (id in fresh) ensure(seen.add(id), Code.ID_TAKEN) { "ID $id is used twice" }
+    for (id in fresh) ensure(!idUsed(id), Code.ID_TAKEN) { "ID $id is in use" }
+    for (id in fresh) ensure(!idBuried(id), Code.HARD_DELETED) { "ID $id belonged to a purged node or version" }
 }
 
 /** How many levels a copy plan has below its first node: only what is copied counts. */

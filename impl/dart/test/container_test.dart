@@ -5,7 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
-import 'package:amqhora/src/container.dart' show subtreeWalksForTesting;
+import 'package:amqhora/src/testing.dart' show mergeLoadedForTesting, subtreeWalksForTesting;
 import 'package:amqhora/src/schema.dart' show schemaSql;
 import 'package:amqhora/src/schema_objects.dart';
 import 'package:amqhora/src/zip.dart';
@@ -24,7 +24,7 @@ void main() {
       final path = p.join(dir.path, 'notes.amqhora');
       final c = createContainer(path);
       final docs = c.createFolder('Docs');
-      c.createFile('readme.md', parent: docs);
+      c.createFile('readme.md', into: docs);
       c.close();
 
       final reopened = openContainer(path);
@@ -137,7 +137,7 @@ void main() {
         db.close();
         final c = openContainer(path);
         final folder = c.createFolder('a');
-        c.createFolder('b', parent: folder);
+        c.createFolder('b', into: folder);
         expect(c.maintenance.check(), [
           for (final name in dropped) AmqhoraProblem(AmqhoraProblemKind.missingIndex, 'index $name'),
         ]);
@@ -398,7 +398,7 @@ void main() {
 
     test('nodeAt and pathOf find each other', () {
       final docs = c.createFolder('Docs');
-      final readme = c.createFile('readme.md', parent: docs);
+      final readme = c.createFile('readme.md', into: docs);
       expect(c.nodeAt('Docs/readme.md')?.id, readme);
       expect(c.nodeAt('/Docs/readme.md/')?.id, readme, reason: 'leading and trailing slashes are ignored');
       expect(c.nodeAt('')?.isRoot, isTrue);
@@ -409,7 +409,7 @@ void main() {
 
     test('nodes in the trash are not found by path', () {
       final docs = c.createFolder('Docs');
-      c.createFile('readme.md', parent: docs);
+      c.createFile('readme.md', into: docs);
       c.trash.delete(docs);
       expect(c.nodeAt('Docs/readme.md'), isNull);
       expect(c.trash.contains(c.children(docs).single.id), isTrue);
@@ -511,14 +511,14 @@ void main() {
       final v1 = c.write(file, _bytes('one'), mediaType: 'text/plain');
       c.write(file, _bytes('two'), mediaType: 'text/plain');
       expect(c.version(v1), isNull, reason: 'pruned');
-      c.setKeepCopies(file, copies: null);
+      c.setKeepCopies(file, null);
       expect(c.node(file)!.keepCopies, isNull);
-      expect(() => c.setKeepCopies(file, copies: -1), throwsRangeError);
+      expect(() => c.setKeepCopies(file, -1), throwsRangeError);
     });
 
     test('the trash of versions', () {
       final file = c.createFile('a.txt');
-      c.setKeepCopies(file, copies: null);
+      c.setKeepCopies(file, null);
       final v1 = c.write(file, _bytes('one'), mediaType: 'text/plain');
       final v2 = c.write(file, _bytes('two'), mediaType: 'text/plain');
       expect(
@@ -537,17 +537,17 @@ void main() {
 
     test('versions, heads and reading old versions', () {
       final file = c.createFile('a.txt');
-      c.setKeepCopies(file, copies: null);
+      c.setKeepCopies(file, null);
       final v1 = c.write(file, _bytes('one'), mediaType: 'text/plain', createdBy: 'Jane');
       final v2 = c.write(file, _bytes('two'), mediaType: 'text/plain', comment: '');
-      c.setHead(file, to: v1);
+      c.setHead(file, v1);
       final v3 = c.write(file, _bytes('branch'), mediaType: 'text/plain');
       expect(c.versions(file).map((v) => v.label), ['1', '2', '1.1.1']);
       expect(c.node(file)!.head, v3);
       expect(c.read(file, version: v2), _bytes('two'));
       expect(c.version(v1)!.createdBy, 'Jane');
       expect(c.version(v2)!.comment, isNull, reason: 'an empty comment is no comment');
-      final v4 = c.revert(file, to: v2, comment: 'Back to two');
+      final v4 = c.revert(file, v2, comment: 'Back to two');
       expect(c.read(file), _bytes('two'));
       expect(c.version(v4)!.parent, v3);
     });
@@ -607,7 +607,7 @@ void main() {
       final whole = c.signatures.signContainer(key);
       expect(c.signatures.verify(sig), SignatureStatus.valid);
       expect(c.signatures.verify(whole), SignatureStatus.valid);
-      final all = c.signatures.all();
+      final all = c.signatures.all;
       expect([for (final g in all) (g.signer, g.version)], [('Jane', v), (null, null)]);
       expect(all.first.publicKey, key.publicKey);
       expect(c.signatures.ofVersion(v).single.id, sig);
@@ -691,6 +691,36 @@ void main() {
   });
 
   group('robustness', () {
+    test('after close every call fails with ContainerClosedException, also without owning the database', () async {
+      final db = sqlite3.openInMemory();
+      addTearDown(db.close);
+      final c = AmqhoraContainer.create(db, argon2MemoryKiB: 8, argon2Passes: 1, chunkSize: 4);
+      c.encryption.addPassword('pw');
+      final f = c.createFileWithContent('f', Uint8List.fromList('0123456789'.codeUnits), mediaType: 'text/plain');
+      final reading = StreamIterator(c.openRead(f));
+      expect(await reading.moveNext(), isTrue);
+      final source = StreamController<List<int>>();
+      final writing = c.writeStream(f, source.stream, mediaType: 'text/plain', sealed: true);
+      source.add([1, 2, 3, 4, 5]);
+      await Future<void>.delayed(Duration.zero);
+      final closed = throwsA(isA<ContainerClosedException>());
+      final written = expectLater(writing, closed, reason: 'a streamed write still reading its stream');
+      c.close();
+      c.close(); // twice is fine
+      await source.close();
+      await written;
+      await expectLater(reading.moveNext(), closed, reason: 'a stream still reading');
+      expect(() => c.root, closed);
+      expect(() => c.createFolder('x'), closed);
+      expect(() => c.read(f), closed);
+      expect(() => c.encryption.isUnlocked, closed);
+      expect(() => c.encryption.lock(), closed);
+      expect(() => c.encryption.unlock('pw'), closed);
+      expect(() => c.readTransaction(() => 1), closed);
+      expect(() => c.maintenance.dump(), closed);
+      expect(db.select('SELECT count(*) AS n FROM nodes').first['n'], 2, reason: 'the database stays open');
+    });
+
     test('the schema is complete, including auto_vacuum', () {
       final db = sqlite3.openInMemory();
       addTearDown(db.close);
@@ -920,7 +950,7 @@ void _encryptionTests(Directory Function() dir) {
       final appKey = Uint8List.fromList(List.filled(32, 7));
       c.encryption.addKey(appKey, label: 'keychain');
       final folder = c.createFolder('secret-folder', sealedName: true);
-      final file = c.createFile('plan.txt', parent: folder, sealedName: true);
+      final file = c.createFile('plan.txt', into: folder, sealedName: true);
       c.previews.set(file, png('thumb'), maxPx: 64);
       final v = c.write(
         file,
@@ -967,7 +997,7 @@ void _encryptionTests(Directory Function() dir) {
       final preview = r.previews.all(file).single;
       expect(preview.isSealed, isTrue);
       expect(preview.image, png('thumb'));
-      final keys = r.encryption.keys();
+      final keys = r.encryption.keys;
       expect(keys.map((k) => k.kdf), ['argon2id', 'raw']);
       expect(keys.first.keyId, keys.last.keyId);
     });
@@ -1017,7 +1047,7 @@ void _encryptionTests(Directory Function() dir) {
       addTearDown(c.close);
       expect(() => c.encryption.addPassword('pw', label: 'x' * 1025), throwsAmqhora(AmqhoraErrorCode.invalidText));
       expect(c.encryption.isUnlocked, isFalse);
-      expect(c.encryption.keys(), isEmpty);
+      expect(c.encryption.keys, isEmpty);
     });
   });
 }
@@ -1117,6 +1147,21 @@ void _streamingTests(Directory Function() dir) {
     final text = Uint8List.fromList(utf8.encode('0123456789abcdefghij!')); // 21 bytes, 6 chunks
 
     Future<List<int>> all(Stream<Uint8List> s) => s.fold(<int>[], (a, b) => a..addAll(b));
+
+    test("a staging table that cannot be dropped does not hide the stream's own error", () async {
+      final db = sqlite3.openInMemory();
+      final d = AmqhoraContainer.create(db, chunkSize: 1024);
+      addTearDown(d.close);
+      final f = d.createFile('a');
+      final source = StreamController<List<int>>();
+      final writing = d.writeStream(f, source.stream, mediaType: 'text/plain');
+      source.add(utf8.encode('abc')); // buffered, no chunk staged yet
+      await pumpEventQueue();
+      db.close(); // not the container's: dropping the staging table fails
+      source.addError(StateError('the source failed'));
+      await expectLater(writing, throwsA(isA<StateError>().having((e) => e.message, 'message', 'the source failed')));
+      await source.close();
+    });
 
     test('reads all or part of the content, across chunks', () async {
       final f = c.createFile('a');
@@ -1309,7 +1354,7 @@ void _copyAndSealingTests(Directory Function() dir) {
       c.write(f, bytes('one'), mediaType: 'text/plain');
       c.write(f, bytes('two'), mediaType: 'text/plain', comment: 'second');
       c.setWritable(f, writable: false);
-      final copy = c.copy(f, into: NodeId.root, name: 'b.txt');
+      final copy = c.copy(f, into: NodeId.root, newName: 'b.txt');
       final n = c.node(copy)!;
       expect((n.name, n.isWritable), ('b.txt', false));
       final versions = c.versions(copy);
@@ -1321,7 +1366,7 @@ void _copyAndSealingTests(Directory Function() dir) {
 
     test('sealing removes what was plain from the file', () {
       final folder = c.createFolder('Plain folder');
-      final f = c.createFile('plain-name.txt', parent: folder);
+      final f = c.createFile('plain-name.txt', into: folder);
       c.write(f, bytes('PLAIN CONTENT'), mediaType: 'text/plain', comment: 'plain comment');
       expect(() => c.encryption.seal(folder), throwsAmqhora(AmqhoraErrorCode.notEncrypted));
       c.encryption.addPassword('pw');
@@ -1344,7 +1389,7 @@ void _copyAndSealingTests(Directory Function() dir) {
       final f = c.createFile('s', sealedName: true);
       c.write(f, bytes('secret'), mediaType: 'text/plain', sealed: true);
       c.encryption.rekeyWithPassword('new', label: 'fresh');
-      expect(c.encryption.keys().single.label, 'fresh');
+      expect(c.encryption.keys.single.label, 'fresh');
       expect(utf8.decode(c.read(f)!), 'secret');
       c.encryption.lock();
       expect(() => c.encryption.unlock('old'), throwsAmqhora(AmqhoraErrorCode.wrongKey));
@@ -1353,6 +1398,99 @@ void _copyAndSealingTests(Directory Function() dir) {
       expect(c.pathOf(f), 's');
       expect(utf8.decode(c.read(f)!), 'secret');
       expect(c.maintenance.check(), isEmpty);
+    });
+
+    test('a data key that another connection replaced is forgotten: LOCKED, nothing stored', () {
+      c.encryption.addPassword('old');
+      final f = c.createFile('s');
+      c.write(f, bytes('first'), mediaType: 'text/plain', sealed: true);
+      final b = openContainer(path, argon2MemoryKiB: 8, argon2Passes: 1)..encryption.unlock('old');
+      addTearDown(b.close);
+      b.encryption.rekeyWithPassword('new');
+      final heads = c.node(f)!.head;
+      expect(
+        () => c.write(f, bytes('second'), mediaType: 'text/plain', sealed: true),
+        throwsAmqhora(AmqhoraErrorCode.locked),
+      );
+      expect(c.encryption.isUnlocked, isFalse);
+      expect(c.node(f)!.head, heads, reason: 'nothing stored');
+      expect(() => c.encryption.addPassword('third'), throwsAmqhora(AmqhoraErrorCode.locked));
+      expect(b.encryption.keys, hasLength(1));
+      expect(utf8.decode(b.read(f)!), 'first');
+      c.encryption.unlock('new');
+      expect(utf8.decode(c.read(f)!), 'first');
+    });
+
+    test('add_password after another connection replaced the data key gives LOCKED', () {
+      c.encryption.addPassword('old');
+      final b = openContainer(path, argon2MemoryKiB: 8, argon2Passes: 1)..encryption.unlock('old');
+      addTearDown(b.close);
+      b.encryption.rekeyWithPassword('new');
+      expect(() => c.encryption.addPassword('third'), throwsAmqhora(AmqhoraErrorCode.locked));
+      expect(c.encryption.isUnlocked, isFalse);
+      expect(b.encryption.keys, hasLength(1));
+    });
+
+    group('after another connection replaced the data key', () {
+      late NodeId f;
+      late VersionId v;
+      late AmqhoraContainer b;
+      setUp(() {
+        c.encryption.addPassword('old');
+        f = c.createFile('hidden', sealedName: true);
+        v = c.write(f, bytes('sealed content'), mediaType: 'text/plain', comment: 'secret', sealed: true);
+        b = openContainer(path, argon2MemoryKiB: 8, argon2Passes: 1)..encryption.unlock('old');
+      });
+      tearDown(() => b.close());
+
+      test('node reads the sealed name as locked and forgets the key', () {
+        b.encryption.rekeyWithPassword('new');
+        final n = c.node(f)!;
+        expect((n.name, n.isNameSealed), ('', true));
+        expect(c.root.id, NodeId.root);
+        expect(c.encryption.isUnlocked, isFalse);
+      });
+
+      test('version reads the sealed comment as locked and forgets the key', () {
+        b.encryption.rekeyWithPassword('new');
+        expect(c.version(v)!.comment, isNull);
+        expect(c.encryption.isUnlocked, isFalse);
+      });
+
+      test('isUnlocked forgets the key', () {
+        b.encryption.rekeyWithPassword('new');
+        expect(c.encryption.isUnlocked, isFalse);
+        expect(() => c.read(f), throwsAmqhora(AmqhoraErrorCode.locked));
+      });
+
+      test('openRead gives LOCKED or ContentChangedException when the key goes mid-stream', () async {
+        final chunks = StreamIterator(c.openRead(f));
+        expect(await chunks.moveNext(), isTrue);
+        expect(utf8.decode(chunks.current), 'seal');
+        b.encryption.rekeyWithPassword('new');
+        await expectLater(
+          () async {
+            while (await chunks.moveNext()) {}
+          }(),
+          throwsA(
+            anyOf(
+              isA<ContentChangedException>(),
+              isA<AmqhoraException>().having((e) => e.code, 'code', AmqhoraErrorCode.locked),
+            ),
+          ),
+        );
+        expect(c.encryption.isUnlocked, isFalse);
+      });
+    });
+
+    test('isUnlocked answers from the key it holds when the check cannot read the file', () {
+      c.encryption.addPassword('pw');
+      sqlite3.open(path)
+        ..execute('ALTER TABLE encryption_keys RENAME TO x_keys')
+        ..close();
+      expect(c.encryption.isUnlocked, isTrue);
+      c.encryption.lock();
+      expect(c.encryption.isUnlocked, isFalse);
     });
 
     test('a sealed stream is staged sealed and reads back', () async {
@@ -1380,8 +1518,8 @@ void _exchangeTests(Directory Function() dir) {
 
     void fill() {
       final docs = c.createFolder('Docs');
-      c.createFolder('Empty', parent: docs);
-      c.write(c.createFile('notes ✓.md', parent: docs), bytes('# Notes\n' * 50), mediaType: 'text/markdown');
+      c.createFolder('Empty', into: docs);
+      c.write(c.createFile('notes ✓.md', into: docs), bytes('# Notes\n' * 50), mediaType: 'text/markdown');
       c.write(c.createFile('a.bin'), Uint8List.fromList(List.generate(300, (i) => i % 256)), mediaType: 'x/y');
       c.createFile('no content');
       final gone = c.createFile('gone');
@@ -1411,13 +1549,13 @@ void _exchangeTests(Directory Function() dir) {
       test('export and import round-trip through ${format.name}', () {
         fill();
         final path = at('out.${format.name}');
-        expect(c.exportTo(path, format: format), 3);
-        expect(() => c.exportTo(path, format: format), throwsA(isA<FileSystemException>()));
+        expect(c.exchange.exportTo(path, format: format), 3);
+        expect(() => c.exchange.exportTo(path, format: format), throwsA(isA<FileSystemException>()));
         final d = createContainer(at('d.amqhora'));
         try {
           final into = d.createFolder('Imported');
           expect(
-            d.importFrom(
+            d.exchange.importFrom(
               path,
               format: format,
               into: into,
@@ -1432,7 +1570,10 @@ void _exchangeTests(Directory Function() dir) {
           final md = d.nodeAt('Imported/Docs/notes ✓.md')!;
           expect(d.versions(md.id).single.mediaType, 'text/markdown');
           // a second import into the same folder: the folders are reused, the files clash
-          expect(() => d.importFrom(path, format: format, into: into), throwsAmqhora(AmqhoraErrorCode.nameTaken));
+          expect(
+            () => d.exchange.importFrom(path, format: format, into: into),
+            throwsAmqhora(AmqhoraErrorCode.nameTaken),
+          );
           expect(d.children(into).length, 3);
         } finally {
           d.close();
@@ -1446,30 +1587,40 @@ void _exchangeTests(Directory Function() dir) {
         ..add(ZipEntry('../evil.txt', 1704067200000, bytes('evil')));
       zip.close();
       expect(
-        () => c.importFrom(at('bad.zip'), format: AmqhoraArchive.zip),
+        () => c.exchange.importFrom(at('bad.zip'), format: AmqhoraArchive.zip),
         throwsAmqhora(AmqhoraErrorCode.invalidName),
       );
       expect(c.children(NodeId.root), isEmpty);
       File(at('broken.zip')).writeAsBytesSync([1, 2, 3]);
-      expect(() => c.importFrom(at('broken.zip'), format: AmqhoraArchive.zip), throwsFormatException);
+      expect(
+        () => c.exchange.importFrom(at('broken.zip'), format: AmqhoraArchive.zip),
+        throwsA(isA<DamagedArchiveException>()),
+      );
     });
 
     test('sealed names and content need the key to export', () {
       c.encryption.addPassword('pw');
-      c.importFrom(_writeFolder(at('src'), {'s/x.txt': 'secret'}), format: AmqhoraArchive.folder, sealed: true);
+      c.exchange.importFrom(
+        _writeFolder(at('src'), {'s/x.txt': 'secret'}),
+        format: AmqhoraArchive.folder,
+        sealed: true,
+      );
       expect(c.nodeAt('s/x.txt')!.isNameSealed, isTrue);
       c.encryption.lock();
-      expect(() => c.exportTo(at('out'), format: AmqhoraArchive.folder), throwsAmqhora(AmqhoraErrorCode.locked));
+      expect(
+        () => c.exchange.exportTo(at('out'), format: AmqhoraArchive.folder),
+        throwsAmqhora(AmqhoraErrorCode.locked),
+      );
       expect(FileSystemEntity.typeSync(at('out')), FileSystemEntityType.notFound);
       c.encryption.unlock('pw');
-      c.exportTo(at('out'), format: AmqhoraArchive.folder);
+      c.exchange.exportTo(at('out'), format: AmqhoraArchive.folder);
       expect(File(p.join(at('out'), 's', 'x.txt')).readAsStringSync(), 'secret');
     });
 
     test('a clean copy has no trash, no history and a new container ID', () {
       fill();
       final f = c.nodeAt('a.bin')!.id;
-      c.setKeepCopies(f, copies: null);
+      c.setKeepCopies(f, null);
       c.write(f, bytes('second'), mediaType: 'x/y');
       c.setDeletable(f, deletable: false);
       c.trash.purge(c.createFile('purged'));
@@ -1508,6 +1659,32 @@ void _mergeTests(Directory Function() dir) {
     String at(String name) => p.join(dir().path, name);
     Uint8List bytes(String s) => Uint8List.fromList(utf8.encode(s));
 
+    test('the other copy is read in one snapshot: a change to it meanwhile is not seen', () {
+      final a = createContainer(at('a.amqhora'));
+      final f = a.createFile('f');
+      a.close();
+      File(at('a.amqhora')).copySync(at('b.amqhora'));
+      final x = openContainer(at('a.amqhora'));
+      addTearDown(x.close);
+      final y = openContainer(at('b.amqhora'));
+      addTearDown(y.close);
+      x.write(f, bytes('only in x'), mediaType: 'text/plain');
+      final side = sqlite3.open(at('a.amqhora'))..execute('PRAGMA busy_timeout = 0');
+      addTearDown(side.close);
+      Object? sideError;
+      mergeLoadedForTesting = () {
+        try {
+          side.execute('DELETE FROM blob_chunks'); // the content of x goes between the reads
+        } on SqliteException catch (e) {
+          sideError = e;
+        }
+      };
+      addTearDown(() => mergeLoadedForTesting = null);
+      y.merge(x);
+      expect(utf8.decode(y.read(f)!), 'only in x', reason: 'no blob without its chunks');
+      expect(sideError, isA<SqliteException>(), reason: 'x is held in a read transaction');
+    });
+
     test('copies edited apart come together, and the file still opens', () {
       final a = createContainer(at('a.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1);
       a.encryption.addPassword('pw');
@@ -1519,8 +1696,8 @@ void _mergeTests(Directory Function() dir) {
       final x = openContainer(at('a.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1)..encryption.unlock('pw');
       final y = openContainer(at('b.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1); // stays locked
       x.write(f, bytes('from A'), mediaType: 'text/markdown', sealed: true);
-      x.createFile('a.txt', parent: folder);
-      y.createFile('a.txt', parent: folder);
+      x.createFile('a.txt', into: folder);
+      y.createFile('a.txt', into: folder);
       final conflicts = y.merge(x);
       expect(conflicts.map((c) => c.kind), contains(AmqhoraConflictKind.renamed));
       expect(utf8.decode(y.read(f)!), 'from A'); // y took the key from x
@@ -1537,6 +1714,63 @@ void _mergeTests(Directory Function() dir) {
       // a merge keeps all content; collectGarbage removes what no version uses
       expect(z.maintenance.check().where((p) => p.kind != AmqhoraProblemKind.orphanedBlob), isEmpty);
       z.close();
+    });
+
+    test('a closed copy cannot merge or be merged, also with itself', () {
+      final x = createContainer(at('a.amqhora'));
+      final y = openContainer(at('a.amqhora'));
+      addTearDown(y.close);
+      x.close();
+      expect(() => x.merge(x), throwsA(isA<ContainerClosedException>()));
+      expect(() => y.merge(x), throwsA(isA<ContainerClosedException>()));
+      expect(() => x.merge(y), throwsA(isA<ContainerClosedException>()));
+      expect(() => x.root, throwsA(isA<AmqhoraFailure>()), reason: 'every failure of the library has one supertype');
+    });
+
+    for (final (what, damage) in [
+      ('a missing chunk', 'DELETE FROM blob_chunks WHERE seq = 1'),
+      ('a chunk shorter than its size', "UPDATE blob_chunks SET data = X'00' WHERE seq = 1"),
+      ('chunks that add up to less', 'UPDATE blobs SET size = size + 1'),
+    ]) {
+      test('$what in the other copy is CORRUPT before anything is written', () {
+        final a = createContainer(at('a.amqhora'), chunkSize: 4);
+        final f = a.createFile('f');
+        a.close();
+        File(at('a.amqhora')).copySync(at('b.amqhora'));
+        final x = openContainer(at('a.amqhora'));
+        addTearDown(x.close);
+        final y = openContainer(at('b.amqhora'));
+        addTearDown(y.close);
+        x.write(f, bytes('only in x, in chunks'), mediaType: 'text/plain');
+        x.createFile('g');
+        final side = sqlite3.open(at('a.amqhora'));
+        side.execute(damage);
+        side.close();
+        final before = y.maintenance.dump();
+        expect(() => y.merge(x), throwsAmqhora(AmqhoraErrorCode.corrupt));
+        expect(y.maintenance.dump(), before);
+      });
+    }
+
+    test('an exception during a merge leaves both copies with the keys they had', () {
+      final a = createContainer(at('a.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1);
+      a.encryption.addPassword('pw');
+      final f = a.createFile('f');
+      a.write(f, bytes('sealed'), mediaType: 'text/plain', sealed: true);
+      a.close();
+      File(at('a.amqhora')).copySync(at('b.amqhora'));
+      final x = openContainer(at('a.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1)..encryption.unlock('pw');
+      addTearDown(x.close);
+      final y = openContainer(at('b.amqhora'), argon2MemoryKiB: 8, argon2Passes: 1);
+      addTearDown(y.close);
+      mergeLoadedForTesting = () => throw StateError('boom');
+      addTearDown(() => mergeLoadedForTesting = null);
+      expect(() => y.merge(x), throwsStateError);
+      expect((y.encryption.isUnlocked, x.encryption.isUnlocked), (false, true));
+      expect(utf8.decode(x.read(f)!), 'sealed');
+      mergeLoadedForTesting = null;
+      y.merge(x);
+      expect(utf8.decode(y.read(f)!), 'sealed');
     });
   });
 }

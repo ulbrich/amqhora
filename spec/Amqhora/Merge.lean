@@ -416,14 +416,16 @@ has no tombstone, is of type root and has no parent. Operations keep this
 def State.rootSound (s : State) : Bool :=
   !s.tombstones.contains rootId && (s.find? rootId).any fun r => r.kind == .root && r.parent.isNone
 
+/-- What `merge` checks first, in this order (SPECIFICATION section 6, step 1). -/
+@[checks] abbrev merge.checks (a b : State) : List Check :=
+  [⟨"from.same_container", .otherContainer, a.containerId != b.containerId⟩,
+   ⟨"roots.intact", .corrupt, !a.rootSound || !b.rootSound⟩,
+   ⟨"from.same_data_key", .wrongKey, !a.keys.isEmpty && !b.keys.isEmpty && a.keyId != b.keyId⟩,
+   ⟨"container.unlocked", .locked, (!a.keys.isEmpty || !b.keys.isEmpty) && !(a.unlocked || b.unlocked)⟩]
+
 open Merge in
-/-- Merge copy `b` into copy `a` (SPECIFICATION section 6): the merged state and the
-conflicts it fixed that are new to `a`. -/
-def merge (a b : State) : Except Error (State × List Conflict) := do
-  if a.containerId != b.containerId then throw .otherContainer
-  if !a.rootSound || !b.rootSound then throw .corrupt
-  if !a.keys.isEmpty && !b.keys.isEmpty && a.keyId != b.keyId then throw .wrongKey
-  if (!a.keys.isEmpty || !b.keys.isEmpty) && !(a.unlocked || b.unlocked) then throw .locked
+/-- The merged state and the conflicts, once the checks pass. -/
+def merge.effect (a b : State) : State × List Conflict := Id.run do
   let tombstones := (a.tombstones ++ b.tombstones).eraseDups.mergeSort (· ≤ ·)
   -- one tombstone per ID; a merge may have renumbered the version on one side
   let versionTombstones := unionBy (·.id)
@@ -514,5 +516,10 @@ def merge (a b : State) : Except Error (State × List Conflict) := do
   -- sealed goes, and merging again brings back nothing
   let blobs := s.blobs.filter fun x => s.versions.any (·.blob == x.hash)
   return ({ s with signatures := good, properties, blobs, nodeProps, extensions }, conflicts)
+
+/-- Merge copy `b` into copy `a` (SPECIFICATION section 6): the merged state and the
+conflicts it fixed that are new to `a`. -/
+def merge (a b : State) : Except Error (State × List Conflict) :=
+  runChecks (merge.checks a b) fun _ => merge.effect a b
 
 end Amqhora

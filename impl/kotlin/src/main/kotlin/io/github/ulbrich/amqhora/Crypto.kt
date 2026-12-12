@@ -27,6 +27,9 @@ private const val TAG_SIZE = 16
 /** Version byte and key ID. */
 private const val HEADER_SIZE = 1 + KEY_ID_SIZE
 
+/** How much longer a sealed value is than the plain one: header, nonce and tag, 57 bytes. */
+internal const val SEAL_OVERHEAD = HEADER_SIZE + NONCE_SIZE + TAG_SIZE
+
 /** HChaCha20 (draft-irtf-cfrg-xchacha, 2.2): a 256-bit subkey of a key and the first 16 bytes of a nonce. */
 internal fun hChaCha20(key: ByteArray, nonce: ByteArray): ByteArray {
     val s = IntArray(16)
@@ -145,7 +148,7 @@ internal fun sealWith(
 
 /** Opens a sealed value; `null` if it is damaged, sealed with another key or for another place. */
 internal fun openWith(key: ByteArray, keyId: ByteArray, context: ByteArray, sealed: ByteArray): ByteArray? {
-    if (sealed.size < SEALED_OVERHEAD || sealed[0] != SEALED_VERSION) return null
+    if (sealed.size < SEAL_OVERHEAD || sealed[0] != SEALED_VERSION) return null
     if (!sealed.copyOfRange(1, HEADER_SIZE).contentEquals(keyId)) return null
     val nonce = sealed.copyOfRange(HEADER_SIZE, HEADER_SIZE + NONCE_SIZE)
     val aad = sealed.copyOfRange(0, HEADER_SIZE) + context

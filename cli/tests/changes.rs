@@ -277,3 +277,24 @@ fn cp_onto_a_file_that_keeps_its_versions_keeps_the_old_content() {
     e.ok(&["cp", "/a.txt", "/b.txt"]);
     assert_eq!(e.json(&["stat", "/b.txt"])["versions"], 2);
 }
+
+// A copy onto a node of the name that cannot take it: the name is taken. A
+// file without content has nothing to replace another's content with.
+#[test]
+fn copy_onto_what_cannot_take_it() {
+    let e = Env::init();
+    e.ok(&["mkdir", "-p", "/A", "/B/A"]);
+    let err = e.fails(&["cp", "-r", "/A", "/B"], "NAME_TAKEN");
+    assert!(err.contains("/B/A"), "{err}");
+    let local = e.local("f.txt", b"x");
+    e.ok(&["cp", &host(&local), "/C"]);
+    e.fails(&["cp", "-r", "/A", "/C"], "NOT_A_FOLDER");
+    e.ok(&["cp", &host(&local), "/B/f"]);
+    e.ok(&["mkdir", "/D"]);
+    e.ok(&["mkdir", "/D/f"]);
+    e.fails(&["cp", "/B/f", "/D"], "NAME_TAKEN");
+    let c = e.container();
+    c.create_file(amqhora::Id::ROOT, "empty").unwrap();
+    drop(c);
+    e.fails(&["cp", "/empty", "/B/f"], "NO_CONTENT");
+}

@@ -3,7 +3,8 @@
 
 use std::io::{self, Write};
 
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 /// The result of a command that succeeded.
 pub enum Report {
@@ -14,9 +15,25 @@ pub enum Report {
 }
 
 impl Report {
-    pub fn new(text: impl Into<String>, json: Value) -> Report {
-        Report::Done { text: text.into(), json }
+    /// The text and the JSON document of `report`, a typed report of the
+    /// command (its fields in the order of their names).
+    pub fn new(text: impl Into<String>, report: &impl Serialize) -> Result<Report, Failure> {
+        let json = serde_json::to_value(report)
+            .map_err(|e| Failure::new(ErrorCode::Internal, format!("the report cannot be written as JSON: {e}")))?;
+        Ok(Report::Done { text: text.into(), json })
     }
+}
+
+/// An error as `--json` writes it to stderr.
+#[derive(Serialize)]
+struct ErrorDocument<'a> {
+    error: ErrorBody<'a>,
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: &'static str,
+    message: &'a str,
 }
 
 /// Prints a report: the text, or the JSON document on one line.
@@ -33,18 +50,98 @@ pub fn print(as_json: bool, text: &str, value: &Value) {
     let _ = written.and_then(|_| out.flush());
 }
 
-/// A failed command: a code and a message. The codes of the format are the
-/// library's (`NOT_FOUND`, `NAME_TAKEN`, `LOCKED`, …); the command line adds
-/// its own for what the format does not cover (see `cli/README.md`).
+/// Why a command failed: a code of the format, the library's, or one the
+/// command line adds for what the format does not cover (see
+/// `cli/README.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorCode {
+    /// A code of the format: `NOT_FOUND`, `NAME_TAKEN`, `LOCKED`, …
+    Format(amqhora::Code),
+    /// Wrong usage, as clap reports it: exit code 2.
+    Usage,
+    /// A local file, or the container for `init`, exists.
+    Exists,
+    /// A folder or local directory without `-r`.
+    IsAFolder,
+    /// `rmdir` of a folder that is not empty.
+    NotEmpty,
+    /// `cp` within the container onto the source itself.
+    SameFile,
+    /// `cp` of a file without content onto a file.
+    NoContent,
+    /// A local file or the container file cannot be read or written.
+    Io,
+    /// An option the library refuses.
+    InvalidArgument,
+    /// An archive to import is damaged or not supported.
+    DamagedArchive,
+    /// A name cannot be exported to a folder of the file system.
+    UnportableName,
+    /// An export would need ZIP64.
+    TooLargeForZip,
+    /// A signature was discarded: the container changed while signing.
+    Signing,
+    /// The signer failed.
+    Signer,
+    /// The library's errors outside the format.
+    Sqlite,
+    ContentChanged,
+    Internal,
+}
+
+impl ErrorCode {
+    /// The code as the command line prints it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::Format(code) => code.as_str(),
+            ErrorCode::Usage => "USAGE",
+            ErrorCode::Exists => "EXISTS",
+            ErrorCode::IsAFolder => "IS_A_FOLDER",
+            ErrorCode::NotEmpty => "NOT_EMPTY",
+            ErrorCode::SameFile => "SAME_FILE",
+            ErrorCode::NoContent => "NO_CONTENT",
+            ErrorCode::Io => "IO",
+            ErrorCode::InvalidArgument => "INVALID_ARGUMENT",
+            ErrorCode::DamagedArchive => "DAMAGED_ARCHIVE",
+            ErrorCode::UnportableName => "UNPORTABLE_NAME",
+            ErrorCode::TooLargeForZip => "TOO_LARGE_FOR_ZIP",
+            ErrorCode::Signing => "SIGNING",
+            ErrorCode::Signer => "SIGNER",
+            ErrorCode::Sqlite => "SQLITE",
+            ErrorCode::ContentChanged => "CONTENT_CHANGED",
+            ErrorCode::Internal => "INTERNAL",
+        }
+    }
+
+    /// The exit code of a command that fails with it.
+    pub fn exit_code(self) -> u8 {
+        if self == ErrorCode::Usage { 2 } else { 1 }
+    }
+}
+
+impl From<amqhora::Code> for ErrorCode {
+    fn from(code: amqhora::Code) -> ErrorCode {
+        ErrorCode::Format(code)
+    }
+}
+
+/// A failed command: a code, a message, and the node it is about if the
+/// library named one.
 #[derive(Debug)]
 pub struct Failure {
-    pub code: String,
+    pub code: ErrorCode,
     pub message: String,
+    subject: Option<amqhora::Id>,
 }
 
 impl Failure {
-    pub fn new(code: &str, message: impl Into<String>) -> Failure {
-        Failure { code: code.to_string(), message: message.into() }
+    pub fn new(code: impl Into<ErrorCode>, message: impl Into<String>) -> Failure {
+        Failure { code: code.into(), message: message.into(), subject: None }
+    }
+
+    /// A usage error: exit code 2, reported as clap reports its own.
+    pub fn usage(message: impl Into<String>) -> Failure {
+        Failure::new(ErrorCode::Usage, message)
     }
 
     /// The same failure, with the path it is about in front of the message.
@@ -53,33 +150,40 @@ impl Failure {
         self
     }
 
-    /// The same failure with every node ID in its message replaced by the
-    /// node's path (`/` for the root), which says more to a person. An ID
-    /// whose node cannot be found stays as it is.
+    /// The same failure, with a local path in front of the message.
+    pub fn local(mut self, path: &std::path::Path) -> Failure {
+        self.message = format!("{}: {}", path.display(), self.message);
+        self
+    }
+
+    /// The same failure with the ID of the node the library named as its
+    /// subject replaced by the node's path (`/` for the root), which says
+    /// more to a person. An ID whose node cannot be found stays as it is.
     pub fn with_paths(mut self, c: &amqhora::Container) -> Failure {
-        let mut out = String::with_capacity(self.message.len());
-        let mut rest = self.message.as_str();
-        while let Some(i) = uuid_at(rest) {
-            out.push_str(&rest[..i]);
-            let text = &rest[i..i + 36];
-            match amqhora::Id::parse(text).and_then(|id| c.path_of(id)) {
-                Ok(path) => out.push_str(&shown(&path)),
-                Err(_) => out.push_str(text),
-            }
-            rest = &rest[i + 36..];
+        if let Some(id) = self.subject
+            && let Ok(path) = c.path_of(id)
+        {
+            self.message = self.message.replace(&id.to_string(), &shown(&path));
         }
-        out.push_str(rest);
-        self.message = out;
         self
     }
 
     /// Writes the failure to stderr.
     pub fn print(&self, as_json: bool) {
+        if self.code == ErrorCode::Usage && !as_json {
+            use clap::CommandFactory;
+            let _ = crate::args::Cli::command().error(clap::error::ErrorKind::InvalidValue, &self.message).print();
+            return;
+        }
         let mut err = io::stderr().lock();
         let _ = if as_json {
-            writeln!(err, "{}", json!({"error": {"code": self.code, "message": self.message}}))
+            let doc = ErrorDocument { error: ErrorBody { code: self.code.as_str(), message: &self.message } };
+            match serde_json::to_string(&doc) {
+                Ok(line) => writeln!(err, "{line}"),
+                Err(e) => writeln!(err, "amqhora: INTERNAL: {e}"),
+            }
         } else {
-            writeln!(err, "amqhora: {}: {}", self.code, self.message)
+            writeln!(err, "amqhora: {}: {}", self.code.as_str(), self.message)
         };
     }
 }
@@ -88,38 +192,44 @@ impl From<amqhora::Error> for Failure {
     fn from(e: amqhora::Error) -> Failure {
         use amqhora::Error as E;
         let code = match &e {
-            E::Format { code, message } => return Failure::new(code.as_str(), message.clone()),
-            E::Io(io) => return Failure::from(io),
-            E::Sqlite(_) => "SQLITE",
-            E::InvalidArgument(_) => "INVALID_ARGUMENT",
-            E::ContentChanged => "CONTENT_CHANGED",
-            _ => "INTERNAL",
+            E::Format { code, .. } => ErrorCode::Format(*code),
+            E::Io(io) => return Failure::io(io),
+            E::Sqlite(_) => ErrorCode::Sqlite,
+            E::InvalidArgument(_) => ErrorCode::InvalidArgument,
+            E::ContentChanged => ErrorCode::ContentChanged,
+            E::DamagedArchive(_) => ErrorCode::DamagedArchive,
+            E::UnportableName(_) => ErrorCode::UnportableName,
+            E::TooLargeForZip(_) => ErrorCode::TooLargeForZip,
+            E::Signing(_) => ErrorCode::Signing,
+            E::Signer(_) => ErrorCode::Signer,
+            _ => ErrorCode::Internal,
         };
-        let text = e.to_string();
-        Failure::new(code, text.strip_prefix("amqhora: ").unwrap_or(&text))
-    }
-}
-
-impl From<&io::Error> for Failure {
-    fn from(e: &io::Error) -> Failure {
-        if let Some(inner) = amqhora::Error::from_io(e) {
-            // an error of a content reader: the library's, inside an io::Error
-            return match inner {
-                amqhora::Error::Format { code, message } => Failure::new(code.as_str(), message.clone()),
-                other => Failure::new("CONTENT_CHANGED", other.to_string()),
-            };
-        }
-        let code = match e.kind() {
-            io::ErrorKind::AlreadyExists => "EXISTS",
-            _ => "IO",
+        let message = match &e {
+            E::Format { message, .. } => message.clone(),
+            _ => e.to_string(),
         };
-        Failure::new(code, e.to_string())
+        Failure { code, message, subject: e.subject() }
     }
 }
 
 impl From<io::Error> for Failure {
+    /// An I/O error, or the library's error inside one (a content reader's).
     fn from(e: io::Error) -> Failure {
-        Failure::from(&e)
+        match amqhora::Error::from(e) {
+            amqhora::Error::Io(e) => Failure::io(&e),
+            other => Failure::from(other),
+        }
+    }
+}
+
+impl Failure {
+    /// An error of the file system.
+    fn io(e: &io::Error) -> Failure {
+        let code = match e.kind() {
+            io::ErrorKind::AlreadyExists => ErrorCode::Exists,
+            _ => ErrorCode::Io,
+        };
+        Failure::new(code, e.to_string())
     }
 }
 
@@ -148,34 +258,36 @@ pub fn iso(ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z", rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
-/// Exits with a usage error (exit code 2), as clap does.
-pub fn usage(message: &str) -> ! {
-    use clap::CommandFactory;
-    crate::args::Cli::command().error(clap::error::ErrorKind::InvalidValue, message).exit()
-}
-
-impl Failure {
-    /// The same failure, with a local path in front of the message.
-    pub fn local(mut self, path: &std::path::Path) -> Failure {
-        self.message = format!("{}: {}", path.display(), self.message);
-        self
-    }
-}
-
-/// Where the first UUID-shaped text (8-4-4-4-12 hex digits) starts in `s`.
-fn uuid_at(s: &str) -> Option<usize> {
-    let b = s.as_bytes();
-    (0..b.len().saturating_sub(35)).find(|&i| {
-        b[i..i + 36]
-            .iter()
-            .enumerate()
-            .all(|(j, c)| if [8, 13, 18, 23].contains(&j) { *c == b'-' } else { c.is_ascii_hexdigit() })
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::iso;
+    use super::{ErrorCode, Failure, iso};
+
+    // The library's errors inside a reader's io::Error keep their kind:
+    // only a broken rule of the format has its code, and only
+    // ContentChanged is CONTENT_CHANGED.
+    #[test]
+    fn errors_inside_io_errors() {
+        let inside = |e: amqhora::Error| Failure::from(std::io::Error::other(e)).code;
+        assert_eq!(inside(amqhora::Error::InvalidArgument("x".into())), ErrorCode::InvalidArgument);
+        assert_eq!(inside(amqhora::Error::Internal("x".into())), ErrorCode::Internal);
+        assert_eq!(inside(amqhora::Error::ContentChanged), ErrorCode::ContentChanged);
+        let io = std::io::Error::new(std::io::ErrorKind::AlreadyExists, "there");
+        assert_eq!(inside(amqhora::Error::Io(io)), ErrorCode::Exists);
+        assert_eq!(Failure::from(std::io::Error::other("plain")).code, ErrorCode::Io);
+    }
+
+    // The library's errors of archives and signing have codes of their own.
+    #[test]
+    fn library_errors_outside_the_format() {
+        use amqhora::Error as E;
+        let code = |e: E| Failure::from(e).code.as_str();
+        assert_eq!(code(E::DamagedArchive("x".into())), "DAMAGED_ARCHIVE");
+        assert_eq!(code(E::UnportableName("x".into())), "UNPORTABLE_NAME");
+        assert_eq!(code(E::TooLargeForZip("x".into())), "TOO_LARGE_FOR_ZIP");
+        assert_eq!(code(E::Signing("x".into())), "SIGNING");
+        assert_eq!(code(E::Signer("x".into())), "SIGNER");
+        assert_eq!(code(E::Internal("x".into())), "INTERNAL");
+    }
 
     #[test]
     fn iso_dates() {

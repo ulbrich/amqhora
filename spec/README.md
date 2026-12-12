@@ -18,9 +18,11 @@ library. License: CC0 1.0.
 | `Amqhora/Copy.lean` | `copy`: a file or a folder with new IDs, version "1" of each file, its check order |
 | `Amqhora/Metadata.lean` | Node properties, the register of extension tables, and search as a read with a simple reference matcher (SPECIFICATION 2.8, 2.14) |
 | `Amqhora/Merge.lean` | `merge`: one copy of a container merged into another, with the conflicts it fixed there; not an `Op` |
-| `Amqhora/Ops.lean` | `Op`: every operation as one value, and `Op.apply` (the test names are in `Vectors.opJson`) |
+| `Amqhora/CheckAttr.lean`, `Amqhora/Check.lean` | `Check` (name, error, whether it fails), `runChecks`, the `@[checks]` and `@[effects]` simp sets, the `op_cases` tactic, `runChecks_error_iff` |
+| `Amqhora/Ops.lean` | `Op`: every operation as one value, `Op.apply`, `Op.checks` (each operation's checks as data; the test names are in `Vectors/Json.lean`), `Op.name` and `Op.names` (complete by `Op.mem_names`, without repeats by `Op.names_nodup`) |
+| `Amqhora/Frame.lean` | `Part`, `Op.touches` (the parts of the state an operation may change) and the frame lemma `Op.frame`: everything else stays equal; `Frame.eq`: a frame of no parts is equality, so a new field of `State` must be a `Part` |
 | `Amqhora/Invariants.lean` | `State.wellFormed`: every invariant as a computable check |
-| `Amqhora/Proofs.lean` | Theorems that hold for every state and every operation |
+| `Amqhora/Proofs.lean` | `Reachable`, `outcome` (what each operation does to nodes and versions), theorems that hold for every state and every operation |
 | `Amqhora/ProofsTree.lean` | `TreeInv`: every operation keeps the folder tree valid (`op_treeInv`, `reachable_tree_wellFormed`) |
 | `Amqhora/ProofsContent.lean` | `sealNode` and `rekey` keep every version's plain content |
 | `Amqhora/ProofsVersions.lean` | `VersionInv`: every operation keeps IDs, versions' files and heads valid (`op_versionInv`, `reachable_versions_wellFormed`); the chunk size never changes |
@@ -30,8 +32,17 @@ library. License: CC0 1.0.
 | `Amqhora/ProofsPreviews.lean` | `PreviewInv`: previews of existing nodes, one per node and size, valid sizes and media types (`op_previewInv`, `reachable_previewsValid`) |
 | `Amqhora/ProofsSignatures.lean` | `SigInv`: signature IDs, signers, public keys and signed versions (`op_sigInv`, `reachable_signatures`) |
 | `Amqhora/ProofsEncryption.lean` | `EncInv`: key records, nothing sealed or unlocked without a key, the root's name, sealed previews (`op_encInv`, `reachable_encryption`); `DataKeyInv`: a 32-byte data key once there is a key (`op_dataKeyInv`, `reachable_dataKey`) |
+| `Amqhora/ProofsMetadata.lean` | `PropInv`, `ExtInv`: app properties and the register of extension tables, each key or name once and within its limits (`op_propInv`, `op_extInv`) |
 | `Amqhora/ProofsVersionStrings.lean` | `VStrInv`: version strings unique per file; a new version's string is never used (`nextVersion_fresh`, with the pigeonhole behind its `getD`), `op_vstrInv`, `reachable_versionStrings_unique` |
-| `Vectors.lean` | Writes `conformance/*.json` and checks `wellFormed` after every generated step; checks `Hmac.lean` against RFC 4231 |
+| `Amqhora/ProofsBuried.lean` | `BuriedInv`: no node carries the ID of a hard-deleted version, no signature or key that of anything hard-deleted (`op_buriedInv`) |
+| `Amqhora/ProofsAll.lean` | `AllInv`: every invariant at once, one induction for all (`reachable_allInv`), and the `reachable_…` corollaries for `State.wellFormed` |
+| `Amqhora/ProofsChecks.lean` | The checks the generator says never fail, and the pairs it says never both fail, proven under `AllInv` by check name: `version_content_passes`, `container_encrypted_passes` (`Op.keyOnlyForSealed`, which the generator reads), `create_nameFree_depth_passes` (`nameDepthChecks`), `newId_unused_buried_passes` (`idUsed_not_buried`), `createFileWithContent_newId_passes`, `createFileWithContent_write_passes`, `nodeChecks_exists_passes`, `folderChecks_exists_passes`, `fileCheck_exists_passes`, `softDelete_root_passes`; `PairKind` (a helper with its arguments), `PairKind.checks` (its checks, computed from them), `PairKind.never_both` (they never both fail, by the theorems above); `Op.pairs` (which of these helpers each operation's checks contain, which the generator reads) and `Op.pairs_infix`, `readContent.pairs_infix` (their computed checks are neighbours in the operation's checks) |
+| `Vectors.lean` | `main`: writes `conformance/*.json` and checks `wellFormed` after every generated step; writes the check-order table of SPECIFICATION 3.3 |
+| `Vectors/Json.lean` | UUIDs, `stateJson`, `opJson` (the JSON name and fields of every operation), `State.maxId` |
+| `Vectors/Harness.lean` | `Run.step`, cases, `Slice` and `Slice.run` (one slice, written only after the check order passes), `Step` (an operation or a read: byte range, search, raw SQL), and the coverage of the check order |
+| `Vectors/Random.lean` | The pseudo-random generator, `weighted` (choose by weight out of 1000), random cases |
+| `Vectors/Crypto.lean` | Vectors of the primitives (`crypto.json`); checks `Hmac.lean` against RFC 4231 |
+| `Vectors/Tree.lean`, `Content`, `History`, `Previews`, `Signatures`, `Encryption`, `Copy`, `Ranges`, `Metadata`, `Merge` | One slice each: hand-written scenarios, random steps, the slice's error codes |
 | `ExchangeVectors.lean` | Writes `conformance/exchange.json` (called by `Vectors.lean`): ZIP files and SQLite Archives built byte by byte, with CRC-32, Adler-32 and hand-written deflate; imports run as `createFolder`, `createFile` and `write` |
 
 ```sh
@@ -56,6 +67,68 @@ Each operation returns either a new state or an error code. When several errors
 apply, the first check in the order written in the model's files wins;
 implementations must check in the same order. The header of `Tree.lean` states
 the rule behind the order.
+
+## Checks, frames and invariants
+
+Every operation is written as `runChecks (X.checks …) fun _ => effect`: a list
+of `Check`s, then the effect. A check has a stable name (`id.exists`,
+`name.free`, `container.unlocked`, `version_id.not_head`, …: the subject, a dot, what must
+hold), the error it reports, and whether it fails. The first failing check
+wins (`runChecks_error_iff`, `Op.apply_error_iff`). The names are what the
+generated table in SPECIFICATION 3.3 shows.
+
+The generator records which checks every step ran, which check was the
+first to fail in each failing step, and, for each pair of neighbouring
+checks, whether a step failed both. Every check must be the first failing
+check of some step, unless no container fails it (`neverFails`) or it runs
+on a file just created (`writeOnNewFile`). A pair is either covered, has the
+same code twice, is unreachable (`Vectors/Harness.lean`: `neverFails` and
+`unreachable` give the reason; `writeOnNewFile` is only a test, whose reason
+`unreachable` gives), or not covered. A pair of a helper is unreachable by
+its position, not by its names: the generator takes the positions of the
+proven helpers from `Op.pairs`, and computes each helper's checks from its
+tag (`PairKind.checks`). Two exemptions go by name instead, each backed by a
+theorem: the `write` checks of `create_file_with_content` on the file just
+created (`writeOnNewFile`, `createFileWithContent_write_passes`), and
+`id.not_root`, then `id.not_soft_deleted` of `soft_delete`
+(`softDelete_root_passes`). A
+check never first, or a pair not covered, fails `make conformance`. So does a
+pair said to be unreachable that a step covers, a step failing a check of
+`neverFails`, a `write` check of `create_file_with_content` failing when its
+create checks pass (`createFileWithContent_write_passes` proves that none
+does), an operation whose checks differ between two steps, and
+an `Error` case that no slice lists among its codes (`Error.all`, whose
+completeness `Error.mem_all` proves; `noSliceCode` names the exception,
+`CORRUPT`), and an `Op` constructor that no step runs (`Op.names`, whose
+completeness `Op.mem_names` proves). The table of 3.3 has a row per test
+name: `createSealed` shares `create_folder` and `create_file`, and
+`writeSealed` shares `write`, with the plain constructors, so one run of
+`createSealed`, of either kind, counts for it. The generator writes no file
+before all of this passes.
+`ProofsChecks.lean` proves the claims of `neverFails` (except `merge`'s,
+about damaged files, which is checked only) and of `unreachable`; the
+theorems about a named check also prove that the check exists. The proofs
+cover the containers that operations make from a new one (`Reachable`,
+`AllInv`). Merge cases also run operations on a merged copy, and on copy B
+of another container; `merge` is not an `Op`, so no proof covers those
+states. There the generator only checks: `wellFormed` after every step, and
+no step failing a check of `neverFails` or both checks of an unreachable
+pair.
+
+`Op.touches` lists the parts of the state an operation may change, and
+`Op.frame` proves that all others stay equal; `Frame.eq` names every field of
+`State`, so a new field breaks the build until it has a `Part`. A proof that an operation keeps
+an invariant handles the operations that touch its parts and closes all
+others with the frame. `AllInv` (`ProofsAll.lean`) bundles every invariant;
+`AllInv.step` keeps them all, and one induction gives them for every
+container.
+
+To add an operation: its `checks` and effect, an `Op` case with `Op.apply`,
+`Op.checks` and `Op.touches` (the frame proof then needs it in its `simp only`
+list), a case in `outcome`, and a case in each `op_…Inv` whose parts it
+touches; its `Op.name` and its entry in `Op.names`, and in `Op.pairs` the
+proven helpers its checks contain. The generator then needs `opJson`, a step
+that runs it, scenarios for every check pair, and the slice's codes.
 
 Integers that a file stores as SQLite's 64-bit `INTEGER` are natural numbers
 or integers here. `change_count` is an `Int` that wraps from 2^63 − 1 to
@@ -85,6 +158,7 @@ SPECIFICATION.md and each implementation's own tests define them.
 | Search ranking, snippets, FTS5 query syntax beyond plain words, content that is not UTF-8 or over 16 MiB | SQLite's FTS5 | The model's reference matcher covers plain ASCII words; Go's unit tests cover the rest |
 | G4 | A tombstone whose `node_id` is not 16 bytes | Bytes of a stored row |
 | G5, G6 | Archive paths in Dart, file times in Kotlin | Implementation fixes |
+| Stale key after `unlock` (SPECIFICATION 2.11) | An unlocked connection whose key's `key_id` is no longer in `encryption_keys` forgets the key and fails with `LOCKED` | The model has one connection per container: `unlocked` is that connection's state, and only its own `rekey` changes `keyId`, which keeps it unlocked. No step can make a key stale: the `sql` steps only change the search index table, insert signatures of scheme `cms` (which the model cannot compute) and, in the exchange tests, overwrite blob sizes; none touches `encryption_keys`, and merge copies are separate containers. The implementations' own tests cover it |
 
 Damaged copies that operations cannot make, so that no conformance case can
 hold them (`Vectors.mergeSelfCheck` checks the merge's answer instead):
@@ -119,7 +193,7 @@ hold them (`Vectors.mergeSelfCheck` checks the merge's answer instead):
 | Names unique per folder among nodes not soft-deleted (`namesUnique`) | Proven for every container |
 | Names valid (`namesValid`) | Proven for every container |
 | No node deeper than 255 levels | Proven for every container (`reachable_depthValid`) |
-| Property, node property, extension register and preview operations change neither nodes nor versions (`KeepsNodes`, a case of `outcome`) | Proven |
+| Property, node property, extension register and preview operations change neither nodes nor versions (`KeepsNodes.of_frame`, a case of `outcome`) | Proven |
 | Previews belong to existing nodes, one per node and size; sizes and media types valid | Proven for every container (`reachable_previewsValid`) |
 | Signing changes neither nodes nor versions; verifying changes nothing | Proven |
 | Signature IDs unique and unlike node and version IDs; signers non-empty and within their limit; an Ed25519 signature has a public key, one of scheme `cms` none (the type `PublicKey` holds 64 hex digits); a version's signature belongs to an existing version | Proven for every container (`reachable_signatures`) |
@@ -134,8 +208,11 @@ hold them (`Vectors.mergeSelfCheck` checks the merge's answer instead):
 | `emptyTrash` removes only deletable nodes (`emptyTrash_ok`, so `reachable_non_deletable_survives` covers it) | Proven |
 | `moveAs` keeps every invariant `move` and `rename` keep (`moveAs_ok`, `moveAs_tree`, `moveAs_depthInv`, and its case in every `op_…Inv`) | Proven for every container |
 | A `moveAs` that stays in its folder is `rename`; one that keeps a plain name is `move` (`Vectors.moveAsTwin`) | Checked for every generated `moveAs` step |
-| App property keys unique; keys and values within their limits | Checked after every generated step |
-| Node properties belong to existing nodes, one per node and key, within their limits (`nodePropsValid`); the register has unique, valid names, purposes and owners (`extensionsValid`) | Checked after every generated step |
+| App property keys unique; keys and values within their limits (`propertiesValid`) | Proven for every container (`reachable_propertiesValid`) |
+| The register of extension tables has unique, valid names, purposes and owners (`extensionsValid`) | Proven for every container (`reachable_extensionsValid`) |
+| Node properties belong to existing nodes, one per node and key, within their limits (`nodePropsValid`) | Checked after every generated step. A proof needs that every operation but `purge` and `emptyTrash` keeps every node ID, and that `copy` gives its copies distinct fresh IDs |
+| No ID is both in use (node, version, signature, key) and hard-deleted (`BuriedInv`, `idUsed_not_buried`) | Proven for every container |
+| The checks the generator says never fail: `version_id.content`, `container.encrypted` of the operations that need the key only for sealed data (`Op.keyOnlyForSealed`); the pairs it says never both fail: `name.free` with `depth.limit` of creating a node, `unused` with `not_hard_deleted` of a new ID, `exists` with the check about what it found, `not_root` with `not_soft_deleted` of `soft_delete` | Proven for every container (`ProofsChecks.lean`), by check name, with each named check's existence; that a pair's checks are the proven helper's, by `PairKind.checks`, `PairKind.never_both` and `Op.pairs_infix`; that the `write` checks of `create_file_with_content` about the new file pass once creating it passes, by `createFileWithContent_write_passes`. On merged copies checked only: the generator fails if a step fails one or both |
 
 ## Proof status: content and versions
 
@@ -170,7 +247,7 @@ such a version gets a shorter string by a fallback rule (`Merge.renumber`,
 conflict `too_long`).
 
 "Proven for every container" means: the new container has the property, and
-every operation keeps it (`Reachable` in `Proofs.lean`). "Checked" means
+every operation keeps it (`Reachable` in `Proofs.lean`, `reachable_allInv`). "Checked" means
 `State.wellFormed` holds after each generated step; `make conformance` prints
 the counts.
 

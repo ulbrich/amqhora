@@ -2,24 +2,24 @@
 //! only wrapped, once per password or app key that unlocks it.
 
 use std::fmt;
+use std::sync::Arc;
 
 use argon2::{Algorithm, Argon2, Params};
 use chacha20poly1305::{AeadInOut, KeyInit, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use rusqlite::params;
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
+use rusqlite::types::ValueRef;
 use serde::de::{Deserializer, Visitor};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::container::{Container, Inner};
-use crate::error::{Code, Error, Result, fail};
+use crate::error::{Code, Db, Error, Result, fail};
 use crate::groups::Encryption;
 use crate::id::{ContentHash, Id, from_hex, to_hex};
 use crate::options::{MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_PASSES, MIN_ARGON2_MEMORY_KIB};
-use crate::rows::{RowExt, SqlValue, utf8};
+use crate::rows::{Column, RowExt, SqlValue, utf8};
 use crate::sources::RandomSource;
 use crate::validation::{MAX_CREATED_BY_BYTES, valid_name};
 
@@ -42,6 +42,7 @@ pub(crate) const CIPHER: &str = "xchacha20poly1305";
 
 /// How a wrapping of the data key is unlocked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Kdf {
     /// With a password, through Argon2id.
     Argon2id,
@@ -65,18 +66,19 @@ impl fmt::Display for Kdf {
     }
 }
 
-impl FromSql for Kdf {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        match value.as_str()? {
+impl Column for Kdf {
+    fn column(v: ValueRef<'_>) -> Result<Self> {
+        match String::column(v)?.as_str() {
             "argon2id" => Ok(Kdf::Argon2id),
             "raw" => Ok(Kdf::Raw),
-            _ => Err(FromSqlError::InvalidType),
+            other => Err(fail(Code::Corrupt, format!("unknown kdf {other:?}"))),
         }
     }
 }
 
 /// One way of unlocking the data key, without any secret.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct KeyInfo {
     /// The wrapping's ID.
     pub id: Id,
@@ -187,16 +189,6 @@ pub(crate) fn seal_context(column: &str, row: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-/// Zeros in place of random bytes, for a seal that is rolled back.
-struct Zeros;
-
-impl RandomSource for Zeros {
-    fn fill(&self, buf: &mut [u8]) -> std::io::Result<()> {
-        buf.fill(0);
-        Ok(())
-    }
-}
-
 /// Seals `plain`: version byte, key ID, nonce, then the ciphertext with its
 /// tag. The header and `context` are the associated data.
 pub(crate) fn seal_with(
@@ -270,21 +262,6 @@ impl<'a> Secret<'a> {
             Secret::Raw(_) => Kdf::Raw,
         }
     }
-}
-
-/// `INVALID_KEY` without a valid password or key, `INVALID_TEXT` for a label
-/// over 1 KiB.
-pub(crate) fn check_secret<'a>(secret: Option<Secret<'a>>, label: &str) -> Result<Secret<'a>> {
-    let Some(secret) = secret else {
-        return Err(fail(
-            Code::InvalidKey,
-            format!("a password has 1 to {MAX_PASSWORD_BYTES} bytes, a key {DATA_KEY_SIZE}"),
-        ));
-    };
-    if label.len() > MAX_CREATED_BY_BYTES {
-        return Err(fail(Code::InvalidText, format!("the label is longer than {MAX_CREATED_BY_BYTES} bytes")));
-    }
-    Ok(secret)
 }
 
 /// `encryption_keys.kdf_params` of a password.
@@ -566,13 +543,9 @@ impl Inner {
     /// Sealing, or comparing a sealed with a plain name, needs the data key:
     /// `NOT_ENCRYPTED` without any key, `LOCKED` while locked.
     pub(crate) fn require_key(&self) -> Result<&DataKey> {
-        if let Some(k) = &self.key {
-            return Ok(k);
-        }
-        if !self.encrypted()? {
-            return Err(fail(Code::NotEncrypted, "the container has no key; add a password or key first"));
-        }
-        Err(fail(Code::Locked, "the container is locked"))
+        let no_key = "the container has no key; add a password or key first";
+        ensure!(self.key.is_some() || self.encrypted()?, Code::NotEncrypted, "{no_key}");
+        Ok(need!(self.key.as_ref(), Code::Locked, "the container is locked"))
     }
 
     /// Whether the container has a password or key.
@@ -590,16 +563,8 @@ impl Inner {
         self.key.as_ref().map(|k| k.name_mac(name.as_bytes()))
     }
 
-    /// Seals a value with the data key; `LOCKED` without it.
-    pub(crate) fn seal(&self, context: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-        self.seal_for(self.key()?, context, plain)
-    }
-
     /// Seals a value with `key`.
     pub(crate) fn seal_for(&self, key: &DataKey, context: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-        if self.checks_only.get() {
-            return seal_with(&Zeros, &key.seal, &key.id, context, plain);
-        }
         seal_with(self.random.as_ref(), &key.seal, &key.id, context, plain)
     }
 
@@ -640,23 +605,112 @@ impl Inner {
         Ok((name, sealed))
     }
 
-    /// The stored value of a text column: `None` for empty text, sealed if
-    /// `sealed`.
-    pub(crate) fn seal_text(&self, sealed: bool, context: &[u8], text: &str) -> Result<Option<SqlValue>> {
+    /// The stored value of a text column: `None` for empty text, sealed
+    /// with `key` if it is given.
+    pub(crate) fn seal_text(&self, key: Option<&DataKey>, context: &[u8], text: &str) -> Result<Option<SqlValue>> {
         if text.is_empty() {
             return Ok(None);
         }
-        if !sealed {
-            return Ok(Some(SqlValue::text(text)));
+        match key {
+            None => Ok(Some(SqlValue::text(text))),
+            Some(key) => Ok(Some(SqlValue::Blob(self.seal_for(key, context, text.as_bytes())?))),
         }
-        Ok(Some(SqlValue::Blob(self.seal(context, text.as_bytes())?)))
     }
 
-    /// The keyed hash of sealed content: HMAC-SHA-256 with the content key.
-    pub(crate) fn content_mac(&self, content: &[u8]) -> Result<ContentHash> {
-        Ok(ContentHash(mac(&self.key()?.content, content)))
+    /// The `name` and `name_mac` columns of a node's name, sealed with
+    /// `key` if it is given.
+    pub(crate) fn stored_name(&self, id: Id, name: &str, key: Option<&DataKey>) -> Result<(SqlValue, Option<Vec<u8>>)> {
+        let Some(key) = key else {
+            return Ok((SqlValue::text(name), None));
+        };
+        let value = self.seal_for(key, &name_context(id), name.as_bytes())?;
+        Ok((SqlValue::Blob(value), Some(key.name_mac(name.as_bytes()))))
     }
 
+    /// What wraps keys for this container, to use without its lock.
+    pub(crate) fn wrapper(&self) -> Wrapper {
+        Wrapper { random: self.random.clone(), argon2: self.argon2 }
+    }
+
+    /// The checks of [`Encryption::add_password`] and
+    /// [`Encryption::add_key`], in the order of SPECIFICATION 3.3,
+    /// `add_password`; returns the secret and whether a new data key is
+    /// made.
+    fn check_add_key<'a>(&self, wid: Id, secret: Option<Secret<'a>>, label: &str) -> Result<(Secret<'a>, bool)> {
+        let secret = self.check_new_wrapping(wid, secret, label)?; // ID_TAKEN, HARD_DELETED, INVALID_KEY, INVALID_TEXT
+        let create = self.key.is_none();
+        ensure!(!create || !self.encrypted()?, Code::Locked, "the container is locked");
+        Ok((secret, create))
+    }
+
+    /// The first checks of a new key wrapping, of adding a password or key
+    /// and of a rekey: its ID (`ID_TAKEN`, `HARD_DELETED`), the password or
+    /// key (`INVALID_KEY`), the label (`INVALID_TEXT`).
+    pub(crate) fn check_new_wrapping<'a>(
+        &self,
+        wid: Id,
+        secret: Option<Secret<'a>>,
+        label: &str,
+    ) -> Result<Secret<'a>> {
+        self.check_new_id(wid)?; // ID_TAKEN, HARD_DELETED
+        let secret =
+            need!(secret, Code::InvalidKey, "a password has 1 to {MAX_PASSWORD_BYTES} bytes, a key {DATA_KEY_SIZE}");
+        ensure!(
+            label.len() <= MAX_CREATED_BY_BYTES,
+            Code::InvalidText,
+            "the label is longer than {MAX_CREATED_BY_BYTES} bytes"
+        );
+        Ok(secret)
+    }
+
+    /// The checks of [`Encryption::remove_key`], in the order of
+    /// SPECIFICATION 3.3, `remove_key`.
+    fn check_remove_key(&self, id: Id) -> Result<()> {
+        let count: i64 = self.conn.query_row("SELECT count(*) FROM encryption_keys", [], |r| r.get(0)).db()?;
+        let found = self.flag("SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?)", [id.sql()])?;
+        ensure!(found, Code::NotFound, @id, "no key {id}");
+        ensure!(self.key.is_some(), Code::Locked, "the container is locked");
+        ensure!(count != 1, Code::LastKey, @id, "the last password or key cannot be removed");
+        Ok(())
+    }
+
+    /// Stores a key wrapping made by [`Wrapper::wrap_key`].
+    pub(crate) fn insert_wrapping(&self, w: &WrappedKey, label: &str, now: i64) -> Result<()> {
+        let label = (!label.is_empty()).then_some(label);
+        self.conn
+            .prepare_cached(
+                "INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .db()?
+            .execute(params![w.wid, &w.key_id[..], w.kdf.as_str(), w.params, w.wrapped, label, now])
+            .db()?;
+        Ok(())
+    }
+
+    /// Every key wrapping, by ID, as unlocking reads it: `NOT_ENCRYPTED` if
+    /// there is none.
+    fn wrappings(&self) -> Result<Vec<Wrapping>> {
+        let all = self.rows(&format!("{WRAPPING_SELECT} ORDER BY id"), [], wrapping_row)?;
+        ensure!(!all.is_empty(), Code::NotEncrypted, "the container has no key");
+        Ok(all)
+    }
+
+    /// The key wrapping `id`, as unlocking reads it; `None` if it is gone.
+    fn wrapping(&self, id: Id) -> Result<Option<Wrapping>> {
+        self.row(&format!("{WRAPPING_SELECT} WHERE id = ?"), [id.sql()], wrapping_row)
+    }
+}
+
+/// What wraps the data key: the container's random source and Argon2id
+/// cost. Wrapping with a password runs Argon2id, which takes long, so it
+/// runs without the container's lock.
+pub(crate) struct Wrapper {
+    random: Arc<dyn RandomSource>,
+    argon2: (u32, u32),
+}
+
+impl Wrapper {
     /// Draws a new data key from the random source: the key, then its key ID.
     pub(crate) fn new_data_key(&self) -> Result<DataKey> {
         let mut secret = Zeroizing::new([0u8; DATA_KEY_SIZE]);
@@ -666,122 +720,107 @@ impl Inner {
         Ok(DataKey::new(id, &secret))
     }
 
-    /// The checks of [`Encryption::add_password`] after the ID, in the
-    /// model's order; returns the secret and whether a new data key is
-    /// needed.
-    fn add_checks<'a>(&self, wid: Id, secret: Option<Secret<'a>>, label: &str) -> Result<(Secret<'a>, bool)> {
-        self.check_new_id(wid)?;
-        let secret = check_secret(secret, label)?;
-        if self.key.is_some() {
-            return Ok((secret, false));
-        }
-        if self.encrypted()? {
-            return Err(fail(Code::Locked, "the container is locked"));
-        }
-        Ok((secret, true))
-    }
-
-    /// The wrapping [`Encryption::add_password`] stores: of a new data key
-    /// if `create` (returned with it), else of the container's.
-    fn add_wrapping(&self, wid: Id, create: bool, secret: Secret<'_>) -> Result<(Option<DataKey>, WrappedKey)> {
-        if create {
-            let (key, w) = self.new_wrapped_key(wid, secret)?;
-            return Ok((Some(key), w));
-        }
-        Ok((None, self.wrap_key(wid, self.key()?, secret)?))
-    }
-
-    /// A new data key and its wrapping with `secret`: draws the key, its
-    /// key ID, then what [`Inner::wrap_key`] draws.
-    pub(crate) fn new_wrapped_key(&self, wid: Id, secret: Secret<'_>) -> Result<(DataKey, WrappedKey)> {
-        let key = self.new_data_key()?;
-        let w = self.wrap_key(wid, &key, secret)?;
-        Ok((key, w))
-    }
-
-    /// Wraps `key` for the key wrapping `wid` with a password (Argon2id:
-    /// a salt, then a nonce from the random source) or a raw key (a nonce).
-    /// Argon2id is slow, so callers do this before the write lock when they
-    /// can (see [`Encryption::add_password`]); it reads nothing from the file.
-    pub(crate) fn wrap_key(&self, wid: Id, key: &DataKey, secret: Secret<'_>) -> Result<WrappedKey> {
-        let context = seal_context("encryption_keys.wrapped_key", &[&wid.0]);
-        let (params, wrapped) = match secret {
-            Secret::Raw(kek) => (None, seal_with(self.random.as_ref(), kek, &key.id, &context, &key.key)?),
+    /// The key-encryption key of `secret`: a raw key as it is; for a
+    /// password, a salt from the random source and Argon2id. It depends on
+    /// nothing stored, so it is made once, without the container's lock.
+    pub(crate) fn kek(&self, secret: Secret<'_>) -> Result<Kek> {
+        match secret {
+            Secret::Raw(k) => Ok(Kek { kdf: Kdf::Raw, params: None, key: Zeroizing::new(*k) }),
             Secret::Password(password) => {
                 let mut salt = [0u8; SALT_SIZE];
                 self.random.fill(&mut salt)?;
                 let p = Argon2Params { memory_kib: self.argon2.0, passes: self.argon2.1 };
-                let text = format!(
+                let params = format!(
                     r#"{{"salt":"{}","memory_kib":{},"passes":{},"lanes":1}}"#,
                     to_hex(&salt),
                     p.memory_kib,
                     p.passes
                 );
-                let kek = p.derive(password, &salt)?;
-                (Some(text), seal_with(self.random.as_ref(), &kek, &key.id, &context, &key.key)?)
+                Ok(Kek { kdf: Kdf::Argon2id, params: Some(params), key: p.derive(password, &salt)? })
             }
-        };
-        Ok(WrappedKey { wid, key_id: key.id, kdf: secret.kdf(), params, wrapped })
-    }
-
-    /// Stores a key wrapping made by [`Inner::wrap_key`].
-    pub(crate) fn insert_wrapping(&self, w: &WrappedKey, label: &str, now: i64) -> Result<()> {
-        let label = (!label.is_empty()).then_some(label);
-        self.conn
-            .prepare_cached(
-                "INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )?
-            .execute(params![w.wid, &w.key_id[..], w.kdf.as_str(), w.params, w.wrapped, label, now])?;
-        Ok(())
-    }
-
-    /// Finds the data key that `secret` unwraps. A password of the wrong
-    /// length unlocks nothing, after the parameters of every password were
-    /// checked as for any other.
-    fn find_key(&self, secret: Secret<'_>) -> Result<DataKey> {
-        struct Wrapping {
-            id: Id,
-            key_id: [u8; KEY_ID_SIZE],
-            kdf: Kdf,
-            params: Option<Vec<u8>>,
-            wrapped: Vec<u8>,
         }
-        let all =
-            self.rows("SELECT id, key_id, kdf, kdf_params, wrapped_key FROM encryption_keys ORDER BY id", [], |r| {
-                // as bytes: only a password reads the parameters
-                let params = match r.get_ref(3)? {
-                    ValueRef::Null => None,
-                    v => Some(v.as_bytes().map_err(|_| fail(Code::Corrupt, "kdf_params is not text"))?.to_vec()),
-                };
-                Ok(Wrapping { id: r.col(0)?, key_id: r.col(1)?, kdf: r.col(2)?, params, wrapped: r.col(4)? })
-            })?;
-        if all.is_empty() {
-            return Err(fail(Code::NotEncrypted, "the container has no key"));
+    }
+}
+
+/// A key-encryption key made by [`Wrapper::kek`], with what a wrapping
+/// stores of it; wiped when dropped.
+pub(crate) struct Kek {
+    kdf: Kdf,
+    params: Option<String>,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl Inner {
+    /// Wraps `key` with `kek` for the key wrapping `wid`, drawing the nonce
+    /// from the random source.
+    pub(crate) fn wrap_with(&self, wid: Id, key: &DataKey, kek: &Kek) -> Result<WrappedKey> {
+        let context = seal_context("encryption_keys.wrapped_key", &[&wid.0]);
+        let wrapped = seal_with(self.random.as_ref(), &kek.key, &key.id, &context, &key.key)?;
+        Ok(WrappedKey { wid, key_id: key.id, kdf: kek.kdf, params: kek.params.clone(), wrapped })
+    }
+}
+
+/// The columns of `encryption_keys` that unlocking reads.
+const WRAPPING_SELECT: &str = "SELECT id, key_id, kdf, kdf_params, wrapped_key FROM encryption_keys";
+
+/// A row of [`WRAPPING_SELECT`].
+fn wrapping_row(r: &rusqlite::Row<'_>) -> Result<Wrapping> {
+    // as bytes: only a password reads the parameters
+    let params = match r.get_ref(3).db()? {
+        ValueRef::Null => None,
+        v => Some(v.as_bytes().map_err(|_| fail(Code::Corrupt, "kdf_params is not text"))?.to_vec()),
+    };
+    Ok(Wrapping { id: r.col(0)?, key_id: r.col(1)?, kdf: r.col(2)?, params, wrapped: r.col(4)? })
+}
+
+/// A row of `encryption_keys` as unlocking reads it.
+struct Wrapping {
+    id: Id,
+    key_id: [u8; KEY_ID_SIZE],
+    kdf: Kdf,
+    params: Option<Vec<u8>>,
+    wrapped: Vec<u8>,
+}
+
+/// Finds the data key that `secret` unwraps among `all`, in their order,
+/// and the wrapping that unwraps it.
+/// A password of the wrong length unlocks nothing, after the parameters of
+/// every password were checked as for any other (`CORRUPT`). Runs
+/// Argon2id: call it without the container's lock.
+fn find_key<'w>(all: &'w [Wrapping], secret: Secret<'_>) -> Result<(DataKey, &'w Wrapping)> {
+    for w in all {
+        if w.kdf != secret.kdf() {
+            continue;
         }
-        for w in all {
-            if w.kdf != secret.kdf() {
-                continue;
-            }
-            let kek: Zeroizing<[u8; 32]> = match secret {
-                Secret::Password(password) => {
-                    let (p, salt) = parse_argon2_params(w.params.as_deref().unwrap_or_default())?;
-                    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
-                        continue;
-                    }
-                    p.derive(password, &salt)?
+        let kek: Zeroizing<[u8; 32]> = match secret {
+            Secret::Password(password) => {
+                let (p, salt) = parse_argon2_params(w.params.as_deref().unwrap_or_default())?;
+                if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
+                    continue;
                 }
-                Secret::Raw(k) => Zeroizing::new(*k),
-            };
-            let context = seal_context("encryption_keys.wrapped_key", &[&w.id.0]);
-            let Some(key) = open_with(&kek, &w.key_id, &context, &w.wrapped).map(Zeroizing::new) else {
-                continue;
-            };
-            let key: &[u8; DATA_KEY_SIZE] =
-                key[..].try_into().map_err(|_| fail(Code::Corrupt, format!("the data key has {} bytes", key.len())))?;
-            return Ok(DataKey::new(w.key_id, key));
-        }
-        Err(fail(Code::WrongKey, "the password or key unlocks nothing"))
+                p.derive(password, &salt)?
+            }
+            Secret::Raw(k) => Zeroizing::new(*k),
+        };
+        let context = seal_context("encryption_keys.wrapped_key", &[&w.id.0]);
+        let Some(key) = open_with(&kek, &w.key_id, &context, &w.wrapped).map(Zeroizing::new) else {
+            continue;
+        };
+        let key: &[u8; DATA_KEY_SIZE] =
+            key[..].try_into().map_err(|_| fail(Code::Corrupt, format!("the data key has {} bytes", key.len())))?;
+        return Ok((DataKey::new(w.key_id, key), w));
+    }
+    Err(fail(Code::WrongKey, "the password or key unlocks nothing"))
+}
+
+/// The key to seal a value with: `key` if `sealed`, else none. The plan's
+/// checks required the key for whatever is sealed, so a sealed value without
+/// one is a bug.
+pub(crate) fn key_if(key: Option<&DataKey>, sealed: bool) -> Result<Option<&DataKey>> {
+    match (sealed, key) {
+        (false, _) => Ok(None),
+        (true, Some(key)) => Ok(Some(key)),
+        (true, None) => Err(Error::Internal("a sealed value was planned without the data key".into())),
     }
 }
 
@@ -799,43 +838,70 @@ pub(crate) fn check_opened_name(name: &str) -> Result<()> {
 }
 
 impl Container {
+    /// Adds a password or key in two passes: the checks in a read
+    /// transaction, then without the lock the new data key (if there is none
+    /// yet) and the key-encryption key (for a password: the salt and
+    /// Argon2id); then the checks again, the wrapping of the data key the
+    /// container has then (drawing its nonce) and the write, in one write
+    /// transaction. The key-encryption key depends only on the secret and
+    /// the salt, so it is derived once, never under the lock.
     fn add_secret(&self, secret: Option<Secret<'_>>, label: &str) -> Result<Id> {
-        // the lock is held across the transaction and the key change
-        let mut inner = self.guard();
-        let (wid, now) = (inner.ids.next_id(), inner.now());
-        // Argon2id takes long: if the checks pass now, draw and wrap before
-        // the write lock, with the draws the transaction would make, in its
-        // order; the transaction checks again. Nothing it wraps depends on
-        // the file, only whether a data key is created.
-        let mut early = match inner.transaction(false, |i| i.add_checks(wid, secret, label)) {
-            Ok((secret, create)) => Some(inner.add_wrapping(wid, create, secret)?),
-            Err(_) => None,
+        let (wid, now, wrapper) = {
+            let inner = self.guard();
+            (inner.ids.next_id(), inner.now(), inner.wrapper())
         };
-        let mut created: Option<DataKey> = None;
-        inner.transaction(true, |i| {
-            let (secret, create) = i.add_checks(wid, secret, label)?;
-            let (key, w) = match early.take() {
-                Some(e) if e.0.is_some() == create => e,
-                _ => i.add_wrapping(wid, create, secret)?,
+        let (checked, create) = self.view(|i| i.check_add_key(wid, secret, label))?;
+        let fresh = if create { Some(wrapper.new_data_key()?) } else { None };
+        let kek = wrapper.kek(checked)?;
+        let mut inner = self.guard();
+        let install = inner.transaction(true, |i| {
+            let (_, create) = i.check_add_key(wid, secret, label)?;
+            // the container's key, else the new one; either may differ from
+            // what the first pass saw
+            let key = match (create, &i.key, &fresh) {
+                (false, Some(key), _) | (true, _, Some(key)) => key,
+                _ => return Err(Error::Internal("no data key to wrap".into())),
             };
+            let w = i.wrap_with(wid, key, &kek)?;
             i.insert_wrapping(&w, label, now)?;
-            created = key;
-            Ok(())
+            Ok(create)
         })?;
-        // a new key that was not committed is dropped, and so wiped
-        if let Some(k) = created {
-            inner.key = Some(k);
+        // a new key that is not installed is dropped, and so wiped
+        if install {
+            inner.key = fresh;
         }
         Ok(wid)
     }
 
+    /// Unlocks in two passes: reads the wrappings in a read transaction,
+    /// derives and unwraps without the lock, and installs the key if the
+    /// wrapping that unwrapped it is still the same (its ID, key ID and
+    /// wrapped key, all the result depends on); else it tries again: at most
+    /// [`LOCK_FREE_DERIVATIONS`] times in all without the lock, then a last
+    /// time inside one read transaction, where nothing can change.
     fn unlock_secret(&self, secret: Secret<'_>) -> Result<()> {
+        for _ in 0..LOCK_FREE_DERIVATIONS {
+            let all = self.view(Inner::wrappings)?;
+            let (found, matched) = find_key(&all, secret)?;
+            let mut inner = self.guard();
+            let now = inner.transaction(false, |i| i.wrapping(matched.id))?;
+            if now.is_some_and(|w| w.key_id == matched.key_id && w.wrapped == matched.wrapped) {
+                inner.key = Some(found);
+                return Ok(());
+            }
+        }
         let mut inner = self.guard();
-        let found = inner.transaction(false, |i| i.find_key(secret))?;
+        let found = inner.transaction(false, |i| find_key(&i.wrappings()?, secret).map(|(key, _)| key))?;
         inner.key = Some(found);
         Ok(())
     }
 }
+
+/// How often unlocking derives (Argon2id) without the container's lock when
+/// the wrapping it opened changes meanwhile; the next time derives inside
+/// the transaction, so that the call ends with its result or a format error
+/// code, never with "busy".
+const LOCK_FREE_DERIVATIONS: usize = 2;
 
 impl Encryption<'_> {
     /// Adds a password that unlocks the container and returns the ID of its
@@ -843,12 +909,18 @@ impl Encryption<'_> {
     /// the container; every later one needs it unlocked (`LOCKED`). A
     /// password has 1 to 1,024 bytes (`INVALID_KEY`); `label`, at most 1 KiB
     /// (`INVALID_TEXT`), says what it is; empty means none.
+    ///
+    /// Argon2id runs once, without the container's lock: it depends only on
+    /// the password and a new salt. The data key it wraps is the one the
+    /// container has in the write transaction, so a change meanwhile does
+    /// not make it derive again.
     pub fn add_password(&self, password: &str, label: &str) -> Result<Id> {
         self.c.add_secret(Secret::password(password), label)
     }
 
     /// [`Encryption::add_password`] for a 256-bit key from the app, e.g. one
     /// kept in the system's keychain; any other length is `INVALID_KEY`.
+    /// It wraps the data key the container has in the write transaction.
     pub fn add_key(&self, key: &[u8], label: &str) -> Result<Id> {
         self.c.add_secret(Secret::raw(key), label)
     }
@@ -859,15 +931,8 @@ impl Encryption<'_> {
     /// existing copies.
     pub fn remove_key(&self, id: Id) -> Result<()> {
         self.c.change(|i, _| {
-            let count: i64 = i.conn.query_row("SELECT count(*) FROM encryption_keys", [], |r| r.get(0))?;
-            if !i.flag("SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?)", [id])? {
-                return Err(fail(Code::NotFound, format!("no key {id}")));
-            }
-            i.key()?;
-            if count == 1 {
-                return Err(fail(Code::LastKey, "the last password or key cannot be removed"));
-            }
-            i.conn.prepare_cached("DELETE FROM encryption_keys WHERE id = ?")?.execute([id])?;
+            i.check_remove_key(id)?;
+            i.conn.prepare_cached("DELETE FROM encryption_keys WHERE id = ?").db()?.execute([id.sql()]).db()?;
             Ok(())
         })
     }
@@ -890,6 +955,10 @@ impl Encryption<'_> {
     /// Unlocks the container with a password: `NOT_ENCRYPTED` if it has
     /// none, `WRONG_KEY` if the password unlocks nothing, `CORRUPT` if a
     /// password's stored parameters are damaged or out of bounds (rule R10).
+    ///
+    /// Argon2id runs without the container's lock. If the wrapping that
+    /// matched changes meanwhile, it runs again; it can hold the lock for
+    /// one derivation when keys change concurrently (the third time).
     pub fn unlock(&self, password: &str) -> Result<()> {
         self.c.unlock_secret(Secret::Password(password.as_bytes()))
     }
@@ -913,9 +982,14 @@ impl Encryption<'_> {
         self.c.guard().key = None;
     }
 
-    /// Whether this connection holds the data key.
+    /// Whether this connection holds the data key, and its ID is still the
+    /// container's: a key another connection replaced (`rekey_*`) is wiped
+    /// and forgotten here, and the container reads as locked. If the file
+    /// cannot be read, it answers from the key held.
     pub fn is_unlocked(&self) -> bool {
-        self.c.guard().key.is_some()
+        let mut inner = self.c.guard();
+        let _ = inner.transaction(false, |_| Ok(())); // forgets a stale key
+        inner.key.is_some()
     }
 }
 

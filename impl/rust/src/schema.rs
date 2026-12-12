@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use rusqlite::Connection;
 
 use crate::container::Inner;
-use crate::error::{Code, Error, Result, fail};
+use crate::error::{Code, Db, Error, Result, fail};
 use crate::rows::{RowExt, collect};
 
 /// The schema version this library writes and reads (`PRAGMA user_version`).
@@ -35,9 +35,9 @@ fn canonical_schema() -> Result<&'static HashMap<String, SchemaObject>> {
     CANONICAL
         .get_or_init(|| {
             let build = || -> Result<HashMap<String, SchemaObject>> {
-                let db = Connection::open_in_memory()?;
-                db.execute_batch(SCHEMA_SQL)?;
-                let mut stmt = db.prepare("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL")?;
+                let db = Connection::open_in_memory().db()?;
+                db.execute_batch(SCHEMA_SQL).db()?;
+                let mut stmt = db.prepare("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL").db()?;
                 let objects = collect(&mut stmt, [], |r| {
                     Ok((r.col(1)?, SchemaObject { typ: r.col(0)?, sql: normalize_sql(&r.col::<String>(2)?) }))
                 })?;
@@ -104,11 +104,11 @@ impl Inner {
     /// prefix), or an index on one.
     pub(crate) fn check_schema(&self) -> Result<()> {
         let canonical = canonical_schema()?;
-        let mut stmt = self.conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema")?;
-        let mut rows = stmt.query([])?;
+        let mut stmt = self.conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema").db()?;
+        let mut rows = stmt.query([]).db()?;
         let mut found: HashMap<String, SchemaObject> = HashMap::new();
         let unreadable = |_| fail(Code::NotAContainer, "the schema has text that is not UTF-8");
-        while let Some(r) = rows.next()? {
+        while let Some(r) = rows.next().db()? {
             let typ: String = r.col(0).map_err(unreadable)?;
             let name: String = r.col(1).map_err(unreadable)?;
             let table: String = r.col(2).map_err(unreadable)?;
@@ -160,7 +160,7 @@ impl Inner {
             .get(name)
             .filter(|_| OPTIMISATION_INDEXES.contains(&name))
             .ok_or_else(|| Error::Internal(format!("{name} is no optimisation index")))?;
-        self.conn.execute_batch(&sql.sql)?;
+        self.conn.execute_batch(&sql.sql).db()?;
         Ok(())
     }
 }

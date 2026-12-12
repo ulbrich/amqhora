@@ -93,3 +93,23 @@ fn sealed_names_while_locked() {
     e.fails(&["cat", "/hidden name"], "LOCKED");
     e.fails(&["cp", "host:-", "/other"], "LOCKED");
 }
+
+// The command line's own usage errors (a location where it does not belong)
+// come as JSON with --json, still with exit code 2.
+#[test]
+fn json_usage_errors() {
+    let e = Env::init();
+    for args in
+        [&["--json", "ls", "host:x"][..], &["--json", "cp", "server:a", "/b"], &["--json", "mv", "host:a", "/b"]]
+    {
+        let out = e.run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+        let v: serde_json::Value = serde_json::from_slice(&out.stderr)
+            .unwrap_or_else(|_| panic!("{args:?}: not JSON: {}", String::from_utf8_lossy(&out.stderr)));
+        assert_eq!(v["error"]["code"], "USAGE", "{args:?}");
+    }
+    let out = e.run(&["ls", "host:x"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("error: "));
+}

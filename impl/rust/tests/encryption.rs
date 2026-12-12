@@ -617,8 +617,9 @@ impl amqhora::RandomSource for LockProbe {
     }
 }
 
-// Argon2id runs before the write lock: the data key, its key ID, the salt and
-// the nonce of the wrapping are drawn without it; rekey then reseals inside.
+// Argon2id runs before the write lock: the data key, its key ID and the salt
+// are drawn without it; the nonce of the wrapping inside, where the data key
+// to wrap is read; rekey then reseals inside.
 #[test]
 fn argon2id_runs_outside_the_write_lock() {
     let t = temp_path("x.amqhora");
@@ -626,15 +627,15 @@ fn argon2id_runs_outside_the_write_lock() {
     let c = Container::create(&t.path, CreateOptions::from(cheap_open().random(probe.clone()))).unwrap();
     let drawn = || std::mem::take(&mut *probe.free.lock().unwrap());
     c.encryption().add_password("first", "").unwrap();
-    assert_eq!(drawn(), [true; 4], "data key, key ID, salt, nonce");
+    assert_eq!(drawn(), [true, true, true, false], "data key, key ID, salt, nonce");
     c.encryption().add_password("second", "").unwrap();
-    assert_eq!(drawn(), [true; 2], "salt, nonce");
+    assert_eq!(drawn(), [true, false], "salt, nonce");
     let f = c.create_file_with(Id::ROOT, "s", sealed_name()).unwrap();
     drawn();
     c.encryption().rekey_with_password("third", "").unwrap();
     let d = drawn();
-    assert_eq!(d[..4], [true; 4], "data key, key ID, salt, nonce");
-    assert!(d.len() > 4 && d[4..].iter().all(|free| !free), "resealing the name: {d:?}");
+    assert_eq!(d[..3], [true; 3], "data key, key ID, salt");
+    assert!(d.len() > 4 && d[3..].iter().all(|free| !free), "the nonce, resealing the name: {d:?}");
     // a failing check draws nothing, before the lock or in it
     assert_eq!(code(c.encryption().add_password("", "")), Code::InvalidKey);
     assert_eq!(code(c.encryption().rekey_with_password("x", &"l".repeat(1025))), Code::InvalidText);
@@ -644,4 +645,48 @@ fn argon2id_runs_outside_the_write_lock() {
     assert!(drawn().is_empty());
     c.encryption().unlock("third").unwrap();
     assert_eq!(c.path_of(f).unwrap(), "s");
+}
+
+#[test]
+fn a_key_another_connection_replaced_is_locked() {
+    let t = temp_path("x.amqhora");
+    let a = Container::create(&t.path, CreateOptions::from(cheap_open())).unwrap();
+    a.encryption().add_password("old", "").unwrap();
+    let f = a.create_file(Id::ROOT, "f").unwrap();
+    let hidden = a.create_folder_with(Id::ROOT, "hidden", sealed_name()).unwrap();
+    let b = open_cheap(&t.path);
+    b.encryption().unlock("old").unwrap();
+    b.encryption().rekey_with_password("new", "").unwrap();
+    assert!(!a.encryption().is_unlocked(), "is_unlocked does not see the stale key");
+    let n = a.node(hidden).unwrap();
+    assert!(n.name.is_none() && n.name_sealed, "{n:?}");
+    assert!(!a.encryption().is_unlocked(), "the stale key is still held");
+    a.encryption().unlock("new").unwrap();
+    b.encryption().rekey_with_password("newer", "").unwrap();
+    let before = db_snapshot(&t.path);
+    assert_eq!(code(a.write(f, b"secret", "text/plain", sealed())), Code::Locked);
+    assert_eq!(db_snapshot(&t.path), before, "a failed write changed the file");
+    assert!(!a.encryption().is_unlocked(), "the stale key is still held");
+    assert_eq!(code(a.create_folder_with(Id::ROOT, "s", sealed_name())), Code::Locked);
+    a.encryption().unlock("newer").unwrap();
+    a.write(f, b"secret", "text/plain", sealed()).unwrap();
+    drop(a);
+    let c = open_cheap(&t.path);
+    c.encryption().unlock("newer").unwrap();
+    assert_eq!(c.read(f).unwrap().unwrap(), b"secret");
+}
+
+#[test]
+fn adding_a_password_after_another_connection_rekeyed_is_locked() {
+    let t = temp_path("x.amqhora");
+    let a = Container::create(&t.path, CreateOptions::from(cheap_open())).unwrap();
+    a.encryption().add_password("old", "").unwrap();
+    let b = open_cheap(&t.path);
+    b.encryption().unlock("old").unwrap();
+    b.encryption().rekey_with_password("new", "").unwrap();
+    let before = db_snapshot(&t.path);
+    assert_eq!(code(a.encryption().add_password("other", "")), Code::Locked);
+    assert_eq!(db_snapshot(&t.path), before);
+    assert!(!a.encryption().is_unlocked());
+    assert_eq!(code(b.encryption().unlock("other")), Code::WrongKey);
 }

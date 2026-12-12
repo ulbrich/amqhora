@@ -22,11 +22,7 @@ fn streaming_container() -> (Container, TempPath) {
 fn read_all(c: &Container, file: Id, options: ReadOptions) -> amqhora::Result<Vec<u8>> {
     let mut r = c.open_reader(file, options)?;
     let mut out = Vec::new();
-    r.read_to_end(&mut out).map_err(|e| match Error::from_io(&e) {
-        Some(Error::Format { code, message }) => Error::Format { code: *code, message: message.clone() },
-        Some(Error::ContentChanged) => Error::ContentChanged,
-        _ => Error::Io(e),
-    })?;
+    r.read_to_end(&mut out).map_err(Error::from)?;
     Ok(out)
 }
 
@@ -391,6 +387,7 @@ fn create_file_from_creates_a_file_with_streamed_content() {
     assert_eq!(c.node_at("a b ü").unwrap().id, f);
     assert_eq!(c.read(f).unwrap().unwrap(), TEXT);
     let v = c.versions(f).unwrap();
+    assert_eq!(c.node(f).unwrap().head, Some(v[0].id));
     assert_eq!((v.len(), v[0].label.as_str(), v[0].comment.as_deref()), (1, "1", Some("c")));
     // a failed read leaves no file behind
     let err = c.create_file_from(Id::ROOT, "b", Broken, "text/plain", NodeOptions::new(), VersionOptions::new());

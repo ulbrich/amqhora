@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	gohash "hash"
 	"slices"
 	"unicode/utf8"
 )
@@ -23,130 +24,179 @@ import (
 func (g Encryption) Seal(ctx context.Context, id ID) error {
 	c := g.c
 	return c.change(ctx, func(int64) error {
-		if _, err := c.existing(ctx, id); err != nil {
-			return err
-		}
-		if err := c.requireKey(ctx); err != nil {
-			return err
-		}
-		// the order of the random draws (conformance/README.md): nodes,
-		// versions and content by ID or hash, previews by node and size
-		sub, err := c.subtreeIDs(ctx, id)
+		p, err := c.checkSeal(ctx, id)
 		if err != nil {
 			return err
 		}
-		slices.SortFunc(sub, cmpID)
-		type plainVersion struct {
-			id, node ID
-			hash     []byte
-		}
-		var plain []plainVersion
-		for _, n := range sub {
-			err := c.eachRow(ctx, "SELECT v.id, v.blob_hash FROM versions v JOIN blobs b ON b.hash = v.blob_hash "+
-				"WHERE v.node_id = ? AND b.encryption IS NULL", []any{n[:]}, func(rows *sql.Rows) error {
-				var vid, hash []byte
-				if err := rows.Scan(&vid, &hash); err != nil {
-					return err
-				}
-				v, err := idFromBytes(vid)
-				plain = append(plain, plainVersion{id: v, node: n, hash: hash})
-				return err
-			})
-			if err != nil {
-				return err
-			}
-		}
-		slices.SortFunc(plain, func(x, y plainVersion) int { return cmpID(x.id, y.id) })
-		for _, v := range plain {
-			if signed, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM signatures WHERE version_id = ?)", v.id[:]); err != nil || signed {
-				return or(err, fail(CodeSigned, "version %s is signed", v.id))
-			}
-		}
-		// everything is checked before anything is written: the content,
-		// then the comments and authors
-		checked := map[string]*checkedBlob{}
-		var oldHashes [][]byte
-		for _, v := range plain {
-			if _, ok := checked[string(v.hash)]; !ok {
-				b, err := c.checkBlob(ctx, v.hash, nil)
-				if err != nil {
-					return err
-				}
-				checked[string(v.hash)] = b
-				oldHashes = append(oldHashes, v.hash)
-			}
-		}
-		slices.SortFunc(oldHashes, bytes.Compare)
-		type sealedTexts struct{ comment, createdBy any }
-		texts := make([]sealedTexts, len(plain))
-		for i, v := range plain {
-			var comment, createdBy any
-			if err := c.conn.QueryRowContext(ctx, "SELECT comment, created_by FROM versions WHERE id = ?", v.id[:]).
-				Scan(&comment, &createdBy); err != nil {
-				return err
-			}
-			if texts[i].comment, err = c.sealColumn("comment", v.id, comment); err != nil {
-				return err
-			}
-			if texts[i].createdBy, err = c.sealColumn("created_by", v.id, createdBy); err != nil {
-				return err
-			}
-		}
-		changed := map[ID]bool{}
-		for _, id := range sub {
-			n, err := c.existing(ctx, id)
-			if err != nil {
-				return err
-			}
-			if n.IsRoot() || n.NameSealed {
-				continue
-			}
-			value, nameMac, err := c.storedName(id, n.Name, true)
-			if err != nil {
-				return err
-			}
-			if _, err := c.conn.ExecContext(ctx, "UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?", value, nameMac, id[:]); err != nil {
-				return err
-			}
-			changed[id] = true
-		}
-		for _, old := range oldHashes {
-			if err := c.storeResealed(ctx, checked[string(old)]); err != nil {
-				return err
-			}
-		}
-		for i, v := range plain {
-			if _, err := c.conn.ExecContext(ctx, "UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?",
-				checked[string(v.hash)].newHash, texts[i].comment, texts[i].createdBy, v.id[:]); err != nil {
-				return err
-			}
-			changed[v.node] = true
-		}
-		for _, old := range oldHashes {
-			if _, err := c.conn.ExecContext(ctx,
-				"DELETE FROM blobs WHERE hash = ?1 AND NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = ?1)", old); err != nil {
-				return err
-			}
-		}
-		for _, id := range sub {
-			unsealed, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM previews WHERE node_id = ? AND encryption IS NULL)", id[:])
-			if err != nil {
-				return err
-			}
-			if unsealed {
-				if err := c.sealPreviews(ctx, id); err != nil {
-					return err
-				}
-				changed[id] = true
-			}
-		}
-		for id := range changed {
-			if _, err := c.conn.ExecContext(ctx, "UPDATE nodes SET "+countChange+" WHERE id = ?", id[:]); err != nil {
-				return err
-			}
-		}
-		return nil
+		return c.applySeal(ctx, p)
 	})
+}
+
+// sealPlan is a checked Seal: what is plain below the node, read and
+// checked.
+type sealPlan struct {
+	nodes    []Node // the node and everything below it, by ID
+	versions []plainVersion
+	blobs    map[string]*checkedBlob // the plain content, by hash
+	hashes   [][]byte                // their hashes, in order
+	previews map[ID][]Preview        // the previews of nodes with plain ones
+}
+
+// plainVersion is a version with plain content, with its comment and author
+// (nil: none, or sealed already).
+type plainVersion struct {
+	id, node           ID
+	hash               []byte
+	comment, createdBy any
+}
+
+// checkSeal runs the checks of Seal and reads what it seals. Order:
+// SPECIFICATION 3.3, seal.
+func (c *Container) checkSeal(ctx context.Context, id ID) (sealPlan, error) {
+	var p sealPlan
+	if _, err := c.existing(ctx, id); err != nil { // NOT_FOUND
+		return p, err
+	}
+	if err := c.requireKey(ctx); err != nil { // NOT_ENCRYPTED, LOCKED
+		return p, err
+	}
+	// the order of the random draws (conformance/README.md): nodes,
+	// versions and content by ID or hash, previews by node and size
+	sub, err := c.subtreeIDs(ctx, id)
+	if err != nil {
+		return p, err
+	}
+	slices.SortFunc(sub, cmpID)
+	for _, n := range sub {
+		err := c.eachRow(ctx, "SELECT v.id, v.blob_hash FROM versions v JOIN blobs b ON b.hash = v.blob_hash "+
+			"WHERE v.node_id = ? AND b.encryption IS NULL", []any{n[:]}, func(rows *sql.Rows) error {
+			var vid, hash []byte
+			if err := rows.Scan(&vid, &hash); err != nil {
+				return err
+			}
+			v, err := idFromBytes(vid)
+			p.versions = append(p.versions, plainVersion{id: v, node: n, hash: hash})
+			return err
+		})
+		if err != nil {
+			return p, err
+		}
+	}
+	slices.SortFunc(p.versions, func(x, y plainVersion) int { return cmpID(x.id, y.id) })
+	for _, v := range p.versions {
+		if err := refuse(CodeSigned, "version %s is signed", v.id)(c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM signatures WHERE version_id = ?)", v.id[:])); err != nil {
+			return p, err
+		}
+	}
+	// the content, then the comments and authors
+	p.blobs = map[string]*checkedBlob{}
+	for _, v := range p.versions {
+		if _, ok := p.blobs[string(v.hash)]; !ok {
+			b, err := c.checkBlob(ctx, v.hash, nil, c.key) // CORRUPT, UNSUPPORTED_VERSION
+			if err != nil {
+				return p, err
+			}
+			p.blobs[string(v.hash)] = b
+			p.hashes = append(p.hashes, v.hash)
+		}
+	}
+	slices.SortFunc(p.hashes, bytes.Compare)
+	for i := range p.versions {
+		v := &p.versions[i]
+		var comment, createdBy any
+		if err := c.conn.QueryRowContext(ctx, "SELECT comment, created_by FROM versions WHERE id = ?", v.id[:]).
+			Scan(&comment, &createdBy); err != nil {
+			return p, err
+		}
+		if v.comment, err = c.checkColumn("comment", v.id, comment); err != nil { // CORRUPT
+			return p, err
+		}
+		if v.createdBy, err = c.checkColumn("created_by", v.id, createdBy); err != nil { // CORRUPT
+			return p, err
+		}
+	}
+	p.previews = map[ID][]Preview{}
+	for _, id := range sub {
+		n, err := c.existing(ctx, id)
+		if err != nil {
+			return p, err
+		}
+		p.nodes = append(p.nodes, n)
+		previews, err := c.previewRows(ctx, id)
+		if err != nil {
+			return p, err
+		}
+		for _, pv := range previews {
+			if !pv.Sealed {
+				p.previews[id] = previews
+				break
+			}
+		}
+	}
+	return p, nil
+}
+
+// applySeal seals what a checked Seal read: the comments and authors, the
+// names, the content, then the previews. Every node with something sealed
+// counts a change.
+func (c *Container) applySeal(ctx context.Context, p sealPlan) error {
+	type sealedTexts struct{ comment, createdBy any }
+	texts := make([]sealedTexts, len(p.versions))
+	for i, v := range p.versions {
+		var err error
+		if texts[i].comment, err = c.sealColumn("comment", v.id, v.comment); err != nil {
+			return err
+		}
+		if texts[i].createdBy, err = c.sealColumn("created_by", v.id, v.createdBy); err != nil {
+			return err
+		}
+	}
+	changed := map[ID]bool{}
+	for _, n := range p.nodes {
+		if n.IsRoot() || n.NameSealed {
+			continue
+		}
+		value, nameMac, err := c.storedName(n.ID, n.Name, true)
+		if err != nil {
+			return err
+		}
+		if _, err := c.conn.ExecContext(ctx, "UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?", value, nameMac, n.ID[:]); err != nil {
+			return err
+		}
+		changed[n.ID] = true
+	}
+	for _, old := range p.hashes {
+		if err := c.storeResealed(ctx, p.blobs[string(old)]); err != nil {
+			return err
+		}
+	}
+	for i, v := range p.versions {
+		if _, err := c.conn.ExecContext(ctx, "UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?",
+			p.blobs[string(v.hash)].newHash, texts[i].comment, texts[i].createdBy, v.id[:]); err != nil {
+			return err
+		}
+		changed[v.node] = true
+	}
+	for _, old := range p.hashes {
+		if _, err := c.conn.ExecContext(ctx,
+			"DELETE FROM blobs WHERE hash = ?1 AND NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = ?1)", old); err != nil {
+			return err
+		}
+	}
+	for _, n := range p.nodes {
+		if previews, ok := p.previews[n.ID]; ok {
+			if err := c.sealPreviews(ctx, n.ID, previews); err != nil {
+				return err
+			}
+			changed[n.ID] = true
+		}
+	}
+	for id := range changed {
+		if _, err := c.conn.ExecContext(ctx, "UPDATE nodes SET "+countChange+" WHERE id = ?", id[:]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RekeyWithPassword replaces the data key with a new one, wrapped only with
@@ -155,7 +205,11 @@ func (g Encryption) Seal(ctx context.Context, id ID) error {
 // key cannot read what is sealed from now on. It returns the ID of the new
 // wrapping. The checks are those of AddPassword; then it needs the container
 // unlocked (ErrNotEncrypted, ErrLocked), and a signed sealed version cannot be
-// sealed again (ErrSigned).
+// sealed again (ErrSigned). The password's key is derived as AddPassword
+// derives it, once and without the lock: all checks run in a read
+// transaction first (damaged sealed values come out before the derivation),
+// then the new data key and the salt are drawn; the write transaction checks
+// again.
 func (g Encryption) RekeyWithPassword(ctx context.Context, password, label string) (ID, error) {
 	c := g.c
 	if password == "" || len(password) > MaxPasswordBytes {
@@ -178,84 +232,187 @@ const signedSealedQuery = "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b 
 	"JOIN signatures g ON g.version_id = v.id WHERE b.encryption IS NOT NULL)"
 
 func (c *Container) rekey(ctx context.Context, password, raw []byte, label string) (ID, error) {
-	// c.mu is held across the transaction and the key swap: no other call
-	// sees the new key before the commit, or the old one after it
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	old := c.key
-	var fresh *dataKey
-	var pre *derivedKey
-	defer func() { pre.wipe() }()
-	id, err := c.insertNewPrepared(ctx, func(wid ID) { pre = c.planRekey(ctx, wid, password, label) }, func(wid ID, now int64) error {
-		if err := checkSecret(password, raw, label); err != nil {
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return ID{}, err
+	}
+	// the lock is held across the transaction and the key swap, but not
+	// while a password's key is derived: no other call sees the new key
+	// before the commit, or the old one after it
+	defer func() { unlock() }()
+	wid, now := c.ids.NextID(), c.now()
+	var old, fresh *dataKey
+	var pw *passwordKey
+	installed := false
+	defer func() {
+		pw.wipe()
+		// an error, also of the commit after the writes, or a panic
+		if !installed && fresh != nil {
+			fresh.wipe()
+		}
+	}()
+	if password != nil {
+		// the first pass: all checks, then the draws up to the salt
+		if err := c.transaction(ctx, false, func() error {
+			p, err := c.checkRekey(ctx, wid, password, raw, label, now)
+			p.wipe()
+			if err == nil {
+				fresh, err = c.newDataKey()
+			}
 			return err
+		}); err != nil {
+			return ID{}, err
 		}
-		if err := c.requireKey(ctx); err != nil {
-			return err
+		if pw, unlock, err = c.derivePassword(ctx, unlock, password); err != nil {
+			return ID{}, err
 		}
-		signed, err := c.flag(ctx, signedSealedQuery)
-		if err != nil || signed {
-			return or(err, fail(CodeSigned, "a sealed version is signed"))
-		}
-		if fresh, err = c.newDataKey(); err != nil {
-			return err
-		}
-		// the random draws: the data key, its key ID, the salt and nonce of
-		// the wrapping, then the nonces of what is sealed again (as in the
-		// other implementations)
-		w, err := c.wrap(wid, fresh, password, raw, pre)
+	}
+	err = c.transaction(ctx, true, func() error {
+		old = c.key // after the transaction dropped a stale one
+		p, err := c.checkRekey(ctx, wid, password, raw, label, now)
+		defer p.wipe()
 		if err != nil {
 			return err
 		}
-		// in the body, c.key seals with the new key and old opens; the new
-		// key becomes the container's only after the commit
-		c.key = fresh
-		defer func() { c.key = old }()
-		if err := c.resealAll(ctx, old); err != nil {
-			return err
+		if fresh == nil { // the first draw of the writes
+			if fresh, err = c.newDataKey(); err != nil {
+				return err
+			}
 		}
-		if _, err := c.conn.ExecContext(ctx, "DELETE FROM encryption_keys"); err != nil {
-			return err
-		}
-		return c.storeWrapping(ctx, w, label, now)
+		return c.applyRekey(ctx, p, fresh, pw)
 	})
 	if err != nil {
-		// also if the commit failed after the body succeeded
-		if fresh != nil {
-			fresh.wipe()
-		}
 		return ID{}, err
 	}
-	c.key = fresh
+	c.key, installed = fresh, true
 	old.wipe()
-	return id, nil
+	return wid, nil
 }
 
-// resealAll opens everything sealed with the key from and seals it again
-// with c.key, in the steps of a rekey; the caller runs the transaction. Each
-// step reads its rows before it writes: no query is open while writing.
-// Every sealed blob is checked first, as in the other implementations, so
-// that a file with several faults fails with the same error everywhere.
-func (c *Container) resealAll(ctx context.Context, from *dataKey) error {
-	blobs, err := c.checkSealedBlobs(ctx, from)
+// rekeyPlan is a checked rekey: everything sealed, opened with the old key.
+type rekeyPlan struct {
+	wid           ID
+	password, raw []byte
+	label         string
+	now           int64
+	old           *dataKey
+	blobs         []*checkedBlob
+	names         []openedValue
+	texts         []openedValue
+	previews      []openedValue
+}
+
+// wipe clears the opened plaintexts once they are sealed again.
+func (p rekeyPlan) wipe() {
+	for _, vs := range [][]openedValue{p.names, p.texts, p.previews} {
+		for _, v := range vs {
+			clear(v.plain)
+		}
+	}
+}
+
+// openedValue is a sealed value opened: the row it belongs to, where it is
+// sealed for (sealContext) and what it holds.
+type openedValue struct {
+	row    []byte // nodes.id, versions.id or previews.node_id
+	column string // versions: comment or created_by
+	maxPx  int    // previews
+	place  []byte
+	plain  []byte
+}
+
+// checkRekeyStart runs the checks of a rekey that read no content: the new
+// ID's, the secret's and the key's, and that no sealed version is signed.
+func (c *Container) checkRekeyStart(ctx context.Context, wid ID, password, raw []byte, label string) error {
+	if err := c.checkNewID(ctx, wid); err != nil { // ID_TAKEN, HARD_DELETED
+		return err
+	}
+	if err := checkSecret(password, raw, label); err != nil { // INVALID_KEY, INVALID_TEXT
+		return err
+	}
+	if err := c.requireKey(ctx); err != nil { // NOT_ENCRYPTED, LOCKED
+		return err
+	}
+	return refuse(CodeSigned, "a sealed version is signed")(c.flag(ctx, signedSealedQuery))
+}
+
+// checkRekey runs the checks of RekeyWithPassword and RekeyWithKey and
+// opens everything sealed with the old key. Every sealed blob is checked
+// first, as in the other implementations, so that a file with several
+// faults fails with the same error everywhere. Order: SPECIFICATION 3.3,
+// rekey.
+func (c *Container) checkRekey(ctx context.Context, wid ID, password, raw []byte, label string, now int64) (rekeyPlan, error) {
+	p := rekeyPlan{wid: wid, password: password, raw: raw, label: label, now: now, old: c.key}
+	if err := c.checkRekeyStart(ctx, wid, password, raw, label); err != nil {
+		return p, err
+	}
+	var err error
+	if p.blobs, err = c.checkSealedBlobs(ctx, p.old); err != nil { // CORRUPT, UNSUPPORTED_VERSION
+		return p, err
+	}
+	if p.names, err = c.openNames(ctx, p.old); err != nil { // CORRUPT
+		return p, err
+	}
+	if p.texts, err = c.openTexts(ctx, p.old); err != nil { // CORRUPT
+		return p, err
+	}
+	if p.previews, err = c.openPreviews(ctx, p.old); err != nil { // CORRUPT
+		return p, err
+	}
+	return p, nil
+}
+
+// applyRekey makes a checked rekey with fresh, the new data key the caller
+// has just drawn (so that it can wipe it whatever happens). The random
+// draws: the data key, its key ID and for a password the salt (the
+// caller's), the nonce of the wrapping, then the nonces of what is sealed again (as in the other
+// implementations). c.key is the new key while it runs and the old one after
+// it; the caller sets the new one after the commit.
+func (c *Container) applyRekey(ctx context.Context, p rekeyPlan, fresh *dataKey, pw *passwordKey) error {
+	w, err := c.wrap(p.wid, fresh, p.raw, pw)
 	if err != nil {
 		return err
 	}
-	if err := c.resealNames(ctx, from); err != nil {
+	c.key = fresh
+	defer func() { c.key = p.old }()
+	for _, n := range p.names {
+		if err := c.resealValue(ctx, "UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?", n, c.nameMac(string(n.plain)), n.row); err != nil {
+			return err
+		}
+	}
+	for _, t := range p.texts {
+		if err := c.resealValue(ctx, "UPDATE versions SET "+t.column+" = ? WHERE id = ?", t, t.row); err != nil {
+			return err
+		}
+	}
+	if err := c.resealBlobs(ctx, p.blobs); err != nil {
 		return err
 	}
-	if err := c.resealTexts(ctx, from); err != nil {
+	for _, pv := range p.previews {
+		if err := c.resealValue(ctx, "UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?", pv, pv.row, pv.maxPx); err != nil {
+			return err
+		}
+	}
+	if _, err := c.conn.ExecContext(ctx, "DELETE FROM encryption_keys"); err != nil {
 		return err
 	}
-	if err := c.resealBlobs(ctx, blobs); err != nil {
-		return err
-	}
-	return c.resealPreviews(ctx, from)
+	return c.storeWrapping(ctx, w, p.label, p.now)
 }
 
-// reseal opens a sealed value with the key from and seals it with c.key;
-// sealed text must open as valid UTF-8.
-func (c *Container) reseal(from *dataKey, place, value []byte, text bool) ([]byte, error) {
+// resealValue seals an opened value with c.key and stores it with query,
+// whose first argument is the sealed value, then args.
+func (c *Container) resealValue(ctx context.Context, query string, v openedValue, args ...any) error {
+	sealed, err := c.seal(c.random, v.place, v.plain)
+	if err != nil {
+		return err
+	}
+	_, err = c.conn.ExecContext(ctx, query, append([]any{sealed}, args...)...)
+	return err
+}
+
+// openSealed opens a value sealed with the key from: ErrCorrupt if it does
+// not open or, for text, is not valid UTF-8.
+func openSealed(from *dataKey, place, value []byte, text bool) ([]byte, error) {
 	plain, err := openWith(from.seal, from.id, place, value)
 	if errors.Is(err, errSealed) {
 		return nil, fail(CodeCorrupt, "a sealed value does not open")
@@ -266,41 +423,35 @@ func (c *Container) reseal(from *dataKey, place, value []byte, text bool) ([]byt
 	if text && !utf8.Valid(plain) {
 		return nil, fail(CodeCorrupt, "sealed text is not valid UTF-8")
 	}
-	return c.seal(place, plain)
+	return plain, nil
 }
 
-// resealNames seals the sealed names again, with their new MACs.
-func (c *Container) resealNames(ctx context.Context, from *dataKey) error {
-	type sealedName struct{ id, value []byte }
-	var names []sealedName
+// openNames opens the sealed names with the key from, by node ID.
+func (c *Container) openNames(ctx context.Context, from *dataKey) ([]openedValue, error) {
+	var names []openedValue
 	if err := c.eachRow(ctx, "SELECT id, name FROM nodes WHERE typeof(name) = 'blob' ORDER BY id", nil, func(rows *sql.Rows) error {
-		var n sealedName
-		err := rows.Scan(&n.id, &n.value)
+		var n openedValue
+		err := rows.Scan(&n.row, &n.plain)
 		names = append(names, n)
 		return err
 	}); err != nil {
-		return err
+		return nil, err
 	}
-	for _, n := range names {
-		place := sealContext("nodes.name", n.id)
-		name, err := openWith(from.seal, from.id, place, n.value)
+	for i := range names {
+		n := &names[i]
+		n.place = sealContext("nodes.name", n.row)
+		name, err := openWith(from.seal, from.id, n.place, n.plain)
 		if err != nil || !ValidName(string(name)) {
-			return fail(CodeCorrupt, "a sealed name does not open or is not a valid name")
+			return nil, fail(CodeCorrupt, "a sealed name does not open or is not a valid name")
 		}
-		value, err := c.seal(place, name)
-		if err != nil {
-			return err
-		}
-		if _, err := c.conn.ExecContext(ctx, "UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?",
-			value, c.nameMac(string(name)), n.id); err != nil {
-			return err
-		}
+		n.plain = name
 	}
-	return nil
+	return names, nil
 }
 
-// resealTexts seals the sealed comments and authors of versions again.
-func (c *Container) resealTexts(ctx context.Context, from *dataKey) error {
+// openTexts opens the sealed comments and authors of versions with the key
+// from, by version ID, the comment first.
+func (c *Container) openTexts(ctx context.Context, from *dataKey) ([]openedValue, error) {
 	type sealedText struct {
 		id                 []byte
 		comment, createdBy any
@@ -313,8 +464,9 @@ func (c *Container) resealTexts(ctx context.Context, from *dataKey) error {
 			texts = append(texts, t)
 			return err
 		}); err != nil {
-		return err
+		return nil, err
 	}
+	var opened []openedValue
 	for _, t := range texts {
 		for _, column := range []struct {
 			name  string
@@ -324,16 +476,39 @@ func (c *Container) resealTexts(ctx context.Context, from *dataKey) error {
 			if !ok {
 				continue
 			}
-			sealed, err := c.reseal(from, sealContext("versions."+column.name, t.id), value, true)
+			place := sealContext("versions."+column.name, t.id)
+			plain, err := openSealed(from, place, value, true)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			if _, err := c.conn.ExecContext(ctx, "UPDATE versions SET "+column.name+" = ? WHERE id = ?", sealed, t.id); err != nil {
-				return err
-			}
+			opened = append(opened, openedValue{row: t.id, column: column.name, place: place, plain: plain})
 		}
 	}
-	return nil
+	return opened, nil
+}
+
+// openPreviews opens the sealed previews with the key from, by node and size.
+func (c *Container) openPreviews(ctx context.Context, from *dataKey) ([]openedValue, error) {
+	var previews []openedValue
+	if err := c.eachRow(ctx, "SELECT node_id, max_px, data FROM previews WHERE encryption IS NOT NULL ORDER BY node_id, max_px", nil,
+		func(rows *sql.Rows) error {
+			var p openedValue
+			err := rows.Scan(&p.row, &p.maxPx, &p.plain)
+			previews = append(previews, p)
+			return err
+		}); err != nil {
+		return nil, err
+	}
+	for i := range previews {
+		p := &previews[i]
+		p.place = sealContext("previews.data", p.row, be32(p.maxPx))
+		plain, err := openSealed(from, p.place, p.plain, false)
+		if err != nil {
+			return nil, err
+		}
+		p.plain = plain
+	}
+	return previews, nil
 }
 
 // checkSealedBlobs checks every sealed blob, sealed with the key from, as
@@ -350,7 +525,7 @@ func (c *Container) checkSealedBlobs(ctx context.Context, from *dataKey) ([]*che
 	}
 	blobs := make([]*checkedBlob, len(hashes))
 	for i, hash := range hashes {
-		b, err := c.checkBlob(ctx, hash, from)
+		b, err := c.checkBlob(ctx, hash, from, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -359,10 +534,13 @@ func (c *Container) checkSealedBlobs(ctx context.Context, from *dataKey) ([]*che
 	return blobs, nil
 }
 
-// resealBlobs stores checked sealed content again under its new hash and
-// moves the versions to it.
+// resealBlobs stores checked sealed content again under its hash with
+// c.key, the new key, and moves the versions to it.
 func (c *Container) resealBlobs(ctx context.Context, blobs []*checkedBlob) error {
 	for _, b := range blobs {
+		if err := c.rehash(ctx, b); err != nil {
+			return err
+		}
 		if bytes.Equal(b.newHash, b.hash) {
 			continue // the same key again
 		}
@@ -379,36 +557,6 @@ func (c *Container) resealBlobs(ctx context.Context, blobs []*checkedBlob) error
 	return nil
 }
 
-// resealPreviews seals the sealed previews again.
-func (c *Container) resealPreviews(ctx context.Context, from *dataKey) error {
-	type sealedPreview struct {
-		node  []byte
-		maxPx int
-		data  []byte
-	}
-	var previews []sealedPreview
-	if err := c.eachRow(ctx, "SELECT node_id, max_px, data FROM previews WHERE encryption IS NOT NULL ORDER BY node_id, max_px", nil,
-		func(rows *sql.Rows) error {
-			var p sealedPreview
-			err := rows.Scan(&p.node, &p.maxPx, &p.data)
-			previews = append(previews, p)
-			return err
-		}); err != nil {
-		return err
-	}
-	for _, p := range previews {
-		sealed, err := c.reseal(from, sealContext("previews.data", p.node, be32(p.maxPx)), p.data, false)
-		if err != nil {
-			return err
-		}
-		if _, err := c.conn.ExecContext(ctx, "UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?",
-			sealed, p.node, p.maxPx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // checkedBlob is a blob checked by checkBlob, ready for storeResealed.
 type checkedBlob struct {
 	hash, newHash []byte
@@ -419,14 +567,14 @@ type checkedBlob struct {
 
 type chunkInfo struct{ seq, size int64 }
 
-// checkBlob checks the content of the blob hash and returns the hash it gets
-// sealed with the current key: the MAC of the plain content. from is the key
-// the blob is sealed with now, nil if it is plain. It reads one chunk at a
-// time and writes nothing: chunks 0, 1, 2, … without gaps, each as long as
+// checkBlob checks the content of the blob hash and, if to is set, returns
+// the hash it gets sealed with to: the MAC of the plain content. from is the
+// key the blob is sealed with now, nil if it is plain. It reads one chunk at
+// a time and writes nothing: chunks 0, 1, 2, … without gaps, each as long as
 // its size, together as long as the blob, and the old hash recomputed equal
 // to hash; otherwise ErrCorrupt. Compressed content is
 // ErrUnsupportedVersion.
-func (c *Container) checkBlob(ctx context.Context, hash []byte, from *dataKey) (*checkedBlob, error) {
+func (c *Container) checkBlob(ctx context.Context, hash []byte, from, to *dataKey) (*checkedBlob, error) {
 	b := &checkedBlob{hash: hash, from: from}
 	var compressed bool
 	if err := c.conn.QueryRowContext(ctx, "SELECT size, compression IS NOT NULL FROM blobs WHERE hash = ?", hash).
@@ -449,7 +597,10 @@ func (c *Container) checkBlob(ctx context.Context, hash []byte, from *dataKey) (
 	if from != nil {
 		old = hmac.New(sha256.New, from.content)
 	}
-	hashing := hmac.New(sha256.New, c.key.content)
+	var hashing gohash.Hash = discard{}
+	if to != nil {
+		hashing = hmac.New(sha256.New, to.content)
+	}
 	total := int64(0)
 	for i, k := range b.chunks {
 		if k.seq != int64(i) {
@@ -466,8 +617,30 @@ func (c *Container) checkBlob(ctx context.Context, hash []byte, from *dataKey) (
 	if total != b.size || !hmac.Equal(old.Sum(nil), hash) {
 		return nil, b.damaged()
 	}
-	b.newHash = hashing.Sum(nil)
+	if to != nil {
+		b.newHash = hashing.Sum(nil)
+	}
 	return b, nil
+}
+
+// discard is a hash that is never read.
+type discard struct{ gohash.Hash }
+
+func (discard) Write(p []byte) (int, error) { return len(p), nil }
+
+// rehash sets the new hash of a blob checkBlob checked without a new key:
+// the MAC of its content with c.key.
+func (c *Container) rehash(ctx context.Context, b *checkedBlob) error {
+	hashing := hmac.New(sha256.New, c.key.content)
+	for _, k := range b.chunks {
+		data, err := c.checkedChunk(ctx, b, k)
+		if err != nil {
+			return err
+		}
+		hashing.Write(data)
+	}
+	b.newHash = hashing.Sum(nil)
+	return nil
 }
 
 func (b *checkedBlob) damaged() error {
@@ -508,19 +681,22 @@ func (c *Container) storeResealed(ctx context.Context, b *checkedBlob) error {
 	}, true)
 }
 
-// sealColumn seals a version's comment or author if it is plain text. A
-// value sealed already is kept if it opens as text; else it is damage
-// (ErrCorrupt), as when the version is read.
-func (c *Container) sealColumn(column string, version ID, value any) (any, error) {
-	place := sealContext("versions."+column, version[:])
+// checkColumn checks a version's comment or author for Seal and returns it:
+// plain text must be valid UTF-8, a value sealed already must open as text;
+// else it is damage (ErrCorrupt), as when the version is read.
+func (c *Container) checkColumn(column string, version ID, value any) (any, error) {
 	if text, ok := value.(string); ok {
-		if err := storedText(text); err != nil {
-			return nil, err
-		}
-		return c.seal(place, []byte(text))
+		return value, storedText(text)
 	}
-	if _, _, err := c.openText(place, value); err != nil {
-		return nil, err
+	_, _, err := c.openText(sealContext("versions."+column, version[:]), value)
+	return value, err
+}
+
+// sealColumn seals a version's comment or author, checked by checkColumn,
+// if it is plain text, and keeps it as it is otherwise.
+func (c *Container) sealColumn(column string, version ID, value any) (any, error) {
+	if text, ok := value.(string); ok {
+		return c.seal(c.random, sealContext("versions."+column, version[:]), []byte(text))
 	}
 	return value, nil
 }

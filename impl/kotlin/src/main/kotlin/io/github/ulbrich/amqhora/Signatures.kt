@@ -103,7 +103,7 @@ public interface Ed25519Signer {
 }
 
 /** An Ed25519 key in memory, from its 32-byte seed (RFC 8032's private key). */
-public class SigningKey private constructor(private val key: Ed25519PrivateKeyParameters) : Ed25519Signer {
+public class SigningKey internal constructor(private val key: Ed25519PrivateKeyParameters) : Ed25519Signer {
     override fun publicKey(): ByteArray = key.generatePublicKey().encoded
 
     override fun sign(message: ByteArray): ByteArray {
@@ -139,11 +139,8 @@ public class SigningKey private constructor(private val key: Ed25519PrivateKeyPa
 /** `INVALID_TEXT` for a signer's name over 1 KiB or not valid Unicode. */
 internal fun checkSigner(signer: String) {
     val b = utf8OrNull(signer)
-    if (b == null || b.size > MAX_CREATED_BY_BYTES) {
-        throw fail(
-            Code.INVALID_TEXT,
-            "the signer's name is longer than $MAX_CREATED_BY_BYTES bytes or not valid Unicode",
-        )
+    ensure(b != null && b.size <= MAX_CREATED_BY_BYTES, Code.INVALID_TEXT) {
+        "the signer's name is longer than $MAX_CREATED_BY_BYTES bytes or not valid Unicode"
     }
 }
 
@@ -151,48 +148,58 @@ internal fun checkSigner(signer: String) {
 internal fun ed25519Valid(publicKey: ByteArray?, payload: ByteArray, signature: ByteArray): Boolean =
     publicKey != null && Ed25519Verify.verify(publicKey, payload, signature)
 
-/** The checks of signing a version, in the order of the model; returns the payload. */
-internal fun Session.versionSignChecks(file: Id, version: Id, signer: String): ByteArray {
-    checkSigner(signer)
-    val n = file(file)
-    val row = versionRow(version)
+/** The checks of `sign_version`, in the order of SPECIFICATION 3.3; returns the payload. */
+internal fun Session.checkSignVersion(sid: Id, file: Id, version: Id, signer: String): ByteArray {
+    checkNewId(sid) // ID_TAKEN, HARD_DELETED
+    checkSigner(signer) // INVALID_TEXT
+    val n = file(file) // NOT_FOUND, NOT_A_FILE
+    val row = need(versionRows("WHERE v.id = ?", version).firstOrNull(), Code.NOT_FOUND) { "no version $version" }
     val v = row.version
-    if (v.file != n.id) throw fail(Code.NOT_FOUND, "no version $version of $file")
-    if (v.isDeleted) throw fail(Code.IN_TRASH, "version $version is in the trash")
-    if (v.sealed && row.hasText) requireKey()
+    ensure(v.file == n.id, Code.NOT_FOUND) { "no version $version of $file" }
+    ensure(!v.isDeleted, Code.IN_TRASH) { "version $version is in the trash" }
+    if (v.sealed && row.hasText) requireKey() // NOT_ENCRYPTED, LOCKED
     return versionPayload(v)
 }
 
-/** The checks of signing the container at the time [now]; returns the payload. */
-internal fun Session.containerSignChecks(container: Id, signer: String, now: Long): ByteArray {
-    checkSigner(signer)
+/** The checks of `sign_container` at the time [now], in the order of SPECIFICATION 3.3; returns the payload. */
+internal fun Session.checkSignContainer(sid: Id, container: Id, signer: String, now: Long): ByteArray {
+    checkNewId(sid) // ID_TAKEN, HARD_DELETED
+    checkSigner(signer) // INVALID_TEXT
     return containerPayload(container, now)
 }
 
 /**
- * Signs in two passes: the checks of signing (after the new ID's) in a read transaction, then [sign] on the payload
- * outside any transaction, so that a slow signer holds no lock of the file, then the same checks again
- * in the write transaction before storing. A check that fails there wins, and the signature is discarded; so is one
- * of a payload that changed in between ([ChangedWhileSigningException]).
+ * Signs in two passes: under the lock, a new ID, the time and [check] in a read transaction; then [sign] on the
+ * payload without the lock, so that a slow signer blocks nothing; then, under the lock, [check] again and the
+ * signature stored in one write transaction. A check that fails there wins, and the signature is discarded; so is one
+ * of a payload that changed in between ([ChangedWhileSigningException]). A signature that [public] does not verify is
+ * an [InvalidArgumentException], before the lock is taken again.
  */
-internal fun Session.signTwice(
+internal fun Container.signTwice(
     version: Id?,
     signer: String,
     public: ByteArray,
     sign: (ByteArray) -> ByteArray,
-    checks: (Session, Long) -> ByteArray,
+    check: (Session, Id, Long) -> ByteArray,
 ): Id {
-    val sid = ids.nextId()
-    val now = now()
-    val pass = { s: Session ->
-        s.checkNewId(sid)
-        checks(s, now)
-    }
-    val payload = read(pass)
+    var sid = Id.ROOT
+    var now = 0L
+    val payload =
+        locked { s ->
+            sid = s.ids.nextId()
+            now = s.now()
+            s.read { check(it, sid, now) }
+        }
     val signature = sign(payload.copyOf())
-    write { s ->
-        if (!pass(s).contentEquals(payload)) throw ChangedWhileSigningException()
-        s.addSignature(sid, version, public, signature, signer, payload, now)
+    // a signature its own public key does not verify would be stored as INVALID: the signer's mistake, not stored
+    if (!ed25519Valid(public, payload, signature)) {
+        throw InvalidArgumentException("the signer's signature does not verify with its public key")
+    }
+    locked { s ->
+        s.write { t ->
+            if (!check(t, sid, now).contentEquals(payload)) throw ChangedWhileSigningException()
+            t.addSignature(sid, version, public, signature, signer, payload, now)
+        }
     }
     return sid
 }
@@ -399,13 +406,14 @@ public class Signatures internal constructor(private val container: Container) {
      * most 1 KiB, `INVALID_TEXT`; empty means none). A version in the trash cannot be signed (`IN_TRASH`); the
      * comment or author of a sealed version is covered by its MAC, which needs the container unlocked. A signed
      * version is never pruned. The key signs outside any transaction: the checks run before it and again after it.
-     * Any exception of the key is passed on unchanged, an [java.io.IOException] too (not as a [StorageException]).
+     * Any exception of the key is passed on unchanged, an [java.io.IOException] too (not as a [StorageException]). A
+     * signature that the key's own public key does not verify is an [InvalidArgumentException], and nothing is stored.
      */
     @JvmOverloads
     public fun signVersion(file: Id, version: Id, key: Ed25519Signer, signer: String = ""): Id {
         val public = publicKeyOf(key)
-        return signTwice(version, signer, public, ed25519Sign(key)) { s, _ ->
-            s.versionSignChecks(file, version, signer)
+        return signTwice(version, signer, public, ed25519Sign(key)) { s, sid, _ ->
+            s.checkSignVersion(sid, file, version, signer)
         }
     }
 
@@ -417,8 +425,8 @@ public class Signatures internal constructor(private val container: Container) {
     @JvmOverloads
     public fun signContainer(key: Ed25519Signer, signer: String = ""): Id {
         val public = publicKeyOf(key)
-        return signTwice(null, signer, public, ed25519Sign(key)) { s, now ->
-            s.containerSignChecks(container.info.containerId, signer, now)
+        return signTwice(null, signer, public, ed25519Sign(key)) { s, sid, now ->
+            s.checkSignContainer(sid, container.info.containerId, signer, now)
         }
     }
 
@@ -427,8 +435,8 @@ public class Signatures internal constructor(private val container: Container) {
         signer: String,
         public: ByteArray,
         sign: (ByteArray) -> ByteArray,
-        checks: (Session, Long) -> ByteArray,
-    ): Id = passCallerErrors { container.locked { it.signTwice(version, signer, public, sign, checks) } }
+        check: (Session, Id, Long) -> ByteArray,
+    ): Id = passCallerErrors { container.signTwice(version, signer, public, sign, check) }
 
     /**
      * Checks a signature and compares what it covers with the container as it is now. A signature of a sealed version

@@ -110,8 +110,10 @@ public enum class Code {
  *
  * [FormatException] is a broken rule of the format; its [code] is one of the codes of SPECIFICATION 3.2, the same in every
  * implementation. Every other subclass is a failure the format does not cover, and its [code] is `null`.
+ *
+ * It is unchecked, so that Java callers can catch [FormatException] and the others without `throws` clauses.
  */
-public sealed class AmqhoraException(message: String, cause: Throwable? = null) : Exception(message, cause) {
+public sealed class AmqhoraException(message: String, cause: Throwable? = null) : RuntimeException(message, cause) {
     /** The code of a broken rule of the format, e.g. `"NAME_TAKEN"`; `null` for other failures. */
     public open val code: String? get() = null
 
@@ -144,7 +146,7 @@ public class InvalidArgumentException(message: String) : AmqhoraException("amqho
 /**
  * A bug of this library or an environment it does not support: an invariant that should always hold did not.
  */
-public class InternalException(message: String, cause: Throwable? = null) :
+public class InternalException internal constructor(message: String, cause: Throwable? = null) :
     AmqhoraException("amqhora: internal error: $message", cause)
 
 /**
@@ -152,6 +154,21 @@ public class InternalException(message: String, cause: Throwable? = null) :
  * removed it. The container is fine; open a new reader to read what is there now.
  */
 public class ContentChangedException : AmqhoraException("amqhora: the content changed while it was read")
+
+/**
+ * The container is closed: any operation on it after [Container.close], also one that was running and needs the lock
+ * again after a pass without it (a streamed write, an unlock, signing). A [ContentReader] is an [java.io.InputStream],
+ * whose errors are [ContentReadException]s with this inside.
+ */
+public class ContainerClosedException : AmqhoraException("amqhora: the container is closed")
+
+/**
+ * The thread was interrupted during a long operation, which stopped at its next safe point without changing
+ * anything: around each run of Argon2id, that is between the passwords [Encryption.unlock] tries, and before and after
+ * the derivation of [Encryption.addPassword] and [Encryption.rekeyWithPassword] (and their variants with a key). The
+ * thread's interrupt status stays set.
+ */
+public class InterruptedOperationException : AmqhoraException("amqhora: interrupted")
 
 /** The container changed while a signer signed, so that what it signed is out of date: sign again. */
 public class ChangedWhileSigningException :
@@ -196,6 +213,18 @@ internal inline fun <T> passCallerErrors(body: () -> T): T = try {
 
 /** A broken rule of the format. */
 internal fun fail(code: Code, message: String): FormatException = FormatException(code, message)
+
+/**
+ * One check of an operation: [code] unless [ok]. The code stands at the call site, so that a check function reads as
+ * its line of the table in SPECIFICATION 3.3.
+ */
+internal inline fun ensure(ok: Boolean, code: Code, message: () -> String) {
+    if (!ok) throw fail(code, message())
+}
+
+/** One lookup of an operation: [value], or [code] if it is `null`. */
+internal inline fun <T : Any> need(value: T?, code: Code, message: () -> String): T =
+    value ?: throw fail(code, message())
 
 /** Runs [body]; if it throws, runs [cleanup], whose own errors are ignored, and throws again. */
 internal inline fun <T> cleanUpOnFailure(cleanup: () -> Unit, body: () -> T): T = try {

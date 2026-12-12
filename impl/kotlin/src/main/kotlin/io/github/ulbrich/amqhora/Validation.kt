@@ -30,31 +30,7 @@ internal const val MAX_VERSION_BYTES = 255
 /** The deepest a node may be: the root has depth 0, a node in the root 1. */
 internal const val MAX_DEPTH = 255L
 
-/**
- * Whether a name is allowed (SPECIFICATION 2.2): 1 to 255 bytes of UTF-8, not `.` or `..`, no `/`, no C0 control characters
- * or DEL, and valid Unicode (no unpaired surrogate). Names are stored and compared exactly as given; pass them in
- * Unicode NFC.
- */
-public fun isValidName(name: String): Boolean {
-    val b = utf8OrNull(name) ?: return false
-    if (b.isEmpty() || b.size > MAX_NAME_BYTES || name == "." || name == "..") return false
-    return b.none { it == '/'.code.toByte() || (it in 0..0x1f) || it == 0x7f.toByte() }
-}
-
-/** Whether [s] is `type/subtype`, optionally followed by `;` and parameters in printable ASCII, at most 255 bytes. */
-public fun isValidMediaType(s: String): Boolean {
-    if (s.length > MAX_MEDIA_TYPE_BYTES || s.any { it.code > 0x7f }) return false
-    val semicolon = s.indexOf(';')
-    val main = if (semicolon < 0) s else s.substring(0, semicolon)
-    val params = if (semicolon < 0) "" else s.substring(semicolon + 1)
-    val slash = main.indexOf('/')
-    if (slash < 0) return false
-    return mediaTypeName(main.substring(0, slash)) &&
-        mediaTypeName(main.substring(slash + 1)) &&
-        params.all { it.code in 0x20..0x7e }
-}
-
-private fun mediaTypeName(s: String): Boolean =
+internal fun mediaTypeName(s: String): Boolean =
     s.isNotEmpty() && s[0].isAsciiAlphanumeric() && s.all { it.isAsciiAlphanumeric() || it in "!#$&^_.+-" }
 
 private fun Char.isAsciiAlphanumeric(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'

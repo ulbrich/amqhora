@@ -1,17 +1,17 @@
 //! Reading and changing the tree. The checks, and their order, follow
 //! `spec/Amqhora/Tree.lean` (SPECIFICATION 3.3).
 
-use rusqlite::{ToSql, params};
+use rusqlite::ToSql;
 
 use crate::container::{Container, Inner};
-use crate::encryption::seal_context;
-use crate::error::{Code, Result, fail};
+use crate::encryption::DataKey;
+use crate::error::{Code, Db, Result, fail, fail_at};
 use crate::groups::Trash;
 use crate::id::Id;
 use crate::node::{Kind, Node};
 use crate::options::NodeOptions;
-use crate::rows::{COUNT_CHANGE, NODE_SELECT, RowExt, SqlValue};
-use crate::validation::{MAX_DEPTH, check_name};
+use crate::rows::{COUNT_CHANGE, NODE_SELECT, RowExt};
+use crate::validation::{MAX_DEPTH, valid_name};
 
 impl Container {
     // -----------------------------------------------------------------------
@@ -25,7 +25,7 @@ impl Container {
     /// The node with this ID, also if it is in the trash; `NOT_FOUND` for an
     /// unknown ID.
     pub fn node(&self, id: Id) -> Result<Node> {
-        self.guard().existing(id)
+        self.view(|i| i.existing(id))
     }
 
     /// The nodes directly inside `parent` that are not soft-deleted, sorted by
@@ -61,7 +61,7 @@ impl Container {
                         && i.flag(
                             "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL \
                              AND typeof(name) = 'blob')",
-                            [current.id],
+                            [current.id.sql()],
                         )?
                     {
                         return Err(fail(Code::Locked, "the container is locked"));
@@ -81,9 +81,9 @@ impl Container {
     pub fn role(&self, id: Id) -> Result<Option<String>> {
         self.view(|i| {
             i.existing(id)?;
-            let mut stmt = i.conn.prepare_cached("SELECT role FROM nodes WHERE id = ?")?;
-            let mut rows = stmt.query([id])?;
-            let row = rows.next()?.ok_or_else(|| fail(Code::NotFound, format!("no node {id}")))?;
+            let mut stmt = i.conn.prepare_cached("SELECT role FROM nodes WHERE id = ?").db()?;
+            let mut rows = stmt.query([id.sql()]).db()?;
+            let row = rows.next().db()?.ok_or_else(|| fail_at(Code::NotFound, id, format!("no node {id}")))?;
             row.col(0)
         })
     }
@@ -126,7 +126,10 @@ impl Container {
 
     /// [`Container::create_folder`] with options.
     pub fn create_folder_with(&self, parent: Id, name: &str, options: NodeOptions) -> Result<Id> {
-        self.insert_new(|i, id, now| i.create_body(Kind::Folder, parent, name, options.sealed_name, id, now))
+        self.insert_new(|i, id, now| {
+            let plan = i.check_create(Kind::Folder, id, parent, name, options.sealed_name)?;
+            i.apply_create(&plan, now)
+        })
     }
 
     /// Creates a file without content in `parent` and returns its ID;
@@ -137,63 +140,25 @@ impl Container {
 
     /// [`Container::create_file`] with options.
     pub fn create_file_with(&self, parent: Id, name: &str, options: NodeOptions) -> Result<Id> {
-        self.insert_new(|i, id, now| i.create_body(Kind::File, parent, name, options.sealed_name, id, now))
+        self.insert_new(|i, id, now| {
+            let plan = i.check_create(Kind::File, id, parent, name, options.sealed_name)?;
+            i.apply_create(&plan, now)
+        })
     }
 
     /// Renames a node. A soft-deleted node may take a name that is in use.
     pub fn rename(&self, id: Id, name: &str) -> Result<()> {
         self.change(|i, now| {
-            let n = i.existing(id)?;
-            let Some(parent) = n.parent.filter(|_| !n.is_root()) else {
-                return Err(fail(Code::IsRoot, "the root has no name"));
-            };
-            check_name(name)?;
-            // a sealed name is sealed again
-            if n.name_sealed || !n.is_deleted() {
-                i.key_for_name(n.name_sealed, parent, n.name_sealed, id)?;
-            }
-            if !n.is_deleted() && i.name_taken(parent, Some(name), i.name_mac(name).as_deref(), id)? {
-                return Err(fail(Code::NameTaken, format!("the name exists in {parent}")));
-            }
-            if n.name.as_deref() == Some(name) {
-                return Ok(());
-            }
-            let (value, mac) = i.stored_name(id, name, n.name_sealed)?;
-            i.modify(id, "name = ?, name_mac = ?, changed_at = ?", &[&value, &mac, &now])
+            let plan = i.check_rename(id, name)?;
+            i.apply_rename(&plan, now)
         })
     }
 
     /// Moves a node into the folder `into`, which must not be in the trash.
     pub fn move_node(&self, id: Id, into: Id) -> Result<()> {
         self.change(|i, now| {
-            let n = i.existing(id)?;
-            let Some(parent) = n.parent.filter(|_| !n.is_root()) else {
-                return Err(fail(Code::IsRoot, "the root cannot be moved"));
-            };
-            i.folder(into)?;
-            if i.is_ancestor_or_self(id, into)? {
-                return Err(fail(Code::Cycle, "a folder cannot move into itself"));
-            }
-            if i.in_trash(into)? {
-                return Err(fail(Code::InTrash, "the target folder is in the trash"));
-            }
-            if !n.is_deleted() {
-                i.key_for_name(false, into, n.name_sealed, id)?;
-                let (plain, mac) = i.own_name(&n);
-                if i.name_taken(into, plain.as_deref(), mac.as_deref(), id)? {
-                    return Err(fail(Code::NameTaken, format!("the name of {id} exists in {into}")));
-                }
-            }
-            if i.depth(into)? + 1 + i.height(id)? > MAX_DEPTH {
-                return Err(fail(
-                    Code::NestedTooDeep,
-                    format!("the moved nodes would be more than {MAX_DEPTH} levels deep"),
-                ));
-            }
-            if parent == into {
-                return Ok(());
-            }
-            i.modify(id, "parent_id = ?, changed_at = ?", &[&into, &now])
+            let plan = i.check_move(id, into)?;
+            i.apply_move(&plan, now)
         })
     }
 
@@ -204,79 +169,8 @@ impl Container {
     /// the node's own folder.
     pub fn move_as(&self, id: Id, into: Id, name: &str) -> Result<()> {
         self.change(|i, now| {
-            let n = i.existing(id)?;
-            let Some(parent) = n.parent.filter(|_| !n.is_root()) else {
-                return Err(fail(Code::IsRoot, "the root cannot be moved"));
-            };
-            i.folder(into)?;
-            check_name(name)?;
-            if i.is_ancestor_or_self(id, into)? {
-                return Err(fail(Code::Cycle, "a folder cannot move into itself"));
-            }
-            let stays = parent == into;
-            if !stays && i.in_trash(into)? {
-                return Err(fail(Code::InTrash, "the target folder is in the trash"));
-            }
-            // a sealed name is sealed again
-            if n.name_sealed || !n.is_deleted() {
-                i.key_for_name(n.name_sealed, into, n.name_sealed, id)?;
-            }
-            if !n.is_deleted() && i.name_taken(into, Some(name), i.name_mac(name).as_deref(), id)? {
-                return Err(fail(Code::NameTaken, format!("the name exists in {into}")));
-            }
-            if i.depth(into)? + 1 + i.height(id)? > MAX_DEPTH {
-                return Err(fail(
-                    Code::NestedTooDeep,
-                    format!("the moved nodes would be more than {MAX_DEPTH} levels deep"),
-                ));
-            }
-            let same_name = n.name.as_deref() == Some(name);
-            if stays && same_name {
-                return Ok(());
-            }
-            // the same name keeps its stored form: a sealed one is not sealed anew
-            if same_name {
-                return i.modify(id, "parent_id = ?, changed_at = ?", &[&into, &now]);
-            }
-            let (value, mac) = i.stored_name(id, name, n.name_sealed)?;
-            // the trigger nodes_parent_update runs whenever parent_id is set,
-            // also to the same folder, and refuses one in the trash
-            if stays {
-                return i.modify(id, "name = ?, name_mac = ?, changed_at = ?", &[&value, &mac, &now]);
-            }
-            i.modify(id, "parent_id = ?, name = ?, name_mac = ?, changed_at = ?", &[&into, &value, &mac, &now])
-        })
-    }
-
-    fn restore_impl(&self, id: Id, new_name: Option<&str>) -> Result<()> {
-        self.change(|i, now| {
-            let n = i.existing(id)?;
-            let Some(parent) = n.parent.filter(|_| !n.is_root()) else {
-                return Err(fail(Code::IsRoot, "the root is never in the trash"));
-            };
-            if !n.is_deleted() {
-                return Err(fail(Code::NotInTrash, "not soft-deleted"));
-            }
-            // the stored name is valid; a sealed one reads as empty while locked
-            if let Some(name) = new_name {
-                check_name(name)?;
-            }
-            // a new name of a sealed node is sealed
-            i.key_for_name(new_name.is_some() && n.name_sealed, parent, n.name_sealed, id)?;
-            let (plain, mac) = match new_name {
-                Some(name) => (Some(name.to_owned()), i.name_mac(name)),
-                None => i.own_name(&n),
-            };
-            if i.name_taken(parent, plain.as_deref(), mac.as_deref(), id)? {
-                return Err(fail(Code::NameTaken, format!("the name exists in {parent}")));
-            }
-            match new_name {
-                None => i.modify(id, "deleted_at = NULL, changed_at = ?", &[&now]),
-                Some(name) => {
-                    let (value, mac) = i.stored_name(id, name, n.name_sealed)?;
-                    i.modify(id, "name = ?, name_mac = ?, deleted_at = NULL, changed_at = ?", &[&value, &mac, &now])
-                }
-            }
+            let plan = i.check_move_as(id, into, name)?;
+            i.apply_move_as(&plan, now)
         })
     }
 
@@ -284,10 +178,7 @@ impl Container {
     /// lifts the protection.
     pub fn set_deletable(&self, id: Id, deletable: bool) -> Result<()> {
         self.change(|i, now| {
-            let n = i.existing(id)?;
-            if n.is_root() {
-                return Err(fail(Code::IsRoot, "the root has no flags"));
-            }
+            let n = i.check_set_flag(id, false)?;
             if n.is_deletable == deletable {
                 return Ok(());
             }
@@ -299,13 +190,7 @@ impl Container {
     /// moving stay possible. Folders have no content: `NOT_A_FILE`.
     pub fn set_writable(&self, id: Id, writable: bool) -> Result<()> {
         self.change(|i, now| {
-            let n = i.existing(id)?;
-            if n.is_root() {
-                return Err(fail(Code::IsRoot, "the root has no flags"));
-            }
-            if !n.is_file() {
-                return Err(fail(Code::NotAFile, format!("node {id} is not a file")));
-            }
+            let n = i.check_set_flag(id, true)?;
             if n.is_writable == writable {
                 return Ok(());
             }
@@ -319,16 +204,7 @@ impl Trash<'_> {
     /// `IN_TRASH` only if the node itself is soft-deleted already.
     pub fn delete(&self, id: Id) -> Result<()> {
         self.c.change(|i, now| {
-            let n = i.existing(id)?;
-            if n.is_root() {
-                return Err(fail(Code::IsRoot, "the root cannot be deleted"));
-            }
-            if n.is_deleted() {
-                return Err(fail(Code::InTrash, "already in the trash"));
-            }
-            if i.subtree_has_non_deletable(id)? {
-                return Err(fail(Code::NotDeletable, "the node or something inside it is not deletable"));
-            }
+            i.check_delete(id)?;
             i.modify(id, "deleted_at = ?, changed_at = ?", &[&now, &now])
         })
     }
@@ -336,26 +212,26 @@ impl Trash<'_> {
     /// Undoes a soft delete under the node's old name. `NOT_IN_TRASH` unless
     /// the node itself is soft-deleted.
     pub fn restore(&self, id: Id) -> Result<()> {
-        self.c.restore_impl(id, None)
+        self.c.change(|i, now| {
+            let plan = i.check_restore(id, None)?;
+            i.apply_restore(&plan, now)
+        })
     }
 
     /// [`Trash::restore`] under a new name.
     pub fn restore_as(&self, id: Id, name: &str) -> Result<()> {
-        self.c.restore_impl(id, Some(name))
+        self.c.change(|i, now| {
+            let plan = i.check_restore(id, Some(name))?;
+            i.apply_restore(&plan, now)
+        })
     }
 
     /// Deletes a node, everything inside it and all their versions for good.
     /// Their IDs are kept as tombstones and can never be used again.
     pub fn purge(&self, id: Id) -> Result<()> {
         self.c.change(|i, _| {
-            let n = i.existing(id)?;
-            if n.is_root() {
-                return Err(fail(Code::IsRoot, "the root cannot be deleted"));
-            }
-            if i.subtree_has_non_deletable(id)? {
-                return Err(fail(Code::NotDeletable, "the node or something inside it is not deletable"));
-            }
-            i.conn.prepare_cached("DELETE FROM nodes WHERE id = ?")?.execute([id])?;
+            i.check_purge(id)?;
+            i.conn.prepare_cached("DELETE FROM nodes WHERE id = ?").db()?.execute([id.sql()]).db()?;
             Ok(())
         })
     }
@@ -368,6 +244,46 @@ impl Trash<'_> {
             i.in_trash(id)
         })
     }
+}
+
+/// A new node, as [`Inner::check_create`] accepts it.
+pub(crate) struct CreatePlan<'a> {
+    pub(crate) kind: Kind,
+    pub(crate) id: Id,
+    pub(crate) parent: Id,
+    pub(crate) name: &'a str,
+    /// The data key, if the name is sealed.
+    pub(crate) key: Option<&'a DataKey>,
+}
+
+/// A rename, or the name part of a move or restore: the new name and the
+/// data key if it is sealed.
+pub(crate) struct RenamePlan<'a> {
+    id: Id,
+    name: &'a str,
+    key: Option<&'a DataKey>,
+    /// The name is the node's own already: nothing changes.
+    same: bool,
+}
+
+/// A move into `into`; `None` if the node is there already.
+pub(crate) struct MovePlan {
+    id: Id,
+    into: Option<Id>,
+}
+
+/// A move under a new name, as [`Inner::check_move_as`] accepts it.
+pub(crate) struct MoveAsPlan<'a> {
+    rename: RenamePlan<'a>,
+    /// The node's own folder: only the name changes.
+    stays: bool,
+    into: Id,
+}
+
+/// A restore, under the node's own name or a new one.
+pub(crate) struct RestorePlan<'a> {
+    id: Id,
+    rename: Option<RenamePlan<'a>>,
 }
 
 /// [`Inner::height`]: the levels below a node, counted to past [`MAX_DEPTH`].
@@ -385,28 +301,209 @@ pub(crate) const NON_DELETABLE_SQL: &str = concat!(
 );
 
 impl Inner {
-    /// What [`Container::create_folder`] and [`Container::create_file`] do
-    /// with the new node's ID inside their transaction.
-    pub(crate) fn create_body(&self, kind: Kind, parent: Id, name: &str, sealed: bool, id: Id, now: i64) -> Result<()> {
-        check_name(name)?;
-        self.folder(parent)?;
-        if self.in_trash(parent)? {
-            return Err(fail(Code::InTrash, "the parent is in the trash"));
-        }
-        self.key_for_name(sealed, parent, sealed, id)?;
-        if self.name_taken(parent, Some(name), self.name_mac(name).as_deref(), id)? {
-            return Err(fail(Code::NameTaken, format!("the name exists in {parent}")));
-        }
-        if self.depth(parent)? + 1 > MAX_DEPTH {
-            return Err(fail(Code::NestedTooDeep, format!("more than {MAX_DEPTH} levels deep")));
-        }
-        let (value, mac) = self.stored_name(id, name, sealed)?;
+    /// The checks of creating a node, in the order of SPECIFICATION 3.3,
+    /// `create_folder` and `create_file`.
+    pub(crate) fn check_create<'a>(
+        &'a self,
+        kind: Kind,
+        id: Id,
+        parent: Id,
+        name: &'a str,
+        sealed: bool,
+    ) -> Result<CreatePlan<'a>> {
+        self.check_new_id(id)?; // ID_TAKEN, HARD_DELETED
+        ensure!(valid_name(name), Code::InvalidName, "invalid name ({} UTF-8 bytes)", name.len());
+        let p = need!(self.find(parent)?, Code::NotFound, @parent, "no node {parent}");
+        ensure!(!p.is_file(), Code::NotAFolder, @parent, "node {parent} is a file");
+        ensure!(!self.in_trash(parent)?, Code::InTrash, @parent, "the parent is in the trash");
+        let key = if sealed || self.mixed_names(parent, sealed, id)? {
+            Some(self.require_key()?) // NOT_ENCRYPTED, LOCKED
+        } else {
+            None
+        };
+        let taken = self.name_taken(parent, Some(name), self.name_mac(name).as_deref(), id)?;
+        ensure!(!taken, Code::NameTaken, @parent, "the name exists in {parent}");
+        ensure!(self.depth(parent)? < MAX_DEPTH, Code::NestedTooDeep, @parent, "more than {MAX_DEPTH} levels deep");
+        Ok(CreatePlan { kind, id, parent, name, key: key.filter(|_| sealed) })
+    }
+
+    /// Writes a node [`Inner::check_create`] accepted: draws the nonce of a
+    /// sealed name.
+    pub(crate) fn apply_create(&self, p: &CreatePlan<'_>, now: i64) -> Result<()> {
+        let (value, mac) = self.stored_name(p.id, p.name, p.key)?;
         self.conn
             .prepare_cached(
                 "INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            )?
-            .execute(params![id, parent, kind.as_str(), value, mac, now, now, now])?;
+            )
+            .db()?
+            .execute(params![p.id, p.parent, p.kind.as_str(), value, mac, now, now, now])
+            .db()?;
+        Ok(())
+    }
+
+    /// The checks of [`Container::rename`], in the order of SPECIFICATION
+    /// 3.3, `rename`.
+    fn check_rename<'a>(&'a self, id: Id, name: &'a str) -> Result<RenamePlan<'a>> {
+        let n = need!(self.find(id)?, Code::NotFound, @id, "no node {id}");
+        let parent = need!(n.parent.filter(|_| !n.is_root()), Code::IsRoot, @id, "the root has no name");
+        ensure!(valid_name(name), Code::InvalidName, "invalid name ({} UTF-8 bytes)", name.len());
+        // a sealed name is sealed again
+        let key = if n.name_sealed || (!n.is_deleted() && self.mixed_names(parent, n.name_sealed, id)?) {
+            Some(self.require_key()?) // NOT_ENCRYPTED, LOCKED
+        } else {
+            None
+        };
+        let taken = !n.is_deleted() && self.name_taken(parent, Some(name), self.name_mac(name).as_deref(), id)?;
+        ensure!(!taken, Code::NameTaken, @parent, "the name exists in {parent}");
+        let key = key.filter(|_| n.name_sealed);
+        Ok(RenamePlan { id, name, key, same: n.name.as_deref() == Some(name) })
+    }
+
+    /// Renames as [`Inner::check_rename`] planned: draws the nonce of a
+    /// sealed name.
+    fn apply_rename(&self, p: &RenamePlan<'_>, now: i64) -> Result<()> {
+        if p.same {
+            return Ok(());
+        }
+        let (value, mac) = self.stored_name(p.id, p.name, p.key)?;
+        self.modify(p.id, "name = ?, name_mac = ?, changed_at = ?", &[&value, &mac, &now])
+    }
+
+    /// The checks of [`Container::move_node`], in the order of SPECIFICATION
+    /// 3.3, `move`.
+    fn check_move(&self, id: Id, into: Id) -> Result<MovePlan> {
+        let n = need!(self.find(id)?, Code::NotFound, @id, "no node {id}");
+        let parent = need!(n.parent.filter(|_| !n.is_root()), Code::IsRoot, @id, "the root cannot be moved");
+        let target = need!(self.find(into)?, Code::NotFound, @into, "no node {into}");
+        ensure!(!target.is_file(), Code::NotAFolder, @into, "node {into} is a file");
+        ensure!(!self.is_ancestor_or_self(id, into)?, Code::Cycle, @into, "a folder cannot move into itself");
+        ensure!(!self.in_trash(into)?, Code::InTrash, @into, "the target folder is in the trash");
+        if !n.is_deleted() {
+            if self.mixed_names(into, n.name_sealed, id)? {
+                self.require_key()?; // NOT_ENCRYPTED, LOCKED
+            }
+            let (plain, mac) = self.own_name(&n);
+            let taken = self.name_taken(into, plain.as_deref(), mac.as_deref(), id)?;
+            ensure!(!taken, Code::NameTaken, @into, "the name of {id} exists in {into}");
+        }
+        let depth = self.depth(into)? + 1 + self.height(id)?;
+        ensure!(depth <= MAX_DEPTH, Code::NestedTooDeep, @into, "the nodes would be more than {MAX_DEPTH} levels deep");
+        Ok(MovePlan { id, into: (parent != into).then_some(into) })
+    }
+
+    fn apply_move(&self, p: &MovePlan, now: i64) -> Result<()> {
+        match p.into {
+            None => Ok(()),
+            Some(into) => self.modify(p.id, "parent_id = ?, changed_at = ?", &[into.sql(), &now]),
+        }
+    }
+
+    /// The checks of [`Container::move_as`], in the order of SPECIFICATION
+    /// 3.3, `move_as`.
+    fn check_move_as<'a>(&'a self, id: Id, into: Id, name: &'a str) -> Result<MoveAsPlan<'a>> {
+        let n = need!(self.find(id)?, Code::NotFound, @id, "no node {id}");
+        let parent = need!(n.parent.filter(|_| !n.is_root()), Code::IsRoot, @id, "the root cannot be moved");
+        let target = need!(self.find(into)?, Code::NotFound, @into, "no node {into}");
+        ensure!(!target.is_file(), Code::NotAFolder, @into, "node {into} is a file");
+        ensure!(valid_name(name), Code::InvalidName, "invalid name ({} UTF-8 bytes)", name.len());
+        ensure!(!self.is_ancestor_or_self(id, into)?, Code::Cycle, @into, "a folder cannot move into itself");
+        let stays = parent == into;
+        ensure!(stays || !self.in_trash(into)?, Code::InTrash, @into, "the target folder is in the trash");
+        // a sealed name is sealed again
+        let key = if n.name_sealed || (!n.is_deleted() && self.mixed_names(into, n.name_sealed, id)?) {
+            Some(self.require_key()?) // NOT_ENCRYPTED, LOCKED
+        } else {
+            None
+        };
+        let taken = !n.is_deleted() && self.name_taken(into, Some(name), self.name_mac(name).as_deref(), id)?;
+        ensure!(!taken, Code::NameTaken, @into, "the name exists in {into}");
+        let depth = self.depth(into)? + 1 + self.height(id)?;
+        ensure!(depth <= MAX_DEPTH, Code::NestedTooDeep, @into, "the nodes would be more than {MAX_DEPTH} levels deep");
+        let key = key.filter(|_| n.name_sealed);
+        let rename = RenamePlan { id, name, key, same: n.name.as_deref() == Some(name) };
+        Ok(MoveAsPlan { rename, stays, into })
+    }
+
+    fn apply_move_as(&self, p: &MoveAsPlan<'_>, now: i64) -> Result<()> {
+        let id = p.rename.id;
+        if p.stays {
+            return self.apply_rename(&p.rename, now);
+        }
+        // the same name keeps its stored form: a sealed one is not sealed anew
+        if p.rename.same {
+            return self.modify(id, "parent_id = ?, changed_at = ?", &[p.into.sql(), &now]);
+        }
+        let (value, mac) = self.stored_name(id, p.rename.name, p.rename.key)?;
+        // the trigger nodes_parent_update runs whenever parent_id is set,
+        // also to the same folder, and refuses one in the trash: so only
+        // here, where the folder changes
+        self.modify(id, "parent_id = ?, name = ?, name_mac = ?, changed_at = ?", &[p.into.sql(), &value, &mac, &now])
+    }
+
+    /// The checks of [`Trash::restore`] and [`Trash::restore_as`], in the
+    /// order of SPECIFICATION 3.3, `restore`.
+    fn check_restore<'a>(&'a self, id: Id, new_name: Option<&'a str>) -> Result<RestorePlan<'a>> {
+        let n = need!(self.find(id)?, Code::NotFound, @id, "no node {id}");
+        let parent = need!(n.parent.filter(|_| !n.is_root()), Code::IsRoot, @id, "the root is never in the trash");
+        ensure!(n.is_deleted(), Code::NotInTrash, @id, "not soft-deleted");
+        // the stored name is valid; a sealed one reads as empty while locked
+        if let Some(name) = new_name {
+            ensure!(valid_name(name), Code::InvalidName, "invalid name ({} UTF-8 bytes)", name.len());
+        }
+        // a new name of a sealed node is sealed
+        let key = if (new_name.is_some() && n.name_sealed) || self.mixed_names(parent, n.name_sealed, id)? {
+            Some(self.require_key()?) // NOT_ENCRYPTED, LOCKED
+        } else {
+            None
+        };
+        let (plain, mac) = match new_name {
+            Some(name) => (Some(name.to_owned()), self.name_mac(name)),
+            None => self.own_name(&n),
+        };
+        let taken = self.name_taken(parent, plain.as_deref(), mac.as_deref(), id)?;
+        ensure!(!taken, Code::NameTaken, @parent, "the name exists in {parent}");
+        let key = key.filter(|_| n.name_sealed);
+        let rename = new_name.map(|name| RenamePlan { id, name, key, same: false });
+        Ok(RestorePlan { id, rename })
+    }
+
+    fn apply_restore(&self, p: &RestorePlan<'_>, now: i64) -> Result<()> {
+        let Some(r) = &p.rename else {
+            return self.modify(p.id, "deleted_at = NULL, changed_at = ?", &[&now]);
+        };
+        let (value, mac) = self.stored_name(p.id, r.name, r.key)?;
+        self.modify(p.id, "name = ?, name_mac = ?, deleted_at = NULL, changed_at = ?", &[&value, &mac, &now])
+    }
+
+    /// The checks of [`Container::set_deletable`] and, with `file`,
+    /// [`Container::set_writable`], in the order of SPECIFICATION 3.3,
+    /// `set_deletable` and `set_writable`; returns the node.
+    fn check_set_flag(&self, id: Id, file: bool) -> Result<Node> {
+        let n = need!(self.find(id)?, Code::NotFound, @id, "no node {id}");
+        ensure!(!n.is_root(), Code::IsRoot, @id, "the root has no flags");
+        ensure!(!file || n.is_file(), Code::NotAFile, @id, "node {id} is not a file");
+        Ok(n)
+    }
+
+    /// The checks of [`Trash::delete`], in the order of SPECIFICATION 3.3,
+    /// `soft_delete`.
+    fn check_delete(&self, id: Id) -> Result<()> {
+        let n = need!(self.find(id)?, Code::NotFound, @id, "no node {id}");
+        ensure!(!n.is_root(), Code::IsRoot, @id, "the root cannot be deleted");
+        ensure!(!n.is_deleted(), Code::InTrash, @id, "already in the trash");
+        let protected = self.subtree_has_non_deletable(id)?;
+        ensure!(!protected, Code::NotDeletable, @id, "the node or something inside it is not deletable");
+        Ok(())
+    }
+
+    /// The checks of [`Trash::purge`], in the order of SPECIFICATION 3.3,
+    /// `purge`.
+    fn check_purge(&self, id: Id) -> Result<()> {
+        let n = need!(self.find(id)?, Code::NotFound, @id, "no node {id}");
+        ensure!(!n.is_root(), Code::IsRoot, @id, "the root cannot be deleted");
+        let protected = self.subtree_has_non_deletable(id)?;
+        ensure!(!protected, Code::NotDeletable, @id, "the node or something inside it is not deletable");
         Ok(())
     }
 
@@ -414,31 +511,25 @@ impl Inner {
     pub(crate) fn modify(&self, id: Id, assignments: &str, args: &[&dyn ToSql]) -> Result<()> {
         let sql = format!("UPDATE nodes SET {assignments}, {COUNT_CHANGE} WHERE id = ?");
         let mut all: Vec<&dyn ToSql> = args.to_vec();
-        all.push(&id);
-        self.conn.prepare_cached(&sql)?.execute(all.as_slice())?;
+        all.push(id.sql());
+        self.conn.prepare_cached(&sql).db()?.execute(all.as_slice()).db()?;
         Ok(())
+    }
+
+    /// The node with this ID; `None` if there is none.
+    pub(crate) fn find(&self, id: Id) -> Result<Option<Node>> {
+        Ok(self.nodes(&format!("{NODE_SELECT} WHERE id = ?"), [id.sql()])?.into_iter().next())
     }
 
     /// The node with this ID, or `NOT_FOUND`.
     pub(crate) fn existing(&self, id: Id) -> Result<Node> {
-        let found = self.nodes(&format!("{NODE_SELECT} WHERE id = ?"), [id])?;
-        found.into_iter().next().ok_or_else(|| fail(Code::NotFound, format!("no node {id}")))
-    }
-
-    /// The node with this ID, which must be a folder or the root:
-    /// `NOT_FOUND`, `NOT_A_FOLDER` for a file.
-    pub(crate) fn folder(&self, id: Id) -> Result<Node> {
-        let n = self.existing(id)?;
-        if n.is_file() {
-            return Err(fail(Code::NotAFolder, format!("node {id} is a file")));
-        }
-        Ok(n)
+        Ok(need!(self.find(id)?, Code::NotFound, @id, "no node {id}"))
     }
 
     /// The children of `parent` that pass `filter`, sorted by name, then ID.
     pub(crate) fn sorted_children(&self, parent: Id, filter: &str) -> Result<Vec<Node>> {
         self.existing(parent)?;
-        let mut found = self.nodes(&format!("{NODE_SELECT} WHERE parent_id = ?1{filter}"), [parent])?;
+        let mut found = self.nodes(&format!("{NODE_SELECT} WHERE parent_id = ?1{filter}"), [parent.sql()])?;
         found.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
         Ok(found)
     }
@@ -465,29 +556,15 @@ impl Inner {
         (n.name.clone(), n.name_mac.clone())
     }
 
-    /// Requires the key to seal a name (`seal`), or to compare a name that is
-    /// sealed (or not, `sealed`) with the names in `parent`: when one there,
-    /// other than `except` and not soft-deleted, is of the other kind.
-    pub(crate) fn key_for_name(&self, seal: bool, parent: Id, sealed: bool, except: Id) -> Result<()> {
-        if !seal
-            && !self.flag(
-                "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND id <> ? \
-                 AND (typeof(name) = 'blob') <> ?)",
-                params![parent, except, sealed],
-            )?
-        {
-            return Ok(());
-        }
-        self.require_key().map(drop)
-    }
-
-    /// The `name` and `name_mac` columns of a node's name.
-    pub(crate) fn stored_name(&self, id: Id, name: &str, sealed: bool) -> Result<(SqlValue, Option<Vec<u8>>)> {
-        if !sealed {
-            return Ok((SqlValue::text(name), None));
-        }
-        let value = self.seal(&seal_context("nodes.name", &[&id.0]), name.as_bytes())?;
-        Ok((SqlValue::Blob(value), self.name_mac(name)))
+    /// Whether a name that is sealed (or not, `sealed`) is compared with a
+    /// name of the other kind in `parent`, which needs the key: one there,
+    /// other than `except` and not soft-deleted.
+    pub(crate) fn mixed_names(&self, parent: Id, sealed: bool, except: Id) -> Result<bool> {
+        self.flag(
+            "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND id <> ? \
+             AND (typeof(name) = 'blob') <> ?)",
+            params![parent, except, sealed],
+        )
     }
 
     /// Whether `id` is `target` or one of its ancestors.
@@ -503,21 +580,24 @@ impl Inner {
 
     /// How many ancestors `id` has; it stops counting past [`MAX_DEPTH`].
     pub(crate) fn depth(&self, id: Id) -> Result<i64> {
-        let mut stmt = self.conn.prepare_cached(
-            "WITH RECURSIVE up(id, depth) AS (
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "WITH RECURSIVE up(id, depth) AS (
                SELECT ?, 0
                UNION ALL SELECT n.parent_id, up.depth + 1 FROM nodes n JOIN up ON n.id = up.id
                WHERE n.parent_id IS NOT NULL AND up.depth <= ?
              ) SELECT max(depth) FROM up",
-        )?;
-        Ok(stmt.query_row(params![id, MAX_DEPTH], |r| r.get(0))?)
+            )
+            .db()?;
+        stmt.query_row(params![id, MAX_DEPTH], |r| r.get(0)).db()
     }
 
     /// How many levels the subtree of `id` reaches below it; it stops
     /// counting past [`MAX_DEPTH`].
     pub(crate) fn height(&self, id: Id) -> Result<i64> {
-        let mut stmt = self.conn.prepare_cached(HEIGHT_SQL)?;
-        Ok(stmt.query_row(params![id, MAX_DEPTH], |r| r.get(0))?)
+        let mut stmt = self.conn.prepare_cached(HEIGHT_SQL).db()?;
+        stmt.query_row(params![id, MAX_DEPTH], |r| r.get(0)).db()
     }
 
     /// Whether the node or a folder above it is soft-deleted.
@@ -527,12 +607,12 @@ impl Inner {
                SELECT ?
                UNION SELECT n.parent_id FROM nodes n JOIN up ON n.id = up.id WHERE n.parent_id IS NOT NULL
              ) SELECT EXISTS (SELECT 1 FROM up JOIN nodes n ON n.id = up.id WHERE n.deleted_at IS NOT NULL)",
-            [id],
+            [id.sql()],
         )
     }
 
     /// Whether the node or something inside it is not deletable.
     pub(crate) fn subtree_has_non_deletable(&self, id: Id) -> Result<bool> {
-        self.flag(NON_DELETABLE_SQL, [id])
+        self.flag(NON_DELETABLE_SQL, [id.sql()])
     }
 }

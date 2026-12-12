@@ -8,9 +8,9 @@ soft-deleted), every other node has a parent that exists and is a folder or
 the root, no cycles (`ranked`: a parent ranks below its child), unique names
 among the siblings that are not soft-deleted, and valid names. Every
 operation keeps it (`op_treeInv`), so every container has it
-(`reachable_treeInv`), and with it the Boolean checks of `State.wellFormed`:
-`onlyRoot`, `parentsValid`, `acyclic`, `namesUnique` and `namesValid`
-(`reachable_tree_wellFormed`).
+(`reachable_allInv` in `ProofsAll.lean`), and with it the Boolean checks of
+`State.wellFormed`: `onlyRoot`, `parentsValid`, `acyclic`, `namesUnique` and
+`namesValid` (`reachable_tree_wellFormed`).
 -/
 import Amqhora.Proofs
 import Amqhora.Invariants
@@ -733,14 +733,15 @@ theorem createNode_checks {kind id parent name sealed now s s'}
     (h : createNode kind id parent name sealed now s = .ok s') :
     ∃ p, s.find? parent = some p ∧ p.kind ≠ .file ∧ validName name = true ∧
       s.nameTaken parent name id = false := by
-  simp only [createNode, requireKey] at h
+  simp only [createNode] at h
   op_cases h
+  all_goals (cases hp : s.find? parent <;> simp_all)
 
 theorem rename_checks {id name now s s'} (h : rename id name now s = .ok s') :
     s' = s ∨ ∃ n, s.find? id = some n ∧ n.kind ≠ .root ∧ validName name = true ∧
       (n.deletedAt = none → s.nameTaken (n.parent.getD rootId) name id = false) ∧
       s' = s.modify id (fun n => { n with name, changedAt := now }) := by
-  simp only [rename, requireKey] at h
+  simp only [rename] at h
   op_cases h
 
 theorem move_checks {id parent now s s'} (h : move id parent now s = .ok s') :
@@ -748,7 +749,7 @@ theorem move_checks {id parent now s s'} (h : move id parent now s = .ok s') :
       parent ≠ id ∧ (s.ancestors parent).contains id = false ∧
       (n.deletedAt = none → s.nameTaken parent n.name id = false) ∧
       s' = s.modify id (fun n => { n with parent := some parent, changedAt := now }) := by
-  simp only [move, requireKey] at h
+  simp only [move] at h
   op_cases h
 
 theorem moveAs_checks {id parent name now s s'} (h : moveAs id parent name now s = .ok s') :
@@ -756,7 +757,7 @@ theorem moveAs_checks {id parent name now s s'} (h : moveAs id parent name now s
       validName name = true ∧ parent ≠ id ∧ (s.ancestors parent).contains id = false ∧
       (n.deletedAt = none → s.nameTaken parent name id = false) ∧
       s' = s.modify id (fun n => { n with parent := some parent, name, changedAt := now }) := by
-  simp only [moveAs, requireKey] at h
+  simp only [moveAs] at h
   op_cases h
 
 theorem softDelete_checks {id now s s'} (h : softDelete id now s = .ok s') :
@@ -769,7 +770,7 @@ theorem restore_checks {id newName now s s'} (h : restore id newName now s = .ok
     ∃ n, s.find? id = some n ∧ n.kind ≠ .root ∧ validName (newName.getD n.name) = true ∧
       s.nameTaken (n.parent.getD rootId) (newName.getD n.name) id = false ∧
       s' = s.modify id (fun m => { m with name := newName.getD n.name, deletedAt := none, changedAt := now }) := by
-  simp only [restore, requireKey] at h
+  simp only [restore] at h
   op_cases h
 
 theorem setDeletable_checks {id value now s s'} (h : setDeletable id value now s = .ok s') :
@@ -784,10 +785,6 @@ theorem setWritable_checks {id value now s s'} (h : setWritable id value now s =
   simp only [setWritable] at h
   op_cases h
 
-theorem fileNode_ok {file s n} (h : fileNode file s = .ok n) : s.find? file = some n ∧ n.kind = .file := by
-  simp only [fileNode] at h
-  op_cases h
-
 @[simp] theorem prune_nodes (file : Id) (s : State) : (prune file s).nodes = s.nodes := rfl
 
 @[simp] theorem addVersion_nodes (file vid : Id) (blob : Blob) (mediaType : String)
@@ -799,29 +796,29 @@ theorem writeAs_checks {sealed file vid content mediaType comment createdBy now 
     (h : writeAs sealed file vid content mediaType comment createdBy now s = .ok s') :
     ∃ n, s.find? file = some n ∧ n.kind = .file ∧
       s'.nodes = (s.modify file (fun n => { n with head := some vid, updatedAt := now })).nodes := by
-  simp only [writeAs, checkWritable, checkVersionLength, requireKey] at h
+  simp only [writeAs] at h
   op_cases h
-  all_goals exact ⟨_, (fileNode_ok ‹_›).1, (fileNode_ok ‹_›).2, by subst h; rfl⟩
+  all_goals (subst h; first | rfl | simp_all)
 
 theorem revert_checks {file version vid comment createdBy now s s'}
     (h : revert file version vid comment createdBy now s = .ok s') :
     ∃ n, s.find? file = some n ∧ n.kind = .file ∧
       s'.nodes = (s.modify file (fun n => { n with head := some vid, updatedAt := now })).nodes := by
-  simp only [revert, versionOf, checkWritable, checkVersionLength, requireKey] at h
+  simp only [revert] at h
   op_cases h
-  all_goals exact ⟨_, (fileNode_ok ‹_›).1, (fileNode_ok ‹_›).2, by subst h; rfl⟩
+  all_goals (subst h; first | rfl | simp_all)
 
 theorem setHead_checks {file version now s s'} (h : setHead file version now s = .ok s') :
     s' = s ∨ ∃ n, s.find? file = some n ∧ n.kind = .file ∧
       s' = s.modify file (fun n => { n with head := some version, updatedAt := now }) := by
-  simp only [setHead, versionOf, checkWritable] at h
+  simp only [setHead] at h
   op_cases h
   all_goals exact .inr ⟨_, (fileNode_ok ‹_›).1, (fileNode_ok ‹_›).2⟩
 
 theorem setKeepCopies_checks {file value now s s'} (h : setKeepCopies file value now s = .ok s') :
     s' = s ∨ ∃ n, s.find? file = some n ∧ n.kind = .file ∧
       s'.nodes = (s.modify file (fun n => { n with keepCopies := value, changedAt := now })).nodes := by
-  simp only [setKeepCopies, checkWritable] at h
+  simp only [setKeepCopies] at h
   op_cases h
   all_goals (subst h; exact .inr rfl)
 
@@ -833,7 +830,7 @@ theorem purge_checks {id s s'} (h : purge id s = .ok s') : ∃ n, s.find? id = s
 theorem sealNode_nodes {id s s'} (h : sealNode id s = .ok s') :
     ∃ f : Node → Node, (∀ n, (f n).id = n.id ∧ (f n).parent = n.parent ∧ (f n).kind = n.kind ∧
       (f n).name = n.name ∧ (f n).deletedAt = n.deletedAt ∧ (f n).head = n.head) ∧ s'.nodes = s.nodes.map f := by
-  simp only [sealNode, requireKey] at h
+  simp only [sealNode] at h
   op_cases h
   all_goals (subst h; exact ⟨_, fun n => by split <;> simp, rfl⟩)
 
@@ -1164,16 +1161,16 @@ theorem TreeInv.copyPlan_nodup {s : State} (inv : TreeInv s) : ∀ fuel x, ((s.c
 
 theorem copy_checks {id parent name ids now s s'} (h : copy id parent name ids now s = .ok s') :
     ∃ n p, s.find? id = some n ∧ n.kind ≠ .root ∧ s.find? parent = some p ∧ p.kind ≠ .file ∧
-      checkFresh s (freshIds (assignIds (s.copyPlan (s.nodes.length + 1) id) ids)) = .ok () ∧
+      ((∀ i ∈ freshIds (assignIds (s.copyPlan (s.nodes.length + 1) id) ids), s.idUsed i = false ∧
+        s.idBuried i = false) ∧ (freshIds (assignIds (s.copyPlan (s.nodes.length + 1) id) ids)).Nodup) ∧
       validName (name.getD n.name) = true ∧
       s.nameTaken parent (name.getD n.name)
         (((assignIds (s.copyPlan (s.nodes.length + 1) id) ids).head?.map (·.2.1)).getD rootId) = false ∧
       s'.nodes = s.nodes ++ State.copyNodes id parent (name.getD n.name)
         (assignIds (s.copyPlan (s.nodes.length + 1) id) ids) now := by
-  simp only [copy, requireKey] at h
-  generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at h ⊢
+  simp only [copy] at h
   op_cases h
-  all_goals (subst h; rfl)
+  all_goals (subst h; first | rfl | simp_all)
 
 theorem copy_tree {id parent name ids now s s'} (inv : TreeInv s) (h : copy id parent name ids now s = .ok s') :
     TreeInv s' := by
@@ -1187,7 +1184,7 @@ theorem copy_tree {id parent name ids now s s'} (inv : TreeInv s) (h : copy id p
   have hfst : (assignIds L ids).map (·.1) = L := assignIds_fst L ids
   generalize assignIds L ids = plan at hfr ht hs hfst
   generalize name.getD n.name = newName at hv ht hs
-  obtain ⟨hfresh, hfnd⟩ := checkFresh_ok hfr
+  obtain ⟨hfresh, hfnd⟩ := hfr
   obtain ⟨hnm, hnid⟩ := find?_mem hn
   obtain ⟨rest, rfl⟩ := hLhead
   -- the plan: fresh IDs, one entry per copied node, the first one for `id`
@@ -1384,66 +1381,33 @@ theorem copy_tree {id parent name ids now s s'} (inv : TreeInv s) (h : copy id p
 /-- Every operation keeps the tree valid. -/
 theorem op_treeInv {op : Op} {s s' : State} (inv : TreeInv s) (h : op.apply s = .ok s') :
     TreeInv s' := by
-  cases op with
-  | createFolder => exact createNode_tree (by decide) inv h
-  | createFile => exact createNode_tree (by decide) inv h
-  | rename => exact rename_tree inv h
-  | move => exact move_tree inv h
-  | moveAs => exact moveAs_tree inv h
-  | softDelete => exact softDelete_tree inv h
-  | restore => exact restore_tree inv h
-  | purge => exact purge_tree inv h
-  | setDeletable => exact setDeletable_tree inv h
-  | setWritable => exact setWritable_tree inv h
-  | write => exact writeAs_tree inv h
-  | setHead => exact setHead_tree inv h
-  | revert => exact revert_tree inv h
-  | setProperty => exact TreeInv.of_nodes (setProperty_ok h).1 inv
-  | removeProperty => exact TreeInv.of_nodes (removeProperty_ok h).1 inv
-  | setNodeProperty => exact TreeInv.of_nodes (setNodeProperty_ok h).1 inv
-  | removeNodeProperty => exact TreeInv.of_nodes (removeNodeProperty_ok h).1 inv
-  | registerExtension => exact TreeInv.of_nodes (registerExtension_ok h).1 inv
-  | removeExtension => exact TreeInv.of_nodes (removeExtension_ok h).1 inv
-  | softDeleteVersion => exact TreeInv.of_nodes (softDeleteVersion_ok h).1 inv
-  | restoreVersion => exact TreeInv.of_nodes (restoreVersion_ok h).1 inv
-  | setKeepCopies => exact setKeepCopies_tree inv h
-  | emptyTrash => exact emptyTrash_tree inv h
-  | gcBlobs => exact TreeInv.of_nodes (gcBlobs_ok h).1 inv
-  | setPreview => exact TreeInv.of_nodes (setPreview_ok h).1 inv
-  | useAsContainerPreview => exact TreeInv.of_nodes (useAsContainerPreview_ok h).1 inv
-  | removePreviews => exact TreeInv.of_nodes (removePreviews_ok h).1 inv
-  | signVersion => exact TreeInv.of_nodes (signVersion_ok h).1 inv
-  | signContainer => exact TreeInv.of_nodes (signContainer_ok h).1 inv
-  | verify => exact verify_ok h ▸ inv
-  | addKey => exact TreeInv.of_nodes (addKey_ok h).1 inv
-  | unlock => exact TreeInv.of_nodes (unlock_ok h).1 inv
-  | lock => exact TreeInv.of_nodes (lock_ok h).1 inv
-  | removeKey => exact TreeInv.of_nodes (removeKey_ok h).1 inv
-  | createSealed kind => exact createNode_tree (by cases kind <;> decide) inv h
-  | writeSealed => exact writeAs_tree inv h
-  | copy => exact copy_tree inv h
-  | sealNode => exact sealNode_tree inv h
-  | rekey => exact TreeInv.of_nodes (rekey_ok h).1 inv
-  | createFileWithContent =>
+  cases op
+  case createFolder => exact createNode_tree (by decide) inv h
+  case createFile => exact createNode_tree (by decide) inv h
+  case rename => exact rename_tree inv h
+  case move => exact move_tree inv h
+  case moveAs => exact moveAs_tree inv h
+  case softDelete => exact softDelete_tree inv h
+  case restore => exact restore_tree inv h
+  case purge => exact purge_tree inv h
+  case setDeletable => exact setDeletable_tree inv h
+  case setWritable => exact setWritable_tree inv h
+  case write => exact writeAs_tree inv h
+  case setHead => exact setHead_tree inv h
+  case revert => exact revert_tree inv h
+  case setKeepCopies => exact setKeepCopies_tree inv h
+  case emptyTrash => exact emptyTrash_tree inv h
+  case createSealed kind _ _ _ _ => exact createNode_tree (by cases kind <;> decide) inv h
+  case writeSealed => exact writeAs_tree inv h
+  case copy => exact copy_tree inv h
+  case sealNode => exact sealNode_tree inv h
+  case createFileWithContent =>
     obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
     exact writeAs_tree (createNode_tree (by decide) inv h1) h2
+  all_goals exact TreeInv.of_nodes ((Op.frame h).nodes (by untouched)) inv
 
 theorem empty_treeInv (now : Time) (chunkSize : Nat) : TreeInv (State.empty now chunkSize) := by
   refine ⟨by simp [NodeIdsUnique, State.empty], rfl, ?_, ?_, ⟨fun _ => 0, ?_⟩, ?_, ?_⟩ <;>
     simp [State.empty, Node.new]
-
-theorem reachable_treeInv {s : State} (h : Reachable s) : TreeInv s := by
-  induction h with
-  | empty now chunkSize _ => exact empty_treeInv now chunkSize
-  | step _ _ hop ih => exact op_treeInv ih hop
-
-/-- In every container: exactly one root, valid parents, no cycles, unique
-names among the siblings not soft-deleted, valid names: the tree checks of
-`State.wellFormed`. -/
-theorem reachable_tree_wellFormed {s : State} (h : Reachable s) :
-    s.onlyRoot = true ∧ s.parentsValid = true ∧ s.acyclic = true ∧ s.namesUnique = true ∧
-      s.namesValid = true :=
-  have inv := reachable_treeInv h
-  ⟨inv.onlyRoot, inv.parentsValid, inv.acyclic, inv.namesUnique, inv.namesValid⟩
 
 end Amqhora

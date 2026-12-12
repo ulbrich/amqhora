@@ -442,6 +442,8 @@ class ContainerTest {
         val c = Container.createInMemory()
         c.close()
         c.close()
-        assertFailsWith<IllegalStateException> { c.root() }
+        val e = assertFailsWith<ContainerClosedException> { c.root() }
+        assertIs<AmqhoraException>(e)
+        Container.createInMemory().use { other -> assertFailsWith<ContainerClosedException> { other.merge(c) } }
     }
 }

@@ -83,7 +83,12 @@ final class DataKey {
   final Uint8List name;
   final Uint8List content;
 
+  /// Whether [wipe] ran: the key is gone.
+  bool get isWiped => _wiped;
+  var _wiped = false;
+
   void wipe() {
+    _wiped = true;
     for (final b in [key, seal, name, content]) {
       b.fillRange(0, b.length, 0);
     }

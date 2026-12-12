@@ -2,6 +2,8 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart' show visibleForTesting;
+
 import 'package:crypto/crypto.dart' as dart_crypto;
 import 'package:ffi/ffi.dart';
 
@@ -48,7 +50,8 @@ List<HashBackend> get availableHashBackends => [
 
 /// For tests: hash with [backend] from now on, or with the usual one again
 /// (`null`). Throws a [StateError] for a backend that is not available.
-void debugUseHashBackend(HashBackend? backend) {
+@visibleForTesting
+void useHashBackendForTesting(HashBackend? backend) {
   if (backend != null && !availableHashBackends.contains(backend)) {
     throw StateError('${backend.name} is not available here');
   }
@@ -57,10 +60,16 @@ void debugUseHashBackend(HashBackend? backend) {
 
 HashBackend? _forced;
 
+/// For tests: the address of the libsodium this isolate hashes with, if one
+/// was given to it; `0` if none was.
+@visibleForTesting
+int get nativeHashingLibraryForTesting => _loaded?.lib.handle.address ?? 0;
+
 /// For tests: how many native hash contexts are open. Closing a hash frees
 /// its context; one whose hasher is dropped unclosed is freed by a finalizer
 /// later, without counting down.
-int get debugOpenHashContexts => _openContexts;
+@visibleForTesting
+int get openHashContextsForTesting => _openContexts;
 int _openContexts = 0;
 
 Sha256Hasher _start(Uint8List? key) {
@@ -573,6 +582,9 @@ typedef _Final = int Function(Pointer<Uint64> state, Pointer<Uint8> out);
 _NativeSha256? _loaded;
 bool _missing = false;
 
+/// Whether this isolate hashes with a libsodium given to it.
+bool get hasNativeHashing => _loaded != null;
+
 /// Hashes with the libsodium in [lib] from now on, unless one was found
 /// before. [Sodium] calls it when it loads.
 void useNativeHashing(DynamicLibrary lib) {
@@ -602,7 +614,7 @@ _NativeSha256? get _native {
 /// The memory lives as long as the isolate; the API is synchronous, so one
 /// hash at a time uses it. Each hasher keeps its state in Dart between calls.
 final class _NativeSha256 {
-  _NativeSha256(DynamicLibrary lib)
+  _NativeSha256(this.lib)
     : hashStateSize = lib.lookupFunction<_SizeC, _SizeF>('crypto_hash_sha256_statebytes')(),
       hmacStateSize = lib.lookupFunction<_SizeC, _SizeF>('crypto_auth_hmacsha256_statebytes')(),
       hashInit = lib.lookupFunction<_HashInitC, _HashInit>('crypto_hash_sha256_init', isLeaf: true),
@@ -620,6 +632,8 @@ final class _NativeSha256 {
     outView = out.asTypedList(32);
     dataView = data.asTypedList(_block);
   }
+
+  final DynamicLibrary lib;
 
   static const _stateArea = 512, _outArea = 64;
 

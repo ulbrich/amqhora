@@ -235,3 +235,16 @@ fun cheap(chunkSize: Int): CreateOptions = CreateOptions(open = cheapOpen(), chu
 
 /** Opens with a cheap Argon2id cost. */
 fun openCheap(path: Path): Container = Container.open(path, cheapOpen())
+
+/** A copy with some fields changed: the options are plain classes, without the `copy` of a data class. */
+fun VersionOptions.copy(comment: String = this.comment, author: String = this.author, sealed: Boolean = this.sealed) =
+    VersionOptions(comment, author, sealed)
+
+/** A copy with some fields changed. */
+fun OpenOptions.copy(
+    clock: Clock? = this.clock,
+    idSource: IdSource? = this.idSource,
+    random: RandomSource? = this.random,
+    argon2MemoryKib: Int = this.argon2MemoryKib,
+    argon2Passes: Int = this.argon2Passes,
+) = OpenOptions(clock, idSource, random, argon2MemoryKib, argon2Passes)

@@ -6,16 +6,15 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags, params};
-use sha2::{Digest, Sha256};
+use rusqlite::{Connection, OpenFlags};
 
-use super::{Archive, ImportOptions, MAX_SQLAR_SECONDS, fill, from_io};
+use super::{Archive, ImportOptions, MAX_SQLAR_SECONDS, from_io};
 use crate::container::{Container, Inner, open_database};
-use crate::content::{Bytes, ContentSource, VersionOptions};
-use crate::encryption::Hasher;
-use crate::error::{Code, Error, Result, fail};
-use crate::id::{ContentHash, Id};
+use crate::content::VersionOptions;
+use crate::error::{Code, Db, Error, Result, fail};
+use crate::id::Id;
 use crate::node::Kind;
+use crate::streaming::{Staged, Staging, staging_key};
 use crate::zip::{Inflater, ZipReader, as_damaged, damaged};
 
 impl Container {
@@ -34,14 +33,25 @@ impl Container {
     /// one version with its content. Symbolic links are skipped. It returns
     /// the number of files.
     ///
+    /// It runs in two passes, as [`Container::create_file_from`] does. The
+    /// target and what the archive declares are checked in a read
+    /// transaction; then the content of every file is read, inflated and
+    /// hashed without the container's lock into a temporary table, so other
+    /// operations go on meanwhile. Then one write transaction checks the
+    /// target again and creates the entries in order, with the checks of
+    /// each where they were: an entry's damage fails at that entry, after
+    /// the errors of the entries before it. The checks of an entry depend on
+    /// what the entries before it created, so they cannot all run before
+    /// the content is read: content is read even if an entry fails later.
+    ///
     /// Archives are untrusted: the content of a file in a folder or of a ZIP
-    /// entry is read, inflated and stored one piece at a time, so it never
+    /// entry is read, inflated and staged one piece at a time, so it never
     /// has to fit in memory. An SQLite Archive entry is the exception: its
     /// stored BLOB, compressed or not, is read into memory whole, and only
-    /// inflating and storing go piece by piece. A
-    /// damaged archive, an entry that inflates to more or less than it
-    /// declares, and an SQLite Archive whose `sqlar` is not a table or holds
-    /// values of the wrong type fail with [`Error::DamagedArchive`].
+    /// inflating and staging go piece by piece. A damaged archive, an entry
+    /// that inflates to more or less than it declares, and an SQLite Archive
+    /// whose `sqlar` is not a table or holds values of the wrong type fail
+    /// with [`Error::DamagedArchive`].
     pub fn import(&self, path: impl AsRef<Path>, format: Archive, into: Id, options: ImportOptions<'_>) -> Result<u64> {
         let path = path.as_ref();
         let source: Box<dyn Source> = match format {
@@ -49,6 +59,11 @@ impl Container {
             Archive::Zip => Box::new(ZipSource::open(path)?),
             Archive::Sqlar => Box::new(SqlarSource::open(path)?),
         };
+        self.import_source(source.as_ref(), into, options)
+    }
+
+    /// [`Container::import`] of an opened source.
+    pub(crate) fn import_source(&self, source: &dyn Source, into: Id, options: ImportOptions<'_>) -> Result<u64> {
         let items = source.items();
         // before the lock: the callback may call the container
         let media_types: Vec<String> = items
@@ -63,15 +78,40 @@ impl Container {
             })
             .collect();
         let sealed = options.sealed;
-        let inner = self.guard();
-        inner.transaction(true, |i| {
-            let top = i.existing(into)?;
-            if top.is_file() {
-                return Err(fail(Code::NotAFolder, format!("node {into} is a file")));
+        // first pass: the target, and the damage the directory declares
+        let (key, locked, chunk_size) = self.view(|i| {
+            check_import_target(i, into)?;
+            let key = if sealed { i.key.as_ref() } else { None };
+            Ok((staging_key(key), sealed && key.is_none(), i.chunk_size))
+        })?;
+        source.check()?;
+        // the content of the files, in order, without the lock; the first
+        // that fails ends it, and fails at its entry
+        let staging = Staging::create(self, key, chunk_size)?;
+        let mut staged: Vec<Option<Staged<'_, '_>>> = Vec::with_capacity(items.len());
+        let mut failed: Option<(usize, Error)> = None;
+        for (k, item) in items.iter().enumerate() {
+            let Some(size) = item.size else {
+                staged.push(None);
+                continue;
+            };
+            match stage_item(&staging, source, k, size) {
+                Ok(s) => staged.push(Some(s)),
+                Err(e) => {
+                    failed = Some((k, e));
+                    break;
+                }
             }
-            // damage the directory declares, before anything is written
-            source.check()?;
-            let mut folders: BTreeMap<Vec<u8>, Id> = BTreeMap::from([(Vec::new(), top.id)]);
+            // sealed without the key: the first file fails at the latest
+            // with LOCKED or NOT_ENCRYPTED, before its content counts; the
+            // rest is never read
+            if locked {
+                break;
+            }
+        }
+        let imported = self.guard().transaction(true, |i| {
+            let top = check_import_target(i, into)?;
+            let mut folders: BTreeMap<Vec<u8>, Id> = BTreeMap::from([(Vec::new(), top)]);
             let mut files = 0;
             for (k, item) in items.iter().enumerate() {
                 let Some(size) = item.size else {
@@ -84,16 +124,69 @@ impl Container {
                 };
                 let parent = i.folder_at(&mut folders, above, sealed)?;
                 let name = utf8_name(name)?;
-                let file = i.insert_new_in(|i, id, now| i.create_body(Kind::File, parent, name, sealed, id, now))?;
-                i.write_item(file, size, &|| source.open(k), &media_types[k], sealed)?;
+                let file = i.import_node(Kind::File, parent, name, sealed)?;
+                // An entry's damage fails where reading it failed: content
+                // of up to a chunk, and a size too large to store, before the
+                // checks of writing; longer content when it is hashed, after
+                // them.
+                let early = size <= chunk_size as u64 || i64::try_from(size).is_err();
+                let fails_here = matches!(&failed, Some((at, _)) if *at == k);
+                if fails_here && early {
+                    return Err(failed.take().map(|(_, e)| e).unwrap_or_else(not_staged));
+                }
+                let (vid, now) = (i.ids.next_id(), i.now());
+                let note = VersionOptions::new().sealed(sealed);
+                let plan = i.check_write(vid, file, &media_types[k], &note)?;
+                if fails_here {
+                    return Err(failed.take().map(|(_, e)| e).unwrap_or_else(not_staged));
+                }
+                staging.check_key(plan.key)?;
+                let source = staged.get_mut(k).and_then(Option::as_mut).ok_or_else(not_staged)?;
+                i.apply_write(&plan, size, source, now)?;
                 files += 1;
             }
             Ok(files)
-        })
+        });
+        // dropping the table takes the lock, which the transaction released
+        drop(staged);
+        drop(staging);
+        imported
     }
 }
 
+/// The checks of an import's target: a folder (`NOT_FOUND`,
+/// `NOT_A_FOLDER`); returns its ID.
+fn check_import_target(i: &Inner, into: Id) -> Result<Id> {
+    let top = i.existing(into)?;
+    ensure!(!top.is_file(), Code::NotAFolder, @into, "node {into} is a file");
+    Ok(top.id)
+}
+
+/// Reads file `k` of `source` into `staging`: exactly `size` bytes, else
+/// [`Error::DamagedArchive`].
+fn stage_item<'s, 'a>(staging: &'s Staging<'a>, source: &dyn Source, k: usize, size: u64) -> Result<Staged<'s, 'a>> {
+    if i64::try_from(size).is_err() {
+        return Err(damaged("an entry is too large"));
+    }
+    let reader = source.open(k)?;
+    staging.stage(reader, Some(size)).map_err(|e| e.into_error(from_io))
+}
+
+/// A file whose content was not staged though its entry was reached: a bug.
+fn not_staged() -> Error {
+    Error::Internal("an imported file's content was not staged".into())
+}
+
 impl Inner {
+    /// Creates a node of an import, with a new ID and the time, as
+    /// [`Container::create_folder`] or [`Container::create_file`] would.
+    fn import_node(&self, kind: Kind, parent: Id, name: &str, sealed: bool) -> Result<Id> {
+        let (id, now) = (self.ids.next_id(), self.now());
+        let plan = self.check_create(kind, id, parent, name, sealed)?;
+        self.apply_create(&plan, now)?;
+        Ok(id)
+    }
+
     /// The folder at `path` (`/` between the parts) below the import's
     /// target: found among the folders not in the trash, or created, and
     /// every folder above it too, from the top down. It walks without
@@ -124,119 +217,12 @@ impl Inner {
             )?;
             parent = match existing.first() {
                 Some(&id) => id,
-                None => self.insert_new_in(|i, id, now| i.create_body(Kind::Folder, parent, name, sealed, id, now))?,
+                None => self.import_node(Kind::Folder, parent, name, sealed)?,
             };
             folders.insert(key.to_owned(), parent);
         }
         Ok(parent)
     }
-
-    /// [`Container::write`] for an imported file's content, inside the
-    /// caller's transaction. Content larger than a chunk is read twice: once
-    /// for the hash, once to store it chunk by chunk. The second pass hashes
-    /// again and fails with [`Error::DamagedArchive`] unless it read what the
-    /// first hashed, which rolls back what it stored.
-    pub(crate) fn write_item<'r>(
-        &self,
-        file: Id,
-        size: u64,
-        open: &dyn Fn() -> Result<Box<dyn Read + 'r>>,
-        media_type: &str,
-        sealed: bool,
-    ) -> Result<()> {
-        let note = VersionOptions::new().sealed(sealed);
-        let chunk_size = self.chunk_size;
-        if i64::try_from(size).is_err() {
-            return Err(damaged("an entry is too large"));
-        }
-        if size <= chunk_size as u64 {
-            let mut content = Vec::new();
-            each_piece(open, size, chunk_size, &mut |piece| {
-                content.extend_from_slice(piece);
-                Ok(())
-            })?;
-            let mut source = Bytes { sum: Sha256::digest(&content).into(), content: &content };
-            self.insert_new_in(|i, vid, now| i.write_body(file, size, media_type, &note, &mut source, vid, now))?;
-        } else {
-            let mut source = TwoPasses { open, size, sealed, first: ContentHash([0; 32]) };
-            self.insert_new_in(|i, vid, now| i.write_body(file, size, media_type, &note, &mut source, vid, now))?;
-        }
-        Ok(())
-    }
-}
-
-/// Content read twice: once for the hash, once to store it.
-struct TwoPasses<'a, 'b> {
-    open: &'a dyn Fn() -> Result<Box<dyn Read + 'b>>,
-    size: u64,
-    /// Whether the hash is keyed: sealed content.
-    sealed: bool,
-    first: ContentHash,
-}
-
-impl TwoPasses<'_, '_> {
-    /// The hash of the pieces that pass to `emit`.
-    fn hashed(
-        &self,
-        inner: &Inner,
-        chunk_size: usize,
-        emit: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<ContentHash> {
-        let key = if self.sealed { Some(&inner.key()?.content[..]) } else { None };
-        let mut hashing = Hasher::new(key);
-        each_piece(self.open, self.size, chunk_size, &mut |piece| {
-            hashing.update(piece);
-            emit(piece)
-        })?;
-        Ok(hashing.finish())
-    }
-}
-
-impl ContentSource for TwoPasses<'_, '_> {
-    fn hash(&mut self, inner: &Inner, sealed: bool) -> Result<ContentHash> {
-        self.sealed = sealed;
-        self.first = self.hashed(inner, inner.chunk_size, &mut |_| Ok(()))?;
-        Ok(self.first)
-    }
-
-    fn chunks(&mut self, inner: &Inner, chunk_size: usize, emit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let second = self.hashed(inner, chunk_size, emit)?;
-        if second != self.first {
-            return Err(damaged("content changed or is not as long as declared"));
-        }
-        Ok(())
-    }
-}
-
-/// Reads content in pieces of `piece_size` bytes (the last may be shorter)
-/// and fails once it is longer, or at the end shorter, than `size`.
-fn each_piece<'r>(
-    open: &dyn Fn() -> Result<Box<dyn Read + 'r>>,
-    size: u64,
-    piece_size: usize,
-    f: &mut dyn FnMut(&[u8]) -> Result<()>,
-) -> Result<()> {
-    let mut r = open()?;
-    let mut buf = vec![0u8; (piece_size as u64).min(size.saturating_add(1)).max(1) as usize];
-    let changed = || damaged("content changed or is not as long as declared");
-    let mut total: u64 = 0;
-    loop {
-        let (n, eof) = fill(&mut r, &mut buf).map_err(from_io)?;
-        total += n as u64;
-        if total > size {
-            return Err(changed());
-        }
-        if n > 0 {
-            f(&buf[..n])?;
-        }
-        if eof {
-            break;
-        }
-    }
-    if total != size {
-        return Err(changed());
-    }
-    Ok(())
 }
 
 /// A part of an imported path as a name: `INVALID_NAME` unless it is
@@ -246,16 +232,16 @@ fn utf8_name(name: &[u8]) -> Result<&str> {
 }
 
 /// One entry of an import: a folder (`size` is `None`) or a file.
-struct ImportItem {
+pub(crate) struct ImportItem {
     /// `/` between the parts; the bytes as the archive has them, which
     /// need not be UTF-8: such a name fails at its entry, after the target
     /// and the archive's structure are checked.
-    path: Vec<u8>,
-    size: Option<u64>,
+    pub(crate) path: Vec<u8>,
+    pub(crate) size: Option<u64>,
 }
 
 /// What an import reads: its entries, and the content of each file.
-trait Source {
+pub(crate) trait Source {
     fn items(&self) -> &[ImportItem];
     /// Checks what the source declares of its entries, once the import's
     /// target is checked and before anything is written.
@@ -533,9 +519,9 @@ impl SqlarSource {
 
     fn read(path: &Path) -> Result<SqlarSource> {
         let db = open_database(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-        db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
-        db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-        db.execute_batch("PRAGMA trusted_schema = OFF")?;
+        db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).db()?;
+        db.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false).db()?;
+        db.execute_batch("PRAGMA trusted_schema = OFF").db()?;
         let kind: Option<Vec<u8>> = db
             .query_row("SELECT type FROM sqlite_schema WHERE name = 'sqlar' COLLATE NOCASE", [], |r| {
                 Ok(match r.get_ref(0)? {
@@ -543,7 +529,8 @@ impl SqlarSource {
                     _ => None,
                 })
             })
-            .or_else(|e| if e == rusqlite::Error::QueryReturnedNoRows { Ok(None) } else { Err(e) })?;
+            .or_else(|e| if e == rusqlite::Error::QueryReturnedNoRows { Ok(None) } else { Err(e) })
+            .db()?;
         if kind.as_deref() != Some(b"table") {
             return Err(damaged("not an SQLite Archive: no table sqlar"));
         }
@@ -554,12 +541,12 @@ impl SqlarSource {
                 "SELECT name, mode, mtime, sz, typeof(data), {} FROM sqlar ORDER BY name",
                 rowid.unwrap_or("NULL")
             );
-            let mut stmt = db.prepare(&query)?;
-            let mut found = stmt.query([])?;
-            while let Some(r) = found.next()? {
+            let mut stmt = db.prepare(&query).db()?;
+            let mut found = stmt.query([]).db()?;
+            while let Some(r) = found.next().db()? {
                 if let Some(item) = sqlar_item(r)? {
                     items.push(item);
-                    rows.push(match r.get_ref(5)? {
+                    rows.push(match r.get_ref(5).db()? {
                         ValueRef::Integer(k) => RowKey::Rowid(k),
                         _ => RowKey::Name,
                     });
@@ -579,16 +566,17 @@ fn rowid_name(db: &Connection) -> Result<Option<&'static str>> {
             [],
             |r| r.get(0),
         )
-        .or_else(|e| if e == rusqlite::Error::QueryReturnedNoRows { Ok(false) } else { Err(e) })?;
+        .or_else(|e| if e == rusqlite::Error::QueryReturnedNoRows { Ok(false) } else { Err(e) })
+        .db()?;
     if without_rowid {
         return Ok(None);
     }
     let mut columns = Vec::new();
     {
-        let mut stmt = db.prepare("SELECT name FROM pragma_table_xinfo('sqlar')")?;
-        let mut found = stmt.query([])?;
-        while let Some(r) = found.next()? {
-            if let ValueRef::Text(name) = r.get_ref(0)? {
+        let mut stmt = db.prepare("SELECT name FROM pragma_table_xinfo('sqlar')").db()?;
+        let mut found = stmt.query([]).db()?;
+        while let Some(r) = found.next().db()? {
+            if let ValueRef::Text(name) = r.get_ref(0).db()? {
                 columns.push(name.to_ascii_lowercase());
             }
         }
@@ -600,20 +588,20 @@ fn rowid_name(db: &Connection) -> Result<Option<&'static str>> {
 /// value of the wrong type.
 fn sqlar_item(r: &rusqlite::Row<'_>) -> Result<Option<ImportItem>> {
     let wrong = || damaged("an SQLite Archive row has a value of the wrong type");
-    let ValueRef::Text(raw) = r.get_ref(0)? else {
+    let ValueRef::Text(raw) = r.get_ref(0).db()? else {
         return Err(wrong());
     };
     // checked at the entry, after the target and the whole archive
     let name = raw.to_vec();
     let (ValueRef::Integer(mode), ValueRef::Integer(mtime), ValueRef::Integer(size)) =
-        (r.get_ref(1)?, r.get_ref(2)?, r.get_ref(3)?)
+        (r.get_ref(1).db()?, r.get_ref(2).db()?, r.get_ref(3).db()?)
     else {
         return Err(wrong());
     };
     if size < 0 {
         return Err(wrong());
     }
-    let data_type = r.get_ref(4)?;
+    let data_type = r.get_ref(4).db()?;
     if !matches!(data_type, ValueRef::Text(b"blob" | b"null")) {
         return Err(damaged(format!("the archive entry {:?} is not a BLOB", String::from_utf8_lossy(&name))));
     }
@@ -638,7 +626,7 @@ impl Source for SqlarSource {
         let name = utf8_name(&item.path)?;
         let not_blob = || damaged(format!("the archive entry {name:?} is not a BLOB"));
         let data = |r: &rusqlite::Row<'_>| -> Result<Option<Vec<u8>>> {
-            match r.get_ref(0)? {
+            match r.get_ref(0).db()? {
                 ValueRef::Blob(b) => Ok(Some(b.to_vec())),
                 ValueRef::Null => Ok(None),
                 _ => Err(not_blob()),
@@ -647,14 +635,14 @@ impl Source for SqlarSource {
         let mut stored = None;
         match (self.rows[k], self.rowid) {
             (RowKey::Rowid(row), Some(rowid)) => {
-                let mut stmt = self.db.prepare(&format!("SELECT data FROM sqlar WHERE {rowid} = ?"))?;
+                let mut stmt = self.db.prepare(&format!("SELECT data FROM sqlar WHERE {rowid} = ?")).db()?;
                 let mut found = stmt.query([row]).map_err(|e| damaged(e.to_string()))?;
                 let r = found.next().map_err(|e| damaged(e.to_string()))?.ok_or_else(not_blob)?;
                 stored = data(r)?;
             }
             _ => {
                 // the exact bytes, whatever collation the column has
-                let mut stmt = self.db.prepare("SELECT data FROM sqlar WHERE name = ?1 COLLATE BINARY")?;
+                let mut stmt = self.db.prepare("SELECT data FROM sqlar WHERE name = ?1 COLLATE BINARY").db()?;
                 let mut found = stmt.query([name]).map_err(|e| damaged(e.to_string()))?;
                 let mut rows = 0;
                 while let Some(r) = found.next().map_err(|e| damaged(e.to_string()))? {
@@ -691,25 +679,32 @@ impl<R: Read> Read for Damaged<R> {
 mod tests {
     use super::*;
     use crate::CreateOptions;
-    use std::cell::Cell;
 
-    // An import entry larger than a chunk that changes between the pass that
-    // hashes it and the pass that stores it fails, and nothing is stored
-    // under the first pass's hash.
+    /// One file whose content is not as long as it declares.
+    struct Lying(&'static [u8], Vec<ImportItem>);
+
+    impl Source for Lying {
+        fn items(&self) -> &[ImportItem] {
+            &self.1
+        }
+
+        fn open(&self, _: usize) -> Result<Box<dyn Read + '_>> {
+            Ok(Box::new(self.0))
+        }
+    }
+
+    // An import entry longer or shorter than it declares, within a chunk or
+    // beyond, fails, and nothing is stored.
     #[test]
-    fn imported_content_that_changes_fails() {
+    fn imported_content_of_another_length_fails() {
         let c = Container::create_in_memory(CreateOptions::new().chunk_size(4)).unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
         let before = c.maintenance().dump().unwrap();
-        let opened = Cell::new(0);
-        let open = || -> Result<Box<dyn Read>> {
-            opened.set(opened.get() + 1);
-            let content: &[u8] = if opened.get() == 1 { b"0123456789" } else { b"abcdefghij" };
-            Ok(Box::new(content))
-        };
-        let err = c.change(|i, _| i.write_item(f, 10, &open, "text/plain", false)).unwrap_err();
-        assert!(matches!(err, Error::DamagedArchive(_)), "{err}");
-        assert_eq!(c.maintenance().dump().unwrap(), before, "the failed import left changes");
+        for content in [&b"0123456789x"[..], b"012345678", b"0123"] {
+            let source = Lying(content, vec![ImportItem { path: b"f".to_vec(), size: Some(10) }]);
+            let err = c.import_source(&source, Id::ROOT, ImportOptions::new()).unwrap_err();
+            assert!(matches!(err, Error::DamagedArchive(_)), "{err}");
+            assert_eq!(c.maintenance().dump().unwrap(), before, "the failed import left changes");
+        }
     }
 
     // A file swapped for a link, or for another file, after the folder was

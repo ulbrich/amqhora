@@ -18,7 +18,7 @@ import java.security.MessageDigest
  * @property keys Sorted by ID.
  * @property unlocked Whether this connection holds the data key.
  */
-public data class Dump(
+internal data class Dump(
     val nodes: List<DumpNode>,
     val versions: List<DumpVersion>,
     val blobs: List<DumpBlob>,
@@ -32,7 +32,7 @@ public data class Dump(
     val unlocked: Boolean,
 ) {
     /** The dump as JSON text, in the form of `conformance/README.md`. */
-    public fun toJson(): String = JsonWriter()
+    fun toJson(): String = JsonWriter()
         .apply {
             obj {
                 field("nodes") { array(nodes) { it.write(this) } }
@@ -51,7 +51,7 @@ public data class Dump(
 }
 
 /** One row of the `nodes` table; [name] is `null` for a sealed name while locked. */
-public data class DumpNode(
+internal data class DumpNode(
     val id: String,
     val parent: String?,
     val kind: String,
@@ -90,7 +90,7 @@ public data class DumpNode(
 }
 
 /** One row of the `versions` table. */
-public data class DumpVersion(
+internal data class DumpVersion(
     val id: String,
     val node: String,
     val parent: String?,
@@ -121,7 +121,7 @@ public data class DumpVersion(
 }
 
 /** One stored content with the plain sizes of its chunks in order. */
-public data class DumpBlob(val hash: String, val size: Long, val chunks: List<Long>, val sealed: Boolean) {
+internal data class DumpBlob(val hash: String, val size: Long, val chunks: List<Long>, val sealed: Boolean) {
     internal fun write(w: JsonWriter) {
         w.obj {
             field("hash", hash)
@@ -133,7 +133,7 @@ public data class DumpBlob(val hash: String, val size: Long, val chunks: List<Lo
 }
 
 /** One hard-deleted ID. A version's tombstone also names its file and version string. */
-public data class DumpTombstone(val id: String, val kind: String, val node: String?, val version: String?) {
+internal data class DumpTombstone(val id: String, val kind: String, val node: String?, val version: String?) {
     internal fun write(w: JsonWriter) {
         w.obj {
             field("id", id)
@@ -145,7 +145,7 @@ public data class DumpTombstone(val id: String, val kind: String, val node: Stri
 }
 
 /** One row of `node_properties`; [value] is `null` for a value that is not text. */
-public data class DumpNodeProperty(val node: String, val key: String, val value: String?) {
+internal data class DumpNodeProperty(val node: String, val key: String, val value: String?) {
     internal fun write(w: JsonWriter) {
         w.obj {
             field("node", node)
@@ -156,7 +156,7 @@ public data class DumpNodeProperty(val node: String, val key: String, val value:
 }
 
 /** One row of `extension_tables`. */
-public data class DumpExtension(val name: String, val purpose: String, val owner: String?, val changedAt: Long) {
+internal data class DumpExtension(val name: String, val purpose: String, val owner: String?, val changedAt: Long) {
     internal fun write(w: JsonWriter) {
         w.obj {
             field("name", name)
@@ -168,7 +168,7 @@ public data class DumpExtension(val name: String, val purpose: String, val owner
 }
 
 /** One app property. */
-public data class DumpProperty(val key: String, val value: String) {
+internal data class DumpProperty(val key: String, val value: String) {
     internal fun write(w: JsonWriter) {
         w.obj {
             field("key", key)
@@ -178,7 +178,7 @@ public data class DumpProperty(val key: String, val value: String) {
 }
 
 /** One preview: the SHA-256 and length of its plain image; [hash] is `null` for a sealed preview while locked. */
-public data class DumpPreview(
+internal data class DumpPreview(
     val node: String,
     val maxPx: Long,
     val mediaType: String,
@@ -204,7 +204,7 @@ public data class DumpPreview(
  * One signature without its signature bytes. [payload] holds the signed bytes as stored: JSON text in a valid file,
  * but kept exactly, so that a damaged payload compares as it is; [publicKey] is hex, `null` without one (CMS).
  */
-public class DumpSignature(
+internal class DumpSignature(
     public val id: String,
     public val scope: String,
     public val version: String?,
@@ -244,7 +244,7 @@ public class DumpSignature(
 }
 
 /** One wrapping of the data key, without the wrapped key. */
-public data class DumpKey(
+internal data class DumpKey(
     val id: String,
     val keyId: String,
     val kdf: String,
@@ -371,7 +371,7 @@ private fun Session.dumpExtensionTables(): List<DumpExtension> {
 
 /** The previews; a sealed one's hash only while unlocked. */
 private fun Session.dumpPreviews(): List<DumpPreview> = previewsWhere("ORDER BY node_id, max_px").map { p ->
-    val size = p.image.size - if (p.sealed) minOf(SEALED_OVERHEAD, p.image.size) else 0
+    val size = p.image.size - if (p.sealed) minOf(SEAL_OVERHEAD, p.image.size) else 0
     val hash =
         if (!p.sealed || key != null) toHex(MessageDigest.getInstance("SHA-256").digest(previewImage(p))) else null
     DumpPreview(p.node.hex(), p.maxPx, p.mediaType, hash, size.toLong(), p.createdAt, p.sealed)

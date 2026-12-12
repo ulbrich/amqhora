@@ -34,7 +34,20 @@ public enum class Archive(
 }
 
 /**
- * Options of [Container.import].
+ * Gives the media type of a file an import creates; see [ImportOptions.mediaTypeOf]. From Java, a lambda
+ * `path -> "text/plain"`.
+ */
+public fun interface MediaTypeOf {
+    /**
+     * The media type of the file at [path] inside the archive, with `/` between the parts. Never `null`: a Java
+     * implementation that returns it fails the import with [IllegalArgumentException] before anything is read.
+     */
+    public fun mediaTypeOf(path: String): String
+}
+
+/**
+ * Options of [Container.import]. Two options are equal if [sealed] is and they hold the same [mediaTypeOf] object
+ * (or none): functions are compared by identity, as they cannot be compared by what they do.
  *
  * @property sealed Seals the names and content of everything the import creates; it needs the container unlocked.
  * @property mediaTypeOf Gives the media type of each imported file from its path inside the archive (`/` between the
@@ -43,14 +56,41 @@ public enum class Archive(
  *   the container's lock and starts its transaction, so it may call the container but sees it as it was before the
  *   import.
  */
-public class ImportOptions(public val sealed: Boolean = false, public val mediaTypeOf: ((String) -> String)? = null)
+public class ImportOptions
+    @JvmOverloads
+    public constructor(
+        public val sealed: Boolean = false,
+        public val mediaTypeOf: MediaTypeOf? = null,
+    ) {
+        override fun equals(other: Any?): Boolean =
+            this === other || other is ImportOptions && sealed == other.sealed && mediaTypeOf === other.mediaTypeOf
+
+        override fun hashCode(): Int = 31 * sealed.hashCode() + System.identityHashCode(mediaTypeOf)
+
+        override fun toString(): String = describe(
+            "ImportOptions",
+            "sealed" to sealed,
+            "mediaTypeOf" to if (mediaTypeOf == null) null else "<function>",
+        )
+    }
 
 /**
  * Options of [Maintenance.cleanCopy].
  *
  * @property history Keeps every version that is not in the trash, not only the current one of each file.
  */
-public data class CleanCopyOptions(val history: Boolean = false)
+public class CleanCopyOptions
+    @JvmOverloads
+    public constructor(public val history: Boolean = false) {
+        private fun parts(): List<Any?> = listOf(history)
+
+        override fun equals(other: Any?): Boolean =
+            this === other || other is CleanCopyOptions && parts() == other.parts()
+
+        override fun hashCode(): Int = parts().hashCode()
+
+        override fun toString(): String = describe("CleanCopyOptions", "history" to history)
+    }
 
 /** The Unix modes `sqlite3 -A` writes for directories and files. */
 internal const val SQLAR_DIRECTORY = 0x41ed // 0o40755

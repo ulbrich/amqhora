@@ -2,7 +2,6 @@ package amqhora
 
 import (
 	"crypto/rand"
-	"fmt"
 	"io"
 )
 
@@ -99,11 +98,12 @@ func WithArgon2(memoryKiB, passes uint32) Option {
 	})
 }
 
-// check returns a plain error for an option out of range.
+// check returns an error matching ErrInvalidArgument for an option out of
+// range.
 func (o *openOptions) check() error {
 	if o.argonSet && (o.argonMemory < 8 || o.argonMemory > maxArgon2MemoryKiB || o.argonPasses < 1 ||
 		o.argonPasses > maxArgon2Passes) {
-		return fmt.Errorf("amqhora: Argon2id cost %d KiB, %d passes is not between 8 and %d KiB, 1 and %d passes",
+		return invalidArgument("Argon2id cost %d KiB, %d passes is not between 8 and %d KiB, 1 and %d passes",
 			o.argonMemory, o.argonPasses, maxArgon2MemoryKiB, maxArgon2Passes)
 	}
 	return nil

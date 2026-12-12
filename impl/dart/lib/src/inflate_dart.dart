@@ -58,7 +58,7 @@ const _distanceExtra = [
 /// The order of the code-length code's lengths in a dynamic block header.
 const _codeLengthOrder = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
-Never _damaged(String what) => throw FormatException('Damaged compressed data: $what');
+Never _damaged(String what) => throw DamagedArchiveException('Damaged compressed data: $what');
 
 /// A canonical Huffman code as a table indexed by the next [bits] bits of
 /// input (least significant first): each entry is `symbol << 4 | length`,
@@ -158,7 +158,7 @@ final class _DartInflater {
   int _take(int n) {
     if (_count < n) {
       _fill(n);
-      if (_count < n) throw const FormatException('The compressed data is cut off');
+      if (_count < n) throw const DamagedArchiveException('The compressed data is cut off');
     }
     final value = _bits & ((1 << n) - 1);
     _bits >>= n;
@@ -174,7 +174,7 @@ final class _DartInflater {
     if (entry == 0 || length > _count) {
       // with all of its bits there, no code matches
       if (_count >= code.bits) _damaged('invalid code');
-      throw const FormatException('The compressed data is cut off');
+      throw const DamagedArchiveException('The compressed data is cut off');
     }
     _bits >>= length;
     _count -= length;
@@ -244,7 +244,7 @@ final class _DartInflater {
       if (check != (_b << 16 | _a)) _damaged('incorrect data check');
     }
     if (_count > 0 || _at < _in.length || _more()) {
-      throw const FormatException('Data follows the end of the compressed data');
+      throw const DamagedArchiveException('Data follows the end of the compressed data');
     }
   }
 
@@ -262,7 +262,7 @@ final class _DartInflater {
     }
     while (left > 0) {
       if (_pos - _given >= _outStep) yield _flush()!;
-      if (_at == _in.length && !_more()) throw const FormatException('The compressed data is cut off');
+      if (_at == _in.length && !_more()) throw const DamagedArchiveException('The compressed data is cut off');
       var n = _in.length - _at;
       if (n > left) n = left;
       final room = _given + _outStep - _pos;

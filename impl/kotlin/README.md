@@ -7,9 +7,11 @@ builds with JDK 21 and runs on Java 17 or later, so Android can use it too.
 
 ## Install
 
-The library is not published. Its coordinates are
-`io.github.ulbrich:amqhora`. Build it with `./gradlew build` in this folder,
-or use it from another Gradle build as an included build:
+The library is not published to a public repository yet. Its coordinates are
+`io.github.ulbrich:amqhora`. `./gradlew publishToMavenLocal` in this folder
+puts the jar, a sources jar, a javadoc jar (made by Dokka from the KDoc
+comments) and the POM into `~/.m2`. Or use it from another Gradle build as an
+included build:
 
 ```kotlin
 // settings.gradle.kts
@@ -20,7 +22,12 @@ dependencies { implementation("io.github.ulbrich:amqhora") }
 ```
 
 The version is set once, in `build.gradle.kts`; the build generates
-`PACKAGE_VERSION` from it.
+`PACKAGE_VERSION` from it. Publications are signed only when a key is given:
+the Gradle properties `signingKey` (ASCII-armoured) and `signingPassword`, for
+example as `ORG_GRADLE_PROJECT_signingKey` and
+`ORG_GRADLE_PROJECT_signingPassword`. The POM's list of developers is a
+placeholder until the first release. The jar's manifest names the module
+`io.github.ulbrich.amqhora` (`Automatic-Module-Name`) for the module path.
 
 ## Quick start
 
@@ -79,37 +86,126 @@ The tree and the content are methods of `Container`: `createFolder`,
 | `signatures` | `signVersion`, `signContainer` (any `Ed25519Signer`, such as `SigningKey`), `verify`, `all`, `ofVersion` |
 | `extensions` | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables |
 | `search` | `query`, `refresh`, `drop` |
-| `maintenance` | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage`, `dump` |
+| `maintenance` | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage`, `dumpJson` (the canonical dump of the conformance tests) |
 
-Options are data classes with defaults, passed as the last argument:
+Options are classes with defaults, passed as the last argument:
 `createFile(parent, name)` uses the defaults, `createFile(parent, name,
 NodeOptions(sealedName = true))` does not. `CreateOptions(open = …)` takes the
 `OpenOptions` (clock, ID source, random source, Argon2id cost) of a new
-container. `Container.createInMemory` makes a container in memory.
+container. `Container.createInMemory` makes a container in memory. Java gets
+an overload of each options constructor for every number of leading
+arguments. The top-level constants and functions (`MAX_CHUNK_SIZE`,
+`PACKAGE_VERSION`, `isValidName`, …) are static members of the class
+`Amqhora` in Java. `import` is a keyword in Java, so Java calls
+`Container.import` as `importFrom`.
+
+Results (`Node`, `Version`, `Info`, `KeyInfo`, …) and options are plain
+classes with `equals`, `hashCode` and `toString`, not data classes: a data
+class's `copy` and `componentN` would change their signatures whenever a field
+is added. `toString` shows a sealed name, comment or author as `<sealed>`, so
+logs do not hold what sealing hides. The public API is recorded in `api/amqhora.api` and checked by the
+binary-compatibility validator (`./gradlew apiCheck`, part of `make
+kotlin-lint`); after an intended change, `./gradlew apiDump` writes it again.
+
+An `Id` is a UUID: `Id.of(uuid)` and `id.toUuid()` convert between the two.
 
 ## Errors
 
 - A broken rule of the format is a `FormatException`; its `code` (such as
-  `"NAME_TAKEN"`) is the same in every implementation.
+  `"NAME_TAKEN"`) is the same in every implementation. `AmqhoraException`
+  extends `RuntimeException`, so Java callers catch it without `throws`
+  clauses.
 - Other failures are other subclasses of `AmqhoraException`: SQLite
   (`DatabaseException`), the file system (`StorageException`), a wrong
   argument (`InvalidArgumentException`), a damaged archive on import
   (`DamagedArchiveException`), and a few more for exchange and streaming.
+- A call on a closed container throws `ContainerClosedException`, also one
+  that was running and needs the lock again after a pass without it (a
+  streamed write, an import, an unlock, signing), and `merge` when either
+  container is closed, also `c.merge(c)`. A `ContentReader` whose
+  container was closed fails with a `ContentReadException` holding one.
+- Calls that run Argon2id (`unlock`, `addPassword`, `rekeyWithPassword` and
+  their variants with a key) throw `InterruptedOperationException` if the
+  thread is interrupted: `unlock` checks before each password it tries, the
+  others before and after the derivation, and `rekeyWithPassword` also
+  between the sealed values it checks. Nothing changes, and the interrupt
+  status stays set.
+- A data key that another connection replaced (`rekeyWithPassword` there)
+  is stale: every transaction starts by checking that a wrapping of the key
+  is still stored, and forgets and wipes it if not. The operation then fails
+  with `LOCKED` where it checks for the key, and `isUnlocked` is `false`.
+  Unlock again with a secret of the new key.
+- An `ImportOptions.mediaTypeOf` written in Java that returns `null` fails
+  the import with `IllegalArgumentException` before anything is read.
+- A signer whose signature its own public key does not verify fails with
+  `InvalidArgumentException`, and nothing is stored.
 - A failed operation changes nothing. An operation that would change nothing
   succeeds without a new timestamp or change count.
-- Files are untrusted: damage is `CORRUPT`, never an unchecked exception, and
+- Files are untrusted: damage is `CORRUPT`, never another exception, and
   no walk over a tree, a version chain or an archive path recurses per level.
+
+## Checks and writes
+
+Every operation that changes the container is a check function and an apply
+function in one write transaction. The check function (`checkRename`,
+`checkWrite`, `checkSeal`, …) only reads: it runs the checks in the order of
+[SPECIFICATION.md 3.3](../../SPECIFICATION.md#33-which-error-wins), one per
+line, each naming its error code, and returns what the writes need. The apply
+function only writes: it draws the random bytes, seals and runs the SQL, and
+fails only with SQLite, I/O or the caller's own errors. Nothing is written to
+be rolled back, and nothing is sealed only to check.
+
+Operations that run long or call the caller's code check twice: in a read
+transaction first, then again in the write transaction that applies them. In
+between they hold no lock of the container:
+
+- `writeFrom` and `createFileFrom` stage the stream in a temporary table;
+- `signVersion` and `signContainer` call the signer;
+- `addPassword`, `rekeyWithPassword` and `unlock` run Argon2id. The salt is
+  drawn before it, the nonce of the wrapping after it, in the write
+  transaction. `rekeyWithPassword` checks everything sealed before Argon2id
+  and again in the write transaction. `unlock` installs the key only if the
+  wrapping that opened is still stored as it was read (another password added
+  or removed meanwhile does not matter); otherwise it reads the wrappings and
+  derives again. If they changed twice, the third derivation runs holding the
+  lock, in a read transaction, so `unlock` always ends with the key or a
+  format error code: it can hold the lock for one derivation when keys change
+  concurrently. `addPassword` and `rekeyWithPassword` never derive again: the
+  key-encryption key depends only on the password and the salt, and the data
+  key to wrap is read again in the write transaction;
+- `import` reads, inflates and hashes every file of the archive into a
+  temporary table, one piece at a time. The target is checked before, in a
+  read transaction, and again in the write transaction that imports the
+  entries in order. The checks of each entry (names, `NAME_TAKEN`, depth,
+  media type) stay in that transaction, in the order they always had: an
+  entry that failed to read fails where it is, so that an earlier entry's
+  error wins, and nothing after it is read. Sealed content staged while the
+  container was locked is hashed with the data key in the write transaction,
+  so unlocking during the import does not fail it.
+
+`merge` is one write transaction that checks and writes step by step; if a
+later step fails, the transaction rolls back the earlier ones. Everything it
+reads from the other copy (the root check, the key ID, the rows and the
+chunks of new content) comes from one read transaction on that copy, held
+until the writes are done, so a change to it from another connection
+meanwhile cannot be half seen. Before the first write it checks the chunks
+of every blob it copies: numbered from 0 without gaps, adding up to the
+content's size, and each as long as its size says (sealed: plus the overhead
+of sealing; compressed chunks are not measured). Otherwise it is `CORRUPT`,
+with nothing written. If the merge fails, or the caller's code throws, both
+containers keep the key they had.
 
 ## Concurrency
 
 - The API is synchronous and blocking. A `Container` is `Closeable` and can be
   shared between threads; its operations run one at a time on one SQLite
   connection.
-- The clock, the ID and random sources and `Ed25519Signer.sign` are called
-  while the container's lock is held: they must not call that container.
-- A signer runs outside any transaction of the file, so other connections can
-  work meanwhile; the checks of signing run before and again after it. An
-  exception of the signer is passed on unchanged.
+- The clock and the ID and random sources are called while the container's
+  lock is held: they must not call that container.
+- A signer runs without the container's lock and outside any transaction of
+  the file, so other calls and connections can work meanwhile; the checks of
+  signing run before and again after it. An exception of the signer is passed
+  on unchanged.
 
 ## Platform notes
 
@@ -141,6 +237,7 @@ make kotlin-lint    # ktlint; ./gradlew ktlintFormat in this folder fixes format
 
 `ConformanceTest` runs every case in
 [`../../conformance/`](../../conformance/README.md), merges included;
-`CryptoTest` checks `conformance/crypto.json`.
+`CryptoTest` checks `conformance/crypto.json`. `JavaCallerTest` (in
+`src/test/java`) uses the library as Java code does.
 
 Licence: MIT or Apache-2.0, at your option.

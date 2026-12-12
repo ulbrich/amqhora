@@ -9,12 +9,10 @@ library;
 export 'src/container.dart'
     show
         AmqhoraContainer,
-        AmqhoraCopy,
         AmqhoraArchive,
         AmqhoraExchange,
         AmqhoraConflict,
         AmqhoraConflictKind,
-        AmqhoraMerge,
         AmqhoraMaintenance,
         AmqhoraTrash,
         AmqhoraProperties,
@@ -38,7 +36,6 @@ export 'src/container.dart'
         AmqhoraSignatures,
         AmqhoraProblem,
         AmqhoraProblemKind,
-        AmqhoraStreaming,
         applicationId,
         defaultChunkSize,
         formatVersion,
@@ -56,6 +53,7 @@ export 'src/encryption.dart'
         defaultArgon2Passes;
 export 'src/errors.dart';
 export 'src/files.dart';
+export 'src/isolate.dart';
 export 'src/node.dart';
 export 'src/node_id.dart';
 export 'src/preview.dart';

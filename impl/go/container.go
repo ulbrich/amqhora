@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -43,16 +44,15 @@ const Memory = ":memory:"
 // Container is an open Amqhora container. It is safe for concurrent use; its
 // operations run one at a time on one SQLite connection.
 type Container struct {
-	mu     sync.Mutex
+	sem    chan struct{} // one slot: held by the operation that runs (lock)
 	db     *sql.DB
 	conn   *dbConn // the one connection every operation uses, with its prepared statements
 	clock  Clock
 	ids    IDSource
 	info   Info
-	closed bool
+	closed bool // guarded by sem
 
-	random                   *aheadReader
-	dryRun                   bool // checks only: seal draws nothing from random (CreateFileFrom)
+	random                   io.Reader
 	argonMemory, argonPasses uint32
 	key                      *dataKey // nil while locked
 	serial                   uint64   // the order in which Merge locks two containers
@@ -77,20 +77,20 @@ type Info struct {
 
 // Create makes a new container at path, which must not exist; if creating
 // fails, nothing is left behind. Use Memory for a container in memory. An
-// invalid option returns a plain error, not an *Error.
+// invalid option returns an error matching ErrInvalidArgument.
 func Create(ctx context.Context, path string, opts ...CreateOption) (*Container, error) {
 	o := buildCreateOptions(opts)
 	if err := o.check(); err != nil {
 		return nil, err
 	}
 	if o.chunkSize < 1 || o.chunkSize > MaxChunkSize {
-		return nil, fmt.Errorf("amqhora: chunk size %d is not between 1 and %d", o.chunkSize, MaxChunkSize)
+		return nil, invalidArgument("chunk size %d is not between 1 and %d", o.chunkSize, MaxChunkSize)
 	}
 	if len(o.createdBy) > maxCreatedByBytes || !utf8.ValidString(o.createdBy) {
-		return nil, fmt.Errorf("amqhora: created-by is longer than %d bytes or not valid UTF-8", maxCreatedByBytes)
+		return nil, invalidArgument("created-by is longer than %d bytes or not valid UTF-8", maxCreatedByBytes)
 	}
 	if o.documentType != "" && !ValidMediaType(o.documentType) {
-		return nil, fmt.Errorf("amqhora: document type %q is not a media type", o.documentType)
+		return nil, invalidArgument("document type %q is not a media type", o.documentType)
 	}
 	if path != Memory {
 		// O_EXCL: fails if the file exists, also when another process creates it now
@@ -123,8 +123,8 @@ func Create(ctx context.Context, path string, opts ...CreateOption) (*Container,
 // Open opens an existing container at path. It returns ErrNotAContainer if
 // the file is not one (also a directory, or if its schema has unknown
 // triggers or views or lacks a part), ErrCorrupt if it is damaged, and
-// ErrUnsupportedVersion if it needs a newer version of this package. An invalid option returns a plain
-// error, not an *Error.
+// ErrUnsupportedVersion if it needs a newer version of this package. An
+// invalid option returns an error matching ErrInvalidArgument.
 func Open(ctx context.Context, path string, opts ...OpenOption) (*Container, error) {
 	o := buildOpenOptions(opts)
 	if err := o.check(); err != nil {
@@ -143,7 +143,7 @@ func Open(ctx context.Context, path string, opts ...OpenOption) (*Container, err
 	if c.info, err = c.check(ctx); err != nil {
 		c.Close()
 		if se := (*sqlite.Error)(nil); errors.As(err, &se) && se.Code()&0xff == sqlite3.SQLITE_CORRUPT {
-			return nil, fail(CodeCorrupt, "%v", err)
+			return nil, failWith(CodeCorrupt, err, "SQLite finds damage")
 		}
 		return nil, err
 	}
@@ -205,7 +205,7 @@ func connect(ctx context.Context, path string, o openOptions) (*Container, error
 			return nil, err
 		}
 	}
-	c := &Container{db: db, conn: newDBConn(conn), clock: o.clock, ids: o.ids, random: newAheadReader(o.random),
+	c := &Container{sem: make(chan struct{}, 1), db: db, conn: newDBConn(conn), clock: o.clock, ids: o.ids, random: o.random,
 		argonMemory: o.argonMemory, argonPasses: o.argonPasses, serial: containers.Add(1)}
 	// Settings every connection needs; SQLite does not store them in the file.
 	// busy_timeout: wait up to 5 s for another connection's write instead of
@@ -288,7 +288,7 @@ func (c *Container) check(ctx context.Context) (Info, error) {
 		// SQLITE_NOTADB: not a database at all. Anything else (busy, I/O, the
 		// context) is not about the file's kind and passes through.
 		if se := (*sqlite.Error)(nil); errors.As(err, &se) && se.Code()&0xff == sqlite3.SQLITE_NOTADB {
-			return Info{}, fail(CodeNotAContainer, "not a database")
+			return Info{}, failWith(CodeNotAContainer, err, "not a database")
 		}
 		return Info{}, err
 	}
@@ -399,14 +399,20 @@ func compareVersions(a, b string) int {
 	return 0
 }
 
-// Close closes the container. Closing it again does nothing.
+// Close closes the container; it waits for the operation that runs. Closing
+// it again does nothing. Every other method that returns an error then
+// returns ErrClosed (see ErrClosed for the few without one).
 func (c *Container) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.sem <- struct{}{}
+	defer func() { <-c.sem }()
 	if c.closed {
 		return nil
 	}
 	c.closed = true
+	if c.key != nil {
+		c.key.wipe()
+		c.key = nil
+	}
 	return errors.Join(c.conn.Close(), c.db.Close())
 }
 
@@ -490,16 +496,22 @@ func (c *Container) Properties() Properties { return Properties{c} }
 // All returns the app's own container metadata.
 func (g Properties) All(ctx context.Context) (map[string]string, error) {
 	c := g.c
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	return stringMap(c.conn.QueryContext(ctx, "SELECT key, value FROM container_properties"))
 }
 
 // Get returns the value of one app property; ok is false if it is not set.
 func (g Properties) Get(ctx context.Context, key string) (value string, ok bool, err error) {
 	c := g.c
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	err = c.conn.QueryRowContext(ctx, "SELECT value FROM container_properties WHERE key = ?", key).Scan(&value)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
@@ -517,16 +529,24 @@ func (g Properties) Get(ctx context.Context, key string) (value string, ok bool,
 // 64 KiB, both valid UTF-8; otherwise it returns ErrInvalidProperty.
 func (g Properties) Set(ctx context.Context, key, value string) error {
 	c := g.c
-	if len(key) < 1 || len(key) > maxPropertyKeyBytes || !utf8.ValidString(key) {
-		return fail(CodeInvalidProperty, "invalid property key %q", key)
-	}
-	if len(value) > maxPropertyValueBytes || !utf8.ValidString(value) {
-		return fail(CodeInvalidProperty, "invalid value for property %q", key)
+	if err := checkSetProperty(key, value); err != nil {
+		return err
 	}
 	return c.change(ctx, func(int64) error {
 		_, err := c.conn.ExecContext(ctx, "INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)", key, value)
 		return err
 	})
+}
+
+// checkSetProperty runs the checks of Properties.Set, which need no
+// container. Order: SPECIFICATION 3.3, set_property.
+func checkSetProperty(key, value string) error {
+	if err := ensure(len(key) >= 1 && len(key) <= maxPropertyKeyBytes && utf8.ValidString(key), CodeInvalidProperty,
+		"invalid property key %q", key); err != nil {
+		return err
+	}
+	return ensure(len(value) <= maxPropertyValueBytes && utf8.ValidString(value), CodeInvalidProperty,
+		"invalid value for property %q", key)
 }
 
 // Remove removes an app property; nothing happens if it is not set.
@@ -539,14 +559,79 @@ func (g Properties) Remove(ctx context.Context, key string) error {
 }
 
 // ---------------------------------------------------------------------------
-// Transactions and shared helpers; the caller holds c.mu.
+// The lock, transactions and shared helpers; the caller holds the lock.
+
+// lock waits until no other operation of this container runs, or until ctx
+// ends (ctx.Err()), and returns the function that lets the next one run,
+// which does nothing when called again: defer it right away. It
+// returns ErrClosed after Close. Operations run one at a time: they share
+// one SQLite connection and the data key.
+func (c *Container) lock(ctx context.Context) (unlock func(), err error) {
+	if unlock, err = c.acquire(ctx); err != nil {
+		return nil, err
+	}
+	// for what runs without a transaction; transaction checks again in its
+	// snapshot
+	if err := c.dropStaleKey(ctx); err != nil {
+		unlock()
+		return nil, err
+	}
+	if afterStaleCheckHook != nil {
+		afterStaleCheckHook()
+	}
+	return unlock, nil
+}
+
+// afterStaleCheckHook, if set, runs in lock after the check for a stale data
+// key, with the lock held; for tests (see firstPassHook).
+var afterStaleCheckHook func()
+
+// acquire is lock without the check for a stale data key: for Lock, which
+// must not depend on a query; for IsUnlocked, which runs the check itself and
+// ignores its error; and for the statements on a staging table, which need
+// no data key.
+func (c *Container) acquire(ctx context.Context) (unlock func(), err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case c.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if c.closed {
+		<-c.sem
+		return nil, ErrClosed
+	}
+	// idempotent: an operation may release the lock early (two-pass
+	// operations, derivations) and again in a deferred call, also after a
+	// panic, without releasing the lock of the operation that runs then
+	var once sync.Once
+	return func() { once.Do(func() { <-c.sem }) }, nil
+}
+
+// firstPassHook, if set, runs inside the first pass of a two-pass operation
+// (the checks before the long work), with the lock held; for tests. The test
+// hooks (this, beforeDerive, mergeHook, beforeImportRead) are package
+// variables: a test that sets one must not call t.Parallel, nor may any
+// test that could run while it is set.
+var firstPassHook func()
+
+func runFirstPassHook() {
+	if firstPassHook != nil {
+		firstPassHook()
+	}
+}
 
 func (c *Container) now() int64 { return c.clock.Now().UnixMilli() }
 
 // change runs body in a write transaction with the time of the call.
 func (c *Container) change(ctx context.Context, body func(now int64) error) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	now := c.now()
 	return c.transaction(ctx, true, func() error { return body(now) })
 }
@@ -554,53 +639,35 @@ func (c *Container) change(ctx context.Context, body func(now int64) error) erro
 // view runs body in a read transaction, so that it sees one state of the
 // container.
 func (c *Container) view(ctx context.Context, body func() error) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return c.transaction(ctx, false, body)
 }
 
-// insertNew runs body in a write transaction with a new ID, after checking
-// that the ID is unused, and returns the ID.
-func (c *Container) insertNew(ctx context.Context, body func(id ID, now int64) error) (ID, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.insertNewLocked(ctx, body)
-}
-
-// insertNewLocked is insertNew for a caller that holds c.mu already, e.g. to
-// change c.key after the commit without another caller seeing it before.
-func (c *Container) insertNewLocked(ctx context.Context, body func(id ID, now int64) error) (ID, error) {
-	return c.insertNewPrepared(ctx, nil, body)
-}
-
-// insertNewPrepared is insertNewLocked that runs prepare with the new ID
-// before the write transaction, for work that should not hold the write lock.
-func (c *Container) insertNewPrepared(ctx context.Context, prepare func(id ID), body func(id ID, now int64) error) (ID, error) {
-	id := c.ids.NextID()
-	now := c.now()
-	if prepare != nil {
-		prepare(id)
+// writeTx runs body in a write transaction.
+func (c *Container) writeTx(ctx context.Context, body func() error) error {
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return err
 	}
-	err := c.transaction(ctx, true, func() error {
-		if err := c.checkNewID(ctx, id); err != nil {
-			return err
-		}
-		return body(id, now)
-	})
+	defer unlock()
+	return c.transaction(ctx, true, body)
+}
+
+// insertNew draws a new ID and the time and runs body with them in a write
+// transaction, and returns the ID. body checks the ID first (checkNewID).
+func (c *Container) insertNew(ctx context.Context, body func(id ID, now int64) error) (ID, error) {
+	unlock, err := c.lock(ctx)
 	if err != nil {
 		return ID{}, err
 	}
-	return id, nil
-}
-
-// insertNewIn is insertNew inside a write transaction the caller runs.
-func (c *Container) insertNewIn(ctx context.Context, body func(id ID, now int64) error) (ID, error) {
+	defer unlock()
 	id := c.ids.NextID()
 	now := c.now()
-	if err := c.checkNewID(ctx, id); err != nil {
-		return ID{}, err
-	}
-	if err := body(id, now); err != nil {
+	if err := c.transaction(ctx, true, func() error { return body(id, now) }); err != nil {
 		return ID{}, err
 	}
 	return id, nil
@@ -622,6 +689,9 @@ func (c *Container) transaction(ctx context.Context, write bool, body func() err
 			_, _ = c.conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		}
 	}()
+	if err := c.dropStaleKey(ctx); err != nil {
+		return err
+	}
 	if err := body(); err != nil {
 		return err
 	}
@@ -629,6 +699,26 @@ func (c *Container) transaction(ctx context.Context, write bool, body func() err
 		return err
 	}
 	committed = true
+	return nil
+}
+
+// dropStaleKey wipes and forgets the data key if its key_id is no longer in
+// encryption_keys: another connection rekeyed (SPECIFICATION 2.11). The
+// operation then sees the container locked and fails with ErrLocked where it
+// checks for the key, so nothing is sealed with a key no wrapping holds and
+// no sealed value reads as damaged. The caller holds the lock; in a
+// transaction, the query sees its snapshot. One indexed lookup, only while
+// unlocked.
+func (c *Container) dropStaleKey(ctx context.Context) error {
+	if c.key == nil {
+		return nil
+	}
+	found, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE key_id = ?)", c.key.id[:])
+	if err != nil || found {
+		return err
+	}
+	c.key.wipe()
+	c.key = nil
 	return nil
 }
 
@@ -659,6 +749,27 @@ func (c *Container) flag(ctx context.Context, query string, args ...any) (bool, 
 	var v bool
 	err := c.conn.QueryRowContext(ctx, query, args...).Scan(&v)
 	return v, err
+}
+
+// ensure is a check of an operation: nil if ok holds, else an *Error with
+// code. The check functions (check…) name each check's code at its call.
+func ensure(ok bool, code Code, format string, args ...any) error {
+	if ok {
+		return nil
+	}
+	return fail(code, format, args...)
+}
+
+// refuse is a check that asks the database whether something forbids the
+// operation: refuse(code, …)(found, err) is err if set, else an *Error with
+// code if found.
+func refuse(code Code, format string, args ...any) func(found bool, err error) error {
+	return func(found bool, err error) error {
+		if err != nil || !found {
+			return err
+		}
+		return fail(code, format, args...)
+	}
 }
 
 // or returns err if it is set, else failure: for checks that can fail with a

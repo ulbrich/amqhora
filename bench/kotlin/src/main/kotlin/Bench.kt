@@ -144,7 +144,7 @@ fun size(name: String, file: Path) {
 }
 
 fun takeDump(name: String, c: Container) {
-    if (dumpFile != null) dumps[name] = c.maintenance.dump().toJson()
+    if (dumpFile != null) dumps[name] = c.maintenance.dumpJson()
 }
 
 fun hashAll(parts: List<ByteArray>): String {

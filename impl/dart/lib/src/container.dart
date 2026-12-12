@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math' show max, min;
 import 'dart:typed_data';
 
+import 'package:meta/meta.dart' show visibleForTesting;
 import 'package:sqlite3/common.dart';
 import 'package:sqlite3/sqlite3.dart' show OpenMode, sqlite3;
 
@@ -66,7 +67,7 @@ const maxChunkSize = 64 * 1024 * 1024;
 /// The API is synchronous. Use it from one isolate at a time.
 final class AmqhoraContainer {
   AmqhoraContainer._(
-    this._db,
+    this._database,
     this._clock,
     this._ids,
     this._ownsDatabase,
@@ -75,9 +76,20 @@ final class AmqhoraContainer {
     this._random,
     this._argon2MemoryKiB,
     this._argon2Passes,
-  );
+  ) {
+    // useNativeHashing is per isolate: this one may not be the one that
+    // loaded [_sodiumOrNull]
+    if (_sodiumOrNull case final sodium?) useSodiumForHashing(sodium);
+  }
 
-  final CommonDatabase _db;
+  final CommonDatabase _database;
+
+  /// Set by [close]; every call afterwards fails.
+  var _closed = false;
+
+  /// The connection; [ContainerClosedException] after [close]. Every
+  /// operation reaches the database through it.
+  CommonDatabase get _db => _closed ? throw const ContainerClosedException() : _database;
   final Clock _clock;
   final IdSource _ids;
   final bool _ownsDatabase;
@@ -86,12 +98,36 @@ final class AmqhoraContainer {
   final int _argon2MemoryKiB;
   final int _argon2Passes;
 
-  /// The data key; `null` while locked.
-  DataKey? _key;
+  /// The data key; `null` while locked. Read it through [_key].
+  DataKey? _keyHeld;
 
-  /// Checks only, in a transaction that is rolled back: [_seal] draws
-  /// nothing ([AmqhoraStreaming.createFileFrom]).
-  bool _dryRun = false;
+  /// The data key, `null` while locked. In a transaction it is checked once
+  /// that its `key_id` is still in `encryption_keys` (SPECIFICATION 2.11):
+  /// if another connection replaced it, the key is wiped and forgotten, and
+  /// the operation fails with `LOCKED` where it needs the key.
+  DataKey? get _key {
+    final key = _keyHeld;
+    if (key == null || _closed || _database.autocommit) return key;
+    if (_transactionDepth > 0 && _keyCheckedIn == _transactionSerial) return key;
+    if (!_flag('SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE key_id = ?)', [key.id])) {
+      key.wipe();
+      _keyHeld = null;
+      return null;
+    }
+    _keyCheckedIn = _transactionSerial;
+    return key;
+  }
+
+  /// Sets the data key, checked for the current transaction.
+  set _key(DataKey? key) {
+    _keyHeld = key;
+    _keyCheckedIn = _transactionSerial;
+  }
+
+  /// How deep [_transaction] calls are nested, and how many outermost ones
+  /// there were: a key checked in transaction [_keyCheckedIn] is not checked
+  /// again in it.
+  var _transactionDepth = 0, _transactionSerial = 0, _keyCheckedIn = -1;
 
   /// `PRAGMA data_version` when `cache_search` was last made or refreshed on
   /// this connection; `null` if the index is not trusted.
@@ -153,7 +189,7 @@ final class AmqhoraContainer {
       'chunk_size': '$chunkSize',
       'document_type': ?documentType,
     };
-    _configure(db);
+    final limits = _configure(db);
     // No effect inside a transaction, so before it; the schema repeats it. On
     // a database that was written to before (even if it is empty now) the
     // setting needs a VACUUM, which WAL mode does not allow.
@@ -162,7 +198,7 @@ final class AmqhoraContainer {
     if (db.select('PRAGMA auto_vacuum').first.values.first != 2) {
       throw ArgumentError.value(db, 'db', 'Cannot turn on incremental auto-vacuum (WAL mode?)');
     }
-    _inTransaction(db, 'BEGIN IMMEDIATE', () {
+    _inTransaction(db, db.execute, write: true, () {
       db.execute(schemaSql);
       for (final MapEntry(:key, :value) in meta.entries) {
         db.execute('INSERT INTO meta (key, value) VALUES (?, ?)', [key, value]);
@@ -178,7 +214,7 @@ final class AmqhoraContainer {
       clock,
       idSource,
       ownsDatabase,
-      _readInfo(meta),
+      _readInfo(meta, limitsEnforced: limits),
       sodium,
       random ?? SecureRandomSource(),
       argon2MemoryKiB,
@@ -190,6 +226,11 @@ final class AmqhoraContainer {
   /// one (also if its schema has unknown triggers or views or lacks a part),
   /// `CORRUPT` if it is damaged, and `UNSUPPORTED_VERSION` if it needs a
   /// newer version of this library. With [ownsDatabase], [close] closes [db].
+  ///
+  /// With [requireLimits], it throws an [UnsupportedError] before reading
+  /// anything if the SQLite library cannot bound the length of values and
+  /// SQL statements (rule R10, [ContainerInfo.limitsEnforced]): use it for
+  /// files from elsewhere.
   static AmqhoraContainer open(
     CommonDatabase db, {
     Clock clock = const SystemClock(),
@@ -199,11 +240,15 @@ final class AmqhoraContainer {
     RandomSource? random,
     int argon2MemoryKiB = defaultArgon2MemoryKiB,
     int argon2Passes = defaultArgon2Passes,
+    bool requireLimits = false,
   }) {
     // the reader limits of R10: a password must open in every reader
     RangeError.checkValueInInterval(argon2MemoryKiB, 8, maxArgon2MemoryKiB, 'argon2MemoryKiB');
     RangeError.checkValueInInterval(argon2Passes, 1, maxArgon2Passes, 'argon2Passes');
-    _configure(db);
+    final limits = _configure(db);
+    if (requireLimits && !limits) {
+      throw UnsupportedError('This SQLite library cannot bound the length of values (sqlite3_limit, rule R10)');
+    }
     final Map<String, String> meta;
     try {
       final appId = db.select('PRAGMA application_id').first.values.first as int;
@@ -237,7 +282,7 @@ final class AmqhoraContainer {
       if (e.resultCode != 26) rethrow;
       _fail(AmqhoraErrorCode.notAContainer, e.message);
     }
-    final info = _readInfo(meta);
+    final info = _readInfo(meta, limitsEnforced: limits);
     if (_compareVersions(info.minReaderVersion, formatVersion) > 0) {
       _fail(AmqhoraErrorCode.unsupportedVersion, 'The container needs a reader for version ${info.minReaderVersion}');
     }
@@ -317,7 +362,7 @@ final class AmqhoraContainer {
 
   /// Checks and parses the `meta` table; anything missing or malformed means
   /// the database is not a container.
-  static ContainerInfo _readInfo(Map<String, String> meta) {
+  static ContainerInfo _readInfo(Map<String, String> meta, {required bool limitsEnforced}) {
     Never broken(String key) => _fail(AmqhoraErrorCode.notAContainer, 'meta.$key is missing or malformed');
     String required(String key) => meta[key] ?? broken(key);
     if (meta['format'] != 'amqhora') broken('format');
@@ -343,22 +388,25 @@ final class AmqhoraContainer {
       createdBy: meta['created_by'] ?? '',
       chunkSize: chunkSize,
       documentType: meta['document_type'],
+      limitsEnforced: limitsEnforced,
     );
   }
 
   /// Settings every connection needs; SQLite does not store them in the file.
   /// `foreign_keys` has no effect inside a transaction, so the caller must
-  /// not have one open.
-  static void _configure(CommonDatabase db) {
+  /// not have one open. Returns whether the lengths of values and SQL are
+  /// bounded ([makeDefensive]).
+  static bool _configure(CommonDatabase db) {
     if (!db.autocommit) {
       throw StateError('Create or open a container outside a transaction');
     }
-    makeDefensive(db); // rule R10
+    final limits = makeDefensive(db); // rule R10
     db.execute('PRAGMA foreign_keys = ON');
     db.execute('PRAGMA trusted_schema = OFF');
     db.execute('PRAGMA secure_delete = ON');
     // Wait up to 5 s for another connection's write instead of failing at once.
     db.execute('PRAGMA busy_timeout = 5000');
+    return limits;
   }
 
   /// Compares versions like `1.0` and `1.2`; both match `[0-9]+(\.[0-9]+)*`.
@@ -376,12 +424,26 @@ final class AmqhoraContainer {
     return 0;
   }
 
-  /// Frees the statements the container keeps prepared, and closes the
-  /// database if this container owns it.
+  /// Wipes the data key, frees the statements the container keeps prepared,
+  /// and closes the database if this container owns it. Every later call,
+  /// also the second pass of a streamed write and a stream still reading,
+  /// throws [ContainerClosedException], whether or not the container owns
+  /// the database. Closing again does nothing.
   void close() {
+    if (_closed) return;
+    _closed = true;
+    _keyHeld?.wipe();
+    _keyHeld = null;
     _clearStatements();
-    if (_ownsDatabase) _db.close();
+    if (_ownsDatabase) _database.close();
+    closeForTesting?.call();
   }
+
+  /// Runs [body] in one read transaction (a savepoint inside one of the
+  /// caller's), so that every read in it sees the container as it was when
+  /// it started, and returns its result: a consistent view across several
+  /// calls, and one transaction instead of one per call.
+  T readTransaction<T>(T Function() body) => _transaction(write: false, body);
 
   // ---------------------------------------------------------------------------
   // Groups of operations beyond the tree, content and versions
@@ -414,29 +476,64 @@ final class AmqhoraContainer {
   /// Checking, repairing and compacting the file, clean copies and the dump.
   AmqhoraMaintenance get maintenance => AmqhoraMaintenance._(this);
 
+  /// Exporting to and importing from folders, ZIP files and SQLite Archives.
+  AmqhoraExchange get exchange => AmqhoraExchange._(this);
+
+  /// Merges [other], another copy of this container, into this one, in one
+  /// transaction, and returns the conflicts it fixed that changed this copy.
+  /// [other] does not change. The result does not depend on which copy
+  /// merges which: `a.merge(b)` leaves `a` as `b.merge(a)` leaves `b`, and
+  /// merging again changes nothing and reports nothing. Only what differs is
+  /// written.
+  ///
+  /// Fails, in this order, with `OTHER_CONTAINER` for another container,
+  /// `CORRUPT` if the root of either copy is damaged (the node with the
+  /// root's ID is missing, has a tombstone, is not of type root or has a
+  /// parent), `WRONG_KEY` if the copies have different data keys, and
+  /// `LOCKED` if they have keys and neither is unlocked. Afterwards this container is unlocked if either
+  /// was. Taking the key of [other] that way needs to run outside a
+  /// transaction of the caller ([StateError]): a rollback could not take it
+  /// back.
+  List<AmqhoraConflict> merge(AmqhoraContainer other) => _merge(other);
+
   // ---------------------------------------------------------------------------
   // App properties
 
-  Map<String, String> get _properties => {
-    for (final row in _exact('$_propertySelect ORDER BY key')) row['key'] as String: row['value'] as String,
-  };
+  Map<String, String> get _properties => _transaction(write: false, () {
+    return {for (final row in _exact('$_propertySelect ORDER BY key')) row['key'] as String: row['value'] as String};
+  });
 
-  String? _property(String key) => _exact('$_propertySelect WHERE key = ?', [key]).firstOrNull?['value'] as String?;
+  String? _property(String key) => _transaction(
+    write: false,
+    () => _exact('$_propertySelect WHERE key = ?', [key]).firstOrNull?['value'] as String?,
+  );
 
   static final _propertySelect = 'SELECT ${exactColumn('key')}, ${exactColumn('value')} FROM container_properties';
 
-  void _setProperty(String key, String value) {
-    final keyLength = utf8Length(key);
-    final valueLength = utf8Length(value);
-    if (keyLength == null || keyLength < 1 || keyLength > maxPropertyKeyBytes) {
-      _fail(AmqhoraErrorCode.invalidProperty, 'Invalid property key "$key"');
-    }
-    if (valueLength == null || valueLength > maxPropertyValueBytes) {
-      _fail(AmqhoraErrorCode.invalidProperty, 'Invalid value for property "$key"');
-    }
-    _transaction(() => _run('INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)', [key, value]));
+  void _setProperty(String key, String value) => _transaction(() {
+    _checkSetProperty(key, value);
+    _run('INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)', [key, value]);
+  });
+
+  /// Order: SPECIFICATION 3.3, `set_property`.
+  static void _checkSetProperty(String key, String value) {
+    _ensure(_validPropertyKey(key), AmqhoraErrorCode.invalidProperty, 'Invalid property key "$key"');
+    _ensure(_validPropertyValue(value), AmqhoraErrorCode.invalidProperty, 'Invalid value for property "$key"');
   }
 
+  /// Whether [key] is a valid property key: 1 to 255 bytes of UTF-8.
+  static bool _validPropertyKey(String key) {
+    final length = utf8Length(key);
+    return length != null && length >= 1 && length <= maxPropertyKeyBytes;
+  }
+
+  /// Whether [value] is a valid property value: at most 64 KiB of UTF-8.
+  static bool _validPropertyValue(String value) {
+    final length = utf8Length(value);
+    return length != null && length <= maxPropertyValueBytes;
+  }
+
+  // order: SPECIFICATION 3.3, `remove_property`: no checks, never fails
   void _removeProperty(String key) => _transaction(() => _run('DELETE FROM container_properties WHERE key = ?', [key]));
 
   // ---------------------------------------------------------------------------
@@ -446,10 +543,10 @@ final class AmqhoraContainer {
   AmqhoraNode get root => node(NodeId.root)!;
 
   /// The node with this ID, also if it is in the trash, or `null`.
-  AmqhoraNode? node(NodeId id) {
+  AmqhoraNode? node(NodeId id) => _transaction(write: false, () {
     final row = _exact('$_nodeSelect WHERE id = ?', [id.bytes]).firstOrNull;
     return row == null ? null : _nodeFromRow(row);
-  }
+  });
 
   /// A node's role: what it means to the app, such as `main-document` (the
   /// column `nodes.role`, which the format copies but does not interpret);
@@ -480,12 +577,15 @@ final class AmqhoraContainer {
     return [for (final f in found) f.node];
   });
 
-  bool _isInTrash(NodeId id) => _flag(
-    'WITH RECURSIVE up(id) AS ('
-    '  SELECT ?'
-    '  UNION SELECT n.parent_id FROM nodes n JOIN up ON n.id = up.id WHERE n.parent_id IS NOT NULL'
-    ') SELECT EXISTS (SELECT 1 FROM up JOIN nodes n ON n.id = up.id WHERE n.deleted_at IS NOT NULL)',
-    [id.bytes],
+  bool _isInTrash(NodeId id) => _transaction(
+    write: false,
+    () => _flag(
+      'WITH RECURSIVE up(id) AS ('
+      '  SELECT ?'
+      '  UNION SELECT n.parent_id FROM nodes n JOIN up ON n.id = up.id WHERE n.parent_id IS NOT NULL'
+      ') SELECT EXISTS (SELECT 1 FROM up JOIN nodes n ON n.id = up.id WHERE n.deleted_at IS NOT NULL)',
+      [id.bytes],
+    ),
   );
 
   /// The node at a `/`-separated path from the root, e.g. `Docs/readme.md`,
@@ -529,35 +629,53 @@ final class AmqhoraContainer {
 
   // ---------------------------------------------------------------------------
   // Changing the tree
+  //
+  // Every operation that changes the container has the same shape: a check
+  // function `_check…` that only reads and runs the checks in the order of
+  // SPECIFICATION 3.3, one per line, each naming its error code, and returns
+  // what the writes need (`null`: nothing changes); then an apply function
+  // `_apply…` that only writes, draws random bytes and seals. The operation
+  // runs both in one write transaction.
 
-  /// Creates a folder in [parent] (the root by default) and returns its ID.
-  /// With [sealedName], its name is sealed, now and after every rename; that
-  /// needs the container unlocked (`NOT_ENCRYPTED` without any key, `LOCKED`).
-  NodeId createFolder(String name, {NodeId? parent, bool sealedName = false}) =>
-      _create(NodeKind.folder, parent ?? NodeId.root, name, sealedName);
+  /// Creates a folder in the folder [into] (the root by default) and
+  /// returns its ID. With [sealedName], its name is sealed, now and after
+  /// every rename; that needs the container unlocked (`NOT_ENCRYPTED` without
+  /// any key, `LOCKED`).
+  NodeId createFolder(String name, {NodeId? into, bool sealedName = false}) =>
+      _create(NodeKind.folder, into ?? NodeId.root, name, sealedName);
 
-  /// Creates a file without content in [parent] (the root by default) and
-  /// returns its ID. [write] adds content. [sealedName] as for [createFolder].
-  NodeId createFile(String name, {NodeId? parent, bool sealedName = false}) =>
-      _create(NodeKind.file, parent ?? NodeId.root, name, sealedName);
+  /// Creates a file without content in the folder [into] (the root by
+  /// default) and returns its ID. [write] adds content. [sealedName] as for
+  /// [createFolder].
+  NodeId createFile(String name, {NodeId? into, bool sealedName = false}) =>
+      _create(NodeKind.file, into ?? NodeId.root, name, sealedName);
 
   NodeId _create(NodeKind kind, NodeId parent, String name, bool sealed) {
     final id = _ids.next();
     final now = _now();
-    _transaction(() => _createBody(kind, id, parent, name, sealed, now));
+    _transaction(() {
+      _checkCreate(id, parent, name, sealed);
+      _applyCreate(kind, id, parent, name, sealed, now);
+    });
     return id;
   }
 
-  /// What [_create] does inside its transaction.
-  void _createBody(NodeKind kind, NodeId id, NodeId parent, String name, bool sealed, int now) {
-    _checkNewId(id);
-    _checkName(name);
-    final p = node(parent) ?? _fail(AmqhoraErrorCode.notFound, 'No parent $parent');
-    if (p.isFile) _fail(AmqhoraErrorCode.notAFolder, 'Node $parent is a file');
-    if (_isInTrash(parent)) _fail(AmqhoraErrorCode.inTrash, 'The parent is in the trash');
-    _keyForName(sealed, parent, sealed, id);
-    if (_nameTaken(parent, name, _nameMac(name), id)) _fail(AmqhoraErrorCode.nameTaken, 'The name exists in $parent');
-    if (_depth(parent) + 1 > maxDepth) _fail(AmqhoraErrorCode.nestedTooDeep, 'More than $maxDepth levels deep');
+  /// Order: SPECIFICATION 3.3, `create_folder` and `create_file`.
+  void _checkCreate(NodeId id, NodeId parent, String name, bool sealed) {
+    _ensure(!_idUsed(id), AmqhoraErrorCode.idTaken, 'ID $id is in use');
+    _ensure(!_idBuried(id), AmqhoraErrorCode.hardDeleted, 'ID $id was hard-deleted');
+    _ensure(isValidName(name), AmqhoraErrorCode.invalidName, _invalidName(name));
+    final p = _need(node(parent), AmqhoraErrorCode.notFound, 'No parent $parent');
+    _ensure(!p.isFile, AmqhoraErrorCode.notAFolder, 'Node $parent is a file');
+    _ensure(!_isInTrash(parent), AmqhoraErrorCode.inTrash, 'The parent is in the trash');
+    final needsKey = sealed || _otherKindOfName(parent, sealed, except: id);
+    _ensure(!needsKey || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!needsKey || _key != null, AmqhoraErrorCode.locked, _locked);
+    _ensure(!_nameTaken(parent, name, _nameMac(name), id), AmqhoraErrorCode.nameTaken, 'The name exists in $parent');
+    _ensure(_depth(parent) + 1 <= maxDepth, AmqhoraErrorCode.nestedTooDeep, 'More than $maxDepth levels deep');
+  }
+
+  void _applyCreate(NodeKind kind, NodeId id, NodeId parent, String name, bool sealed, int now) {
     final (value, mac) = _storedName(id, name, sealed);
     _run(
       'INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) '
@@ -570,18 +688,32 @@ final class AmqhoraContainer {
   void rename(NodeId id, String name) {
     final now = _now();
     _transaction(() {
-      final n = _existing(id);
-      if (n.isRoot) _fail(AmqhoraErrorCode.isRoot, 'The root has no name');
-      _checkName(name);
-      // a sealed name is sealed again
-      if (n.isNameSealed || !n.isDeleted) _keyForName(n.isNameSealed, n.parent!, n.isNameSealed, id);
-      if (!n.isDeleted && _nameTaken(n.parent!, name, _nameMac(name), id)) {
-        _fail(AmqhoraErrorCode.nameTaken, 'The name exists in ${n.parent}');
-      }
-      if (n.name == name) return;
-      final (value, mac) = _storedName(id, name, n.isNameSealed);
-      _modify(id, {'name': value, 'name_mac': mac, 'changed_at': now});
+      final n = _checkRename(id, name);
+      if (n != null) _applyRename(n, name, now);
     });
+  }
+
+  /// Order: SPECIFICATION 3.3, `rename`. The node, or `null` if the name
+  /// stays.
+  AmqhoraNode? _checkRename(NodeId id, String name) {
+    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root has no name');
+    _ensure(isValidName(name), AmqhoraErrorCode.invalidName, _invalidName(name));
+    // a sealed name is sealed again
+    final needsKey = n.isNameSealed || (!n.isDeleted && _otherKindOfName(n.parent!, n.isNameSealed, except: id));
+    _ensure(!needsKey || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!needsKey || _key != null, AmqhoraErrorCode.locked, _locked);
+    _ensure(
+      n.isDeleted || !_nameTaken(n.parent!, name, _nameMac(name), id),
+      AmqhoraErrorCode.nameTaken,
+      'The name exists in ${n.parent}',
+    );
+    return n.name == name ? null : n;
+  }
+
+  void _applyRename(AmqhoraNode n, String name, int now) {
+    final (value, mac) = _storedName(n.id, name, n.isNameSealed);
+    _modify(n.id, {'name': value, 'name_mac': mac, 'changed_at': now});
   }
 
   /// Moves a node into the folder [into], which must not be in the trash.
@@ -593,84 +725,117 @@ final class AmqhoraContainer {
   /// folder in the trash allows; a sealed name needs the container unlocked,
   /// also to keep it (a new name is sealed again).
   void move(NodeId id, {required NodeId into, String? newName}) {
-    if (newName != null) return _moveAs(id, into, newName);
     final now = _now();
     _transaction(() {
-      final n = _existing(id);
-      if (n.isRoot) _fail(AmqhoraErrorCode.isRoot, 'The root cannot be moved');
-      final p = node(into) ?? _fail(AmqhoraErrorCode.notFound, 'No folder $into');
-      if (p.isFile) _fail(AmqhoraErrorCode.notAFolder, 'Node $into is a file');
-      if (_isAncestorOrSelf(id, of: into)) _fail(AmqhoraErrorCode.cycle, 'A folder cannot move into itself');
-      if (_isInTrash(into)) _fail(AmqhoraErrorCode.inTrash, 'The target folder is in the trash');
-      if (!n.isDeleted) {
-        _keyForName(false, into, n.isNameSealed, id);
-        final (plain, mac) = _ownName(n);
-        if (_nameTaken(into, plain, mac, id)) {
-          _fail(AmqhoraErrorCode.nameTaken, 'The name of $id exists in $into');
-        }
+      if (newName == null) {
+        final n = _checkMove(id, into);
+        if (n != null) _modify(id, {'parent_id': into.bytes, 'changed_at': now});
+      } else {
+        final plan = _checkMoveAs(id, into, newName);
+        if (plan != null) _applyMoveAs(plan, into, newName, now);
       }
-      if (_depth(into) + 1 + _height(id) > maxDepth) {
-        _fail(AmqhoraErrorCode.nestedTooDeep, 'The moved nodes would be more than $maxDepth levels deep');
-      }
-      if (n.parent == into) return;
-      _modify(id, {'parent_id': into.bytes, 'changed_at': now});
     });
   }
 
-  void _moveAs(NodeId id, NodeId into, String name) {
-    final now = _now();
-    _transaction(() {
-      final n = _existing(id);
-      if (n.isRoot) _fail(AmqhoraErrorCode.isRoot, 'The root cannot be moved');
-      final p = node(into) ?? _fail(AmqhoraErrorCode.notFound, 'No folder $into');
-      if (p.isFile) _fail(AmqhoraErrorCode.notAFolder, 'Node $into is a file');
-      _checkName(name);
-      if (_isAncestorOrSelf(id, of: into)) _fail(AmqhoraErrorCode.cycle, 'A folder cannot move into itself');
-      final stays = n.parent == into;
-      if (!stays && _isInTrash(into)) _fail(AmqhoraErrorCode.inTrash, 'The target folder is in the trash');
-      // a sealed name is sealed again
-      if (n.isNameSealed || !n.isDeleted) _keyForName(n.isNameSealed, into, n.isNameSealed, id);
-      if (!n.isDeleted && _nameTaken(into, name, _nameMac(name), id)) {
-        _fail(AmqhoraErrorCode.nameTaken, 'The name exists in $into');
-      }
-      if (_depth(into) + 1 + _height(id) > maxDepth) {
-        _fail(AmqhoraErrorCode.nestedTooDeep, 'The moved nodes would be more than $maxDepth levels deep');
-      }
-      if (stays && n.name == name) return;
-      // the same name keeps its stored form: a sealed one is not sealed anew
-      if (n.name == name) return _modify(id, {'parent_id': into.bytes, 'changed_at': now});
-      final (value, mac) = _storedName(id, name, n.isNameSealed);
-      // the trigger nodes_parent_update runs whenever parent_id is set, also
-      // to the same folder, and refuses one in the trash
-      _modify(id, {if (!stays) 'parent_id': into.bytes, 'name': value, 'name_mac': mac, 'changed_at': now});
-    });
+  /// Order: SPECIFICATION 3.3, `move`. The node, or `null` if it stays.
+  AmqhoraNode? _checkMove(NodeId id, NodeId into) {
+    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root cannot be moved');
+    final p = _need(node(into), AmqhoraErrorCode.notFound, 'No folder $into');
+    _ensure(!p.isFile, AmqhoraErrorCode.notAFolder, 'Node $into is a file');
+    _ensure(!_isAncestorOrSelf(id, of: into), AmqhoraErrorCode.cycle, 'A folder cannot move into itself');
+    _ensure(!_isInTrash(into), AmqhoraErrorCode.inTrash, 'The target folder is in the trash');
+    // the node's own name, compared with those in the target
+    final needsKey = !n.isDeleted && _otherKindOfName(into, n.isNameSealed, except: id);
+    _ensure(!needsKey || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!needsKey || _key != null, AmqhoraErrorCode.locked, _locked);
+    final (plain, mac) = _ownName(n);
+    _ensure(
+      n.isDeleted || !_nameTaken(into, plain, mac, id),
+      AmqhoraErrorCode.nameTaken,
+      'The name of $id exists in $into',
+    );
+    _ensure(
+      _depth(into) + 1 + _height(id) <= maxDepth,
+      AmqhoraErrorCode.nestedTooDeep,
+      'The moved nodes would be more than $maxDepth levels deep',
+    );
+    return n.parent == into ? null : n;
   }
+
+  /// Order: SPECIFICATION 3.3, `move_as`. The node and whether it stays in
+  /// its folder, or `null` if nothing changes.
+  ({AmqhoraNode node, bool stays})? _checkMoveAs(NodeId id, NodeId into, String name) {
+    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root cannot be moved');
+    final p = _need(node(into), AmqhoraErrorCode.notFound, 'No folder $into');
+    _ensure(!p.isFile, AmqhoraErrorCode.notAFolder, 'Node $into is a file');
+    _ensure(isValidName(name), AmqhoraErrorCode.invalidName, _invalidName(name));
+    _ensure(!_isAncestorOrSelf(id, of: into), AmqhoraErrorCode.cycle, 'A folder cannot move into itself');
+    final stays = n.parent == into;
+    _ensure(stays || !_isInTrash(into), AmqhoraErrorCode.inTrash, 'The target folder is in the trash');
+    // a sealed name is sealed again
+    final needsKey = n.isNameSealed || (!n.isDeleted && _otherKindOfName(into, n.isNameSealed, except: id));
+    _ensure(!needsKey || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!needsKey || _key != null, AmqhoraErrorCode.locked, _locked);
+    _ensure(
+      n.isDeleted || !_nameTaken(into, name, _nameMac(name), id),
+      AmqhoraErrorCode.nameTaken,
+      'The name exists in $into',
+    );
+    _ensure(
+      _depth(into) + 1 + _height(id) <= maxDepth,
+      AmqhoraErrorCode.nestedTooDeep,
+      'The moved nodes would be more than $maxDepth levels deep',
+    );
+    return stays && n.name == name ? null : (node: n, stays: stays);
+  }
+
+  void _applyMoveAs(({AmqhoraNode node, bool stays}) plan, NodeId into, String name, int now) {
+    final (:node, :stays) = plan;
+    // the same name keeps its stored form: a sealed one is not sealed anew
+    if (node.name == name) return _modify(node.id, {'parent_id': into.bytes, 'changed_at': now});
+    final (value, mac) = _storedName(node.id, name, node.isNameSealed);
+    // the trigger nodes_parent_update runs whenever parent_id is set, also
+    // to the same folder, and refuses one in the trash
+    _modify(node.id, {if (!stays) 'parent_id': into.bytes, 'name': value, 'name_mac': mac, 'changed_at': now});
+  }
+
+  /// Copies a file or a folder with everything in it into the folder [into],
+  /// as [newName] or under its own name, and returns the copy's ID.
+  ///
+  /// A copy is new: new IDs and no history. A file's copy has one version,
+  /// "1", with the content and media type of the current version and no
+  /// comment or author; a file without content stays without. Flags,
+  /// `keepCopies`, app node properties, sealed names and previews are copied;
+  /// older versions, soft-deleted nodes and signatures are not. Sealed names
+  /// and previews are sealed again for their copies, which needs the key.
+  NodeId copy(NodeId id, {required NodeId into, String? newName}) => _copy(id, into: into, newName: newName);
 
   void _softDelete(NodeId id) {
     final now = _now();
     _transaction(() {
-      final n = _existing(id);
-      if (n.isRoot) _fail(AmqhoraErrorCode.isRoot, 'The root cannot be deleted');
-      if (n.isDeleted) _fail(AmqhoraErrorCode.inTrash, 'Already in the trash');
-      if (_subtreeHasNonDeletable(id)) {
-        _fail(AmqhoraErrorCode.notDeletable, 'The node or something inside it is not deletable');
-      }
+      _checkSoftDelete(id);
       _modify(id, {'deleted_at': now, 'changed_at': now});
     });
+  }
+
+  /// Order: SPECIFICATION 3.3, `soft_delete`.
+  void _checkSoftDelete(NodeId id) {
+    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root cannot be deleted');
+    _ensure(!n.isDeleted, AmqhoraErrorCode.inTrash, 'Already in the trash');
+    _ensure(
+      !_subtreeHasNonDeletable(id),
+      AmqhoraErrorCode.notDeletable,
+      'The node or something inside it is not deletable',
+    );
   }
 
   void _restore(NodeId id, {String? newName}) {
     final now = _now();
     _transaction(() {
-      final n = _existing(id);
-      if (n.isRoot) _fail(AmqhoraErrorCode.isRoot, 'The root is never in the trash');
-      if (!n.isDeleted) _fail(AmqhoraErrorCode.notInTrash, 'Not soft-deleted');
-      // the stored name is valid; a sealed one reads as empty while locked
-      if (newName != null) _checkName(newName);
-      // a new name of a sealed node is sealed
-      _keyForName(newName != null && n.isNameSealed, n.parent!, n.isNameSealed, id);
-      final (plain, mac) = newName == null ? _ownName(n) : (newName, _nameMac(newName));
-      if (_nameTaken(n.parent!, plain, mac, id)) _fail(AmqhoraErrorCode.nameTaken, 'The name exists in ${n.parent}');
+      final n = _checkRestore(id, newName);
       if (newName == null) {
         _modify(id, {'deleted_at': null, 'changed_at': now});
       } else {
@@ -680,15 +845,38 @@ final class AmqhoraContainer {
     });
   }
 
+  /// Order: SPECIFICATION 3.3, `restore`.
+  AmqhoraNode _checkRestore(NodeId id, String? newName) {
+    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root is never in the trash');
+    _ensure(n.isDeleted, AmqhoraErrorCode.notInTrash, 'Not soft-deleted');
+    // the stored name is valid; a sealed one reads as empty while locked
+    _ensure(newName == null || isValidName(newName), AmqhoraErrorCode.invalidName, _invalidName(newName ?? ''));
+    // a new name of a sealed node is sealed
+    final needsKey = (newName != null && n.isNameSealed) || _otherKindOfName(n.parent!, n.isNameSealed, except: id);
+    _ensure(!needsKey || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!needsKey || _key != null, AmqhoraErrorCode.locked, _locked);
+    final (plain, mac) = newName == null ? _ownName(n) : (newName, _nameMac(newName));
+    _ensure(!_nameTaken(n.parent!, plain, mac, id), AmqhoraErrorCode.nameTaken, 'The name exists in ${n.parent}');
+    return n;
+  }
+
   void _purge(NodeId id) {
     _transaction(() {
-      final n = _existing(id);
-      if (n.isRoot) _fail(AmqhoraErrorCode.isRoot, 'The root cannot be deleted');
-      if (_subtreeHasNonDeletable(id)) {
-        _fail(AmqhoraErrorCode.notDeletable, 'The node or something inside it is not deletable');
-      }
+      _checkPurge(id);
       _run('DELETE FROM nodes WHERE id = ?', [id.bytes]);
     });
+  }
+
+  /// Order: SPECIFICATION 3.3, `purge`.
+  void _checkPurge(NodeId id) {
+    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root cannot be deleted');
+    _ensure(
+      !_subtreeHasNonDeletable(id),
+      AmqhoraErrorCode.notDeletable,
+      'The node or something inside it is not deletable',
+    );
   }
 
   /// Protects a node against deletion, also through a folder above it, or
@@ -696,11 +884,15 @@ final class AmqhoraContainer {
   void setDeletable(NodeId id, {required bool deletable}) {
     final now = _now();
     _transaction(() {
-      final n = _existing(id);
-      if (n.isRoot) _fail(AmqhoraErrorCode.isRoot, 'The root has no flags');
-      if (n.isDeletable == deletable) return;
-      _modify(id, {'is_deletable': deletable ? 1 : 0, 'changed_at': now});
+      if (_checkSetDeletable(id, deletable)) _modify(id, {'is_deletable': deletable ? 1 : 0, 'changed_at': now});
     });
+  }
+
+  /// Order: SPECIFICATION 3.3, `set_deletable`. Whether the flag changes.
+  bool _checkSetDeletable(NodeId id, bool deletable) {
+    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root has no flags');
+    return n.isDeletable != deletable;
   }
 
   /// Makes a file's content read-only or writable again. Renaming and moving
@@ -708,12 +900,16 @@ final class AmqhoraContainer {
   void setWritable(NodeId id, {required bool writable}) {
     final now = _now();
     _transaction(() {
-      final n = _existing(id);
-      if (n.isRoot) _fail(AmqhoraErrorCode.isRoot, 'The root has no flags');
-      if (!n.isFile) _fail(AmqhoraErrorCode.notAFile, 'Node $id is not a file');
-      if (n.isWritable == writable) return;
-      _modify(id, {'is_writable': writable ? 1 : 0, 'changed_at': now});
+      if (_checkSetWritable(id, writable)) _modify(id, {'is_writable': writable ? 1 : 0, 'changed_at': now});
     });
+  }
+
+  /// Order: SPECIFICATION 3.3, `set_writable`. Whether the flag changes.
+  bool _checkSetWritable(NodeId id, bool writable) {
+    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root has no flags');
+    _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $id is not a file');
+    return n.isWritable != writable;
   }
 
   // ---------------------------------------------------------------------------
@@ -746,15 +942,16 @@ final class AmqhoraContainer {
     sealed: sealed,
   );
 
-  /// Creates a file in [parent] (the root by default) with [content] as its
-  /// first version, in one transaction, and returns the file's ID. The file
+  /// Creates a file in the folder [into] (the root by default) with
+  /// [content] as its first version, in one transaction, and returns the
+  /// file's ID. The file
   /// is created and written as by [createFile] and [write], at the same time,
   /// with their checks in that order: if either fails, nothing changes.
   /// [sealedName] seals the name, [sealed] the content, comment and author.
   NodeId createFileWithContent(
     String name,
     Uint8List content, {
-    NodeId? parent,
+    NodeId? into,
     bool sealedName = false,
     required String mediaType,
     String? comment,
@@ -764,10 +961,12 @@ final class AmqhoraContainer {
     final id = _ids.next();
     final vid = _ids.next();
     final now = _now();
+    final folder = into ?? NodeId.root;
     _transaction(() {
-      _createBody(NodeKind.file, id, parent ?? NodeId.root, name, sealedName, now);
-      _writeBody(
-        id,
+      _checkCreateFileWithContent(id, folder, name, sealedName, vid, mediaType, comment, createdBy, sealed);
+      _applyCreate(NodeKind.file, id, folder, name, sealedName, now);
+      _applyWrite(
+        (file: id, head: null, label: '1'),
         vid,
         now,
         content.length,
@@ -780,6 +979,35 @@ final class AmqhoraContainer {
       );
     });
     return id;
+  }
+
+  /// Order: SPECIFICATION 3.3, `create_file_with_content`: every check of
+  /// `create_file`, then those of `write` on the new file, which exists, is
+  /// a writable file outside the trash and gets the version string `1`.
+  void _checkCreateFileWithContent(
+    NodeId id,
+    NodeId parent,
+    String name,
+    bool sealedName,
+    VersionId vid,
+    String mediaType,
+    String? comment,
+    String? createdBy,
+    bool sealed, {
+    Uint8List? stagedWith,
+  }) {
+    _checkCreate(id, parent, name, sealedName);
+    _ensure(vid != id && !_idUsed(vid), AmqhoraErrorCode.idTaken, 'ID $vid is in use');
+    _ensure(!_idBuried(vid), AmqhoraErrorCode.hardDeleted, 'ID $vid was hard-deleted');
+    _ensure(isValidMediaType(mediaType), AmqhoraErrorCode.invalidMediaType, 'Invalid media type "$mediaType"');
+    _ensure(_validNotes(comment, createdBy), AmqhoraErrorCode.invalidText, _invalidNotes);
+    _ensure(!sealed || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!sealed || _key != null, AmqhoraErrorCode.locked, _locked);
+    _ensure(
+      stagedWith == null || _sameBytes(_key!.id, stagedWith),
+      AmqhoraErrorCode.locked,
+      'The data key changed while the content was staged',
+    );
   }
 
   /// [content] in chunks of `info.chunkSize` bytes.
@@ -804,9 +1032,10 @@ final class AmqhoraContainer {
   }) {
     final vid = _ids.next();
     final now = _now();
-    _transaction(
-      () => _writeBody(
-        file,
+    _transaction(() {
+      final plan = _checkWrite(file, vid, mediaType, comment, createdBy, sealed);
+      _applyWrite(
+        plan,
         vid,
         now,
         size,
@@ -816,14 +1045,48 @@ final class AmqhoraContainer {
         comment: comment,
         createdBy: createdBy,
         sealed: sealed,
-      ),
-    );
+      );
+    });
     return vid;
   }
 
-  /// What [_writeVersion] does inside its transaction.
-  void _writeBody(
+  /// Order: SPECIFICATION 3.3, `write`. The file, its head and the new
+  /// version's string. With [stagedWith], the ID of the data key sealed
+  /// content was staged with ([writeStream]): `LOCKED` if
+  /// the container now holds another one.
+  _WritePlan _checkWrite(
     NodeId file,
+    VersionId vid,
+    String mediaType,
+    String? comment,
+    String? createdBy,
+    bool sealed, {
+    Uint8List? stagedWith,
+  }) {
+    _ensure(!_idUsed(vid), AmqhoraErrorCode.idTaken, 'ID $vid is in use');
+    _ensure(!_idBuried(vid), AmqhoraErrorCode.hardDeleted, 'ID $vid was hard-deleted');
+    _ensure(isValidMediaType(mediaType), AmqhoraErrorCode.invalidMediaType, 'Invalid media type "$mediaType"');
+    _ensure(_validNotes(comment, createdBy), AmqhoraErrorCode.invalidText, _invalidNotes);
+    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
+    _ensure(!_isInTrash(file), AmqhoraErrorCode.inTrash, 'The file is in the trash');
+    _ensure(n.isWritable, AmqhoraErrorCode.notWritable, 'File $file is read-only');
+    _ensure(!sealed || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!sealed || _key != null, AmqhoraErrorCode.locked, _locked);
+    _ensure(
+      stagedWith == null || _sameBytes(_key!.id, stagedWith),
+      AmqhoraErrorCode.locked,
+      'The data key changed while the content was staged',
+    );
+    final label = _nextLabelOf(n);
+    _ensure(label.length <= maxVersionBytes, AmqhoraErrorCode.versionTooLong, _versionTooLong);
+    return (file: file, head: n.head, label: label);
+  }
+
+  /// Stores the content and the new version [vid] of [_checkWrite]'s [plan],
+  /// and prunes.
+  void _applyWrite(
+    _WritePlan plan,
     VersionId vid,
     int now,
     int size,
@@ -834,69 +1097,70 @@ final class AmqhoraContainer {
     required String? createdBy,
     required bool sealed,
   }) {
-    final n = _checkWrite(file, vid, mediaType, comment, createdBy, sealed);
-    final label = _nextLabel(n);
     final h = hash();
     _storeBlob(h, size, chunks(), sealed);
-    _addVersion(n, vid, label, h, mediaType, comment, createdBy, now, sealed);
-    _prune(file);
+    _addVersion(plan, vid, h, mediaType, comment, createdBy, now, sealed);
+    _prune(plan.file);
   }
 
-  /// The checks of [_writeBody] that come before the content; returns the file.
-  AmqhoraNode _checkWrite(
-    NodeId file,
-    VersionId vid,
-    String mediaType,
-    String? comment,
-    String? createdBy,
-    bool sealed,
-  ) {
-    _checkNewId(vid);
-    _checkWriteArguments(mediaType, comment, createdBy);
-    final n = _file(file);
-    _checkWritable(n);
-    if (sealed) _requireKey();
-    return n;
-  }
-
-  void _checkWriteArguments(String mediaType, String? comment, String? createdBy) {
-    if (!isValidMediaType(mediaType)) _fail(AmqhoraErrorCode.invalidMediaType, 'Invalid media type "$mediaType"');
-    _checkText(comment, createdBy);
-  }
-
-  /// Makes an older version the current one; the next [write] starts a branch
-  /// from it. A version in the trash cannot become the current one
-  /// (`IN_TRASH`).
-  void setHead(NodeId file, {required VersionId to}) {
+  /// Makes the older [version] of [file] the current one; the next [write]
+  /// starts a branch from it. A version in the trash cannot become the
+  /// current one (`IN_TRASH`).
+  void setHead(NodeId file, VersionId version) {
     final now = _now();
     _transaction(() {
-      final n = _file(file);
-      final v = _versionOf(n, to);
-      _checkWritable(n);
-      if (v.isDeleted) _fail(AmqhoraErrorCode.inTrash, 'Version $to is in the trash');
-      if (n.head == to) return;
-      _modify(file, {'head_version_id': to.bytes, 'updated_at': now});
+      if (_checkSetHead(file, version)) _modify(file, {'head_version_id': version.bytes, 'updated_at': now});
     });
   }
 
-  /// Writes the content and media type of the old version [to] again, as a new
-  /// version on top of the current one. Returns the new version's ID. [to] may
-  /// be in the trash.
-  VersionId revert(NodeId file, {required VersionId to, String? comment, String? createdBy}) {
+  /// Order: SPECIFICATION 3.3, `set_head`. Whether the head changes.
+  bool _checkSetHead(NodeId file, VersionId version) {
+    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
+    final v = _need(_versionOfFile(n, version), AmqhoraErrorCode.notFound, 'No version $version of $file');
+    _ensure(!_isInTrash(file), AmqhoraErrorCode.inTrash, 'The file is in the trash');
+    _ensure(n.isWritable, AmqhoraErrorCode.notWritable, 'File $file is read-only');
+    _ensure(!v.isDeleted, AmqhoraErrorCode.inTrash, 'Version $version is in the trash');
+    return n.head != version;
+  }
+
+  /// Writes the content and media type of the old [version] of [file] again,
+  /// as a new version on top of the current one. Returns the new version's
+  /// ID. [version] may be in the trash.
+  VersionId revert(NodeId file, VersionId version, {String? comment, String? createdBy}) {
     final vid = _ids.next();
     final now = _now();
     _transaction(() {
-      _checkNewId(vid);
-      _checkText(comment, createdBy);
-      final n = _file(file);
-      final old = _versionOf(n, to);
-      _checkWritable(n);
+      final (plan, old) = _checkRevert(file, version, vid, comment, createdBy);
       // the copy of a sealed version is sealed
-      if (old.isSealed) _requireKey();
-      _addVersion(n, vid, _nextLabel(n), _hexToBytes(old.hash), old.mediaType, comment, createdBy, now, old.isSealed);
+      _addVersion(plan, vid, _hexToBytes(old.hash), old.mediaType, comment, createdBy, now, old.isSealed);
       _prune(file);
     });
     return vid;
+  }
+
+  /// Order: SPECIFICATION 3.3, `revert`. What [_checkWrite] returns, and the
+  /// old version.
+  (_WritePlan, AmqhoraVersion) _checkRevert(
+    NodeId file,
+    VersionId version,
+    VersionId vid,
+    String? comment,
+    String? createdBy,
+  ) {
+    _ensure(!_idUsed(vid), AmqhoraErrorCode.idTaken, 'ID $vid is in use');
+    _ensure(!_idBuried(vid), AmqhoraErrorCode.hardDeleted, 'ID $vid was hard-deleted');
+    _ensure(_validNotes(comment, createdBy), AmqhoraErrorCode.invalidText, _invalidNotes);
+    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
+    final old = _need(_versionOfFile(n, version), AmqhoraErrorCode.notFound, 'No version $version of $file');
+    _ensure(!_isInTrash(file), AmqhoraErrorCode.inTrash, 'The file is in the trash');
+    _ensure(n.isWritable, AmqhoraErrorCode.notWritable, 'File $file is read-only');
+    _ensure(!old.isSealed || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!old.isSealed || _key != null, AmqhoraErrorCode.locked, _locked);
+    final label = _nextLabelOf(n);
+    _ensure(label.length <= maxVersionBytes, AmqhoraErrorCode.versionTooLong, _versionTooLong);
+    return ((file: file, head: n.head, label: label), old);
   }
 
   /// The content of a file's current version, or of [version]; `null` if the
@@ -907,11 +1171,82 @@ final class AmqhoraContainer {
     return id == null ? null : _readBlob(_versionOf(n, id));
   });
 
+  /// The content of a file's current version, or of [version], from byte
+  /// [start] up to [end] (default: the end), one chunk at a time. A file
+  /// without content gives an empty stream. Reading everything checks the
+  /// content's hash at the end (`CORRUPT`); sealed chunks are checked one by
+  /// one. Like [read], it throws `LOCKED` for sealed content while locked.
+  ///
+  /// The chunks are read one by one between events, not in one transaction.
+  /// If the content goes while the stream runs ([AmqhoraEncryption.seal],
+  /// [AmqhoraEncryption.rekeyWithPassword], [AmqhoraMaintenance.collectGarbage]
+  /// after a change), the stream ends with a [ContentChangedException]; read
+  /// again to get what is there now. If the data key goes while a stream of
+  /// sealed content runs ([AmqhoraEncryption.lock], or a rekey by another
+  /// connection, which this one notices as a stale key), the stream ends with
+  /// `LOCKED`, also when the content is still there; unlock and read again.
+  Stream<Uint8List> openRead(NodeId file, {VersionId? version, int start = 0, int? end}) =>
+      _openRead(file, version: version, start: start, end: end);
+
+  /// [write] with content from a stream: chunk by chunk, so it never has to
+  /// fit in memory. Until the version is made the content waits in a
+  /// temporary table of this connection; sealed content is staged sealed with
+  /// a throw-away key of this stream, since temporary tables can reach the
+  /// disk.
+  ///
+  /// The new version's ID and time are taken when the call starts. Every
+  /// check of [write] runs before the first byte is read, in its order, and
+  /// all of them again when the version is made at the end, which may find
+  /// what changed meanwhile. If the stream fails, its error comes through as
+  /// it is, and nothing changes. Sealed content fails with `LOCKED` if the
+  /// container was locked at the end or holds another data key than at the
+  /// start. On a connection that refuses writes (`PRAGMA query_only`, as
+  /// [openContainer] sets with `readOnly`) the `SqliteException` comes before
+  /// the stream is read.
+  Future<VersionId> writeStream(
+    NodeId file,
+    Stream<List<int>> content, {
+    required String mediaType,
+    String? comment,
+    String? createdBy,
+    bool sealed = false,
+  }) => _writeStream(file, content, mediaType: mediaType, comment: comment, createdBy: createdBy, sealed: sealed);
+
+  /// [createFileWithContent] with content from a stream: chunk by chunk, so
+  /// it never has to fit in memory, staged as by [writeStream]. Returns the
+  /// new file's ID, as [createFileWithContent] does.
+  ///
+  /// Every check of [createFileWithContent] runs before the first byte is
+  /// read, in its order (none depends on the content), and all of them again
+  /// when the file is made at the end. If the stream fails, its error comes
+  /// through as it is; whatever fails, no file is made. Sealed content fails
+  /// with `LOCKED` if the container was locked at the end or holds another
+  /// data key than at the start.
+  Future<NodeId> createFileFrom(
+    String name,
+    Stream<List<int>> content, {
+    NodeId? into,
+    bool sealedName = false,
+    required String mediaType,
+    String? comment,
+    String? createdBy,
+    bool sealed = false,
+  }) => _createFileFrom(
+    name,
+    content,
+    into: into,
+    sealedName: sealedName,
+    mediaType: mediaType,
+    comment: comment,
+    createdBy: createdBy,
+    sealed: sealed,
+  );
+
   /// One version, or `null`.
-  AmqhoraVersion? version(VersionId id) {
+  AmqhoraVersion? version(VersionId id) => _transaction(write: false, () {
     final row = _exact('$_versionSelect WHERE v.id = ?', [id.bytes]).firstOrNull;
     return row == null ? null : _versionFromRow(row);
-  }
+  });
 
   /// All versions of a file, oldest first. Versions made in the same
   /// millisecond are in the order of their IDs, which is the order they were
@@ -938,30 +1273,31 @@ final class AmqhoraContainer {
     return n;
   }
 
-  /// The version [id] of the file [n].
-  AmqhoraVersion _versionOf(AmqhoraNode n, VersionId id) {
+  /// The version [id] of the file [n], for reading: `NOT_FOUND` if there is
+  /// none.
+  AmqhoraVersion _versionOf(AmqhoraNode n, VersionId id) =>
+      _need(_versionOfFile(n, id), AmqhoraErrorCode.notFound, 'No version $id of ${n.id}');
+
+  /// The version [id] of the file [n], or `null`.
+  AmqhoraVersion? _versionOfFile(AmqhoraNode n, VersionId id) {
     final v = version(id);
-    if (v == null || v.file != n.id) _fail(AmqhoraErrorCode.notFound, 'No version $id of ${n.id}');
-    return v;
+    return v != null && v.file == n.id ? v : null;
   }
 
-  /// Last checks of every content change: outside the trash and writable.
-  void _checkWritable(AmqhoraNode n) {
-    if (_isInTrash(n.id)) _fail(AmqhoraErrorCode.inTrash, 'The file is in the trash');
-    if (!n.isWritable) _fail(AmqhoraErrorCode.notWritable, 'File ${n.id} is read-only');
-  }
-
-  void _checkText(String? comment, String? createdBy) {
+  /// Whether a comment and an author are valid: at most 64 KiB and 1 KiB of
+  /// UTF-8.
+  static bool _validNotes(String? comment, String? createdBy) {
     final c = comment == null ? 0 : utf8Length(comment);
     final b = createdBy == null ? 0 : utf8Length(createdBy);
-    if (c == null || c > maxCommentBytes || b == null || b > maxCreatedByBytes) {
-      _fail(AmqhoraErrorCode.invalidText, 'Comment or author too long or not valid Unicode');
-    }
+    return c != null && c <= maxCommentBytes && b != null && b <= maxCreatedByBytes;
   }
 
+  static const _invalidNotes = 'Comment or author too long or not valid Unicode';
+  static const _versionTooLong = 'Version string longer than $maxVersionBytes bytes';
+
   /// Stores content once per hash, split into chunks of `info.chunkSize`,
-  /// each sealed on its own if [sealed].
-  void _storeBlob(Uint8List hash, int size, Iterable<Uint8List> chunks, bool sealed) {
+  /// each sealed on its own if [sealed], with [key] (default: the data key).
+  void _storeBlob(Uint8List hash, int size, Iterable<Uint8List> chunks, bool sealed, {DataKey? key}) {
     if (_flag('SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)', [hash])) return;
     _run('INSERT INTO blobs (hash, size, encryption) VALUES (?, ?, ?)', [
       hash,
@@ -973,7 +1309,7 @@ final class AmqhoraContainer {
         hash,
         seq,
         chunk.length,
-        sealed ? _seal(sealContext('blob_chunks.data', [hash, be64(seq)]), chunk) : chunk,
+        sealed ? _sealWith(key ?? _key!, sealContext('blob_chunks.data', [hash, be64(seq)]), chunk) : chunk,
       ]);
     }
   }
@@ -1034,10 +1370,12 @@ final class AmqhoraContainer {
     }
   }
 
+  /// Adds the version [vid] of [_checkWrite]'s [plan] and makes it the head;
+  /// with [sealed], its comment and author and the file's previews are
+  /// sealed.
   void _addVersion(
-    AmqhoraNode file,
+    _WritePlan plan,
     VersionId vid,
-    String label,
     Uint8List hash,
     String mediaType,
     String? comment,
@@ -1055,9 +1393,9 @@ final class AmqhoraContainer {
       'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
         vid.bytes,
-        file.id.bytes,
-        file.head?.bytes,
-        label,
+        plan.file.bytes,
+        plan.head?.bytes,
+        plan.label,
         hash,
         mediaType,
         text('comment', comment),
@@ -1065,18 +1403,8 @@ final class AmqhoraContainer {
         now,
       ],
     );
-    if (sealed) _sealPreviews(file.id);
-    _modify(file.id, {'head_version_id': vid.bytes, 'updated_at': now});
-  }
-
-  /// The version string of a new version on top of [file]'s head; throws
-  /// `VERSION_TOO_LONG` if it would not fit in 255 bytes.
-  String _nextLabel(AmqhoraNode file) {
-    final label = _nextLabelOf(file);
-    if (label.length > maxVersionBytes) {
-      _fail(AmqhoraErrorCode.versionTooLong, 'Version string longer than $maxVersionBytes bytes');
-    }
-    return label;
+    if (sealed) _sealPreviews(plan.file);
+    _modify(plan.file, {'head_version_id': vid.bytes, 'updated_at': now});
   }
 
   /// The head's string with its last number incremented if that was never
@@ -1132,23 +1460,37 @@ final class AmqhoraContainer {
   void _softDeleteVersion(NodeId file, VersionId version) {
     final now = _now();
     _transaction(() {
-      final n = _file(file);
-      final v = _versionOf(n, version);
-      if (v.isDeleted) _fail(AmqhoraErrorCode.inTrash, 'Version $version is in the trash already');
-      _checkWritable(n);
-      if (n.head == version) _fail(AmqhoraErrorCode.isHead, 'Version $version is the current one');
+      _checkSoftDeleteVersion(file, version);
       _run('UPDATE versions SET deleted_at = ? WHERE id = ?', [now, version.bytes]);
     });
   }
 
+  /// Order: SPECIFICATION 3.3, `soft_delete_version`.
+  void _checkSoftDeleteVersion(NodeId file, VersionId version) {
+    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
+    final v = _need(_versionOfFile(n, version), AmqhoraErrorCode.notFound, 'No version $version of $file');
+    _ensure(!v.isDeleted, AmqhoraErrorCode.inTrash, 'Version $version is in the trash already');
+    _ensure(!_isInTrash(file), AmqhoraErrorCode.inTrash, 'The file is in the trash');
+    _ensure(n.isWritable, AmqhoraErrorCode.notWritable, 'File $file is read-only');
+    _ensure(n.head != version, AmqhoraErrorCode.isHead, 'Version $version is the current one');
+  }
+
   void _restoreVersion(NodeId file, VersionId version) {
     _transaction(() {
-      final n = _file(file);
-      final v = _versionOf(n, version);
-      if (!v.isDeleted) _fail(AmqhoraErrorCode.notInTrash, 'Version $version is not in the trash');
-      _checkWritable(n);
+      _checkRestoreVersion(file, version);
       _run('UPDATE versions SET deleted_at = NULL WHERE id = ?', [version.bytes]);
     });
+  }
+
+  /// Order: SPECIFICATION 3.3, `restore_version`.
+  void _checkRestoreVersion(NodeId file, VersionId version) {
+    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
+    final v = _need(_versionOfFile(n, version), AmqhoraErrorCode.notFound, 'No version $version of $file');
+    _ensure(v.isDeleted, AmqhoraErrorCode.notInTrash, 'Version $version is not in the trash');
+    _ensure(!_isInTrash(file), AmqhoraErrorCode.inTrash, 'The file is in the trash');
+    _ensure(n.isWritable, AmqhoraErrorCode.notWritable, 'File $file is read-only');
   }
 
   /// Sets how many previous versions per branch [file] keeps (`null`: every
@@ -1157,20 +1499,28 @@ final class AmqhoraContainer {
   /// prunes too. The current version, the branch tips and versions in the
   /// trash are never pruned. Like a content change, this needs a writable
   /// file outside the trash.
-  void setKeepCopies(NodeId file, {required int? copies}) {
+  void setKeepCopies(NodeId file, int? copies) {
     if (copies != null) RangeError.checkNotNegative(copies, 'copies');
     final now = _now();
     _transaction(() {
-      final n = _existing(file);
-      if (n.isRoot) _fail(AmqhoraErrorCode.isRoot, 'The root has no versions');
-      if (!n.isFile) _fail(AmqhoraErrorCode.notAFile, 'Node $file is not a file');
-      _checkWritable(n);
-      if (n.keepCopies == copies) return;
+      if (!_checkSetKeepCopies(file, copies)) return;
       _modify(file, {'keep_copies': copies, 'changed_at': now});
       _prune(file);
     });
   }
 
+  /// Order: SPECIFICATION 3.3, `set_keep_copies`. Whether the setting
+  /// changes.
+  bool _checkSetKeepCopies(NodeId file, int? copies) {
+    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root has no versions');
+    _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
+    _ensure(!_isInTrash(file), AmqhoraErrorCode.inTrash, 'The file is in the trash');
+    _ensure(n.isWritable, AmqhoraErrorCode.notWritable, 'File $file is read-only');
+    return n.keepCopies != copies;
+  }
+
+  /// Emptying the trash has no checks: it removes what it can.
   void _emptyTrash() {
     _transaction(() {
       for (final row in _select('SELECT id FROM nodes WHERE deleted_at IS NOT NULL')) {
@@ -1251,24 +1601,37 @@ final class AmqhoraContainer {
   void _setPreview(NodeId node, Uint8List image, {required int maxPx}) {
     final now = _now();
     _transaction(() {
-      _existing(node);
-      if (maxPx < minPreviewPx || maxPx > maxPreviewPx) {
-        _fail(AmqhoraErrorCode.invalidPreview, 'A preview has $minPreviewPx to $maxPreviewPx pixels, not $maxPx');
-      }
-      final mediaType =
-          previewMediaType(image) ?? _fail(AmqhoraErrorCode.invalidPreview, 'A preview is a PNG, JPEG or WebP image');
-      // a file with sealed content gets sealed previews
-      final sealed = _flag(
-        'SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash '
-        'WHERE v.node_id = ? AND b.encryption IS NOT NULL)',
-        [node.bytes],
-      );
-      if (sealed) _requireKey();
-      for (final p in _previewRows(node)) {
-        if (p.maxPx == maxPx && p.isSealed == sealed && _sameBytes(_previewImage(p), image)) return;
-      }
-      _insertPreview(node, maxPx, mediaType, image, sealed, now);
+      final plan = _checkSetPreview(node, image, maxPx);
+      if (plan != null) _insertPreview(node, maxPx, plan.mediaType, image, plan.sealed, now);
     });
+  }
+
+  /// Order: SPECIFICATION 3.3, `set_preview`. The image's media type and
+  /// whether it is sealed, or `null` if the same preview is stored.
+  ({String mediaType, bool sealed})? _checkSetPreview(NodeId node, Uint8List image, int maxPx) {
+    _need(this.node(node), AmqhoraErrorCode.notFound, 'No node $node');
+    _ensure(
+      maxPx >= minPreviewPx && maxPx <= maxPreviewPx,
+      AmqhoraErrorCode.invalidPreview,
+      'A preview has $minPreviewPx to $maxPreviewPx pixels, not $maxPx',
+    );
+    final mediaType = _need(
+      previewMediaType(image),
+      AmqhoraErrorCode.invalidPreview,
+      'A preview is a PNG, JPEG or WebP image',
+    );
+    // a file with sealed content gets sealed previews
+    final sealed = _flag(
+      'SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash '
+      'WHERE v.node_id = ? AND b.encryption IS NOT NULL)',
+      [node.bytes],
+    );
+    _ensure(!sealed || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!sealed || _key != null, AmqhoraErrorCode.locked, _locked);
+    for (final p in _previewRows(node)) {
+      if (p.maxPx == maxPx && p.isSealed == sealed && _sameBytes(_previewImage(p), image)) return null;
+    }
+    return (mediaType: mediaType, sealed: sealed);
   }
 
   void _setContainerPreview(Uint8List image, {required int maxPx}) => _setPreview(NodeId.root, image, maxPx: maxPx);
@@ -1276,24 +1639,45 @@ final class AmqhoraContainer {
   void _useAsContainerPreview(NodeId node) {
     final now = _now();
     _transaction(() {
-      if (_existing(node).isRoot) _fail(AmqhoraErrorCode.isRoot, "The root's previews are the container's already");
-      final theirs = _previewRows(node);
-      // sealed previews stay sealed, sealed again for the root
-      if (theirs.any((p) => p.isSealed)) _requireKey();
-      final ours = _previewRows(NodeId.root);
-      var same = theirs.length == ours.length;
-      for (var i = 0; same && i < theirs.length; i++) {
-        same =
-            theirs[i].maxPx == ours[i].maxPx &&
-            theirs[i].isSealed == ours[i].isSealed &&
-            _sameBytes(_previewImage(theirs[i]), _previewImage(ours[i]));
-      }
-      if (same) return;
+      final theirs = _checkUseAsContainerPreview(node);
+      if (theirs == null) return;
       _run('DELETE FROM previews WHERE node_id = ?', [NodeId.root.bytes]);
       for (final p in theirs) {
-        _insertPreview(NodeId.root, p.maxPx, p.mediaType, _previewImage(p), p.isSealed, now);
+        _insertPreview(NodeId.root, p.maxPx, p.mediaType, p.image, p.isSealed, now);
       }
     });
+  }
+
+  /// Order: SPECIFICATION 3.3, `use_as_container_preview`. The node's
+  /// previews with their images opened, or `null` if the root has the same.
+  List<AmqhoraPreview>? _checkUseAsContainerPreview(NodeId node) {
+    final n = _need(this.node(node), AmqhoraErrorCode.notFound, 'No node $node');
+    _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, "The root's previews are the container's already");
+    final stored = _previewRows(node);
+    // sealed previews stay sealed, sealed again for the root
+    final sealed = stored.any((p) => p.isSealed);
+    _ensure(!sealed || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!sealed || _key != null, AmqhoraErrorCode.locked, _locked);
+    final theirs = [
+      for (final p in stored)
+        AmqhoraPreview(
+          node: p.node,
+          maxPx: p.maxPx,
+          mediaType: p.mediaType,
+          image: _previewImage(p),
+          createdAt: p.createdAt,
+          isSealed: p.isSealed,
+        ),
+    ];
+    final ours = _previewRows(NodeId.root);
+    var same = theirs.length == ours.length;
+    for (var i = 0; same && i < theirs.length; i++) {
+      same =
+          theirs[i].maxPx == ours[i].maxPx &&
+          theirs[i].isSealed == ours[i].isSealed &&
+          _sameBytes(theirs[i].image, _previewImage(ours[i]));
+    }
+    return same ? null : theirs;
   }
 
   AmqhoraPreview? _preview(NodeId node, {int minPx = 0}) {
@@ -1320,9 +1704,14 @@ final class AmqhoraContainer {
   });
 
   void _removePreviews(NodeId node) => _transaction(() {
-    _existing(node);
+    _checkRemovePreviews(node);
     _run('DELETE FROM previews WHERE node_id = ?', [node.bytes]);
   });
+
+  void _checkRemovePreviews(NodeId node) {
+    // order: SPECIFICATION 3.3, `remove_previews`
+    _need(this.node(node), AmqhoraErrorCode.notFound, 'No node $node');
+  }
 
   /// A node's previews as stored: sealed images sealed.
   List<AmqhoraPreview> _previewRows(NodeId node) => [
@@ -1501,30 +1890,95 @@ final class AmqhoraContainer {
   // ---------------------------------------------------------------------------
   // Signatures
 
-  SignatureId _signVersion(NodeId file, VersionId version, AmqhoraSigningKey key, {String? signer}) {
-    Uint8List checks(int now) => _versionSignChecks(file, version, signer);
-    final (sid, now, payload) = _signFirstPass(checks);
-    return _signSecondPass(sid, now, version, key, signer, payload, checks);
+  SignatureId _signVersion(NodeId file, VersionId version, AmqhoraSigningKey key, {String? signer}) =>
+      _sign(key, signer, version, (sid, now) => _checkSignVersion(sid, file, version, signer));
+
+  SignatureId _signContainer(AmqhoraSigningKey key, {String? signer}) =>
+      _sign(key, signer, null, (sid, now) => _checkSignContainer(sid, signer, now));
+
+  /// Signing runs in two passes. [check] runs in a read transaction and
+  /// gives the payload; [key] signs it with no lock held; then [check] runs
+  /// again in the write transaction, and the signature is stored unless the
+  /// payload changed in between ([ChangedWhileSigningException]: sign
+  /// again).
+  SignatureId _sign(
+    AmqhoraSigningKey key,
+    String? signer,
+    VersionId? version,
+    Uint8List Function(SignatureId sid, int now) check,
+  ) {
+    final sid = _ids.next();
+    final now = _now();
+    final signed = _transaction(write: false, () => check(sid, now));
+    final signature = key.sign(signed);
+    _transaction(() {
+      final payload = check(sid, now);
+      if (!_sameBytes(payload, signed)) throw const ChangedWhileSigningException();
+      _run(
+        'INSERT INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, created_at) '
+        "VALUES (?, ?, ?, 'ed25519', ?, ?, ?, ?, ?)",
+        [
+          sid.bytes,
+          version == null ? 'container' : 'version',
+          version?.bytes,
+          signer == null || signer.isEmpty ? null : signer,
+          key.publicKey,
+          payload,
+          signature,
+          now,
+        ],
+      );
+    });
+    return sid;
   }
 
-  SignatureId _signContainer(AmqhoraSigningKey key, {String? signer}) {
-    Uint8List checks(int now) => _containerSignChecks(signer, now);
-    final (sid, now, payload) = _signFirstPass(checks);
-    return _signSecondPass(sid, now, null, key, signer, payload, checks);
+  /// Order: SPECIFICATION 3.3, `sign_version`. The payload to sign.
+  Uint8List _checkSignVersion(SignatureId sid, NodeId file, VersionId version, String? signer) {
+    _ensure(!_idUsed(sid), AmqhoraErrorCode.idTaken, 'ID $sid is in use');
+    _ensure(!_idBuried(sid), AmqhoraErrorCode.hardDeleted, 'ID $sid was hard-deleted');
+    _ensure(_validSigner(signer), AmqhoraErrorCode.invalidText, _invalidSigner);
+    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
+    final v = _need(_versionOfFile(n, version), AmqhoraErrorCode.notFound, 'No version $version of $file');
+    _ensure(!v.isDeleted, AmqhoraErrorCode.inTrash, 'Version ${v.label} is in the trash');
+    // the payload holds the comment and author
+    final needsKey = v.isSealed && v.hasText;
+    _ensure(!needsKey || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!needsKey || _key != null, AmqhoraErrorCode.locked, _locked);
+    return Uint8List.fromList(utf8.encode(versionPayload(v, contentKey: _key?.content)));
   }
 
+  /// Order: SPECIFICATION 3.3, `sign_container`. The payload to sign at
+  /// [now].
+  Uint8List _checkSignContainer(SignatureId sid, String? signer, int now) {
+    _ensure(!_idUsed(sid), AmqhoraErrorCode.idTaken, 'ID $sid is in use');
+    _ensure(!_idBuried(sid), AmqhoraErrorCode.hardDeleted, 'ID $sid was hard-deleted');
+    _ensure(_validSigner(signer), AmqhoraErrorCode.invalidText, _invalidSigner);
+    return Uint8List.fromList(utf8.encode(_containerPayload(now)));
+  }
+
+  static bool _validSigner(String? signer) {
+    final b = signer == null ? 0 : utf8Length(signer);
+    return b != null && b <= maxCreatedByBytes;
+  }
+
+  static const _invalidSigner = "The signer's name is longer than $maxCreatedByBytes bytes or not valid Unicode";
+
+  /// Order: SPECIFICATION 3.3, `verify`.
   SignatureStatus _verifySignature(SignatureId id) => _transaction(write: false, () {
-    final found = _signatures('WHERE id = ?', [id.bytes]);
-    if (found.isEmpty) _fail(AmqhoraErrorCode.notFound, 'No signature $id');
-    final g = found.single;
+    final g = _need(_signatures('WHERE id = ?', [id.bytes]).firstOrNull, AmqhoraErrorCode.notFound, 'No signature $id');
     // a signature of a version that is gone, which only a damaged file holds
     final signed = g.version == null
         ? null
-        : version(g.version!) ?? _fail(AmqhoraErrorCode.notFound, 'No version ${g.version}');
-    if (signed != null && signed.isSealed && signed.hasText) _requireKey();
-    if (g.scheme != 'ed25519') {
-      _fail(AmqhoraErrorCode.unsupportedVersion, '${g.scheme} signatures need a newer version of this library');
-    }
+        : _need(version(g.version!), AmqhoraErrorCode.notFound, 'No version ${g.version}');
+    final needsKey = signed != null && signed.isSealed && signed.hasText;
+    _ensure(!needsKey || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!needsKey || _key != null, AmqhoraErrorCode.locked, _locked);
+    _ensure(
+      g.scheme == 'ed25519',
+      AmqhoraErrorCode.unsupportedVersion,
+      '${g.scheme} signatures need a newer version of this library',
+    );
     if (g.publicKey == null || !_sodium.verify(g.publicKey!, g.payload, g.signature)) return SignatureStatus.invalid;
     // the exact bytes: decoding could hide a difference
     bool matches(String payload) => _sameBytes(utf8.encode(payload), g.payload);
@@ -1542,80 +1996,6 @@ final class AmqhoraContainer {
     if (this.version(version) == null) _fail(AmqhoraErrorCode.notFound, 'No version $version');
     return _signatures('WHERE version_id = ? ORDER BY created_at, id', [version.bytes]);
   });
-
-  /// The checks of signing a version, after the new ID's; its payload.
-  Uint8List _versionSignChecks(NodeId file, VersionId version, String? signer) {
-    _checkSigner(signer);
-    final n = _file(file);
-    final v = _versionOf(n, version);
-    if (v.isDeleted) _fail(AmqhoraErrorCode.inTrash, 'Version ${v.label} is in the trash');
-    if (v.isSealed && v.hasText) _requireKey();
-    return Uint8List.fromList(utf8.encode(versionPayload(v, contentKey: _key?.content)));
-  }
-
-  /// The checks of signing the container at [now], after the new ID's; its
-  /// payload.
-  Uint8List _containerSignChecks(String? signer, int now) {
-    _checkSigner(signer);
-    return Uint8List.fromList(utf8.encode(_containerPayload(now)));
-  }
-
-  /// The first pass of signing: draws the new ID and the time and runs the
-  /// checks in a read transaction; the payload to sign.
-  (SignatureId, int, Uint8List) _signFirstPass(Uint8List Function(int now) checks) {
-    final sid = _ids.next();
-    final now = _now();
-    final payload = _transaction(write: false, () {
-      _checkNewId(sid);
-      return checks(now);
-    });
-    return (sid, now, payload);
-  }
-
-  /// The second pass: [key] signs [signed] outside any transaction, then the
-  /// same checks run again in the write transaction, and the signature is
-  /// stored unless the payload changed in between ([StateError]: sign again).
-  SignatureId _signSecondPass(
-    SignatureId sid,
-    int now,
-    VersionId? version,
-    AmqhoraSigningKey key,
-    String? signer,
-    Uint8List signed,
-    Uint8List Function(int now) checks,
-  ) {
-    final sig = key.sign(signed);
-    _transaction(() {
-      _checkNewId(sid);
-      final payload = checks(now);
-      if (!_sameBytes(payload, signed)) throw StateError('The container changed while signing; sign again');
-      _run(
-        'INSERT INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, created_at) '
-        "VALUES (?, ?, ?, 'ed25519', ?, ?, ?, ?, ?)",
-        [
-          sid.bytes,
-          version == null ? 'container' : 'version',
-          version?.bytes,
-          signer == null || signer.isEmpty ? null : signer,
-          key.publicKey,
-          payload,
-          sig,
-          now,
-        ],
-      );
-    });
-    return sid;
-  }
-
-  void _checkSigner(String? signer) {
-    final b = signer == null ? 0 : utf8Length(signer);
-    if (b == null || b > maxCreatedByBytes) {
-      _fail(
-        AmqhoraErrorCode.invalidText,
-        "The signer's name is longer than $maxCreatedByBytes bytes or not valid Unicode",
-      );
-    }
-  }
 
   List<AmqhoraSignature> _signatures(String where, [List<Object?> args = const []]) => [
     for (final row in _exact(
@@ -1662,7 +2042,18 @@ final class AmqhoraContainer {
   // ---------------------------------------------------------------------------
   // Encryption
 
-  bool get _isUnlocked => _key != null;
+  /// Whether this connection holds the data key. It first forgets a key that
+  /// another connection has replaced; if that check cannot read the file, it
+  /// answers from the key it holds.
+  bool get _isUnlocked {
+    if (_closed) throw const ContainerClosedException();
+    if (_keyHeld == null) return false;
+    try {
+      return _transaction(write: false, () => _key != null);
+    } on Exception {
+      return _keyHeld != null; // the key stays as it is
+    }
+  }
 
   NodeId _addPassword(String password, {String? label}) {
     final bytes = utf8.encode(password);
@@ -1671,6 +2062,11 @@ final class AmqhoraContainer {
 
   NodeId _addKeyBytes(Uint8List key, {String? label}) => _addKey(null, key.length == dataKeySize ? key : null, label);
 
+  /// Adding a password or key runs in two passes: the checks in a read
+  /// transaction; then, with no lock held, the new data key (for the first
+  /// one) and Argon2id; then, in one write transaction, the checks again and
+  /// the wrapping. The random draws are those of one pass: data key, key ID,
+  /// salt, then the wrapping's nonce (conformance/README.md).
   NodeId _addKey(Uint8List? password, Uint8List? raw, String? label) {
     if (_key == null && !_db.autocommit) {
       // the new data key could not follow a rollback of the caller's transaction
@@ -1678,29 +2074,15 @@ final class AmqhoraContainer {
     }
     final wid = _ids.next();
     final now = _now();
-    void check() {
-      _checkNewId(wid);
-      _checkSecret(password, raw, label);
-      if (_key == null && _flag('SELECT EXISTS (SELECT 1 FROM encryption_keys)', [])) {
-        _fail(AmqhoraErrorCode.locked, 'The container is locked');
-      }
-    }
-
     DataKey? created;
     _Derived? derived;
     try {
-      // Argon2id is slow: when the checks pass, derive before taking the
-      // write lock, drawing the data key and the salt in the same order as
-      // inside the transaction. When a check fails, nothing is drawn and the
-      // transaction reports the first error.
-      if (password != null && _passes(check)) {
-        if (_key == null) created = _newDataKey();
-        derived = _derive(password);
-      }
+      _transaction(write: false, () => _checkAddKey(wid, password, raw, label));
+      if (_key == null) created = _newDataKey();
+      if (password != null) derived = _derive(password);
       _transaction(() {
-        check(); // again: another connection may have written meanwhile
-        final key = _key ?? (created ??= _newDataKey());
-        _insertWrapping(wid, key, password, raw, label, now, derived: derived);
+        _checkAddKey(wid, password, raw, label); // again: another connection may have written meanwhile
+        _insertWrapping(wid, _key ?? created!, password, raw, label, now, derived: derived);
       });
     } catch (_) {
       created?.wipe();
@@ -1708,37 +2090,32 @@ final class AmqhoraContainer {
     } finally {
       derived?.kek.fillRange(0, derived.kek.length, 0);
     }
-    if (created != null) _key = created;
+    if (created != null) _keyHeld = created;
     return wid;
   }
 
-  /// `INVALID_KEY` without a valid password or key, `INVALID_TEXT` for a
-  /// label over 1 KiB.
-  void _checkSecret(Uint8List? password, Uint8List? raw, String? label) {
-    if (password == null && raw == null) {
-      _fail(AmqhoraErrorCode.invalidKey, 'A password has 1 to $maxPasswordBytes bytes, a key $dataKeySize');
-    }
-    final b = label == null ? 0 : utf8Length(label);
-    if (b == null || b > maxCreatedByBytes) {
-      _fail(AmqhoraErrorCode.invalidText, 'The label is longer than $maxCreatedByBytes bytes or not valid Unicode');
-    }
+  /// Order: SPECIFICATION 3.3, `add_password` and `add_key`. [password] and
+  /// [raw] are `null` if not valid.
+  void _checkAddKey(NodeId wid, Uint8List? password, Uint8List? raw, String? label) {
+    _ensure(!_idUsed(wid), AmqhoraErrorCode.idTaken, 'ID $wid is in use');
+    _ensure(!_idBuried(wid), AmqhoraErrorCode.hardDeleted, 'ID $wid was hard-deleted');
+    _ensure(password != null || raw != null, AmqhoraErrorCode.invalidKey, _invalidSecret);
+    _ensure(_validLabel(label), AmqhoraErrorCode.invalidText, _invalidLabel);
+    _ensure(_key != null || !_fileHasKeys, AmqhoraErrorCode.locked, _locked);
   }
+
+  static bool _validLabel(String? label) {
+    final b = label == null ? 0 : utf8Length(label);
+    return b != null && b <= maxCreatedByBytes;
+  }
+
+  static const _invalidSecret = 'A password has 1 to $maxPasswordBytes bytes, a key $dataKeySize';
+  static const _invalidLabel = 'The label is longer than $maxCreatedByBytes bytes or not valid Unicode';
 
   /// A new data key from the random source: the key, then its key ID.
   DataKey _newDataKey() {
     final secret = _random.bytes(dataKeySize);
     return DataKey(_random.bytes(keyIdSize), secret);
-  }
-
-  /// Whether [checks] pass, run in a read transaction; their error, if any,
-  /// is left for the write transaction to report.
-  bool _passes(void Function() checks) {
-    try {
-      _transaction(write: false, checks);
-      return true;
-    } on AmqhoraException {
-      return false;
-    }
   }
 
   /// A new salt from the random source and the key [password] derives with
@@ -1799,43 +2176,74 @@ final class AmqhoraContainer {
 
   void _unlockWithKey(Uint8List key) => _unlock(key, 'raw');
 
+  /// Reads the wrappings in a short read transaction, derives and unwraps
+  /// with no lock held, and installs the data key if its wrapping (id,
+  /// key_id, wrapped_key) is still stored as it was read. If it changed both
+  /// times, the third attempt runs in one read transaction: it holds the lock
+  /// for one derivation, and ends with the key or a format error code.
   void _unlock(Uint8List secret, String kdf) {
-    final found = _transaction(write: false, () {
-      // kdf_params as bytes: all of it must be UTF-8 (D1), also an ignored
-      // member
-      final rows = _select(
-        'SELECT id, key_id, kdf, CAST(kdf_params AS BLOB) AS kdf_params, wrapped_key FROM encryption_keys ORDER BY id',
+    for (var attempt = 1; attempt <= 2; attempt++) {
+      final (found, row) = _unwrap(_transaction(write: false, _wrappings), secret, kdf);
+      unlockDerivedForTesting?.call();
+      final unchanged = _transaction(
+        write: false,
+        () => _flag('SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = ? AND key_id = ? AND wrapped_key = ?)', [
+          row['id'],
+          row['key_id'],
+          row['wrapped_key'],
+        ]),
       );
-      if (rows.isEmpty) _fail(AmqhoraErrorCode.notEncrypted, 'The container has no key');
-      final cipher = _sodium;
-      for (final row in rows) {
-        final keyId = row['key_id'];
-        if (row['kdf'] != kdf || keyId is! Uint8List || keyId.length != keyIdSize) continue;
-        var kek = secret;
-        if (kdf == 'argon2id') {
-          final (salt, memoryKiB, passes) = _argon2Params(row['kdf_params']);
-          if (secret.isEmpty || secret.length > maxPasswordBytes) continue;
-          kek = cipher.argon2id(secret, salt, memoryKiB: memoryKiB, passes: passes);
-        } else if (secret.length != dataKeySize) {
-          continue;
-        }
-        final wrapped = row['wrapped_key'];
-        if (wrapped is! Uint8List) _fail(AmqhoraErrorCode.corrupt, 'A wrapped key is not a BLOB');
-        final key = openWith(
-          cipher,
-          kek,
-          keyId,
-          sealContext('encryption_keys.wrapped_key', [row['id'] as Uint8List]),
-          wrapped,
-        );
-        if (key == null) continue;
-        if (key.length != dataKeySize) _fail(AmqhoraErrorCode.corrupt, 'The data key has ${key.length} bytes');
-        return DataKey(Uint8List.fromList(keyId), key);
+      if (unchanged) return _install(found);
+      found.wipe();
+    }
+    _install(_transaction(write: false, () => _unwrap(_wrappings(), secret, kdf).$1));
+  }
+
+  /// The rows of `encryption_keys`, with kdf_params as bytes: all of it must
+  /// be UTF-8 (D1), also an ignored member. `NOT_ENCRYPTED` if there is none.
+  ResultSet _wrappings() {
+    final rows = _select(
+      'SELECT id, key_id, kdf, CAST(kdf_params AS BLOB) AS kdf_params, wrapped_key FROM encryption_keys ORDER BY id',
+    );
+    _ensure(rows.isNotEmpty, AmqhoraErrorCode.notEncrypted, 'The container has no key');
+    return rows;
+  }
+
+  void _install(DataKey key) {
+    _keyHeld?.wipe();
+    _keyHeld = key;
+  }
+
+  /// The data key [secret] unwraps from the first of [rows] it opens, and
+  /// that row: `CORRUPT` for damage found on the way, `WRONG_KEY` if it
+  /// opens none.
+  (DataKey, Row) _unwrap(ResultSet rows, Uint8List secret, String kdf) {
+    final cipher = _sodium;
+    for (final row in rows) {
+      final keyId = row['key_id'];
+      if (row['kdf'] != kdf || keyId is! Uint8List || keyId.length != keyIdSize) continue;
+      var kek = secret;
+      if (kdf == 'argon2id') {
+        final (salt, memoryKiB, passes) = _argon2Params(row['kdf_params']);
+        if (secret.isEmpty || secret.length > maxPasswordBytes) continue;
+        kek = cipher.argon2id(secret, salt, memoryKiB: memoryKiB, passes: passes);
+      } else if (secret.length != dataKeySize) {
+        continue;
       }
-      _fail(AmqhoraErrorCode.wrongKey, 'The password or key unlocks nothing');
-    });
-    _key?.wipe();
-    _key = found;
+      final wrapped = row['wrapped_key'];
+      if (wrapped is! Uint8List) _fail(AmqhoraErrorCode.corrupt, 'A wrapped key is not a BLOB');
+      final key = openWith(
+        cipher,
+        kek,
+        keyId,
+        sealContext('encryption_keys.wrapped_key', [row['id'] as Uint8List]),
+        wrapped,
+      );
+      if (key == null) continue;
+      if (key.length != dataKeySize) _fail(AmqhoraErrorCode.corrupt, 'The data key has ${key.length} bytes');
+      return (DataKey(Uint8List.fromList(keyId), key), row);
+    }
+    _fail(AmqhoraErrorCode.wrongKey, 'The password or key unlocks nothing');
   }
 
   /// Checks the Argon2id parameters from a file, which is untrusted: rule R10.
@@ -1860,71 +2268,89 @@ final class AmqhoraContainer {
   }
 
   void _lock() {
-    _key?.wipe();
-    _key = null;
+    if (_closed) throw const ContainerClosedException();
+    _keyHeld?.wipe();
+    _keyHeld = null;
   }
 
   void _removeKey(NodeId id) => _transaction(() {
-    if (!_flag('SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?)', [id.bytes])) {
-      _fail(AmqhoraErrorCode.notFound, 'No key $id');
-    }
-    if (_key == null) _fail(AmqhoraErrorCode.locked, 'The container is locked');
-    if (_int('SELECT count(*) FROM encryption_keys', []) == 1) {
-      _fail(AmqhoraErrorCode.lastKey, 'The last password or key cannot be removed');
-    }
+    _checkRemoveKey(id);
     _run('DELETE FROM encryption_keys WHERE id = ?', [id.bytes]);
   });
 
-  List<AmqhoraKeyInfo> _keys() => [
-    for (final row in _exact(
-      'SELECT id, key_id, kdf, ${exactColumn('label')}, created_at FROM encryption_keys ORDER BY id',
-    ))
-      AmqhoraKeyInfo(
-        id: _id(row['id']),
-        keyId: _id(row['key_id']),
-        kdf: row['kdf'] as String,
-        label: row['label'] as String?,
-        createdAt: _time(row['created_at']),
-      ),
-  ];
+  /// Order: SPECIFICATION 3.3, `remove_key`.
+  void _checkRemoveKey(NodeId id) {
+    _ensure(
+      _flag('SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?)', [id.bytes]),
+      AmqhoraErrorCode.notFound,
+      'No key $id',
+    );
+    _ensure(_key != null, AmqhoraErrorCode.locked, _locked);
+    _ensure(
+      _int('SELECT count(*) FROM encryption_keys', []) > 1,
+      AmqhoraErrorCode.lastKey,
+      'The last password or key cannot be removed',
+    );
+  }
+
+  List<AmqhoraKeyInfo> _keys() => _transaction(write: false, () {
+    return [
+      for (final row in _exact(
+        'SELECT id, key_id, kdf, ${exactColumn('label')}, created_at FROM encryption_keys ORDER BY id',
+      ))
+        AmqhoraKeyInfo(
+          id: _id(row['id']),
+          keyId: _id(row['key_id']),
+          kdf: row['kdf'] as String,
+          label: row['label'] as String?,
+          createdAt: _time(row['created_at']),
+        ),
+    ];
+  });
 
   Sodium get _sodium => _sodiumOrNull ?? Sodium.instance;
 
-  /// `NOT_ENCRYPTED` without any key, `LOCKED` without the data key.
-  void _requireKey() {
-    if (_key != null) return;
-    if (!_flag('SELECT EXISTS (SELECT 1 FROM encryption_keys)', [])) {
-      _fail(AmqhoraErrorCode.notEncrypted, 'The container has no key; add a password or key first');
-    }
-    _fail(AmqhoraErrorCode.locked, 'The container is locked');
-  }
+  /// Whether the file holds a password or key.
+  bool get _fileHasKeys => _flag('SELECT EXISTS (SELECT 1 FROM encryption_keys)', []);
 
-  /// Seals with a nonce from the random source; during a dry run, whose
-  /// transaction is always rolled back, with zeros, so that it draws nothing.
-  Uint8List _seal(Uint8List context, List<int> plain) => sealWith(
-    _sodium,
-    _dryRun ? Uint8List(nonceSize) : _random.bytes(nonceSize),
-    _key!.seal,
-    _key!.id,
-    context,
-    Uint8List.fromList(plain),
-  );
+  /// Whether the container has a key: unlocked, or a password or key in the
+  /// file. A check that needs the key fails with `NOT_ENCRYPTED` without
+  /// one, then with `LOCKED` while locked.
+  bool get _hasKey => _key != null || _fileHasKeys;
+
+  static const _noKeys = 'The container has no key; add a password or key first';
+  static const _locked = 'The container is locked';
+
+  /// Seals with the data key and a nonce from the random source.
+  Uint8List _seal(Uint8List context, List<int> plain) => _sealWith(_key!, context, plain);
+
+  /// Seals with [key] and a nonce from the random source.
+  Uint8List _sealWith(DataKey key, Uint8List context, List<int> plain) =>
+      sealWith(_sodium, _random.bytes(nonceSize), key.seal, key.id, context, Uint8List.fromList(plain));
 
   /// A value sealed with the data key: `LOCKED` without it, `CORRUPT` if it
   /// does not open.
-  Uint8List _open(Uint8List context, Uint8List sealed) {
-    final key = _key ?? _fail(AmqhoraErrorCode.locked, 'The container is locked');
+  Uint8List _open(Uint8List context, Uint8List sealed) => _openWith(_key, context, sealed);
+
+  /// A value sealed with [key]: `LOCKED` without one, `CORRUPT` if it does
+  /// not open.
+  Uint8List _openWith(DataKey? key, Uint8List context, Uint8List sealed) {
+    if (key == null) _fail(AmqhoraErrorCode.locked, _locked);
     return openWith(_sodium, key.seal, key.id, context, sealed) ??
         _fail(AmqhoraErrorCode.corrupt, 'A sealed value does not open');
   }
 
   /// Text that may be sealed; `null` if it is sealed and the container locked.
-  String? _openText(Uint8List context, Object? value) {
+  String? _openText(Uint8List context, Object? value) => _openTextWith(_key, context, value);
+
+  /// Text that may be sealed with [key]; `null` if it is sealed and [key] is
+  /// `null`.
+  String? _openTextWith(DataKey? key, Uint8List context, Object? value) {
     if (value == null || value is String) return value as String?;
     if (value is! Uint8List) _fail(AmqhoraErrorCode.corrupt, 'Unexpected ${value.runtimeType}');
-    if (_key == null) return null;
+    if (key == null) return null;
     try {
-      return decodeUtf8(_open(context, value));
+      return decodeUtf8(_openWith(key, context, value));
     } on FormatException {
       _fail(AmqhoraErrorCode.corrupt, 'Sealed text is not valid UTF-8');
     }
@@ -1932,16 +2358,20 @@ final class AmqhoraContainer {
 
   /// A comment or author: like [_openText], but empty text, sealed or not,
   /// counts as none (SPECIFICATION 2.3).
-  String? _openNote(Uint8List context, Object? value) {
-    final text = _openText(context, value);
+  String? _openNote(Uint8List context, Object? value) => _openNoteWith(_key, context, value);
+
+  String? _openNoteWith(DataKey? key, Uint8List context, Object? value) {
+    final text = _openTextWith(key, context, value);
     return text == null || text.isEmpty ? null : text;
   }
 
   /// A node's name as stored (text, or sealed in node [id]); `null` if it is
   /// sealed and the container locked. A sealed name that does not decrypt to
   /// a valid name (SPECIFICATION 2.2) is damage: the schema cannot check it.
-  String? _openName(Uint8List id, Object? value) {
-    final name = _openText(sealContext('nodes.name', [id]), value);
+  String? _openName(Uint8List id, Object? value) => _openNameWith(_key, id, value);
+
+  String? _openNameWith(DataKey? key, Uint8List id, Object? value) {
+    final name = _openTextWith(key, sealContext('nodes.name', [id]), value);
     if (value is Uint8List && name != null && !isValidName(name)) {
       _fail(AmqhoraErrorCode.corrupt, 'A sealed name is not a valid name');
     }
@@ -1949,22 +2379,19 @@ final class AmqhoraContainer {
   }
 
   /// The MAC of a name; `null` while locked.
-  Uint8List? _nameMac(String name) => _key == null ? null : hmacSha256(_key!.name, utf8.encode(name));
+  Uint8List? _nameMac(String name) => _nameMacWith(_key, name);
+
+  static Uint8List? _nameMacWith(DataKey? key, String name) =>
+      key == null ? null : hmacSha256(key.name, utf8.encode(name));
 
   // ---------------------------------------------------------------------------
   // Helpers
 
   int _now() => _clock.now().millisecondsSinceEpoch;
 
-  void _checkName(String name) {
-    // the name may be one to seal: messages never hold names
-    if (!isValidName(name)) _fail(AmqhoraErrorCode.invalidName, 'Invalid name (${utf8Length(name)} UTF-8 bytes)');
-  }
-
-  void _checkNewId(NodeId id) {
-    if (_idUsed(id)) _fail(AmqhoraErrorCode.idTaken, 'ID $id is in use');
-    if (_idBuried(id)) _fail(AmqhoraErrorCode.hardDeleted, 'ID $id was hard-deleted');
-  }
+  /// The message of `INVALID_NAME`. The name may be one to seal: messages
+  /// never hold names.
+  static String _invalidName(String name) => 'Invalid name (${utf8Length(name)} UTF-8 bytes)';
 
   /// Whether a node, version, signature or key wrapping has the ID.
   bool _idUsed(NodeId id) => _flag(
@@ -1981,36 +2408,35 @@ final class AmqhoraContainer {
   /// Runs [body] in a transaction: `BEGIN IMMEDIATE` for changes, a deferred
   /// one for reads, or a savepoint inside a transaction the caller opened.
   T _transaction<T>(T Function() body, {bool write = true}) {
-    final nested = !_db.autocommit;
-    _run(nested ? 'SAVEPOINT amqhora' : (write ? 'BEGIN IMMEDIATE' : 'BEGIN DEFERRED'));
+    final db = _db;
+    if (_transactionDepth++ == 0) _transactionSerial++;
     try {
-      final result = body();
-      _run(nested ? 'RELEASE amqhora' : 'COMMIT');
-      return result;
-    } catch (_) {
-      if (nested && !_db.autocommit) {
-        _run('ROLLBACK TO amqhora');
-        _run('RELEASE amqhora');
-      } else if (!nested && !_db.autocommit) {
-        _run('ROLLBACK');
-      }
-      rethrow;
+      return _inTransaction(db, _run, body, write: write);
+    } finally {
+      _transactionDepth--;
     }
   }
 
-  static T _inTransaction<T>(CommonDatabase db, String begin, T Function() body) {
+  /// [_transaction] on [db], whose statements [run] runs; rolled back if
+  /// [body] throws.
+  static T _inTransaction<T>(
+    CommonDatabase db,
+    void Function(String sql) run,
+    T Function() body, {
+    required bool write,
+  }) {
     final nested = !db.autocommit;
-    db.execute(nested ? 'SAVEPOINT amqhora' : begin);
+    run(nested ? 'SAVEPOINT amqhora' : (write ? 'BEGIN IMMEDIATE' : 'BEGIN DEFERRED'));
     try {
       final result = body();
-      db.execute(nested ? 'RELEASE amqhora' : 'COMMIT');
+      run(nested ? 'RELEASE amqhora' : 'COMMIT');
       return result;
     } catch (_) {
       if (nested && !db.autocommit) {
-        db.execute('ROLLBACK TO amqhora');
-        db.execute('RELEASE amqhora');
+        run('ROLLBACK TO amqhora');
+        run('RELEASE amqhora');
       } else if (!nested && !db.autocommit) {
-        db.execute('ROLLBACK');
+        run('ROLLBACK');
       }
       rethrow;
     }
@@ -2105,20 +2531,14 @@ final class AmqhoraContainer {
     return (_key == null ? null : n.name, n.nameMac);
   }
 
-  /// Requires the key to seal a name ([AmqhoraEncryption.seal]), or to compare a name that is
-  /// sealed (or not, [sealed]) with the names in [parent]: when one there,
-  /// other than [except] and not soft-deleted, is of the other kind.
-  void _keyForName(bool seal, NodeId parent, bool sealed, NodeId except) {
-    if (!seal &&
-        !_flag(
-          'SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND id <> ? '
-          "AND (typeof(name) = 'blob') <> ?)",
-          [parent.bytes, except.bytes, sealed ? 1 : 0],
-        )) {
-      return;
-    }
-    _requireKey();
-  }
+  /// Whether a node in [parent] other than [except] and not soft-deleted
+  /// has a name of the other kind than [sealed] (plain or sealed): comparing
+  /// a name with it needs the key.
+  bool _otherKindOfName(NodeId parent, bool sealed, {required NodeId except}) => _flag(
+    'SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND id <> ? '
+    "AND (typeof(name) = 'blob') <> ?)",
+    [parent.bytes, except.bytes, sealed ? 1 : 0],
+  );
 
   /// The name and name_mac columns of a node's name.
   (Object, Uint8List?) _storedName(NodeId id, String name, bool sealed) {
@@ -2200,6 +2620,22 @@ const _nonDeletableSql =
 
 /// For tests only, not exported: the queries that walk down a subtree, to
 /// check their query plans.
+/// For tests only: runs in [AmqhoraContainer.merge] after both copies are
+/// loaded, before anything is written.
+@visibleForTesting
+void Function()? mergeLoadedForTesting;
+
+/// For tests only: runs at the end of [AmqhoraContainer.close], which
+/// throws what it throws.
+@visibleForTesting
+void Function()? closeForTesting;
+
+/// For tests only: runs after each derivation [AmqhoraEncryption.unlock]
+/// makes with no lock held, before it checks the wrapping again.
+@visibleForTesting
+void Function()? unlockDerivedForTesting;
+
+@visibleForTesting
 const subtreeWalksForTesting = [
   _heightSql,
   _nonDeletableSql,
@@ -2263,6 +2699,18 @@ typedef _Derived = ({Uint8List salt, Uint8List kek});
 typedef _Wrapping = ({String kdf, String? params, Uint8List wrapped});
 
 Never _fail(AmqhoraErrorCode code, String message) => throw AmqhoraException(code, message);
+
+/// One check of an operation: fails with [code] unless [ok].
+void _ensure(bool ok, AmqhoraErrorCode code, String message) {
+  if (!ok) _fail(code, message);
+}
+
+/// One check of an operation: [value], or fails with [code] if it is `null`.
+T _need<T extends Object>(T? value, AmqhoraErrorCode code, String message) => value ?? _fail(code, message);
+
+/// What [AmqhoraContainer._checkWrite] finds for a new version: the file, its
+/// head (the new version's parent) and the new version's string.
+typedef _WritePlan = ({NodeId file, VersionId? head, String label});
 
 /// [read], with stored text that is not valid UTF-8 (a [FormatException] of
 /// the decoder) as `CORRUPT`.

@@ -1,7 +1,7 @@
 //! Reading one copy for a merge, inside a transaction the caller runs.
 
 use crate::container::Inner;
-use crate::error::Result;
+use crate::error::{Db, Result};
 use crate::id::Id;
 use crate::previews::preview_context;
 use crate::rows::{RowExt, SqlValue, blob, unsigned, version_context};
@@ -29,7 +29,7 @@ impl Inner {
             [],
             |r| {
                 let id: Id = r.col(0)?;
-                let (name, sealed) = self.open_name(id, r.get_ref(3)?)?;
+                let (name, sealed) = self.open_name(id, r.get_ref(3).db()?)?;
                 Ok(MNode {
                     id,
                     parent: r.col(1)?,
@@ -63,8 +63,8 @@ impl Inner {
             [],
             |r| {
                 let id: Id = r.col(0)?;
-                let (comment, _) = self.open_text(&version_context("comment", id), r.get_ref(6)?)?;
-                let (created_by, _) = self.open_text(&version_context("created_by", id), r.get_ref(7)?)?;
+                let (comment, _) = self.open_text(&version_context("comment", id), r.get_ref(6).db()?)?;
+                let (created_by, _) = self.open_text(&version_context("created_by", id), r.get_ref(7).db()?)?;
                 Ok(MVersion {
                     id,
                     node: r.col(1)?,
@@ -117,7 +117,7 @@ impl Inner {
             [],
             |r| {
                 let (node, max_px, sealed): (Id, u32, bool) = (r.col(0)?, r.col(1)?, r.col(3)?);
-                let raw_data = blob(r.get_ref(4)?)?.to_vec();
+                let raw_data = blob(r.get_ref(4).db()?)?.to_vec();
                 let image =
                     if sealed { self.open(&preview_context(node, max_px), &raw_data)? } else { raw_data.clone() };
                 Ok(MPreview {

@@ -46,9 +46,9 @@ def freshIds (plan : List (Node × Id × Option Id)) : List Id :=
   plan.flatMap fun (_, nid, vid) => nid :: vid.toList
 
 /-- The new IDs are free: unused, never hard-deleted, and all different. -/
-def checkFresh (s : State) (fresh : List Id) : Except Error Unit := do
-  if fresh.any s.idUsed || !decide fresh.Nodup then throw .idTaken
-  if fresh.any s.idBuried then throw .hardDeleted
+@[checks] abbrev checkFresh (s : State) (fresh : List Id) : List Check :=
+  [⟨"new_ids.unused", .idTaken, fresh.any s.idUsed || !decide fresh.Nodup⟩,
+   ⟨"new_ids.not_hard_deleted", .hardDeleted, fresh.any s.idBuried⟩]
 
 namespace State
 
@@ -81,29 +81,41 @@ def copyNodeProps (s : State) (plan : List (Node × Id × Option Id)) : List Nod
 
 end State
 
+/-- Each copied node with its new ID, and its new version's. -/
+abbrev copy.plan (id : Id) (ids : List Id) (s : State) : List (Node × Id × Option Id) :=
+  assignIds (s.copyPlan (s.nodes.length + 1) id) ids
+
+/-- The new ID of the copy of `id` itself. -/
+abbrev copy.top (plan : List (Node × Id × Option Id)) : Id := (plan.head?.map (·.2.1)).getD rootId
+
+@[checks] abbrev copy.checks (id parent : Id) (name : Option String) (ids : List Id) (s : State) : List Check :=
+  nodeChecks "id" id s ++ folderChecks "parent" parent s ++
+  checkFresh s (freshIds (copy.plan id ids s)) ++
+  [⟨"name.valid", .invalidName, (s.find? id).any fun n => !validName (name.getD n.name)⟩,
+   ⟨"id.not_in_trash", .inTrash, s.inTrash id⟩,
+   ⟨"parent.not_in_trash", .inTrash, s.inTrash parent⟩] ++
+  requireKey ((s.find? id).any fun n =>
+    (copy.plan id ids s).any (fun (m, _, _) => m.nameSealed || (s.previewsOf m.id).any (·.sealed)) ||
+      s.mixedNames parent n.nameSealed (copy.top (copy.plan id ids s))) s ++
+  [⟨"name.free", .nameTaken, (s.find? id).any fun n =>
+     s.nameTaken parent (name.getD n.name) (copy.top (copy.plan id ids s))⟩,
+   -- only what is copied counts: soft-deleted nodes below stay behind
+   ⟨"depth.limit", .nestedTooDeep,
+     s.depth parent + 1 + (((copy.plan id ids s).map fun (m, _, _) => s.depth m.id).foldl max 0 - s.depth id) >
+       maxDepth⟩]
+
 /-- Copy a file or folder into `parent`, under `name` or its own name. -/
 def copy (id parent : Id) (name : Option String) (ids : List Id) (now : Time) (s : State) :
-    Except Error State := do
-  let some n := s.find? id | throw .notFound
-  if n.kind == .root then throw .isRoot
-  let some p := s.find? parent | throw .notFound
-  if p.kind == .file then throw .notAFolder
-  let plan := assignIds (s.copyPlan (s.nodes.length + 1) id) ids
-  checkFresh s (freshIds plan)
-  let newName := name.getD n.name
-  unless validName newName do throw .invalidName
-  if s.inTrash id || s.inTrash parent then throw .inTrash
-  let top := (plan.head?.map (·.2.1)).getD rootId
-  if plan.any (fun (m, _, _) => m.nameSealed || (s.previewsOf m.id).any (·.sealed)) ||
-      s.mixedNames parent n.nameSealed top then
-    requireKey s
-  if s.nameTaken parent newName top then throw .nameTaken
-  -- only what is copied counts: soft-deleted nodes below stay behind
-  let height := (plan.map fun (m, _, _) => s.depth m.id).foldl max 0 - s.depth id
-  if s.depth parent + 1 + height > maxDepth then throw .nestedTooDeep
-  return { s with nodes := s.nodes ++ State.copyNodes id parent newName plan now,
-                  versions := s.versions ++ s.copyVersions plan now,
-                  previews := s.previews ++ s.copyPreviews plan now,
-                  nodeProps := s.nodeProps ++ s.copyNodeProps plan }
+    Except Error State :=
+  runChecks (copy.checks id parent name ids s) fun _ =>
+    match s.find? id, s.find? parent with
+    | some n, some _ =>
+      let plan := copy.plan id ids s
+      { s with nodes := s.nodes ++ State.copyNodes id parent (name.getD n.name) plan now,
+               versions := s.versions ++ s.copyVersions plan now,
+               previews := s.previews ++ s.copyPreviews plan now,
+               nodeProps := s.nodeProps ++ s.copyNodeProps plan }
+    | none, _ => s
+    | some _, none => s
 
 end Amqhora

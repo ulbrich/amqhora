@@ -6,33 +6,49 @@ import java.util.TreeSet
 // The version trash, pruning, emptying the trash and unused content. The checks, and their order, follow
 // `spec/Amqhora/Trash.lean` (SPECIFICATION 3.3).
 
-internal fun Session.softDeleteVersion(file: Id, version: Id, now: Long) {
-    val n = file(file)
-    val v = versionOf(n, version)
-    if (v.isDeleted) throw fail(Code.IN_TRASH, "version $version is in the trash already")
-    checkWritable(n)
-    if (n.head == version) throw fail(Code.IS_HEAD, "version $version is the current one")
+/** The checks of `soft_delete_version`, in the order of SPECIFICATION 3.3. */
+internal fun Session.checkSoftDeleteVersion(file: Id, version: Id) {
+    val n = file(file) // NOT_FOUND, NOT_A_FILE
+    val v = versionOf(n, version) // NOT_FOUND
+    ensure(!v.isDeleted, Code.IN_TRASH) { "version $version is in the trash already" }
+    checkWritable(n) // IN_TRASH, NOT_WRITABLE
+    ensure(n.head != version, Code.IS_HEAD) { "version $version is the current one" }
+}
+
+internal fun Session.applySoftDeleteVersion(version: Id, now: Long) {
     execute("UPDATE versions SET deleted_at = ? WHERE id = ?", now, version)
 }
 
-internal fun Session.restoreVersion(file: Id, version: Id) {
-    val n = file(file)
-    val v = versionOf(n, version)
-    if (!v.isDeleted) throw fail(Code.NOT_IN_TRASH, "version $version is not in the trash")
-    checkWritable(n)
+/** The checks of `restore_version`, in the order of SPECIFICATION 3.3. */
+internal fun Session.checkRestoreVersion(file: Id, version: Id) {
+    val n = file(file) // NOT_FOUND, NOT_A_FILE
+    val v = versionOf(n, version) // NOT_FOUND
+    ensure(v.isDeleted, Code.NOT_IN_TRASH) { "version $version is not in the trash" }
+    checkWritable(n) // IN_TRASH, NOT_WRITABLE
+}
+
+internal fun Session.applyRestoreVersion(version: Id) {
     execute("UPDATE versions SET deleted_at = NULL WHERE id = ?", version)
 }
 
-internal fun Session.setKeepCopies(file: Id, copies: Long?, now: Long) {
-    val n = existing(file)
-    if (n.isRoot) throw fail(Code.IS_ROOT, "the root has no versions")
-    if (!n.isFile) throw fail(Code.NOT_A_FILE, "node $file is not a file")
-    checkWritable(n)
-    if (n.keepCopies == copies) return
-    modify(file, "keep_copies = ?, changed_at = ?", copies, now)
-    prune(file)
+/**
+ * The checks of `set_keep_copies`, in the order of SPECIFICATION 3.3; what pruning then reads, or `null` if it changes
+ * nothing.
+ */
+internal fun Session.checkSetKeepCopies(file: Id, copies: Long?): PruneInput? {
+    val n = need(nodeOrNull(file), Code.NOT_FOUND) { "no node $file" }
+    ensure(!n.isRoot, Code.IS_ROOT) { "the root has no versions" }
+    ensure(n.isFile, Code.NOT_A_FILE) { "node $file is not a file" }
+    checkWritable(n) // IN_TRASH, NOT_WRITABLE
+    return if (n.keepCopies == copies) null else pruneInput(file, copies, n.head)
 }
 
+internal fun Session.applySetKeepCopies(file: Id, copies: Long?, now: Long, prune: PruneInput) {
+    modify(file, "keep_copies = ?, changed_at = ?", copies, now)
+    applyPrune(file, prune)
+}
+
+/** Empties the trash; it has no checks: what cannot go stays. */
 internal fun Session.emptyTrash() {
     for (id in selectIds("id", "FROM nodes WHERE deleted_at IS NOT NULL")) {
         if (subtreeHasNonDeletable(id)) continue
@@ -57,6 +73,31 @@ internal fun Session.gcBlobs() {
 
 /** What pruning needs to know about a version. */
 internal class Link(val parent: Id?, val deleted: Boolean)
+
+/**
+ * What pruning a file reads, so that its writes look nothing up: the parent and trash state of every version, the
+ * signed versions, how many versions it keeps (`null`: all) and its current version.
+ */
+internal class PruneInput(val links: TreeMap<Id, Link>, val signed: Set<Id>, val keep: Long?, val head: Id?) {
+    /** The input once a new version [vid], on top of [head], has become the current one. */
+    fun withNewHead(vid: Id): PruneInput {
+        val more = TreeMap(links)
+        more[vid] = Link(head, false)
+        return PruneInput(more, signed, keep, vid)
+    }
+}
+
+/** Reads what pruning [file] needs when it keeps [keep] versions per branch and its current version is [head]. */
+internal fun Session.pruneInput(file: Id, keep: Long?, head: Id?): PruneInput {
+    if (keep == null) return PruneInput(TreeMap(), emptySet(), null, head)
+    val signed =
+        selectIds(
+            "s.version_id",
+            "FROM signatures s JOIN versions v ON v.id = s.version_id WHERE v.node_id = ? GROUP BY s.version_id",
+            file,
+        ).toHashSet()
+    return PruneInput(links(file), signed, keep, head)
+}
 
 /** The parent and trash state of every version of [file]. */
 private fun Session.links(file: Id): TreeMap<Id, Link> {
@@ -95,24 +136,14 @@ internal fun keptVersions(links: Map<Id, Link>, keep: Long, head: Id?): TreeSet<
 }
 
 /**
- * Removes the versions of [file] that its `keep_copies` no longer keeps ([keptVersions]); signed versions stay.
+ * Removes the versions of [file] that its `keep_copies` no longer keeps ([keptVersions]); signed versions stay. It
+ * only writes: [input] holds what it needs.
  */
-internal fun Session.prune(file: Id) {
-    val found =
-        row(listOf("keep_copies", "head_version_id"), "FROM nodes WHERE id = ?", file) {
-            it.longOrNull(0) to it.idOrNull(1)
-        }
-    val keep = found?.first ?: return
-    val links = links(file)
-    val kept = keptVersions(links, keep, found.second)
-    kept.addAll(
-        selectIds(
-            "s.version_id",
-            "FROM signatures s JOIN versions v ON v.id = s.version_id WHERE v.node_id = ? GROUP BY s.version_id",
-            file,
-        ),
-    )
-    removeVersions(file, links.filter { (id, l) -> !l.deleted && id !in kept }.keys.toList())
+internal fun Session.applyPrune(file: Id, input: PruneInput) {
+    val keep = input.keep ?: return
+    val kept = keptVersions(input.links, keep, input.head)
+    kept.addAll(input.signed)
+    removeVersions(file, input.links.filter { (id, l) -> !l.deleted && id !in kept }.keys.toList(), input.links)
 }
 
 /**
@@ -135,8 +166,13 @@ internal fun newParents(links: Map<Id, Link>, removed: Set<Id>): List<Pair<Id, I
  * tombstones record the IDs and version strings.
  */
 internal fun Session.removeVersions(file: Id, gone: List<Id>) {
+    if (gone.isNotEmpty()) removeVersions(file, gone, links(file))
+}
+
+/** [removeVersions] with the [links] of [file] read before. */
+private fun Session.removeVersions(file: Id, gone: List<Id>, links: Map<Id, Link>) {
     if (gone.isEmpty()) return
-    for ((id, parent) in newParents(links(file), gone.toHashSet())) {
+    for ((id, parent) in newParents(links, gone.toHashSet())) {
         execute("UPDATE versions SET parent_id = ? WHERE id = ?", parent, id)
     }
     // detach first: a removed version may be the parent of another
@@ -150,20 +186,27 @@ internal fun Session.removeVersions(file: Id, gone: List<Id>) {
  */
 public class Trash internal constructor(private val container: Container) {
     /** Moves a node to the trash; everything inside it goes with it. `IN_TRASH` only if the node itself is there. */
-    public fun delete(id: Id): Unit = container.change { s, now -> s.softDelete(id, now) }
+    public fun delete(id: Id): Unit = container.change { s, now ->
+        s.checkSoftDelete(id)
+        s.applySoftDelete(id, now)
+    }
 
     /**
      * Undoes a soft delete, under the node's old name or, if [name] is given, a new one. `NOT_IN_TRASH` unless the
      * node itself is soft-deleted.
      */
     @JvmOverloads
-    public fun restore(id: Id, name: String? = null): Unit = container.change { s, now -> s.restore(id, name, now) }
+    public fun restore(id: Id, name: String? = null): Unit =
+        container.change { s, now -> s.applyRestore(s.checkRestore(id, name), now) }
 
     /**
      * Deletes a node, everything inside it and all their versions for good. Their IDs are kept as tombstones and can
      * never be used again.
      */
-    public fun purge(id: Id): Unit = container.change { s, _ -> s.purge(id) }
+    public fun purge(id: Id): Unit = container.change { s, _ ->
+        s.checkPurge(id)
+        s.applyPurge(id)
+    }
 
     /**
      * Deletes for good everything in the trash that can be: every soft-deleted node with everything inside it
@@ -182,10 +225,14 @@ public class Trash internal constructor(private val container: Container) {
      * Moves one version of a file to the trash. `IN_TRASH` if the version is there already or the file is in the
      * trash, `NOT_WRITABLE` for a read-only file, `IS_HEAD` for the current version.
      */
-    public fun deleteVersion(file: Id, version: Id): Unit =
-        container.change { s, now -> s.softDeleteVersion(file, version, now) }
+    public fun deleteVersion(file: Id, version: Id): Unit = container.change { s, now ->
+        s.checkSoftDeleteVersion(file, version)
+        s.applySoftDeleteVersion(version, now)
+    }
 
     /** Takes one version of a file out of the trash. `NOT_IN_TRASH` unless the version is soft-deleted. */
-    public fun restoreVersion(file: Id, version: Id): Unit =
-        container.change { s, _ -> s.restoreVersion(file, version) }
+    public fun restoreVersion(file: Id, version: Id): Unit = container.change { s, _ ->
+        s.checkRestoreVersion(file, version)
+        s.applyRestoreVersion(version)
+    }
 }

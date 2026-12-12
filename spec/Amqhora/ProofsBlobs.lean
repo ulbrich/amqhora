@@ -83,7 +83,7 @@ theorem writeAs_blob {sealed file vid content mediaType comment createdBy now s 
     (h : writeAs sealed file vid content mediaType comment createdBy now s = .ok s') :
     ∃ blob : Blob, blob.chunks = chunkSizes s.chunkSize blob.size ∧
       s' = prune file (addVersion file vid blob mediaType comment createdBy now s) := by
-  simp only [writeAs, checkWritable, checkVersionLength, requireKey] at h
+  simp only [writeAs] at h
   op_cases h
   all_goals (refine ⟨_, ?_, h.symm⟩; rfl)
 
@@ -91,7 +91,7 @@ theorem revert_blob {file version vid comment createdBy now s s'}
     (h : revert file version vid comment createdBy now s = .ok s') :
     ∃ blob mediaType, blob ∈ s.blobs ∧
       s' = prune file (addVersion file vid blob mediaType comment createdBy now s) := by
-  simp only [revert, checkWritable, checkVersionLength, requireKey] at h
+  simp only [revert] at h
   op_cases h
   all_goals first
     | exact ⟨_, List.mem_of_find?_eq_some ‹_›, _, h.symm⟩
@@ -99,49 +99,8 @@ theorem revert_blob {file version vid comment createdBy now s s'}
 
 theorem gcBlobs_eq {s s'} (h : gcBlobs s = .ok s') :
     s' = { s with blobs := s.blobs.filter fun b => s.versions.any (·.blob == b.hash) } := by
-  simp only [gcBlobs, pure, Except.pure, Except.ok.injEq] at h
+  simp only [gcBlobs, runChecks, Except.ok.injEq] at h
   exact h.symm
-
-theorem setProperty_blobs {key value s s'} (h : setProperty key value s = .ok s') : s'.blobs = s.blobs := by
-  simp only [setProperty] at h; chunk_same h
-theorem removeProperty_blobs {key s s'} (h : removeProperty key s = .ok s') : s'.blobs = s.blobs := by
-  simp only [removeProperty] at h; chunk_same h
-theorem setNodeProperty_blobs {id key value s s'} (h : setNodeProperty id key value s = .ok s') : s'.blobs = s.blobs := by
-  simp only [setNodeProperty] at h; chunk_same h
-theorem removeNodeProperty_blobs {id key s s'} (h : removeNodeProperty id key s = .ok s') : s'.blobs = s.blobs := by
-  simp only [removeNodeProperty] at h; chunk_same h
-theorem registerExtension_blobs {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') : s'.blobs = s.blobs := by
-  simp only [registerExtension] at h; chunk_same h
-theorem removeExtension_blobs {name s s'} (h : removeExtension name s = .ok s') : s'.blobs = s.blobs := by
-  simp only [removeExtension] at h; chunk_same h
-theorem setPreview_blobs {node image maxPx now s s'} (h : setPreview node image maxPx now s = .ok s') :
-    s'.blobs = s.blobs := by
-  simp only [setPreview, requireKey] at h; chunk_same h
-theorem useAsContainerPreview_blobs {node now s s'} (h : useAsContainerPreview node now s = .ok s') :
-    s'.blobs = s.blobs := by
-  simp only [useAsContainerPreview, requireKey] at h; chunk_same h
-theorem removePreviews_blobs {node s s'} (h : removePreviews node s = .ok s') : s'.blobs = s.blobs := by
-  simp only [removePreviews] at h; chunk_same h
-theorem signVersion_blobs {file version sid signer publicKey now s s'}
-    (h : signVersion file version sid signer publicKey now s = .ok s') : s'.blobs = s.blobs := by
-  simp only [signVersion] at h; chunk_same h
-theorem signContainer_blobs {sid signer publicKey now s s'}
-    (h : signContainer sid signer publicKey now s = .ok s') : s'.blobs = s.blobs := by
-  simp only [signContainer] at h; chunk_same h
-theorem addKey_blobs {wid secret label dataKey keyId now s s'}
-    (h : addKey wid secret label dataKey keyId now s = .ok s') : s'.blobs = s.blobs := by
-  simp only [addKey] at h; chunk_same h
-theorem unlock_blobs {secret s s'} (h : unlock secret s = .ok s') : s'.blobs = s.blobs := by
-  simp only [unlock] at h; chunk_same h
-theorem lock_blobs {s s'} (h : lock s = .ok s') : s'.blobs = s.blobs := by
-  simp only [lock] at h; chunk_same h
-theorem removeKey_blobs {wid s s'} (h : removeKey wid s = .ok s') : s'.blobs = s.blobs := by
-  simp only [removeKey] at h; chunk_same h
-theorem copy_blobs {id parent name ids now s s'} (h : copy id parent name ids now s = .ok s') :
-    s'.blobs = s.blobs := by
-  simp only [copy, requireKey] at h
-  generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at h
-  chunk_same h
 
 theorem copiedVersion_blob {s : State} {now : Time} {e : Node × Id × Option Id} {v : Version}
     (h : copiedVersion s now e = some v) : ∃ w ∈ s.versions, v.blob = w.blob := by
@@ -167,7 +126,7 @@ theorem mem_filter_used {B : List Blob} {A : Blob → Bool} {vs : List Version} 
 
 theorem BlobInv.sealNode {id s s'} (bi : BlobInv s) (h : sealNode id s = .ok s') : BlobInv s' := by
   obtain ⟨-, hv, hb⟩ := sealNode_shape h
-  have hc := sealNode_chunk h
+  have hc := (Op.frame (op := .sealNode id) h).chunkSize
   refine ⟨fun v' hv' => ?_, fun b hb' => ?_⟩
   · have hv'' := hv'
     rw [hv] at hv'
@@ -215,14 +174,14 @@ theorem rekey_blobs {wid secret label dataKey keyId now s s'}
       | some b => if b.sealed then (b.sealWith dataKey.bytes).hash else v.blob
       | none => v.blob) }) ∧
     s'.blobs = s.blobs.map (fun b => if b.sealed then b.sealWith dataKey.bytes else b) := by
-  simp only [rekey, requireKey] at h
+  simp only [rekey] at h
   op_cases h
   all_goals (subst h; exact ⟨rfl, rfl⟩)
 
 theorem BlobInv.rekey {wid secret label dataKey keyId now s s'} (bi : BlobInv s)
     (h : rekey wid secret label dataKey keyId now s = .ok s') : BlobInv s' := by
   obtain ⟨hv, hb⟩ := rekey_blobs h
-  have hc := rekey_chunk h
+  have hc := (Op.frame (op := .rekey wid secret label dataKey keyId now) h).chunkSize
   refine ⟨fun v' hv' => ?_, fun b hb' => ?_⟩
   · rw [hv] at hv'
     obtain ⟨v, hvm, rfl⟩ := List.mem_map.1 hv'
@@ -242,93 +201,49 @@ theorem BlobInv.rekey {wid secret label dataKey keyId now s s'} (bi : BlobInv s)
 
 /-- Every operation keeps every version's blob and the chunks of every blob. -/
 theorem op_blobInv {op : Op} {s s' : State} (bi : BlobInv s) (h : op.apply s = .ok s') : BlobInv s' := by
-  cases op with
-  | createFolder | createFile | createSealed =>
-    obtain ⟨-, -, rfl⟩ := createNode_ok h; exact bi.of_eq rfl rfl rfl
-  | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩ <;> exact bi.of_eq rfl rfl rfl
-  | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩ <;> exact bi.of_eq rfl rfl rfl
-  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ <;> exact bi.of_eq rfl rfl rfl
-  | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact bi.of_eq rfl rfl rfl
-  | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact bi.of_eq rfl rfl rfl
-  | purge => obtain ⟨-, rfl⟩ := purge_ok h; exact bi.removeNodes _
-  | setDeletable => rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩ <;> exact bi.of_eq rfl rfl rfl
-  | setWritable => rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩ <;> exact bi.of_eq rfl rfl rfl
-  | write | writeSealed =>
+  cases op
+  case purge => obtain ⟨-, rfl⟩ := purge_ok h; exact bi.removeNodes _
+  case write | writeSealed =>
     obtain ⟨blob, hb, rfl⟩ := writeAs_blob h
     exact (bi.addVersion _ _ blob _ _ _ _ hb).removeVersions _
-  | setHead => rcases setHead_shape h with rfl | ⟨_, _, _, _, _, _, _, rfl⟩ <;> exact bi.of_eq rfl rfl rfl
-  | revert =>
+  case revert =>
     obtain ⟨blob, _, hb, rfl⟩ := revert_blob h
     exact (bi.addVersion _ _ blob _ _ _ _ (bi.chunks blob hb)).removeVersions _
-  | setProperty => exact bi.of_eq (setProperty_same h).2.1 (setProperty_blobs h) (op_chunkSize h)
-  | removeProperty => exact bi.of_eq (removeProperty_same h).2.1 (removeProperty_blobs h) (op_chunkSize h)
-  | setNodeProperty => exact bi.of_eq (setNodeProperty_same h).2.1 (setNodeProperty_blobs h) (op_chunkSize h)
-  | removeNodeProperty => exact bi.of_eq (removeNodeProperty_same h).2.1 (removeNodeProperty_blobs h) (op_chunkSize h)
-  | registerExtension => exact bi.of_eq (registerExtension_same h).2.1 (registerExtension_blobs h) (op_chunkSize h)
-  | removeExtension => exact bi.of_eq (removeExtension_same h).2.1 (removeExtension_blobs h) (op_chunkSize h)
-  | softDeleteVersion =>
+  case softDeleteVersion =>
     obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h
     exact bi.setVersionDeleted _ _
-  | restoreVersion => rw [restoreVersion_shape h]; exact bi.setVersionDeleted _ _
-  | setKeepCopies file value now =>
+  case restoreVersion => rw [restoreVersion_shape h]; exact bi.setVersionDeleted _ _
+  case setKeepCopies file value now =>
     rcases setKeepCopies_shape h with rfl | rfl
     · exact bi
     · have bi1 : BlobInv (s.modify file fun n => { n with keepCopies := value, changedAt := now }) :=
         bi.of_eq rfl rfl rfl
       exact bi1.removeVersions _
-  | emptyTrash => rw [emptyTrash_eq h]; exact (bi.removeNodes _).removeVersions _
-  | gcBlobs =>
+  case emptyTrash => rw [emptyTrash_eq h]; exact (bi.removeNodes _).removeVersions _
+  case gcBlobs =>
     rw [gcBlobs_eq h]
     refine ⟨fun v hv => ?_, fun b hb => bi.chunks b (List.mem_filter.1 hb).1⟩
     obtain ⟨b, h1, h2⟩ := bi.found v hv
     exact ⟨b, List.mem_filter.2 ⟨h1, List.any_eq_true.2 ⟨v, hv, by simp [h2]⟩⟩, h2⟩
-  | setPreview => exact bi.of_eq (setPreview_same h).2.1 (setPreview_blobs h) (op_chunkSize h)
-  | useAsContainerPreview =>
-    exact bi.of_eq (useAsContainerPreview_same h).2.1 (useAsContainerPreview_blobs h) (op_chunkSize h)
-  | removePreviews => exact bi.of_eq (removePreviews_same h).2.1 (removePreviews_blobs h) (op_chunkSize h)
-  | signVersion => exact bi.of_eq (signVersion_same h).2.1 (signVersion_blobs h) (op_chunkSize h)
-  | signContainer => exact bi.of_eq (signContainer_same h).2.1 (signContainer_blobs h) (op_chunkSize h)
-  | verify => exact verify_ok h ▸ bi
-  | addKey => exact bi.of_eq (addKey_same h).2.1 (addKey_blobs h) (op_chunkSize h)
-  | unlock => exact bi.of_eq (unlock_same h).2.1 (unlock_blobs h) (op_chunkSize h)
-  | lock => exact bi.of_eq (lock_same h).2.1 (lock_blobs h) (op_chunkSize h)
-  | removeKey => exact bi.of_eq (removeKey_same h).2.1 (removeKey_blobs h) (op_chunkSize h)
-  | copy =>
+  case copy =>
     obtain ⟨hvs, -, -⟩ := copy_rest h
     rw [copyVersions_eq] at hvs
-    refine bi.mono (fun v' hv' => ?_) (copy_blobs h) (op_chunkSize h)
+    refine bi.mono (fun v' hv' => ?_) ((Op.frame h).blobs (by untouched)) (op_chunkSize h)
     rw [hvs] at hv'
     rcases List.mem_append.1 hv' with hv' | hv'
     · exact ⟨v', hv', rfl⟩
     · obtain ⟨e, -, he⟩ := List.mem_filterMap.1 hv'
       exact copiedVersion_blob he
-  | sealNode => exact bi.sealNode h
-  | rekey => exact bi.rekey h
-  | createFileWithContent =>
+  case sealNode => exact bi.sealNode h
+  case rekey => exact bi.rekey h
+  case createFileWithContent =>
     obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
     have bi1 : BlobInv s1 := by obtain ⟨-, -, rfl⟩ := createNode_ok h1; exact bi.of_eq rfl rfl rfl
     obtain ⟨blob, hb, rfl⟩ := writeAs_blob h2
     exact (bi1.addVersion _ _ blob _ _ _ _ hb).removeVersions _
+  all_goals exact bi.of_eq ((Op.frame h).versions (by untouched)) ((Op.frame h).blobs (by untouched)) (Op.frame h).chunkSize
 
 theorem empty_blobInv (now : Time) (chunkSize : Nat) : BlobInv (State.empty now chunkSize) :=
   ⟨by simp [State.empty], by simp [State.empty]⟩
-
-theorem reachable_blobInv {s : State} (h : Reachable s) : BlobInv s := by
-  induction h with
-  | empty now chunkSize _ => exact empty_blobInv now chunkSize
-  | step _ _ hop ih => exact op_blobInv ih hop
-
-/-- In every container every version's blob exists (that check of
-`versionsValid`) and every blob is split into chunks of the chunk size (that
-check of `blobsValid`). -/
-theorem reachable_blobs_wellFormed {s : State} (h : Reachable s) :
-    s.versions.all (fun v => s.blobs.any (·.hash == v.blob)) = true ∧
-    s.blobs.all (fun b => b.chunks == chunkSizes s.chunkSize b.size) = true := by
-  have bi := reachable_blobInv h
-  refine ⟨?_, ?_⟩
-  · simp only [List.all_eq_true, List.any_eq_true, beq_iff_eq]
-    exact bi.found
-  · simp only [List.all_eq_true, beq_iff_eq]
-    exact bi.chunks
 
 end Amqhora

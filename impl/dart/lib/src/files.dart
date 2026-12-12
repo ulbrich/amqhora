@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:sqlite3/sqlite3.dart';
 
 import 'container.dart';
+import 'container_info.dart';
 import 'database_files.dart';
 import 'encryption.dart';
 import 'errors.dart';
@@ -56,6 +57,13 @@ AmqhoraContainer createContainer(
 }
 
 /// Opens an existing container file. A directory is `NOT_A_CONTAINER`.
+///
+/// With [readOnly], the file is opened for reading only: whatever would
+/// change it throws a `SqliteException`, and the file is never written,
+/// not even by SQLite's housekeeping. [requireLimits] refuses to open the
+/// file where SQLite cannot bound the length of values
+/// ([ContainerInfo.limitsEnforced]); use it for files from elsewhere. See
+/// [AmqhoraContainer.open] for the other parameters.
 AmqhoraContainer openContainer(
   String path, {
   Clock clock = const SystemClock(),
@@ -64,6 +72,8 @@ AmqhoraContainer openContainer(
   RandomSource? random,
   int argon2MemoryKiB = defaultArgon2MemoryKiB,
   int argon2Passes = defaultArgon2Passes,
+  bool readOnly = false,
+  bool requireLimits = false,
 }) {
   final type = FileSystemEntity.typeSync(path);
   if (type == FileSystemEntityType.notFound) throw FileSystemException('No such file', path);
@@ -71,8 +81,10 @@ AmqhoraContainer openContainer(
   if (type == FileSystemEntityType.directory) {
     throw AmqhoraException(AmqhoraErrorCode.notAContainer, '$path is a directory');
   }
-  final db = sqlite3.open(path, mode: OpenMode.readWrite);
+  final db = sqlite3.open(path, mode: readOnly ? OpenMode.readOnly : OpenMode.readWrite);
   try {
+    // also query_only: streamed writes then fail before they read the stream
+    if (readOnly) db.execute('PRAGMA query_only = ON');
     return AmqhoraContainer.open(
       db,
       clock: clock,
@@ -82,6 +94,7 @@ AmqhoraContainer openContainer(
       random: random,
       argon2MemoryKiB: argon2MemoryKiB,
       argon2Passes: argon2Passes,
+      requireLimits: requireLimits,
     );
   } catch (_) {
     db.close();

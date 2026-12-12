@@ -7,7 +7,8 @@ import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
 import 'package:amqhora/src/chains.dart';
-import 'package:amqhora/src/container.dart' show TestVersion, versionStepsForTesting;
+import 'package:amqhora/src/testing.dart' show TestVersion, versionStepsForTesting;
+import 'merge_reference.dart';
 import 'package:test/test.dart';
 
 NodeId id(int k) {
@@ -200,7 +201,7 @@ void main() {
         (buried[id(10000 + r.nextInt(3))] ??= {}).add(labels[r.nextInt(labels.length)]);
       }
       final fast = versionStepsForTesting(versions, buried: buried);
-      final slow = versionStepsForTesting(versions, buried: buried, reference: true);
+      final slow = versionStepsReference(versions, buried: buried);
       expect(fast.versions, slow.versions, reason: 'round $round');
       expect('${fast.conflicts}', '${slow.conflicts}', reason: 'round $round');
       renumbered += fast.conflicts.length;
@@ -244,7 +245,7 @@ void main() {
         (buried[id(10000 + r.nextInt(3))] ??= {}).add(near[r.nextInt(near.length)]);
       }
       final fast = versionStepsForTesting(versions, buried: buried);
-      final slow = versionStepsForTesting(versions, buried: buried, reference: true);
+      final slow = versionStepsReference(versions, buried: buried);
       expect(fast.versions, slow.versions, reason: 'round $round');
       expect('${fast.conflicts}', '${slow.conflicts}', reason: 'round $round');
       for (final MapEntry(key: _, value: (s, _)) in fast.versions.entries) {
@@ -278,7 +279,7 @@ void main() {
           ),
       ];
       final fast = versionStepsForTesting(versions, files: files, signed: signed);
-      final slow = versionStepsForTesting(versions, files: files, signed: signed, reference: true);
+      final slow = versionStepsReference(versions, files: files, signed: signed);
       // step 6 ran the same way (see above); pruning as before
       expect(fast.pruned, slow.pruned, reason: 'round $round');
       expect(fast.versions, slow.versions, reason: 'round $round');

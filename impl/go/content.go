@@ -77,9 +77,14 @@ func (n versionNote) check() error {
 // which it becomes, and returns the new version's ID.
 func (c *Container) Write(ctx context.Context, file ID, content []byte, mediaType string, opts ...VersionOption) (ID, error) {
 	note := buildNote(opts)
-	sum := sha256.Sum256(content) // outside the lock: hashing takes time
-	hash, chunks := c.contentSource(content, sum, note)
-	return c.writeVersion(ctx, file, int64(len(content)), mediaType, note, hash, chunks)
+	src := c.contentSource(content, note) // outside the lock: hashing takes time
+	return c.insertNew(ctx, func(vid ID, now int64) error {
+		p, err := c.checkWrite(ctx, vid, file, nil, mediaType, note, &src, now)
+		if err != nil {
+			return err
+		}
+		return c.applyWrite(ctx, p)
+	})
 }
 
 // FileOption sets how CreateFileWithContent makes the file and its first
@@ -103,26 +108,19 @@ func (c *Container) CreateFileWithContent(ctx context.Context, parent ID, name s
 	for _, opt := range opts {
 		opt.applyFile(&o, &note)
 	}
-	sum := sha256.Sum256(content) // outside the lock: hashing takes time
-	hash, chunks := c.contentSource(content, sum, note)
-	create := c.createBody(ctx, KindFile, parent, name, o.sealed)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	id := c.ids.NextID()
-	vid := c.ids.NextID()
-	now := c.now()
-	write := c.writeBody(ctx, id, int64(len(content)), mediaType, note, hash, chunks)
-	err := c.transaction(ctx, true, func() error {
-		if err := c.checkNewID(ctx, id); err != nil {
+	src := c.contentSource(content, note) // outside the lock: hashing takes time
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return ID{}, err
+	}
+	defer unlock()
+	id, vid, now := c.ids.NextID(), c.ids.NextID(), c.now()
+	err = c.transaction(ctx, true, func() error {
+		p, err := c.checkCreateWithContent(ctx, id, vid, parent, name, o.sealed, mediaType, note, &src, now)
+		if err != nil {
 			return err
 		}
-		if err := create(id, now); err != nil {
-			return err
-		}
-		if err := c.checkNewID(ctx, vid); err != nil {
-			return err
-		}
-		return write(vid, now)
+		return c.applyCreateWithContent(ctx, p)
 	})
 	if err != nil {
 		return ID{}, err
@@ -130,16 +128,65 @@ func (c *Container) CreateFileWithContent(ctx context.Context, parent ID, name s
 	return id, nil
 }
 
-// contentSource gives writeBody the hash and chunks of content whose SHA-256
-// is sum.
-func (c *Container) contentSource(content []byte, sum [32]byte, note versionNote) (func() ([]byte, error), func(emit func([]byte) error) error) {
-	return func() ([]byte, error) {
+// createWithContentPlan is a checked CreateFileWithContent or
+// CreateFileFrom.
+type createWithContentPlan struct {
+	create createPlan
+	write  writePlan
+}
+
+// checkCreateWithContent runs the checks of CreateFileWithContent: those of
+// CreateFile, then those of Write for the new file. src is nil for checks
+// before the content is known. Order: SPECIFICATION 3.3, create_file, then
+// write.
+func (c *Container) checkCreateWithContent(ctx context.Context, id, vid, parent ID, name string, sealedName bool,
+	mediaType string, note versionNote, src *contentSource, now int64) (createWithContentPlan, error) {
+	create, err := c.checkCreate(ctx, id, KindFile, parent, name, sealedName, now)
+	if err != nil {
+		return createWithContentPlan{}, err
+	}
+	// the new file: outside the trash (as its parent), writable, no versions
+	file := Node{ID: id, Kind: KindFile, Parent: &parent, IsWritable: true}
+	write, err := c.checkWrite(ctx, vid, id, &file, mediaType, note, src, now)
+	if err != nil {
+		return createWithContentPlan{}, err
+	}
+	return createWithContentPlan{create: create, write: write}, nil
+}
+
+func (c *Container) applyCreateWithContent(ctx context.Context, p createWithContentPlan) error {
+	if err := c.applyCreate(ctx, p.create); err != nil {
+		return err
+	}
+	return c.applyWrite(ctx, p.write)
+}
+
+// contentSource is new content for a version: its size, how to get its hash
+// (keyed with the data key if sealed) and its chunks.
+type contentSource struct {
+	size int64
+	// hash returns the hash of the plain content, keyed if sealed; the last
+	// check of a write, after requireKey. It may fail with ErrLocked
+	// (staged content whose data key changed).
+	hash func() ([]byte, error)
+	// chunks emits the content in chunks of the container's chunk size;
+	// called only if the content is not stored yet.
+	chunks func(emit func([]byte) error) error
+}
+
+// contentSource returns the source of content in memory; it hashes content
+// now, so call it before taking the lock.
+func (c *Container) contentSource(content []byte, note versionNote) contentSource {
+	sum := sha256.Sum256(content)
+	return contentSource{
+		size: int64(len(content)),
+		hash: func() ([]byte, error) {
 			if note.sealed {
 				return mac(c.key.content, content), nil
 			}
 			return sum[:], nil
 		},
-		func(emit func([]byte) error) error {
+		chunks: func(emit func([]byte) error) error {
 			size := c.info.ChunkSize
 			for off := 0; off < len(content); off += size {
 				if err := emit(content[off:min(off+size, len(content))]); err != nil {
@@ -147,66 +194,93 @@ func (c *Container) contentSource(content []byte, sum [32]byte, note versionNote
 				}
 			}
 			return nil
-		}
-}
-
-// writeVersion makes the version of Write for content of size bytes: hash
-// gives the hash of the plain content (keyed if sealed), called after the
-// checks; chunks emits the content in chunks of the container's chunk size,
-// called only if the content is not stored yet.
-func (c *Container) writeVersion(ctx context.Context, file ID, size int64, mediaType string, note versionNote,
-	hash func() ([]byte, error), chunks func(emit func([]byte) error) error) (ID, error) {
-	return c.insertNew(ctx, c.writeBody(ctx, file, size, mediaType, note, hash, chunks))
-}
-
-// writeBody is what writeVersion does with the new version's ID; the caller
-// holds c.mu and runs the transaction.
-func (c *Container) writeBody(ctx context.Context, file ID, size int64, mediaType string, note versionNote,
-	hash func() ([]byte, error), chunks func(emit func([]byte) error) error) func(ID, int64) error {
-	return func(vid ID, now int64) error {
-		n, err := c.checkWrite(ctx, file, mediaType, note)
-		if err != nil {
-			return err
-		}
-		label, err := c.nextLabel(ctx, n)
-		if err != nil {
-			return err
-		}
-		h, err := hash()
-		if err != nil {
-			return err
-		}
-		if err := c.storeBlob(ctx, h, size, chunks, note.sealed); err != nil {
-			return err
-		}
-		if err := c.addVersion(ctx, n, vid, label, h, mediaType, note, now); err != nil {
-			return err
-		}
-		return c.prune(ctx, file)
+		},
 	}
 }
 
-// checkWrite runs the checks of Write after the new ID's and returns the file.
-func (c *Container) checkWrite(ctx context.Context, file ID, mediaType string, note versionNote) (Node, error) {
-	if !ValidMediaType(mediaType) {
-		return Node{}, fail(CodeInvalidMediaType, "invalid media type %q", mediaType)
+// writePlan is a checked Write: what the version is made of.
+type writePlan struct {
+	vid       ID
+	file      Node
+	label     string
+	hash      []byte
+	mediaType string
+	note      versionNote
+	src       *contentSource
+	previews  []Preview // the file's previews, to seal with sealed content
+	now       int64
+}
+
+// checkWrite runs the checks of Write with the new version's ID; newFile is
+// the file CreateFileWithContent makes in the same transaction, else nil.
+// src is nil for the checks before streamed content is read: the hash is
+// then not known. Order: SPECIFICATION 3.3, write.
+func (c *Container) checkWrite(ctx context.Context, vid, file ID, newFile *Node, mediaType string, note versionNote,
+	src *contentSource, now int64) (writePlan, error) {
+	p := writePlan{vid: vid, mediaType: mediaType, note: note, src: src, now: now}
+	if err := c.checkNewID(ctx, vid); err != nil { // ID_TAKEN, HARD_DELETED
+		return p, err
 	}
-	if err := note.check(); err != nil {
-		return Node{}, err
+	if newFile != nil {
+		if err := ensure(vid != newFile.ID, CodeIDTaken, "ID %s is in use", vid); err != nil {
+			return p, err
+		}
 	}
-	n, err := c.file(ctx, file)
-	if err != nil {
-		return Node{}, err
+	return c.checkWriteContent(ctx, p, file, newFile)
+}
+
+// checkWriteContent runs the checks of Write after the new ID's, for the
+// plan p with its ID, media type, note and source set.
+func (c *Container) checkWriteContent(ctx context.Context, p writePlan, file ID, newFile *Node) (writePlan, error) {
+	mediaType, note, src := p.mediaType, p.note, p.src
+	if err := ensure(ValidMediaType(mediaType), CodeInvalidMediaType, "invalid media type %q", mediaType); err != nil {
+		return p, err
 	}
-	if err := c.checkWritable(ctx, n); err != nil {
-		return Node{}, err
+	if err := note.check(); err != nil { // INVALID_TEXT
+		return p, err
+	}
+	if newFile != nil {
+		p.file = *newFile
+	} else {
+		var err error
+		if p.file, err = c.file(ctx, file); err != nil { // NOT_FOUND, NOT_A_FILE
+			return p, err
+		}
+		if err := c.checkWritable(ctx, p.file); err != nil { // IN_TRASH, NOT_WRITABLE
+			return p, err
+		}
 	}
 	if note.sealed {
-		if err := c.requireKey(ctx); err != nil {
-			return Node{}, err
+		if err := c.requireKey(ctx); err != nil { // NOT_ENCRYPTED, LOCKED
+			return p, err
 		}
 	}
-	return n, nil
+	var err error
+	if p.label, err = c.nextLabel(ctx, p.file); err != nil { // VERSION_TOO_LONG
+		return p, err
+	}
+	if src != nil {
+		if p.hash, err = src.hash(); err != nil { // LOCKED: the data key changed while staging
+			return p, err
+		}
+	}
+	if note.sealed && newFile == nil {
+		if p.previews, err = c.previewRows(ctx, file); err != nil {
+			return p, err
+		}
+	}
+	return p, nil
+}
+
+// applyWrite makes the version of a checked Write and prunes.
+func (c *Container) applyWrite(ctx context.Context, p writePlan) error {
+	if err := c.storeBlob(ctx, p.hash, p.src.size, p.src.chunks, p.note.sealed); err != nil {
+		return err
+	}
+	if err := c.addVersion(ctx, p.file, p.vid, p.label, p.hash, p.mediaType, p.note, p.previews, p.now); err != nil {
+		return err
+	}
+	return c.prune(ctx, p.file.ID)
 }
 
 // SetHead makes an older version the current one; the next Write starts a
@@ -214,25 +288,35 @@ func (c *Container) checkWrite(ctx context.Context, file ID, mediaType string, n
 // (ErrInTrash). Nothing changes if it already is the current one.
 func (c *Container) SetHead(ctx context.Context, file, to ID) error {
 	return c.change(ctx, func(now int64) error {
-		n, err := c.file(ctx, file)
+		p, err := c.checkSetHead(ctx, file, to, now)
 		if err != nil {
 			return err
 		}
-		v, err := c.versionOf(ctx, n, to)
-		if err != nil {
-			return err
-		}
-		if err := c.checkWritable(ctx, n); err != nil {
-			return err
-		}
-		if v.IsDeleted() {
-			return fail(CodeInTrash, "version %s is in the trash", to)
-		}
-		if n.Head != nil && *n.Head == to {
-			return nil
-		}
-		return c.modify(ctx, file, "head_version_id = ?, updated_at = ?", to[:], now)
+		return c.applyNodeChange(ctx, p)
 	})
+}
+
+// checkSetHead runs the checks of SetHead. Order: SPECIFICATION 3.3,
+// set_head.
+func (c *Container) checkSetHead(ctx context.Context, file, to ID, now int64) (nodeChange, error) {
+	n, err := c.file(ctx, file) // NOT_FOUND, NOT_A_FILE
+	if err != nil {
+		return nodeChange{}, err
+	}
+	v, err := c.versionOf(ctx, n, to) // NOT_FOUND
+	if err != nil {
+		return nodeChange{}, err
+	}
+	if err := c.checkWritable(ctx, n); err != nil { // IN_TRASH, NOT_WRITABLE
+		return nodeChange{}, err
+	}
+	if err := ensure(!v.IsDeleted(), CodeInTrash, "version %s is in the trash", to); err != nil {
+		return nodeChange{}, err
+	}
+	if n.Head != nil && *n.Head == to {
+		return nodeChange{}, nil
+	}
+	return nodeChange{id: file, assignments: "head_version_id = ?, updated_at = ?", args: []any{to[:], now}}, nil
 }
 
 // Revert writes the content and media type of the old version to again, as a
@@ -242,38 +326,63 @@ func (c *Container) SetHead(ctx context.Context, file, to ID) error {
 func (c *Container) Revert(ctx context.Context, file, to ID, opts ...VersionOption) (ID, error) {
 	note := buildNote(opts)
 	return c.insertNew(ctx, func(vid ID, now int64) error {
-		if err := note.check(); err != nil {
-			return err
-		}
-		n, err := c.file(ctx, file)
+		p, err := c.checkRevert(ctx, vid, file, to, note, now)
 		if err != nil {
 			return err
 		}
-		old, err := c.versionOf(ctx, n, to)
-		if err != nil {
-			return err
-		}
-		if err := c.checkWritable(ctx, n); err != nil {
-			return err
-		}
-		if note.sealed = old.Sealed; old.Sealed {
-			if err := c.requireKey(ctx); err != nil {
-				return err
-			}
-		}
-		label, err := c.nextLabel(ctx, n)
-		if err != nil {
-			return err
-		}
-		hash, err := hex.DecodeString(old.Hash)
-		if err != nil {
-			return err
-		}
-		if err := c.addVersion(ctx, n, vid, label, hash, old.MediaType, note, now); err != nil {
-			return err
-		}
-		return c.prune(ctx, file)
+		return c.applyRevert(ctx, p)
 	})
+}
+
+// applyRevert makes the version of a checked Revert, of content that is
+// stored, and prunes.
+func (c *Container) applyRevert(ctx context.Context, p writePlan) error {
+	if err := c.addVersion(ctx, p.file, p.vid, p.label, p.hash, p.mediaType, p.note, p.previews, p.now); err != nil {
+		return err
+	}
+	return c.prune(ctx, p.file.ID)
+}
+
+// checkRevert runs the checks of Revert with the new version's ID; the plan
+// is that of a write of content that is stored. Order: SPECIFICATION 3.3,
+// revert.
+func (c *Container) checkRevert(ctx context.Context, vid, file, to ID, note versionNote, now int64) (writePlan, error) {
+	p := writePlan{vid: vid, now: now}
+	if err := c.checkNewID(ctx, vid); err != nil { // ID_TAKEN, HARD_DELETED
+		return p, err
+	}
+	if err := note.check(); err != nil { // INVALID_TEXT
+		return p, err
+	}
+	var err error
+	if p.file, err = c.file(ctx, file); err != nil { // NOT_FOUND, NOT_A_FILE
+		return p, err
+	}
+	old, err := c.versionOf(ctx, p.file, to) // NOT_FOUND
+	if err != nil {
+		return p, err
+	}
+	if err := c.checkWritable(ctx, p.file); err != nil { // IN_TRASH, NOT_WRITABLE
+		return p, err
+	}
+	if note.sealed = old.Sealed; old.Sealed {
+		if err := c.requireKey(ctx); err != nil { // NOT_ENCRYPTED, LOCKED
+			return p, err
+		}
+	}
+	if p.label, err = c.nextLabel(ctx, p.file); err != nil { // VERSION_TOO_LONG
+		return p, err
+	}
+	if p.hash, err = hex.DecodeString(old.Hash); err != nil {
+		return p, err
+	}
+	if note.sealed {
+		if p.previews, err = c.previewRows(ctx, file); err != nil {
+			return p, err
+		}
+	}
+	p.note, p.mediaType = note, old.MediaType
+	return p, nil
 }
 
 // Read returns the content of a file's current version. It returns nil if the
@@ -310,10 +419,14 @@ func (c *Container) read(ctx context.Context, file ID, version *ID) (content []b
 }
 
 // Version returns one version, or ErrNotFound.
-func (c *Container) Version(ctx context.Context, id ID) (Version, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.version(ctx, id)
+func (c *Container) Version(ctx context.Context, id ID) (v Version, err error) {
+	// in a transaction: the check for a stale key and the opening of sealed
+	// comments and authors see the same wrappings
+	err = c.view(ctx, func() error {
+		v, err = c.version(ctx, id)
+		return err
+	})
+	return v, err
 }
 
 // Versions returns all versions of a file, oldest first.
@@ -332,7 +445,7 @@ func (c *Container) Versions(ctx context.Context, file ID) (found []Version, err
 }
 
 // ---------------------------------------------------------------------------
-// Helpers in the order of the specification's checks; the caller holds c.mu.
+// Helpers in the order of the specification's checks; the caller holds the lock.
 
 // file runs the first checks of every content operation: the node exists and
 // is a file.
@@ -395,7 +508,7 @@ func (c *Container) storeBlob(ctx context.Context, hash []byte, size int64, chun
 		data := chunk
 		if sealed {
 			var err error
-			if data, err = c.seal(sealContext("blob_chunks.data", hash, be64(int64(seq))), chunk); err != nil {
+			if data, err = c.seal(c.random, sealContext("blob_chunks.data", hash, be64(int64(seq))), chunk); err != nil {
 				return err
 			}
 		}
@@ -420,6 +533,9 @@ func (c *Container) blobOf(ctx context.Context, v Version) (hash []byte, sealed 
 	var compressed bool
 	if err := c.conn.QueryRowContext(ctx, "SELECT compression IS NOT NULL, encryption IS NOT NULL FROM blobs WHERE hash = ?",
 		hash).Scan(&compressed, &sealed); err != nil {
+		if errors.Is(err, sql.ErrNoRows) { // the version was read in this transaction (its LEFT JOIN already reports a missing row)
+			err = fail(CodeCorrupt, "the content of version %s is missing", v.ID)
+		}
 		return nil, false, err
 	}
 	if compressed {
@@ -477,7 +593,7 @@ func (c *Container) readBlob(ctx context.Context, v Version) ([]byte, error) {
 
 // eachChunk calls f with each chunk of the content of v, in order, and then
 // checks the content against its size and hash: f sees the content before
-// it is known to be intact. The caller holds c.mu; f must not use the
+// it is known to be intact. The caller holds the lock; f must not use the
 // connection.
 func (c *Container) eachChunk(ctx context.Context, v Version, f func([]byte) error) error {
 	hash, sealed, err := c.blobOf(ctx, v)
@@ -519,8 +635,10 @@ func (c *Container) eachChunk(ctx context.Context, v Version, f func([]byte) err
 	return nil
 }
 
-// addVersion adds the version label on top of the file's head and makes it the head.
-func (c *Container) addVersion(ctx context.Context, file Node, vid ID, label string, hash []byte, mediaType string, note versionNote, now int64) error {
+// addVersion adds the version label on top of the file's head and makes it
+// the head; previews are the file's, sealed if the version is.
+func (c *Container) addVersion(ctx context.Context, file Node, vid ID, label string, hash []byte, mediaType string,
+	note versionNote, previews []Preview, now int64) error {
 	var parent []byte
 	if file.Head != nil {
 		parent = file.Head[:]
@@ -541,7 +659,7 @@ func (c *Container) addVersion(ctx context.Context, file Node, vid ID, label str
 		return err
 	}
 	if note.sealed {
-		if err := c.sealPreviews(ctx, file.ID); err != nil {
+		if err := c.sealPreviews(ctx, file.ID, previews); err != nil {
 			return err
 		}
 	}

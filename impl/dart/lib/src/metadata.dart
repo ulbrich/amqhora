@@ -177,11 +177,9 @@ extension _Metadata on AmqhoraContainer {
   // ---------------------------------------------------------------------------
   // Node properties
 
-  void _requireNode(NodeId node) {
-    if (!_flag('SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?)', [node.bytes])) {
-      _fail(AmqhoraErrorCode.notFound, 'No node $node');
-    }
-  }
+  bool _nodeExists(NodeId node) => _flag('SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?)', [node.bytes]);
+
+  void _requireNode(NodeId node) => _ensure(_nodeExists(node), AmqhoraErrorCode.notFound, 'No node $node');
 
   static final _nodePropertySelect =
       'SELECT ${exactColumn('key')}, ${exactColumn('value')} FROM node_properties '
@@ -201,62 +199,81 @@ extension _Metadata on AmqhoraContainer {
   });
 
   void _setNodeProperty(NodeId node, String key, String value) => _transaction(() {
-    _requireNode(node);
-    final keyLength = utf8Length(key);
-    if (keyLength == null || keyLength < 1 || keyLength > maxPropertyKeyBytes) {
-      _fail(AmqhoraErrorCode.invalidProperty, 'Invalid property key "$key"');
-    }
-    final valueLength = utf8Length(value);
-    if (valueLength == null || valueLength > maxPropertyValueBytes) {
-      _fail(AmqhoraErrorCode.invalidProperty, 'Invalid value for property "$key"');
-    }
-    if (_flag(
-      'SELECT EXISTS (SELECT 1 FROM node_properties WHERE node_id = ? AND key = ? '
-      "AND typeof(value) = 'text' AND value = ?)",
-      [node.bytes, key, value],
-    )) {
-      return;
-    }
+    if (!_checkSetNodeProperty(node, key, value)) return;
     _run('INSERT OR REPLACE INTO node_properties (node_id, key, value) VALUES (?, ?, ?)', [node.bytes, key, value]);
   });
 
+  /// Order: SPECIFICATION 3.3, `set_node_property`. Whether the value
+  /// changes.
+  bool _checkSetNodeProperty(NodeId node, String key, String value) {
+    _ensure(_nodeExists(node), AmqhoraErrorCode.notFound, 'No node $node');
+    _ensure(AmqhoraContainer._validPropertyKey(key), AmqhoraErrorCode.invalidProperty, 'Invalid property key "$key"');
+    _ensure(
+      AmqhoraContainer._validPropertyValue(value),
+      AmqhoraErrorCode.invalidProperty,
+      'Invalid value for property "$key"',
+    );
+    return !_flag(
+      'SELECT EXISTS (SELECT 1 FROM node_properties WHERE node_id = ? AND key = ? '
+      "AND typeof(value) = 'text' AND value = ?)",
+      [node.bytes, key, value],
+    );
+  }
+
   void _removeNodeProperty(NodeId node, String key) => _transaction(() {
-    _requireNode(node);
+    _checkRemoveNodeProperty(node);
     _run('DELETE FROM node_properties WHERE node_id = ? AND key = ?', [node.bytes, key]);
   });
+
+  void _checkRemoveNodeProperty(NodeId node) {
+    // order: SPECIFICATION 3.3, `remove_node_property`
+    _ensure(_nodeExists(node), AmqhoraErrorCode.notFound, 'No node $node');
+  }
 
   // ---------------------------------------------------------------------------
   // The register of extension tables
 
   void _registerExtension(String name, String purpose, String? owner) {
-    if (!isValidExtensionName(name)) {
-      _fail(AmqhoraErrorCode.invalidTable, '"$name" is not x_… or cache_… with a-z, 0-9 and _');
-    }
-    final purposeLength = utf8Length(purpose);
-    if (purposeLength == null || purposeLength < 1 || purposeLength > _maxExtensionPurposeBytes) {
-      _fail(AmqhoraErrorCode.invalidProperty, 'The purpose of $name must have 1 to $_maxExtensionPurposeBytes bytes');
-    }
-    if (owner != null && owner.isEmpty) owner = null;
-    final ownerLength = owner == null ? 0 : utf8Length(owner);
-    if (ownerLength == null || ownerLength > _maxExtensionOwnerBytes) {
-      _fail(AmqhoraErrorCode.invalidProperty, 'The owner of $name must have at most $_maxExtensionOwnerBytes bytes');
-    }
     final now = _now();
     _transaction(() {
-      if (_flag('SELECT EXISTS (SELECT 1 FROM extension_tables WHERE name = ? AND purpose = ? AND owner IS ?)', [
-        name,
-        purpose,
-        owner,
-      ])) {
-        return;
-      }
+      final plan = _checkRegisterExtension(name, purpose, owner);
+      if (plan == null) return;
       _run('INSERT OR REPLACE INTO extension_tables (name, purpose, owner, changed_at) VALUES (?, ?, ?, ?)', [
         name,
         purpose,
-        owner,
+        plan.owner,
         now,
       ]);
     });
+  }
+
+  /// Order: SPECIFICATION 3.3, `register_extension`. The owner to store (an
+  /// empty one is none), or `null` if the entry is stored as it is.
+  ({String? owner})? _checkRegisterExtension(String name, String purpose, String? owner) {
+    _ensure(
+      isValidExtensionName(name),
+      AmqhoraErrorCode.invalidTable,
+      '"$name" is not x_… or cache_… with a-z, 0-9 and _',
+    );
+    final purposeLength = utf8Length(purpose);
+    _ensure(
+      purposeLength != null && purposeLength >= 1 && purposeLength <= _maxExtensionPurposeBytes,
+      AmqhoraErrorCode.invalidProperty,
+      'The purpose of $name must have 1 to $_maxExtensionPurposeBytes bytes',
+    );
+    if (owner != null && owner.isEmpty) owner = null;
+    final ownerLength = owner == null ? 0 : utf8Length(owner);
+    _ensure(
+      ownerLength != null && ownerLength <= _maxExtensionOwnerBytes,
+      AmqhoraErrorCode.invalidProperty,
+      'The owner of $name must have at most $_maxExtensionOwnerBytes bytes',
+    );
+    final same = _flag('SELECT EXISTS (SELECT 1 FROM extension_tables WHERE name = ? AND purpose = ? AND owner IS ?)', [
+      name,
+      purpose,
+      owner,
+    ]);
+    return same ? null : (owner: owner);
   }
 
   List<AmqhoraExtension> _extensions(String where, [List<Object?> args = const []]) => _transaction(write: false, () {
@@ -275,6 +292,7 @@ extension _Metadata on AmqhoraContainer {
     ];
   });
 
+  // order: SPECIFICATION 3.3, `remove_extension`: no checks, never fails
   void _removeExtension(String name) => _transaction(() => _run('DELETE FROM extension_tables WHERE name = ?', [name]));
 
   // ---------------------------------------------------------------------------

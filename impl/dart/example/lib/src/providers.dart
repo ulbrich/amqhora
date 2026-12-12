@@ -8,16 +8,24 @@
 ///   selectedVersionProvider ─────────────────────────┴──► previewProvider
 /// ```
 ///
-/// The container's API is synchronous, so everything below the opened
-/// container is a plain `Provider` computed from it.
+/// The container runs on an isolate of its own ([AmqhoraIsolate]), so the
+/// UI never waits for the file or for hashing. Everything derived from it
+/// is a `FutureProvider` that asks for all it needs in one call, which runs
+/// in one read transaction there. The functions that run on the container's
+/// isolate are top-level ([loadTreeRows] and the others), so that what they
+/// capture can be sent there.
 library;
 
+import 'dart:async';
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'container_source.dart';
+import 'ui/format.dart';
 
 // -----------------------------------------------------------------------------
 // Which container is open
@@ -35,9 +43,12 @@ class SourceNotifier extends Notifier<ContainerSource> {
 /// Opens [source] from the UI. Opening the current source again reopens it,
 /// e.g. the bundled example after a failed attempt. (The source's notifier
 /// cannot do this itself: the opened container depends on it.)
+///
+/// A reload, not a refresh: Riverpod 3 would otherwise keep the last state
+/// (the container it closes, or the last error) while the source opens again.
 void openContainerSource(WidgetRef ref, ContainerSource source) {
   if (ref.read(sourceProvider) == source) {
-    ref.invalidate(openedContainerProvider);
+    ref.invalidate(openedContainerProvider, asReload: true);
   } else {
     ref.read(sourceProvider.notifier).open(source);
   }
@@ -46,17 +57,42 @@ void openContainerSource(WidgetRef ref, ContainerSource source) {
 /// How a source is opened; tests replace it with an in-memory container.
 final openerProvider = Provider<Future<OpenedContainer> Function(ContainerSource)>((ref) => openSource);
 
-/// The open container. Changing the source closes the previous one. A file
-/// that cannot be opened is reported, never retried.
+/// The open container. Changing the source closes the previous one, and also
+/// one still opening, once it is open. A file that cannot be opened is
+/// reported, never retried.
 final openedContainerProvider = FutureProvider<OpenedContainer>((ref) async {
   final source = ref.watch(sourceProvider);
-  final opened = await ref.watch(openerProvider)(source);
-  ref.onDispose(opened.close);
-  return opened;
-}, retry: (_, _) => null);
+  final opener = ref.watch(openerProvider);
+  // registered before the wait: an open given up meanwhile is closed too
+  var disposed = false;
+  OpenedContainer? opened;
+  ref.onDispose(() {
+    disposed = true;
+    if (opened case final o?) _closeInBackground(o);
+  });
+  final o = opened = await opener(source);
+  if (disposed) _closeInBackground(o);
+  return o;
+}, retry: noRetry);
 
-/// The open container, or `null` while it is opening or failed to open.
-final containerProvider = Provider<AmqhoraContainer?>((ref) => ref.watch(openedContainerProvider).value?.container);
+/// Closes [o] without waiting: nobody is left to tell if that fails, so the
+/// failure is logged, not left to the zone as an uncaught error.
+void _closeInBackground(OpenedContainer o) =>
+    unawaited(o.close().catchError((Object e, StackTrace s) => debugPrint('Closing ${o.source} failed: $e\n$s')));
+
+/// The open container, or `null` while one is opening or failed to open:
+/// never the one before, which is closed by then (Riverpod keeps it as the
+/// value while the next one opens).
+final containerProvider = Provider<AmqhoraIsolate?>(
+  (ref) => switch (ref.watch(openedContainerProvider)) {
+    AsyncData(isLoading: false, :final value) => value.container,
+    _ => null,
+  },
+);
+
+/// The error to show for [loaded]: none while it loads again, although
+/// Riverpod keeps the last error until the new result is there.
+Object? currentError(AsyncValue<Object?> loaded) => loaded.isLoading ? null : loaded.error;
 
 // -----------------------------------------------------------------------------
 // What the user looks at
@@ -118,6 +154,10 @@ class SelectedVersionNotifier extends Notifier<VersionId?> {
 // -----------------------------------------------------------------------------
 // Derived from the container
 
+/// Reads of the container fail the same way again (a damaged, closed or
+/// locked container): they are shown, never retried.
+Duration? noRetry(int retryCount, Object error) => null;
+
 /// One visible line of the tree.
 final class TreeRow {
   const TreeRow({
@@ -142,13 +182,20 @@ final class TreeRow {
 }
 
 /// The tree as a flat list of visible rows, folders first, then by name.
-final treeRowsProvider = Provider<List<TreeRow>>((ref) {
+final treeRowsProvider = FutureProvider<List<TreeRow>>((ref) async {
   final c = ref.watch(containerProvider);
-  if (c == null) return const [];
   final showTrash = ref.watch(showTrashProvider);
   final expanded = ref.watch(expandedProvider);
-  final rows = <TreeRow>[];
+  if (c == null) return const [];
+  return loadTreeRows(c, showTrash: showTrash, expanded: expanded);
+}, retry: noRetry);
 
+/// The visible rows of the tree, read in one transaction.
+Future<List<TreeRow>> loadTreeRows(AmqhoraIsolate c, {required bool showTrash, required Set<NodeId> expanded}) =>
+    c.run((container) => container.readTransaction(() => _treeRows(container, showTrash, expanded)));
+
+List<TreeRow> _treeRows(AmqhoraContainer c, bool showTrash, Set<NodeId> expanded) {
+  final rows = <TreeRow>[];
   void visit(NodeId parent, int depth, bool parentInTrash) {
     final children = c.children(parent, includeDeleted: showTrash)
       ..sort((a, b) => a.isFolder == b.isFolder ? a.name.compareTo(b.name) : (a.isFolder ? -1 : 1));
@@ -170,12 +217,19 @@ final treeRowsProvider = Provider<List<TreeRow>>((ref) {
 
   visit(NodeId.root, 0, false);
   return rows;
-});
+}
 
 /// The folders of the container, for "expand all".
-final allFolderIdsProvider = Provider<List<NodeId>>((ref) {
+final allFolderIdsProvider = FutureProvider<List<NodeId>>((ref) async {
   final c = ref.watch(containerProvider);
   if (c == null) return const [];
+  return loadFolderIds(c);
+}, retry: noRetry);
+
+/// Every folder, in the trash too, read in one transaction.
+Future<List<NodeId>> loadFolderIds(AmqhoraIsolate c) => c.run(_folderIds);
+
+List<NodeId> _folderIds(AmqhoraContainer c) => c.readTransaction(() {
   final ids = <NodeId>[];
   void visit(NodeId parent) {
     for (final n in c.children(parent, includeDeleted: true)) {
@@ -218,10 +272,18 @@ final class NodeDetails {
 }
 
 /// The details of the selected node, or `null` when none is selected.
-final selectedNodeDetailsProvider = Provider<NodeDetails?>((ref) {
+final selectedNodeDetailsProvider = FutureProvider<NodeDetails?>((ref) async {
   final c = ref.watch(containerProvider);
   final id = ref.watch(selectedNodeProvider);
   if (c == null || id == null) return null;
+  return loadNodeDetails(c, id);
+}, retry: noRetry);
+
+/// The details of [id], read in one transaction; `null` if there is no such
+/// node.
+Future<NodeDetails?> loadNodeDetails(AmqhoraIsolate c, NodeId id) => c.run((container) => _nodeDetails(container, id));
+
+NodeDetails? _nodeDetails(AmqhoraContainer c, NodeId id) => c.readTransaction(() {
   final node = c.node(id);
   if (node == null) return null;
   return NodeDetails(
@@ -236,31 +298,66 @@ final selectedNodeDetailsProvider = Provider<NodeDetails?>((ref) {
 
 /// The previewed version and its content, or why it cannot be read.
 final class Preview {
-  const Preview(this.version, {this.content, this.error});
+  const Preview(this.version, {this.content, this.error, this.tooLarge = false});
 
   final AmqhoraVersion version;
+
+  /// The content, or its first [previewTextBytes] bytes for text and binary
+  /// content; `null` with an [error] or if [tooLarge].
   final Uint8List? content;
 
-  /// `CORRUPT` (content does not match its hash) or `UNSUPPORTED_VERSION`
-  /// (compressed or sealed content this library cannot read yet).
-  final AmqhoraException? error;
+  /// `CORRUPT` (content that does not match its hash), `LOCKED` (sealed
+  /// content: the browser never unlocks a container) or
+  /// `UNSUPPORTED_VERSION` (compressed content, which this library cannot
+  /// read yet); or a failure without a code, such as content that changed
+  /// while it was read.
+  final AmqhoraFailure? error;
+
+  /// A picture larger than [previewImageBytes], which is not read.
+  final bool tooLarge;
 }
 
+/// Text and hex dumps show at most this much of the content.
+const previewTextBytes = 64 * 1024;
+
+/// Pictures larger than this are not shown.
+const previewImageBytes = 32 * 1024 * 1024;
+
 /// The content of the selected version (or the head) of the selected file;
-/// `null` for folders and files without content.
-final previewProvider = Provider<Preview?>((ref) {
+/// `null` for folders and files without content. Reads only what is shown.
+final previewProvider = FutureProvider<Preview?>((ref) async {
   final c = ref.watch(containerProvider);
-  final details = ref.watch(selectedNodeDetailsProvider);
+  final selected = ref.watch(selectedVersionProvider);
+  final details = await ref.watch(selectedNodeDetailsProvider.future);
   if (c == null || details == null || !details.node.isFile) return null;
-  final id = ref.watch(selectedVersionProvider) ?? details.node.head;
+  final id = selected ?? details.node.head;
   if (id == null) return null;
-  final version = c.version(id)!;
+  return loadPreview(c, details.node.id, id);
+}, retry: noRetry);
+
+/// The version [version] of [file] and what a preview shows of it.
+Future<Preview> loadPreview(AmqhoraIsolate c, NodeId file, VersionId version) =>
+    c.run((container) => _preview(container, file, version));
+
+/// The version and the stream are read in two transactions: [AmqhoraContainer.openRead]
+/// reads chunk by chunk, outside the synchronous [AmqhoraContainer.readTransaction].
+/// A version gone in between makes the stream fail, which [Preview.error] shows.
+Future<Preview> _preview(AmqhoraContainer c, NodeId file, VersionId id) async {
+  final version = c.version(id);
+  if (version == null) throw AmqhoraException(AmqhoraErrorCode.notFound, 'The version $id is not there');
+  final image = contentKind(version.mediaType) == ContentKind.image;
+  if (image && version.size > previewImageBytes) return Preview(version, tooLarge: true);
+  final end = image ? version.size : min(version.size, previewTextBytes);
   try {
-    return Preview(version, content: c.read(details.node.id, version: id));
-  } on AmqhoraException catch (e) {
+    final content = BytesBuilder(copy: false);
+    await for (final chunk in c.openRead(file, version: id, end: end)) {
+      content.add(chunk);
+    }
+    return Preview(version, content: content.takeBytes());
+  } on AmqhoraFailure catch (e) {
     return Preview(version, error: e);
   }
-});
+}
 
 /// The container's own metadata and a few counts, for the overview.
 final class ContainerSummary {
@@ -288,9 +385,16 @@ final class ContainerSummary {
   final int inTrash;
 }
 
-final containerSummaryProvider = Provider<ContainerSummary?>((ref) {
+final containerSummaryProvider = FutureProvider<ContainerSummary?>((ref) async {
   final c = ref.watch(containerProvider);
   if (c == null) return null;
+  return loadSummary(c);
+}, retry: noRetry);
+
+/// The overview of the container, read in one transaction.
+Future<ContainerSummary> loadSummary(AmqhoraIsolate c) => c.run(_summary);
+
+ContainerSummary _summary(AmqhoraContainer c) => c.readTransaction(() {
   var folders = 0, files = 0, versions = 0, bytes = 0, inTrash = 0;
   void visit(NodeId parent) {
     for (final n in c.children(parent, includeDeleted: true)) {

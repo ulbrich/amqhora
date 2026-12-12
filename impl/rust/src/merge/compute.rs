@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::chains::{Budgets, SkipWalk};
 use crate::content::increment_label;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::id::{ContentHash, Id};
 use crate::rows::SqlValue;
 use crate::signatures::version_payload;
@@ -66,6 +66,12 @@ pub(super) fn compare_keys(t1: i64, id1: Id, t2: i64, id2: Id) -> Ordering {
     t1.cmp(&t2).then(id1.cmp(&id2))
 }
 
+/// What a merge found missing that its own steps put there: a bug of this
+/// library, never damage of a copy.
+fn lost(what: &str) -> Error {
+    Error::Internal(format!("merge: {what} is missing"))
+}
+
 impl<'a> MergeResult<'a> {
     pub(super) fn new(a: &'a MergeCopy, b: &'a MergeCopy, content_key: Option<Zeroizing<[u8; 32]>>) -> Self {
         MergeResult {
@@ -95,13 +101,13 @@ impl<'a> MergeResult<'a> {
     pub(super) fn run(&mut self) -> Result<()> {
         self.merge_tombstones();
         self.merge_nodes();
-        self.fix_tree();
+        self.fix_tree()?;
         self.merge_versions()?;
-        self.fix_version_strings();
-        self.choose_heads();
+        self.fix_version_strings()?;
+        self.choose_heads()?;
         let conflicts = std::mem::take(&mut self.conflicts);
         self.conflicts = conflicts.into_iter().filter(|x| self.is_new(x)).collect();
-        self.prune();
+        self.prune()?;
         self.merge_previews();
         self.merge_signatures()?;
         self.merge_properties();
@@ -197,21 +203,21 @@ impl<'a> MergeResult<'a> {
     }
 
     /// Counts a change a merge makes to a node as one.
-    fn modify(&mut self, id: Id) -> &mut MNode {
-        let n = self.nodes.get_mut(&id).expect("a merged node");
+    fn modify(&mut self, id: Id) -> Result<&mut MNode> {
+        let n = self.nodes.get_mut(&id).ok_or_else(|| lost("a merged node"))?;
         // as every change counts: past the largest count it wraps
         n.change_count = n.change_count.wrapping_add(1);
-        n
+        Ok(n)
     }
 
     /// Step 4: orphans, cycles and nodes too deep go to the root; clashing
     /// names get suffixes.
-    fn fix_tree(&mut self) {
+    fn fix_tree(&mut self) -> Result<()> {
         let order: Vec<Id> = self.nodes.keys().copied().collect();
         for &id in &order {
             let n = &self.nodes[&id];
             if !n.is_root() && n.parent.is_some_and(|p| !self.nodes.contains_key(&p)) {
-                self.modify(id).parent = Some(Id::ROOT);
+                self.modify(id)?.parent = Some(Id::ROOT);
                 self.conflict(ConflictKind::Orphaned, id);
             }
         }
@@ -220,7 +226,7 @@ impl<'a> MergeResult<'a> {
             .map(|&id| TreeNode { id, parent: self.nodes[&id].parent, changed_at: self.nodes[&id].changed_at })
             .collect();
         for (kind, mover) in tree_moves(&tree) {
-            self.modify(mover).parent = Some(Id::ROOT);
+            self.modify(mover)?.parent = Some(Id::ROOT);
             self.conflict(kind, mover);
         }
         // the live nodes of each name in each folder, by the time they
@@ -264,12 +270,13 @@ impl<'a> MergeResult<'a> {
                 s += 1;
             }
             next_suffix.insert(k.clone(), s + 1);
-            named.get_mut(&k).expect("the node's name").remove(&me);
+            named.get_mut(&k).ok_or_else(|| lost("the node's name"))?.remove(&me);
             let new_name = suffixed(&name, s);
-            self.modify(id).name = new_name.clone();
+            self.modify(id)?.name = new_name.clone();
             named.entry((parent, new_name)).or_default().insert(me);
             self.conflict(ConflictKind::Renamed, id);
         }
+        Ok(())
     }
 
     /// Whether a signature row of either copy covers `v` as it is.
@@ -333,7 +340,7 @@ impl<'a> MergeResult<'a> {
             }
             let mut best: Option<Id> = None;
             for r in [self.a.versions.get(&v.id), self.b.versions.get(&v.id)].into_iter().flatten() {
-                if let Some(p) = self.resolve_parent(&live, &mut memo, fuel, r.parent)
+                if let Some(p) = self.resolve_parent(&live, &mut memo, fuel, r.parent)?
                     && best.is_none_or(|b| later(live[&p], p, live[&b], b))
                 {
                     best = Some(p);
@@ -368,7 +375,7 @@ impl<'a> MergeResult<'a> {
         memo: &mut HashMap<Id, Option<Id>>,
         fuel: usize,
         p: Option<Id>,
-    ) -> Option<Id> {
+    ) -> Result<Option<Id>> {
         struct Frame {
             id: Id,
             fuel: usize,
@@ -403,12 +410,12 @@ impl<'a> MergeResult<'a> {
             }
         };
         let mut stack = match start(memo, p, fuel) {
-            Ok(r) => return r,
+            Ok(r) => return Ok(r),
             Err(f) => vec![f],
         };
         loop {
             // the loop returns when it pops the last frame
-            let top = stack.last_mut()?;
+            let top = stack.last_mut().ok_or_else(|| lost("the top frame"))?;
             if let Some(&parent) = top.parents.get(top.next) {
                 top.next += 1;
                 match start(memo, parent, top.fuel - 1) {
@@ -417,11 +424,11 @@ impl<'a> MergeResult<'a> {
                 }
                 continue;
             }
-            let done = stack.pop().expect("the top frame");
+            let done = stack.pop().ok_or_else(|| lost("the top frame"))?;
             memo.insert(done.id, done.best);
             match stack.last_mut() {
                 Some(below) => take(below, done.best),
-                None => return done.best,
+                None => return Ok(done.best),
             }
         }
     }
@@ -443,7 +450,7 @@ impl<'a> MergeResult<'a> {
 
     /// The depth of every version: 0 without a parent; a parent that is
     /// gone counts as one level. Bounded by the number of versions.
-    fn version_depths(&self) -> HashMap<Id, usize> {
+    fn version_depths(&self) -> Result<HashMap<Id, usize>> {
         let limit = self.versions.len();
         let mut depth: HashMap<Id, usize> = HashMap::new();
         for &start in self.versions.keys() {
@@ -471,7 +478,7 @@ impl<'a> MergeResult<'a> {
             let mut d = match base {
                 Some(d) => d,
                 None => {
-                    let top = chain.pop().expect("the chain holds the top");
+                    let top = chain.pop().ok_or_else(|| lost("the top of a chain"))?;
                     depth.insert(top, 0);
                     0
                 }
@@ -481,17 +488,17 @@ impl<'a> MergeResult<'a> {
                 depth.insert(id, d);
             }
         }
-        depth
+        Ok(depth)
     }
 
     /// Step 6: a version whose string is taken, or that no longer descends
     /// from its parent's, gets a new one.
-    fn fix_version_strings(&mut self) {
+    fn fix_version_strings(&mut self) -> Result<()> {
         for (&id, v) in &self.versions {
             self.by_file.entry(v.node).or_default().push(id);
         }
         // parents before their children (device clocks may disagree), then the earliest
-        let depth = self.version_depths();
+        let depth = self.version_depths()?;
         let mut order: Vec<Id> = self.versions.keys().copied().collect();
         order.sort_by(|&x, &y| {
             depth[&x]
@@ -513,14 +520,14 @@ impl<'a> MergeResult<'a> {
         for id in order {
             let v = &self.versions[&id];
             let key = (v.created_at, v.id);
-            let file = strings.get_mut(&v.node).expect("the file of a merged version");
+            let file = strings.get_mut(&v.node).ok_or_else(|| lost("the file of a merged version"))?;
             // an earlier version holds the string, or a tombstone does
             let taken = file.buried.contains(&v.version) || file.earliest(&v.version) != Some(key);
             let parent_string = v.parent.and_then(|p| self.versions.get(&p)).map(|p| p.version.as_str());
             if !taken && descends_from(parent_string, &v.version) {
                 continue;
             }
-            let (parent, renumbered, long) = self.renumber(v, file, &children);
+            let (parent, renumbered, long) = self.renumber(v, file, &children)?;
             file.release(&v.version, key);
             file.hold(&renumbered, key);
             let node = v.node;
@@ -534,11 +541,12 @@ impl<'a> MergeResult<'a> {
                     *children.entry((node, new)).or_default() += 1;
                 }
             }
-            let row = self.versions.get_mut(&id).expect("a merged version");
+            let row = self.versions.get_mut(&id).ok_or_else(|| lost("a merged version"))?;
             row.version = renumbered;
             row.parent = parent;
             self.conflict(if long { ConflictKind::TooLong } else { ConflictKind::Renumbered }, id);
         }
+        Ok(())
     }
 
     /// A new parent and string for `v` (`Merge.renumber`), and whether the
@@ -555,14 +563,16 @@ impl<'a> MergeResult<'a> {
         v: &MVersion,
         file: &FileStrings,
         children: &HashMap<(Id, Id), usize>,
-    ) -> (Option<Id>, String, bool) {
+    ) -> Result<(Option<Id>, String, bool)> {
         let except = (v.created_at, v.id);
         // The first free string; one of the first `used + 1` is free, so
         // looking on until one is gives what a search bounded by the count
         // of the strings in use gives.
-        let top = || (1..).map(|n: usize| n.to_string()).find(|s| !file.is_used(s, except)).expect("a free string");
+        let top = || {
+            (1..).map(|n: usize| n.to_string()).find(|s| !file.is_used(s, except)).ok_or_else(|| lost("a free string"))
+        };
         let Some(p) = v.parent.filter(|&p| p != v.id).and_then(|p| self.versions.get(&p)) else {
-            return (None, top(), false);
+            return Ok((None, top()?, false));
         };
         // `v` is a child of `p` in the same file; another one makes it a branch
         let has_child = children.get(&(v.node, p.id)).is_some_and(|&n| n >= 2);
@@ -572,11 +582,11 @@ impl<'a> MergeResult<'a> {
         } else {
             let b = (1..)
                 .find(|b: &usize| !file.has_prefix(&format!("{}.{b}.", p.version), except))
-                .expect("a free branch");
+                .ok_or_else(|| lost("a free branch"))?;
             format!("{}.{b}.1", p.version)
         };
         if w.len() <= MAX_VERSION_BYTES {
-            return (Some(p.id), w, false);
+            return Ok((Some(p.id), w, false));
         }
         // The smallest free string after `q`'s at its level; a larger one is
         // never shorter, so only that one needs to fit.
@@ -593,15 +603,15 @@ impl<'a> MergeResult<'a> {
                 break;
             };
             if let Some(x) = room(q) {
-                return (Some(q.id), x, true);
+                return Ok((Some(q.id), x, true));
             }
         }
-        (None, top(), true)
+        Ok((None, top()?, true))
     }
 
     /// Step 7: the head of the copy that changed the file later, if it is
     /// still there and not in the trash.
-    fn choose_heads(&mut self) {
+    fn choose_heads(&mut self) -> Result<()> {
         let order: Vec<Id> = self.nodes.keys().copied().collect();
         for id in order {
             if !self.nodes[&id].is_file() {
@@ -648,18 +658,19 @@ impl<'a> MergeResult<'a> {
                     self.conflict(ConflictKind::Branch, id);
                 }
             }
-            self.nodes.get_mut(&id).expect("a merged node").head = choice;
+            self.nodes.get_mut(&id).ok_or_else(|| lost("a merged node"))?.head = choice;
             if let Some(c) = choice
                 && !alive(self, c)
             {
-                self.versions.get_mut(&c).expect("a merged version").deleted_at = None;
+                self.versions.get_mut(&c).ok_or_else(|| lost("a merged version"))?.deleted_at = None;
                 self.conflict(ConflictKind::Restored, c);
             }
         }
+        Ok(())
     }
 
     /// Step 8: pruning again, for every writable file.
-    fn prune(&mut self) {
+    fn prune(&mut self) -> Result<()> {
         let mut signed = HashSet::new();
         for (&id, g) in &self.all_signatures {
             self.signatures.insert(id, g.clone());
@@ -670,9 +681,10 @@ impl<'a> MergeResult<'a> {
             let n = &self.nodes[&id];
             if n.is_file() && n.writable {
                 let gone = self.pruned(n, &signed);
-                self.remove_versions(id, &gone, &signed);
+                self.remove_versions(id, &gone, &signed)?;
             }
         }
+        Ok(())
     }
 
     /// The versions of `n` that pruning removes (`State.pruned`); signed
@@ -734,9 +746,9 @@ impl<'a> MergeResult<'a> {
     }
 
     /// `State.removeVersions`: tombstones, parents move up, signatures go.
-    fn remove_versions(&mut self, file: Id, gone: &[Id], signed: &HashSet<Id>) {
+    fn remove_versions(&mut self, file: Id, gone: &[Id], signed: &HashSet<Id>) -> Result<()> {
         if gone.is_empty() {
-            return;
+            return Ok(());
         }
         let own = self.by_file.get(&file).cloned().unwrap_or_default();
         let out: HashSet<Id> = gone.iter().copied().collect();
@@ -745,16 +757,17 @@ impl<'a> MergeResult<'a> {
         let own: Vec<Id> = own.into_iter().filter(|i| !out.contains(i)).collect();
         let parents: Vec<Option<Id>> = own.iter().map(|i| surviving.end(self.versions[i].parent)).collect();
         for id in gone {
-            let v = self.versions.remove(id).expect("a version of the file");
+            let v = self.versions.remove(id).ok_or_else(|| lost("a version of the file"))?;
             self.bury(MTombstone { id: *id, node: Some(v.node), version: v.version });
         }
         for (i, p) in own.iter().zip(parents) {
-            self.versions.get_mut(i).expect("a version of the file").parent = p;
+            self.versions.get_mut(i).ok_or_else(|| lost("a version of the file"))?.parent = p;
         }
         self.by_file.insert(file, own);
         if gone.iter().any(|id| signed.contains(id)) {
             self.signatures.retain(|_, g| !g.version.is_some_and(|v| out.contains(&v)));
         }
+        Ok(())
     }
 
     /// Step 9, previews: of two, the newer, then the sealed one, then the
@@ -1049,7 +1062,7 @@ mod tests {
                 self.by_file.entry(v.node).or_default().push(id);
             }
             // parents before their children (device clocks may disagree), then the earliest
-            let depth = self.version_depths();
+            let depth = self.version_depths().unwrap();
             let mut order: Vec<Id> = self.versions.keys().copied().collect();
             order.sort_by(|&x, &y| {
                 depth[&x]
@@ -1343,7 +1356,7 @@ mod tests {
             let mut slow = MergeResult::new(&a, &b, None);
             slow.versions = versions;
             slow.buried = buried;
-            fast.fix_version_strings();
+            fast.fix_version_strings().unwrap();
             slow.fix_version_strings_reference();
             assert_eq!(strings(&fast), strings(&slow), "round {round}");
             assert_eq!(fast.conflicts, slow.conflicts, "round {round}");
@@ -1390,7 +1403,7 @@ mod tests {
                 let gone = fast.pruned(f, &signed);
                 assert_eq!(gone, slow.pruned_reference(f, &signed), "round {round}");
                 removed += gone.len();
-                fast.remove_versions(f.id, &gone, &signed);
+                fast.remove_versions(f.id, &gone, &signed).unwrap();
                 slow.remove_versions_reference(f.id, &gone, &signed);
                 assert_eq!(strings(&fast), strings(&slow), "round {round}");
                 assert_eq!(fast.version_tombstones, slow.version_tombstones, "round {round}");

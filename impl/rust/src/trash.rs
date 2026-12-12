@@ -3,13 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use rusqlite::params;
-
 use crate::chains::{Budgets, SkipWalk};
 use crate::container::{Container, Inner};
-use crate::error::{Code, Error, Result, fail};
+use crate::error::{Code, Db, Error, Result};
 use crate::groups::{Maintenance, Trash};
-use crate::id::Id;
+use crate::id::{Id, OptionSql};
 use crate::rows::RowExt;
 
 impl Container {
@@ -27,15 +25,7 @@ impl Container {
             }
         };
         self.change(|i, now| {
-            let n = i.existing(file)?;
-            if n.is_root() {
-                return Err(fail(Code::IsRoot, "the root has no versions"));
-            }
-            if !n.is_file() {
-                return Err(fail(Code::NotAFile, format!("node {file} is not a file")));
-            }
-            i.check_writable(&n)?;
-            if n.keep_copies == copies {
+            if !i.check_set_keep_copies(file, copies)? {
                 return Ok(());
             }
             i.modify(file, "keep_copies = ?, changed_at = ?", &[&value, &now])?;
@@ -52,28 +42,8 @@ impl Trash<'_> {
     /// until [`Maintenance::collect_garbage`].
     pub fn empty(&self) -> Result<()> {
         self.c.change(|i, _| {
-            for id in i.select_ids("SELECT id FROM nodes WHERE deleted_at IS NOT NULL", [])? {
-                if i.subtree_has_non_deletable(id)? {
-                    continue;
-                }
-                // ON DELETE CASCADE removes the subtree; a node inside that
-                // was deleted already is gone, which is fine
-                i.conn.prepare_cached("DELETE FROM nodes WHERE id = ?")?.execute([id])?;
-            }
-            let files = i.select_ids(
-                "SELECT DISTINCT v.node_id FROM versions v JOIN nodes n ON n.id = v.node_id \
-                 WHERE v.deleted_at IS NOT NULL AND n.is_writable = 1",
-                [],
-            )?;
-            for file in files {
-                if i.in_trash(file)? {
-                    continue;
-                }
-                let gone =
-                    i.select_ids("SELECT id FROM versions WHERE node_id = ? AND deleted_at IS NOT NULL", [file])?;
-                i.remove_versions(file, &gone)?;
-            }
-            Ok(())
+            let plan = i.check_empty_trash()?;
+            i.apply_empty_trash(&plan)
         })
     }
 
@@ -82,16 +52,12 @@ impl Trash<'_> {
     /// read-only file, `IS_HEAD` for the current version.
     pub fn delete_version(&self, file: Id, version: Id) -> Result<()> {
         self.c.change(|i, now| {
-            let n = i.file(file)?;
-            let v = i.version_of(&n, version)?;
-            if v.is_deleted() {
-                return Err(fail(Code::InTrash, format!("version {version} is in the trash already")));
-            }
-            i.check_writable(&n)?;
-            if n.head == Some(version) {
-                return Err(fail(Code::IsHead, format!("version {version} is the current one")));
-            }
-            i.conn.prepare_cached("UPDATE versions SET deleted_at = ? WHERE id = ?")?.execute(params![now, version])?;
+            i.check_version_trash(file, version, true)?;
+            i.conn
+                .prepare_cached("UPDATE versions SET deleted_at = ? WHERE id = ?")
+                .db()?
+                .execute(params![now, version])
+                .db()?;
             Ok(())
         })
     }
@@ -100,13 +66,12 @@ impl Trash<'_> {
     /// the version is soft-deleted.
     pub fn restore_version(&self, file: Id, version: Id) -> Result<()> {
         self.c.change(|i, _| {
-            let n = i.file(file)?;
-            let v = i.version_of(&n, version)?;
-            if !v.is_deleted() {
-                return Err(fail(Code::NotInTrash, format!("version {version} is not in the trash")));
-            }
-            i.check_writable(&n)?;
-            i.conn.prepare_cached("UPDATE versions SET deleted_at = NULL WHERE id = ?")?.execute([version])?;
+            i.check_version_trash(file, version, false)?;
+            i.conn
+                .prepare_cached("UPDATE versions SET deleted_at = NULL WHERE id = ?")
+                .db()?
+                .execute([version.sql()])
+                .db()?;
             Ok(())
         })
     }
@@ -117,10 +82,9 @@ impl Maintenance<'_> {
     /// the trash.
     pub fn collect_garbage(&self) -> Result<()> {
         self.c.change(|i, _| {
-            i.conn.execute(
-                "DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)",
-                [],
-            )?;
+            i.conn
+                .execute("DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)", [])
+                .db()?;
             Ok(())
         })
     }
@@ -192,13 +156,94 @@ fn new_parents(links: &BTreeMap<Id, Link>, removed: &BTreeSet<Id>) -> Vec<(Id, O
     out
 }
 
+/// What emptying the trash deletes, as [`Inner::check_empty_trash`] finds it.
+struct EmptyTrashPlan {
+    /// The soft-deleted nodes to purge with everything inside them.
+    nodes: Vec<Id>,
+    /// The writable files outside the trash with their soft-deleted versions.
+    versions: Vec<(Id, Vec<Id>)>,
+}
+
 impl Inner {
+    /// What [`Trash::empty`] deletes; it has no checks that fail. A node
+    /// with something non-deletable inside stays, and so do the versions of
+    /// a read-only file or one in the trash. No file outside the trash is
+    /// inside a node to purge, so purging first changes nothing found here.
+    fn check_empty_trash(&self) -> Result<EmptyTrashPlan> {
+        let mut nodes = Vec::new();
+        for id in self.select_ids("SELECT id FROM nodes WHERE deleted_at IS NOT NULL", [])? {
+            if !self.subtree_has_non_deletable(id)? {
+                nodes.push(id);
+            }
+        }
+        let files = self.select_ids(
+            "SELECT DISTINCT v.node_id FROM versions v JOIN nodes n ON n.id = v.node_id \
+             WHERE v.deleted_at IS NOT NULL AND n.is_writable = 1",
+            [],
+        )?;
+        let mut versions = Vec::new();
+        for file in files {
+            if self.in_trash(file)? {
+                continue;
+            }
+            let gone =
+                self.select_ids("SELECT id FROM versions WHERE node_id = ? AND deleted_at IS NOT NULL", [file.sql()])?;
+            versions.push((file, gone));
+        }
+        Ok(EmptyTrashPlan { nodes, versions })
+    }
+
+    /// Deletes what [`Inner::check_empty_trash`] found.
+    fn apply_empty_trash(&self, plan: &EmptyTrashPlan) -> Result<()> {
+        for id in &plan.nodes {
+            // ON DELETE CASCADE removes the subtree; a node inside that
+            // was deleted already is gone, which is fine
+            self.conn.prepare_cached("DELETE FROM nodes WHERE id = ?").db()?.execute([id.sql()]).db()?;
+        }
+        for (file, gone) in &plan.versions {
+            self.remove_versions(*file, gone)?;
+        }
+        Ok(())
+    }
+
+    /// The checks of [`Container::set_keep_copies`], in the order of
+    /// SPECIFICATION 3.3, `set_keep_copies`; returns whether the value
+    /// changes.
+    fn check_set_keep_copies(&self, file: Id, copies: Option<u64>) -> Result<bool> {
+        let n = need!(self.find(file)?, Code::NotFound, @file, "no node {file}");
+        ensure!(!n.is_root(), Code::IsRoot, @file, "the root has no versions");
+        ensure!(n.is_file(), Code::NotAFile, @file, "node {file} is not a file");
+        ensure!(!self.in_trash(file)?, Code::InTrash, @file, "the file is in the trash");
+        ensure!(n.is_writable, Code::NotWritable, @file, "file {file} is read-only");
+        Ok(n.keep_copies != copies)
+    }
+
+    /// The checks of [`Trash::delete_version`] (`delete`) and
+    /// [`Trash::restore_version`], in the order of SPECIFICATION 3.3,
+    /// `soft_delete_version` and `restore_version`.
+    fn check_version_trash(&self, file: Id, version: Id, delete: bool) -> Result<()> {
+        let n = need!(self.find(file)?, Code::NotFound, @file, "no node {file}");
+        ensure!(n.is_file(), Code::NotAFile, @file, "node {file} is not a file");
+        let v = self.find_version(version)?.filter(|v| v.file == file);
+        let v = need!(v, Code::NotFound, @version, "no version {version} of {file}");
+        if delete {
+            ensure!(!v.is_deleted(), Code::InTrash, @version, "version {version} is in the trash already");
+        } else {
+            ensure!(v.is_deleted(), Code::NotInTrash, @version, "version {version} is not in the trash");
+        }
+        ensure!(!self.in_trash(file)?, Code::InTrash, @file, "the file is in the trash");
+        ensure!(n.is_writable, Code::NotWritable, @file, "file {file} is read-only");
+        ensure!(!delete || n.head != Some(version), Code::IsHead, @version, "version {version} is the current one");
+        Ok(())
+    }
+
     /// The parent and trash state of every version of `file`.
     fn links(&self, file: Id) -> Result<BTreeMap<Id, Link>> {
-        let links =
-            self.rows("SELECT id, parent_id, deleted_at IS NOT NULL FROM versions WHERE node_id = ?", [file], |r| {
-                Ok((r.col::<Id>(0)?, Link { parent: r.col(1)?, deleted: r.col(2)? }))
-            })?;
+        let links = self.rows(
+            "SELECT id, parent_id, deleted_at IS NOT NULL FROM versions WHERE node_id = ?",
+            [file.sql()],
+            |r| Ok((r.col::<Id>(0)?, Link { parent: r.col(1)?, deleted: r.col(2)? })),
+        )?;
         Ok(links.into_iter().collect())
     }
 
@@ -206,8 +251,14 @@ impl Inner {
     /// all but the current version, the branch tips and the signed versions,
     /// the current version and the tips each with up to `keep_copies`
     /// versions above it. Versions in the trash neither count nor go.
+    ///
+    /// It runs in the apply step of an operation and cannot fail with
+    /// `CORRUPT`: it reads only `STRICT` columns whose types and lengths the
+    /// schema fixes (`keep_copies`, IDs), walks the parents with a bound
+    /// that a cycle cannot break, and decides on IDs alone, without opening
+    /// anything sealed. Only SQLite can fail.
     pub(crate) fn prune(&self, file: Id) -> Result<()> {
-        let found = self.row("SELECT keep_copies, head_version_id FROM nodes WHERE id = ?", [file], |r| {
+        let found = self.row("SELECT keep_copies, head_version_id FROM nodes WHERE id = ?", [file.sql()], |r| {
             Ok((r.col::<Option<i64>>(0)?, r.col::<Option<Id>>(1)?))
         })?;
         let Some((Some(keep), head)) = found else {
@@ -217,7 +268,7 @@ impl Inner {
         let mut kept = kept_versions(&links, keep, head);
         let signed = self.select_ids(
             "SELECT DISTINCT s.version_id FROM signatures s JOIN versions v ON v.id = s.version_id WHERE v.node_id = ?",
-            [file],
+            [file.sql()],
         )?;
         kept.extend(signed);
         let gone: Vec<Id> =
@@ -234,17 +285,17 @@ impl Inner {
         }
         let links = self.links(file)?;
         let removed: BTreeSet<Id> = gone.iter().copied().collect();
-        let mut set_parent = self.conn.prepare_cached("UPDATE versions SET parent_id = ? WHERE id = ?")?;
+        let mut set_parent = self.conn.prepare_cached("UPDATE versions SET parent_id = ? WHERE id = ?").db()?;
         for (id, parent) in new_parents(&links, &removed) {
-            set_parent.execute(params![parent, id])?;
+            set_parent.execute(params![parent.sql(), id]).db()?;
         }
         // detach first: a removed version may be the parent of another
         for id in gone {
-            set_parent.execute(params![None::<Id>, id])?;
+            set_parent.execute(params![rusqlite::types::Null, id]).db()?;
         }
-        let mut delete = self.conn.prepare_cached("DELETE FROM versions WHERE id = ?")?;
+        let mut delete = self.conn.prepare_cached("DELETE FROM versions WHERE id = ?").db()?;
         for id in gone {
-            delete.execute([id])?;
+            delete.execute([id.sql()]).db()?;
         }
         Ok(())
     }

@@ -30,42 +30,61 @@ def previewFor (s : State) (node minPx : Nat) : Option Preview :=
 
 end State
 
+/-- Whether the file `node` has sealed content: its previews are then sealed. -/
+abbrev State.hasSealedContent (s : State) (node : Id) : Bool := s.versions.any fun v => v.node == node && v.sealed
+
+@[checks] abbrev setPreview.checks (node : Id) (image : List UInt8) (maxPx : Nat) (s : State) : List Check :=
+  [existsCheck "id" node s,
+   ⟨"max_px.valid", .invalidPreview, !validPreviewPx maxPx⟩,
+   ⟨"image.valid", .invalidPreview, (previewMediaType image).isNone⟩] ++
+  requireKey (s.hasSealedContent node) s
+
 /-- Store an image of a node at one size, replacing the one at that size.
 Fails with `INVALID_PREVIEW` for a size outside 16–4,096 pixels or an image
 that is not PNG, JPEG or WebP. The same image again changes nothing. A file
 with sealed content gets a sealed preview, which needs the key. -/
 def setPreview (node : Id) (image : List UInt8) (maxPx : Nat) (now : Time) (s : State) :
-    Except Error State := do
-  let some _ := s.find? node | throw .notFound
-  unless validPreviewPx maxPx do throw .invalidPreview
-  let some mediaType := previewMediaType image | throw .invalidPreview
-  let sealed := s.versions.any fun v => v.node == node && v.sealed
-  if sealed then requireKey s
-  if s.previews.any (fun p => p.node == node && p.maxPx == maxPx && p.image == image && p.sealed == sealed) then
-    return s
-  return { s with
-    previews := s.previews.filter (fun p => !(p.node == node && p.maxPx == maxPx)) ++
-      [{ node, maxPx, mediaType, image, createdAt := now, sealed }] }
+    Except Error State :=
+  runChecks (setPreview.checks node image maxPx s) fun _ =>
+    match s.find? node, previewMediaType image with
+    | some _, some mediaType =>
+      let sealed := s.hasSealedContent node
+      if s.previews.any (fun p => p.node == node && p.maxPx == maxPx && p.image == image && p.sealed == sealed) then
+        s
+      else { s with
+        previews := s.previews.filter (fun p => !(p.node == node && p.maxPx == maxPx)) ++
+          [{ node, maxPx, mediaType, image, createdAt := now, sealed }] }
+    | none, _ => s
+    | some _, none => s
+
+@[checks] abbrev useAsContainerPreview.checks (node : Id) (s : State) : List Check :=
+  nodeChecks "id" node s ++ requireKey ((s.previewsOf node).any (·.sealed)) s
 
 /-- Make a node's previews the container's: the root's previews become copies
 of them (none, if the node has none). Fails with `IS_ROOT` for the root. If
 the root already has the same images at the same sizes, nothing changes.
 Sealed previews stay sealed, sealed again for the root, which needs the key. -/
-def useAsContainerPreview (node : Id) (now : Time) (s : State) : Except Error State := do
-  let some n := s.find? node | throw .notFound
-  if n.kind == .root then throw .isRoot
-  let theirs := s.previewsOf node
-  let ours := s.previewsOf rootId
-  if theirs.any (·.sealed) then requireKey s
-  let same := fun (p q : Preview) => p.maxPx == q.maxPx && p.image == q.image && p.sealed == q.sealed
-  if ours.length == theirs.length && theirs.all (fun p => ours.any (same p)) then return s
-  return { s with
-    previews := s.previews.filter (·.node != rootId) ++
-      theirs.map fun p => { p with node := rootId, createdAt := now } }
+def useAsContainerPreview (node : Id) (now : Time) (s : State) : Except Error State :=
+  runChecks (useAsContainerPreview.checks node s) fun _ =>
+    match s.find? node with
+    | some _ =>
+      let theirs := s.previewsOf node
+      let ours := s.previewsOf rootId
+      let same := fun (p q : Preview) => p.maxPx == q.maxPx && p.image == q.image && p.sealed == q.sealed
+      if ours.length == theirs.length && theirs.all (fun p => ours.any (same p)) then s
+      else { s with
+        previews := s.previews.filter (·.node != rootId) ++
+          theirs.map fun p => { p with node := rootId, createdAt := now } }
+    | none => s
+
+@[checks] abbrev removePreviews.checks (node : Id) (s : State) : List Check :=
+  [existsCheck "id" node s]
 
 /-- Remove every preview of a node. -/
-def removePreviews (node : Id) (s : State) : Except Error State := do
-  let some _ := s.find? node | throw .notFound
-  return { s with previews := s.previews.filter (·.node != node) }
+def removePreviews (node : Id) (s : State) : Except Error State :=
+  runChecks (removePreviews.checks node s) fun _ =>
+    match s.find? node with
+    | some _ => { s with previews := s.previews.filter (·.node != node) }
+    | none => s
 
 end Amqhora

@@ -46,6 +46,8 @@ class BrowserPage extends ConsumerWidget {
         ],
       ),
       body: switch (opened) {
+        // opening again: Riverpod keeps the last container or error meanwhile
+        AsyncValue(isLoading: true) => const Center(child: CircularProgressIndicator()),
         AsyncData() => LayoutBuilder(
           builder: (context, constraints) => constraints.maxWidth >= wideLayout
               ? const Row(
@@ -77,7 +79,9 @@ class BrowserPage extends ConsumerWidget {
     final file = await FilePicker.pickFile(dialogTitle: 'Open an Amqhora container');
     if (file == null) return;
     final path = file.path;
-    final source = path != null ? LocalFile(path) : PickedBytes(file.name, await file.xFile.readAsBytes());
+    // without a path the content is read when the container opens, so that a
+    // read error or a file that is too large shows as a failure to open it
+    final source = path != null ? LocalFile(path) : PickedContent(file.name, file.xFile.length, file.xFile.openRead);
     if (context.mounted) openContainerSource(ref, source);
   }
 
@@ -155,6 +159,7 @@ class _OpenFailed extends ConsumerWidget {
         message,
       ),
       AmqhoraException(:final code, :final message) => (code.value, message),
+      AmqhoraFailure(:final message) => ('The container cannot be opened', message),
       FileSystemException(:final message, :final path) => ('The file cannot be read', '$message: $path'),
       HttpException(:final message) || SocketException(:final message) => ('The download failed', message),
       _ => ('The container cannot be opened', '$error'),

@@ -140,49 +140,69 @@ def addVersion (file vid : Id) (blob : Blob) (mediaType : String)
     previews := if blob.sealed then (s.sealPreviews file).previews else s.previews }
 
 /-- First checks of every content operation: the file exists and is a file. -/
-def fileNode (file : Id) (s : State) : Except Error Node := do
-  let some n := s.find? file | throw .notFound
-  if n.kind != .file then throw .notAFile
-  return n
+@[checks] abbrev fileNode (file : Id) (s : State) : List Check :=
+  [existsCheck "id" file s, fileCheck file s]
 
 /-- `version` is a version of `file`. -/
-def versionOf (file version : Id) (s : State) : Except Error Version := do
-  let some v := s.findVersion? version | throw .notFound
-  if v.node != file then throw .notFound
-  return v
+@[checks] abbrev versionOf (file version : Id) (s : State) : List Check :=
+  [⟨"version_id.exists", .notFound, (s.findVersion? version).isNone⟩,
+   ⟨"version_id.of_file", .notFound, (s.findVersion? version).any (·.node != file)⟩]
+
+/-- `version`, if it exists, is not in the version trash. -/
+@[checks] abbrev versionNotInTrash (version : Id) (s : State) : Check :=
+  ⟨"version_id.not_in_trash", .inTrash, (s.findVersion? version).any (·.deletedAt.isSome)⟩
 
 /-- Last checks of every content change: the file is outside the trash and
 writable. -/
-def checkWritable (file : Id) (n : Node) (s : State) : Except Error Unit := do
-  if s.inTrash file then throw .inTrash
-  unless n.isWritable do throw .notWritable
+@[checks] abbrev checkWritable (file : Id) (s : State) : List Check :=
+  [⟨"id.not_in_trash", .inTrash, s.inTrash file⟩,
+   ⟨"id.writable", .notWritable, (s.find? file).any (!·.isWritable)⟩]
 
 /-- The string the next version of `file` would get must fit in 255 bytes. A
 long branch chain is the only way to reach that, so it is checked last. -/
-def checkVersionLength (file : Id) (s : State) : Except Error Unit := do
-  let parent := ((s.find? file).bind (·.head)).bind s.findVersion?
-  if (nextVersion s file parent).utf8ByteSize > maxVersionBytes then throw .versionTooLong
+@[checks] abbrev checkVersionLength (file : Id) (s : State) : Check :=
+  ⟨"version.length", .versionTooLong,
+    (nextVersion s file (((s.find? file).bind (·.head)).bind s.findVersion?)).utf8ByteSize > maxVersionBytes⟩
+
+/-- A comment of at most 64 KiB and an author of at most 1 KiB. -/
+@[checks] abbrev textCheck (comment createdBy : Option String) : Check :=
+  ⟨"text.valid", .invalidText, !((comment.all validComment) && (createdBy.all validCreatedBy))⟩
+
+@[checks] abbrev writeAs.checks (sealed : Bool) (file vid : Id) (mediaType : String) (comment createdBy : Option String)
+    (s : State) : List Check :=
+  newIdChecks "new_version_id" vid s ++
+  [⟨"media_type.valid", .invalidMediaType, !validMediaType mediaType⟩, textCheck comment createdBy] ++
+  fileNode file s ++ checkWritable file s ++ requireKey sealed s ++ [checkVersionLength file s]
+
+@[effects] abbrev writeAs.effect (sealed : Bool) (file vid : Id) (content : String) (mediaType : String)
+    (comment createdBy : Option String) (now : Time) (s : State) : State :=
+  match s.find? file with
+  | some _ =>
+    let size := content.utf8ByteSize
+    let hash := if sealed then contentMac s.dataKey content else contentHash content
+    let blob : Blob := { hash, size, chunks := chunkSizes s.chunkSize size, sealed, content }
+    prune file (addVersion file vid blob mediaType comment createdBy now s)
+  | none => s
 
 /-- Write new content: a new version on top of the head. If `sealed`, the
 content, comment and author are sealed, and so are the file's previews. -/
 def writeAs (sealed : Bool) (file vid : Id) (content : String) (mediaType : String)
-    (comment createdBy : Option String) (now : Time) (s : State) : Except Error State := do
-  if s.idUsed vid then throw .idTaken
-  if s.idBuried vid then throw .hardDeleted
-  unless validMediaType mediaType do throw .invalidMediaType
-  unless (comment.all validComment) && (createdBy.all validCreatedBy) do throw .invalidText
-  let n ← fileNode file s
-  checkWritable file n s
-  if sealed then requireKey s
-  checkVersionLength file s
-  let size := content.utf8ByteSize
-  let hash := if sealed then contentMac s.dataKey content else contentHash content
-  let blob : Blob := { hash, size, chunks := chunkSizes s.chunkSize size, sealed, content }
-  return prune file (addVersion file vid blob mediaType comment createdBy now s)
+    (comment createdBy : Option String) (now : Time) (s : State) : Except Error State :=
+  runChecks (writeAs.checks sealed file vid mediaType comment createdBy s) fun _ =>
+    writeAs.effect sealed file vid content mediaType comment createdBy now s
 
 def write (file vid : Id) (content : String) (mediaType : String)
     (comment createdBy : Option String) (now : Time) (s : State) : Except Error State :=
   writeAs false file vid content mediaType comment createdBy now s
+
+/-- The checks of `createFile`, then those of `write` on the new file, named
+`write.…`. -/
+@[checks] abbrev createFileWithContent.checks (id parent : Id) (name : String) (nameSealed : Bool) (vid : Id)
+    (mediaType : String) (comment createdBy : Option String) (sealed : Bool) (now : Time) (s : State) :
+    List Check :=
+  createNode.checks id parent name nameSealed s ++
+    (writeAs.checks sealed id vid mediaType comment createdBy
+      (createNode.effect .file id parent name nameSealed now s)).map fun c => { c with name := "write." ++ c.name }
 
 /-- Create a file and write its first version in one step: `createNode`, then
 `writeAs` on the new file, at the same `now`. `nameSealed` seals the name (as
@@ -192,53 +212,79 @@ order; the first that fails wins and nothing changes. On success the file's
 head is its version `1`. -/
 def createFileWithContent (id parent : Id) (name : String) (nameSealed : Bool) (vid : Id)
     (content mediaType : String) (comment createdBy : Option String) (sealed : Bool) (now : Time)
-    (s : State) : Except Error State := do
-  let s1 ← createNode .file id parent name nameSealed now s
-  writeAs sealed id vid content mediaType comment createdBy now s1
+    (s : State) : Except Error State :=
+  runChecks (createFileWithContent.checks id parent name nameSealed vid mediaType comment createdBy sealed now s)
+    fun _ => writeAs.effect sealed id vid content mediaType comment createdBy now
+      (createNode.effect .file id parent name nameSealed now s)
+
+@[checks] abbrev setHead.checks (file version : Id) (s : State) : List Check :=
+  fileNode file s ++ versionOf file version s ++ checkWritable file s ++
+  [versionNotInTrash version s]
 
 /-- Make an older version the current one. The next write starts a branch
 from it. A version in the trash cannot become the head. Setting the version
 that already is the head changes nothing. -/
-def setHead (file version : Id) (now : Time) (s : State) : Except Error State := do
-  let n ← fileNode file s
-  let v ← versionOf file version s
-  checkWritable file n s
-  if v.deletedAt.isSome then throw .inTrash
-  if n.head == some version then return s
-  return s.modify file fun n => { n with head := some version, updatedAt := now }
+def setHead (file version : Id) (now : Time) (s : State) : Except Error State :=
+  runChecks (setHead.checks file version s) fun _ =>
+    match s.find? file, s.findVersion? version with
+    | some n, some _ =>
+      if n.head == some version then s else s.modify file fun n => { n with head := some version, updatedAt := now }
+    | none, _ => s
+    | some _, none => s
+
+/-- The content of version `version`, if its blob is there. -/
+def blobOf (s : State) (v : Version) : Option Blob := s.blobs.find? (·.hash == v.blob)
+
+@[checks] abbrev revert.checks (file version vid : Id) (comment createdBy : Option String) (s : State) : List Check :=
+  newIdChecks "new_version_id" vid s ++ [textCheck comment createdBy] ++
+  fileNode file s ++ versionOf file version s ++ checkWritable file s ++
+  requireKey ((s.findVersion? version).any (·.sealed)) s ++ [checkVersionLength file s,
+  -- cannot fail: every version's blob exists (`State.versionsValid`)
+  ⟨"version_id.content", .notFound, (s.findVersion? version).any fun v => (blobOf s v).isNone⟩]
 
 /-- Copy an old version's content and media type into a new version on top of
 the head. The old version may be in the trash. A sealed version's copy is
 sealed too, so it needs the key. -/
 def revert (file version vid : Id) (comment createdBy : Option String) (now : Time)
-    (s : State) : Except Error State := do
-  if s.idUsed vid then throw .idTaken
-  if s.idBuried vid then throw .hardDeleted
-  unless (comment.all validComment) && (createdBy.all validCreatedBy) do throw .invalidText
-  let n ← fileNode file s
-  let v ← versionOf file version s
-  checkWritable file n s
-  if v.sealed then requireKey s
-  checkVersionLength file s
-  -- cannot fail: every version's blob exists (`State.versionsValid`)
-  let some blob := s.blobs.find? (·.hash == v.blob) | throw .notFound
-  return prune file (addVersion file vid blob v.mediaType comment createdBy now s)
+    (s : State) : Except Error State :=
+  runChecks (revert.checks file version vid comment createdBy s) fun _ =>
+    match s.find? file, s.findVersion? version with
+    | some _, some v =>
+      match blobOf s v with
+      | some blob => prune file (addVersion file vid blob v.mediaType comment createdBy now s)
+      | none => s
+    | none, _ => s
+    | some _, none => s
 
 /-! ### Reading content
 
 Reading changes nothing, so it is a query, not an `Op`. -/
 
+/-- The version a read reads: `version`, or else the file's head. -/
+def readTarget (file : Id) (version : Option Id) (s : State) : Option Id :=
+  match version with
+  | some v => some v
+  | none => (s.find? file).bind (·.head)
+
+/-- `versionOf` for the version a read reads, if there is one: a file without
+content has none, and reads as empty. -/
+@[checks] abbrev readContent.checks (file : Id) (version : Option Id) (s : State) : List Check :=
+  fileNode file s ++
+  Check.onlyIf (readTarget file version s).isSome (versionOf file ((readTarget file version s).getD file) s) ++
+  [-- cannot fail: every version's blob exists (`State.versionsValid`)
+   ⟨"version_id.content", .notFound, (readTarget file version s).any fun i =>
+     (s.findVersion? i).any fun v => (blobOf s v).isNone⟩,
+   ⟨"container.unlocked", .locked, (readTarget file version s).any fun i =>
+     (s.findVersion? i).any fun v => (blobOf s v).any fun b => b.sealed && !s.unlocked⟩]
+
 /-- The bytes of a file's current version, or of `version`. A file without
 content reads as empty. Sealed content needs the key; a version in the
 version trash, or of a file in the trash, can be read. -/
-def readContent (file : Id) (version : Option Id) (s : State) : Except Error (List UInt8) := do
-  let n ← fileNode file s
-  let some id := (match version with | some v => some v | none => n.head) | return []
-  let v ← versionOf file id s
-  -- cannot fail: every version's blob exists (`State.versionsValid`)
-  let some blob := s.blobs.find? (·.hash == v.blob) | throw .notFound
-  if blob.sealed && !s.unlocked then throw .locked
-  return blob.content.toUTF8.toList
+def readContent (file : Id) (version : Option Id) (s : State) : Except Error (List UInt8) :=
+  runChecks (readContent.checks file version s) fun _ =>
+    match (readTarget file version s).bind s.findVersion? with
+    | some v => ((blobOf s v).map (·.content.toUTF8.toList)).getD []
+    | none => []
 
 /-- The bytes from `start` up to, not including, `stop` (`none`: the end).
 `none` if the range is not within the content: `start` must be between 0 and
@@ -254,8 +300,8 @@ def byteRange (bytes : List UInt8) (start : Int) (stop : Option Int) : Option (L
 /-- A byte range of a file's current version, or of `version`: the checks of
 `readContent` first, then the range (`none` if it is not within the content). -/
 def readRange (file : Id) (version : Option Id) (start : Int) (stop : Option Int) (s : State) :
-    Except Error (Option (List UInt8)) := do
-  return byteRange (← readContent file version s) start stop
+    Except Error (Option (List UInt8)) :=
+  (readContent file version s).map (byteRange · start stop)
 
 theorem byteRange_whole (bytes : List UInt8) : byteRange bytes 0 none = some bytes := by
   simp [byteRange]
@@ -265,12 +311,15 @@ theorem byteRange_whole (bytes : List UInt8) : byteRange bytes 0 none = some byt
 `container_properties` holds the app's own metadata. Setting a key replaces its
 value; removing a key that is not set changes nothing. -/
 
-def setProperty (key value : String) (s : State) : Except Error State := do
-  unless validPropertyKey key do throw .invalidProperty
-  unless validPropertyValue value do throw .invalidProperty
-  return { s with properties := s.properties.filter (·.1 != key) ++ [(key, value)] }
+@[checks] abbrev setProperty.checks (key value : String) : List Check :=
+  [⟨"key.valid", .invalidProperty, !validPropertyKey key⟩,
+   ⟨"value.valid", .invalidProperty, !validPropertyValue value⟩]
+
+def setProperty (key value : String) (s : State) : Except Error State :=
+  runChecks (setProperty.checks key value) fun _ =>
+    { s with properties := s.properties.filter (·.1 != key) ++ [(key, value)] }
 
 def removeProperty (key : String) (s : State) : Except Error State :=
-  return { s with properties := s.properties.filter (·.1 != key) }
+  runChecks [] fun _ => { s with properties := s.properties.filter (·.1 != key) }
 
 end Amqhora

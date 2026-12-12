@@ -15,7 +15,7 @@ func TestRekeyRejectsASealedNameThatIsNotUTF8(t *testing.T) {
 	defer c.Close()
 	get[ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f", SealedName()))
-	bad := get[[]byte](t)(c.seal(sealContext("nodes.name", f[:]), []byte("\xff\xfename")))
+	bad := get[[]byte](t)(c.seal(c.random, sealContext("nodes.name", f[:]), []byte("\xff\xfename")))
 	_, err := c.conn.ExecContext(ctx, "UPDATE nodes SET name = ? WHERE id = ?", bad, f[:])
 	ok(t, err)
 	if _, err := c.Encryption().RekeyWithPassword(ctx, "pw2", ""); !errors.Is(err, ErrCorrupt) {

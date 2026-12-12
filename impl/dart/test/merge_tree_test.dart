@@ -1,14 +1,16 @@
 // The tree fix of a merge (step 4): the fast path, which finds every cycle
 // in one walk and the nodes to move for depth with a path maximum, decides as
 // walking every node's ancestors on each pass does, as the model does (the
-// test-only oracle of `fixTreeForTesting`), and as the depth fix it replaced
+// reference in merge_reference.dart), and as the depth fix it replaced
 // does. Like `TestFixTreeAsByWalking` and `TestFixTreeAsBefore` in the Go
 // library.
 import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
-import 'package:amqhora/src/container.dart' show fixTreeForTesting;
+import 'package:amqhora/src/testing.dart' show fixTreeForTesting;
+
+import 'merge_reference.dart';
 import 'package:test/test.dart';
 
 typedef _Node = ({NodeId id, NodeId? parent, String kind, String name, int changedAt});
@@ -86,7 +88,8 @@ void main() {
     final kinds = <AmqhoraConflictKind, int>{};
     for (var seed = 0; seed < 150; seed++) {
       final nodes = _randomTree(seed);
-      final fast = fixTreeForTesting(nodes), slow = fixTreeForTesting(nodes, walking: true);
+      final fast = fixTreeForTesting(nodes),
+          slow = fixTreeForTesting(nodes, cyclesAndDepth: fixCyclesAndDepthByWalking);
       expect(fast.conflicts, slow.conflicts, reason: 'seed $seed');
       expect(fast.nodes, slow.nodes, reason: 'seed $seed');
       for (final c in fast.conflicts) {
@@ -107,7 +110,7 @@ void main() {
     final kinds = <AmqhoraConflictKind, int>{};
     for (var seed = 1000; seed < 1300; seed++) {
       final nodes = _randomTree(seed);
-      final fast = fixTreeForTesting(nodes), before = fixTreeForTesting(nodes, pathWalk: true);
+      final fast = fixTreeForTesting(nodes), before = fixTreeForTesting(nodes, cyclesAndDepth: fixDepthByPathWalk);
       expect(fast.conflicts, before.conflicts, reason: 'seed $seed');
       expect(fast.nodes, before.nodes, reason: 'seed $seed');
       for (final c in fast.conflicts) {

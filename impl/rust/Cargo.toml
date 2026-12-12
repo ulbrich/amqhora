@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.88"
 description = "Reads and writes Amqhora containers: one SQLite database holding a tree of folders and versioned files"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/ulbrich/amqhora"
+readme = "README.md"
+keywords = ["sqlite", "file-format", "versioning", "container", "encryption"]
+categories = ["filesystem", "database", "encoding"]
 publish = false
 
 [dependencies]
@@ -25,7 +29,14 @@ zeroize = "1"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 
+[features]
+# The canonical dump of a container's state (Maintenance::dump), which the
+# conformance tests compare; not part of the stable API.
+testing = []
+
 [dev-dependencies]
+# the integration tests compare dumps
+amqhora = { path = ".", features = ["testing"] }
 tempfile = "3"
 
 # Argon2id is slow without optimisation; the tests derive real keys.

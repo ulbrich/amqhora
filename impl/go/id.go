@@ -1,9 +1,6 @@
 package amqhora
 
-import (
-	"encoding/hex"
-	"fmt"
-)
+import "encoding/hex"
 
 // ID identifies a node: a UUID, stored as 16 bytes. New IDs are UUIDv7.
 type ID [16]byte
@@ -18,15 +15,15 @@ func ParseID(s string) (ID, error) {
 	h := s
 	if len(s) == 36 {
 		if s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
-			return id, fmt.Errorf("amqhora: invalid ID %q", s)
+			return id, invalidArgument("invalid ID %q", s)
 		}
 		h = s[:8] + s[9:13] + s[14:18] + s[19:23] + s[24:]
 	}
 	if len(h) != 32 {
-		return id, fmt.Errorf("amqhora: invalid ID %q", s)
+		return id, invalidArgument("invalid ID %q", s)
 	}
 	if _, err := hex.Decode(id[:], []byte(h)); err != nil {
-		return id, fmt.Errorf("amqhora: invalid ID %q", s)
+		return id, invalidArgument("invalid ID %q", s)
 	}
 	return id, nil
 }

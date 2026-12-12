@@ -137,42 +137,51 @@ end State
 /-- `signer` is a display name, at most 1 KiB like `created_by`. -/
 def validSigner (signer : Option String) : Bool := signer.all validCreatedBy
 
+@[checks] abbrev signVersion.checks (file version sid : Id) (signer : Option String) (s : State) : List Check :=
+  newIdChecks "new_signature_id" sid s ++
+  [⟨"signer.valid", .invalidText, !validSigner signer⟩] ++
+  fileNode file s ++ versionOf file version s ++
+  [versionNotInTrash version s] ++
+  requireKey ((s.findVersion? version).any (·.payloadNeedsKey)) s
+
 /-- Sign one version of a file with the Ed25519 key whose public half `key`
 holds (`.cms`: a row of scheme `cms` that another program stored). A version
 in the trash cannot be signed. Implementations run these checks in a read
 transaction, call the key only if they pass, and run them again in the write
 transaction. -/
 def signVersion (file version sid : Id) (signer : Option String) (key : SigKey) (now : Time)
-    (s : State) : Except Error State := do
-  if s.idUsed sid then throw .idTaken
-  if s.idBuried sid then throw .hardDeleted
-  unless validSigner signer do throw .invalidText
-  let _ ← fileNode file s
-  let v ← versionOf file version s
-  if v.deletedAt.isSome then throw .inTrash
-  if v.payloadNeedsKey then requireKey s
-  return { s with signatures := s.signatures ++ [{
-    id := sid, version := some version, signer := nonEmpty signer, publicKey := key.publicKey,
-    payload := s.versionPayload v, createdAt := now, cms := key.isCms }] }
+    (s : State) : Except Error State :=
+  runChecks (signVersion.checks file version sid signer s) fun _ =>
+    match s.find? file, s.findVersion? version with
+    | some _, some v =>
+      { s with signatures := s.signatures ++ [{
+        id := sid, version := some version, signer := nonEmpty signer, publicKey := key.publicKey,
+        payload := s.versionPayload v, createdAt := now, cms := key.isCms }] }
+    | none, _ => s
+    | some _, none => s
+
+@[checks] abbrev signContainer.checks (sid : Id) (signer : Option String) (s : State) : List Check :=
+  newIdChecks "new_signature_id" sid s ++ [⟨"signer.valid", .invalidText, !validSigner signer⟩]
 
 /-- Sign the whole container as it is now. -/
 def signContainer (sid : Id) (signer : Option String) (key : SigKey) (now : Time)
-    (s : State) : Except Error State := do
-  if s.idUsed sid then throw .idTaken
-  if s.idBuried sid then throw .hardDeleted
-  unless validSigner signer do throw .invalidText
-  return { s with signatures := s.signatures ++ [{
-    id := sid, version := none, signer := nonEmpty signer, publicKey := key.publicKey,
-    payload := s.containerPayload now, createdAt := now, cms := key.isCms }] }
+    (s : State) : Except Error State :=
+  runChecks (signContainer.checks sid signer s) fun _ =>
+    { s with signatures := s.signatures ++ [{
+      id := sid, version := none, signer := nonEmpty signer, publicKey := key.publicKey,
+      payload := s.containerPayload now, createdAt := now, cms := key.isCms }] }
+
+@[checks] abbrev verify.checks (sid : Id) (s : State) : List Check :=
+  [⟨"id.exists", .notFound, (s.signatures.find? (·.id == sid)).isNone⟩] ++
+  requireKey ((s.signatures.find? (·.id == sid)).any fun g =>
+    ((g.version.bind s.findVersion?).map (·.payloadNeedsKey)).getD false) s ++
+  [⟨"id.scheme_supported", .unsupportedVersion, (s.signatures.find? (·.id == sid)).any (·.cms)⟩]
 
 /-- Verifying changes nothing; it fails for an unknown signature, while
 locked for a sealed version with a comment or author, and then for a
 signature of scheme `cms` (`UNSUPPORTED_VERSION`). The result is
 `State.verifyResult`. -/
-def verify (sid : Id) (s : State) : Except Error State := do
-  let some g := s.signatures.find? (·.id == sid) | throw .notFound
-  if ((g.version.bind s.findVersion?).map (·.payloadNeedsKey)).getD false then requireKey s
-  if g.cms then throw .unsupportedVersion
-  return s
+def verify (sid : Id) (s : State) : Except Error State :=
+  runChecks (verify.checks sid s) fun _ => s
 
 end Amqhora

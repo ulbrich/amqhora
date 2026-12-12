@@ -1,9 +1,11 @@
 package io.github.ulbrich.amqhora
 
+import org.sqlite.ProgressHandler
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.sql.DriverManager
+import java.sql.SQLException
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -357,6 +359,36 @@ class RobustnessTest {
         // also an encoded surrogate, which lenient decoders accept
         rawSql(path, "UPDATE nodes SET name = CAST(x'eda080' AS TEXT) WHERE type = 'file'")
         open(path).use { c -> assertCode(Code.CORRUPT) { c.node(f) } }
+    }
+
+    // sqlite-jdbc frees a statement's native handle after most errors (all but BUSY, LOCKED, CONSTRAINT and MISUSE),
+    // while isClosed() stays false: a cached statement kept after such an error failed forever after with "statement
+    // is not executing", here the stale-key check at the start of every transaction.
+    @Test
+    fun aCachedStatementThatFailedIsPreparedAgain() {
+        Container.create(tempPath("i.amqhora"), cheap(DEFAULT_CHUNK_SIZE)).use { c ->
+            c.encryption.addKey(ByteArray(32) { 7 }, "k")
+            c.createFile(Id.ROOT, "before")
+            c.locked { s ->
+                val staleKey = "SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE key_id = ?)"
+                assertTrue(s.flag(staleKey, s.key!!.id), "the cached statement runs")
+                ProgressHandler.setHandler(
+                    s.conn,
+                    1,
+                    object : ProgressHandler() {
+                        override fun progress(): Int = 1
+                    },
+                )
+                try {
+                    val e = assertFailsWith<SQLException> { s.flag(staleKey, s.key!!.id) }
+                    assertTrue("INTERRUPT" in e.message.orEmpty(), e.message)
+                } finally {
+                    ProgressHandler.clearHandler(s.conn)
+                }
+            }
+            val f = c.createFile(Id.ROOT, "after", NodeOptions(sealedName = true))
+            assertEquals("after", c.node(f).name)
+        }
     }
 
     @Test
@@ -722,6 +754,28 @@ class RobustnessTest {
             val v = c.version(c.node(f).head!!)
             assertEquals("1" to "first", v.label to v.comment)
             assertEquals("x", c.read(f)!!.decodeToString())
+        }
+    }
+
+    // Statements are cached by their SQL. A query with the same SQL inside a loop over its rows must not close the
+    // loop's result set, which would end the loop early without an error.
+    @Test
+    fun nestedUseOfACachedStatementKeepsTheOuterLoop() {
+        Container.createInMemory().use { c ->
+            for (i in 1..3) c.createFolder(Id.ROOT, "f$i")
+            val cols = listOf("id")
+            val rest = "FROM nodes WHERE parent_id IS NOT NULL ORDER BY id"
+            val seen = ArrayList<Id>()
+            var inner = 0
+            c.locked { s ->
+                s.each(cols, rest) { r ->
+                    seen.add(r.id(0))
+                    inner += s.rows(cols, rest) { it.id(0) }.size
+                    assertEquals(3L, s.long("SELECT count(*) FROM nodes WHERE parent_id IS NOT NULL"))
+                }
+            }
+            assertEquals(3, seen.size, "the outer loop ended early")
+            assertEquals(9, inner)
         }
     }
 }

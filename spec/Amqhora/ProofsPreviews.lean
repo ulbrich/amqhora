@@ -13,7 +13,7 @@ size, `useAsContainerPreview` replaces the root's, `removePreviews`, `purge`
 and `emptyTrash` drop those of a node, `copy` adds those of the copies, which
 have fresh IDs.
 -/
-import Amqhora.ProofsDepth
+import Amqhora.ProofsVersions
 
 namespace Amqhora
 
@@ -81,12 +81,6 @@ theorem PreviewInv.of_eq {s s' : State} (pi : PreviewInv s) (hp : s'.previews = 
     (hn : ∀ n ∈ s.nodes, ∃ n' ∈ s'.nodes, n'.id = n.id) : PreviewInv s' :=
   pi.map id (fun _ => ⟨rfl, rfl, rfl, rfl⟩) (by rw [hp, List.map_id]) hn
 
-theorem ids_mem_of_map {s s' : State} (h : s'.nodes.map (·.id) = s.nodes.map (·.id)) :
-    ∀ n ∈ s.nodes, ∃ n' ∈ s'.nodes, n'.id = n.id := by
-  intro n hn
-  have : n.id ∈ s'.nodes.map (·.id) := by rw [h]; exact List.mem_map_of_mem hn
-  simpa using this
-
 theorem ids_mem_refl {s s' : State} (h : s'.nodes = s.nodes) :
     ∀ n ∈ s.nodes, ∃ n' ∈ s'.nodes, n'.id = n.id :=
   fun n hn => ⟨n, h ▸ hn, rfl⟩
@@ -117,54 +111,11 @@ theorem previewsOf_node {s : State} {x : Id} : ∀ p ∈ s.previewsOf x, p.node 
 
 /-! ### What the operations do to previews -/
 
-macro "same_previews" h:ident : tactic => `(tactic| (
-  op_cases $h:ident
-  all_goals first | rfl | (subst $h:ident; rfl)))
-
-theorem setProperty_previews {key value s s'} (h : setProperty key value s = .ok s') :
-    s'.previews = s.previews := by simp only [setProperty] at h; same_previews h
-theorem removeProperty_previews {key s s'} (h : removeProperty key s = .ok s') :
-    s'.previews = s.previews := by simp only [removeProperty] at h; same_previews h
-theorem setNodeProperty_previews {id key value s s'} (h : setNodeProperty id key value s = .ok s') :
-    s'.previews = s.previews := by simp only [setNodeProperty] at h; same_previews h
-theorem removeNodeProperty_previews {id key s s'} (h : removeNodeProperty id key s = .ok s') :
-    s'.previews = s.previews := by simp only [removeNodeProperty] at h; same_previews h
-theorem registerExtension_previews {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') :
-    s'.previews = s.previews := by simp only [registerExtension] at h; same_previews h
-theorem removeExtension_previews {name s s'} (h : removeExtension name s = .ok s') :
-    s'.previews = s.previews := by simp only [removeExtension] at h; same_previews h
-theorem softDeleteVersion_previews {file version now s s'} (h : softDeleteVersion file version now s = .ok s') :
-    s'.previews = s.previews := by
-  obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h; rfl
-theorem restoreVersion_previews {file version s s'} (h : restoreVersion file version s = .ok s') :
-    s'.previews = s.previews := by rw [restoreVersion_shape h]; rfl
-theorem gcBlobs_previews {s s'} (h : gcBlobs s = .ok s') : s'.previews = s.previews := by
-  simp only [gcBlobs] at h; same_previews h
-theorem signVersion_previews {file version sid signer key now s s'}
-    (h : signVersion file version sid signer key now s = .ok s') : s'.previews = s.previews := by
-  simp only [signVersion] at h; same_previews h
-theorem signContainer_previews {sid signer key now s s'}
-    (h : signContainer sid signer key now s = .ok s') : s'.previews = s.previews := by
-  simp only [signContainer] at h; same_previews h
-
-theorem addKey_previews {wid secret label dataKey keyId now s s'}
-    (h : addKey wid secret label dataKey keyId now s = .ok s') : s'.previews = s.previews := by
-  simp only [addKey] at h; same_previews h
-theorem unlock_previews {secret s s'} (h : unlock secret s = .ok s') : s'.previews = s.previews := by
-  simp only [unlock] at h; same_previews h
-theorem lock_previews {s s'} (h : lock s = .ok s') : s'.previews = s.previews := by
-  simp only [lock] at h; same_previews h
-theorem removeKey_previews {wid s s'} (h : removeKey wid s = .ok s') : s'.previews = s.previews := by
-  simp only [removeKey] at h; same_previews h
-theorem rekey_previews {wid secret label dataKey keyId now s s'}
-    (h : rekey wid secret label dataKey keyId now s = .ok s') : s'.previews = s.previews := by
-  simp only [rekey, requireKey] at h; same_previews h
-
 theorem setPreview_shape {node image maxPx now s s'} (h : setPreview node image maxPx now s = .ok s') :
     s' = s ∨ (s'.nodes = s.nodes ∧ (∃ m, s.find? node = some m) ∧ ∃ new : Preview,
       s'.previews = s.previews.filter (fun p => !(p.node == node && p.maxPx == maxPx)) ++ [new] ∧
       new.node = node ∧ new.maxPx = maxPx ∧ PreviewFields new) := by
-  simp only [setPreview, requireKey] at h
+  simp only [setPreview] at h
   op_cases h
   all_goals first
     | exact .inl h.symm
@@ -173,7 +124,7 @@ theorem setPreview_shape {node image maxPx now s s'} (h : setPreview node image 
 theorem useAsContainerPreview_shape {node now s s'} (h : useAsContainerPreview node now s = .ok s') :
     s' = s ∨ s' = { s with previews := s.previews.filter (·.node != rootId) ++
         (s.previewsOf node).map fun p => { p with node := rootId, createdAt := now } } := by
-  simp only [useAsContainerPreview, requireKey] at h
+  simp only [useAsContainerPreview] at h
   op_cases h
   all_goals first | exact .inl h.symm | exact .inr h.symm
 
@@ -185,15 +136,14 @@ theorem removePreviews_shape {node s s'} (h : removePreviews node s = .ok s') :
 
 theorem copy_previews {id parent name ids now s s'} (h : copy id parent name ids now s = .ok s') :
     s'.previews = s.previews ++ s.copyPreviews (assignIds (s.copyPlan (s.nodes.length + 1) id) ids) now := by
-  simp only [copy, requireKey] at h
-  generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at h ⊢
+  simp only [copy] at h
   op_cases h
   all_goals (subst h; rfl)
 
 theorem sealNode_previews {id s s'} (h : sealNode id s = .ok s') :
     ∃ f : Preview → Preview, (∀ p, (f p).node = p.node ∧ (f p).maxPx = p.maxPx ∧ (f p).image = p.image ∧
       (f p).mediaType = p.mediaType) ∧ s'.previews = s.previews.map f := by
-  simp only [sealNode, requireKey] at h
+  simp only [sealNode] at h
   op_cases h
   all_goals (subst h; exact ⟨_, fun p => by split <;> simp, rfl⟩)
 
@@ -230,7 +180,7 @@ theorem copy_previewInv {id parent name ids now s s'} (pi : PreviewInv s)
   obtain ⟨n, p, -, -, -, -, hfr, -, -, hs⟩ := copy_checks h
   generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at hfr hs hp
   generalize name.getD n.name = newName at hs
-  obtain ⟨hfresh, hfnd⟩ := checkFresh_ok hfr
+  obtain ⟨hfresh, hfnd⟩ := hfr
   have hpk2 : (plan.map (·.2.1)).Nodup := hfnd.sublist (map_sublist_freshIds plan)
   have hnew : ∀ e ∈ plan, s.find? e.2.1 = none := by
     intro e he
@@ -279,64 +229,64 @@ theorem copy_previewInv {id parent name ids now s s'} (pi : PreviewInv s)
 
 theorem op_previewInv {op : Op} {s s' : State} (inv : TreeInv s) (pi : PreviewInv s) (h : op.apply s = .ok s') :
     PreviewInv s' := by
-  cases op with
-  | createFolder | createFile | createSealed =>
+  cases op
+  case createFolder | createFile | createSealed =>
     obtain ⟨-, -, rfl⟩ := createNode_ok h
     exact pi.of_eq rfl fun n hn => ⟨n, List.mem_append_left _ hn, rfl⟩
-  | rename =>
+  case rename =>
     rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩
     · exact pi
     · exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
-  | move =>
+  case move =>
     rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩
     · exact pi
     · exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
-  | moveAs =>
+  case moveAs =>
     rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩
     · exact pi
     · exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
-  | softDelete =>
+  case softDelete =>
     obtain ⟨_, _, _, rfl⟩ := softDelete_checks h
     exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
-  | restore =>
+  case restore =>
     obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h
     exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
-  | setDeletable =>
+  case setDeletable =>
     rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩
     · exact pi
     · exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
-  | setWritable =>
+  case setWritable =>
     rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩
     · exact pi
     · exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
-  | setHead =>
+  case setHead =>
     rcases setHead_checks h with rfl | ⟨_, _, _, rfl⟩
     · exact pi
     · exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
-  | setKeepCopies =>
+  case setKeepCopies =>
     rcases setKeepCopies_shape h with rfl | rfl
     · exact pi
     · exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
-  | write | writeSealed =>
+  case write | writeSealed =>
     obtain ⟨_, _, _, _, _, _, rfl⟩ := writeAs_shape h
     exact pi.write _ _ _ _ _ _ _
-  | revert =>
+  case revert =>
     obtain ⟨_, _, _, _, _, _, _, rfl⟩ := revert_shape h
     exact pi.write _ _ _ _ _ _ _
-  | createFileWithContent =>
+  case createFileWithContent =>
     obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
     have pi1 : PreviewInv s1 := by
       obtain ⟨-, -, rfl⟩ := createNode_ok h1
       exact pi.of_eq rfl fun n hn => ⟨n, List.mem_append_left _ hn, rfl⟩
     obtain ⟨_, _, _, _, _, _, rfl⟩ := writeAs_shape h2
     exact pi1.write _ _ _ _ _ _ _
-  | purge =>
+  case purge =>
     obtain ⟨-, rfl⟩ := purge_ok h
     exact pi.removeNodes _
-  | emptyTrash =>
+  case emptyTrash =>
     rw [emptyTrash_eq h]
     exact (pi.removeNodes _).of_eq rfl (ids_mem_refl rfl)
-  | setPreview node image maxPx now =>
+  case setPreview node image maxPx now =>
     rcases setPreview_shape h with rfl | ⟨hn, ⟨m, hm⟩, new, hp, hnode, hpx, hf⟩
     · exact pi
     refine pi.filter_append _ [new] hp (fun p hp _ => by rw [hn]; exact pi.nodes p hp) ?_ ?_ (by simp) ?_
@@ -350,7 +300,7 @@ theorem op_previewInv {op : Op} {s s' : State} (inv : TreeInv s) (pi : PreviewIn
       simp only [List.mem_singleton] at hp'; subst hp'
       simp only [Preview.key, Prod.mk.injEq] at heq
       simp [heq.1, heq.2, hnode, hpx] at hq
-  | useAsContainerPreview node now =>
+  case useAsContainerPreview node now =>
     rcases useAsContainerPreview_shape h with rfl | rfl
     · exact pi
     obtain ⟨r, hr, -⟩ := inv.find_root
@@ -366,39 +316,18 @@ theorem op_previewInv {op : Op} {s s' : State} (inv : TreeInv s) (pi : PreviewIn
       obtain ⟨q, -, rfl⟩ := List.mem_map.1 hp'
       simp only [Preview.key, Prod.mk.injEq] at heq
       simp [heq.1] at hq
-  | removePreviews node =>
+  case removePreviews node =>
     rw [removePreviews_shape h]
     exact pi.filter_append (fun p => p.node != node) [] (by simp) (fun p hp _ => pi.nodes p hp) (by simp) (by simp) (by simp) (by simp)
-  | sealNode =>
+  case sealNode =>
     obtain ⟨f, hf, hp⟩ := sealNode_previews h
     obtain ⟨g, hg, hn⟩ := sealNode_nodes h
     exact pi.map f hf hp (ids_mem_of_map (by rw [hn, List.map_map]; exact List.map_congr_left fun n _ => (hg n).1))
-  | copy => exact copy_previewInv pi h
-  | setProperty => exact pi.of_eq (setProperty_previews h) (ids_mem_refl (setProperty_ok h).1)
-  | removeProperty => exact pi.of_eq (removeProperty_previews h) (ids_mem_refl (removeProperty_ok h).1)
-  | setNodeProperty => exact pi.of_eq (setNodeProperty_previews h) (ids_mem_refl (setNodeProperty_ok h).1)
-  | removeNodeProperty => exact pi.of_eq (removeNodeProperty_previews h) (ids_mem_refl (removeNodeProperty_ok h).1)
-  | registerExtension => exact pi.of_eq (registerExtension_previews h) (ids_mem_refl (registerExtension_ok h).1)
-  | removeExtension => exact pi.of_eq (removeExtension_previews h) (ids_mem_refl (removeExtension_ok h).1)
-  | softDeleteVersion => exact pi.of_eq (softDeleteVersion_previews h) (ids_mem_refl (softDeleteVersion_ok h).1)
-  | restoreVersion => exact pi.of_eq (restoreVersion_previews h) (ids_mem_refl (restoreVersion_ok h).1)
-  | gcBlobs => exact pi.of_eq (gcBlobs_previews h) (ids_mem_refl (gcBlobs_ok h).1)
-  | signVersion => exact pi.of_eq (signVersion_previews h) (ids_mem_refl (signVersion_ok h).1)
-  | signContainer => exact pi.of_eq (signContainer_previews h) (ids_mem_refl (signContainer_ok h).1)
-  | verify => exact verify_ok h ▸ pi
-  | addKey => exact pi.of_eq (addKey_previews h) (ids_mem_refl (addKey_ok h).1)
-  | unlock => exact pi.of_eq (unlock_previews h) (ids_mem_refl (unlock_ok h).1)
-  | lock => exact pi.of_eq (lock_previews h) (ids_mem_refl (lock_ok h).1)
-  | removeKey => exact pi.of_eq (removeKey_previews h) (ids_mem_refl (removeKey_ok h).1)
-  | rekey => exact pi.of_eq (rekey_previews h) (ids_mem_refl (rekey_ok h).1)
+  case copy => exact copy_previewInv pi h
+  all_goals exact pi.of_eq ((Op.frame h).previews (by untouched)) (ids_mem_refl ((Op.frame h).nodes (by untouched)))
 
 theorem empty_previewInv (now : Time) (chunkSize : Nat) : PreviewInv (State.empty now chunkSize) :=
   ⟨by simp [State.empty], by simp [State.empty], by simp [State.empty]⟩
-
-theorem reachable_previewInv {s : State} (h : Reachable s) : PreviewInv s := by
-  induction h with
-  | empty now chunkSize _ => exact empty_previewInv now chunkSize
-  | step _ hr hop ih => exact op_previewInv (reachable_treeInv hr) ih hop
 
 theorem PreviewInv.previewsValid {s : State} (pi : PreviewInv s) : s.previewsValid = true := by
   simp only [State.previewsValid, List.all_eq_true, Bool.and_eq_true, beq_iff_eq]
@@ -413,10 +342,5 @@ theorem PreviewInv.previewsValid {s : State} (pi : PreviewInv s) : s.previewsVal
   obtain ⟨hq1, hq2⟩ := List.mem_filter.1 hq
   simp only [Bool.and_eq_true, beq_iff_eq] at hq2
   exact eq_of_key_eq Preview.key pi.keys hq1 hp (by simp [Preview.key, hq2.1, hq2.2])
-
-/-- In every container previews belong to existing nodes, one per node and
-size, with valid sizes and media types: `previewsValid`. -/
-theorem reachable_previewsValid {s : State} (h : Reachable s) : s.previewsValid = true :=
-  (reachable_previewInv h).previewsValid
 
 end Amqhora

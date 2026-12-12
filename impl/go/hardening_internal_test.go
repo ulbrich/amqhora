@@ -30,7 +30,7 @@ func TestSealedNameMustBeAValidName(t *testing.T) {
 	f := get[ID](t)(c.CreateFile(ctx, d, "f", SealedName()))
 	get[ID](t)(c.Write(ctx, f, []byte("evil"), "text/plain"))
 	for _, name := range []string{"../../x", "a/b", "..", ".", "", "a\x00b", "a\nb", strings.Repeat("a", 256)} {
-		bad := get[[]byte](t)(c.seal(sealContext("nodes.name", f[:]), []byte(name)))
+		bad := get[[]byte](t)(c.seal(c.random, sealContext("nodes.name", f[:]), []byte(name)))
 		_, err := c.conn.ExecContext(ctx, "UPDATE nodes SET name = ? WHERE id = ?", bad, f[:])
 		ok(t, err)
 		if _, err := c.Node(ctx, f); !errors.Is(err, ErrCorrupt) {

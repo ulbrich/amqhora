@@ -15,10 +15,14 @@ func (c *Container) Root(ctx context.Context) (Node, error) { return c.Node(ctx,
 
 // Node returns the node with this ID, also if it is in the trash. It returns
 // ErrNotFound for an unknown ID.
-func (c *Container) Node(ctx context.Context, id ID) (Node, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.existing(ctx, id)
+func (c *Container) Node(ctx context.Context, id ID) (n Node, err error) {
+	// in a transaction: the check for a stale key and the opening of a
+	// sealed name see the same wrappings
+	err = c.view(ctx, func() error {
+		n, err = c.existing(ctx, id)
+		return err
+	})
+	return n, err
 }
 
 // Role returns a node's role: what it means to the app, such as
@@ -206,125 +210,194 @@ func (c *Container) create(ctx context.Context, kind Kind, parent ID, name strin
 	for _, opt := range opts {
 		opt(&o)
 	}
-	return c.insertNew(ctx, c.createBody(ctx, kind, parent, name, o.sealed))
+	return c.insertNew(ctx, func(id ID, now int64) error {
+		p, err := c.checkCreate(ctx, id, kind, parent, name, o.sealed, now)
+		if err != nil {
+			return err
+		}
+		return c.applyCreate(ctx, p)
+	})
 }
 
-// createBody is what create does with the new node's ID; the caller holds c.mu
-// and runs the transaction.
-func (c *Container) createBody(ctx context.Context, kind Kind, parent ID, name string, sealed bool) func(ID, int64) error {
-	return func(id ID, now int64) error {
-		if err := checkName(name); err != nil {
-			return err
-		}
-		p, err := c.existing(ctx, parent)
-		if err != nil {
-			return err
-		}
-		if p.IsFile() {
-			return fail(CodeNotAFolder, "node %s is a file", parent)
-		}
-		if t, err := c.inTrash(ctx, parent); err != nil || t {
-			return or(err, fail(CodeInTrash, "the parent is in the trash"))
-		}
-		if err := c.keyForName(ctx, sealed, parent, sealed, id); err != nil {
-			return err
-		}
-		if t, err := c.nameTaken(ctx, parent, &name, c.nameMac(name), id); err != nil || t {
-			return or(err, fail(CodeNameTaken, "the name exists in %s", parent))
-		}
-		if d, err := c.depth(ctx, parent); err != nil || d+1 > maxDepth {
-			return or(err, fail(CodeNestedTooDeep, "more than %d levels deep", maxDepth))
-		}
-		value, nameMac, err := c.storedName(id, name, sealed)
-		if err != nil {
-			return err
-		}
-		_, err = c.conn.ExecContext(ctx,
-			"INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-			id[:], parent[:], string(kind), value, nameMac, now, now, now)
+// createPlan is a checked CreateFolder or CreateFile.
+type createPlan struct {
+	id, parent ID
+	kind       Kind
+	name       string
+	sealed     bool
+	now        int64
+}
+
+// checkCreate runs the checks of CreateFolder and CreateFile with the new
+// node's ID. Order: SPECIFICATION 3.3, create_folder and create_file.
+func (c *Container) checkCreate(ctx context.Context, id ID, kind Kind, parent ID, name string, sealed bool,
+	now int64) (createPlan, error) {
+	p := createPlan{id: id, parent: parent, kind: kind, name: name, sealed: sealed, now: now}
+	if err := c.checkNewID(ctx, id); err != nil { // ID_TAKEN, HARD_DELETED
+		return p, err
+	}
+	if err := checkName(name); err != nil { // INVALID_NAME
+		return p, err
+	}
+	folder, err := c.existing(ctx, parent) // NOT_FOUND
+	if err != nil {
+		return p, err
+	}
+	if err := ensure(!folder.IsFile(), CodeNotAFolder, "node %s is a file", parent); err != nil {
+		return p, err
+	}
+	if err := refuse(CodeInTrash, "the parent is in the trash")(c.inTrash(ctx, parent)); err != nil {
+		return p, err
+	}
+	if err := c.keyForName(ctx, sealed, parent, sealed, id); err != nil { // NOT_ENCRYPTED, LOCKED
+		return p, err
+	}
+	if err := refuse(CodeNameTaken, "the name exists in %s", parent)(c.nameTaken(ctx, parent, &name, c.nameMac(name), id)); err != nil {
+		return p, err
+	}
+	if err := c.checkDepth(ctx, parent, nil); err != nil { // NESTED_TOO_DEEP
+		return p, err
+	}
+	return p, nil
+}
+
+// applyCreate makes the node of a checked create.
+func (c *Container) applyCreate(ctx context.Context, p createPlan) error {
+	value, nameMac, err := c.storedName(p.id, p.name, p.sealed)
+	if err != nil {
 		return err
 	}
+	_, err = c.conn.ExecContext(ctx,
+		"INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		p.id[:], p.parent[:], string(p.kind), value, nameMac, p.now, p.now, p.now)
+	return err
+}
+
+// nodeChange is a checked change of one node's columns: assignments with
+// their arguments; none if the operation changes nothing.
+type nodeChange struct {
+	id          ID
+	assignments string
+	args        []any
+}
+
+// applyNodeChange makes a checked change of one node, which counts it.
+func (c *Container) applyNodeChange(ctx context.Context, p nodeChange) error {
+	if p.assignments == "" {
+		return nil
+	}
+	return c.modify(ctx, p.id, p.assignments, p.args...)
+}
+
+// renamePlan is a checked Rename, MoveAs or RestoreAs: the node, where it
+// goes and its new name, sealed again if it is sealed.
+type renamePlan struct {
+	node    Node
+	into    ID
+	name    string
+	columns string // the columns set besides the name and changed_at, e.g. "parent_id = ?, "
+	args    []any  // their values
+	now     int64
+}
+
+// applyRename stores a new name, sealed with a new nonce if the node's is
+// sealed, with the other columns of the plan.
+func (c *Container) applyRename(ctx context.Context, p renamePlan) error {
+	value, nameMac, err := c.storedName(p.node.ID, p.name, p.node.NameSealed)
+	if err != nil {
+		return err
+	}
+	args := append(append([]any{}, p.args...), value, nameMac, p.now)
+	return c.modify(ctx, p.node.ID, p.columns+"name = ?, name_mac = ?, changed_at = ?", args...)
 }
 
 // Rename renames a node. A soft-deleted node may take a name that is in use.
 func (c *Container) Rename(ctx context.Context, id ID, name string) error {
 	return c.change(ctx, func(now int64) error {
-		n, err := c.existing(ctx, id)
-		if err != nil {
+		p, same, err := c.checkRename(ctx, id, name, now)
+		if err != nil || same {
 			return err
 		}
-		if n.IsRoot() {
-			return fail(CodeIsRoot, "the root has no name")
-		}
-		if err := checkName(name); err != nil {
-			return err
-		}
-		// a sealed name is sealed again
-		if n.NameSealed || !n.IsDeleted() {
-			if err := c.keyForName(ctx, n.NameSealed, *n.Parent, n.NameSealed, id); err != nil {
-				return err
-			}
-		}
-		if !n.IsDeleted() {
-			if t, err := c.nameTaken(ctx, *n.Parent, &name, c.nameMac(name), id); err != nil || t {
-				return or(err, fail(CodeNameTaken, "the name exists in %s", *n.Parent))
-			}
-		}
-		if n.Name == name {
-			return nil
-		}
-		value, nameMac, err := c.storedName(id, name, n.NameSealed)
-		if err != nil {
-			return err
-		}
-		return c.modify(ctx, id, "name = ?, name_mac = ?, changed_at = ?", value, nameMac, now)
+		return c.applyRename(ctx, p)
 	})
+}
+
+// checkRename runs the checks of Rename; same is true if the name stays.
+// Order: SPECIFICATION 3.3, rename.
+func (c *Container) checkRename(ctx context.Context, id ID, name string, now int64) (p renamePlan, same bool, err error) {
+	n, err := c.existing(ctx, id) // NOT_FOUND
+	if err != nil {
+		return p, false, err
+	}
+	if err := ensure(!n.IsRoot(), CodeIsRoot, "the root has no name"); err != nil {
+		return p, false, err
+	}
+	if err := checkName(name); err != nil { // INVALID_NAME
+		return p, false, err
+	}
+	// a sealed name is sealed again
+	if n.NameSealed || !n.IsDeleted() {
+		if err := c.keyForName(ctx, n.NameSealed, *n.Parent, n.NameSealed, id); err != nil { // NOT_ENCRYPTED, LOCKED
+			return p, false, err
+		}
+	}
+	if !n.IsDeleted() {
+		if err := refuse(CodeNameTaken, "the name exists in %s", *n.Parent)(c.nameTaken(ctx, *n.Parent, &name, c.nameMac(name), id)); err != nil {
+			return p, false, err
+		}
+	}
+	return renamePlan{node: n, into: *n.Parent, name: name, now: now}, n.Name == name, nil
 }
 
 // Move moves a node into the folder into, which must not be in the trash.
 func (c *Container) Move(ctx context.Context, id, into ID) error {
 	return c.change(ctx, func(now int64) error {
-		n, err := c.existing(ctx, id)
+		p, err := c.checkMove(ctx, id, into, now)
 		if err != nil {
 			return err
 		}
-		if n.IsRoot() {
-			return fail(CodeIsRoot, "the root cannot be moved")
-		}
-		p, err := c.existing(ctx, into)
-		if err != nil {
-			return err
-		}
-		if p.IsFile() {
-			return fail(CodeNotAFolder, "node %s is a file", into)
-		}
-		if t, err := c.isAncestorOrSelf(ctx, id, into); err != nil || t {
-			return or(err, fail(CodeCycle, "a folder cannot move into itself"))
-		}
-		if t, err := c.inTrash(ctx, into); err != nil || t {
-			return or(err, fail(CodeInTrash, "the target folder is in the trash"))
-		}
-		if !n.IsDeleted() {
-			if err := c.keyForName(ctx, false, into, n.NameSealed, id); err != nil {
-				return err
-			}
-			plain, mac := c.ownName(n)
-			if t, err := c.nameTaken(ctx, into, plain, mac, id); err != nil || t {
-				return or(err, fail(CodeNameTaken, "the name of %s exists in %s", id, into))
-			}
-		}
-		d, err := c.depth(ctx, into)
-		if err != nil {
-			return err
-		}
-		if h, err := c.height(ctx, id); err != nil || d+1+h > maxDepth {
-			return or(err, fail(CodeNestedTooDeep, "the moved nodes would be more than %d levels deep", maxDepth))
-		}
-		if *n.Parent == into {
-			return nil
-		}
-		return c.modify(ctx, id, "parent_id = ?, changed_at = ?", into[:], now)
+		return c.applyNodeChange(ctx, p)
 	})
+}
+
+// checkMove runs the checks of Move. Order: SPECIFICATION 3.3, move.
+func (c *Container) checkMove(ctx context.Context, id, into ID, now int64) (nodeChange, error) {
+	n, err := c.existing(ctx, id) // NOT_FOUND
+	if err != nil {
+		return nodeChange{}, err
+	}
+	if err := ensure(!n.IsRoot(), CodeIsRoot, "the root cannot be moved"); err != nil {
+		return nodeChange{}, err
+	}
+	folder, err := c.existing(ctx, into) // NOT_FOUND
+	if err != nil {
+		return nodeChange{}, err
+	}
+	if err := ensure(!folder.IsFile(), CodeNotAFolder, "node %s is a file", into); err != nil {
+		return nodeChange{}, err
+	}
+	if err := refuse(CodeCycle, "a folder cannot move into itself")(c.isAncestorOrSelf(ctx, id, into)); err != nil {
+		return nodeChange{}, err
+	}
+	if err := refuse(CodeInTrash, "the target folder is in the trash")(c.inTrash(ctx, into)); err != nil {
+		return nodeChange{}, err
+	}
+	if !n.IsDeleted() {
+		if err := c.keyForName(ctx, false, into, n.NameSealed, id); err != nil { // NOT_ENCRYPTED, LOCKED
+			return nodeChange{}, err
+		}
+		plain, mac := c.ownName(n)
+		if err := refuse(CodeNameTaken, "the name of %s exists in %s", id, into)(c.nameTaken(ctx, into, plain, mac, id)); err != nil {
+			return nodeChange{}, err
+		}
+	}
+	if err := c.checkDepth(ctx, into, &id); err != nil { // NESTED_TOO_DEEP
+		return nodeChange{}, err
+	}
+	if *n.Parent == into {
+		return nodeChange{}, nil
+	}
+	return nodeChange{id: id, assignments: "parent_id = ?, changed_at = ?", args: []any{into[:], now}}, nil
 }
 
 // MoveAs moves a node into the folder into under a new name, in one change:
@@ -336,68 +409,74 @@ func (c *Container) Move(ctx context.Context, id, into ID) error {
 // same folder under the same name changes nothing.
 func (c *Container) MoveAs(ctx context.Context, id, into ID, name string) error {
 	return c.change(ctx, func(now int64) error {
-		n, err := c.existing(ctx, id)
+		p, err := c.checkMoveAs(ctx, id, into, name, now)
 		if err != nil {
 			return err
 		}
-		if n.IsRoot() {
-			return fail(CodeIsRoot, "the root cannot be moved")
-		}
-		p, err := c.existing(ctx, into)
-		if err != nil {
-			return err
-		}
-		if p.IsFile() {
-			return fail(CodeNotAFolder, "node %s is a file", into)
-		}
-		if err := checkName(name); err != nil {
-			return err
-		}
-		if t, err := c.isAncestorOrSelf(ctx, id, into); err != nil || t {
-			return or(err, fail(CodeCycle, "a folder cannot move into itself"))
-		}
-		stays := *n.Parent == into
-		if !stays {
-			if t, err := c.inTrash(ctx, into); err != nil || t {
-				return or(err, fail(CodeInTrash, "the target folder is in the trash"))
-			}
-		}
-		// a sealed name is sealed again
-		if n.NameSealed || !n.IsDeleted() {
-			if err := c.keyForName(ctx, n.NameSealed, into, n.NameSealed, id); err != nil {
-				return err
-			}
-		}
-		if !n.IsDeleted() {
-			if t, err := c.nameTaken(ctx, into, &name, c.nameMac(name), id); err != nil || t {
-				return or(err, fail(CodeNameTaken, "the name exists in %s", into))
-			}
-		}
-		d, err := c.depth(ctx, into)
-		if err != nil {
-			return err
-		}
-		if h, err := c.height(ctx, id); err != nil || d+1+h > maxDepth {
-			return or(err, fail(CodeNestedTooDeep, "the moved nodes would be more than %d levels deep", maxDepth))
-		}
-		if stays && n.Name == name {
-			return nil
-		}
-		// the same name keeps its stored form: a sealed one is not sealed anew
-		if n.Name == name {
-			return c.modify(ctx, id, "parent_id = ?, changed_at = ?", into[:], now)
-		}
-		value, nameMac, err := c.storedName(id, name, n.NameSealed)
-		if err != nil {
-			return err
-		}
-		// the trigger nodes_parent_update runs whenever parent_id is set, also
-		// to the same folder, and refuses one in the trash
-		if stays {
-			return c.modify(ctx, id, "name = ?, name_mac = ?, changed_at = ?", value, nameMac, now)
-		}
-		return c.modify(ctx, id, "parent_id = ?, name = ?, name_mac = ?, changed_at = ?", into[:], value, nameMac, now)
+		return c.applyMoveAs(ctx, p)
 	})
+}
+
+// checkMoveAs runs the checks of MoveAs. Order: SPECIFICATION 3.3, move_as.
+func (c *Container) checkMoveAs(ctx context.Context, id, into ID, name string, now int64) (renamePlan, error) {
+	n, err := c.existing(ctx, id) // NOT_FOUND
+	if err != nil {
+		return renamePlan{}, err
+	}
+	if err := ensure(!n.IsRoot(), CodeIsRoot, "the root cannot be moved"); err != nil {
+		return renamePlan{}, err
+	}
+	folder, err := c.existing(ctx, into) // NOT_FOUND
+	if err != nil {
+		return renamePlan{}, err
+	}
+	if err := ensure(!folder.IsFile(), CodeNotAFolder, "node %s is a file", into); err != nil {
+		return renamePlan{}, err
+	}
+	if err := checkName(name); err != nil { // INVALID_NAME
+		return renamePlan{}, err
+	}
+	if err := refuse(CodeCycle, "a folder cannot move into itself")(c.isAncestorOrSelf(ctx, id, into)); err != nil {
+		return renamePlan{}, err
+	}
+	stays := *n.Parent == into
+	if !stays {
+		if err := refuse(CodeInTrash, "the target folder is in the trash")(c.inTrash(ctx, into)); err != nil {
+			return renamePlan{}, err
+		}
+	}
+	// a sealed name is sealed again
+	if n.NameSealed || !n.IsDeleted() {
+		if err := c.keyForName(ctx, n.NameSealed, into, n.NameSealed, id); err != nil { // NOT_ENCRYPTED, LOCKED
+			return renamePlan{}, err
+		}
+	}
+	if !n.IsDeleted() {
+		if err := refuse(CodeNameTaken, "the name exists in %s", into)(c.nameTaken(ctx, into, &name, c.nameMac(name), id)); err != nil {
+			return renamePlan{}, err
+		}
+	}
+	if err := c.checkDepth(ctx, into, &id); err != nil { // NESTED_TOO_DEEP
+		return renamePlan{}, err
+	}
+	return renamePlan{node: n, into: into, name: name, now: now}, nil
+}
+
+// applyMoveAs makes a checked MoveAs.
+func (c *Container) applyMoveAs(ctx context.Context, p renamePlan) error {
+	stays := *p.node.Parent == p.into
+	switch {
+	case p.node.Name == p.name && stays:
+		return nil
+	case p.node.Name == p.name:
+		// the same name keeps its stored form: a sealed one is not sealed anew
+		return c.modify(ctx, p.node.ID, "parent_id = ?, changed_at = ?", p.into[:], p.now)
+	case !stays:
+		// the trigger nodes_parent_update runs whenever parent_id is set, also
+		// to the same folder, and refuses one in the trash: only when it moves
+		p.columns, p.args = "parent_id = ?, ", []any{p.into[:]}
+	}
+	return c.applyRename(ctx, p)
 }
 
 // Delete moves a node to the trash; everything inside it goes with it. It
@@ -405,21 +484,31 @@ func (c *Container) MoveAs(ctx context.Context, id, into ID, name string) error 
 func (g Trash) Delete(ctx context.Context, id ID) error {
 	c := g.c
 	return c.change(ctx, func(now int64) error {
-		n, err := c.existing(ctx, id)
+		p, err := c.checkDelete(ctx, id, now)
 		if err != nil {
 			return err
 		}
-		if n.IsRoot() {
-			return fail(CodeIsRoot, "the root cannot be deleted")
-		}
-		if n.IsDeleted() {
-			return fail(CodeInTrash, "already in the trash")
-		}
-		if t, err := c.subtreeHasNonDeletable(ctx, id); err != nil || t {
-			return or(err, fail(CodeNotDeletable, "the node or something inside it is not deletable"))
-		}
-		return c.modify(ctx, id, "deleted_at = ?, changed_at = ?", now, now)
+		return c.applyNodeChange(ctx, p)
 	})
+}
+
+// checkDelete runs the checks of Trash.Delete. Order: SPECIFICATION 3.3,
+// soft_delete.
+func (c *Container) checkDelete(ctx context.Context, id ID, now int64) (nodeChange, error) {
+	n, err := c.existing(ctx, id) // NOT_FOUND
+	if err != nil {
+		return nodeChange{}, err
+	}
+	if err := ensure(!n.IsRoot(), CodeIsRoot, "the root cannot be deleted"); err != nil {
+		return nodeChange{}, err
+	}
+	if err := ensure(!n.IsDeleted(), CodeInTrash, "already in the trash"); err != nil {
+		return nodeChange{}, err
+	}
+	if err := refuse(CodeNotDeletable, "the node or something inside it is not deletable")(c.subtreeHasNonDeletable(ctx, id)); err != nil {
+		return nodeChange{}, err
+	}
+	return nodeChange{id: id, assignments: "deleted_at = ?, changed_at = ?", args: []any{now, now}}, nil
 }
 
 // Restore undoes a soft delete under the node's old name. It returns
@@ -437,42 +526,64 @@ func (g Trash) RestoreAs(ctx context.Context, id ID, name string) error {
 
 func (c *Container) restore(ctx context.Context, id ID, newName *string) error {
 	return c.change(ctx, func(now int64) error {
-		n, err := c.existing(ctx, id)
+		p, err := c.checkRestore(ctx, id, newName, now)
 		if err != nil {
 			return err
 		}
-		if n.IsRoot() {
-			return fail(CodeIsRoot, "the root is never in the trash")
-		}
-		if !n.IsDeleted() {
-			return fail(CodeNotInTrash, "not soft-deleted")
-		}
-		// the stored name is valid; a sealed one reads as empty while locked
-		if newName != nil {
-			if err := checkName(*newName); err != nil {
-				return err
-			}
-		}
-		// a new name of a sealed node is sealed
-		if err := c.keyForName(ctx, newName != nil && n.NameSealed, *n.Parent, n.NameSealed, id); err != nil {
-			return err
-		}
-		plain, mac := c.ownName(n)
-		if newName != nil {
-			plain, mac = newName, c.nameMac(*newName)
-		}
-		if t, err := c.nameTaken(ctx, *n.Parent, plain, mac, id); err != nil || t {
-			return or(err, fail(CodeNameTaken, "the name exists in %s", *n.Parent))
-		}
-		if newName == nil {
-			return c.modify(ctx, id, "deleted_at = NULL, changed_at = ?", now)
-		}
-		value, nameMac, err := c.storedName(id, *newName, n.NameSealed)
-		if err != nil {
-			return err
-		}
-		return c.modify(ctx, id, "name = ?, name_mac = ?, deleted_at = NULL, changed_at = ?", value, nameMac, now)
+		return c.applyRestore(ctx, p)
 	})
+}
+
+// applyRestore takes a checked node out of the trash, under its new name if
+// the plan has one (RestoreAs).
+func (c *Container) applyRestore(ctx context.Context, p restorePlan) error {
+	if !p.renamed {
+		return c.modify(ctx, p.node.ID, "deleted_at = NULL, changed_at = ?", p.now)
+	}
+	return c.applyRename(ctx, p.renamePlan)
+}
+
+// restorePlan is a checked Restore, or RestoreAs (renamed).
+type restorePlan struct {
+	renamePlan
+	renamed bool
+}
+
+// checkRestore runs the checks of Restore and RestoreAs (newName set).
+// Order: SPECIFICATION 3.3, restore.
+func (c *Container) checkRestore(ctx context.Context, id ID, newName *string, now int64) (restorePlan, error) {
+	n, err := c.existing(ctx, id) // NOT_FOUND
+	if err != nil {
+		return restorePlan{}, err
+	}
+	if err := ensure(!n.IsRoot(), CodeIsRoot, "the root is never in the trash"); err != nil {
+		return restorePlan{}, err
+	}
+	if err := ensure(n.IsDeleted(), CodeNotInTrash, "not soft-deleted"); err != nil {
+		return restorePlan{}, err
+	}
+	// the stored name is valid; a sealed one reads as empty while locked
+	if newName != nil {
+		if err := checkName(*newName); err != nil { // INVALID_NAME
+			return restorePlan{}, err
+		}
+	}
+	// a new name of a sealed node is sealed
+	if err := c.keyForName(ctx, newName != nil && n.NameSealed, *n.Parent, n.NameSealed, id); err != nil { // NOT_ENCRYPTED, LOCKED
+		return restorePlan{}, err
+	}
+	plain, mac := c.ownName(n)
+	if newName != nil {
+		plain, mac = newName, c.nameMac(*newName)
+	}
+	if err := refuse(CodeNameTaken, "the name exists in %s", *n.Parent)(c.nameTaken(ctx, *n.Parent, plain, mac, id)); err != nil {
+		return restorePlan{}, err
+	}
+	p := restorePlan{renamePlan{node: n, into: *n.Parent, columns: "deleted_at = NULL, ", now: now}, newName != nil}
+	if newName != nil {
+		p.name = *newName
+	}
+	return p, nil
 }
 
 // Purge deletes a node, everything inside it and all their versions for good.
@@ -480,36 +591,37 @@ func (c *Container) restore(ctx context.Context, id ID, newName *string) error {
 func (g Trash) Purge(ctx context.Context, id ID) error {
 	c := g.c
 	return c.change(ctx, func(int64) error {
-		n, err := c.existing(ctx, id)
-		if err != nil {
+		if err := c.checkPurge(ctx, id); err != nil {
 			return err
 		}
-		if n.IsRoot() {
-			return fail(CodeIsRoot, "the root cannot be deleted")
-		}
-		if t, err := c.subtreeHasNonDeletable(ctx, id); err != nil || t {
-			return or(err, fail(CodeNotDeletable, "the node or something inside it is not deletable"))
-		}
-		_, err = c.conn.ExecContext(ctx, "DELETE FROM nodes WHERE id = ?", id[:])
+		_, err := c.conn.ExecContext(ctx, "DELETE FROM nodes WHERE id = ?", id[:])
 		return err
 	})
+}
+
+// checkPurge runs the checks of Trash.Purge. Order: SPECIFICATION 3.3,
+// purge.
+func (c *Container) checkPurge(ctx context.Context, id ID) error {
+	n, err := c.existing(ctx, id) // NOT_FOUND
+	if err != nil {
+		return err
+	}
+	if err := ensure(!n.IsRoot(), CodeIsRoot, "the root cannot be deleted"); err != nil {
+		return err
+	}
+	return refuse(CodeNotDeletable, "the node or something inside it is not deletable")(c.subtreeHasNonDeletable(ctx, id))
 }
 
 // SetDeletable protects a node against deletion, also through a folder above
 // it, or lifts the protection.
 func (c *Container) SetDeletable(ctx context.Context, id ID, deletable bool) error {
 	return c.change(ctx, func(now int64) error {
-		n, err := c.existing(ctx, id)
+		p, err := c.checkSetFlag(ctx, id, false, func(n Node) bool { return n.IsDeletable == deletable },
+			"is_deletable = ?, changed_at = ?", deletable, now)
 		if err != nil {
 			return err
 		}
-		if n.IsRoot() {
-			return fail(CodeIsRoot, "the root has no flags")
-		}
-		if n.IsDeletable == deletable {
-			return nil
-		}
-		return c.modify(ctx, id, "is_deletable = ?, changed_at = ?", deletable, now)
+		return c.applyNodeChange(ctx, p)
 	})
 }
 
@@ -517,25 +629,57 @@ func (c *Container) SetDeletable(ctx context.Context, id ID, deletable bool) err
 // and moving stay possible. Folders have no content: ErrNotAFile.
 func (c *Container) SetWritable(ctx context.Context, id ID, writable bool) error {
 	return c.change(ctx, func(now int64) error {
-		n, err := c.existing(ctx, id)
+		p, err := c.checkSetFlag(ctx, id, true, func(n Node) bool { return n.IsWritable == writable },
+			"is_writable = ?, changed_at = ?", writable, now)
 		if err != nil {
 			return err
 		}
-		if n.IsRoot() {
-			return fail(CodeIsRoot, "the root has no flags")
-		}
-		if !n.IsFile() {
-			return fail(CodeNotAFile, "node %s is not a file", n.ID)
-		}
-		if n.IsWritable == writable {
-			return nil
-		}
-		return c.modify(ctx, id, "is_writable = ?, changed_at = ?", writable, now)
+		return c.applyNodeChange(ctx, p)
 	})
 }
 
+// checkSetFlag runs the checks of SetDeletable and SetWritable (fileOnly);
+// the change sets assignments to args, unless unchanged says the flag has
+// its value. Order: SPECIFICATION 3.3, set_deletable and set_writable.
+func (c *Container) checkSetFlag(ctx context.Context, id ID, fileOnly bool, unchanged func(Node) bool,
+	assignments string, args ...any) (nodeChange, error) {
+	n, err := c.existing(ctx, id) // NOT_FOUND
+	if err != nil {
+		return nodeChange{}, err
+	}
+	if err := ensure(!n.IsRoot(), CodeIsRoot, "the root has no flags"); err != nil {
+		return nodeChange{}, err
+	}
+	if fileOnly {
+		if err := ensure(n.IsFile(), CodeNotAFile, "node %s is not a file", n.ID); err != nil {
+			return nodeChange{}, err
+		}
+	}
+	if unchanged(n) {
+		return nodeChange{}, nil
+	}
+	return nodeChange{id: id, assignments: assignments, args: args}, nil
+}
+
+// checkDepth is the check NESTED_TOO_DEEP: the node moved (nil for a new
+// one) with everything below it would be at most maxDepth levels below the
+// root inside into.
+func (c *Container) checkDepth(ctx context.Context, into ID, moved *ID) error {
+	d, err := c.depth(ctx, into)
+	if err != nil {
+		return err
+	}
+	h := 0
+	if moved != nil {
+		if h, err = c.height(ctx, *moved); err != nil {
+			return err
+		}
+	}
+	return ensure(d+1+h <= maxDepth, CodeNestedTooDeep, "more than %d levels deep", maxDepth)
+}
+
 // ---------------------------------------------------------------------------
-// Helpers; the caller holds c.mu.
+// Helpers; the caller holds the lock.
 
 // modify changes columns of one node and counts the change.
 func (c *Container) modify(ctx context.Context, id ID, assignments string, args ...any) error {
@@ -597,7 +741,7 @@ func (c *Container) storedName(id ID, name string, sealed bool) (value, nameMac 
 	if !sealed {
 		return name, nil, nil
 	}
-	value, err = c.seal(sealContext("nodes.name", id[:]), []byte(name))
+	value, err = c.seal(c.random, sealContext("nodes.name", id[:]), []byte(name))
 	return value, c.nameMac(name), err
 }
 

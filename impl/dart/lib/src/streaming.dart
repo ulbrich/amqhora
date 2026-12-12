@@ -1,22 +1,10 @@
 part of 'container.dart';
 
-var _stagingTables = 0;
-
 /// Reading and writing content chunk by chunk, so a large file never has to
 /// fit in memory and the app's event loop runs between chunks.
-extension AmqhoraStreaming on AmqhoraContainer {
-  /// The content of a file's current version, or of [version], from byte
-  /// [start] up to [end] (default: the end), one chunk at a time. A file
-  /// without content gives an empty stream. Reading everything checks the
-  /// content's hash at the end (`CORRUPT`); sealed chunks are checked one by
-  /// one. Like [read], it throws `LOCKED` for sealed content while locked.
-  ///
-  /// The chunks are read one by one between events, not in one transaction.
-  /// If the content goes while the stream runs ([AmqhoraEncryption.seal],
-  /// [AmqhoraEncryption.rekeyWithPassword], [AmqhoraMaintenance.collectGarbage]
-  /// after a change), the stream ends with a [StateError]; read again to get
-  /// what is there now.
-  Stream<Uint8List> openRead(NodeId file, {VersionId? version, int start = 0, int? end}) async* {
+extension _Streaming on AmqhoraContainer {
+  /// [AmqhoraContainer.openRead].
+  Stream<Uint8List> _openRead(NodeId file, {VersionId? version, int start = 0, int? end}) async* {
     final found = _transaction(write: false, () {
       final n = _file(file);
       final id = version ?? n.head;
@@ -52,14 +40,19 @@ extension AmqhoraStreaming on AmqhoraContainer {
       final chunkEnd = offset + chunkSize;
       if (chunkEnd > start && offset < stop) {
         if (seq != i) _fail(AmqhoraErrorCode.corrupt, 'Chunk $i of ${_hex(hash)} is missing');
-        final stored = _chunkData(hash, seq);
-        if (stored == null) {
-          if (!_flag('SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)', [hash])) {
-            throw StateError('The content changed while it was read');
+        // each chunk in its own read transaction, which checks that the data
+        // key is still current: after a rekey, LOCKED or a changed content
+        final data = _transaction(write: false, () {
+          if (sealed && _key == null) _fail(AmqhoraErrorCode.locked, 'The container was locked while reading');
+          final stored = _chunkData(hash, seq);
+          if (stored == null) {
+            if (!_flag('SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)', [hash])) {
+              throw const ContentChangedException();
+            }
+            _fail(AmqhoraErrorCode.corrupt, 'Chunk $seq of ${_hex(hash)} is missing');
           }
-          _fail(AmqhoraErrorCode.corrupt, 'Chunk $seq of ${_hex(hash)} is missing');
-        }
-        final data = sealed ? _open(sealContext('blob_chunks.data', [hash, be64(seq)]), stored) : stored;
+          return sealed ? _open(sealContext('blob_chunks.data', [hash, be64(seq)]), stored) : stored;
+        });
         if (data.length != chunkSize) _fail(AmqhoraErrorCode.corrupt, 'Chunk $seq of ${_hex(hash)} is damaged');
         hashing?.add(data);
         final from = start > offset ? start - offset : 0;
@@ -76,22 +69,8 @@ extension AmqhoraStreaming on AmqhoraContainer {
     }
   }
 
-  /// [write] with content from a stream: chunk by chunk, so it never has to
-  /// fit in memory. Until the version is made the content waits in a
-  /// temporary table of this connection; sealed content is staged sealed with
-  /// a throw-away key of this stream, since temporary tables can reach the
-  /// disk.
-  ///
-  /// The arguments (`INVALID_MEDIA_TYPE`, `INVALID_TEXT`), the file
-  /// (`NOT_FOUND`, `NOT_A_FILE`, `IN_TRASH`, `NOT_WRITABLE`) and, for
-  /// [sealed], the key (`NOT_ENCRYPTED`, `LOCKED`) are checked before the
-  /// first byte is read. Every check of [write] runs when the version is made
-  /// at the end, in the order of [write]; those that need the new ID or the
-  /// file's versions (`ID_TAKEN`, `HARD_DELETED`, `VERSION_TOO_LONG`) run only
-  /// then, and so does every check of what changed meanwhile. Sealed content
-  /// fails with `LOCKED` if the container was locked at the end or holds
-  /// another data key than at the start.
-  Future<VersionId> writeStream(
+  /// [AmqhoraContainer.writeStream].
+  Future<VersionId> _writeStream(
     NodeId file,
     Stream<List<int>> content, {
     required String mediaType,
@@ -99,43 +78,40 @@ extension AmqhoraStreaming on AmqhoraContainer {
     String? createdBy,
     bool sealed = false,
   }) async {
-    // copies: lock() wipes the container's key in place
-    final key = _transaction(write: false, () {
-      _checkWriteArguments(mediaType, comment, createdBy);
-      _checkWritable(_file(file));
-      if (sealed) _requireKey();
+    final vid = _ids.next();
+    final now = _now();
+    final key = _transaction(write: _queryOnly, () {
+      _checkWrite(file, vid, mediaType, comment, createdBy, sealed);
       return _stagingKey(sealed);
     });
     final staged = await _stage(content, key);
     try {
-      return _writeVersion(
-        file,
-        staged.size,
-        staged.hash,
-        staged.chunks,
-        mediaType: mediaType,
-        comment: comment,
-        createdBy: createdBy,
-        sealed: sealed,
-      );
+      _transaction(() {
+        final plan = _checkWrite(file, vid, mediaType, comment, createdBy, sealed, stagedWith: key?.id);
+        _applyWrite(
+          plan,
+          vid,
+          now,
+          staged.size,
+          () => staged.hash,
+          staged.chunks,
+          mediaType: mediaType,
+          comment: comment,
+          createdBy: createdBy,
+          sealed: sealed,
+        );
+      });
+      return vid;
     } finally {
       staged.drop();
     }
   }
 
-  /// [createFileWithContent] with content from a stream: chunk by chunk, so
-  /// it never has to fit in memory, staged as by [writeStream].
-  ///
-  /// Every check of [createFileWithContent] runs before the first byte is
-  /// read, in its order (none depends on the content), and all of them again
-  /// when the file is made at the end. If the stream fails, its error comes
-  /// through as it is; whatever fails, no file is made. Sealed content fails
-  /// with `LOCKED` if the container was locked at the end or holds another
-  /// data key than at the start.
-  Future<NodeId> createFileFrom(
+  /// [AmqhoraContainer.createFileFrom].
+  Future<NodeId> _createFileFrom(
     String name,
     Stream<List<int>> content, {
-    NodeId? parent,
+    NodeId? into,
     bool sealedName = false,
     required String mediaType,
     String? comment,
@@ -145,35 +121,35 @@ extension AmqhoraStreaming on AmqhoraContainer {
     final id = _ids.next();
     final vid = _ids.next();
     final now = _now();
-    final into = parent ?? NodeId.root;
-    void create() => _createBody(NodeKind.file, id, into, name, sealedName, now);
+    final folder = into ?? NodeId.root;
+    void check({Uint8List? stagedWith}) => _checkCreateFileWithContent(
+      id,
+      folder,
+      name,
+      sealedName,
+      vid,
+      mediaType,
+      comment,
+      createdBy,
+      sealed,
+      stagedWith: stagedWith,
+    );
 
-    // the checks, in a transaction that is always rolled back
-    ({Uint8List id, Uint8List content})? key;
-    _dryRun = true;
-    try {
-      _transaction(() {
-        create();
-        _checkWrite(id, vid, mediaType, comment, createdBy, sealed);
-        key = _stagingKey(sealed);
-        throw const _DryRun();
-      });
-    } on _DryRun {
-      // all checks passed
-    } finally {
-      _dryRun = false;
-    }
-
+    final key = _transaction(write: _queryOnly, () {
+      check();
+      return _stagingKey(sealed);
+    });
     final staged = await _stage(content, key);
     try {
       _transaction(() {
-        create();
-        _writeBody(
-          id,
+        check(stagedWith: key?.id);
+        _applyCreate(NodeKind.file, id, folder, name, sealedName, now);
+        _applyWrite(
+          (file: id, head: null, label: '1'),
           vid,
           now,
           staged.size,
-          staged.hash,
+          () => staged.hash,
           staged.chunks,
           mediaType: mediaType,
           comment: comment,
@@ -186,6 +162,12 @@ extension AmqhoraStreaming on AmqhoraContainer {
       staged.drop();
     }
   }
+
+  /// Whether the connection refuses writes (`PRAGMA query_only`, which
+  /// [openContainer] sets with `readOnly`). The first pass of a streamed
+  /// write then begins as a write transaction, which fails as any other
+  /// write does, before the stream is read.
+  bool get _queryOnly => _select('PRAGMA query_only').first.values.first == 1;
 
   /// A copy of the data key for content to stage sealed, or `null`; the
   /// caller has checked that the key is there if [sealed]. A copy, as lock()
@@ -201,7 +183,8 @@ extension AmqhoraStreaming on AmqhoraContainer {
   /// source, which keeps its results reproducible. If reading fails, the
   /// table is gone and the error comes through.
   Future<_Staged> _stage(Stream<List<int>> content, ({Uint8List id, Uint8List content})? key) async {
-    final table = 'temp.amqhora_staging_${_stagingTables++}';
+    // a name no other stream on this connection has
+    final table = 'temp.amqhora_staging_${_hex(SecureRandomSource().bytes(8))}';
     final staging = key != null ? SecureRandomSource().bytes(dataKeySize) : null;
     final staged = _Staged(this, table, key, staging);
     _db.execute('CREATE TABLE $table (seq INTEGER PRIMARY KEY, data BLOB NOT NULL)');
@@ -233,18 +216,13 @@ extension AmqhoraStreaming on AmqhoraContainer {
         }
       }
       if (buffer.length > 0) stage(buffer.takeBytes());
-      staged._hash = hashing.close();
+      staged.hash = hashing.close();
       return staged;
     } catch (_) {
       staged.drop();
       rethrow;
     }
   }
-}
-
-/// Thrown to roll back a transaction whose checks passed.
-final class _DryRun implements Exception {
-  const _DryRun();
 }
 
 /// Content read into a temporary table of the container's connection,
@@ -258,36 +236,45 @@ final class _Staged {
   final Uint8List? _staging;
   int count = 0;
   int size = 0;
-  late final Uint8List _hash;
+
+  /// The hash of the content, keyed with the data key if it is sealed.
+  late final Uint8List hash;
 
   static final noContext = Uint8List(0);
 
   static Uint8List nonce(int seq) => Uint8List(nonceSize)..setAll(nonceSize - 8, be64(seq));
 
-  /// The hash of the content; `LOCKED` if the data key changed since staging.
-  Uint8List hash() {
-    final key = _key;
-    if (key != null && !_sameBytes(_c._key!.id, key.id)) _fail(AmqhoraErrorCode.locked, 'The data key changed');
-    return _hash;
-  }
-
-  /// The plain chunks, in order.
+  /// The plain chunks, in order. Runs in the apply step, which must not
+  /// fail with a format error code: the staging table is this connection's
+  /// own, not part of the file, so a chunk missing or changed there is a
+  /// [StateError], as a failing disk would be an I/O error.
   Iterable<Uint8List> chunks() sync* {
     final staging = _staging;
     for (var seq = 0; seq < count; seq++) {
-      final data = _c._db.select('SELECT data FROM $_table WHERE seq = ?', [seq]).first['data'] as Uint8List;
+      final rows = _c._db.select('SELECT data FROM $_table WHERE seq = ?', [seq]);
+      final data = rows.isEmpty ? null : rows.first['data'];
+      if (data is! Uint8List) throw StateError('The staged chunk $seq is gone');
       yield staging == null
           ? data
           : _c._sodium.openXChaCha20Poly1305(staging, nonce(seq), data, noContext) ??
-                _fail(AmqhoraErrorCode.corrupt, 'A staged chunk does not open');
+                (throw StateError('The staged chunk $seq does not open'));
     }
   }
 
-  /// Drops the table and wipes the keys.
+  /// Wipes the keys and drops the table: also after the container was
+  /// closed, on a database it does not own (one it owned took the table
+  /// with it). It never throws, so that it hides neither the error of the
+  /// operation nor its success: a table it cannot drop (the database was
+  /// closed by its owner) is a temporary one and goes with the connection.
   void drop() {
-    _c._db.execute('DROP TABLE $_table');
     final (staging, key) = (_staging, _key);
     staging?.fillRange(0, staging.length, 0);
     key?.content.fillRange(0, key.content.length, 0);
+    if (_c._closed && _c._ownsDatabase) return;
+    try {
+      _c._database.execute('DROP TABLE $_table');
+    } on Object {
+      // see above
+    }
   }
 }

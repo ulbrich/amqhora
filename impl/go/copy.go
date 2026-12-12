@@ -24,9 +24,10 @@ func (c *Container) CopyAs(ctx context.Context, id, into ID, name string) (ID, e
 // copied is one node of a copy with its new ID and, for a file with content,
 // its new version's ID.
 type copied struct {
-	node    Node
-	id      ID
-	version *ID
+	node     Node
+	id       ID
+	version  *ID
+	previews []Preview // with their images opened
 }
 
 func (c *Container) copy(ctx context.Context, id, into ID, name *string) (top ID, err error) {
@@ -35,24 +36,8 @@ func (c *Container) copy(ctx context.Context, id, into ID, name *string) (top ID
 		if err != nil {
 			return err
 		}
-		newIDs := map[ID]ID{}
-		for _, e := range plan {
-			newIDs[e.node.ID] = e.id
-		}
-		for _, e := range plan {
-			parent, newName := newIDs[*e.node.Parent], e.node.Name
-			if e.node.ID == id {
-				parent = into
-				if name != nil {
-					newName = *name
-				}
-			}
-			if err := c.copyNode(ctx, e, parent, newName, now); err != nil {
-				return err
-			}
-		}
 		top = plan[0].id
-		return nil
+		return c.applyCopy(ctx, plan, id, into, name, now)
 	})
 	if err != nil {
 		return ID{}, err
@@ -60,22 +45,45 @@ func (c *Container) copy(ctx context.Context, id, into ID, name *string) (top ID
 	return top, nil
 }
 
-// checkCopy runs the checks of a copy of id into the folder into, in the
-// order of the specification, and returns its plan with the new IDs.
+// applyCopy writes the copies of a checked copy; the first is the copy of
+// id, into into under name (nil: its own).
+func (c *Container) applyCopy(ctx context.Context, plan []copied, id, into ID, name *string, now int64) error {
+	newIDs := map[ID]ID{}
+	for _, e := range plan {
+		newIDs[e.node.ID] = e.id
+	}
+	for _, e := range plan {
+		parent, newName := newIDs[*e.node.Parent], e.node.Name
+		if e.node.ID == id {
+			parent = into
+			if name != nil {
+				newName = *name
+			}
+		}
+		if err := c.copyNode(ctx, e, parent, newName, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkCopy runs the checks of a copy of id into the folder into and
+// returns its plan with the new IDs, drawn once the nodes it copies are
+// known. Order: SPECIFICATION 3.3, copy.
 func (c *Container) checkCopy(ctx context.Context, id, into ID, name *string) ([]copied, error) {
-	n, err := c.existing(ctx, id)
+	n, err := c.existing(ctx, id) // NOT_FOUND
 	if err != nil {
 		return nil, err
 	}
-	if n.IsRoot() {
-		return nil, fail(CodeIsRoot, "the root cannot be copied")
+	if err := ensure(!n.IsRoot(), CodeIsRoot, "the root cannot be copied"); err != nil {
+		return nil, err
 	}
-	p, err := c.existing(ctx, into)
+	p, err := c.existing(ctx, into) // NOT_FOUND
 	if err != nil {
 		return nil, err
 	}
-	if p.IsFile() {
-		return nil, fail(CodeNotAFolder, "node %s is a file", into)
+	if err := ensure(!p.IsFile(), CodeNotAFolder, "node %s is a file", into); err != nil {
+		return nil, err
 	}
 	nodes, err := c.copyPlan(ctx, id)
 	if err != nil {
@@ -93,43 +101,55 @@ func (c *Container) checkCopy(ctx context.Context, id, into ID, name *string) ([
 			fresh = append(fresh, vid)
 		}
 	}
-	if err := c.checkFresh(ctx, fresh); err != nil {
+	if err := c.checkFresh(ctx, fresh); err != nil { // ID_TAKEN, HARD_DELETED
 		return nil, err
 	}
 	if name != nil {
-		if err := checkName(*name); err != nil {
+		if err := checkName(*name); err != nil { // INVALID_NAME
 			return nil, err
 		}
 	}
 	for _, t := range []ID{id, into} {
-		if trash, err := c.inTrash(ctx, t); err != nil || trash {
-			return nil, or(err, fail(CodeInTrash, "the node or the folder is in the trash"))
+		if err := refuse(CodeInTrash, "the node or the folder is in the trash")(c.inTrash(ctx, t)); err != nil {
+			return nil, err
 		}
 	}
 	top := plan[0].id
 	if needKey, err := c.copyNeedsKey(ctx, plan); err != nil {
 		return nil, err
 	} else if needKey {
-		if err := c.requireKey(ctx); err != nil {
+		if err := c.requireKey(ctx); err != nil { // NOT_ENCRYPTED, LOCKED
 			return nil, err
 		}
 	}
-	if err := c.keyForName(ctx, false, into, n.NameSealed, top); err != nil {
+	if err := c.keyForName(ctx, false, into, n.NameSealed, top); err != nil { // NOT_ENCRYPTED, LOCKED
 		return nil, err
 	}
 	plain, nameMac := c.ownName(n)
 	if name != nil {
 		plain, nameMac = name, c.nameMac(*name)
 	}
-	if t, err := c.nameTaken(ctx, into, plain, nameMac, top); err != nil || t {
-		return nil, or(err, fail(CodeNameTaken, "the name exists in %s", into))
+	if err := refuse(CodeNameTaken, "the name exists in %s", into)(c.nameTaken(ctx, into, plain, nameMac, top)); err != nil {
+		return nil, err
 	}
 	d, err := c.depth(ctx, into)
 	if err != nil {
 		return nil, err
 	}
-	if d+1+planHeight(plan) > maxDepth {
-		return nil, fail(CodeNestedTooDeep, "the copy would be more than %d levels deep", maxDepth)
+	if err := ensure(d+1+planHeight(plan) <= maxDepth, CodeNestedTooDeep, "the copy would be more than %d levels deep", maxDepth); err != nil {
+		return nil, err
+	}
+	// what the writes copy: the previews, opened (CORRUPT if one does not)
+	for i := range plan {
+		if plan[i].previews, err = c.previewRows(ctx, plan[i].node.ID); err != nil {
+			return nil, err
+		}
+		for j := range plan[i].previews {
+			q := &plan[i].previews[j]
+			if q.Image, err = c.previewImage(*q); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return plan, nil
 }
@@ -187,16 +207,8 @@ func (c *Container) copyNode(ctx context.Context, e copied, parent ID, name stri
 		e.id[:], m.ID[:]); err != nil {
 		return err
 	}
-	previews, err := c.previewRows(ctx, m.ID)
-	if err != nil {
-		return err
-	}
-	for _, q := range previews {
-		image, err := c.previewImage(q)
-		if err != nil {
-			return err
-		}
-		if err := c.insertPreview(ctx, e.id, q.MaxPx, q.MediaType, image, q.Sealed, now); err != nil {
+	for _, q := range e.previews {
+		if err := c.insertPreview(ctx, e.id, q.MaxPx, q.MediaType, q.Image, q.Sealed, now); err != nil {
 			return err
 		}
 	}

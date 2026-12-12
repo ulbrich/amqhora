@@ -35,39 +35,51 @@ def withoutNodeProp (s : State) (id : Id) (key : String) : List NodeProp :=
 
 end State
 
+@[checks] abbrev setNodeProperty.checks (id : Id) (key value : String) (s : State) : List Check :=
+  [existsCheck "id" id s] ++ setProperty.checks key value
+
 /-- Set a property of a node. Setting the value it has changes nothing. -/
-def setNodeProperty (id : Id) (key value : String) (s : State) : Except Error State := do
-  let some _ := s.find? id | throw .notFound
-  unless validPropertyKey key do throw .invalidProperty
-  unless validPropertyValue value do throw .invalidProperty
-  if s.nodeProp? id key == some value then return s
-  return { s with nodeProps := s.withoutNodeProp id key ++ [⟨id, key, value⟩] }
+def setNodeProperty (id : Id) (key value : String) (s : State) : Except Error State :=
+  runChecks (setNodeProperty.checks id key value s) fun _ =>
+    match s.find? id with
+    | some _ =>
+      if s.nodeProp? id key == some value then s
+      else { s with nodeProps := s.withoutNodeProp id key ++ [⟨id, key, value⟩] }
+    | none => s
+
+@[checks] abbrev removeNodeProperty.checks (id : Id) (s : State) : List Check :=
+  [existsCheck "id" id s]
 
 /-- Remove a property of a node; a key that is not set changes nothing. -/
-def removeNodeProperty (id : Id) (key : String) (s : State) : Except Error State := do
-  let some _ := s.find? id | throw .notFound
-  if (s.nodeProp? id key).isNone then return s
-  return { s with nodeProps := s.withoutNodeProp id key }
+def removeNodeProperty (id : Id) (key : String) (s : State) : Except Error State :=
+  runChecks (removeNodeProperty.checks id s) fun _ =>
+    match s.find? id with
+    | some _ => if (s.nodeProp? id key).isNone then s else { s with nodeProps := s.withoutNodeProp id key }
+    | none => s
 
 /-! ### The register of extension tables -/
+
+@[checks] abbrev registerExtension.checks (name purpose : String) (owner : Option String) : List Check :=
+  [⟨"name.valid", .invalidTable, !validTableName name⟩,
+   ⟨"purpose.valid", .invalidProperty, !validPurpose purpose⟩,
+   ⟨"owner.valid", .invalidProperty, !(nonEmpty owner).all validOwner⟩]
 
 /-- Register what an extension table is for, replacing an earlier entry. An
 empty owner is none. Registering the same purpose and owner again changes
 nothing, not even `changedAt`. -/
 def registerExtension (name purpose : String) (owner : Option String) (now : Time) (s : State) :
-    Except Error State := do
-  unless validTableName name do throw .invalidTable
-  unless validPurpose purpose do throw .invalidProperty
-  let owner := nonEmpty owner
-  unless owner.all validOwner do throw .invalidProperty
-  if s.extensions.any (fun e => e.name == name && e.purpose == purpose && e.owner == owner) then return s
-  return { s with extensions := s.extensions.filter (·.name != name) ++ [⟨name, purpose, owner, now⟩] }
+    Except Error State :=
+  runChecks (registerExtension.checks name purpose owner) fun _ =>
+    let owner := nonEmpty owner
+    if s.extensions.any (fun e => e.name == name && e.purpose == purpose && e.owner == owner) then s
+    else { s with extensions := s.extensions.filter (·.name != name) ++ [⟨name, purpose, owner, now⟩] }
 
 /-- Remove a table from the register; a name that is not there changes
 nothing. Never fails. -/
 def removeExtension (name : String) (s : State) : Except Error State :=
-  if s.extensions.any (·.name == name) then return { s with extensions := s.extensions.filter (·.name != name) }
-  else return s
+  runChecks [] fun _ =>
+    if s.extensions.any (·.name == name) then { s with extensions := s.extensions.filter (·.name != name) }
+    else s
 
 /-! ### Search
 
@@ -171,12 +183,15 @@ structure SearchHit where
 `INVALID_QUERY` for a query outside the reference or a limit outside 1 to
 1,000. The libraries return at most `limit` hits, the best first; the tests
 never have more matches than the limit. -/
-def search (query : String) (limit : Nat) (s : State) : Except Error (List SearchHit) := do
-  unless validQuery query do throw .invalidQuery
-  unless 1 ≤ limit && limit ≤ maxSearchLimit do throw .invalidQuery
+@[checks] abbrev search.checks (query : String) (limit : Nat) : List Check :=
+  [⟨"query.valid", .invalidQuery, !validQuery query⟩,
+   ⟨"limit.valid", .invalidQuery, !(1 ≤ limit && limit ≤ maxSearchLimit)⟩]
+
+def search (query : String) (limit : Nat) (s : State) : Except Error (List SearchHit) :=
+  runChecks (search.checks query limit) fun _ =>
   let words := queryWords query
   let hits := s.nodes.filter fun n =>
     s.searchable n && words.all fun w => ((s.document n).flatMap tokens).contains w
-  return (hits.mergeSort (fun a b => a.id ≤ b.id)).map fun n => ⟨n.id, n.head, s.livePath n.id⟩
+  (hits.mergeSort (fun a b => a.id ≤ b.id)).map fun n => ⟨n.id, n.head, s.livePath n.id⟩
 
 end Amqhora

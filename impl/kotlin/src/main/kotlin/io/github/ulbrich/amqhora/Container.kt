@@ -20,13 +20,23 @@ import kotlin.concurrent.withLock
  * the checks, and their order, follow the specification (the Lean model in `spec/Amqhora`), so the codes are the same in every
  * implementation. Every other failure is another [AmqhoraException].
  */
-public class Container private constructor(
+public class Container internal constructor(
     private val session: Session,
     /** What the format records about this container. */
     public val info: Info,
 ) : Closeable {
     private val mutex = ReentrantLock()
     private var closed = false
+
+    /** Runs before an import reads entry k, without the lock; for tests. */
+    @Volatile
+    @JvmSynthetic
+    internal var beforeImportRead: ((Int) -> Unit)? = null
+
+    /** Runs in a merge after the other copy is read and before anything is written; for tests. */
+    @Volatile
+    @JvmSynthetic
+    internal var beforeMergeApply: (() -> Unit)? = null
 
     /** The order in which an operation on two containers locks them. */
     internal val serial: Long = CONTAINERS.incrementAndGet()
@@ -93,7 +103,8 @@ public class Container private constructor(
 
     /**
      * Closes the container. Closing twice does nothing; any other operation on a closed container throws
-     * [IllegalStateException].
+     * [ContainerClosedException], also one that was running and needs the lock again: a streamed write or an unlock
+     * between its passes, or a [ContentReader] between its reads.
      */
     override fun close() {
         mutex.withLock {
@@ -136,9 +147,12 @@ public class Container private constructor(
     // -------------------------------------------------------------------------------------------------------------
     // The lock and transactions
 
-    /** Runs [body] with the container's lock, turning SQLite and I/O errors into [AmqhoraException]s. */
+    /**
+     * Runs [body] with the container's lock, turning SQLite and I/O errors into [AmqhoraException]s;
+     * [ContainerClosedException] once closed.
+     */
     internal fun <T> locked(body: (Session) -> T): T = mutex.withLock {
-        check(!closed) { "the container is closed" }
+        if (closed) throw ContainerClosedException()
         translate { body(session) }
     }
 
@@ -161,7 +175,7 @@ public class Container private constructor(
     public fun root(): Node = node(Id.ROOT)
 
     /** The node with this ID, also if it is in the trash; `NOT_FOUND` for an unknown ID. */
-    public fun node(id: Id): Node = locked { it.existing(id) }
+    public fun node(id: Id): Node = view { it.existing(id) }
 
     /**
      * The nodes directly inside [parent] that are not soft-deleted, sorted by name (byte order; sealed names read as
@@ -200,7 +214,8 @@ public class Container private constructor(
         insertNew { s, id, now -> s.createBody(Kind.FILE, parent, name, options.sealedName, id, now) }
 
     /** Renames a node. A soft-deleted node may take a name that is in use. */
-    public fun rename(id: Id, name: String): Unit = change { s, now -> s.rename(id, name, now) }
+    public fun rename(id: Id, name: String): Unit =
+        change { s, now -> s.checkRename(id, name)?.let { s.applyMove(it, now) } }
 
     /**
      * Moves a node into the folder [into], which must not be in the trash, under its own name or [name], in one
@@ -211,7 +226,8 @@ public class Container private constructor(
      */
     @JvmOverloads
     public fun move(id: Id, into: Id, name: String? = null): Unit = change { s, now ->
-        if (name == null) s.move(id, into, now) else s.moveAs(id, into, name, now)
+        val plan = if (name == null) s.checkMove(id, into) else s.checkMoveAs(id, into, name)
+        if (plan != null) s.applyMove(plan, now)
     }
 
     /**
@@ -222,13 +238,17 @@ public class Container private constructor(
     public fun role(id: Id): String? = view { it.role(id) }
 
     /** Protects a node against deletion, also through a folder above it, or lifts the protection. */
-    public fun setDeletable(id: Id, deletable: Boolean): Unit = change { s, now -> s.setDeletable(id, deletable, now) }
+    public fun setDeletable(id: Id, deletable: Boolean): Unit = change { s, now ->
+        if (s.checkSetDeletable(id, deletable)) s.applySetDeletable(id, deletable, now)
+    }
 
     /**
      * Makes a file's content read-only or writable again. Renaming and moving stay possible. Folders have no content:
      * `NOT_A_FILE`.
      */
-    public fun setWritable(id: Id, writable: Boolean): Unit = change { s, now -> s.setWritable(id, writable, now) }
+    public fun setWritable(id: Id, writable: Boolean): Unit = change { s, now ->
+        if (s.checkSetWritable(id, writable)) s.applySetWritable(id, writable, now)
+    }
 
     // -------------------------------------------------------------------------------------------------------------
     // Content and versions
@@ -271,10 +291,17 @@ public class Container private constructor(
             val vid = s.ids.nextId()
             val now = s.now()
             s.write {
-                s.checkNewId(id)
-                s.createBody(Kind.FILE, parent, name, nodeOptions.sealedName, id, now)
-                s.checkNewId(vid)
-                s.writeBody(id, content.size.toLong(), mediaType, versionOptions, source, vid, now)
+                val (file, version) = s.checkCreateFileWithContent(
+                    parent,
+                    name,
+                    mediaType,
+                    nodeOptions,
+                    versionOptions,
+                    id,
+                    vid,
+                )
+                s.applyCreate(file, now)
+                s.applyWrite(version, content.size.toLong(), source, now)
             }
             id
         }
@@ -284,7 +311,9 @@ public class Container private constructor(
      * Makes an older version the current one; the next write starts a branch from it. A version in the trash cannot
      * become the current one (`IN_TRASH`). Nothing changes if it already is the current one.
      */
-    public fun setHead(file: Id, to: Id): Unit = change { s, now -> s.setHead(file, to, now) }
+    public fun setHead(file: Id, to: Id): Unit = change { s, now ->
+        if (s.checkSetHead(file, to)) s.applySetHead(file, to, now)
+    }
 
     /**
      * Writes the content and media type of the old version [to] again, as a new version on top of the current one,
@@ -293,7 +322,7 @@ public class Container private constructor(
      */
     @JvmOverloads
     public fun revert(file: Id, to: Id, options: VersionOptions = VersionOptions()): Id =
-        insertNew { s, vid, now -> s.revert(file, to, options, vid, now) }
+        insertNew { s, vid, now -> s.applyRevert(s.checkRevert(file, to, options, vid), now) }
 
     /** The content of a file's current version; `null` if the file has no content yet. */
     public fun read(file: Id): ByteArray? = view { s ->
@@ -306,7 +335,7 @@ public class Container private constructor(
         view { s -> s.readBlob(s.versionOf(s.file(file), version)) }
 
     /** One version, or `NOT_FOUND`. */
-    public fun version(id: Id): Version = locked { it.version(id) }
+    public fun version(id: Id): Version = view { it.version(id) }
 
     /** All versions of a file, oldest first; versions made in the same millisecond in the order of their IDs. */
     public fun versions(file: Id): List<Version> = view { s ->
@@ -322,7 +351,7 @@ public class Container private constructor(
      */
     public fun setKeepCopies(file: Id, copies: Long?) {
         if (copies != null && copies < 0) throw InvalidArgumentException("keep copies $copies is negative")
-        change { s, now -> s.setKeepCopies(file, copies, now) }
+        change { s, now -> s.checkSetKeepCopies(file, copies)?.let { s.applySetKeepCopies(file, copies, now, it) } }
     }
 
     /**
@@ -416,12 +445,15 @@ public class Container private constructor(
      * breaks the rules (SPECIFICATION 2.2), also one that is not UTF-8, with `INVALID_NAME` at its entry. Every file gets
      * one version with its content. Symbolic links are skipped. It returns the number of files.
      *
-     * Archives are untrusted: the content of a file in a folder or of a ZIP entry is read, inflated and stored one
-     * piece at a time. An SQLite Archive entry's stored BLOB is read into memory whole. A damaged archive, an entry
+     * Archives are untrusted: the content of a file in a folder or of a ZIP entry is read, inflated and hashed one
+     * piece at a time, into a temporary table of this container's connection, with no lock held, so that other
+     * operations can run meanwhile; the transaction then stores it. An SQLite Archive entry's stored BLOB is read into
+     * memory whole. A damaged archive, an entry
      * that inflates to more or less than it declares, and an SQLite Archive whose `sqlar` is not a table or holds
      * values of the wrong type fail with [DamagedArchiveException].
      */
     @JvmOverloads
+    @JvmName("importFrom")
     public fun import(
         path: Path,
         format: Archive,
@@ -438,19 +470,22 @@ public class Container private constructor(
      * on which copy merges which: `a.merge(b)` leaves `a` as `b.merge(a)` leaves `b`, and merging again changes nothing
      * and reports nothing. Only what differs is written.
      *
-     * It fails with `OTHER_CONTAINER` for a copy of another container, `WRONG_KEY` if the copies have different data
-     * keys, and `LOCKED` if either has keys but neither is unlocked. Afterwards this container is unlocked if either
-     * was: it takes the other's key if needed.
+     * It fails with `OTHER_CONTAINER` for a copy of another container, `CORRUPT` if the root of either copy is damaged
+     * (or other stored data of either, such as chunks), `WRONG_KEY` if the copies have different data keys, and
+     * `LOCKED` if either has keys but neither is unlocked. Afterwards this container is unlocked if either was: it
+     * takes the other's key if needed. A closed container, this or [other], gives [ContainerClosedException],
+     * also when [other] is this container.
      */
     public fun merge(other: Container): List<Conflict> {
-        if (other === this) return emptyList()
+        if (other === this) return locked { emptyList() }
         // a fixed order, so that a.merge(b) and b.merge(a) at once cannot deadlock
         val (first, second) = if (other.serial < serial) other.mutex to mutex else mutex to other.mutex
         return first.withLock {
             second.withLock {
-                check(!closed) { "the container is closed" }
-                check(!other.closed) { "the other container is closed" }
-                translate { mergeSessions(session, other.session, info.containerId == other.info.containerId) }
+                if (closed || other.closed) throw ContainerClosedException()
+                translate {
+                    mergeSessions(session, other.session, info.containerId == other.info.containerId, beforeMergeApply)
+                }
             }
         }
     }

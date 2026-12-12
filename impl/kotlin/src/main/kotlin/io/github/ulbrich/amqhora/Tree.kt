@@ -80,21 +80,40 @@ internal fun Session.pathOf(id: Id): String {
     return names.asReversed().joinToString("/")
 }
 
-/** What creating a folder or file does with the new node's ID inside its transaction. */
-internal fun Session.createBody(kind: Kind, parent: Id, name: String, sealed: Boolean, id: Id, now: Long) {
-    checkName(name)
-    folder(parent)
-    if (inTrash(parent)) throw fail(Code.IN_TRASH, "the parent is in the trash")
-    keyForName(sealed, parent, sealed, id)
-    if (nameTaken(parent, name, nameMac(name), id)) throw fail(Code.NAME_TAKEN, "the name exists in $parent")
-    if (depth(parent) + 1 > MAX_DEPTH) throw fail(Code.NESTED_TOO_DEEP, "more than $MAX_DEPTH levels deep")
-    val (value, mac) = storedName(id, name, sealed)
+// Every operation that changes the tree is a check function, which only reads, and an apply function, which only
+// writes. The check function runs the checks in the order of SPECIFICATION 3.3, one per line, and returns what the
+// apply function needs (`null` if the operation changes nothing); the apply function draws random bytes and seals.
+
+/** The node with this ID, or `null`. */
+internal fun Session.nodeOrNull(id: Id): Node? = nodes("WHERE id = ?", id).firstOrNull()
+
+/** The parent of [n] if it is not the root, else `null`. */
+private val Node.parentUnlessRoot: Id? get() = parent?.takeUnless { isRoot }
+
+/** A new folder or file, checked by [checkCreate]. */
+internal class CreatePlan(val kind: Kind, val parent: Id, val name: String, val sealed: Boolean, val id: Id)
+
+/** The checks of `create_folder` and `create_file`, in the order of SPECIFICATION 3.3. */
+internal fun Session.checkCreate(kind: Kind, parent: Id, name: String, sealed: Boolean, id: Id): CreatePlan {
+    checkNewId(id) // ID_TAKEN, HARD_DELETED
+    ensure(isValidName(name), Code.INVALID_NAME) { "invalid name" }
+    val p = need(nodeOrNull(parent), Code.NOT_FOUND) { "no node $parent" }
+    ensure(!p.isFile, Code.NOT_A_FOLDER) { "node $parent is a file" }
+    ensure(!inTrash(parent), Code.IN_TRASH) { "the parent is in the trash" }
+    if (keyNeededForName(sealed, parent, sealed, id)) requireKey() // NOT_ENCRYPTED, LOCKED
+    ensure(!nameTaken(parent, name, nameMac(name), id), Code.NAME_TAKEN) { "the name exists in $parent" }
+    ensure(depth(parent) + 1 <= MAX_DEPTH, Code.NESTED_TOO_DEEP) { "more than $MAX_DEPTH levels deep" }
+    return CreatePlan(kind, parent, name, sealed, id)
+}
+
+internal fun Session.applyCreate(p: CreatePlan, now: Long) {
+    val (value, mac) = storedName(p.id, p.name, p.sealed)
     execute(
         "INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) " +
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        id,
-        parent,
-        kind.text,
+        p.id,
+        p.parent,
+        p.kind.text,
         value,
         mac,
         now,
@@ -103,78 +122,83 @@ internal fun Session.createBody(kind: Kind, parent: Id, name: String, sealed: Bo
     )
 }
 
-/** The parent of a node other than the root; [IS_ROOT][Code.IS_ROOT] with [message] for the root. */
-private fun Node.parentOrIsRoot(message: String): Id {
-    val p = parent
-    if (isRoot || p == null) throw fail(Code.IS_ROOT, message)
-    return p
-}
-
-internal fun Session.rename(id: Id, name: String, now: Long) {
-    val n = existing(id)
-    val parent = n.parentOrIsRoot("the root has no name")
-    checkName(name)
-    // a sealed name is sealed again
-    if (n.nameSealed || !n.isDeleted) keyForName(n.nameSealed, parent, n.nameSealed, id)
-    if (!n.isDeleted && nameTaken(parent, name, nameMac(name), id)) {
-        throw fail(Code.NAME_TAKEN, "the name exists in $parent")
-    }
-    if (n.name == name) return
-    val (value, mac) = storedName(id, name, n.nameSealed)
-    modify(id, "name = ?, name_mac = ?, changed_at = ?", value, mac, now)
-}
-
-internal fun Session.move(id: Id, into: Id, now: Long) {
-    val n = existing(id)
-    val parent = n.parentOrIsRoot("the root cannot be moved")
-    folder(into)
-    if (isAncestorOrSelf(id, into)) throw fail(Code.CYCLE, "a folder cannot move into itself")
-    if (inTrash(into)) throw fail(Code.IN_TRASH, "the target folder is in the trash")
-    if (!n.isDeleted) {
-        keyForName(false, into, n.nameSealed, id)
-        val (plain, mac) = ownName(n)
-        if (nameTaken(into, plain, mac, id)) throw fail(Code.NAME_TAKEN, "the name of $id exists in $into")
-    }
-    if (depth(into) + 1 + height(id) > MAX_DEPTH) {
-        throw fail(Code.NESTED_TOO_DEEP, "the moved nodes would be more than $MAX_DEPTH levels deep")
-    }
-    if (parent == into) return
-    modify(id, "parent_id = ?, changed_at = ?", into, now)
+/** Creating a folder or file inside the caller's write transaction: [checkCreate], then [applyCreate]. */
+internal fun Session.createBody(kind: Kind, parent: Id, name: String, sealed: Boolean, id: Id, now: Long) {
+    applyCreate(checkCreate(kind, parent, name, sealed, id), now)
 }
 
 /**
- * [move] under a new name, in one change: the checks of move with rename's name checks after the target's lookup;
- * `NAME_TAKEN` is about the new name in [into]. Staying in the folder is a rename, which a folder in the trash allows.
+ * A node that moves into a folder or gets a new name, or both, checked by [checkRename], [checkMove] or
+ * [checkMoveAs]: [into] is `null` if it stays where it is, [name] `null` if it keeps its stored name.
  */
-internal fun Session.moveAs(id: Id, into: Id, name: String, now: Long) {
-    val n = existing(id)
-    val parent = n.parentOrIsRoot("the root cannot be moved")
-    folder(into)
-    checkName(name)
-    if (isAncestorOrSelf(id, into)) throw fail(Code.CYCLE, "a folder cannot move into itself")
-    val stays = parent == into
-    if (!stays && inTrash(into)) throw fail(Code.IN_TRASH, "the target folder is in the trash")
+internal class MovePlan(val id: Id, val into: Id?, val name: String?, val sealed: Boolean)
+
+/** The checks of `rename`, in the order of SPECIFICATION 3.3; `null` for the name the node has. */
+internal fun Session.checkRename(id: Id, name: String): MovePlan? {
+    val n = need(nodeOrNull(id), Code.NOT_FOUND) { "no node $id" }
+    val parent = need(n.parentUnlessRoot, Code.IS_ROOT) { "the root has no name" }
+    ensure(isValidName(name), Code.INVALID_NAME) { "invalid name" }
     // a sealed name is sealed again
-    if (n.nameSealed || !n.isDeleted) keyForName(n.nameSealed, into, n.nameSealed, id)
-    if (!n.isDeleted && nameTaken(into, name, nameMac(name), id)) {
-        throw fail(Code.NAME_TAKEN, "the name exists in $into")
+    if ((n.nameSealed || !n.isDeleted) && keyNeededForName(n.nameSealed, parent, n.nameSealed, id)) {
+        requireKey() // NOT_ENCRYPTED, LOCKED
     }
-    if (depth(into) + 1 + height(id) > MAX_DEPTH) {
-        throw fail(Code.NESTED_TOO_DEEP, "the moved nodes would be more than $MAX_DEPTH levels deep")
+    ensure(n.isDeleted || !nameTaken(parent, name, nameMac(name), id), Code.NAME_TAKEN) { "the name exists" }
+    return if (n.name == name) null else MovePlan(id, null, name, n.nameSealed)
+}
+
+/** The checks of `move`, in the order of SPECIFICATION 3.3; `null` for the folder the node is in. */
+internal fun Session.checkMove(id: Id, into: Id): MovePlan? {
+    val n = need(nodeOrNull(id), Code.NOT_FOUND) { "no node $id" }
+    val parent = need(n.parentUnlessRoot, Code.IS_ROOT) { "the root cannot be moved" }
+    val target = need(nodeOrNull(into), Code.NOT_FOUND) { "no node $into" }
+    ensure(!target.isFile, Code.NOT_A_FOLDER) { "node $into is a file" }
+    ensure(!isAncestorOrSelf(id, into), Code.CYCLE) { "a folder cannot move into itself" }
+    ensure(!inTrash(into), Code.IN_TRASH) { "the target folder is in the trash" }
+    if (!n.isDeleted && keyNeededForName(false, into, n.nameSealed, id)) requireKey() // NOT_ENCRYPTED, LOCKED
+    ensure(n.isDeleted || !ownNameTaken(n, into), Code.NAME_TAKEN) { "the name of $id exists in $into" }
+    ensure(depth(into) + 1 + height(id) <= MAX_DEPTH, Code.NESTED_TOO_DEEP) { "more than $MAX_DEPTH levels deep" }
+    return if (parent == into) null else MovePlan(id, into, null, n.nameSealed)
+}
+
+/**
+ * The checks of `move_as`, in the order of SPECIFICATION 3.3: those of [checkMove] with [checkRename]'s name checks
+ * after the target's lookup; `NAME_TAKEN` is about the new name in [into]. Staying in the folder is a rename, which a
+ * folder in the trash allows. `null` if the node stays where it is under the name it has.
+ */
+internal fun Session.checkMoveAs(id: Id, into: Id, name: String): MovePlan? {
+    val n = need(nodeOrNull(id), Code.NOT_FOUND) { "no node $id" }
+    val parent = need(n.parentUnlessRoot, Code.IS_ROOT) { "the root cannot be moved" }
+    val target = need(nodeOrNull(into), Code.NOT_FOUND) { "no node $into" }
+    ensure(!target.isFile, Code.NOT_A_FOLDER) { "node $into is a file" }
+    ensure(isValidName(name), Code.INVALID_NAME) { "invalid name" }
+    ensure(!isAncestorOrSelf(id, into), Code.CYCLE) { "a folder cannot move into itself" }
+    val stays = parent == into
+    ensure(stays || !inTrash(into), Code.IN_TRASH) { "the target folder is in the trash" }
+    // a sealed name is sealed again
+    if ((n.nameSealed || !n.isDeleted) && keyNeededForName(n.nameSealed, into, n.nameSealed, id)) {
+        requireKey() // NOT_ENCRYPTED, LOCKED
     }
-    if (n.name == name) {
-        if (stays) return
-        // the same name keeps its stored form: a sealed one is not sealed anew
-        modify(id, "parent_id = ?, changed_at = ?", into, now)
+    ensure(n.isDeleted || !nameTaken(into, name, nameMac(name), id), Code.NAME_TAKEN) { "the name exists in $into" }
+    ensure(depth(into) + 1 + height(id) <= MAX_DEPTH, Code.NESTED_TOO_DEEP) { "more than $MAX_DEPTH levels deep" }
+    // the same name keeps its stored form: a sealed one is not sealed anew
+    val newName = name.takeUnless { n.name == name }
+    if (stays && newName == null) return null
+    return MovePlan(id, into.takeUnless { stays }, newName, n.nameSealed)
+}
+
+internal fun Session.applyMove(p: MovePlan, now: Long) {
+    val name = p.name
+    if (name == null) {
+        modify(p.id, "parent_id = ?, changed_at = ?", p.into, now)
         return
     }
-    val (value, mac) = storedName(id, name, n.nameSealed)
+    val (value, mac) = storedName(p.id, name, p.sealed)
     // the trigger nodes_parent_update runs whenever parent_id is set, also to the same folder, and refuses one in
     // the trash
-    if (stays) {
-        modify(id, "name = ?, name_mac = ?, changed_at = ?", value, mac, now)
+    if (p.into == null) {
+        modify(p.id, "name = ?, name_mac = ?, changed_at = ?", value, mac, now)
     } else {
-        modify(id, "parent_id = ?, name = ?, name_mac = ?, changed_at = ?", into, value, mac, now)
+        modify(p.id, "parent_id = ?, name = ?, name_mac = ?, changed_at = ?", p.into, value, mac, now)
     }
 }
 
@@ -184,55 +208,75 @@ internal fun Session.role(id: Id): String? {
     return row(listOf("role"), "FROM nodes WHERE id = ?", id) { it.textOrNull(0) }
 }
 
-internal fun Session.softDelete(id: Id, now: Long) {
-    val n = existing(id)
-    if (n.isRoot) throw fail(Code.IS_ROOT, "the root cannot be deleted")
-    if (n.isDeleted) throw fail(Code.IN_TRASH, "already in the trash")
-    if (subtreeHasNonDeletable(id)) {
-        throw fail(Code.NOT_DELETABLE, "the node or something inside it is not deletable")
-    }
+/** The checks of `soft_delete`, in the order of SPECIFICATION 3.3. */
+internal fun Session.checkSoftDelete(id: Id) {
+    val n = need(nodeOrNull(id), Code.NOT_FOUND) { "no node $id" }
+    ensure(!n.isRoot, Code.IS_ROOT) { "the root cannot be deleted" }
+    ensure(!n.isDeleted, Code.IN_TRASH) { "already in the trash" }
+    ensure(!subtreeHasNonDeletable(id), Code.NOT_DELETABLE) { "the node or something inside it is not deletable" }
+}
+
+internal fun Session.applySoftDelete(id: Id, now: Long) {
     modify(id, "deleted_at = ?, changed_at = ?", now, now)
 }
 
-internal fun Session.restore(id: Id, newName: String?, now: Long) {
-    val n = existing(id)
-    val parent = n.parentOrIsRoot("the root is never in the trash")
-    if (!n.isDeleted) throw fail(Code.NOT_IN_TRASH, "not soft-deleted")
+/** A node that leaves the trash, checked by [checkRestore]: under [name], or its own name if `null`. */
+internal class RestorePlan(val id: Id, val name: String?, val sealed: Boolean)
+
+/** The checks of `restore`, in the order of SPECIFICATION 3.3. */
+internal fun Session.checkRestore(id: Id, newName: String?): RestorePlan {
+    val n = need(nodeOrNull(id), Code.NOT_FOUND) { "no node $id" }
+    val parent = need(n.parentUnlessRoot, Code.IS_ROOT) { "the root is never in the trash" }
+    ensure(n.isDeleted, Code.NOT_IN_TRASH) { "not soft-deleted" }
     // the stored name is valid; a sealed one reads as empty while locked
-    if (newName != null) checkName(newName)
+    ensure(newName == null || isValidName(newName), Code.INVALID_NAME) { "invalid name" }
     // a new name of a sealed node is sealed
-    keyForName(newName != null && n.nameSealed, parent, n.nameSealed, id)
+    if (keyNeededForName(newName != null && n.nameSealed, parent, n.nameSealed, id)) requireKey() // NOT_ENC., LOCKED
     val (plain, mac) = if (newName != null) newName to nameMac(newName) else ownName(n)
-    if (nameTaken(parent, plain, mac, id)) throw fail(Code.NAME_TAKEN, "the name exists in $parent")
-    if (newName == null) {
-        modify(id, "deleted_at = NULL, changed_at = ?", now)
+    ensure(!nameTaken(parent, plain, mac, id), Code.NAME_TAKEN) { "the name exists in $parent" }
+    return RestorePlan(id, newName, n.nameSealed)
+}
+
+internal fun Session.applyRestore(p: RestorePlan, now: Long) {
+    if (p.name == null) {
+        modify(p.id, "deleted_at = NULL, changed_at = ?", now)
     } else {
-        val (value, newMac) = storedName(id, newName, n.nameSealed)
-        modify(id, "name = ?, name_mac = ?, deleted_at = NULL, changed_at = ?", value, newMac, now)
+        val (value, mac) = storedName(p.id, p.name, p.sealed)
+        modify(p.id, "name = ?, name_mac = ?, deleted_at = NULL, changed_at = ?", value, mac, now)
     }
 }
 
-internal fun Session.purge(id: Id) {
-    val n = existing(id)
-    if (n.isRoot) throw fail(Code.IS_ROOT, "the root cannot be deleted")
-    if (subtreeHasNonDeletable(id)) {
-        throw fail(Code.NOT_DELETABLE, "the node or something inside it is not deletable")
-    }
+/** The checks of `purge`, in the order of SPECIFICATION 3.3. */
+internal fun Session.checkPurge(id: Id) {
+    val n = need(nodeOrNull(id), Code.NOT_FOUND) { "no node $id" }
+    ensure(!n.isRoot, Code.IS_ROOT) { "the root cannot be deleted" }
+    ensure(!subtreeHasNonDeletable(id), Code.NOT_DELETABLE) { "the node or something inside it is not deletable" }
+}
+
+internal fun Session.applyPurge(id: Id) {
     execute("DELETE FROM nodes WHERE id = ?", id)
 }
 
-internal fun Session.setDeletable(id: Id, deletable: Boolean, now: Long) {
-    val n = existing(id)
-    if (n.isRoot) throw fail(Code.IS_ROOT, "the root has no flags")
-    if (n.isDeletable == deletable) return
+/** The checks of `set_deletable`, in the order of SPECIFICATION 3.3; whether it changes the node. */
+internal fun Session.checkSetDeletable(id: Id, deletable: Boolean): Boolean {
+    val n = need(nodeOrNull(id), Code.NOT_FOUND) { "no node $id" }
+    ensure(!n.isRoot, Code.IS_ROOT) { "the root has no flags" }
+    return n.isDeletable != deletable
+}
+
+internal fun Session.applySetDeletable(id: Id, deletable: Boolean, now: Long) {
     modify(id, "is_deletable = ?, changed_at = ?", deletable, now)
 }
 
-internal fun Session.setWritable(id: Id, writable: Boolean, now: Long) {
-    val n = existing(id)
-    if (n.isRoot) throw fail(Code.IS_ROOT, "the root has no flags")
-    if (!n.isFile) throw fail(Code.NOT_A_FILE, "node $id is not a file")
-    if (n.isWritable == writable) return
+/** The checks of `set_writable`, in the order of SPECIFICATION 3.3; whether it changes the file. */
+internal fun Session.checkSetWritable(id: Id, writable: Boolean): Boolean {
+    val n = need(nodeOrNull(id), Code.NOT_FOUND) { "no node $id" }
+    ensure(!n.isRoot, Code.IS_ROOT) { "the root has no flags" }
+    ensure(n.isFile, Code.NOT_A_FILE) { "node $id is not a file" }
+    return n.isWritable != writable
+}
+
+internal fun Session.applySetWritable(id: Id, writable: Boolean, now: Long) {
     modify(id, "is_writable = ?, changed_at = ?", writable, now)
 }
 
@@ -263,29 +307,33 @@ internal fun Session.ownName(n: Node): Pair<String?, ByteArray?> {
 }
 
 /**
- * Requires the key to seal a name ([seal]), or to compare a name that is sealed (or not, [sealed]) with the names in
- * [parent]: when one there, other than [except] and not soft-deleted, is of the other kind.
+ * Whether the key is needed to seal a name ([seal]), or to compare a name that is sealed (or not, [sealed]) with the
+ * names in [parent]: when one there, other than [except] and not soft-deleted, is of the other kind.
  */
-internal fun Session.keyForName(seal: Boolean, parent: Id, sealed: Boolean, except: Id) {
-    if (!seal &&
-        !flag(
-            "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND id <> ? " +
-                "AND (typeof(name) = 'blob') <> ?)",
-            parent,
-            except,
-            sealed,
-        )
-    ) {
-        return
-    }
-    requireKey()
+internal fun Session.keyNeededForName(seal: Boolean, parent: Id, sealed: Boolean, except: Id): Boolean = seal ||
+    flag(
+        "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND id <> ? " +
+            "AND (typeof(name) = 'blob') <> ?)",
+        parent,
+        except,
+        sealed,
+    )
+
+/** Whether the current name of [n] is taken in [parent] ([nameTaken]). */
+internal fun Session.ownNameTaken(n: Node, parent: Id): Boolean {
+    val (plain, mac) = ownName(n)
+    return nameTaken(parent, plain, mac, n.id)
 }
 
-/** The `name` and `name_mac` columns of a node's name. */
+/**
+ * The `name` and `name_mac` columns of a node's name, in the writes of an operation: its checks made sure the name is
+ * valid and, if it is sealed, the container unlocked.
+ */
 internal fun Session.storedName(id: Id, name: String, sealed: Boolean): Pair<SqlValue, ByteArray?> {
     if (!sealed) return SqlValue.text(name) to null
-    val bytes = utf8OrNull(name) ?: throw fail(Code.INVALID_NAME, "invalid name")
-    return SqlValue.Blob(seal(nameContext(id), bytes)) to nameMac(name)
+    val key = plannedKey()
+    val bytes = utf8OrNull(name) ?: throw InternalException("a checked name is not valid UTF-8")
+    return SqlValue.Blob(sealFor(key, nameContext(id), bytes)) to key.nameMac(bytes)
 }
 
 /** Whether [id] is [target] or one of its ancestors. */

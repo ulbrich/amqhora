@@ -105,17 +105,7 @@ func (g NodeProperties) All(ctx context.Context, node ID) (props map[string]stri
 func (g NodeProperties) Set(ctx context.Context, node ID, key, value string) error {
 	c := g.c
 	return c.change(ctx, func(int64) error {
-		if _, err := c.existing(ctx, node); err != nil {
-			return err
-		}
-		if len(key) < 1 || len(key) > maxPropertyKeyBytes || !utf8.ValidString(key) {
-			return fail(CodeInvalidProperty, "invalid property key %q", key)
-		}
-		if len(value) > maxPropertyValueBytes || !utf8.ValidString(value) {
-			return fail(CodeInvalidProperty, "invalid value for property %q", key)
-		}
-		same, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM node_properties WHERE node_id = ? AND key = ? "+
-			"AND typeof(value) = 'text' AND value = ?)", node[:], key, value)
+		same, err := c.checkSetNodeProperty(ctx, node, key, value)
 		if err != nil || same {
 			return err
 		}
@@ -125,12 +115,30 @@ func (g NodeProperties) Set(ctx context.Context, node ID, key, value string) err
 	})
 }
 
+// checkSetNodeProperty runs the checks of NodeProperties.Set; same is true
+// if the property has the value. Order: SPECIFICATION 3.3, set_node_property.
+func (c *Container) checkSetNodeProperty(ctx context.Context, node ID, key, value string) (same bool, err error) {
+	if _, err := c.existing(ctx, node); err != nil { // NOT_FOUND
+		return false, err
+	}
+	if err := ensure(len(key) >= 1 && len(key) <= maxPropertyKeyBytes && utf8.ValidString(key), CodeInvalidProperty,
+		"invalid property key %q", key); err != nil {
+		return false, err
+	}
+	if err := ensure(len(value) <= maxPropertyValueBytes && utf8.ValidString(value), CodeInvalidProperty,
+		"invalid value for property %q", key); err != nil {
+		return false, err
+	}
+	return c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM node_properties WHERE node_id = ? AND key = ? "+
+		"AND typeof(value) = 'text' AND value = ?)", node[:], key, value)
+}
+
 // Remove removes a property of a node; nothing happens if it is not set. It
 // returns ErrNotFound for an unknown node.
 func (g NodeProperties) Remove(ctx context.Context, node ID, key string) error {
 	c := g.c
 	return c.change(ctx, func(int64) error {
-		if _, err := c.existing(ctx, node); err != nil {
+		if _, err := c.existing(ctx, node); err != nil { // NOT_FOUND: SPECIFICATION 3.3, remove_node_property
 			return err
 		}
 		_, err := c.conn.ExecContext(ctx, "DELETE FROM node_properties WHERE node_id = ? AND key = ?", node[:], key)
@@ -183,14 +191,8 @@ func ValidExtensionName(name string) bool {
 // changes nothing.
 func (g Extensions) Register(ctx context.Context, name, purpose, owner string) error {
 	c := g.c
-	if !ValidExtensionName(name) {
-		return fail(CodeInvalidTable, "%q is not x_… or cache_… with a-z, 0-9 and _", name)
-	}
-	if len(purpose) < 1 || len(purpose) > maxExtensionPurposeBytes || !utf8.ValidString(purpose) {
-		return fail(CodeInvalidProperty, "the purpose of %s must have 1 to %d bytes of UTF-8", name, maxExtensionPurposeBytes)
-	}
-	if len(owner) > maxExtensionOwnerBytes || !utf8.ValidString(owner) {
-		return fail(CodeInvalidProperty, "the owner of %s must have at most %d bytes of UTF-8", name, maxExtensionOwnerBytes)
+	if err := checkRegister(name, purpose, owner); err != nil {
+		return err
 	}
 	var ownerArg any
 	if owner != "" {
@@ -207,6 +209,20 @@ func (g Extensions) Register(ctx context.Context, name, purpose, owner string) e
 			name, purpose, ownerArg, now)
 		return err
 	})
+}
+
+// checkRegister runs the checks of Extensions.Register. Order:
+// SPECIFICATION 3.3, register_extension.
+func checkRegister(name, purpose, owner string) error {
+	if err := ensure(ValidExtensionName(name), CodeInvalidTable, "%q is not x_… or cache_… with a-z, 0-9 and _", name); err != nil {
+		return err
+	}
+	if err := ensure(len(purpose) >= 1 && len(purpose) <= maxExtensionPurposeBytes && utf8.ValidString(purpose),
+		CodeInvalidProperty, "the purpose of %s must have 1 to %d bytes of UTF-8", name, maxExtensionPurposeBytes); err != nil {
+		return err
+	}
+	return ensure(len(owner) <= maxExtensionOwnerBytes && utf8.ValidString(owner), CodeInvalidProperty,
+		"the owner of %s must have at most %d bytes of UTF-8", name, maxExtensionOwnerBytes)
 }
 
 // Get returns the register's entry for a table; ok is false if there is none.

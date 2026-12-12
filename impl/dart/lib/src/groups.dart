@@ -224,13 +224,19 @@ final class AmqhoraEncryption {
   void removeKey(NodeId id) => _c._removeKey(id);
 
   /// The passwords and keys that unlock the container, by ID.
-  List<AmqhoraKeyInfo> keys() => _c._keys();
+  List<AmqhoraKeyInfo> get keys => _c._keys();
 
   /// Unlocks the container with a password: `NOT_ENCRYPTED` if it has none,
   /// `WRONG_KEY` if the password unlocks nothing.
+  ///
+  /// Argon2id runs with no lock held, and the key is taken only if the
+  /// password or key it opened is still stored as it was. Another connection
+  /// may replace it meanwhile; after two such tries the third runs in a read
+  /// transaction, so unlocking can hold the lock for one derivation when keys
+  /// change concurrently.
   void unlock(String password) => _c._unlockWithPassword(password);
 
-  /// Unlocks the container with a key added by [addKey].
+  /// Unlocks the container with a key added by [addKey], as [unlock] does.
   void unlockWithKey(Uint8List key) => _c._unlockWithKey(key);
 
   /// Forgets the data key. Sealed names, comments and authors read as empty
@@ -238,7 +244,10 @@ final class AmqhoraEncryption {
   void lock() => _c._lock();
 
   /// Whether this connection holds the data key. Opening leaves a container
-  /// locked.
+  /// locked. A key that another connection has replaced is forgotten first;
+  /// if the file cannot be read for that check, the answer is the key held.
+  /// The check reads the file, so while another connection writes it may
+  /// wait up to the busy timeout (5 seconds) before it answers.
   bool get isUnlocked => _c._isUnlocked;
 
   /// Seals what is plain in [node] and everything below it, also in the
@@ -290,7 +299,7 @@ final class AmqhoraSignatures {
   SignatureStatus verify(SignatureId id) => _c._verifySignature(id);
 
   /// Every signature, oldest first.
-  List<AmqhoraSignature> all() => _c._signatureList();
+  List<AmqhoraSignature> get all => _c._signatureList();
 
   /// The signatures of one version, oldest first.
   List<AmqhoraSignature> ofVersion(VersionId version) => _c._versionSignatures(version);
@@ -348,4 +357,65 @@ final class AmqhoraMaintenance {
   /// The container's state in the canonical form of the conformance tests
   /// (`conformance/README.md`), for tests and debugging.
   Map<String, Object?> dump() => _c._dump();
+}
+
+/// Exporting to and importing from the file system and other archive
+/// formats ([AmqhoraContainer.exchange]).
+final class AmqhoraExchange {
+  const AmqhoraExchange._(this._c);
+
+  final AmqhoraContainer _c;
+
+  /// Writes the current content of everything in [from] (the root by
+  /// default) to [path]: a folder with files and subfolders, a ZIP file or an
+  /// SQLite Archive. A file without content becomes an empty file; times are
+  /// those of the current versions. Sealed names and content need the key
+  /// (`LOCKED`). Returns the number of files written.
+  ///
+  /// [from] and what is exported must not be in the trash: `IN_TRASH` if
+  /// [from] is, and what is inside a folder in the trash is left out.
+  ///
+  /// Throws a [FileSystemException] if [path] exists. For a folder it
+  /// throws an [UnportableNameException], before anything is written, if a
+  /// name is not a portable file name (one of `\ : * ? " < > |`, a dot or
+  /// space at the end, a name Windows reserves such as `CON` or `nul.txt`) or
+  /// two names in one folder differ only in case. A ZIP file that would need
+  /// ZIP64 throws a [TooLargeForZipException], also before anything is
+  /// written. The folder is filled under a temporary name next to
+  /// [path] and renamed at the end; ZIP and SQLite Archive files are created
+  /// only if [path] does not exist. On failure nothing is left at [path], and
+  /// nothing that was there before is touched.
+  int exportTo(String path, {required AmqhoraArchive format, NodeId? from}) =>
+      _c._exportTo(path, format: format, from: from);
+
+  /// Imports a folder of the file system, a ZIP file or an SQLite Archive
+  /// into the folder [into] (the root by default), in one transaction: all
+  /// of it or nothing. Folders that exist already are reused; a file whose
+  /// name is taken fails with `NAME_TAKEN`, a name that breaks the rules
+  /// (2.2) with `INVALID_NAME`. Every file gets one version with its content
+  /// and the media type [mediaTypeOf] gives for its path, by default
+  /// `application/octet-stream`. [mediaTypeOf] runs for every file before
+  /// the import starts, so it sees the container as it was before and may
+  /// use it. With [sealed], names and content are sealed. Symbolic links are
+  /// skipped. Returns the number of files.
+  ///
+  /// First the archive is opened and its directory read, then [into] is
+  /// checked, then the structure of the whole archive, then each entry in
+  /// archive order (a folder's entries by the bytes of their names): its
+  /// names, depth and content. A name that is not UTF-8 is `INVALID_NAME` at
+  /// its entry; [mediaTypeOf] sees such a name with a lone surrogate.
+  ///
+  /// Archives are untrusted: content is read, inflated and stored one piece
+  /// at a time, so a large entry never has to fit in memory. A damaged
+  /// archive, an entry that inflates to more or less than it declares, and an
+  /// SQLite Archive whose `sqlar` is not a table or holds values of the wrong
+  /// type throw a [DamagedArchiveException], as does a file of a folder that
+  /// changes or is replaced while it is imported.
+  int importFrom(
+    String path, {
+    required AmqhoraArchive format,
+    NodeId? into,
+    bool sealed = false,
+    String Function(String path)? mediaTypeOf,
+  }) => _c._importFrom(path, format: format, into: into, sealed: sealed, mediaTypeOf: mediaTypeOf);
 }

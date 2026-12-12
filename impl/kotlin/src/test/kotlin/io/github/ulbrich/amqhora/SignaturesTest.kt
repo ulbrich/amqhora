@@ -78,6 +78,29 @@ class SignaturesTest {
         }
     }
 
+    // A signer whose signature does not verify with its own public key stores nothing.
+    @Test
+    fun aSignatureThatDoesNotVerifyIsNotStored() {
+        val right = key()
+        val wrong = SigningKey.fromSeed(ByteArray(32) { 9 })
+        val mixed =
+            object : Ed25519Signer {
+                override fun publicKey(): ByteArray = right.publicKey()
+
+                override fun sign(message: ByteArray): ByteArray = wrong.sign(message)
+            }
+        val (c, _) = testContainer()
+        c.use {
+            val file = c.createFile(Id.ROOT, "a.txt")
+            val v = c.write(file, "hello".toByteArray(), "text/plain")
+            val before = c.maintenance.dump()
+            assertFailsWith<InvalidArgumentException> { c.signatures.signContainer(mixed) }
+            assertFailsWith<InvalidArgumentException> { c.signatures.signVersion(file, v, mixed) }
+            assertEquals(before, c.maintenance.dump())
+            assertEquals(SignatureStatus.VALID, c.signatures.verify(c.signatures.signVersion(file, v, right)))
+        }
+    }
+
     // A forged signature or payload is invalid. (Version metadata cannot change: the schema's triggers forbid it.)
     @Test
     fun tamperedSignatures() {

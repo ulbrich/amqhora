@@ -82,7 +82,9 @@ onto an existing file, the source's content becomes a new version of it.
 From host: DEST an existing file gets a new version; into an existing folder DEST
 (or one written with a trailing /) files are created or updated by name;
 otherwise a new file is made at DEST.
-To host: never overwrites a local file without -f/--force.
+To host: never overwrites a local file without -f/--force; -f replaces a
+symbolic link at the target with the file. Never onto the container itself
+or its -journal, -wal or -shm file, nor from it (SAME_FILE).
 DEST must be a folder or directory if there are several SRCs. Folders and
 directories need -r.
 

@@ -378,56 +378,48 @@ theorem VersionInv.setVersionDeleted {s : State} (vinv : VersionInv s) (version 
 theorem createNode_fresh {kind id parent name sealed now s s'}
     (h : createNode kind id parent name sealed now s = .ok s') :
     s.idUsed id = false := by
-  simp only [createNode, requireKey] at h
-  op_cases h
-
-theorem versionOf_ok {file version s v} (h : versionOf file version s = .ok v) :
-    s.findVersion? version = some v ∧ v.node = file := by
-  simp only [versionOf] at h
+  simp only [createNode] at h
   op_cases h
 
 theorem writeAs_shape {sealed file vid content mediaType comment createdBy now s s'}
     (h : writeAs sealed file vid content mediaType comment createdBy now s = .ok s') :
     ∃ n blob, s.find? file = some n ∧ n.kind = .file ∧ s.idUsed vid = false ∧ s.idBuried vid = false ∧
       s' = prune file (addVersion file vid blob mediaType comment createdBy now s) := by
-  simp only [writeAs, checkWritable, checkVersionLength, requireKey] at h
+  simp only [writeAs] at h
   op_cases h
-  all_goals exact ⟨_, (fileNode_ok ‹_›).1, (fileNode_ok ‹_›).2, _, h.symm⟩
+  all_goals exact ⟨_, h.symm⟩
 
 theorem revert_shape {file version vid comment createdBy now s s'}
     (h : revert file version vid comment createdBy now s = .ok s') :
     ∃ n blob mediaType, s.find? file = some n ∧ n.kind = .file ∧ s.idUsed vid = false ∧
       s.idBuried vid = false ∧
       s' = prune file (addVersion file vid blob mediaType comment createdBy now s) := by
-  simp only [revert, checkWritable, checkVersionLength, requireKey] at h
+  simp only [revert] at h
   op_cases h
-  all_goals exact ⟨_, (fileNode_ok ‹_›).1, (fileNode_ok ‹_›).2, _, _, h.symm⟩
+  all_goals exact ⟨_, _, h.symm⟩
 
 theorem setHead_shape {file version now s s'} (h : setHead file version now s = .ok s') :
     s' = s ∨ ∃ n v, s.find? file = some n ∧ n.kind = .file ∧ s.findVersion? version = some v ∧
       v.node = file ∧
       v.deletedAt = none ∧ s' = s.modify file (fun n => { n with head := some version, updatedAt := now }) := by
-  simp only [setHead, checkWritable] at h
+  simp only [setHead] at h
   op_cases h
-  all_goals exact .inr ⟨_, (fileNode_ok ‹_›).1, (fileNode_ok ‹_›).2, _, (versionOf_ok ‹_›).1,
-    (versionOf_ok ‹_›).2, by assumption⟩
 
 theorem softDeleteVersion_shape {file version now s s'} (h : softDeleteVersion file version now s = .ok s') :
     ∃ n v, s.find? file = some n ∧ s.findVersion? version = some v ∧ v.node = file ∧ n.head ≠ some version ∧
       s' = s.setVersionDeleted version (some now) := by
-  simp only [softDeleteVersion, checkWritable] at h
+  simp only [softDeleteVersion] at h
   op_cases h
-  all_goals exact ⟨_, (fileNode_ok ‹_›).1, _, (versionOf_ok ‹_›).1, (versionOf_ok ‹_›).2, by assumption⟩
 
 theorem restoreVersion_shape {file version s s'} (h : restoreVersion file version s = .ok s') :
     s' = s.setVersionDeleted version none := by
-  simp only [restoreVersion, checkWritable] at h
+  simp only [restoreVersion] at h
   op_cases h
   all_goals exact h.symm
 
 theorem setKeepCopies_shape {file value now s s'} (h : setKeepCopies file value now s = .ok s') :
     s' = s ∨ s' = prune file (s.modify file (fun n => { n with keepCopies := value, changedAt := now })) := by
-  simp only [setKeepCopies, checkWritable] at h
+  simp only [setKeepCopies] at h
   op_cases h
 
 /-- What the operations that change neither nodes nor versions keep. -/
@@ -438,51 +430,13 @@ def SameTree (s s' : State) : Prop :=
 theorem SameTree.inv {s s' : State} (h : SameTree s s') (vinv : VersionInv s) : VersionInv s' :=
   vinv.of_eq h.1 h.2.1 h.2.2.1 h.2.2.2
 
-macro "same_tree" h:ident : tactic => `(tactic| (
-  op_cases $h:ident
-  all_goals first | exact ⟨rfl, rfl, rfl, rfl⟩ | (subst $h:ident; exact ⟨rfl, rfl, rfl, rfl⟩)))
-
-theorem setProperty_same {key value s s'} (h : setProperty key value s = .ok s') : SameTree s s' := by
-  simp only [setProperty] at h; same_tree h
-theorem removeProperty_same {key s s'} (h : removeProperty key s = .ok s') : SameTree s s' := by
-  simp only [removeProperty] at h; same_tree h
-theorem setNodeProperty_same {id key value s s'} (h : setNodeProperty id key value s = .ok s') : SameTree s s' := by
-  simp only [setNodeProperty] at h; same_tree h
-theorem removeNodeProperty_same {id key s s'} (h : removeNodeProperty id key s = .ok s') : SameTree s s' := by
-  simp only [removeNodeProperty] at h; same_tree h
-theorem registerExtension_same {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') : SameTree s s' := by
-  simp only [registerExtension] at h; same_tree h
-theorem removeExtension_same {name s s'} (h : removeExtension name s = .ok s') : SameTree s s' := by
-  simp only [removeExtension] at h; same_tree h
-theorem gcBlobs_same {s s'} (h : gcBlobs s = .ok s') : SameTree s s' := by
-  simp only [gcBlobs] at h; same_tree h
-theorem setPreview_same {node image maxPx now s s'} (h : setPreview node image maxPx now s = .ok s') :
-    SameTree s s' := by
-  simp only [setPreview, requireKey] at h; same_tree h
-theorem useAsContainerPreview_same {node now s s'} (h : useAsContainerPreview node now s = .ok s') :
-    SameTree s s' := by
-  simp only [useAsContainerPreview, requireKey] at h; same_tree h
-theorem removePreviews_same {node s s'} (h : removePreviews node s = .ok s') : SameTree s s' := by
-  simp only [removePreviews] at h; same_tree h
-theorem signVersion_same {file version sid signer publicKey now s s'}
-    (h : signVersion file version sid signer publicKey now s = .ok s') : SameTree s s' := by
-  simp only [signVersion] at h; same_tree h
-theorem signContainer_same {sid signer publicKey now s s'}
-    (h : signContainer sid signer publicKey now s = .ok s') : SameTree s s' := by
-  simp only [signContainer] at h; same_tree h
-theorem addKey_same {wid secret label dataKey keyId now s s'}
-    (h : addKey wid secret label dataKey keyId now s = .ok s') : SameTree s s' := by
-  simp only [addKey] at h; same_tree h
-theorem unlock_same {secret s s'} (h : unlock secret s = .ok s') : SameTree s s' := by
-  simp only [unlock] at h; same_tree h
-theorem lock_same {s s'} (h : lock s = .ok s') : SameTree s s' := by
-  simp only [lock] at h; same_tree h
-theorem removeKey_same {wid s s'} (h : removeKey wid s = .ok s') : SameTree s s' := by
-  simp only [removeKey] at h; same_tree h
+theorem SameTree.of_frame {ps : List Part} {s s' : State} (fr : Frame ps s s')
+    (h : .nodes ∉ ps ∧ .versions ∉ ps ∧ .tombstones ∉ ps ∧ .versionTombstones ∉ ps) : SameTree s s' :=
+  ⟨fr.nodes h.1, fr.versions h.2.1, fr.tombstones h.2.2.1, fr.versionTombstones h.2.2.2⟩
 
 theorem sealNode_tombstones {id s s'} (h : sealNode id s = .ok s') :
     s'.tombstones = s.tombstones ∧ s'.versionTombstones = s.versionTombstones := by
-  simp only [sealNode, requireKey] at h
+  simp only [sealNode] at h
   op_cases h
   all_goals (subst h; exact ⟨rfl, rfl⟩)
 
@@ -491,7 +445,7 @@ theorem rekey_shape {wid secret label dataKey keyId now s s'}
     ∃ g : Version → Version, (∀ v, (g v).id = v.id ∧ (g v).node = v.node ∧ (g v).deletedAt = v.deletedAt) ∧
       s'.nodes = s.nodes ∧ s'.versions = s.versions.map g ∧ s'.tombstones = s.tombstones ∧
       s'.versionTombstones = s.versionTombstones := by
-  simp only [rekey, requireKey] at h
+  simp only [rekey] at h
   op_cases h
   all_goals (subst h; refine ⟨_, ?_, rfl, rfl, rfl, rfl⟩; intro v; exact ⟨rfl, rfl, rfl⟩)
 
@@ -501,8 +455,7 @@ theorem rekey_shape {wid secret label dataKey keyId now s s'}
 theorem copy_rest {id parent name ids now s s'} (h : copy id parent name ids now s = .ok s') :
     s'.versions = s.versions ++ s.copyVersions (assignIds (s.copyPlan (s.nodes.length + 1) id) ids) now ∧
       s'.tombstones = s.tombstones ∧ s'.versionTombstones = s.versionTombstones := by
-  simp only [copy, requireKey] at h
-  generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at h ⊢
+  simp only [copy] at h
   op_cases h
   all_goals (subst h; exact ⟨rfl, rfl, rfl⟩)
 
@@ -606,7 +559,7 @@ theorem copy_versions {id parent name ids now s s'} (inv : TreeInv s) (vinv : Ve
   generalize s.copyPlan (s.nodes.length + 1) id = L at hfr ht hs hvs hLspec hhead hfst
   generalize assignIds L ids = plan at hfr ht hs hvs hhead hfst
   generalize name.getD n.name = newName at hv ht hs
-  obtain ⟨hfresh, hfnd⟩ := checkFresh_ok hfr
+  obtain ⟨hfresh, hfnd⟩ := hfr
   rw [copyVersions_eq] at hvs
   have hinS : ∀ e ∈ plan, e.1 ∈ s.nodes := fun e he => (hLspec e.1 (hfst ▸ List.mem_map_of_mem he)).1
   have hpk2 : (plan.map (·.2.1)).Nodup := hfnd.sublist (map_sublist_freshIds plan)
@@ -762,7 +715,7 @@ theorem createNode_versions {kind id parent name sealed now s s'} (vinv : Versio
 theorem emptyTrash_eq {s s'} (h : emptyTrash s = .ok s') :
     s' = (s.removeNodes (s.trashedNodes.map (·.id))).removeVersions
       (s.removeNodes (s.trashedNodes.map (·.id))).trashedVersions := by
-  simp only [emptyTrash, pure, Except.pure, Except.ok.injEq] at h
+  simp only [emptyTrash, runChecks, Except.ok.injEq] at h
   exact h.symm
 
 theorem VersionInv.trashed_no_head {s : State} (vinv : VersionInv s) :
@@ -780,60 +733,54 @@ theorem VersionInv.trashed_no_head {s : State} (vinv : VersionInv s) :
 invariants are needed for `copy`). -/
 theorem op_versionInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : VersionInv s)
     (h : op.apply s = .ok s') : VersionInv s' := by
-  cases op with
-  | createFolder => exact createNode_versions vinv h
-  | createFile => exact createNode_versions vinv h
-  | rename =>
+  cases op
+  case createFolder => exact createNode_versions vinv h
+  case createFile => exact createNode_versions vinv h
+  case rename =>
     rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩
     · exact vinv
     · exact vinv.modify _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | move =>
+  case move =>
     rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩
     · exact vinv
     · exact vinv.modify _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | moveAs =>
+  case moveAs =>
     rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩
     · exact vinv
     · exact vinv.modify _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | softDelete =>
+  case softDelete =>
     obtain ⟨_, _, _, rfl⟩ := softDelete_checks h
     exact vinv.modify _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | restore =>
+  case restore =>
     obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h
     exact vinv.modify _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | purge =>
+  case purge =>
     obtain ⟨-, rfl⟩ := purge_ok h
     refine vinv.removeNodes _ fun i hi => ?_
     obtain ⟨m, hm, rfl⟩ := List.mem_map.1 hi
     exact ⟨m, (List.mem_filter.1 hm).1, rfl⟩
-  | setDeletable =>
+  case setDeletable =>
     rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩
     · exact vinv
     · exact vinv.modify _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | setWritable =>
+  case setWritable =>
     rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩
     · exact vinv
     · exact vinv.modify _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  | write =>
+  case write =>
     obtain ⟨n, blob, hn, hk, hu, hb, rfl⟩ := writeAs_shape h
     exact (vinv.addVersion hn hk hu hb blob _ _ _ _).prune _
-  | setHead file version now =>
+  case setHead file version now =>
     rcases setHead_shape h with rfl | ⟨n, v, hn, hk, hv, hvn, hvd, rfl⟩
     · exact vinv
     · have hvm : v ∈ s.versions := List.mem_of_find?_eq_some hv
       have hvid : v.id = version := by simpa using List.find?_some hv
       exact vinv.setHead hn hk [] (by simpa using vinv.ids) (by simp) (by simp)
         (List.mem_append_left _ hvm) hvid hvn hvd _ rfl (by simp [State.modify]) rfl rfl
-  | revert =>
+  case revert =>
     obtain ⟨n, blob, mt, hn, hk, hu, hb, rfl⟩ := revert_shape h
     exact (vinv.addVersion hn hk hu hb blob _ _ _ _).prune _
-  | setProperty => exact (setProperty_same h).inv vinv
-  | removeProperty => exact (removeProperty_same h).inv vinv
-  | setNodeProperty => exact (setNodeProperty_same h).inv vinv
-  | removeNodeProperty => exact (removeNodeProperty_same h).inv vinv
-  | registerExtension => exact (registerExtension_same h).inv vinv
-  | removeExtension => exact (removeExtension_same h).inv vinv
-  | softDeleteVersion file version now =>
+  case softDeleteVersion file version now =>
     obtain ⟨n, v, hn, hv, hvn, hnh, rfl⟩ := softDeleteVersion_shape h
     refine vinv.setVersionDeleted _ _ (.inr fun m hm hmh => ?_)
     obtain ⟨-, w, hw, hwid, hwnode, -⟩ := vinv.heads m hm version hmh
@@ -845,37 +792,26 @@ theorem op_versionInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : Version
     have : m = n := eq_of_id_eq vinv.nodeIds hm hnm (hwnode.symm.trans (hvn.trans hnid.symm))
     subst this
     exact hnh hmh
-  | restoreVersion =>
+  case restoreVersion =>
     rw [restoreVersion_shape h]
     exact vinv.setVersionDeleted _ _ (.inl rfl)
-  | setKeepCopies file value now =>
+  case setKeepCopies file value now =>
     rcases setKeepCopies_shape h with rfl | rfl
     · exact vinv
     · exact (vinv.modify file (fun n => { n with keepCopies := value, changedAt := now })
         fun _ => ⟨rfl, rfl, rfl⟩).prune file
-  | emptyTrash =>
+  case emptyTrash =>
     rw [emptyTrash_eq h]
     have v1 := vinv.removeNodes (s.trashedNodes.map (·.id)) fun i hi => by
       obtain ⟨m, hm, rfl⟩ := List.mem_map.1 hi
       exact ⟨m, (List.mem_filter.1 hm).1, rfl⟩
     exact v1.removeVersions _ v1.trashed_no_head
-  | gcBlobs => exact (gcBlobs_same h).inv vinv
-  | setPreview => exact (setPreview_same h).inv vinv
-  | useAsContainerPreview => exact (useAsContainerPreview_same h).inv vinv
-  | removePreviews => exact (removePreviews_same h).inv vinv
-  | signVersion => exact (signVersion_same h).inv vinv
-  | signContainer => exact (signContainer_same h).inv vinv
-  | verify => exact verify_ok h ▸ vinv
-  | addKey => exact (addKey_same h).inv vinv
-  | unlock => exact (unlock_same h).inv vinv
-  | lock => exact (lock_same h).inv vinv
-  | removeKey => exact (removeKey_same h).inv vinv
-  | createSealed => exact createNode_versions vinv h
-  | writeSealed =>
+  case createSealed => exact createNode_versions vinv h
+  case writeSealed =>
     obtain ⟨n, blob, hn, hk, hu, hb, rfl⟩ := writeAs_shape h
     exact (vinv.addVersion hn hk hu hb blob _ _ _ _).prune _
-  | copy => exact copy_versions inv vinv h
-  | sealNode =>
+  case copy => exact copy_versions inv vinv h
+  case sealNode =>
     obtain ⟨f, hf, hn⟩ := sealNode_nodes h
     obtain ⟨-, hv, -⟩ := sealNode_shape h
     obtain ⟨ht, hvt⟩ := sealNode_tombstones h
@@ -883,135 +819,23 @@ theorem op_versionInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : Version
     intro v; split
     · exact ⟨rfl, rfl, id⟩
     · exact ⟨rfl, rfl, id⟩
-  | rekey =>
+  case rekey =>
     obtain ⟨g, hg, hn, hv, ht, hvt⟩ := rekey_shape h
     exact vinv.map (fun n => n) g (by simp [hn]) (fun _ => ⟨rfl, rfl, rfl⟩) hv
       (fun v => ⟨(hg v).1, (hg v).2.1, fun hd => (hg v).2.2.trans hd⟩) ht hvt
-  | createFileWithContent =>
+  case createFileWithContent =>
     obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
     obtain ⟨n, blob, hn, hk, hu, hb, rfl⟩ := writeAs_shape h2
     exact ((createNode_versions vinv h1).addVersion hn hk hu hb blob _ _ _ _).prune _
+  all_goals exact (SameTree.of_frame (Op.frame h) (by untouched)).inv vinv
 
 theorem empty_versionInv (now : Time) (chunkSize : Nat) : VersionInv (State.empty now chunkSize) := by
   refine ⟨by simp [State.empty, Node.new], ?_, ?_, ?_, ?_⟩ <;> simp [State.empty, Node.new]
 
-theorem reachable_versionInv {s : State} (h : Reachable s) : TreeInv s ∧ VersionInv s := by
-  induction h with
-  | empty now chunkSize _ => exact ⟨empty_treeInv now chunkSize, empty_versionInv now chunkSize⟩
-  | step _ _ hop ih => exact ⟨op_treeInv ih.1 hop, op_versionInv ih.1 ih.2 hop⟩
-
-/-- In every container: unique node and version IDs, no version with the ID of
-a hard-deleted node or version, versions only of existing files, and valid
-heads: these checks of `State.wellFormed` hold. -/
-theorem reachable_versions_wellFormed {s : State} (h : Reachable s) :
-    s.idsUnique = true ∧ s.noTombstonedVersions = true ∧ s.headsValid = true ∧
-      s.versions.all (fun v => (s.find? v.node).any (·.kind == .file)) = true :=
-  have ⟨inv, vinv⟩ := reachable_versionInv h
-  ⟨vinv.idsUnique, vinv.noTombstonedVersions, vinv.headsValid, vinv.versionsOnFiles inv⟩
-
 /-! ### The chunk size never changes -/
 
-macro "chunk_same" h:ident : tactic => `(tactic| (
-  op_cases $h:ident
-  all_goals first | rfl | (subst $h:ident; rfl)))
-
-theorem setProperty_chunk {key value s s'} (h : setProperty key value s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [setProperty] at h; chunk_same h
-theorem removeProperty_chunk {key s s'} (h : removeProperty key s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [removeProperty] at h; chunk_same h
-theorem setNodeProperty_chunk {id key value s s'} (h : setNodeProperty id key value s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [setNodeProperty] at h; chunk_same h
-theorem removeNodeProperty_chunk {id key s s'} (h : removeNodeProperty id key s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [removeNodeProperty] at h; chunk_same h
-theorem registerExtension_chunk {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [registerExtension] at h; chunk_same h
-theorem removeExtension_chunk {name s s'} (h : removeExtension name s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [removeExtension] at h; chunk_same h
-theorem gcBlobs_chunk {s s'} (h : gcBlobs s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [gcBlobs] at h; chunk_same h
-theorem setPreview_chunk {node image maxPx now s s'} (h : setPreview node image maxPx now s = .ok s') :
-    s'.chunkSize = s.chunkSize := by
-  simp only [setPreview, requireKey] at h; chunk_same h
-theorem useAsContainerPreview_chunk {node now s s'} (h : useAsContainerPreview node now s = .ok s') :
-    s'.chunkSize = s.chunkSize := by
-  simp only [useAsContainerPreview, requireKey] at h; chunk_same h
-theorem removePreviews_chunk {node s s'} (h : removePreviews node s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [removePreviews] at h; chunk_same h
-theorem signVersion_chunk {file version sid signer publicKey now s s'}
-    (h : signVersion file version sid signer publicKey now s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [signVersion] at h; chunk_same h
-theorem signContainer_chunk {sid signer publicKey now s s'}
-    (h : signContainer sid signer publicKey now s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [signContainer] at h; chunk_same h
-theorem addKey_chunk {wid secret label dataKey keyId now s s'}
-    (h : addKey wid secret label dataKey keyId now s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [addKey] at h; chunk_same h
-theorem unlock_chunk {secret s s'} (h : unlock secret s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [unlock] at h; chunk_same h
-theorem lock_chunk {s s'} (h : lock s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [lock] at h; chunk_same h
-theorem removeKey_chunk {wid s s'} (h : removeKey wid s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [removeKey] at h; chunk_same h
-theorem sealNode_chunk {id s s'} (h : sealNode id s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [sealNode, requireKey] at h; chunk_same h
-theorem rekey_chunk {wid secret label dataKey keyId now s s'}
-    (h : rekey wid secret label dataKey keyId now s = .ok s') : s'.chunkSize = s.chunkSize := by
-  simp only [rekey, requireKey] at h; chunk_same h
-theorem copy_chunk {id parent name ids now s s'} (h : copy id parent name ids now s = .ok s') :
-    s'.chunkSize = s.chunkSize := by
-  simp only [copy, requireKey] at h
-  generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at h
-  chunk_same h
-
 /-- No operation changes the chunk size. -/
-theorem op_chunkSize {op : Op} {s s' : State} (h : op.apply s = .ok s') : s'.chunkSize = s.chunkSize := by
-  cases op with
-  | createFolder | createFile | createSealed => obtain ⟨-, -, rfl⟩ := createNode_ok h; rfl
-  | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩ <;> rfl
-  | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩ <;> rfl
-  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩ <;> rfl
-  | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; rfl
-  | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; rfl
-  | purge => obtain ⟨-, rfl⟩ := purge_ok h; rfl
-  | setDeletable => rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩ <;> rfl
-  | setWritable => rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩ <;> rfl
-  | write | writeSealed => obtain ⟨_, _, _, _, _, _, rfl⟩ := writeAs_shape h; rfl
-  | setHead => rcases setHead_shape h with rfl | ⟨_, _, _, _, _, _, _, rfl⟩ <;> rfl
-  | revert => obtain ⟨_, _, _, _, _, _, _, rfl⟩ := revert_shape h; rfl
-  | setProperty => exact setProperty_chunk h
-  | removeProperty => exact removeProperty_chunk h
-  | setNodeProperty => exact setNodeProperty_chunk h
-  | removeNodeProperty => exact removeNodeProperty_chunk h
-  | registerExtension => exact registerExtension_chunk h
-  | removeExtension => exact removeExtension_chunk h
-  | softDeleteVersion => obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h; rfl
-  | restoreVersion => rw [restoreVersion_shape h]; rfl
-  | setKeepCopies => rcases setKeepCopies_shape h with rfl | rfl <;> rfl
-  | emptyTrash => rw [emptyTrash_eq h]; rfl
-  | gcBlobs => exact gcBlobs_chunk h
-  | setPreview => exact setPreview_chunk h
-  | useAsContainerPreview => exact useAsContainerPreview_chunk h
-  | removePreviews => exact removePreviews_chunk h
-  | signVersion => exact signVersion_chunk h
-  | signContainer => exact signContainer_chunk h
-  | verify => rw [verify_ok h]
-  | addKey => exact addKey_chunk h
-  | unlock => exact unlock_chunk h
-  | lock => exact lock_chunk h
-  | removeKey => exact removeKey_chunk h
-  | copy => exact copy_chunk h
-  | sealNode => exact sealNode_chunk h
-  | rekey => exact rekey_chunk h
-  | createFileWithContent =>
-    obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
-    obtain ⟨-, -, rfl⟩ := createNode_ok h1
-    obtain ⟨_, _, _, _, _, _, rfl⟩ := writeAs_shape h2
-    rfl
-
-/-- The chunk size is valid in every container (`validChunkSize`). -/
-theorem reachable_validChunkSize {s : State} (h : Reachable s) : validChunkSize s.chunkSize = true := by
-  induction h with
-  | empty now chunkSize hc => exact hc
-  | step _ _ hop ih => rw [op_chunkSize hop]; exact ih
+theorem op_chunkSize {op : Op} {s s' : State} (h : op.apply s = .ok s') : s'.chunkSize = s.chunkSize :=
+  (Op.frame h).chunkSize
 
 end Amqhora

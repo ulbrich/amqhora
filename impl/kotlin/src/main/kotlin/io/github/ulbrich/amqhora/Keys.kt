@@ -6,17 +6,8 @@ import javax.crypto.spec.SecretKeySpec
 // Field encryption (SPECIFICATION 2.11): one random data key per container, stored only wrapped, once per password or app
 // key that unlocks it. The checks, and their order, follow `spec/Amqhora/Encryption.lean`.
 
-/** The size of the data key and of raw app keys: 256 bits. */
-public const val DATA_KEY_SIZE: Int = 32
-
-/** The longest password, in bytes of UTF-8. */
-public const val MAX_PASSWORD_BYTES: Int = 1024
-
 /** The encryption of sealed content and previews. */
 internal const val CIPHER = "xchacha20poly1305"
-
-/** Version byte, key ID, nonce and tag: 57 bytes. */
-internal const val SEALED_OVERHEAD = 1 + 16 + 24 + 16
 
 /** How a wrapping of the data key is unlocked. */
 public enum class Kdf(
@@ -46,7 +37,28 @@ public enum class Kdf(
  * @property label What it is, e.g. `recovery key`; `null` if none.
  * @property createdAt Unix milliseconds, UTC.
  */
-public data class KeyInfo(val id: Id, val keyId: Id, val kdf: Kdf, val label: String?, val createdAt: Long)
+public class KeyInfo internal constructor(
+    public val id: Id,
+    public val keyId: Id,
+    public val kdf: Kdf,
+    public val label: String?,
+    public val createdAt: Long,
+) {
+    private fun parts(): List<Any?> = listOf(id, keyId, kdf, label, createdAt)
+
+    override fun equals(other: Any?): Boolean = this === other || other is KeyInfo && parts() == other.parts()
+
+    override fun hashCode(): Int = parts().hashCode()
+
+    override fun toString(): String = describe(
+        "KeyInfo",
+        "id" to id,
+        "keyId" to keyId,
+        "kdf" to kdf,
+        "label" to label,
+        "createdAt" to createdAt,
+    )
+}
 
 /**
  * The data key of an unlocked container with the keys HKDF derives from it (SPECIFICATION 2.11). Its arrays are wiped by
@@ -148,14 +160,14 @@ internal sealed class Secret(val bytes: ByteArray) {
 
 /** `INVALID_KEY` without a valid password or key, `INVALID_TEXT` for a label over 1 KiB or not valid Unicode. */
 internal fun checkSecret(secret: Secret?, label: String): Secret {
-    if (secret == null || (secret is Secret.Password && !secret.valid)) {
-        throw fail(Code.INVALID_KEY, "a password has 1 to $MAX_PASSWORD_BYTES bytes, a key $DATA_KEY_SIZE")
+    val s = need(secret?.takeUnless { it is Secret.Password && !it.valid }, Code.INVALID_KEY) {
+        "a password has 1 to $MAX_PASSWORD_BYTES bytes, a key $DATA_KEY_SIZE"
     }
     val l = utf8OrNull(label)
-    if (l == null || l.size > MAX_CREATED_BY_BYTES) {
-        throw fail(Code.INVALID_TEXT, "the label is longer than $MAX_CREATED_BY_BYTES bytes or not valid Unicode")
+    ensure(l != null && l.size <= MAX_CREATED_BY_BYTES, Code.INVALID_TEXT) {
+        "the label is longer than $MAX_CREATED_BY_BYTES bytes or not valid Unicode"
     }
-    return secret
+    return s
 }
 
 /** The data key, or `NOT_ENCRYPTED` without any password or key, `LOCKED` with one. */
@@ -190,12 +202,20 @@ internal fun Session.nameMac(name: String): ByteArray? {
 /** Seals a value with the data key; `LOCKED` without it. */
 internal fun Session.seal(context: ByteArray, plain: ByteArray): ByteArray = sealFor(key(), context, plain)
 
+/**
+ * The data key in the writes of an operation, whose checks required it: without it, the plan is wrong
+ * ([InternalException]), not the container.
+ */
+internal fun Session.plannedKey(): DataKey =
+    key ?: throw InternalException("a sealed value was planned without the data key")
+
+/** Seals a value in the writes of an operation with [plannedKey]. */
+internal fun Session.sealPlanned(context: ByteArray, plain: ByteArray): ByteArray =
+    sealFor(plannedKey(), context, plain)
+
 /** Seals a value with [key]. */
 internal fun Session.sealFor(key: DataKey, context: ByteArray, plain: ByteArray): ByteArray =
-    sealWith(if (dryRun) ZERO_RANDOM else random, key.seal, key.id, context, plain)
-
-/** Zeros, for sealing in a [Session.dryRun], which keeps nothing it seals. */
-private val ZERO_RANDOM = RandomSource { it.fill(0) }
+    sealWith(random, key.seal, key.id, context, plain)
 
 /** Opens a value sealed with the data key: `LOCKED` without it, `CORRUPT` if it does not open. */
 internal fun Session.open(context: ByteArray, sealed: ByteArray): ByteArray {
@@ -231,15 +251,12 @@ internal fun Session.openName(id: Id, value: SqlValue): Pair<String?, Boolean> {
     return name to sealed
 }
 
-/** The stored value of a text column: `null` for empty text, sealed if [sealed]. */
-internal fun Session.sealText(sealed: Boolean, context: ByteArray, text: String): SqlValue? {
+/** The stored value of a text column: `null` for empty text, sealed with [key] if it is given. */
+internal fun Session.sealText(key: DataKey?, context: ByteArray, text: String): SqlValue? {
     if (text.isEmpty()) return null
-    if (!sealed) return SqlValue.text(text)
-    return SqlValue.Blob(seal(context, utf8OrNull(text) ?: throw fail(Code.INVALID_TEXT, "not valid Unicode")))
+    if (key == null) return SqlValue.text(text)
+    return SqlValue.Blob(sealFor(key, context, utf8OrNull(text) ?: throw InternalException("unchecked text")))
 }
-
-/** The keyed hash of sealed content: HMAC-SHA-256 with the content key. */
-internal fun Session.contentMac(content: ByteArray): ContentHash = ContentHash(hmacSha256(key().content, content))
 
 /** Draws a new data key from the random source: the key, then its key ID. */
 internal fun Session.newDataKey(): DataKey {
@@ -258,34 +275,40 @@ internal fun Session.newDataKey(): DataKey {
 internal class WrappedKey(val wid: Id, val keyId: ByteArray, val kdf: Kdf, val params: String?, val wrapped: ByteArray)
 
 /**
- * Wraps [key] with a password (Argon2id with a new salt, then a nonce) or a raw key (a nonce) for the wrapping [wid].
- * It does not read the file, so it can run before the write transaction: Argon2id takes long.
+ * The key-encryption key of a new wrapping, made in three steps so that Argon2id runs without the lock: [KekPlan.draw]
+ * under the lock draws the salt of a password from the random source, [derive] runs Argon2id (or copies a raw key)
+ * without it, and [Session.wrapWith] draws the nonce and seals under the lock again.
  */
-internal fun Session.wrapKey(wid: Id, key: DataKey, secret: Secret): WrappedKey {
-    val context = wrappingContext(wid)
-    return when (secret) {
-        is Secret.Raw -> WrappedKey(
-            wid,
-            key.id,
-            Kdf.RAW,
-            null,
-            sealWith(random, secret.bytes, key.id, context, key.key),
-        )
-        is Secret.Password -> {
-            val salt = ByteArray(SALT_SIZE)
-            random.fill(salt)
-            val p = Argon2Params(argon2MemoryKib, argon2Passes)
-            val kek = p.derive(secret.bytes, salt)
-            try {
-                WrappedKey(wid, key.id, Kdf.ARGON2ID, p.json(salt), sealWith(random, kek, key.id, context, key.key))
-            } finally {
-                kek.fill(0)
+internal class KekPlan private constructor(val secret: Secret, val params: Argon2Params?, val salt: ByteArray?) {
+    /** The key-encryption key, which the caller wipes. */
+    fun derive(): ByteArray = when (secret) {
+        is Secret.Raw -> secret.bytes.copyOf()
+        is Secret.Password -> params!!.derive(secret.bytes, salt!!)
+    }
+
+    companion object {
+        /** Draws the salt of a password with the costs of [s]; a raw key needs nothing. */
+        fun draw(s: Session, secret: Secret): KekPlan = when (secret) {
+            is Secret.Raw -> KekPlan(secret, null, null)
+            is Secret.Password -> {
+                val salt = ByteArray(SALT_SIZE)
+                s.random.fill(salt)
+                KekPlan(secret, Argon2Params(s.argon2MemoryKib, s.argon2Passes), salt)
             }
         }
     }
 }
 
-/** Stores a wrapping made by [wrapKey]. */
+/** Wraps [key] with [kek], derived by [plan], for the wrapping [wid]: draws the nonce. */
+internal fun Session.wrapWith(wid: Id, key: DataKey, plan: KekPlan, kek: ByteArray): WrappedKey = WrappedKey(
+    wid,
+    key.id,
+    plan.secret.kdf,
+    plan.salt?.let { plan.params?.json(it) },
+    sealWith(random, kek, key.id, wrappingContext(wid), key.key),
+)
+
+/** Stores a wrapping made by [wrapWith]. */
 internal fun Session.insertWrapping(w: WrappedKey, label: String, now: Long) {
     execute(
         "INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) " +
@@ -326,14 +349,21 @@ internal fun Session.wrappings(): List<Wrapping> {
     return all
 }
 
+/** [InterruptedOperationException] if the thread is interrupted; its interrupt status stays set. */
+internal fun checkInterrupted() {
+    if (Thread.currentThread().isInterrupted) throw InterruptedOperationException()
+}
+
 /**
- * Finds the data key that [secret] unwraps among [all] (from [wrappings]): `WRONG_KEY` if it unwraps none. A password
- * of the wrong length unlocks nothing, after the parameters of every password were checked as for any other
- * (`CORRUPT`).
+ * Finds the data key that [secret] unwraps among [all] (from [wrappings]), and the wrapping it came from: `WRONG_KEY`
+ * if it unwraps none. A password of the wrong length unlocks nothing, after the parameters of every password were
+ * checked as for any other (`CORRUPT`). Before each wrapping it tries, it stops with [InterruptedOperationException]
+ * if the thread is interrupted, whose interrupt status stays set.
  */
-internal fun findKey(all: List<Wrapping>, secret: Secret): DataKey {
+internal fun findKey(all: List<Wrapping>, secret: Secret): Pair<DataKey, Wrapping> {
     for (w in all) {
         if (w.kdf != secret.kdf) continue
+        checkInterrupted()
         val kek =
             when (secret) {
                 is Secret.Password -> {
@@ -351,7 +381,7 @@ internal fun findKey(all: List<Wrapping>, secret: Secret): DataKey {
             } ?: continue
         try {
             if (key.size != DATA_KEY_SIZE) throw fail(Code.CORRUPT, "the data key has ${key.size} bytes")
-            return DataKey.of(w.keyId, key)
+            return DataKey.of(w.keyId, key) to w
         } finally {
             key.fill(0)
         }

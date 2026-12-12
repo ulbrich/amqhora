@@ -1,6 +1,6 @@
 part of 'container.dart';
 
-/// What [AmqhoraMerge.merge] fixed; [value] is the name every implementation
+/// What [AmqhoraContainer.merge] fixed; [value] is the name every implementation
 /// uses, e.g. `too_deep`.
 enum AmqhoraConflictKind {
   /// A file was changed in both copies: the head is one copy's version, the
@@ -38,7 +38,7 @@ enum AmqhoraConflictKind {
   final String value;
 }
 
-/// A conflict that [AmqhoraMerge.merge] fixed: what happened, and to which
+/// A conflict that [AmqhoraContainer.merge] fixed: what happened, and to which
 /// node, version or signature.
 final class AmqhoraConflict {
   const AmqhoraConflict(this.kind, this.id);
@@ -59,63 +59,96 @@ final class AmqhoraConflict {
 }
 
 /// Merging two copies of a container (SPECIFICATION section 6, `spec/Amqhora/Merge.lean`).
-extension AmqhoraMerge on AmqhoraContainer {
-  /// Merges [other], another copy of this container, into this one, in one
-  /// transaction, and returns the conflicts it fixed that changed this copy.
-  /// [other] does not change. The result does not depend on which copy
-  /// merges which: `a.merge(b)` leaves `a` as `b.merge(a)` leaves `b`, and
-  /// merging again changes nothing and reports nothing. Only what differs is
-  /// written.
-  ///
-  /// Fails, in this order, with `OTHER_CONTAINER` for another container,
-  /// `CORRUPT` if the root of either copy is damaged (the node with the
-  /// root's ID is missing, has a tombstone, is not of type root or has a
-  /// parent), `WRONG_KEY` if the copies have different data keys, and
-  /// `LOCKED` if they have keys and neither is unlocked. Afterwards this container is unlocked if either
-  /// was. Taking the key of [other] that way needs to run outside a
-  /// transaction of the caller ([StateError]): a rollback could not take it
-  /// back.
-  List<AmqhoraConflict> merge(AmqhoraContainer other) {
+extension _Merge on AmqhoraContainer {
+  /// [AmqhoraContainer.merge].
+  List<AmqhoraConflict> _merge(AmqhoraContainer other) {
+    if (_closed || other._closed) throw const ContainerClosedException();
     if (identical(other, this)) return const [];
     if (_key == null && other._key != null && !_db.autocommit) {
-      throw StateError('Merge into a locked copy outside a transaction');
+      throw StateError(
+        'A locked copy cannot merge an unlocked one inside a transaction: the key it takes would outlive a rollback',
+      );
     }
-    final before = _key;
+    final before = _keyHeld;
     try {
-      return _transaction(() {
-        if (info.containerId != other.info.containerId) {
-          _fail(AmqhoraErrorCode.otherContainer, 'The copies belong to different containers');
-        }
-        // the node with the root's ID: there, no tombstone, of type root, no parent
-        bool rootSound(AmqhoraContainer c) => c._select(
-          "SELECT 1 FROM nodes WHERE id = ? AND type = 'root' AND parent_id IS NULL "
-          "AND NOT EXISTS (SELECT 1 FROM tombstones WHERE id = ? AND kind = 'node')",
-          [NodeId.root.bytes, NodeId.root.bytes],
-        ).isNotEmpty;
-        if (!rootSound(this) || !rootSound(other)) {
-          _fail(AmqhoraErrorCode.corrupt, 'The root of a copy is damaged');
-        }
-        Uint8List? keyIdOf(AmqhoraContainer c) =>
-            c._select('SELECT key_id FROM encryption_keys LIMIT 1').firstOrNull?['key_id'] as Uint8List?;
-        final mine = keyIdOf(this), theirs = keyIdOf(other);
-        if (mine != null && theirs != null && !_sameBytes(mine, theirs)) {
-          _fail(AmqhoraErrorCode.wrongKey, 'The copies have different data keys');
-        }
-        final key = _key ?? other._key;
-        if ((mine != null || theirs != null) && key == null) _fail(AmqhoraErrorCode.locked, 'Both copies are locked');
-        if (_key == null && key != null) _key = DataKey(Uint8List.fromList(key.id), Uint8List.fromList(key.key));
-        final a = _MergeCopy.load(this, _key), b = _MergeCopy.load(other, _key);
-        final merged = _MergeResult.of(a, b, this);
-        _applyMerge(merged, a, b, other);
-        return merged.conflicts;
-      });
+      // the other copy in one read transaction, from the checks to the last
+      // chunk copied: what it holds cannot change in between
+      return _transaction(
+        () => other._transaction(write: false, () {
+          final key = _checkMerge(other);
+          final a = _MergeCopy.load(this, key), b = _MergeCopy.load(other, key);
+          mergeLoadedForTesting?.call();
+          final merged = _MergeResult.of(a, b, this, key);
+          _checkMergeChunks(merged, a, b, other);
+          // this copy is unlocked from here on if the other one was
+          if (_key == null && key != null) _key = DataKey(Uint8List.fromList(key.id), Uint8List.fromList(key.key));
+          _applyMerge(merged, a, b, other);
+          return merged.conflicts;
+        }),
+      );
     } catch (_) {
       _clearStatements(); // the rollback may have brought the guards back
-      if (!identical(_key, before)) {
-        _key?.wipe();
-        _key = before;
+      // a key taken from the other copy goes; the one this copy had stays,
+      // unless it was forgotten because another connection replaced it
+      if (!identical(_keyHeld, before)) {
+        _keyHeld?.wipe();
+        _keyHeld = before != null && !before.isWiped ? before : null;
       }
       rethrow;
+    }
+  }
+
+  /// Order: SPECIFICATION 3.3, `merge`. The data key that opens what either
+  /// copy has sealed, if any.
+  DataKey? _checkMerge(AmqhoraContainer other) {
+    // the node with the root's ID: there, no tombstone, of type root, no parent
+    bool rootSound(AmqhoraContainer c) => c._select(
+      "SELECT 1 FROM nodes WHERE id = ? AND type = 'root' AND parent_id IS NULL "
+      "AND NOT EXISTS (SELECT 1 FROM tombstones WHERE id = ? AND kind = 'node')",
+      [NodeId.root.bytes, NodeId.root.bytes],
+    ).isNotEmpty;
+    Uint8List? keyIdOf(AmqhoraContainer c) =>
+        c._select('SELECT key_id FROM encryption_keys LIMIT 1').firstOrNull?['key_id'] as Uint8List?;
+    _ensure(
+      info.containerId == other.info.containerId,
+      AmqhoraErrorCode.otherContainer,
+      'The copies belong to different containers',
+    );
+    _ensure(rootSound(this) && rootSound(other), AmqhoraErrorCode.corrupt, 'The root of a copy is damaged');
+    final mine = keyIdOf(this), theirs = keyIdOf(other);
+    _ensure(
+      mine == null || theirs == null || _sameBytes(mine, theirs),
+      AmqhoraErrorCode.wrongKey,
+      'The copies have different data keys',
+    );
+    final key = _key ?? other._key;
+    _ensure((mine == null && theirs == null) || key != null, AmqhoraErrorCode.locked, 'Both copies are locked');
+    return key;
+  }
+
+  /// The content that [_writeContent] copies from [other] ([b]): its chunks
+  /// must be complete before anything is written, or the merge fails with
+  /// `CORRUPT`. Each has a `seq` from 0 without gaps, the sizes add up to the
+  /// blob's, and a chunk stored raw has as many bytes as its size (sealed:
+  /// plus [sealedOverhead]).
+  void _checkMergeChunks(_MergeResult m, _MergeCopy a, _MergeCopy b, AmqhoraContainer other) {
+    for (final MapEntry(key: hash, value: blob) in b.blobs.entries) {
+      if (a.blobs.containsKey(hash) || m.droppedBlobs.contains(hash)) continue;
+      var expected = 0, total = 0;
+      for (final row in other._select(
+        'SELECT seq, size, length(data) AS stored FROM blob_chunks WHERE blob_hash = ? ORDER BY seq',
+        [_hexToBytes(hash)],
+      )) {
+        final (seq, size, stored) = (row['seq'] as int, row['size'] as int, row['stored'] as int);
+        final overhead = blob.sealed ? sealedOverhead : 0;
+        _ensure(
+          seq == expected++ && (blob.compression != null || stored == size + overhead),
+          AmqhoraErrorCode.corrupt,
+          'Chunk $seq of $hash is missing or damaged in the other copy',
+        );
+        total += size;
+      }
+      _ensure(total == blob.size, AmqhoraErrorCode.corrupt, 'The chunks of $hash in the other copy are incomplete');
     }
   }
 
@@ -208,7 +241,7 @@ extension AmqhoraMerge on AmqhoraContainer {
           h,
           chunk.seq,
           chunk.size,
-          chunk.data ?? _fail(AmqhoraErrorCode.corrupt, 'Chunk ${chunk.seq} of $hash is missing in the other copy'),
+          chunk.data ?? (throw StateError('Chunk ${chunk.seq} of $hash went after the check')), // read in one snapshot
         ]);
       }
     }
@@ -611,117 +644,118 @@ final class _MergeCopy {
 
   /// Reads [c] with [key], which opens what is sealed in either copy.
   static _MergeCopy load(AmqhoraContainer c, DataKey? key) {
-    final own = c._key;
-    c._key = key;
-    try {
-      return c._transaction(write: false, () {
-        final m = _MergeCopy._();
-        for (final row in c._exact(AmqhoraContainer._nodeSelect)) {
-          final n = _MNode(row, c._openName(row['id'] as Uint8List, row['name']) ?? '', row['name'] is Uint8List);
-          m.nodes[n.id] = n;
+    return c._transaction(write: false, () {
+      final m = _MergeCopy._();
+      for (final row in c._exact(AmqhoraContainer._nodeSelect)) {
+        final n = _MNode(
+          row,
+          c._openNameWith(key, row['id'] as Uint8List, row['name']) ?? '',
+          row['name'] is Uint8List,
+        );
+        m.nodes[n.id] = n;
+      }
+      for (final row in c._exact('${AmqhoraContainer._versionSelect} WHERE b.hash IS NOT NULL')) {
+        final id = row['id'] as Uint8List;
+        final v = _MVersion(
+          row,
+          c._openNoteWith(key, sealContext('versions.comment', [id]), row['comment']),
+          c._openNoteWith(key, sealContext('versions.created_by', [id]), row['created_by']),
+          row['size'] as int,
+          row['sealed'] == 1,
+        );
+        m.versions[v.id] = v;
+      }
+      for (final row in c._exact(
+        'SELECT id, ${exactColumn('kind')}, node_id, ${exactColumn('version')} FROM tombstones',
+      )) {
+        final id = _id(row['id']);
+        if (row['kind'] == 'node') {
+          m.nodeTombstones.add(id);
+        } else {
+          m.versionTombstones[id] = (id: id, node: _id(row['node_id']), version: row['version'] as String);
         }
-        for (final row in c._exact('${AmqhoraContainer._versionSelect} WHERE b.hash IS NOT NULL')) {
-          final id = row['id'] as Uint8List;
-          final v = _MVersion(
-            row,
-            c._openNote(sealContext('versions.comment', [id]), row['comment']),
-            c._openNote(sealContext('versions.created_by', [id]), row['created_by']),
-            row['size'] as int,
-            row['sealed'] == 1,
-          );
-          m.versions[v.id] = v;
-        }
-        for (final row in c._exact(
-          'SELECT id, ${exactColumn('kind')}, node_id, ${exactColumn('version')} FROM tombstones',
-        )) {
-          final id = _id(row['id']);
-          if (row['kind'] == 'node') {
-            m.nodeTombstones.add(id);
-          } else {
-            m.versionTombstones[id] = (id: id, node: _id(row['node_id']), version: row['version'] as String);
-          }
-        }
-        for (final row in c._select('SELECT hash, size, compression, encryption FROM blobs')) {
-          m.blobs[_hex(row['hash'])] = (
-            size: row['size'] as int,
-            compression: row['compression'] as String?,
-            sealed: row['encryption'] != null,
-          );
-        }
-        for (final row in c._select('SELECT * FROM previews')) {
-          final node = _id(row['node_id']);
-          final sealed = row['encryption'] != null;
-          final data = row['data'] as Uint8List;
-          m.previews[(node, row['max_px'] as int)] = (
-            node: node,
-            maxPx: row['max_px'] as int,
-            mediaType: row['media_type'] as String,
-            image: sealed
-                ? c._open(sealContext('previews.data', [node.bytes, be32(row['max_px'] as int)]), data)
-                : data,
-            createdAt: row['created_at'] as int,
-            sealed: sealed,
-            row: row,
-          );
-        }
-        for (final row in c._exact(
-          // the signer as bytes: compared and copied as stored (G1)
-          'SELECT id, scope, version_id, scheme, CAST(signer AS BLOB) AS signer, public_key, payload, signature, '
-          'created_at FROM signatures',
-        )) {
-          final id = _id(row['id']);
-          m.signatures[id] = (
-            id: id,
-            version: row['version_id'] == null ? null : _id(row['version_id']),
-            payload: row['payload'] as Uint8List,
-            row: row,
-          );
-        }
-        for (final row in c._exact(AmqhoraContainer._propertySelect)) {
-          m.properties[row['key'] as String] = row['value'] as String;
-        }
-        // a text value as its bytes: compared and copied as stored (G1)
-        for (final row in c._exact(
-          "SELECT node_id, ${exactColumn('key')}, CASE typeof(value) WHEN 'text' THEN CAST(value AS BLOB) "
-          "ELSE value END AS value, typeof(value) = 'text' AS value_is_text FROM node_properties",
-        )) {
-          final value = row['value'];
-          m.nodeProperties[(_id(row['node_id']), row['key'] as String)] = row['value_is_text'] == 1
-              ? _RawText(value as Uint8List)
-              : value;
-        }
-        for (final row in c._exact(
-          'SELECT ${exactColumn('name')}, ${exactColumn('purpose')}, ${exactColumn('owner')}, changed_at '
-          'FROM extension_tables',
-        )) {
-          m.extensions[row['name'] as String] = (
-            purpose: row['purpose'] as String,
-            owner: row['owner'] as String?,
-            changedAt: row['changed_at'] as int,
-          );
-        }
-        for (final row in c._exact(
-          // label and kdf_params as bytes: copied as stored (G1)
-          'SELECT id, key_id, kdf, CAST(kdf_params AS BLOB) AS kdf_params, wrapped_key, CAST(label AS BLOB) AS label, '
-          'created_at FROM encryption_keys',
-        )) {
-          m.keys[_id(row['id'])] = row;
-        }
-        return m;
-      });
-    } finally {
-      c._key = own;
-    }
+      }
+      for (final row in c._select('SELECT hash, size, compression, encryption FROM blobs')) {
+        m.blobs[_hex(row['hash'])] = (
+          size: row['size'] as int,
+          compression: row['compression'] as String?,
+          sealed: row['encryption'] != null,
+        );
+      }
+      for (final row in c._select('SELECT * FROM previews')) {
+        final node = _id(row['node_id']);
+        final sealed = row['encryption'] != null;
+        final data = row['data'] as Uint8List;
+        m.previews[(node, row['max_px'] as int)] = (
+          node: node,
+          maxPx: row['max_px'] as int,
+          mediaType: row['media_type'] as String,
+          image: sealed
+              ? c._openWith(key, sealContext('previews.data', [node.bytes, be32(row['max_px'] as int)]), data)
+              : data,
+          createdAt: row['created_at'] as int,
+          sealed: sealed,
+          row: row,
+        );
+      }
+      for (final row in c._exact(
+        // the signer as bytes: compared and copied as stored (G1)
+        'SELECT id, scope, version_id, scheme, CAST(signer AS BLOB) AS signer, public_key, payload, signature, '
+        'created_at FROM signatures',
+      )) {
+        final id = _id(row['id']);
+        m.signatures[id] = (
+          id: id,
+          version: row['version_id'] == null ? null : _id(row['version_id']),
+          payload: row['payload'] as Uint8List,
+          row: row,
+        );
+      }
+      for (final row in c._exact(AmqhoraContainer._propertySelect)) {
+        m.properties[row['key'] as String] = row['value'] as String;
+      }
+      // a text value as its bytes: compared and copied as stored (G1)
+      for (final row in c._exact(
+        "SELECT node_id, ${exactColumn('key')}, CASE typeof(value) WHEN 'text' THEN CAST(value AS BLOB) "
+        "ELSE value END AS value, typeof(value) = 'text' AS value_is_text FROM node_properties",
+      )) {
+        final value = row['value'];
+        m.nodeProperties[(_id(row['node_id']), row['key'] as String)] = row['value_is_text'] == 1
+            ? _RawText(value as Uint8List)
+            : value;
+      }
+      for (final row in c._exact(
+        'SELECT ${exactColumn('name')}, ${exactColumn('purpose')}, ${exactColumn('owner')}, changed_at '
+        'FROM extension_tables',
+      )) {
+        m.extensions[row['name'] as String] = (
+          purpose: row['purpose'] as String,
+          owner: row['owner'] as String?,
+          changedAt: row['changed_at'] as int,
+        );
+      }
+      for (final row in c._exact(
+        // label and kdf_params as bytes: copied as stored (G1)
+        'SELECT id, key_id, kdf, CAST(kdf_params AS BLOB) AS kdf_params, wrapped_key, CAST(label AS BLOB) AS label, '
+        'created_at FROM encryption_keys',
+      )) {
+        m.keys[_id(row['id'])] = row;
+      }
+      return m;
+    });
   }
 }
 
 /// The merged state and its conflicts, computed as `merge` in
 /// `spec/Amqhora/Merge.lean` does, in the steps of SPECIFICATION section 6.
 final class _MergeResult {
-  _MergeResult._(this.a, this.b, this.c);
+  _MergeResult._(this.a, this.b, this.c, this.key);
 
   final _MergeCopy a, b;
   final AmqhoraContainer c;
+
+  /// The data key that opens what either copy has sealed.
+  final DataKey? key;
 
   /// Sorted by ID, like every list the model builds.
   final nodes = <NodeId, _MNode>{};
@@ -753,7 +787,8 @@ final class _MergeResult {
   final _allSignatures = <NodeId, _MSignature>{};
   final _signaturesOf = <VersionId, List<_MSignature>>{};
 
-  static _MergeResult of(_MergeCopy a, _MergeCopy b, AmqhoraContainer c) => _MergeResult._(a, b, c).._run();
+  static _MergeResult of(_MergeCopy a, _MergeCopy b, AmqhoraContainer c, DataKey? key) =>
+      _MergeResult._(a, b, c, key).._run();
 
   void _run() {
     _mergeTombstones();
@@ -849,60 +884,6 @@ final class _MergeResult {
     _fixNames();
   }
 
-  /// [id]'s ancestors, nearest first, up to and including the first that is
-  /// missing; at most as many as there are nodes.
-  List<NodeId> _ancestors(NodeId id) {
-    final out = <NodeId>[];
-    var p = nodes[id]?.parent;
-    for (var fuel = nodes.length; fuel > 0 && p != null; fuel--) {
-      out.add(p);
-      final n = nodes[p];
-      if (n == null) break;
-      p = n.parent;
-    }
-    return out;
-  }
-
-  /// For tests only, the oracle of [_fixCycles] and [_fixDepth]: moves the
-  /// nodes on cycles, then those too deep, to the root, one per pass,
-  /// walking every node's ancestors on each pass, as the model does. It
-  /// takes quadratic time or worse. A merge never needs it: it refuses a
-  /// copy whose root has a parent (`CORRUPT`), the one case where a node
-  /// moved to the root is not at depth 1 and can close a new cycle.
-  void _fixTreeByWalking() {
-    for (var fuel = nodes.length + 1; fuel > 0; fuel--) {
-      List<NodeId>? cycle;
-      for (final id in nodes.keys) {
-        final up = _ancestors(id);
-        if (up.contains(id)) {
-          cycle = [id, ...up.takeWhile((i) => i != id)];
-          break;
-        }
-      }
-      if (cycle == null) break;
-      final mover = _changedLast(cycle);
-      _modify(nodes[mover]!).parent = NodeId.root;
-      _conflict(AmqhoraConflictKind.cycle, mover);
-    }
-    for (var fuel = nodes.length + 1; fuel > 0; fuel--) {
-      List<NodeId>? path;
-      for (final id in nodes.keys) {
-        final up = _ancestors(id);
-        if (up.length > maxDepth) {
-          path = [
-            for (final i in [id, ...up])
-              if (_ancestors(i).length >= 2) i,
-          ];
-          break;
-        }
-      }
-      if (path == null || path.isEmpty) break;
-      final mover = _changedLast(path);
-      _modify(nodes[mover]!).parent = NodeId.root;
-      _conflict(AmqhoraConflictKind.tooDeep, mover);
-    }
-  }
-
   /// A node whose folder the other copy hard-deleted goes to the root.
   void _fixOrphans() {
     for (final n in nodes.values.toList()) {
@@ -980,41 +961,6 @@ final class _MergeResult {
       final mover = ids[k];
       _modify(nodes[mover]!).parent = NodeId.root;
       _conflict(AmqhoraConflictKind.tooDeep, mover);
-    }
-  }
-
-  /// For tests only, the depth fix [_fixDepth] replaced: for each node too
-  /// deep, a walk up its whole path, which takes quadratic time on a long
-  /// chain with a node under each of its lowest folders.
-  void _fixDepthByPathWalk() {
-    for (final n in nodes.keys) {
-      // n and its ancestors, up to the first that is missing; depth of
-      // path[i] is path.length - 1 - i
-      final path = <NodeId>[n];
-      for (var p = nodes[n]!.parent; p != null && path.length <= nodes.length; p = nodes[p]?.parent) {
-        path.add(p);
-        if (!nodes.containsKey(p)) break;
-      }
-      var depth = path.length - 1;
-      if (depth <= maxDepth) continue;
-      // of the nodes not in the root (depth 2 and more), those changed later
-      // than every node below them
-      final later = <int>[];
-      for (var i = 0; i < path.length - 2; i++) {
-        final id = path[i];
-        if (later.isEmpty || _later(nodes[id]!.changedAt, id, nodes[path[later.last]]!.changedAt, path[later.last])) {
-          later.add(i);
-        }
-      }
-      // the one changed last moves to the root (depth 1), then the one
-      // changed last below it, until n is no longer too deep
-      while (depth > maxDepth) {
-        final i = later.removeLast();
-        final mover = path[i];
-        _modify(nodes[mover]!).parent = NodeId.root;
-        _conflict(AmqhoraConflictKind.tooDeep, mover);
-        depth = i + 1;
-      }
     }
   }
 
@@ -1335,7 +1281,7 @@ final class _MergeResult {
   }
 
   /// The payload of a signature of [v], as signed bytes.
-  Uint8List _payload(_MVersion v) => utf8.encode(versionPayload(v.public, contentKey: c._key?.content));
+  Uint8List _payload(_MVersion v) => utf8.encode(versionPayload(v.public, contentKey: key?.content));
 
   /// Of two rows of one signature: the one whose payload is that of its
   /// version as merged, if only one is; else the larger by payload,
@@ -1510,133 +1456,6 @@ final class _MergeResult {
     }
     if (out.any(signed.contains)) signatures.removeWhere((_, g) => g.version != null && out.contains(g.version));
   }
-
-  // The steps as they read before the speed-up: the references the tests
-  // compare with.
-
-  /// Step 6: a version whose string is taken, or that no longer descends
-  /// from its parent's, gets a new one.
-  void _fixVersionStringsReference() {
-    for (final v in versions.values) {
-      (_byFile[v.node] ??= []).add(v);
-    }
-    // parents before their children (device clocks may disagree), then the earliest
-    final depth = {for (final v in versions.values) v.id: _versionAncestors(v.parent).length};
-    final order = versions.values.toList()
-      ..sort(
-        (x, y) => depth[x.id] != depth[y.id]
-            ? depth[x.id]!.compareTo(depth[y.id]!)
-            : _compareKeys(x.createdAt, x.id, y.createdAt, y.id),
-      );
-    for (final v in order) {
-      final taken =
-          _byFile[v.node]!.any(
-            (w) => w.id != v.id && w.version == v.version && _later(v.createdAt, v.id, w.createdAt, w.id),
-          ) ||
-          (_buried[v.node]?.contains(v.version) ?? false);
-      final parentString = v.parent == null ? null : versions[v.parent]?.version;
-      if (!taken && _descendsFrom(parentString, v.version)) continue;
-      final (parent, w, long) = _renumberReference(v);
-      v
-        ..version = w
-        ..parent = parent;
-      _conflict(long ? AmqhoraConflictKind.tooLong : AmqhoraConflictKind.renumbered, v.id);
-    }
-  }
-
-  /// `renumber` in the model, as it reads there.
-  (VersionId?, String, bool) _renumberReference(_MVersion v) {
-    final siblings = _byFile[v.node]!.where((w) => w.id != v.id).toList();
-    final used = [for (final w in siblings) w.version, ...?_buried[v.node]];
-    String top() {
-      for (var n = 1; n <= used.length + 1; n++) {
-        if (!used.contains('$n')) return '$n';
-      }
-      return '1';
-    }
-
-    final p = v.parent == null || v.parent == v.id ? null : versions[v.parent];
-    if (p == null) return (null, top(), false);
-    final inc = _incrementLabel(p.version);
-    final hasChild = siblings.any((w) => w.parent == p.id);
-    String w;
-    if (!hasChild && !used.contains(inc)) {
-      w = inc;
-    } else {
-      var b = 1;
-      while (b <= used.length && used.any((u) => u.startsWith('${p.version}.$b.'))) {
-        b++;
-      }
-      w = '${p.version}.$b.1';
-    }
-    if (w.length <= maxVersionBytes) return (p.id, w, false);
-    final chain = [for (final id in _versionAncestors(p.id).takeWhile((id) => id != v.id)) ?versions[id]];
-    for (final q in chain) {
-      var x = _incrementLabel(q.version);
-      for (var i = 0; i < used.length && used.contains(x); i++) {
-        x = _incrementLabel(x);
-      }
-      if (!used.contains(x) && x.length <= maxVersionBytes) return (q.id, x, true);
-    }
-    return (null, top(), true);
-  }
-
-  List<VersionId> _liveAncestors(VersionId? p) {
-    final out = <VersionId>[];
-    for (var fuel = versions.length; fuel > 0 && p != null; fuel--) {
-      final v = versions[p];
-      if (v == null) break;
-      if (v.deletedAt == null) out.add(v.id);
-      p = v.parent;
-    }
-    return out;
-  }
-
-  /// The versions of [n] that pruning removes (`State.pruned`); [signed]
-  /// versions stay.
-  List<VersionId> _prunedReference(_MNode n, Set<VersionId> signed) {
-    final keep = n.keep;
-    if (keep == null) return const [];
-    final k = max(keep, 0);
-    final live = (_byFile[n.id] ?? const <_MVersion>[]).where((v) => v.deletedAt == null).toList();
-    // versions of other files are never ancestors
-    final below = {for (final w in live) ..._liveAncestors(w.parent)};
-    bool isTip(_MVersion v) => !below.contains(v.id);
-    final kept = {
-      for (final anchor in live.where((v) => isTip(v) || n.head == v.id)) ...[
-        anchor.id,
-        ..._liveAncestors(anchor.parent).take(k),
-      ],
-    };
-    return [
-      for (final v in live)
-        if (!kept.contains(v.id) && !signed.contains(v.id)) v.id,
-    ];
-  }
-
-  /// `State.removeVersions`: tombstones, parents move up, signatures go.
-  void _removeVersionsReference(NodeId file, List<VersionId> gone, Set<VersionId> signed) {
-    if (gone.isEmpty) return;
-    final own = _byFile[file]!;
-    final out = gone.toSet();
-    final before = {for (final v in own) v.id: v.parent};
-    VersionId? surviving(VersionId? p) {
-      for (var fuel = before.length; fuel > 0 && p != null && out.contains(p); fuel--) {
-        p = before[p];
-      }
-      return p;
-    }
-
-    for (final id in gone) {
-      final v = versions.remove(id)!;
-      own.remove(v);
-      _bury((id: id, node: v.node, version: v.version));
-    }
-    for (final v in own) {
-      v.parent = surviving(v.parent);
-    }
-    if (out.any(signed.contains)) signatures.removeWhere((_, g) => g.version != null && out.contains(g.version));
-  }
 }
 
 List<NodeId> _sortedKeys(Iterable<NodeId> x, Iterable<NodeId> y) => {...x, ...y}.toList()..sort();
@@ -1808,19 +1627,46 @@ final class _RawText {
   final Uint8List bytes;
 }
 
+/// For tests only: the tree of [fixTreeForTesting] as a reference
+/// algorithm for cycles and depth sees and changes it.
+@visibleForTesting
+final class MergeTreeForTesting {
+  MergeTreeForTesting._(this._m);
+
+  final _MergeResult _m;
+
+  /// Every node, by ID.
+  List<NodeId> get ids => _m.nodes.keys.toList();
+
+  bool contains(NodeId id) => _m.nodes.containsKey(id);
+
+  NodeId? parentOf(NodeId id) => _m.nodes[id]?.parent;
+
+  int changedAt(NodeId id) => _m.nodes[id]!.changedAt;
+
+  /// Moves [id] to the root, as a merge does for a conflict of [kind].
+  void moveToRoot(NodeId id, AmqhoraConflictKind kind) {
+    _m._modify(_m.nodes[id]!).parent = NodeId.root;
+    _m._conflict(kind, id);
+  }
+
+  /// The merge's own fix of cycles.
+  void fixCycles() => _m._fixCycles();
+}
+
 /// For tests only, not exported: step 4 of a merge (orphans, cycles, depth,
-/// names) on [nodes], each a folder unless its kind is given; with [walking],
-/// cycles and depth are fixed by the oracle that walks every node's
-/// ancestors on each pass, as the model does, instead of the fast path; with [pathWalk], depth is fixed by the depth
-/// fix the fast path replaced. Returns the conflicts and each node's parent, name and change count.
+/// names) on [nodes], each a folder unless its kind is given. With
+/// [cyclesAndDepth], that function fixes cycles and depth instead of the
+/// merge's own code: a reference algorithm of the tests. Returns the
+/// conflicts and each node's parent, name and change count.
+@visibleForTesting
 ({List<AmqhoraConflict> conflicts, Map<NodeId, (NodeId?, String, int)> nodes}) fixTreeForTesting(
   Iterable<({NodeId id, NodeId? parent, String kind, String name, int changedAt})> nodes, {
-  bool walking = false,
-  bool pathWalk = false,
+  void Function(MergeTreeForTesting tree)? cyclesAndDepth,
 }) {
   final c = AmqhoraContainer.create(sqlite3.openInMemory(), ownsDatabase: true);
   try {
-    final m = _MergeResult._(_MergeCopy._(), _MergeCopy._(), c);
+    final m = _MergeResult._(_MergeCopy._(), _MergeCopy._(), c, null);
     for (final n in nodes.toList()..sort((x, y) => x.id.compareTo(y.id))) {
       final row = <String, Object?>{
         'id': n.id.bytes,
@@ -1838,17 +1684,12 @@ final class _RawText {
       };
       m.nodes[n.id] = _MNode(row, n.name, false);
     }
-    if (walking) {
-      m._fixOrphans();
-      m._fixTreeByWalking();
-      m._fixNames();
-    } else if (pathWalk) {
-      m._fixOrphans();
-      m._fixCycles();
-      m._fixDepthByPathWalk();
-      m._fixNames();
-    } else {
+    if (cyclesAndDepth == null) {
       m._fixTree();
+    } else {
+      m._fixOrphans();
+      cyclesAndDepth(MergeTreeForTesting._(m));
+      m._fixNames();
     }
     return (conflicts: m.conflicts, nodes: {for (final n in m.nodes.values) n.id: (n.parent, n.name, n.changeCount)});
   } finally {
@@ -1857,14 +1698,15 @@ final class _RawText {
 }
 
 /// A version as [versionStepsForTesting] takes it.
+@visibleForTesting
 typedef TestVersion = ({VersionId id, NodeId node, VersionId? parent, String version, int createdAt, bool deleted});
 
 /// For tests only, not exported: merge step 6 on [versions], with the
 /// version strings of tombstones in [buried], then pruning (step 8) of each
-/// of [files] in turn, with [signed] versions kept; with [reference], the
-/// steps as they read before their speed-up. Returns each version's string
+/// of [files] in turn, with [signed] versions kept. Returns each version's string
 /// and parent afterwards, the conflicts, the versions each file's pruning
 /// removed and the version tombstones.
+@visibleForTesting
 ({
   Map<VersionId, (String, VersionId?)> versions,
   List<AmqhoraConflict> conflicts,
@@ -1876,11 +1718,10 @@ versionStepsForTesting(
   Map<NodeId, Set<String>> buried = const {},
   List<({NodeId id, int? keep, VersionId? head})> files = const [],
   Set<VersionId> signed = const {},
-  bool reference = false,
 }) {
   final c = AmqhoraContainer.create(sqlite3.openInMemory(), ownsDatabase: true);
   try {
-    final m = _MergeResult._(_MergeCopy._(), _MergeCopy._(), c);
+    final m = _MergeResult._(_MergeCopy._(), _MergeCopy._(), c, null);
     for (final v in versions.toList()..sort((x, y) => x.id.compareTo(y.id))) {
       final row = <String, Object?>{
         'id': v.id.bytes,
@@ -1897,7 +1738,7 @@ versionStepsForTesting(
     for (final MapEntry(key: node, value: strings) in buried.entries) {
       m._buried[node] = {...strings};
     }
-    reference ? m._fixVersionStringsReference() : m._fixVersionStrings();
+    m._fixVersionStrings();
     final pruned = <List<VersionId>>[];
     for (final f in files) {
       final row = <String, Object?>{
@@ -1915,9 +1756,9 @@ versionStepsForTesting(
         'deleted_at': null,
       };
       final n = _MNode(row, 'f', false);
-      final gone = reference ? m._prunedReference(n, signed) : m._pruned(n, signed);
+      final gone = m._pruned(n, signed);
       pruned.add(gone);
-      reference ? m._removeVersionsReference(n.id, gone, signed) : m._removeVersions(n.id, gone, signed);
+      m._removeVersions(n.id, gone, signed);
     }
     return (
       versions: {for (final v in m.versions.values) v.id: (v.version, v.parent)},

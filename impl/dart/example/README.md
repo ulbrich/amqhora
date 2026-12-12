@@ -11,7 +11,8 @@ container.
   below the version they leave, the head marked.
 - **Preview** of any version: pictures, text (Markdown, CSV, JSON, SVG source,
   …) and a hex dump for everything else, with size and SHA-256.
-- **Container overview:** the format's metadata (`ContainerInfo`), counts, and
+- **Container overview:** the format's metadata (`ContainerInfo`, including
+  whether this SQLite enforces the value limits of rule R10), counts, and
   the app properties.
 - **Open from anywhere:** the bundled example at start, any file through the
   system file picker (which also reaches iCloud, Google Drive and other
@@ -32,22 +33,40 @@ libsodium.
 |---|---|
 | `lib/main.dart` | The app: `ProviderScope` and the theme |
 | `lib/src/providers.dart` | All state, with [Riverpod](https://riverpod.dev); the diagram at its top shows how the providers depend on each other |
-| `lib/src/container_source.dart` | Where a container comes from (bundled asset, file, picked bytes, URL) and how it is opened |
+| `lib/src/container_source.dart` | Where a container comes from (bundled asset, file, picked content, URL) and how it is opened |
 | `lib/src/ui/` | The screen: `browser_page.dart`, `tree_pane.dart`, `details_pane.dart`, `preview_view.dart` |
 | `lib/src/example_content.dart` | What the bundled container holds (pure Dart) |
 | `tool/build_example_container.dart` | Writes `assets/example.amqhora` |
 | `bin/amqhora_cli.dart` | A command-line example of the API: `dart run bin/amqhora_cli.dart` |
 
 State flows one way. `sourceProvider` says which container to open, and
-`openedContainerProvider` opens it, closing the previous one. Everything the
+`openedContainerProvider` opens it, closing the previous one, and also one
+whose opening was given up because the source changed meanwhile. Opening the
+same source again invalidates `openedContainerProvider` with `asReload:
+true`: Riverpod 3 would otherwise keep the closed container, or the last
+error, as its state while the source opens again. For the same reason the
+panes show an error only while they are not loading again. Everything the
 UI shows is computed from the open container plus the user's choices: which
 folders are expanded, which node and version are selected, and whether the
-trash is shown. The library's API is synchronous, so those are plain
-`Provider`s.
+trash is shown.
 
-SQLite needs a file, so the bundled asset and downloads are copied to a
-temporary folder that is deleted when the container is closed. Picked files
-are opened in place.
+The container runs on an `AmqhoraIsolate`, so the file, hashing and
+decompression never block the UI. Each derived provider is a
+`FutureProvider` that makes one call to that isolate, which reads everything
+it needs in one read transaction. A read that fails (a damaged, locked or
+closed container, any `AmqhoraFailure`) is shown where its result would
+be, and is not retried. A preview reads at most the first 64 KiB
+of text or binary content; pictures over 32 MiB are not read. Widget tests
+replace `openerProvider` with an in-memory container behind
+`AmqhoraIsolate.inline`, which checks that what goes to the isolate could
+be sent there.
+
+Every container is opened read-only. SQLite needs a file, so the bundled
+asset, downloads and picked files without a path (each at most 512 MiB)
+are copied to a temporary folder that is deleted when the container is
+closed. Picked files with a path are opened in place. Files from elsewhere are opened without
+`requireLimits`, as the SQLite that `package:sqlite3` bundles cannot bound
+values; the overview says so.
 
 ## The bundled container
 
@@ -73,4 +92,7 @@ make example-test           # from the repository root
 
 The widget tests run the app on the example container in memory: overview,
 version tree, previews, showing and hiding the trash, the narrow layout, the
-URL dialog, and the error screen for a file that is not a container.
+URL dialog, the error screen for a file that is not a container, a read
+that fails, and opening the same source again, also after a failed open or
+read. `test/providers_test.dart` covers the providers with a container
+on its own isolate, and an open given up because the source changed.

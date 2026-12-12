@@ -8,9 +8,7 @@ import (
 	"compress/flate"
 	"compress/zlib"
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
@@ -140,8 +138,11 @@ func mustNotExist(path string) error {
 // is left behind.
 func (g Maintenance) CleanCopy(ctx context.Context, path string, history bool) (err error) {
 	c := g.c
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return
+	}
+	defer unlock()
 	placeholder, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666) // the name is ours from now on
 	if err != nil {
 		return err
@@ -315,7 +316,7 @@ func (c *Container) Export(ctx context.Context, path string, format Archive, fro
 		case ArchiveSQLar:
 			err = exportSQLar(ctx, path, items)
 		default:
-			err = fmt.Errorf("amqhora: unknown archive format %d", int(format))
+			err = invalidArgument("unknown archive format %d", int(format))
 		}
 		if err != nil {
 			return err
@@ -807,8 +808,10 @@ func WithMediaTypeOf(f func(path string) string) ImportOption {
 // ErrInvalidName. Every file gets one version with its content. Symbolic links
 // are skipped. It returns the number of files.
 //
-// Archives are untrusted: content is read, inflated and stored one piece at a
-// time, so a large entry never has to fit in memory. A damaged archive, an
+// Archives are untrusted: content is read, inflated and staged one piece at
+// a time, so a large entry never has to fit in memory. The archive is read
+// before the write transaction, without the container's lock (but for each
+// staged piece), so other callers go on meanwhile. A damaged archive, an
 // entry that inflates to more or less than it declares, and an SQLite Archive
 // whose sqlar is not a table or holds values of the wrong type give an error
 // matching ErrDamagedArchive.
@@ -828,7 +831,7 @@ func (c *Container) Import(ctx context.Context, path string, format Archive, int
 	case ArchiveSQLar:
 		items, closeSource, err = sqlarSource(ctx, path)
 	default:
-		err = fmt.Errorf("amqhora: unknown archive format %d", int(format))
+		err = invalidArgument("unknown archive format %d", int(format))
 	}
 	if err != nil {
 		return 0, err
@@ -845,19 +848,49 @@ func (c *Container) Import(ctx context.Context, path string, format Archive, int
 			mediaTypes[i] = o.mediaTypeOf(item.path)
 		}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	err = c.transaction(ctx, true, func() error {
-		top, err := c.existing(ctx, into)
+	// first pass: the target's checks, and the key that sealed content is
+	// hashed with
+	var key stagingKey
+	if err = c.view(ctx, func() error {
+		if _, err := c.importTarget(ctx, into); err != nil {
+			return err
+		}
+		if o.sealed && c.key != nil {
+			key = c.stagingKey(versionNote{sealed: true})
+		}
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	defer clear(key.mac)
+	// the archive is read without the lock: what it declares, then the
+	// content of every file into a staging table, up to the first entry
+	// that cannot be read
+	if err = checkSource(); err != nil {
+		return 0, err
+	}
+	content, err := c.stageImport(ctx, items, key, !o.sealed || key.sealed)
+	if err != nil {
+		return 0, err
+	}
+	defer content.drop(ctx)
+
+	err = c.writeTx(ctx, func() error {
+		// order: SPECIFICATION 3.3, import; each entry then checks and
+		// writes as CreateFolder, CreateFile and Write do. The archive's
+		// own checks passed above.
+		top, err := c.importTarget(ctx, into) // NOT_FOUND, NOT_A_FOLDER
 		if err != nil {
 			return err
 		}
-		if top.IsFile() {
-			return fail(CodeNotAFolder, "node %s is a file", top.ID)
-		}
-		// damage the directory declares, before anything is written
-		if err := checkSource(); err != nil {
-			return err
+		// CreateFolder and CreateFile inside this transaction
+		create := func(kind Kind, parent ID, name string) (ID, error) {
+			id, now := c.ids.NextID(), c.now()
+			p, err := c.checkCreate(ctx, id, kind, parent, name, o.sealed, now)
+			if err != nil {
+				return ID{}, err
+			}
+			return id, c.applyCreate(ctx, p)
 		}
 		folders := map[string]ID{"": top.ID}
 		var folderAt func(parts []string) (ID, error)
@@ -879,7 +912,7 @@ func (c *Container) Import(ctx context.Context, path string, format Archive, int
 			var id ID
 			if len(existing) > 0 {
 				id = existing[0]
-			} else if id, err = c.insertNewIn(ctx, c.createBody(ctx, KindFolder, parent, name, o.sealed)); err != nil {
+			} else if id, err = create(KindFolder, parent, name); err != nil {
 				return ID{}, err
 			}
 			folders[key] = id
@@ -897,11 +930,11 @@ func (c *Container) Import(ctx context.Context, path string, format Archive, int
 			if err != nil {
 				return err
 			}
-			file, err := c.insertNewIn(ctx, c.createBody(ctx, KindFile, parent, parts[len(parts)-1], o.sealed))
+			file, err := create(KindFile, parent, parts[len(parts)-1])
 			if err != nil {
 				return err
 			}
-			if err := c.writeItem(ctx, file, item, mediaTypes[i], o.sealed); err != nil {
+			if err := c.writeItem(ctx, file, content.entries[i], mediaTypes[i], o.sealed); err != nil {
 				return err
 			}
 			files++
@@ -914,67 +947,123 @@ func (c *Container) Import(ctx context.Context, path string, format Archive, int
 	return files, nil
 }
 
-var errEntryChanged = fmt.Errorf("%w: content changed or is not as long as declared", ErrDamagedArchive)
+// importTarget checks the folder Import imports into. Order: SPECIFICATION
+// 3.3, import.
+func (c *Container) importTarget(ctx context.Context, into ID) (Node, error) {
+	top, err := c.existing(ctx, into) // NOT_FOUND
+	if err != nil {
+		return Node{}, err
+	}
+	return top, ensure(!top.IsFile(), CodeNotAFolder, "node %s is a file", top.ID)
+}
 
-// writeItem is Write for an item's content, inside the caller's transaction.
-// Content larger than a chunk is read twice: once for the hash, once to store
-// it chunk by chunk. The second pass hashes again and fails with
-// errEntryChanged unless it read what the first hashed, which rolls back
-// what it stored.
-func (c *Container) writeItem(ctx context.Context, file ID, item importItem, mediaType string, sealed bool) error {
-	note := versionNote{sealed: sealed}
-	chunkSize := c.info.ChunkSize
-	var hash func() ([]byte, error)
-	var chunks func(emit func([]byte) error) error
-	if item.size <= int64(chunkSize) {
-		var content []byte
-		if err := eachPiece(item, chunkSize, func(piece []byte) error {
-			content = append(content, piece...)
-			return nil
-		}); err != nil {
-			return err
+// importContent is the content of an import's files, staged before its
+// write transaction: by the index of the item, the staged content or the
+// error reading it gave. Items after the first that failed are not read:
+// the import fails at that one or before.
+type importContent struct {
+	table   *stagingTable
+	entries []stagedItem
+}
+
+// stagedItem is one file's staged content (nil if not read: sealed while the
+// container was locked) or the error reading it gave; small is true if the
+// archive declares at most a chunk, which Import read before the checks of
+// its Write, rather than as their last.
+type stagedItem struct {
+	st    *staged
+	err   error
+	small bool
+}
+
+func (ic *importContent) drop(ctx context.Context) {
+	if ic.table != nil {
+		ic.table.drop(ctx)
+	}
+}
+
+// stageImport reads the content of every file of items into a staging table,
+// without the lock (but for each statement), until an item fails. Sealed
+// content is hashed with key. Unless read, nothing is read: sealed content
+// while the container is locked, as the import then fails before it needs
+// the content.
+func (c *Container) stageImport(ctx context.Context, items []importItem, key stagingKey, read bool) (*importContent, error) {
+	ic := &importContent{entries: make([]stagedItem, len(items))}
+	done := false
+	defer func() {
+		// also if an entry's reader panics
+		if !done {
+			ic.drop(ctx)
 		}
-		if content == nil {
-			content = []byte{}
+	}()
+	for i, item := range items {
+		if item.open == nil {
+			continue
 		}
-		hash, chunks = c.contentSource(content, sha256.Sum256(content), note)
-	} else {
-		// the hash of the pieces that pass to emit
-		hashed := func(emit func([]byte) error) ([]byte, error) {
-			var hashing gohash.Hash
-			if sealed {
-				hashing = hmac.New(sha256.New, c.key.content)
-			} else {
-				hashing = sha256.New()
-			}
-			if err := eachPiece(item, chunkSize, func(piece []byte) error {
-				hashing.Write(piece)
-				return emit(piece)
-			}); err != nil {
+		e := &ic.entries[i]
+		e.small = item.size <= int64(c.info.ChunkSize)
+		if !read {
+			continue
+		}
+		if ic.table == nil {
+			t, err := c.newStagingTable(ctx)
+			if err != nil {
 				return nil, err
 			}
-			return hashing.Sum(nil), nil
+			ic.table = t
 		}
-		var first []byte
-		hash = func() (h []byte, err error) {
-			first, err = hashed(func([]byte) error { return nil })
-			return first, err
-		}
-		chunks = func(emit func([]byte) error) error {
-			second, err := hashed(emit)
-			if err == nil && !hmac.Equal(second, first) {
-				err = errEntryChanged
+		e.st, e.err = ic.table.stage(ctx, i, key, func(f func([]byte) error) error {
+			return eachPiece(item, c.info.ChunkSize, f)
+		})
+		if e.err != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			return err
+			break
 		}
 	}
-	_, err := c.insertNewIn(ctx, c.writeBody(ctx, file, item.size, mediaType, note, hash, chunks))
-	return err
+	done = true
+	return ic, nil
+}
+
+// beforeImportRead, if set, runs before Import reads an entry's content; for
+// tests.
+var beforeImportRead func()
+
+var errEntryChanged = fmt.Errorf("%w: content changed or is not as long as declared", ErrDamagedArchive)
+
+// writeItem is Write for an item's staged content, inside the caller's
+// transaction. An error reading it comes where Import read the content in
+// its transaction: before the checks of the Write for content of at most a
+// chunk, as their last (the hash) for larger content.
+func (c *Container) writeItem(ctx context.Context, file ID, item stagedItem, mediaType string, sealed bool) error {
+	note := versionNote{sealed: sealed}
+	if item.err != nil && item.small {
+		return item.err
+	}
+	var src contentSource
+	switch {
+	case item.err != nil:
+		src.hash = func() ([]byte, error) { return nil, item.err }
+	case item.st == nil: // sealed, not read: the container was locked
+		src.hash = func() ([]byte, error) { return nil, fail(CodeLocked, "the data key changed") }
+	default:
+		src = item.st.source(ctx)
+	}
+	vid, now := c.ids.NextID(), c.now()
+	p, err := c.checkWrite(ctx, vid, file, nil, mediaType, note, &src, now)
+	if err != nil {
+		return err
+	}
+	return c.applyWrite(ctx, p)
 }
 
 // eachPiece reads an item's content in pieces of size bytes (the last may be
 // shorter) and fails once it is longer, or at the end shorter, than declared.
 func eachPiece(item importItem, size int, f func([]byte) error) (err error) {
+	if beforeImportRead != nil {
+		beforeImportRead()
+	}
 	r, err := item.open()
 	if err != nil {
 		return err

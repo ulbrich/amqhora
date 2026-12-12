@@ -14,7 +14,7 @@ colliding with other hashes), and that an Ed25519 signature has a public key:
 `signVersion` and `signContainer` accept an empty one, so that check of
 `signaturesValid` can fail (spec/README.md).
 -/
-import Amqhora.ProofsPreviews
+import Amqhora.ProofsVersions
 
 namespace Amqhora
 
@@ -38,14 +38,6 @@ structure SigInv (s : State) : Prop where
   signer : ∀ g ∈ s.signatures, SignerValid g
   version : ∀ g ∈ s.signatures, ∀ vid, g.version = some vid → ∃ v ∈ s.versions, v.id = vid
   key : ∀ g ∈ s.signatures, KeyValid g
-
-theorem idUsed_false {s : State} {i : Id} (h : s.idUsed i = false) :
-    (∀ n ∈ s.nodes, n.id ≠ i) ∧ (∀ v ∈ s.versions, v.id ≠ i) ∧ (∀ g ∈ s.signatures, g.id ≠ i) := by
-  simp only [State.idUsed, Bool.or_eq_false_iff, List.any_eq_false, beq_iff_eq] at h
-  obtain ⟨⟨⟨h1, h2⟩, h3⟩, -⟩ := h
-  refine ⟨fun n hn e => ?_, h2, h3⟩
-  have : s.find? i = none := by simpa using h1
-  exact find?_none this n hn e
 
 /-! ### Shapes of change -/
 
@@ -137,53 +129,9 @@ theorem SigInv.write {s : State} (si : SigInv s) {file vid : Id} (hvid : s.idUse
 
 /-! ### What the operations do to signatures -/
 
-macro "same_signatures" h:ident : tactic => `(tactic| (
-  op_cases $h:ident
-  all_goals first | rfl | (subst $h:ident; rfl)))
-
-theorem setProperty_signatures {key value s s'} (h : setProperty key value s = .ok s') :
-    s'.signatures = s.signatures := by simp only [setProperty] at h; same_signatures h
-theorem removeProperty_signatures {key s s'} (h : removeProperty key s = .ok s') :
-    s'.signatures = s.signatures := by simp only [removeProperty] at h; same_signatures h
-theorem setNodeProperty_signatures {id key value s s'} (h : setNodeProperty id key value s = .ok s') :
-    s'.signatures = s.signatures := by simp only [setNodeProperty] at h; same_signatures h
-theorem removeNodeProperty_signatures {id key s s'} (h : removeNodeProperty id key s = .ok s') :
-    s'.signatures = s.signatures := by simp only [removeNodeProperty] at h; same_signatures h
-theorem registerExtension_signatures {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') :
-    s'.signatures = s.signatures := by simp only [registerExtension] at h; same_signatures h
-theorem removeExtension_signatures {name s s'} (h : removeExtension name s = .ok s') :
-    s'.signatures = s.signatures := by simp only [removeExtension] at h; same_signatures h
-theorem gcBlobs_signatures {s s'} (h : gcBlobs s = .ok s') : s'.signatures = s.signatures := by
-  simp only [gcBlobs] at h; same_signatures h
-theorem setPreview_signatures {node image maxPx now s s'} (h : setPreview node image maxPx now s = .ok s') :
-    s'.signatures = s.signatures := by simp only [setPreview, requireKey] at h; same_signatures h
-theorem useAsContainerPreview_signatures {node now s s'} (h : useAsContainerPreview node now s = .ok s') :
-    s'.signatures = s.signatures := by simp only [useAsContainerPreview, requireKey] at h; same_signatures h
-theorem removePreviews_signatures {node s s'} (h : removePreviews node s = .ok s') :
-    s'.signatures = s.signatures := by simp only [removePreviews] at h; same_signatures h
-theorem addKey_signatures {wid secret label dataKey keyId now s s'}
-    (h : addKey wid secret label dataKey keyId now s = .ok s') : s'.signatures = s.signatures := by
-  simp only [addKey] at h; same_signatures h
-theorem unlock_signatures {secret s s'} (h : unlock secret s = .ok s') : s'.signatures = s.signatures := by
-  simp only [unlock] at h; same_signatures h
-theorem lock_signatures {s s'} (h : lock s = .ok s') : s'.signatures = s.signatures := by
-  simp only [lock] at h; same_signatures h
-theorem removeKey_signatures {wid s s'} (h : removeKey wid s = .ok s') : s'.signatures = s.signatures := by
-  simp only [removeKey] at h; same_signatures h
-theorem rekey_signatures {wid secret label dataKey keyId now s s'}
-    (h : rekey wid secret label dataKey keyId now s = .ok s') : s'.signatures = s.signatures := by
-  simp only [rekey, requireKey] at h; same_signatures h
-theorem sealNode_signatures {id s s'} (h : sealNode id s = .ok s') : s'.signatures = s.signatures := by
-  simp only [sealNode, requireKey] at h; same_signatures h
-theorem copy_signatures {id parent name ids now s s'} (h : copy id parent name ids now s = .ok s') :
-    s'.signatures = s.signatures := by
-  simp only [copy, requireKey] at h
-  generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at h
-  same_signatures h
-
 theorem sealNode_versions {id s s'} (h : sealNode id s = .ok s') :
     s'.versions.map (·.id) = s.versions.map (·.id) := by
-  simp only [sealNode, requireKey] at h
+  simp only [sealNode] at h
   op_cases h
   all_goals (subst h; simp only [List.map_map]; apply List.map_congr_left; intro v _; simp only
     [Function.comp_apply]; split <;> rfl)
@@ -198,9 +146,9 @@ theorem signVersion_shape {file version sid signer key now s s'}
     s.idUsed sid = false ∧ validSigner signer = true ∧ (∃ v, s.findVersion? version = some v) ∧
       ∃ g : Signature, g.id = sid ∧ g.version = some version ∧ g.signer = nonEmpty signer ∧ KeyValid g ∧
         s' = { s with signatures := s.signatures ++ [g] } := by
-  simp only [signVersion, requireKey] at h
+  simp only [signVersion] at h
   op_cases h
-  all_goals (subst h; refine ⟨⟨_, (versionOf_ok ‹_›).1⟩, _, rfl, rfl, rfl, ?_, rfl⟩; exact key.keyValid)
+  all_goals (subst h; refine ⟨_, rfl, rfl, rfl, ?_, rfl⟩; exact key.keyValid)
 
 theorem signContainer_shape {sid signer key now s s'}
     (h : signContainer sid signer key now s = .ok s') :
@@ -258,11 +206,11 @@ theorem SigInv.sign {s : State} (si : SigInv s) {g : Signature} (hid : s.idUsed 
 
 theorem copy_sigInv {id parent name ids now s s'} (si : SigInv s) (h : copy id parent name ids now s = .ok s') :
     SigInv s' := by
-  have hsig := copy_signatures h
+  have hsig := (Op.frame (op := .copy id parent name ids now) h).signatures (by untouched)
   obtain ⟨hvs, -, -⟩ := copy_rest h
   obtain ⟨n, p, -, -, -, -, hfr, -, -, hs⟩ := copy_checks h
   generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at hfr hs hvs
-  obtain ⟨hfresh, -⟩ := checkFresh_ok hfr
+  obtain ⟨hfresh, -⟩ := hfr
   refine si.frame hsig ?_ ?_ ?_
   · intro n' hn'
     rw [hs] at hn'
@@ -300,106 +248,60 @@ theorem SigInv.createNode {kind id parent name sealed now s s'} (si : SigInv s)
 theorem op_sigInv {op : Op} {s s' : State} (si : SigInv s) (h : op.apply s = .ok s') : SigInv s' := by
   have hm : ∀ {x : Id} {g : Node → Node}, (∀ m, (g m).id = m.id) → SigInv (s.modify x g) :=
     fun hg => si.of_ids rfl (modify_ids hg) rfl
-  cases op with
-  | createFolder | createFile | createSealed => exact si.createNode h
-  | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩; exact si; exact hm fun _ => rfl
-  | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩; exact si; exact hm fun _ => rfl
-  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩; exact si; exact hm fun _ => rfl
-  | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact hm fun _ => rfl
-  | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact hm fun _ => rfl
-  | setDeletable => rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩; exact si; exact hm fun _ => rfl
-  | setWritable => rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩; exact si; exact hm fun _ => rfl
-  | setHead => rcases setHead_checks h with rfl | ⟨_, _, _, rfl⟩; exact si; exact hm fun _ => rfl
-  | setKeepCopies file value now =>
+  cases op
+  case createFolder | createFile | createSealed => exact si.createNode h
+  case rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩; exact si; exact hm fun _ => rfl
+  case move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩; exact si; exact hm fun _ => rfl
+  case moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩; exact si; exact hm fun _ => rfl
+  case softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact hm fun _ => rfl
+  case restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact hm fun _ => rfl
+  case setDeletable => rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩; exact si; exact hm fun _ => rfl
+  case setWritable => rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩; exact si; exact hm fun _ => rfl
+  case setHead => rcases setHead_checks h with rfl | ⟨_, _, _, rfl⟩; exact si; exact hm fun _ => rfl
+  case setKeepCopies file value now =>
     rcases setKeepCopies_shape h with rfl | rfl
     · exact si
     · unfold prune
       exact (hm (x := file) (g := fun n => { n with keepCopies := value, changedAt := now }) fun _ => rfl).removeVersions _
-  | write | writeSealed =>
+  case write | writeSealed =>
     obtain ⟨_, _, _, _, hv, _, rfl⟩ := writeAs_shape h
     exact si.write hv _ _ _ _ _
-  | revert =>
+  case revert =>
     obtain ⟨_, _, _, _, _, hv, _, rfl⟩ := revert_shape h
     exact si.write hv _ _ _ _ _
-  | createFileWithContent =>
+  case createFileWithContent =>
     obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
     obtain ⟨_, _, _, _, hv, _, rfl⟩ := writeAs_shape h2
     exact (si.createNode h1).write hv _ _ _ _ _
-  | purge => obtain ⟨-, rfl⟩ := purge_ok h; exact si.removeNodes _
-  | emptyTrash => rw [emptyTrash_eq h]; exact (si.removeNodes _).removeVersions _
-  | softDeleteVersion =>
+  case purge => obtain ⟨-, rfl⟩ := purge_ok h; exact si.removeNodes _
+  case emptyTrash => rw [emptyTrash_eq h]; exact (si.removeNodes _).removeVersions _
+  case softDeleteVersion =>
     obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h
     exact si.of_ids rfl rfl (setVersionDeleted_ids _ _ _)
-  | restoreVersion => rw [restoreVersion_shape h]; exact si.of_ids rfl rfl (setVersionDeleted_ids _ _ _)
-  | setProperty => exact si.same (setProperty_same h) (setProperty_signatures h)
-  | removeProperty => exact si.same (removeProperty_same h) (removeProperty_signatures h)
-  | setNodeProperty => exact si.same (setNodeProperty_same h) (setNodeProperty_signatures h)
-  | removeNodeProperty => exact si.same (removeNodeProperty_same h) (removeNodeProperty_signatures h)
-  | registerExtension => exact si.same (registerExtension_same h) (registerExtension_signatures h)
-  | removeExtension => exact si.same (removeExtension_same h) (removeExtension_signatures h)
-  | gcBlobs => exact si.same (gcBlobs_same h) (gcBlobs_signatures h)
-  | setPreview => exact si.same (setPreview_same h) (setPreview_signatures h)
-  | useAsContainerPreview => exact si.same (useAsContainerPreview_same h) (useAsContainerPreview_signatures h)
-  | removePreviews => exact si.same (removePreviews_same h) (removePreviews_signatures h)
-  | addKey => exact si.same (addKey_same h) (addKey_signatures h)
-  | unlock => exact si.same (unlock_same h) (unlock_signatures h)
-  | lock => exact si.same (lock_same h) (lock_signatures h)
-  | removeKey => exact si.same (removeKey_same h) (removeKey_signatures h)
-  | rekey =>
+  case restoreVersion => rw [restoreVersion_shape h]; exact si.of_ids rfl rfl (setVersionDeleted_ids _ _ _)
+  case rekey =>
     obtain ⟨g, hg, hn, hv, -, -⟩ := rekey_shape h
-    refine si.of_ids (rekey_signatures h) (by rw [hn]) ?_
+    refine si.of_ids ((Op.frame h).signatures (by untouched)) (by rw [hn]) ?_
     rw [hv, List.map_map]; exact List.map_congr_left fun v _ => (hg v).1
-  | sealNode =>
+  case sealNode =>
     obtain ⟨f, hf, hn⟩ := sealNode_nodes h
-    refine si.of_ids (sealNode_signatures h) ?_ (sealNode_versions h)
+    refine si.of_ids ((Op.frame h).signatures (by untouched)) ?_ (sealNode_versions h)
     rw [hn, List.map_map]; exact List.map_congr_left fun n _ => (hf n).1
-  | copy => exact copy_sigInv si h
-  | verify => exact verify_ok h ▸ si
-  | signVersion =>
+  case copy => exact copy_sigInv si h
+  case signVersion =>
     obtain ⟨hid, hsg, ⟨v, hv⟩, g, rfl, hgv, hgs, hgk, rfl⟩ := signVersion_shape h
     refine si.sign hid (by rw [SignerValid, hgs]; exact nonEmpty_signer hsg) ?_ hgk
     intro vid hvid
     rw [hgv] at hvid; cases hvid
     simp only [State.findVersion?] at hv
     exact ⟨v, List.mem_of_find?_eq_some hv, by simpa using List.find?_some hv⟩
-  | signContainer =>
+  case signContainer =>
     obtain ⟨hid, hsg, g, rfl, hgv, hgs, hgk, rfl⟩ := signContainer_shape h
     exact si.sign hid (by rw [SignerValid, hgs]; exact nonEmpty_signer hsg) (by simp [hgv]) hgk
+  all_goals exact si.same (SameTree.of_frame (Op.frame h) (by untouched)) ((Op.frame h).signatures (by untouched))
 
 theorem empty_sigInv (now : Time) (chunkSize : Nat) : SigInv (State.empty now chunkSize) :=
   ⟨by simp [State.empty], by simp [State.empty], by simp [State.empty], by simp [State.empty],
     by simp [State.empty], by simp [State.empty]⟩
-
-theorem reachable_sigInv {s : State} (h : Reachable s) : SigInv s := by
-  induction h with
-  | empty now chunkSize _ => exact empty_sigInv now chunkSize
-  | step _ _ hop ih => exact op_sigInv ih hop
-
-/-- In every container: signature IDs are unique and unlike any node or
-version ID, signers are valid, an Ed25519 signature has a public key and one
-of scheme `cms` none, and a version's signature belongs to an existing version.
-These are the checks of `signaturesValid` but for the payload. -/
-theorem reachable_signatures {s : State} (h : Reachable s) :
-    let ids := s.signatures.map (·.id)
-    ids.eraseDups.length == ids.length ∧
-    s.signatures.all (fun g =>
-      (s.find? g.id).isNone && !s.versions.any (·.id == g.id) &&
-      g.signer.all (fun t => !t.isEmpty && validCreatedBy t) &&
-      g.cms == g.publicKey.isEmpty &&
-      g.version.all fun v => s.versions.any (·.id == v)) = true := by
-  have si := reachable_sigInv h
-  refine ⟨by simp [eraseDups_of_nodup si.ids], ?_⟩
-  simp only [List.all_eq_true, Bool.and_eq_true, Bool.not_eq_true', List.any_eq_false, beq_iff_eq]
-  intro g hg
-  refine ⟨⟨⟨⟨?_, fun v hv => si.notVersion g hg v hv⟩, si.signer g hg⟩, si.key g hg⟩, ?_⟩
-  · cases hf : s.find? g.id with
-    | none => rfl
-    | some m => exact absurd (find?_mem hf).2 (si.notNode g hg m (find?_mem hf).1)
-  · cases hv : g.version with
-    | none => rfl
-    | some vid =>
-      obtain ⟨v, hv1, hv2⟩ := si.version g hg vid hv
-      simp only [Option.all_some, List.any_eq_true, beq_iff_eq]
-      exact ⟨v, hv1, hv2⟩
 
 end Amqhora

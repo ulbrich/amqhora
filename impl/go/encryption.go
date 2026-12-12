@@ -73,6 +73,7 @@ func newDataKey(id [keyIDSize]byte, key []byte) (*dataKey, error) {
 		purpose string
 	}{{&k.seal, "seal"}, {&k.name, "name"}, {&k.content, "content"}} {
 		if *d.to, err = hkdf.Key(sha256.New, key, nil, "amqhora/1 "+d.purpose, 32); err != nil {
+			k.wipe() // key too: it was handed over
 			return nil, err
 		}
 	}
@@ -143,23 +144,25 @@ func openWith(key []byte, keyID [keyIDSize]byte, context, sealed []byte) ([]byte
 
 var errSealed = errors.New("amqhora: sealed value cannot be opened")
 
-// seal seals a value with the data key; the caller has checked requireKey.
-func (c *Container) seal(context, plain []byte) ([]byte, error) {
-	if c.dryRun {
-		// what is sealed now is rolled back: zeros keep the random draws
-		// those of the real run
-		return sealWith(zeros{}, c.key.seal, c.key.id, context, plain)
-	}
-	return sealWith(c.random, c.key.seal, c.key.id, context, plain)
+// seal seals a value with the data key and a nonce from random, the
+// container's random source; the caller has checked requireKey. Only the
+// apply step of an operation seals: its checks never draw.
+func (c *Container) seal(random io.Reader, context, plain []byte) ([]byte, error) {
+	return sealWith(random, c.key.seal, c.key.id, context, plain)
 }
 
 // open opens a value sealed with the data key: ErrLocked without the key,
 // ErrCorrupt if it does not open.
 func (c *Container) open(context, sealed []byte) ([]byte, error) {
-	if c.key == nil {
+	return openWithKey(c.key, context, sealed)
+}
+
+// openWithKey is open with key (nil: locked).
+func openWithKey(key *dataKey, context, sealed []byte) ([]byte, error) {
+	if key == nil {
 		return nil, fail(CodeLocked, "the container is locked")
 	}
-	plain, err := openWith(c.key.seal, c.key.id, context, sealed)
+	plain, err := openWith(key.seal, key.id, context, sealed)
 	if errors.Is(err, errSealed) {
 		return nil, fail(CodeCorrupt, "a sealed value does not open")
 	}
@@ -168,16 +171,21 @@ func (c *Container) open(context, sealed []byte) ([]byte, error) {
 
 // openText opens sealed text; empty while locked.
 func (c *Container) openText(context []byte, value any) (text string, sealed bool, err error) {
+	return openTextWith(c.key, context, value)
+}
+
+// openTextWith is openText with key (nil: locked).
+func openTextWith(key *dataKey, context []byte, value any) (text string, sealed bool, err error) {
 	switch v := value.(type) {
 	case nil:
 		return "", false, nil
 	case string:
 		return v, false, storedText(v)
 	case []byte:
-		if c.key == nil {
+		if key == nil {
 			return "", true, nil
 		}
-		plain, err := c.open(context, v)
+		plain, err := openWithKey(key, context, v)
 		if err != nil {
 			return "", true, err
 		}
@@ -198,7 +206,7 @@ func (c *Container) sealText(sealed bool, context []byte, text string) (any, err
 	if !sealed {
 		return text, nil
 	}
-	return c.seal(context, []byte(text))
+	return c.seal(c.random, context, []byte(text))
 }
 
 // requireKey: sealing, or comparing a sealed with a plain name, needs the data
@@ -207,7 +215,7 @@ func (c *Container) requireKey(ctx context.Context) error {
 	if c.key != nil {
 		return nil
 	}
-	encrypted, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM encryption_keys)")
+	encrypted, err := c.encrypted(ctx)
 	if err != nil {
 		return err
 	}
@@ -232,6 +240,12 @@ func (c *Container) nameMac(name string) []byte {
 // of its wrapping. The first password or key creates the data key and unlocks
 // the container; every later one needs it unlocked (ErrLocked). A password is
 // 1 to 1,024 bytes (ErrInvalidKey); label, at most 1 KiB, says what it is.
+// The checks run in a read transaction; if they pass, the new data key (for
+// the first password) and the salt are drawn, and the password's key is
+// derived once, without the container's lock. The write transaction checks
+// again and reads the data key to wrap again, so AddPassword never holds the
+// lock for a derivation, and fails with ErrLocked if another connection
+// rekeyed meanwhile.
 func (g Encryption) AddPassword(ctx context.Context, password, label string) (ID, error) {
 	c := g.c
 	if password == "" || len(password) > MaxPasswordBytes {
@@ -241,7 +255,7 @@ func (g Encryption) AddPassword(ctx context.Context, password, label string) (ID
 }
 
 // AddKey is AddPassword for a 256-bit key from the app, e.g. one kept in the
-// system's keychain.
+// system's keychain. It derives nothing, so it runs in one write transaction.
 func (g Encryption) AddKey(ctx context.Context, key []byte, label string) (ID, error) {
 	c := g.c
 	if len(key) != DataKeySize {
@@ -251,43 +265,96 @@ func (g Encryption) AddKey(ctx context.Context, key []byte, label string) (ID, e
 }
 
 func (c *Container) addKey(ctx context.Context, password, raw []byte, label string) (ID, error) {
-	// c.mu is held across the transaction and the key change
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.lock(ctx)
+	if err != nil {
+		return ID{}, err
+	}
+	// the lock is held across the transaction and the key change, but not
+	// while a password's key is derived
+	defer func() { unlock() }()
+	wid, now := c.ids.NextID(), c.now()
 	var created *dataKey
-	var pre *derivedKey
-	defer func() { pre.wipe() }()
-	id, err := c.insertNewPrepared(ctx, func(wid ID) { pre = c.planAddKey(ctx, wid, password, label) }, func(wid ID, now int64) error {
-		if err := checkSecret(password, raw, label); err != nil {
+	var pw *passwordKey
+	installed := false
+	defer func() {
+		pw.wipe()
+		// an error, also of the commit after the writes, or a panic
+		if !installed && created != nil {
+			created.wipe()
+		}
+	}()
+	if password != nil {
+		// the first pass: the checks, then the draws up to the salt
+		if err := c.transaction(ctx, false, func() error {
+			p, err := c.checkAddKey(ctx, wid, password, raw, label, now)
+			if err == nil && p.newKey {
+				created, err = c.newDataKey()
+			}
+			return err
+		}); err != nil {
+			return ID{}, err
+		}
+		if pw, unlock, err = c.derivePassword(ctx, unlock, password); err != nil {
+			return ID{}, err
+		}
+	}
+	install := false
+	err = c.transaction(ctx, true, func() error {
+		p, err := c.checkAddKey(ctx, wid, password, raw, label, now)
+		if err != nil {
 			return err
 		}
 		key := c.key
-		if key == nil {
-			encrypted, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM encryption_keys)")
-			if err != nil {
-				return err
+		if p.newKey {
+			if created == nil { // the first draw of the writes
+				if created, err = c.newDataKey(); err != nil {
+					return err
+				}
 			}
-			if encrypted {
-				return fail(CodeLocked, "the container is locked")
-			}
-			if key, err = c.newDataKey(); err != nil {
-				return err
-			}
-			created = key
+			key, install = created, true
 		}
-		return c.insertWrapping(ctx, wid, key, password, raw, label, now, pre)
+		return c.insertWrapping(ctx, wid, key, raw, pw, label, now)
 	})
 	if err != nil {
-		// also if the commit failed after the body succeeded
-		if created != nil {
-			created.wipe()
-		}
 		return ID{}, err
 	}
-	if created != nil {
-		c.key = created
+	if install {
+		c.key, installed = created, true
 	}
-	return id, nil
+	return wid, nil
+}
+
+// addKeyPlan is a checked AddPassword or AddKey.
+type addKeyPlan struct {
+	wid           ID
+	password, raw []byte
+	label         string
+	newKey        bool // the first password or key: it creates the data key
+	now           int64
+}
+
+// checkAddKey runs the checks of AddPassword and AddKey with the new
+// wrapping's ID. Order: SPECIFICATION 3.3, add_password and add_key.
+func (c *Container) checkAddKey(ctx context.Context, wid ID, password, raw []byte, label string, now int64) (addKeyPlan, error) {
+	p := addKeyPlan{wid: wid, password: password, raw: raw, label: label, now: now}
+	if err := c.checkNewID(ctx, wid); err != nil { // ID_TAKEN, HARD_DELETED
+		return p, err
+	}
+	if err := checkSecret(password, raw, label); err != nil { // INVALID_KEY, INVALID_TEXT
+		return p, err
+	}
+	if c.key == nil {
+		if err := refuse(CodeLocked, "the container is locked")(c.encrypted(ctx)); err != nil {
+			return p, err
+		}
+		p.newKey = true
+	}
+	return p, nil
+}
+
+// encrypted reports whether the container has a password or key.
+func (c *Container) encrypted(ctx context.Context) (bool, error) {
+	return c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM encryption_keys)")
 }
 
 // checkSecret: ErrInvalidKey without a valid password or key (both nil),
@@ -311,17 +378,24 @@ func (c *Container) newDataKey() (*dataKey, error) {
 		return nil, err
 	}
 	if _, err := io.ReadFull(c.random, keyID[:]); err != nil {
+		clear(secret)
 		return nil, err
 	}
-	return newDataKey(keyID, secret)
+	k, err := newDataKey(keyID, secret)
+	if err == nil && newKeyHook != nil {
+		newKeyHook(k)
+	}
+	return k, err
 }
 
-// insertWrapping stores key wrapped with a password (Argon2id) or a raw key.
-// pre is the key derived ahead, if any.
-func (c *Container) insertWrapping(ctx context.Context, wid ID, key *dataKey, password, raw []byte, label string, now int64,
-	pre *derivedKey,
+// newKeyHook, if set, sees every data key newDataKey draws; for tests.
+var newKeyHook func(*dataKey)
+
+// insertWrapping stores key wrapped with a password's key (pw) or a raw key.
+func (c *Container) insertWrapping(ctx context.Context, wid ID, key *dataKey, raw []byte, pw *passwordKey, label string,
+	now int64,
 ) error {
-	w, err := c.wrap(wid, key, password, raw, pre)
+	w, err := c.wrap(wid, key, raw, pw)
 	if err != nil {
 		return err
 	}
@@ -337,27 +411,61 @@ type wrapping struct {
 	wrapped []byte
 }
 
-// wrap wraps key with a password or a raw key: for a password, it draws the
-// salt, then the nonce. pre is the key derived ahead, if any.
-func (c *Container) wrap(wid ID, key *dataKey, password, raw []byte, pre *derivedKey) (wrapping, error) {
+// wrap wraps key with a password's key (pw, drawn and derived before) or a
+// raw key; it draws the nonce.
+func (c *Container) wrap(wid ID, key *dataKey, raw []byte, pw *passwordKey) (wrapping, error) {
 	kdf, params, kek := "raw", any(nil), raw
-	if password != nil {
-		salt := make([]byte, saltSize)
-		if _, err := io.ReadFull(c.random, salt); err != nil {
-			return wrapping{}, err
-		}
-		p := argon2Params{Salt: hex.EncodeToString(salt), MemoryKiB: c.argonMemory, Passes: c.argonPasses, Lanes: 1}
-		text, err := json.Marshal(p)
-		if err != nil {
-			return wrapping{}, err
-		}
-		kdf, params, kek = "argon2id", string(text), c.kekFor(pre, p, password, salt)
+	if pw != nil {
+		kdf, params, kek = "argon2id", pw.params, pw.kek
 	}
 	wrapped, err := sealWith(c.random, kek, key.id, sealContext("encryption_keys.wrapped_key", wid[:]), key.key)
 	if err != nil {
 		return wrapping{}, err
 	}
 	return wrapping{id: wid, keyID: key.id, kdf: kdf, params: params, wrapped: wrapped}, nil
+}
+
+// passwordKey is a password's key-encryption key: the kdf_params with the
+// salt drawn for it, and the key derived from the password and that salt.
+// It depends on nothing another call can change, so it is derived once.
+type passwordKey struct {
+	params string
+	kek    []byte
+}
+
+func (k *passwordKey) wipe() {
+	if k != nil {
+		clear(k.kek)
+	}
+}
+
+// derivePassword draws the salt, calls unlock, derives the password's key
+// without the lock and takes the lock again. It returns the key and the
+// unlock function of the lock it took (one that does nothing, with an
+// error): ctx.Err() if ctx ends before the derivation, else the random
+// source's or the lock's error.
+func (c *Container) derivePassword(ctx context.Context, unlock func(), password []byte) (*passwordKey, func(), error) {
+	salt := make([]byte, saltSize)
+	_, err := io.ReadFull(c.random, salt)
+	unlock()
+	if err != nil {
+		return nil, func() {}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, func() {}, err
+	}
+	p := argon2Params{Salt: hex.EncodeToString(salt), MemoryKiB: c.argonMemory, Passes: c.argonPasses, Lanes: 1}
+	text, err := json.Marshal(p)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	pw := &passwordKey{params: string(text), kek: p.derive(password, salt)}
+	relock, err := c.lock(ctx)
+	if err != nil {
+		pw.wipe()
+		return nil, func() {}, err
+	}
+	return pw, relock, nil
 }
 
 func (c *Container) storeWrapping(ctx context.Context, w wrapping, label string, now int64) error {
@@ -422,107 +530,196 @@ func (p argon2Params) derive(password, salt []byte) []byte {
 }
 
 // Unlock unlocks the container with a password: ErrNotEncrypted if it has
-// none, ErrWrongKey if the password unlocks nothing.
+// none, ErrWrongKey if the password unlocks nothing. The keys are derived
+// without the container's lock, at most twice: the data key is installed
+// only if the wrapping it came from is still stored as it was. If another
+// copy changed it both times (it rekeys), the third try derives holding the
+// lock, in a read transaction: Unlock can hold the lock for one derivation
+// when keys change concurrently, and never gives up.
 func (g Encryption) Unlock(ctx context.Context, password string) error {
 	c := g.c
 	return c.unlock(ctx, []byte(password), "argon2id")
 }
 
-// UnlockWithKey unlocks the container with a key added by AddKey.
+// UnlockWithKey unlocks the container with a key added by AddKey, as Unlock
+// does.
 func (g Encryption) UnlockWithKey(ctx context.Context, key []byte) error {
 	c := g.c
 	return c.unlock(ctx, key, "raw")
 }
 
+// unlockTries is how often unlock derives without the lock before it
+// derives holding it.
+const unlockTries = 2
+
 func (c *Container) unlock(ctx context.Context, secret []byte, kdf string) error {
-	var found *dataKey
-	err := c.view(ctx, func() error {
-		rows, err := c.conn.QueryContext(ctx, "SELECT id, key_id, kdf, kdf_params, wrapped_key FROM encryption_keys ORDER BY id")
+	for try := 0; try < unlockTries; try++ {
+		// the wrappings in a short read transaction; the keys are derived
+		// without the lock, and the data key is installed only if the
+		// wrapping it came from is still there as it was
+		var all []storedWrapping
+		if err := c.view(ctx, func() (err error) {
+			all, err = c.storedWrappings(ctx)
+			return err
+		}); err != nil {
+			return err
+		}
+		found, from, err := openWrappings(ctx, all, secret, kdf)
 		if err != nil {
 			return err
 		}
-		type wrapping struct {
-			id, keyID, wrapped []byte
-			kdf                string
-			params             sql.NullString
-		}
-		var all []wrapping
-		for rows.Next() {
-			var w wrapping
-			if err := rows.Scan(&w.id, &w.keyID, &w.kdf, &w.params, &w.wrapped); err != nil {
-				rows.Close()
-				return err
-			}
-			all = append(all, w)
-		}
-		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		same, err := c.installKey(ctx, found, &from)
+		if err != nil || same {
 			return err
 		}
-		if len(all) == 0 {
-			return fail(CodeNotEncrypted, "the container has no key")
-		}
-		for _, w := range all {
-			if w.kdf != kdf || len(w.keyID) != keyIDSize {
-				continue
-			}
-			kek := secret
-			if kdf == "argon2id" {
-				p, salt, err := parseArgon2Params(w.params.String)
-				if err != nil {
-					return err
-				}
-				if len(secret) == 0 || len(secret) > MaxPasswordBytes {
-					continue
-				}
-				kek = p.derive(secret, salt)
-			} else if len(secret) != DataKeySize {
-				continue
-			}
-			var keyID [keyIDSize]byte
-			copy(keyID[:], w.keyID)
-			key, err := openWith(kek, keyID, sealContext("encryption_keys.wrapped_key", w.id), w.wrapped)
-			if errors.Is(err, errSealed) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if len(key) != DataKeySize {
-				return fail(CodeCorrupt, "the data key has %d bytes", len(key))
-			}
-			found, err = newDataKey(keyID, key)
-			return err
-		}
-		return fail(CodeWrongKey, "the password or key unlocks nothing")
-	})
-	if err == nil {
-		c.mu.Lock()
-		if c.key != nil {
-			c.key.wipe()
-		}
-		c.key = found
-		c.mu.Unlock()
 	}
-	return err
+	return c.view(ctx, func() error {
+		all, err := c.storedWrappings(ctx)
+		if err != nil {
+			return err
+		}
+		found, _, err := openWrappings(ctx, all, secret, kdf)
+		if err != nil {
+			return err
+		}
+		_, err = c.installKey(ctx, found, nil)
+		return err
+	})
+}
+
+// storedWrappings returns every wrapping, by ID, or ErrNotEncrypted if there
+// is none.
+func (c *Container) storedWrappings(ctx context.Context) ([]storedWrapping, error) {
+	all, err := c.wrappings(ctx)
+	if err == nil && len(all) == 0 {
+		err = fail(CodeNotEncrypted, "the container has no key")
+	}
+	return all, err
+}
+
+// installKey makes found the data key if the wrapping it was opened from is
+// still stored as it was (same), else wipes it. With from nil, the caller
+// holds the lock and opened found from the wrappings as they are.
+func (c *Container) installKey(ctx context.Context, found *dataKey, from *storedWrapping) (same bool, err error) {
+	if from != nil {
+		unlock, err := c.lock(ctx)
+		if err != nil {
+			found.wipe()
+			return false, err
+		}
+		defer unlock()
+		same, err = c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = ? AND key_id = ? AND wrapped_key = ?)",
+			from.id, from.keyID, from.wrapped)
+		if err != nil || !same {
+			found.wipe()
+			return false, err
+		}
+	}
+	if c.key != nil {
+		c.key.wipe()
+	}
+	c.key = found
+	return true, nil
+}
+
+// storedWrapping is a row of encryption_keys as Unlock reads it.
+type storedWrapping struct {
+	id, keyID, wrapped []byte
+	kdf                string
+	params             sql.NullString
+}
+
+// wrappings returns every wrapping, by ID.
+func (c *Container) wrappings(ctx context.Context) ([]storedWrapping, error) {
+	var all []storedWrapping
+	err := c.eachRow(ctx, "SELECT id, key_id, kdf, kdf_params, wrapped_key FROM encryption_keys ORDER BY id", nil,
+		func(rows *sql.Rows) error {
+			var w storedWrapping
+			err := rows.Scan(&w.id, &w.keyID, &w.kdf, &w.params, &w.wrapped)
+			all = append(all, w)
+			return err
+		})
+	return all, err
+}
+
+// openWrappings tries secret on the wrappings of its kdf, in order, and
+// returns the data key of the first it opens and that wrapping: ErrCorrupt
+// for kdf_params out of range (rule R10) or a data key of the wrong size,
+// ErrWrongKey if it opens none. It holds no lock and checks ctx before each
+// derivation.
+func openWrappings(ctx context.Context, all []storedWrapping, secret []byte, kdf string) (*dataKey, storedWrapping, error) {
+	for _, w := range all {
+		if w.kdf != kdf || len(w.keyID) != keyIDSize {
+			continue
+		}
+		kek := secret
+		if kdf == "argon2id" {
+			p, salt, err := parseArgon2Params(w.params.String)
+			if err != nil {
+				return nil, w, err
+			}
+			if len(secret) == 0 || len(secret) > MaxPasswordBytes {
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, w, err
+			}
+			kek = p.derive(secret, salt)
+		} else if len(secret) != DataKeySize {
+			continue
+		}
+		var keyID [keyIDSize]byte
+		copy(keyID[:], w.keyID)
+		key, err := openWith(kek, keyID, sealContext("encryption_keys.wrapped_key", w.id), w.wrapped)
+		if kdf == "argon2id" {
+			clear(kek) // derived here; a raw key is the caller's
+		}
+		if errors.Is(err, errSealed) {
+			continue
+		}
+		if err != nil {
+			return nil, w, err
+		}
+		if len(key) != DataKeySize {
+			clear(key)
+			return nil, w, fail(CodeCorrupt, "the data key has %d bytes", len(key))
+		}
+		found, err := newDataKey(keyID, key)
+		return found, w, err
+	}
+	return nil, storedWrapping{}, fail(CodeWrongKey, "the password or key unlocks nothing")
 }
 
 // Lock forgets the data key. Sealed names, comments and authors read as empty
-// until the next Unlock; reading sealed content returns ErrLocked.
+// until the next Unlock; reading sealed content returns ErrLocked. After
+// Close it does nothing: Close has wiped the key. It reads nothing from the
+// file, so it always forgets the key. It takes no context: it waits for the
+// operation that runs, and cannot be cancelled.
 func (g Encryption) Lock() {
 	c := g.c
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.acquire(context.Background())
+	if err != nil {
+		return // closed: the key is gone
+	}
+	defer unlock()
 	if c.key != nil {
 		c.key.wipe()
 		c.key = nil
 	}
 }
 
-// IsUnlocked reports whether this connection holds the data key.
+// IsUnlocked reports whether this connection holds the data key; false after
+// Close. It first forgets a key another connection has rekeyed away; if that
+// check cannot read the file, it reports the key it holds. It takes no
+// context: it waits for the operation that runs, and cannot be cancelled.
 func (g Encryption) IsUnlocked() bool {
 	c := g.c
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	unlock, err := c.acquire(context.Background())
+	if err != nil {
+		return false // closed: the key is gone
+	}
+	defer unlock()
+	_ = c.dropStaleKey(context.Background()) // on an error, the key stays as it is
 	return c.key != nil
 }
 
@@ -532,26 +729,32 @@ func (g Encryption) IsUnlocked() bool {
 func (g Encryption) RemoveKey(ctx context.Context, id ID) error {
 	c := g.c
 	return c.change(ctx, func(int64) error {
-		var count int
-		if err := c.conn.QueryRowContext(ctx, "SELECT count(*) FROM encryption_keys").Scan(&count); err != nil {
+		if err := c.checkRemoveKey(ctx, id); err != nil {
 			return err
 		}
-		exists, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?)", id[:])
-		if err != nil {
-			return err
-		}
-		if !exists {
-			return fail(CodeNotFound, "no key %s", id)
-		}
-		if c.key == nil {
-			return fail(CodeLocked, "the container is locked")
-		}
-		if count == 1 {
-			return fail(CodeLastKey, "the last password or key cannot be removed")
-		}
-		_, err = c.conn.ExecContext(ctx, "DELETE FROM encryption_keys WHERE id = ?", id[:])
+		_, err := c.conn.ExecContext(ctx, "DELETE FROM encryption_keys WHERE id = ?", id[:])
 		return err
 	})
+}
+
+// checkRemoveKey runs the checks of RemoveKey. Order: SPECIFICATION 3.3,
+// remove_key.
+func (c *Container) checkRemoveKey(ctx context.Context, id ID) error {
+	var count int
+	if err := c.conn.QueryRowContext(ctx, "SELECT count(*) FROM encryption_keys").Scan(&count); err != nil {
+		return err
+	}
+	exists, err := c.flag(ctx, "SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?)", id[:])
+	if err != nil {
+		return err
+	}
+	if err := ensure(exists, CodeNotFound, "no key %s", id); err != nil {
+		return err
+	}
+	if err := ensure(c.key != nil, CodeLocked, "the container is locked"); err != nil {
+		return err
+	}
+	return ensure(count > 1, CodeLastKey, "the last password or key cannot be removed")
 }
 
 // Keys lists the passwords and keys that unlock the container, by ID.

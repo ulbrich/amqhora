@@ -1,4 +1,5 @@
-//! The canonical dump of a container's state (I4, `conformance/README.md`).
+//! The canonical dump of a container's state (I4, `conformance/README.md`),
+//! behind the cargo feature `testing`.
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

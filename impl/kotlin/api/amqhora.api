@@ -1,0 +1,741 @@
+public final class io/github/ulbrich/amqhora/Amqhora {
+	public static final field APPLICATION_ID J
+	public static final field DATA_KEY_SIZE I
+	public static final field DEFAULT_ARGON2_MEMORY_KIB I
+	public static final field DEFAULT_ARGON2_PASSES I
+	public static final field DEFAULT_CHUNK_SIZE I
+	public static final field DEFAULT_SEARCH_LIMIT I
+	public static final field FORMAT_VERSION Ljava/lang/String;
+	public static final field MAX_CHUNK_SIZE I
+	public static final field MAX_PASSWORD_BYTES I
+	public static final field MAX_PREVIEW_PX I
+	public static final field MAX_SEARCH_LIMIT I
+	public static final field MIN_PREVIEW_PX I
+	public static final field PACKAGE_VERSION Ljava/lang/String;
+	public static final field PROPERTY_DESCRIPTION Ljava/lang/String;
+	public static final field PROPERTY_LANGUAGE Ljava/lang/String;
+	public static final field PROPERTY_LICENSE Ljava/lang/String;
+	public static final field PROPERTY_PURPOSE Ljava/lang/String;
+	public static final field PROPERTY_SOURCE Ljava/lang/String;
+	public static final field PROPERTY_TAGS Ljava/lang/String;
+	public static final field PROPERTY_TITLE Ljava/lang/String;
+	public static final field SCHEMA_VERSION J
+	public static final fun isValidExtensionName (Ljava/lang/String;)Z
+	public static final fun isValidMediaType (Ljava/lang/String;)Z
+	public static final fun isValidName (Ljava/lang/String;)Z
+	public static final fun previewMediaType ([B)Ljava/lang/String;
+}
+
+public abstract class io/github/ulbrich/amqhora/AmqhoraException : java/lang/RuntimeException {
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/Throwable;Lkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun getCode ()Ljava/lang/String;
+	public final fun hasCode (Lio/github/ulbrich/amqhora/Code;)Z
+}
+
+public final class io/github/ulbrich/amqhora/Archive : java/lang/Enum {
+	public static final field FOLDER Lio/github/ulbrich/amqhora/Archive;
+	public static final field SQLAR Lio/github/ulbrich/amqhora/Archive;
+	public static final field ZIP Lio/github/ulbrich/amqhora/Archive;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getText ()Ljava/lang/String;
+	public fun toString ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lio/github/ulbrich/amqhora/Archive;
+	public static fun values ()[Lio/github/ulbrich/amqhora/Archive;
+}
+
+public final class io/github/ulbrich/amqhora/ChangedWhileSigningException : io/github/ulbrich/amqhora/AmqhoraException {
+	public fun <init> ()V
+}
+
+public final class io/github/ulbrich/amqhora/CheckOptions {
+	public fun <init> ()V
+	public fun <init> (Z)V
+	public synthetic fun <init> (ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getContent ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/CleanCopyOptions {
+	public fun <init> ()V
+	public fun <init> (Z)V
+	public synthetic fun <init> (ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getHistory ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public abstract interface class io/github/ulbrich/amqhora/Clock {
+	public abstract fun nowMillis ()J
+}
+
+public final class io/github/ulbrich/amqhora/Code : java/lang/Enum {
+	public static final field CORRUPT Lio/github/ulbrich/amqhora/Code;
+	public static final field CYCLE Lio/github/ulbrich/amqhora/Code;
+	public static final field HARD_DELETED Lio/github/ulbrich/amqhora/Code;
+	public static final field ID_TAKEN Lio/github/ulbrich/amqhora/Code;
+	public static final field INVALID_KEY Lio/github/ulbrich/amqhora/Code;
+	public static final field INVALID_MEDIA_TYPE Lio/github/ulbrich/amqhora/Code;
+	public static final field INVALID_NAME Lio/github/ulbrich/amqhora/Code;
+	public static final field INVALID_PREVIEW Lio/github/ulbrich/amqhora/Code;
+	public static final field INVALID_PROPERTY Lio/github/ulbrich/amqhora/Code;
+	public static final field INVALID_QUERY Lio/github/ulbrich/amqhora/Code;
+	public static final field INVALID_TABLE Lio/github/ulbrich/amqhora/Code;
+	public static final field INVALID_TEXT Lio/github/ulbrich/amqhora/Code;
+	public static final field IN_TRASH Lio/github/ulbrich/amqhora/Code;
+	public static final field IS_HEAD Lio/github/ulbrich/amqhora/Code;
+	public static final field IS_ROOT Lio/github/ulbrich/amqhora/Code;
+	public static final field LAST_KEY Lio/github/ulbrich/amqhora/Code;
+	public static final field LOCKED Lio/github/ulbrich/amqhora/Code;
+	public static final field NAME_TAKEN Lio/github/ulbrich/amqhora/Code;
+	public static final field NESTED_TOO_DEEP Lio/github/ulbrich/amqhora/Code;
+	public static final field NOT_A_CONTAINER Lio/github/ulbrich/amqhora/Code;
+	public static final field NOT_A_FILE Lio/github/ulbrich/amqhora/Code;
+	public static final field NOT_A_FOLDER Lio/github/ulbrich/amqhora/Code;
+	public static final field NOT_DELETABLE Lio/github/ulbrich/amqhora/Code;
+	public static final field NOT_ENCRYPTED Lio/github/ulbrich/amqhora/Code;
+	public static final field NOT_FOUND Lio/github/ulbrich/amqhora/Code;
+	public static final field NOT_IN_TRASH Lio/github/ulbrich/amqhora/Code;
+	public static final field NOT_WRITABLE Lio/github/ulbrich/amqhora/Code;
+	public static final field OTHER_CONTAINER Lio/github/ulbrich/amqhora/Code;
+	public static final field SIGNED Lio/github/ulbrich/amqhora/Code;
+	public static final field UNSUPPORTED_VERSION Lio/github/ulbrich/amqhora/Code;
+	public static final field VERSION_TOO_LONG Lio/github/ulbrich/amqhora/Code;
+	public static final field WRONG_KEY Lio/github/ulbrich/amqhora/Code;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lio/github/ulbrich/amqhora/Code;
+	public static fun values ()[Lio/github/ulbrich/amqhora/Code;
+}
+
+public final class io/github/ulbrich/amqhora/Conflict {
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getId ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getKind ()Lio/github/ulbrich/amqhora/ConflictKind;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/ConflictKind : java/lang/Enum {
+	public static final field BRANCH Lio/github/ulbrich/amqhora/ConflictKind;
+	public static final field CYCLE Lio/github/ulbrich/amqhora/ConflictKind;
+	public static final field ORPHANED Lio/github/ulbrich/amqhora/ConflictKind;
+	public static final field RENAMED Lio/github/ulbrich/amqhora/ConflictKind;
+	public static final field RENUMBERED Lio/github/ulbrich/amqhora/ConflictKind;
+	public static final field RESTORED Lio/github/ulbrich/amqhora/ConflictKind;
+	public static final field TOO_DEEP Lio/github/ulbrich/amqhora/ConflictKind;
+	public static final field TOO_LONG Lio/github/ulbrich/amqhora/ConflictKind;
+	public static final field UNSIGNED Lio/github/ulbrich/amqhora/ConflictKind;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getText ()Ljava/lang/String;
+	public fun toString ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lio/github/ulbrich/amqhora/ConflictKind;
+	public static fun values ()[Lio/github/ulbrich/amqhora/ConflictKind;
+}
+
+public final class io/github/ulbrich/amqhora/Container : java/io/Closeable {
+	public static final field Companion Lio/github/ulbrich/amqhora/Container$Companion;
+	public final fun allChildren (Lio/github/ulbrich/amqhora/Id;)Ljava/util/List;
+	public final fun children (Lio/github/ulbrich/amqhora/Id;)Ljava/util/List;
+	public fun close ()V
+	public final fun copy (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;)Lio/github/ulbrich/amqhora/Id;
+	public final fun copy (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun copy$default (Lio/github/ulbrich/amqhora/Container;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public static final fun create (Ljava/nio/file/Path;)Lio/github/ulbrich/amqhora/Container;
+	public static final fun create (Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/CreateOptions;)Lio/github/ulbrich/amqhora/Container;
+	public final fun createFile (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public final fun createFile (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;Lio/github/ulbrich/amqhora/NodeOptions;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun createFile$default (Lio/github/ulbrich/amqhora/Container;Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;Lio/github/ulbrich/amqhora/NodeOptions;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public final fun createFileFrom (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public final fun createFileFrom (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;Lio/github/ulbrich/amqhora/NodeOptions;)Lio/github/ulbrich/amqhora/Id;
+	public final fun createFileFrom (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;Lio/github/ulbrich/amqhora/NodeOptions;Lio/github/ulbrich/amqhora/VersionOptions;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun createFileFrom$default (Lio/github/ulbrich/amqhora/Container;Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;Lio/github/ulbrich/amqhora/NodeOptions;Lio/github/ulbrich/amqhora/VersionOptions;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public final fun createFileWithContent (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;[BLjava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public final fun createFileWithContent (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;[BLjava/lang/String;Lio/github/ulbrich/amqhora/NodeOptions;)Lio/github/ulbrich/amqhora/Id;
+	public final fun createFileWithContent (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;[BLjava/lang/String;Lio/github/ulbrich/amqhora/NodeOptions;Lio/github/ulbrich/amqhora/VersionOptions;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun createFileWithContent$default (Lio/github/ulbrich/amqhora/Container;Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;[BLjava/lang/String;Lio/github/ulbrich/amqhora/NodeOptions;Lio/github/ulbrich/amqhora/VersionOptions;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public final fun createFolder (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public final fun createFolder (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;Lio/github/ulbrich/amqhora/NodeOptions;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun createFolder$default (Lio/github/ulbrich/amqhora/Container;Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;Lio/github/ulbrich/amqhora/NodeOptions;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public static final fun createInMemory ()Lio/github/ulbrich/amqhora/Container;
+	public static final fun createInMemory (Lio/github/ulbrich/amqhora/CreateOptions;)Lio/github/ulbrich/amqhora/Container;
+	public final fun export (Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/Archive;)J
+	public final fun export (Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/Archive;Lio/github/ulbrich/amqhora/Id;)J
+	public static synthetic fun export$default (Lio/github/ulbrich/amqhora/Container;Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/Archive;Lio/github/ulbrich/amqhora/Id;ILjava/lang/Object;)J
+	public final fun getEncryption ()Lio/github/ulbrich/amqhora/Encryption;
+	public final fun getExtensions ()Lio/github/ulbrich/amqhora/Extensions;
+	public final fun getInfo ()Lio/github/ulbrich/amqhora/Info;
+	public final fun getMaintenance ()Lio/github/ulbrich/amqhora/Maintenance;
+	public final fun getNodeProperties ()Lio/github/ulbrich/amqhora/NodeProperties;
+	public final fun getPreviews ()Lio/github/ulbrich/amqhora/Previews;
+	public final fun getProperties ()Lio/github/ulbrich/amqhora/Properties;
+	public final fun getSearch ()Lio/github/ulbrich/amqhora/Search;
+	public final fun getSignatures ()Lio/github/ulbrich/amqhora/Signatures;
+	public final fun getTrash ()Lio/github/ulbrich/amqhora/Trash;
+	public final fun importFrom (Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/Archive;)J
+	public final fun importFrom (Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/Archive;Lio/github/ulbrich/amqhora/Id;)J
+	public final fun importFrom (Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/Archive;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/ImportOptions;)J
+	public static synthetic fun importFrom$default (Lio/github/ulbrich/amqhora/Container;Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/Archive;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/ImportOptions;ILjava/lang/Object;)J
+	public final fun merge (Lio/github/ulbrich/amqhora/Container;)Ljava/util/List;
+	public final fun move (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;)V
+	public final fun move (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;)V
+	public static synthetic fun move$default (Lio/github/ulbrich/amqhora/Container;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;ILjava/lang/Object;)V
+	public final fun node (Lio/github/ulbrich/amqhora/Id;)Lio/github/ulbrich/amqhora/Node;
+	public final fun nodeAt (Ljava/lang/String;)Lio/github/ulbrich/amqhora/Node;
+	public static final fun open (Ljava/nio/file/Path;)Lio/github/ulbrich/amqhora/Container;
+	public static final fun open (Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/OpenOptions;)Lio/github/ulbrich/amqhora/Container;
+	public final fun openReader (Lio/github/ulbrich/amqhora/Id;)Lio/github/ulbrich/amqhora/ContentReader;
+	public final fun openReader (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/ReadOptions;)Lio/github/ulbrich/amqhora/ContentReader;
+	public static synthetic fun openReader$default (Lio/github/ulbrich/amqhora/Container;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/ReadOptions;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/ContentReader;
+	public final fun pathOf (Lio/github/ulbrich/amqhora/Id;)Ljava/lang/String;
+	public final fun read (Lio/github/ulbrich/amqhora/Id;)[B
+	public final fun readVersion (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;)[B
+	public final fun rename (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;)V
+	public final fun revert (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;)Lio/github/ulbrich/amqhora/Id;
+	public final fun revert (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/VersionOptions;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun revert$default (Lio/github/ulbrich/amqhora/Container;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/VersionOptions;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public final fun role (Lio/github/ulbrich/amqhora/Id;)Ljava/lang/String;
+	public final fun root ()Lio/github/ulbrich/amqhora/Node;
+	public final fun setDeletable (Lio/github/ulbrich/amqhora/Id;Z)V
+	public final fun setHead (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;)V
+	public final fun setKeepCopies (Lio/github/ulbrich/amqhora/Id;Ljava/lang/Long;)V
+	public final fun setWritable (Lio/github/ulbrich/amqhora/Id;Z)V
+	public final fun version (Lio/github/ulbrich/amqhora/Id;)Lio/github/ulbrich/amqhora/Version;
+	public final fun versions (Lio/github/ulbrich/amqhora/Id;)Ljava/util/List;
+	public final fun write (Lio/github/ulbrich/amqhora/Id;[BLjava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public final fun write (Lio/github/ulbrich/amqhora/Id;[BLjava/lang/String;Lio/github/ulbrich/amqhora/VersionOptions;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun write$default (Lio/github/ulbrich/amqhora/Container;Lio/github/ulbrich/amqhora/Id;[BLjava/lang/String;Lio/github/ulbrich/amqhora/VersionOptions;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public final fun writeFrom (Lio/github/ulbrich/amqhora/Id;Ljava/io/InputStream;Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public final fun writeFrom (Lio/github/ulbrich/amqhora/Id;Ljava/io/InputStream;Ljava/lang/String;Lio/github/ulbrich/amqhora/VersionOptions;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun writeFrom$default (Lio/github/ulbrich/amqhora/Container;Lio/github/ulbrich/amqhora/Id;Ljava/io/InputStream;Ljava/lang/String;Lio/github/ulbrich/amqhora/VersionOptions;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+}
+
+public final class io/github/ulbrich/amqhora/Container$Companion {
+	public final fun create (Ljava/nio/file/Path;)Lio/github/ulbrich/amqhora/Container;
+	public final fun create (Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/CreateOptions;)Lio/github/ulbrich/amqhora/Container;
+	public static synthetic fun create$default (Lio/github/ulbrich/amqhora/Container$Companion;Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/CreateOptions;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Container;
+	public final fun createInMemory ()Lio/github/ulbrich/amqhora/Container;
+	public final fun createInMemory (Lio/github/ulbrich/amqhora/CreateOptions;)Lio/github/ulbrich/amqhora/Container;
+	public static synthetic fun createInMemory$default (Lio/github/ulbrich/amqhora/Container$Companion;Lio/github/ulbrich/amqhora/CreateOptions;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Container;
+	public final fun open (Ljava/nio/file/Path;)Lio/github/ulbrich/amqhora/Container;
+	public final fun open (Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/OpenOptions;)Lio/github/ulbrich/amqhora/Container;
+	public static synthetic fun open$default (Lio/github/ulbrich/amqhora/Container$Companion;Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/OpenOptions;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Container;
+}
+
+public final class io/github/ulbrich/amqhora/ContainerClosedException : io/github/ulbrich/amqhora/AmqhoraException {
+	public fun <init> ()V
+}
+
+public final class io/github/ulbrich/amqhora/ContentChangedException : io/github/ulbrich/amqhora/AmqhoraException {
+	public fun <init> ()V
+}
+
+public final class io/github/ulbrich/amqhora/ContentHash : java/lang/Comparable {
+	public fun <init> ([B)V
+	public fun compareTo (Lio/github/ulbrich/amqhora/ContentHash;)I
+	public synthetic fun compareTo (Ljava/lang/Object;)I
+	public fun equals (Ljava/lang/Object;)Z
+	public fun hashCode ()I
+	public final fun hex ()Ljava/lang/String;
+	public final fun toBytes ()[B
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/ContentReadException : java/io/IOException {
+	public fun <init> (Lio/github/ulbrich/amqhora/AmqhoraException;)V
+	public final fun getError ()Lio/github/ulbrich/amqhora/AmqhoraException;
+}
+
+public final class io/github/ulbrich/amqhora/ContentReader : java/io/InputStream {
+	public fun available ()I
+	public fun close ()V
+	public final fun getContentSize ()J
+	public fun read ()I
+	public fun read ([BII)I
+}
+
+public final class io/github/ulbrich/amqhora/CreateOptions {
+	public fun <init> ()V
+	public fun <init> (Lio/github/ulbrich/amqhora/OpenOptions;)V
+	public fun <init> (Lio/github/ulbrich/amqhora/OpenOptions;Ljava/lang/String;)V
+	public fun <init> (Lio/github/ulbrich/amqhora/OpenOptions;Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Lio/github/ulbrich/amqhora/OpenOptions;Ljava/lang/String;Ljava/lang/String;I)V
+	public synthetic fun <init> (Lio/github/ulbrich/amqhora/OpenOptions;Ljava/lang/String;Ljava/lang/String;IILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChunkSize ()I
+	public final fun getCreatedBy ()Ljava/lang/String;
+	public final fun getDocumentType ()Ljava/lang/String;
+	public final fun getOpen ()Lio/github/ulbrich/amqhora/OpenOptions;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/DamagedArchiveException : io/github/ulbrich/amqhora/AmqhoraException {
+	public fun <init> (Ljava/lang/String;)V
+}
+
+public final class io/github/ulbrich/amqhora/DatabaseException : io/github/ulbrich/amqhora/AmqhoraException {
+	public fun <init> (Ljava/sql/SQLException;)V
+	public final fun getSqliteCode ()I
+}
+
+public abstract interface class io/github/ulbrich/amqhora/Ed25519Signer {
+	public abstract fun publicKey ()[B
+	public abstract fun sign ([B)[B
+}
+
+public final class io/github/ulbrich/amqhora/Encryption {
+	public final fun addKey ([B)Lio/github/ulbrich/amqhora/Id;
+	public final fun addKey ([BLjava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun addKey$default (Lio/github/ulbrich/amqhora/Encryption;[BLjava/lang/String;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public final fun addPassword (Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public final fun addPassword (Ljava/lang/String;Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun addPassword$default (Lio/github/ulbrich/amqhora/Encryption;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public final fun isUnlocked ()Z
+	public final fun keys ()Ljava/util/List;
+	public final fun lock ()V
+	public final fun rekeyWithKey ([B)Lio/github/ulbrich/amqhora/Id;
+	public final fun rekeyWithKey ([BLjava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun rekeyWithKey$default (Lio/github/ulbrich/amqhora/Encryption;[BLjava/lang/String;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public final fun rekeyWithPassword (Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public final fun rekeyWithPassword (Ljava/lang/String;Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun rekeyWithPassword$default (Lio/github/ulbrich/amqhora/Encryption;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public final fun removeKey (Lio/github/ulbrich/amqhora/Id;)V
+	public final fun seal (Lio/github/ulbrich/amqhora/Id;)V
+	public final fun unlock (Ljava/lang/String;)V
+	public final fun unlockWithKey ([B)V
+}
+
+public final class io/github/ulbrich/amqhora/Extension {
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChangedAt ()J
+	public final fun getName ()Ljava/lang/String;
+	public final fun getOwner ()Ljava/lang/String;
+	public final fun getPurpose ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/Extensions {
+	public final fun all ()Ljava/util/List;
+	public final fun get (Ljava/lang/String;)Lio/github/ulbrich/amqhora/Extension;
+	public final fun register (Ljava/lang/String;Ljava/lang/String;)V
+	public final fun register (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	public static synthetic fun register$default (Lio/github/ulbrich/amqhora/Extensions;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)V
+	public final fun remove (Ljava/lang/String;)V
+}
+
+public final class io/github/ulbrich/amqhora/FormatException : io/github/ulbrich/amqhora/AmqhoraException {
+	public fun <init> (Lio/github/ulbrich/amqhora/Code;Ljava/lang/String;)V
+	public fun getCode ()Ljava/lang/String;
+	public final fun getFormatCode ()Lio/github/ulbrich/amqhora/Code;
+}
+
+public final class io/github/ulbrich/amqhora/Id : java/lang/Comparable {
+	public static final field Companion Lio/github/ulbrich/amqhora/Id$Companion;
+	public static final field ROOT Lio/github/ulbrich/amqhora/Id;
+	public synthetic fun <init> (JJLkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun compareTo (Lio/github/ulbrich/amqhora/Id;)I
+	public synthetic fun compareTo (Ljava/lang/Object;)I
+	public fun equals (Ljava/lang/Object;)Z
+	public static final fun fromBytesOrNull ([B)Lio/github/ulbrich/amqhora/Id;
+	public final fun getHigh ()J
+	public final fun getLow ()J
+	public fun hashCode ()I
+	public final fun hex ()Ljava/lang/String;
+	public final fun isRoot ()Z
+	public static final fun of (JJ)Lio/github/ulbrich/amqhora/Id;
+	public static final fun of (Ljava/util/UUID;)Lio/github/ulbrich/amqhora/Id;
+	public static final fun of ([B)Lio/github/ulbrich/amqhora/Id;
+	public static final fun parse (Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public final fun toBytes ()[B
+	public fun toString ()Ljava/lang/String;
+	public final fun toUuid ()Ljava/util/UUID;
+}
+
+public final class io/github/ulbrich/amqhora/Id$Companion {
+	public final fun fromBytesOrNull ([B)Lio/github/ulbrich/amqhora/Id;
+	public final fun of (JJ)Lio/github/ulbrich/amqhora/Id;
+	public final fun of (Ljava/util/UUID;)Lio/github/ulbrich/amqhora/Id;
+	public final fun of ([B)Lio/github/ulbrich/amqhora/Id;
+	public final fun parse (Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+}
+
+public abstract interface class io/github/ulbrich/amqhora/IdSource {
+	public abstract fun nextId ()Lio/github/ulbrich/amqhora/Id;
+}
+
+public final class io/github/ulbrich/amqhora/ImportOptions {
+	public fun <init> ()V
+	public fun <init> (Z)V
+	public fun <init> (ZLio/github/ulbrich/amqhora/MediaTypeOf;)V
+	public synthetic fun <init> (ZLio/github/ulbrich/amqhora/MediaTypeOf;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getMediaTypeOf ()Lio/github/ulbrich/amqhora/MediaTypeOf;
+	public final fun getSealed ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/Info {
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChunkSize ()I
+	public final fun getContainerId ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getCreatedAt ()J
+	public final fun getCreatedBy ()Ljava/lang/String;
+	public final fun getDocumentType ()Ljava/lang/String;
+	public final fun getFormatVersion ()Ljava/lang/String;
+	public final fun getMinReaderVersion ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/InternalException : io/github/ulbrich/amqhora/AmqhoraException {
+}
+
+public final class io/github/ulbrich/amqhora/InterruptedOperationException : io/github/ulbrich/amqhora/AmqhoraException {
+	public fun <init> ()V
+}
+
+public final class io/github/ulbrich/amqhora/InvalidArgumentException : io/github/ulbrich/amqhora/AmqhoraException {
+	public fun <init> (Ljava/lang/String;)V
+}
+
+public final class io/github/ulbrich/amqhora/Kdf : java/lang/Enum {
+	public static final field ARGON2ID Lio/github/ulbrich/amqhora/Kdf;
+	public static final field RAW Lio/github/ulbrich/amqhora/Kdf;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getText ()Ljava/lang/String;
+	public fun toString ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lio/github/ulbrich/amqhora/Kdf;
+	public static fun values ()[Lio/github/ulbrich/amqhora/Kdf;
+}
+
+public final class io/github/ulbrich/amqhora/KeyInfo {
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCreatedAt ()J
+	public final fun getId ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getKdf ()Lio/github/ulbrich/amqhora/Kdf;
+	public final fun getKeyId ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getLabel ()Ljava/lang/String;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/Kind : java/lang/Enum {
+	public static final field FILE Lio/github/ulbrich/amqhora/Kind;
+	public static final field FOLDER Lio/github/ulbrich/amqhora/Kind;
+	public static final field ROOT Lio/github/ulbrich/amqhora/Kind;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getText ()Ljava/lang/String;
+	public fun toString ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lio/github/ulbrich/amqhora/Kind;
+	public static fun values ()[Lio/github/ulbrich/amqhora/Kind;
+}
+
+public final class io/github/ulbrich/amqhora/Maintenance {
+	public final fun check ()Ljava/util/List;
+	public final fun check (Lio/github/ulbrich/amqhora/CheckOptions;)Ljava/util/List;
+	public static synthetic fun check$default (Lio/github/ulbrich/amqhora/Maintenance;Lio/github/ulbrich/amqhora/CheckOptions;ILjava/lang/Object;)Ljava/util/List;
+	public final fun cleanCopy (Ljava/nio/file/Path;)V
+	public final fun cleanCopy (Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/CleanCopyOptions;)V
+	public static synthetic fun cleanCopy$default (Lio/github/ulbrich/amqhora/Maintenance;Ljava/nio/file/Path;Lio/github/ulbrich/amqhora/CleanCopyOptions;ILjava/lang/Object;)V
+	public final fun collectGarbage ()V
+	public final fun compact ()J
+	public final fun dumpJson ()Ljava/lang/String;
+	public final fun repair ()Ljava/util/List;
+	public final fun repair (Lio/github/ulbrich/amqhora/CheckOptions;)Ljava/util/List;
+	public static synthetic fun repair$default (Lio/github/ulbrich/amqhora/Maintenance;Lio/github/ulbrich/amqhora/CheckOptions;ILjava/lang/Object;)Ljava/util/List;
+}
+
+public abstract interface class io/github/ulbrich/amqhora/MediaTypeOf {
+	public abstract fun mediaTypeOf (Ljava/lang/String;)Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/Node {
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getChangeCount ()J
+	public final fun getChangedAt ()J
+	public final fun getCreatedAt ()J
+	public final fun getDeletedAt ()Ljava/lang/Long;
+	public final fun getHead ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getId ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getKeepCopies ()Ljava/lang/Long;
+	public final fun getKind ()Lio/github/ulbrich/amqhora/Kind;
+	public final fun getName ()Ljava/lang/String;
+	public final fun getNameOrEmpty ()Ljava/lang/String;
+	public final fun getNameSealed ()Z
+	public final fun getParent ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getUpdatedAt ()J
+	public fun hashCode ()I
+	public final fun isDeletable ()Z
+	public final fun isDeleted ()Z
+	public final fun isFile ()Z
+	public final fun isFolder ()Z
+	public final fun isRoot ()Z
+	public final fun isWritable ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/NodeOptions {
+	public fun <init> ()V
+	public fun <init> (Z)V
+	public synthetic fun <init> (ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getSealedName ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/NodeProperties {
+	public final fun all (Lio/github/ulbrich/amqhora/Id;)Ljava/util/Map;
+	public final fun get (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;)Ljava/lang/String;
+	public final fun remove (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;)V
+	public final fun set (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;Ljava/lang/String;)V
+}
+
+public final class io/github/ulbrich/amqhora/OpenOptions {
+	public fun <init> ()V
+	public fun <init> (Lio/github/ulbrich/amqhora/Clock;)V
+	public fun <init> (Lio/github/ulbrich/amqhora/Clock;Lio/github/ulbrich/amqhora/IdSource;)V
+	public fun <init> (Lio/github/ulbrich/amqhora/Clock;Lio/github/ulbrich/amqhora/IdSource;Lio/github/ulbrich/amqhora/RandomSource;)V
+	public fun <init> (Lio/github/ulbrich/amqhora/Clock;Lio/github/ulbrich/amqhora/IdSource;Lio/github/ulbrich/amqhora/RandomSource;I)V
+	public fun <init> (Lio/github/ulbrich/amqhora/Clock;Lio/github/ulbrich/amqhora/IdSource;Lio/github/ulbrich/amqhora/RandomSource;II)V
+	public synthetic fun <init> (Lio/github/ulbrich/amqhora/Clock;Lio/github/ulbrich/amqhora/IdSource;Lio/github/ulbrich/amqhora/RandomSource;IIILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getArgon2MemoryKib ()I
+	public final fun getArgon2Passes ()I
+	public final fun getClock ()Lio/github/ulbrich/amqhora/Clock;
+	public final fun getIdSource ()Lio/github/ulbrich/amqhora/IdSource;
+	public final fun getRandom ()Lio/github/ulbrich/amqhora/RandomSource;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/OsRandom : io/github/ulbrich/amqhora/RandomSource {
+	public static final field INSTANCE Lio/github/ulbrich/amqhora/OsRandom;
+	public fun fill ([B)V
+}
+
+public final class io/github/ulbrich/amqhora/Preview {
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCreatedAt ()J
+	public final fun getImage ()[B
+	public final fun getMaxPx ()I
+	public final fun getMediaType ()Ljava/lang/String;
+	public final fun getNode ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getSealed ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/Previews {
+	public final fun all (Lio/github/ulbrich/amqhora/Id;)Ljava/util/List;
+	public final fun container (I)Lio/github/ulbrich/amqhora/Preview;
+	public final fun get (Lio/github/ulbrich/amqhora/Id;I)Lio/github/ulbrich/amqhora/Preview;
+	public final fun remove (Lio/github/ulbrich/amqhora/Id;)V
+	public final fun set (Lio/github/ulbrich/amqhora/Id;[BI)V
+	public final fun setContainer ([BI)V
+	public final fun useAsContainer (Lio/github/ulbrich/amqhora/Id;)V
+}
+
+public final class io/github/ulbrich/amqhora/Problem {
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getDetail ()Ljava/lang/String;
+	public final fun getKind ()Lio/github/ulbrich/amqhora/ProblemKind;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/ProblemKind : java/lang/Enum {
+	public static final field DAMAGED_CONTENT Lio/github/ulbrich/amqhora/ProblemKind;
+	public static final field FOREIGN_KEY Lio/github/ulbrich/amqhora/ProblemKind;
+	public static final field INTEGRITY Lio/github/ulbrich/amqhora/ProblemKind;
+	public static final field MISSING_EXTENSION_TABLE Lio/github/ulbrich/amqhora/ProblemKind;
+	public static final field MISSING_INDEX Lio/github/ulbrich/amqhora/ProblemKind;
+	public static final field ORPHANED_BLOB Lio/github/ulbrich/amqhora/ProblemKind;
+	public static final field UNREACHABLE_NODE Lio/github/ulbrich/amqhora/ProblemKind;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getText ()Ljava/lang/String;
+	public fun toString ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lio/github/ulbrich/amqhora/ProblemKind;
+	public static fun values ()[Lio/github/ulbrich/amqhora/ProblemKind;
+}
+
+public final class io/github/ulbrich/amqhora/Properties {
+	public final fun all ()Ljava/util/Map;
+	public final fun get (Ljava/lang/String;)Ljava/lang/String;
+	public final fun remove (Ljava/lang/String;)V
+	public final fun set (Ljava/lang/String;Ljava/lang/String;)V
+}
+
+public abstract interface class io/github/ulbrich/amqhora/RandomSource {
+	public abstract fun fill ([B)V
+}
+
+public final class io/github/ulbrich/amqhora/ReadOptions {
+	public fun <init> ()V
+	public fun <init> (Lio/github/ulbrich/amqhora/Id;)V
+	public fun <init> (Lio/github/ulbrich/amqhora/Id;J)V
+	public fun <init> (Lio/github/ulbrich/amqhora/Id;JLjava/lang/Long;)V
+	public synthetic fun <init> (Lio/github/ulbrich/amqhora/Id;JLjava/lang/Long;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getEnd ()Ljava/lang/Long;
+	public final fun getStart ()J
+	public final fun getVersion ()Lio/github/ulbrich/amqhora/Id;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/Scheme : java/lang/Enum {
+	public static final field CMS Lio/github/ulbrich/amqhora/Scheme;
+	public static final field ED25519 Lio/github/ulbrich/amqhora/Scheme;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getText ()Ljava/lang/String;
+	public fun toString ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lio/github/ulbrich/amqhora/Scheme;
+	public static fun values ()[Lio/github/ulbrich/amqhora/Scheme;
+}
+
+public final class io/github/ulbrich/amqhora/Search {
+	public final fun drop ()V
+	public final fun query (Ljava/lang/String;)Ljava/util/List;
+	public final fun query (Ljava/lang/String;I)Ljava/util/List;
+	public static synthetic fun query$default (Lio/github/ulbrich/amqhora/Search;Ljava/lang/String;IILjava/lang/Object;)Ljava/util/List;
+	public final fun refresh ()V
+}
+
+public final class io/github/ulbrich/amqhora/SearchHit {
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getNode ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getPath ()Ljava/lang/String;
+	public final fun getSnippet ()Ljava/lang/String;
+	public final fun getVersion ()Lio/github/ulbrich/amqhora/Id;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/Signature {
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getCreatedAt ()J
+	public final fun getId ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getPayload ()[B
+	public final fun getPublicKey ()[B
+	public final fun getScheme ()Lio/github/ulbrich/amqhora/Scheme;
+	public final fun getSignature ()[B
+	public final fun getSigner ()Ljava/lang/String;
+	public final fun getVersion ()Lio/github/ulbrich/amqhora/Id;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/SignatureStatus : java/lang/Enum {
+	public static final field CHANGED Lio/github/ulbrich/amqhora/SignatureStatus;
+	public static final field INVALID Lio/github/ulbrich/amqhora/SignatureStatus;
+	public static final field VALID Lio/github/ulbrich/amqhora/SignatureStatus;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public final fun getText ()Ljava/lang/String;
+	public fun toString ()Ljava/lang/String;
+	public static fun valueOf (Ljava/lang/String;)Lio/github/ulbrich/amqhora/SignatureStatus;
+	public static fun values ()[Lio/github/ulbrich/amqhora/SignatureStatus;
+}
+
+public final class io/github/ulbrich/amqhora/Signatures {
+	public final fun all ()Ljava/util/List;
+	public final fun ofVersion (Lio/github/ulbrich/amqhora/Id;)Ljava/util/List;
+	public final fun signContainer (Lio/github/ulbrich/amqhora/Ed25519Signer;)Lio/github/ulbrich/amqhora/Id;
+	public final fun signContainer (Lio/github/ulbrich/amqhora/Ed25519Signer;Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun signContainer$default (Lio/github/ulbrich/amqhora/Signatures;Lio/github/ulbrich/amqhora/Ed25519Signer;Ljava/lang/String;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public final fun signVersion (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Ed25519Signer;)Lio/github/ulbrich/amqhora/Id;
+	public final fun signVersion (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Ed25519Signer;Ljava/lang/String;)Lio/github/ulbrich/amqhora/Id;
+	public static synthetic fun signVersion$default (Lio/github/ulbrich/amqhora/Signatures;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Ed25519Signer;Ljava/lang/String;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/Id;
+	public final fun verify (Lio/github/ulbrich/amqhora/Id;)Lio/github/ulbrich/amqhora/SignatureStatus;
+}
+
+public final class io/github/ulbrich/amqhora/SigningKey : io/github/ulbrich/amqhora/Ed25519Signer {
+	public static final field Companion Lio/github/ulbrich/amqhora/SigningKey$Companion;
+	public static final fun fromSeed ([B)Lio/github/ulbrich/amqhora/SigningKey;
+	public static final fun generate ()Lio/github/ulbrich/amqhora/SigningKey;
+	public static final fun generate (Lio/github/ulbrich/amqhora/RandomSource;)Lio/github/ulbrich/amqhora/SigningKey;
+	public fun publicKey ()[B
+	public fun sign ([B)[B
+}
+
+public final class io/github/ulbrich/amqhora/SigningKey$Companion {
+	public final fun fromSeed ([B)Lio/github/ulbrich/amqhora/SigningKey;
+	public final fun generate ()Lio/github/ulbrich/amqhora/SigningKey;
+	public final fun generate (Lio/github/ulbrich/amqhora/RandomSource;)Lio/github/ulbrich/amqhora/SigningKey;
+	public static synthetic fun generate$default (Lio/github/ulbrich/amqhora/SigningKey$Companion;Lio/github/ulbrich/amqhora/RandomSource;ILjava/lang/Object;)Lio/github/ulbrich/amqhora/SigningKey;
+}
+
+public final class io/github/ulbrich/amqhora/StorageException : io/github/ulbrich/amqhora/AmqhoraException {
+	public fun <init> (Ljava/io/IOException;)V
+}
+
+public final class io/github/ulbrich/amqhora/SystemClock : io/github/ulbrich/amqhora/Clock {
+	public static final field INSTANCE Lio/github/ulbrich/amqhora/SystemClock;
+	public fun nowMillis ()J
+}
+
+public final class io/github/ulbrich/amqhora/TooLargeForZipException : io/github/ulbrich/amqhora/AmqhoraException {
+	public fun <init> (Ljava/lang/String;)V
+}
+
+public final class io/github/ulbrich/amqhora/Trash {
+	public final fun contains (Lio/github/ulbrich/amqhora/Id;)Z
+	public final fun delete (Lio/github/ulbrich/amqhora/Id;)V
+	public final fun deleteVersion (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;)V
+	public final fun empty ()V
+	public final fun purge (Lio/github/ulbrich/amqhora/Id;)V
+	public final fun restore (Lio/github/ulbrich/amqhora/Id;)V
+	public final fun restore (Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;)V
+	public static synthetic fun restore$default (Lio/github/ulbrich/amqhora/Trash;Lio/github/ulbrich/amqhora/Id;Ljava/lang/String;ILjava/lang/Object;)V
+	public final fun restoreVersion (Lio/github/ulbrich/amqhora/Id;Lio/github/ulbrich/amqhora/Id;)V
+}
+
+public final class io/github/ulbrich/amqhora/UnportableNameException : io/github/ulbrich/amqhora/AmqhoraException {
+	public fun <init> (Ljava/lang/String;)V
+}
+
+public final class io/github/ulbrich/amqhora/UuidV7Source : io/github/ulbrich/amqhora/IdSource {
+	public fun <init> ()V
+	public fun <init> (Lio/github/ulbrich/amqhora/Clock;)V
+	public synthetic fun <init> (Lio/github/ulbrich/amqhora/Clock;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun nextId ()Lio/github/ulbrich/amqhora/Id;
+}
+
+public final class io/github/ulbrich/amqhora/Version {
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getComment ()Ljava/lang/String;
+	public final fun getCreatedAt ()J
+	public final fun getCreatedBy ()Ljava/lang/String;
+	public final fun getDeletedAt ()Ljava/lang/Long;
+	public final fun getFile ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getHash ()Lio/github/ulbrich/amqhora/ContentHash;
+	public final fun getId ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getLabel ()Ljava/lang/String;
+	public final fun getMediaType ()Ljava/lang/String;
+	public final fun getParent ()Lio/github/ulbrich/amqhora/Id;
+	public final fun getSealed ()Z
+	public final fun getSize ()J
+	public fun hashCode ()I
+	public final fun isDeleted ()Z
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class io/github/ulbrich/amqhora/VersionOptions {
+	public fun <init> ()V
+	public fun <init> (Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Z)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAuthor ()Ljava/lang/String;
+	public final fun getComment ()Ljava/lang/String;
+	public final fun getSealed ()Z
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
+}
+

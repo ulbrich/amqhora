@@ -114,10 +114,10 @@ func TestCompareVersions(t *testing.T) {
 	}
 }
 
-// An import entry larger than a chunk that changes between the pass that
-// hashes it and the pass that stores it fails, and nothing is stored under
-// the first pass's hash.
-func TestImportedContentThatChangesFails(t *testing.T) {
+// Import reads an entry once, into staging, before its transaction: an
+// entry larger than a chunk that is shorter than declared fails with
+// ErrDamagedArchive at the last check of its Write, and nothing is stored.
+func TestImportedContentShorterThanDeclaredFails(t *testing.T) {
 	ctx := context.Background()
 	c, err := Create(ctx, Memory, WithChunkSize(4))
 	if err != nil {
@@ -130,16 +130,21 @@ func TestImportedContentThatChangesFails(t *testing.T) {
 	}
 	before, _ := c.Maintenance().Dump(ctx)
 	opened := 0
-	item := importItem{path: "f", size: 10, open: func() (io.ReadCloser, error) {
+	items := []importItem{{path: "f", size: 10, open: func() (io.ReadCloser, error) {
 		opened++
-		if opened == 1 {
-			return io.NopCloser(strings.NewReader("0123456789")), nil
-		}
-		return io.NopCloser(strings.NewReader("abcdefghij")), nil
-	}}
-	err = c.change(ctx, func(int64) error { return c.writeItem(ctx, f, item, "text/plain", false) })
+		return io.NopCloser(strings.NewReader("012345678")), nil
+	}}}
+	content, err := c.stageImport(ctx, items, stagingKey{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer content.drop(ctx)
+	err = c.change(ctx, func(int64) error { return c.writeItem(ctx, f, content.entries[0], "text/plain", false) })
 	if !errors.Is(err, ErrDamagedArchive) {
 		t.Fatalf("got %v", err)
+	}
+	if opened != 1 {
+		t.Fatalf("the entry was read %d times", opened)
 	}
 	if after, _ := c.Maintenance().Dump(ctx); !reflect.DeepEqual(after, before) {
 		t.Fatal("the failed import left changes")

@@ -15,6 +15,8 @@ when the blob found by its hash is (that rests on keyed MACs and content
 hashes never colliding).
 -/
 import Amqhora.ProofsSignatures
+import Amqhora.ProofsPreviews
+import Amqhora.ProofsBlobs
 
 namespace Amqhora
 
@@ -37,6 +39,15 @@ structure EncInv (s : State) : Prop where
   keyless : s.keys = [] → Keyless s
   root : ∀ n ∈ s.nodes, n.kind = .root → n.nameSealed = false
   previews : ∀ p ∈ s.previews, p.sealed = false → ∀ v ∈ s.versions, v.node = p.node → v.sealed = false
+
+/-- What an operation that touches none of the parts the invariant is about keeps. -/
+theorem EncInv.of_eq {s s' : State} (ei : EncInv s) (hn : s'.nodes = s.nodes) (hv : s'.versions = s.versions)
+    (hb : s'.blobs = s.blobs) (hp : s'.previews = s.previews) (hg : s'.signatures = s.signatures)
+    (hk : s'.keys = s.keys) (hu : s'.unlocked = s.unlocked) : EncInv s' := by
+  obtain ⟨n', t', v', vt', b', c', pr', p', g', ci', k', dk', ki', u', np', e'⟩ := s'
+  simp only at hn hv hb hp hg hk hu
+  subst hn hv hb hp hg hk hu
+  exact ⟨ei.1, ei.2, ei.3, ei.4, ei.5, fun he => let kl := ei.6 he; ⟨kl.1, kl.2, kl.3, kl.4, kl.5⟩, ei.7, ei.8⟩
 
 theorem idUsed_keys {s : State} {i : Id} (h : s.idUsed i = false) : ∀ w ∈ s.keys, w.id ≠ i := by
   simp only [State.idUsed, Bool.or_eq_false_iff, List.any_eq_false, beq_iff_eq] at h
@@ -126,12 +137,6 @@ theorem EncInv.setVersionDeleted {s : State} (ei : EncInv s) (version : Id) (d :
   obtain ⟨v, hv, rfl⟩ := hv'
   exact ⟨v, hv, by split <;> rfl, by split <;> rfl, by split <;> rfl⟩
 
-/-- `SameTree` and the same blobs, previews, signatures, keys and lock. -/
-theorem EncInv.same {s s' : State} (ei : EncInv s) (hs : SameTree s s') (hk : s'.keys = s.keys)
-    (hu : s'.unlocked = s.unlocked) (hsig : s'.signatures = s.signatures) (hb : s'.blobs = s.blobs)
-    (hp : s'.previews = s.previews) : EncInv s' :=
-  ei.nodes ⟨hk, hu, hsig, hs.2.1, hb, hp⟩ (fun n hn => ⟨n, hs.1 ▸ hn, rfl, rfl, rfl⟩)
-
 /-! ### Writing -/
 
 theorem EncInv.write {s : State} (ei : EncInv s) {file vid : Id} (hvid : s.idUsed vid = false) (blob : Blob)
@@ -206,15 +211,11 @@ theorem EncInv.write {s : State} (ei : EncInv s) {file vid : Id} (hvid : s.idUse
 
 /-! ### What the operations do -/
 
-theorem requireKey_ok {s : State} {u : Unit} (h : requireKey s = .ok u) : s.keys ≠ [] := by
-  simp only [requireKey] at h
-  op_cases h
-
 theorem createNode_enc {kind id parent name sealed now s s'}
     (h : createNode kind id parent name sealed now s = .ok s') : sealed = true → s.keys ≠ [] := by
   simp only [createNode] at h
   op_cases h
-  all_goals exact fun _ => requireKey_ok ‹_›
+  all_goals (intro hs; simp_all)
 
 theorem EncInv.createNode {kind id parent name sealed now s s'} (ei : EncInv s) (hk : kind ≠ .root)
     (h : createNode kind id parent name sealed now s = .ok s') : EncInv s' := by
@@ -247,19 +248,20 @@ theorem writeAs_enc {sealed file vid content mediaType comment createdBy now s s
     (h : writeAs sealed file vid content mediaType comment createdBy now s = .ok s') :
     ∃ blob : Blob, (blob.sealed = true → s.keys ≠ []) ∧ s.idUsed vid = false ∧
       s' = prune file (addVersion file vid blob mediaType comment createdBy now s) := by
-  simp only [writeAs, checkWritable, checkVersionLength] at h
+  simp only [writeAs] at h
   op_cases h
   all_goals first
-    | exact ⟨_, fun _ => requireKey_ok ‹_›, h.symm⟩
+    | exact ⟨_, h.symm⟩
+    | exact ⟨_, fun hs => by simp_all, h.symm⟩
     | exact ⟨_, fun hs => by simp at hs, h.symm⟩
 
 theorem revert_enc {file version vid comment createdBy now s s'}
     (h : revert file version vid comment createdBy now s = .ok s') :
     ∃ blob mediaType, blob ∈ s.blobs ∧ s.idUsed vid = false ∧
       s' = prune file (addVersion file vid blob mediaType comment createdBy now s) := by
-  simp only [revert, checkWritable, checkVersionLength] at h
+  simp only [revert] at h
   op_cases h
-  all_goals exact ⟨_, List.mem_of_find?_eq_some ‹_›, _, h.symm⟩
+  all_goals exact ⟨_, List.mem_of_find?_eq_some (by unfold blobOf at *; assumption), _, h.symm⟩
 
 theorem EncInv.blobKey {s : State} (ei : EncInv s) {b : Blob} (hb : b ∈ s.blobs) : b.sealed = true → s.keys ≠ [] :=
   fun hs he => by rw [(ei.keyless he).blobs b hb] at hs; cases hs
@@ -281,7 +283,7 @@ theorem unlock_enc {secret s s'} (h : unlock secret s = .ok s') :
   all_goals (subst h; simp_all)
 
 theorem lock_enc {s s'} (h : lock s = .ok s') : s' = { s with unlocked := false } := by
-  simp only [lock, pure, Except.pure, Except.ok.injEq] at h
+  simp only [lock, runChecks, Except.ok.injEq] at h
   exact h.symm
 
 theorem removeKey_enc {wid s s'} (h : removeKey wid s = .ok s') :
@@ -300,18 +302,17 @@ theorem rekey_enc {wid secret label dataKey keyId now s s'}
   op_cases h
   all_goals
     subst h
-    refine ⟨requireKey_ok ‹_›, rfl, rfl, rfl, rfl, rfl, ?_⟩
-    intro v' hv'
-    simp only [List.mem_map] at hv'
-    obtain ⟨v, hv, rfl⟩ := hv'
-    exact ⟨v, hv, rfl, rfl, rfl⟩
+    repeat' constructor
+    all_goals first
+      | (intro v' hv'; simp only [List.mem_map] at hv'; obtain ⟨v, hv, rfl⟩ := hv'; exact ⟨v, hv, rfl, rfl, rfl⟩)
+      | simp_all
 
 theorem EncInv.sealNode {id s s'} (ei : EncInv s) (h : sealNode id s = .ok s') : EncInv s' := by
   simp only [Amqhora.sealNode] at h
   op_cases h
   all_goals
     subst h
-    have hk : s.keys ≠ [] := requireKey_ok ‹_›
+    have hk : s.keys ≠ [] := by simp_all
     refine ⟨ei.ids, ei.valid, ?_, ?_, ei.notSig, fun he => absurd he hk, ?_, ?_⟩
     · intro w hw n hn
       simp only [List.mem_map] at hn
@@ -497,10 +498,16 @@ theorem copiedVersion_sealed {s : State} {now : Time} {e : Node × Id × Option 
       simp only [hw, Option.bind_some, Option.map_some, Option.some.injEq] at h
       exact ⟨w, rfl, by rw [← h]⟩
 
+theorem copy_keys {id parent name ids now s s'} (h : copy id parent name ids now s = .ok s') :
+    s'.keys = s.keys ∧ s'.unlocked = s.unlocked ∧ s'.blobs = s.blobs := by
+  simp only [Amqhora.copy] at h
+  op_cases h
+  all_goals (subst h; exact ⟨rfl, rfl, rfl⟩)
+
 theorem EncInv.copy {id parent name ids now s s'} (ei : EncInv s) (inv : TreeInv s) (vinv : VersionInv s)
     (pi : PreviewInv s) (h : copy id parent name ids now s = .ok s') : EncInv s' := by
   have hp := copy_previews h
-  have hsig := copy_signatures h
+  have hsig := (Op.frame (op := .copy id parent name ids now) h).signatures (by untouched)
   obtain ⟨hvs, -, -⟩ := copy_rest h
   rw [copyVersions_eq] at hvs
   obtain ⟨n, p, -, -, -, -, hfr, -, -, hs⟩ := copy_checks h
@@ -509,17 +516,12 @@ theorem EncInv.copy {id parent name ids now s s'} (ei : EncInv s) (inv : TreeInv
   have hfst : (assignIds L ids).map (·.1) = L := assignIds_fst L ids
   generalize assignIds L ids = plan at hfr hs hfst hvs hp
   generalize name.getD n.name = newName at hs
-  obtain ⟨hfresh, hfnd⟩ := checkFresh_ok hfr
+  obtain ⟨hfresh, hfnd⟩ := hfr
   have hpk2 : (plan.map (·.2.1)).Nodup := hfnd.sublist (map_sublist_freshIds plan)
   have hinS : ∀ e ∈ plan, e.1 ∈ s.nodes := fun e he => (hLspec e.1 (hfst ▸ List.mem_map_of_mem he)).1
   have hfreshN : ∀ e ∈ plan, s.idUsed e.2.1 = false :=
     fun e he => (hfresh _ ((map_sublist_freshIds plan).subset (List.mem_map_of_mem he))).1
-  have keys_kept : s'.keys = s.keys ∧ s'.unlocked = s.unlocked ∧ s'.blobs = s.blobs := by
-    simp only [Amqhora.copy, requireKey] at h
-    generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan' at h
-    op_cases h
-    all_goals (subst h; exact ⟨rfl, rfl, rfl⟩)
-  obtain ⟨hk, hu, hb⟩ := keys_kept
+  obtain ⟨hk, hu, hb⟩ := copy_keys h
   -- new nodes, versions and previews
   have hN : ∀ n' ∈ s'.nodes, n' ∈ s.nodes ∨ ∃ e ∈ plan, n'.id = e.2.1 ∧ n'.kind = e.1.kind ∧
       n'.nameSealed = e.1.nameSealed := by
@@ -619,158 +621,76 @@ theorem op_encInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : VersionInv 
     (ei : EncInv s) (h : op.apply s = .ok s') : EncInv s' := by
   have hm : ∀ {x : Id} {g : Node → Node}, (∀ n, (g n).id = n.id ∧ (g n).kind = n.kind ∧
       (g n).nameSealed = n.nameSealed) → EncInv (s.modify x g) := fun hg => ei.modify hg
-  cases op with
-  | createFolder => exact ei.createNode (by decide) h
-  | createFile => exact ei.createNode (by decide) h
-  | createSealed kind => exact ei.createNode (by cases kind <;> decide) h
-  | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩; exact ei; exact hm fun _ => ⟨rfl, rfl, rfl⟩
-  | move =>
+  cases op
+  case createFolder => exact ei.createNode (by decide) h
+  case createFile => exact ei.createNode (by decide) h
+  case createSealed kind _ _ _ _ => exact ei.createNode (by cases kind <;> decide) h
+  case rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩; exact ei; exact hm fun _ => ⟨rfl, rfl, rfl⟩
+  case move =>
     rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩; exact ei; exact hm fun _ => ⟨rfl, rfl, rfl⟩
-  | moveAs =>
+  case moveAs =>
     rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩; exact ei; exact hm fun _ => ⟨rfl, rfl, rfl⟩
-  | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact hm fun _ => ⟨rfl, rfl, rfl⟩
-  | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact hm fun _ => ⟨rfl, rfl, rfl⟩
-  | setDeletable =>
+  case softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact hm fun _ => ⟨rfl, rfl, rfl⟩
+  case restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact hm fun _ => ⟨rfl, rfl, rfl⟩
+  case setDeletable =>
     rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩; exact ei; exact hm fun _ => ⟨rfl, rfl, rfl⟩
-  | setWritable =>
+  case setWritable =>
     rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩; exact ei; exact hm fun _ => ⟨rfl, rfl, rfl⟩
-  | setHead => rcases setHead_checks h with rfl | ⟨_, _, _, rfl⟩; exact ei; exact hm fun _ => ⟨rfl, rfl, rfl⟩
-  | setKeepCopies file value now =>
+  case setHead => rcases setHead_checks h with rfl | ⟨_, _, _, rfl⟩; exact ei; exact hm fun _ => ⟨rfl, rfl, rfl⟩
+  case setKeepCopies file value now =>
     rcases setKeepCopies_shape h with rfl | rfl
     · exact ei
     · unfold prune
       exact (hm (x := file) (g := fun n => { n with keepCopies := value, changedAt := now })
         fun _ => ⟨rfl, rfl, rfl⟩).removeVersions _
-  | write | writeSealed =>
+  case write | writeSealed =>
     obtain ⟨blob, hb, hv, rfl⟩ := writeAs_enc h
     exact ei.write hv blob hb _ _ _ _
-  | revert =>
+  case revert =>
     obtain ⟨blob, _, hbm, hv, rfl⟩ := revert_enc h
     exact ei.write hv blob (ei.blobKey hbm) _ _ _ _
-  | createFileWithContent =>
+  case createFileWithContent =>
     obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
     have ei1 := ei.createNode (by decide) h1
     obtain ⟨blob, hb, hv, rfl⟩ := writeAs_enc h2
     exact ei1.write hv blob hb _ _ _ _
-  | purge => obtain ⟨-, rfl⟩ := purge_ok h; exact ei.removeNodes _
-  | emptyTrash => rw [emptyTrash_eq h]; exact (ei.removeNodes _).removeVersions _
-  | softDeleteVersion =>
+  case purge => obtain ⟨-, rfl⟩ := purge_ok h; exact ei.removeNodes _
+  case emptyTrash => rw [emptyTrash_eq h]; exact (ei.removeNodes _).removeVersions _
+  case softDeleteVersion =>
     obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h
     exact ei.setVersionDeleted _ _
-  | restoreVersion => rw [restoreVersion_shape h]; exact ei.setVersionDeleted _ _
-  | setProperty =>
-    simp only [Op.apply, setProperty] at h; op_cases h
-    all_goals (subst h; exact ei.nodes ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩))
-  | removeProperty =>
-    simp only [Op.apply, removeProperty] at h; op_cases h
-    all_goals (subst h; exact ei.nodes ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩))
-  | setNodeProperty =>
-    simp only [Op.apply, setNodeProperty] at h; op_cases h
-    all_goals (subst h; exact ei.nodes ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩))
-  | removeNodeProperty =>
-    simp only [Op.apply, removeNodeProperty] at h; op_cases h
-    all_goals (subst h; exact ei.nodes ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩))
-  | registerExtension =>
-    simp only [Op.apply, registerExtension] at h; op_cases h
-    all_goals (subst h; exact ei.nodes ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩))
-  | removeExtension =>
-    simp only [Op.apply, removeExtension] at h; op_cases h
-    all_goals (subst h; exact ei.nodes ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩))
-  | gcBlobs =>
+  case restoreVersion => rw [restoreVersion_shape h]; exact ei.setVersionDeleted _ _
+  case gcBlobs =>
     rw [gcBlobs_eq h]
     exact ei.frame rfl rfl (fun g hg => ⟨g, hg, rfl⟩) (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩)
       (fun v hv => ⟨v, hv, rfl, rfl, rfl⟩) (fun b hb => ⟨b, (List.mem_filter.1 hb).1, rfl⟩)
       (fun p hp => ⟨p, hp, rfl, rfl⟩)
-  | setPreview => exact ei.setPreview h
-  | useAsContainerPreview => exact ei.useAsContainerPreview inv vinv h
-  | removePreviews node =>
+  case setPreview => exact ei.setPreview h
+  case useAsContainerPreview => exact ei.useAsContainerPreview inv vinv h
+  case removePreviews node =>
     rw [removePreviews_shape h]
     exact ei.frame rfl rfl (fun g hg => ⟨g, hg, rfl⟩) (fun n hn => ⟨n, hn, rfl, rfl, rfl⟩)
       (fun v hv => ⟨v, hv, rfl, rfl, rfl⟩) (fun b hb => ⟨b, hb, rfl⟩)
       (fun p hp => ⟨p, (List.mem_filter.1 hp).1, rfl, rfl⟩)
-  | signVersion =>
+  case signVersion =>
     obtain ⟨hid, -, -, g, rfl, -, -, -, rfl⟩ := signVersion_shape h
     exact ei.sign hid
-  | signContainer =>
+  case signContainer =>
     obtain ⟨hid, -, g, rfl, -, -, -, rfl⟩ := signContainer_shape h
     exact ei.sign hid
-  | verify => exact verify_ok h ▸ ei
-  | addKey => exact ei.addKey h
-  | unlock => exact ei.unlock h
-  | lock => exact ei.lock h
-  | removeKey => exact ei.removeKey h
-  | rekey => exact ei.rekey h
-  | sealNode => exact ei.sealNode h
-  | copy => exact ei.copy inv vinv pi h
+  case addKey => exact ei.addKey h
+  case unlock => exact ei.unlock h
+  case lock => exact ei.lock h
+  case removeKey => exact ei.removeKey h
+  case rekey => exact ei.rekey h
+  case sealNode => exact ei.sealNode h
+  case copy => exact ei.copy inv vinv pi h
+  all_goals exact ei.of_eq ((Op.frame h).nodes (by untouched)) ((Op.frame h).versions (by untouched)) ((Op.frame h).blobs (by untouched)) ((Op.frame h).previews (by untouched)) ((Op.frame h).signatures (by untouched)) ((Op.frame h).keys (by untouched)) ((Op.frame h).unlocked (by untouched))
 
 theorem empty_encInv (now : Time) (chunkSize : Nat) : EncInv (State.empty now chunkSize) := by
   refine ⟨by simp [State.empty], by simp [State.empty], by simp [State.empty], by simp [State.empty],
     by simp [State.empty], fun _ => ⟨?_, by simp [State.empty], by simp [State.empty], by simp [State.empty], rfl⟩,
     ?_, by simp [State.empty]⟩ <;> simp [State.empty, Node.new]
-
-theorem reachable_encInv {s : State} (h : Reachable s) : EncInv s := by
-  induction h with
-  | empty now chunkSize _ => exact empty_encInv now chunkSize
-  | step _ hr hop ih =>
-    exact op_encInv (reachable_versionInv hr).1 (reachable_versionInv hr).2 (reachable_previewInv hr) ih hop
-
-/-- In every container: wrapping IDs are unique and unlike any node, version
-or signature ID, secrets and labels are valid, nothing is sealed or unlocked
-without a key, the root's name is never sealed, and a node with sealed
-content has only sealed previews. These are the checks of `encryptionValid`
-but for the data key's length (`reachable_dataKey`) and the sealed flags of versions and their
-blobs. -/
-theorem reachable_encryption {s : State} (h : Reachable s) :
-    let ids := s.keys.map (·.id)
-    let sealedAny := s.nodes.any (·.nameSealed) || s.versions.any (·.sealed) ||
-      s.blobs.any (·.sealed) || s.previews.any (·.sealed)
-    ids.eraseDups.length == ids.length &&
-    s.keys.all (fun w =>
-      w.secret.valid && w.label.all (fun t => !t.isEmpty && validCreatedBy t) &&
-      (s.find? w.id).isNone && !s.versions.any (·.id == w.id) && !s.signatures.any (·.id == w.id)) &&
-    (!sealedAny || !s.keys.isEmpty) &&
-    (!s.unlocked || !s.keys.isEmpty) &&
-    s.nodes.all (fun n => n.kind != .root || !n.nameSealed) &&
-    s.previews.all (fun p => p.sealed || !s.versions.any (fun v => v.node == p.node && v.sealed)) = true := by
-  have ei := reachable_encInv h
-  have hids : (s.keys.map (·.id)).eraseDups.length == (s.keys.map (·.id)).length := by
-    simp [eraseDups_of_nodup ei.ids]
-  have hkeys : s.keys.all (fun w =>
-      w.secret.valid && w.label.all (fun t => !t.isEmpty && validCreatedBy t) &&
-      (s.find? w.id).isNone && !s.versions.any (·.id == w.id) && !s.signatures.any (·.id == w.id)) = true := by
-    simp only [List.all_eq_true, Bool.and_eq_true, Bool.not_eq_true', List.any_eq_false, beq_iff_eq]
-    intro w hw
-    refine ⟨⟨⟨⟨(ei.valid w hw).1, (ei.valid w hw).2⟩, ?_⟩, ei.notVersion w hw⟩, ei.notSig w hw⟩
-    cases hf : s.find? w.id with
-    | none => rfl
-    | some m => exact absurd (find?_mem hf).2 (ei.notNode w hw m (find?_mem hf).1)
-  have hkl : ∀ P : Bool, (s.keys = [] → P = false) → (!P || !s.keys.isEmpty) = true := by
-    intro P hP
-    cases hk : s.keys with
-    | nil => simp [hP hk]
-    | cons _ _ => simp
-  have hsealed := hkl (s.nodes.any (·.nameSealed) || s.versions.any (·.sealed) ||
-      s.blobs.any (·.sealed) || s.previews.any (·.sealed)) (fun he => by
-    have kl := ei.keyless he
-    simp only [Bool.or_eq_false_iff, List.any_eq_false, Bool.not_eq_true]
-    exact ⟨⟨⟨kl.nodes, kl.versions⟩, kl.blobs⟩, kl.previews⟩)
-  have hunl := hkl s.unlocked (fun he => (ei.keyless he).unlocked)
-  have hroot : s.nodes.all (fun n => n.kind != .root || !n.nameSealed) = true := by
-    simp only [List.all_eq_true, Bool.or_eq_true, bne_iff_ne, ne_eq, Bool.not_eq_true']
-    intro n hn
-    by_cases hr : n.kind = .root
-    · exact .inr (ei.root n hn hr)
-    · exact .inl hr
-  have hprev : s.previews.all (fun p => p.sealed || !s.versions.any (fun v => v.node == p.node && v.sealed)) =
-      true := by
-    simp only [List.all_eq_true, Bool.or_eq_true, Bool.not_eq_true', List.any_eq_false, Bool.and_eq_true,
-      beq_iff_eq, not_and, Bool.not_eq_true]
-    intro p hp
-    cases hps : p.sealed
-    · exact .inr fun v hv hvn => ei.previews p hp hps v hv hvn
-    · exact .inl rfl
-  simp only [hids, hkeys, hsealed, hunl, hroot, hprev, Bool.and_self]
-  decide
 
 /-! ### The data key -/
 
@@ -785,116 +705,22 @@ theorem DataKeyInv.kept {s s' : State} (d : DataKeyInv s) (h : KeysKept s s') : 
 
 theorem rekey_dataKey {wid secret label dataKey keyId now s s'}
     (h : rekey wid secret label dataKey keyId now s = .ok s') : s'.dataKey = dataKey.bytes := by
-  simp only [rekey, requireKey] at h
+  simp only [rekey] at h
   op_cases h
   all_goals (subst h; rfl)
 
-theorem setPreview_kept {node image maxPx now s s'} (h : setPreview node image maxPx now s = .ok s') :
-    KeysKept s s' := by
-  simp only [setPreview, requireKey] at h
-  op_cases h
-  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
-
-theorem setProperty_kept {key value s s'} (h : setProperty key value s = .ok s') : KeysKept s s' := by
-  simp only [setProperty] at h
-  op_cases h
-  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
-
-theorem removeProperty_kept {key s s'} (h : removeProperty key s = .ok s') : KeysKept s s' := by
-  simp only [removeProperty] at h
-  op_cases h
-  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
-theorem setNodeProperty_kept {id key value s s'} (h : setNodeProperty id key value s = .ok s') : KeysKept s s' := by
-  simp only [setNodeProperty] at h
-  op_cases h
-  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
-theorem removeNodeProperty_kept {id key s s'} (h : removeNodeProperty id key s = .ok s') : KeysKept s s' := by
-  simp only [removeNodeProperty] at h
-  op_cases h
-  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
-theorem registerExtension_kept {name purpose owner now s s'} (h : registerExtension name purpose owner now s = .ok s') : KeysKept s s' := by
-  simp only [registerExtension] at h
-  op_cases h
-  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
-theorem removeExtension_kept {name s s'} (h : removeExtension name s = .ok s') : KeysKept s s' := by
-  simp only [removeExtension] at h
-  op_cases h
-  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
-
-theorem sealNode_kept {id s s'} (h : sealNode id s = .ok s') : KeysKept s s' := by
-  simp only [sealNode, requireKey] at h
-  op_cases h
-  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
-
-theorem copy_kept {id parent name ids now s s'} (h : copy id parent name ids now s = .ok s') : KeysKept s s' := by
-  simp only [copy, requireKey] at h
-  generalize assignIds (s.copyPlan (s.nodes.length + 1) id) ids = plan at h
-  op_cases h
-  all_goals first | (subst h; exact ⟨rfl, rfl⟩) | (rw [← h]; exact ⟨rfl, rfl⟩)
-
-theorem createNode_kept {kind id parent name sealed now s s'}
-    (h : createNode kind id parent name sealed now s = .ok s') : KeysKept s s' := by
-  obtain ⟨-, -, rfl⟩ := createNode_ok h; exact ⟨rfl, rfl⟩
-
 theorem op_dataKeyInv {op : Op} {s s' : State} (d : DataKeyInv s) (h : op.apply s = .ok s') : DataKeyInv s' := by
-  cases op with
-  | createFolder | createFile | createSealed => exact d.kept (createNode_kept h)
-  | rename => rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩; exact d; exact d
-  | move => rcases move_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, rfl⟩; exact d; exact d
-  | moveAs => rcases moveAs_checks h with rfl | ⟨_, _, _, _, _, _, _, _, _, _, rfl⟩; exact d; exact d
-  | softDelete => obtain ⟨_, _, _, rfl⟩ := softDelete_checks h; exact d
-  | restore => obtain ⟨_, _, _, _, _, rfl⟩ := restore_checks h; exact d
-  | setDeletable => rcases setDeletable_checks h with rfl | ⟨_, _, _, rfl⟩; exact d; exact d
-  | setWritable => rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩; exact d; exact d
-  | setHead => rcases setHead_checks h with rfl | ⟨_, _, _, rfl⟩; exact d; exact d
-  | setKeepCopies => rcases setKeepCopies_shape h with rfl | rfl; exact d; exact d
-  | write | writeSealed => obtain ⟨_, _, _, _, _, _, rfl⟩ := writeAs_shape h; exact d
-  | revert => obtain ⟨_, _, _, _, _, _, _, rfl⟩ := revert_shape h; exact d
-  | createFileWithContent =>
-    obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
-    obtain ⟨_, _, _, _, _, _, rfl⟩ := writeAs_shape h2
-    have d1 : DataKeyInv s1 := d.kept (createNode_kept h1)
-    exact d1
-  | purge => obtain ⟨-, rfl⟩ := purge_ok h; exact d
-  | emptyTrash => rw [emptyTrash_eq h]; exact d
-  | softDeleteVersion => obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h; exact d
-  | restoreVersion => rw [restoreVersion_shape h]; exact d
-  | setProperty => exact d.kept (setProperty_kept h)
-  | removeProperty => exact d.kept (removeProperty_kept h)
-  | setNodeProperty => exact d.kept (setNodeProperty_kept h)
-  | removeNodeProperty => exact d.kept (removeNodeProperty_kept h)
-  | registerExtension => exact d.kept (registerExtension_kept h)
-  | removeExtension => exact d.kept (removeExtension_kept h)
-  | gcBlobs => rw [gcBlobs_eq h]; exact d
-  | setPreview => exact d.kept (setPreview_kept h)
-  | useAsContainerPreview => rcases useAsContainerPreview_shape h with rfl | rfl; exact d; exact d
-  | removePreviews => rw [removePreviews_shape h]; exact d
-  | signVersion => obtain ⟨-, -, -, g, -, -, -, -, rfl⟩ := signVersion_shape h; exact d
-  | signContainer => obtain ⟨-, -, g, -, -, -, -, rfl⟩ := signContainer_shape h; exact d
-  | verify => exact verify_ok h ▸ d
-  | addKey _ _ _ dataKey =>
+  cases op
+  case addKey _ _ _ dataKey _ _ =>
     obtain ⟨-, -, -, ⟨-, rfl⟩ | ⟨hk, rfl⟩⟩ := addKey_enc h
     · exact .inr dataKey.size
     · exact .inr (d.resolve_left hk)
-  | unlock => obtain ⟨-, rfl⟩ := unlock_enc h; exact d
-  | lock => rw [lock_enc h]; exact d
-  | removeKey =>
+  case removeKey =>
     obtain ⟨-, -, rfl⟩ := removeKey_enc h
     rcases d with hk | hk
     · left; simp [hk]
     · exact .inr hk
-  | rekey _ _ _ dataKey => exact .inr (by rw [rekey_dataKey h]; exact dataKey.size)
-  | sealNode => exact d.kept (sealNode_kept h)
-  | copy => exact d.kept (copy_kept h)
-
-theorem reachable_dataKeyInv {s : State} (h : Reachable s) : DataKeyInv s := by
-  induction h with
-  | empty => exact .inl rfl
-  | step _ _ hop ih => exact op_dataKeyInv ih hop
-
-/-- In every container with a key the data key has 32 bytes: that check of
-`encryptionValid`. -/
-theorem reachable_dataKey {s : State} (h : Reachable s) : (s.keys.isEmpty || s.dataKey.length == 32) = true := by
-  rcases reachable_dataKeyInv h with hk | hk <;> simp [hk]
+  case rekey _ _ _ dataKey _ _ => exact .inr (by rw [rekey_dataKey h]; exact dataKey.size)
+  all_goals exact d.kept ⟨(Op.frame h).keys (by untouched), (Op.frame h).dataKey (by untouched)⟩
 
 end Amqhora

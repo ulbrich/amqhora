@@ -3,12 +3,6 @@ package io.github.ulbrich.amqhora
 // Previews (SPECIFICATION 2.9): images of a node that file managers and apps can show without opening the app. The checks,
 // and their order, follow `spec/Amqhora/Previews.lean`.
 
-/** The smallest size of a preview's longest side, in pixels. */
-public const val MIN_PREVIEW_PX: Int = 16
-
-/** The largest size of a preview's longest side, in pixels. */
-public const val MAX_PREVIEW_PX: Int = 4096
-
 /**
  * An image of a node. The root's previews stand for the container.
  *
@@ -38,25 +32,6 @@ public class Preview internal constructor(
     override fun hashCode(): Int = node.hashCode() * 31 + maxPx
 
     override fun toString(): String = "Preview($node, $maxPx px, $mediaType, ${bytes.size} bytes, sealed=$sealed)"
-}
-
-/**
- * The media type of an image from its magic number: `image/png`, `image/jpeg` or `image/webp`, or `null` for
- * anything else. Images are never decoded.
- */
-public fun previewMediaType(image: ByteArray): String? {
-    fun startsWith(prefix: ByteArray): Boolean =
-        image.size >= prefix.size && prefix.indices.all { image[it] == prefix[it] }
-    return when {
-        startsWith(
-            byteArrayOf(0x89.toByte(), 'P'.code.toByte(), 'N'.code.toByte(), 'G'.code.toByte(), 13, 10, 26, 10),
-        ) ->
-            "image/png"
-        startsWith(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte())) -> "image/jpeg"
-        image.size >= 12 && startsWith("RIFF".toByteArray()) &&
-            image.copyOfRange(8, 12).contentEquals("WEBP".toByteArray()) -> "image/webp"
-        else -> null
-    }
 }
 
 /** A preview as stored: a sealed image sealed. */
@@ -96,35 +71,65 @@ internal fun Session.previewRows(node: Id): List<PreviewRow> = previewsWhere("WH
 internal fun Session.previewImage(p: PreviewRow): ByteArray =
     if (!p.sealed) p.image else open(previewContext(p.node, p.maxPx), p.image)
 
-internal fun Session.setPreview(node: Id, image: ByteArray, maxPx: Int, now: Long) {
-    existing(node)
-    if (maxPx !in MIN_PREVIEW_PX..MAX_PREVIEW_PX) {
-        throw fail(Code.INVALID_PREVIEW, "a preview has $MIN_PREVIEW_PX to $MAX_PREVIEW_PX pixels, not $maxPx")
+/** A preview to store, checked by [checkSetPreview]. */
+internal class PreviewPlan(
+    val node: Id,
+    val maxPx: Int,
+    val mediaType: String,
+    val image: ByteArray,
+    val sealed: Boolean,
+)
+
+/** The checks of `set_preview`, in the order of SPECIFICATION 3.3; `null` if the preview is stored already. */
+internal fun Session.checkSetPreview(node: Id, image: ByteArray, maxPx: Int): PreviewPlan? {
+    need(nodeOrNull(node), Code.NOT_FOUND) { "no node $node" }
+    ensure(maxPx in MIN_PREVIEW_PX..MAX_PREVIEW_PX, Code.INVALID_PREVIEW) {
+        "a preview has $MIN_PREVIEW_PX to $MAX_PREVIEW_PX pixels, not $maxPx"
     }
-    val mediaType =
-        previewMediaType(image) ?: throw fail(Code.INVALID_PREVIEW, "a preview is a PNG, JPEG or WebP image")
+    val mediaType = need(previewMediaType(image), Code.INVALID_PREVIEW) { "a preview is a PNG, JPEG or WebP image" }
     val sealed =
         flag(
             "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash " +
                 "WHERE v.node_id = ? AND b.encryption IS NOT NULL)",
             node,
         )
-    if (sealed) requireKey()
+    if (sealed) requireKey() // NOT_ENCRYPTED, LOCKED
     for (p in previewRows(node)) {
-        if (p.maxPx == maxPx.toLong() && p.sealed == sealed && previewImage(p).contentEquals(image)) return
+        if (p.maxPx == maxPx.toLong() && p.sealed == sealed && previewImage(p).contentEquals(image)) return null
     }
-    insertPreview(node, maxPx.toLong(), mediaType, image, sealed, now)
+    return PreviewPlan(node, maxPx, mediaType, image, sealed)
 }
 
-internal fun Session.useAsContainerPreview(node: Id, now: Long) {
-    val n = existing(node)
-    if (n.isRoot) throw fail(Code.IS_ROOT, "the root's previews are the container's already")
+internal fun Session.applySetPreview(p: PreviewPlan, now: Long) {
+    insertPreview(p.node, p.maxPx.toLong(), p.mediaType, p.image, p.sealed, now)
+}
+
+/**
+ * The checks of `use_as_container_preview`, in the order of SPECIFICATION 3.3; the node's previews with their images
+ * opened, or `null` if the container has them already.
+ */
+internal fun Session.checkUseAsContainerPreview(node: Id): List<Pair<PreviewRow, ByteArray>>? {
+    val n = need(nodeOrNull(node), Code.NOT_FOUND) { "no node $node" }
+    ensure(!n.isRoot, Code.IS_ROOT) { "the root's previews are the container's already" }
     val theirs = previewRows(node)
-    if (theirs.any { it.sealed }) requireKey()
+    if (theirs.any { it.sealed }) requireKey() // NOT_ENCRYPTED, LOCKED
     val ours = previewRows(Id.ROOT)
-    if (samePreviews(theirs, ours)) return
+    if (samePreviews(theirs, ours)) return null
+    return theirs.map { it to previewImage(it) }
+}
+
+/** The checks of `remove_previews`, in the order of SPECIFICATION 3.3. */
+internal fun Session.checkRemovePreviews(node: Id) {
+    need(nodeOrNull(node), Code.NOT_FOUND) { "no node $node" }
+}
+
+internal fun Session.applyRemovePreviews(node: Id) {
+    execute("DELETE FROM previews WHERE node_id = ?", node)
+}
+
+internal fun Session.applyUseAsContainerPreview(previews: List<Pair<PreviewRow, ByteArray>>, now: Long) {
     execute("DELETE FROM previews WHERE node_id = ?", Id.ROOT)
-    for (p in theirs) insertPreview(Id.ROOT, p.maxPx, p.mediaType, previewImage(p), p.sealed, now)
+    for ((p, image) in previews) insertPreview(Id.ROOT, p.maxPx, p.mediaType, image, p.sealed, now)
 }
 
 /** The previews of an existing node with their images opened, smallest first. */
@@ -152,7 +157,7 @@ internal fun Session.insertPreview(
     sealed: Boolean,
     now: Long,
 ) {
-    val data = if (sealed) seal(previewContext(node, maxPx), image) else image
+    val data = if (sealed) sealPlanned(previewContext(node, maxPx), image) else image
     execute(
         "INSERT OR REPLACE INTO previews (node_id, max_px, media_type, encryption, data, created_at) " +
             "VALUES (?, ?, ?, ?, ?, ?)",
@@ -178,7 +183,7 @@ public class Previews internal constructor(private val owner: Container) {
      */
     public fun set(node: Id, image: ByteArray, maxPx: Int) {
         val copy = image.copyOf()
-        owner.change { s, now -> s.setPreview(node, copy, maxPx, now) }
+        owner.change { s, now -> s.checkSetPreview(node, copy, maxPx)?.let { s.applySetPreview(it, now) } }
     }
 
     /**
@@ -195,8 +200,8 @@ public class Previews internal constructor(private val owner: Container) {
 
     /** Removes every preview of a node. */
     public fun remove(node: Id): Unit = owner.change { s, _ ->
-        s.existing(node)
-        s.execute("DELETE FROM previews WHERE node_id = ?", node)
+        s.checkRemovePreviews(node)
+        s.applyRemovePreviews(node)
     }
 
     /** [set] for the container: the root's preview. */
@@ -209,5 +214,7 @@ public class Previews internal constructor(private val owner: Container) {
      * Makes a node's previews the container's: the root's previews become copies of them (none, if the node has
      * none). `IS_ROOT` for the root. Sealed previews stay sealed, which needs the container unlocked.
      */
-    public fun useAsContainer(node: Id): Unit = owner.change { s, now -> s.useAsContainerPreview(node, now) }
+    public fun useAsContainer(node: Id): Unit = owner.change { s, now ->
+        s.checkUseAsContainerPreview(node)?.let { s.applyUseAsContainerPreview(it, now) }
+    }
 }

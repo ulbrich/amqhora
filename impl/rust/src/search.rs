@@ -4,11 +4,11 @@
 
 use std::collections::BTreeMap;
 
+use rusqlite::ErrorCode;
 use rusqlite::types::ValueRef;
-use rusqlite::{ErrorCode, params};
 
 use crate::container::Inner;
-use crate::error::{Code, Error, Result, fail};
+use crate::error::{Code, Db, Error, Result, fail, sqlite};
 use crate::groups::Search;
 use crate::id::Id;
 use crate::metadata::{PROPERTY_DESCRIPTION, PROPERTY_PURPOSE, PROPERTY_TAGS, PROPERTY_TITLE};
@@ -35,6 +35,7 @@ const SEARCH_SHADOW_TABLES: [&str; 5] =
 
 /// One node a search found.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SearchHit {
     /// The node.
     pub node: Id,
@@ -71,15 +72,15 @@ impl Search<'_> {
                  FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?) \
                  SELECT h.node_id, h.version_id, l.path, h.snip FROM hits h JOIN live_nodes l ON l.id = h.node_id \
                  ORDER BY h.rank, h.node_id",
-            )?;
+            ).db()?;
             let mut rows = stmt.query(params![query, limit as i64]).map_err(query_error)?;
             let mut hits = Vec::new();
             while let Some(r) = rows.next().map_err(query_error)? {
                 hits.push(SearchHit {
                     node: r.col(0)?,
                     version: r.col(1)?,
-                    path: lossy(r.get_ref(2)?),
-                    snippet: lossy(r.get_ref(3)?),
+                    path: lossy(r.get_ref(2).db()?),
+                    snippet: lossy(r.get_ref(3).db()?),
                 });
             }
             Ok(hits)
@@ -108,7 +109,7 @@ impl Search<'_> {
 fn query_error(e: rusqlite::Error) -> Error {
     match e.sqlite_error_code() {
         Some(ErrorCode::Unknown) => fail(Code::InvalidQuery, e.to_string()),
-        _ => Error::Sqlite(e),
+        _ => sqlite(e),
     }
 }
 
@@ -164,15 +165,15 @@ impl Inner {
         self.search_trusted = false;
         let mut rebuilt = false;
         let result = self.transaction(true, |i| {
-            let version: i64 = i.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+            let version: i64 = i.conn.query_row("PRAGMA data_version", [], |r| r.get(0)).db()?;
             let same_ddl = i.row("SELECT sql FROM sqlite_schema WHERE name = 'cache_search'", [], |r| {
-                Ok(matches!(r.get_ref(0)?, ValueRef::Text(b) if b == SEARCH_DDL.as_bytes()))
+                Ok(matches!(r.get_ref(0).db()?, ValueRef::Text(b) if b == SEARCH_DDL.as_bytes()))
             })?;
             let trusted = was_trusted == Some(version) && same_ddl == Some(true);
             if !trusted {
                 rebuilt = true;
                 i.drop_search()?;
-                i.conn.execute_batch(SEARCH_DDL)?;
+                i.conn.execute_batch(SEARCH_DDL).db()?;
                 i.conn.flush_prepared_statement_cache();
             }
             i.update_search(trusted)?;
@@ -190,9 +191,9 @@ impl Inner {
 
     /// Drops `cache_search` and any of its shadow tables left behind.
     fn drop_search(&self) -> Result<()> {
-        self.conn.execute_batch("DROP TABLE IF EXISTS cache_search")?;
+        self.conn.execute_batch("DROP TABLE IF EXISTS cache_search").db()?;
         for t in SEARCH_SHADOW_TABLES {
-            self.conn.execute_batch(&format!("DROP TABLE IF EXISTS {t}"))?;
+            self.conn.execute_batch(&format!("DROP TABLE IF EXISTS {t}")).db()?;
         }
         Ok(())
     }
@@ -209,21 +210,21 @@ impl Inner {
                 [],
                 |r| {
                     let rowid: i64 = r.col(0)?;
-                    let node = match r.get_ref(1)? {
+                    let node = match r.get_ref(1).db()? {
                         ValueRef::Blob(b) => Id::from_slice(b),
                         _ => None,
                     };
-                    let version = match r.get_ref(2)? {
+                    let version = match r.get_ref(2).db()? {
                         ValueRef::Blob(b) => Some(b.to_vec()),
                         _ => None,
                     };
                     let doc = SearchDoc {
                         version,
-                        name: valid_or_empty(r.get_ref(3)?),
-                        title: valid_or_empty(r.get_ref(4)?),
-                        description: valid_or_empty(r.get_ref(5)?),
-                        purpose: valid_or_empty(r.get_ref(6)?),
-                        tags: valid_or_empty(r.get_ref(7)?),
+                        name: valid_or_empty(r.get_ref(3).db()?),
+                        title: valid_or_empty(r.get_ref(4).db()?),
+                        description: valid_or_empty(r.get_ref(5).db()?),
+                        purpose: valid_or_empty(r.get_ref(6).db()?),
+                        tags: valid_or_empty(r.get_ref(7).db()?),
                     };
                     Ok((rowid, node, doc))
                 },
@@ -238,7 +239,7 @@ impl Inner {
             }
         }
         for rowid in extra {
-            self.conn.prepare_cached("DELETE FROM cache_search WHERE rowid = ?")?.execute([rowid])?;
+            self.conn.prepare_cached("DELETE FROM cache_search WHERE rowid = ?").db()?.execute([rowid]).db()?;
         }
         for (id, d) in &want {
             let old = have.get(id);
@@ -254,8 +255,10 @@ impl Inner {
                     .prepare_cached(
                         "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ? \
                          WHERE rowid = ?",
-                    )?
-                    .execute(params![d.name, d.title, d.description, d.purpose, d.tags, rowid])?;
+                    )
+                    .db()?
+                    .execute(params![d.name, d.title, d.description, d.purpose, d.tags, rowid])
+                    .db()?;
                 continue;
             }
             let content = self.search_content(d.version.as_deref())?;
@@ -265,25 +268,20 @@ impl Inner {
                         .prepare_cached(
                             "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ?, \
                              content = ?, version_id = ? WHERE rowid = ?",
-                        )?
-                        .execute(params![
-                            d.name,
-                            d.title,
-                            d.description,
-                            d.purpose,
-                            d.tags,
-                            content,
-                            d.version,
-                            rowid
-                        ])?;
+                        )
+                        .db()?
+                        .execute(params![d.name, d.title, d.description, d.purpose, d.tags, content, d.version, rowid])
+                        .db()?;
                 }
                 None => {
                     self.conn
                         .prepare_cached(
                             "INSERT INTO cache_search (name, title, description, purpose, tags, content, node_id, \
                              version_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        )?
-                        .execute(params![d.name, d.title, d.description, d.purpose, d.tags, content, id, d.version])?;
+                        )
+                        .db()?
+                        .execute(params![d.name, d.title, d.description, d.purpose, d.tags, content, id, d.version])
+                        .db()?;
                 }
             }
         }
@@ -311,10 +309,10 @@ impl Inner {
             let doc = SearchDoc {
                 version: r.col::<Option<Id>>(2)?.map(|v| v.as_bytes().to_vec()),
                 name: r.col(1)?,
-                title: valid_or_empty(r.get_ref(3)?),
-                description: valid_or_empty(r.get_ref(4)?),
-                purpose: valid_or_empty(r.get_ref(5)?),
-                tags: valid_or_empty(r.get_ref(6)?),
+                title: valid_or_empty(r.get_ref(3).db()?),
+                description: valid_or_empty(r.get_ref(4).db()?),
+                purpose: valid_or_empty(r.get_ref(5).db()?),
+                tags: valid_or_empty(r.get_ref(6).db()?),
             };
             Ok((r.col::<Id>(0)?, doc))
         })?;

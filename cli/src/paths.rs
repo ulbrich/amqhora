@@ -45,7 +45,7 @@ pub fn join(parent: &str, name: &str) -> String {
 pub fn folder(c: &Container, path: &str) -> Result<Node, Failure> {
     let n = lookup(c, path)?;
     if n.is_file() {
-        return Err(Failure::new(Code::NotAFolder.as_str(), "is a file").at(path));
+        return Err(Failure::new(Code::NotAFolder, "is a file").at(path));
     }
     Ok(n)
 }
@@ -59,7 +59,7 @@ pub fn ensure_folder(c: &Container, path: &str) -> Result<(Node, Vec<(String, Id
     for name in path.split('/').filter(|n| !n.is_empty()) {
         prefix = format!("{prefix}/{name}");
         current = match find(c, &prefix)? {
-            Some(n) if n.is_file() => return Err(Failure::new(Code::NotAFolder.as_str(), "is a file").at(&prefix)),
+            Some(n) if n.is_file() => return Err(Failure::new(Code::NotAFolder, "is a file").at(&prefix)),
             Some(n) => n,
             None => {
                 let id = c.create_folder(current.id, name).map_err(|e| Failure::from(e).at(&prefix))?;
@@ -81,39 +81,39 @@ pub fn name(n: &Node) -> String {
 
 /// Where a path argument points: `host:PATH` is the local file system,
 /// anything else the container.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Location<'a> {
-    Container(&'a str),
-    Host(&'a str),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Location {
+    Container(String),
+    Host(String),
 }
 
 /// The location of a path argument. A leading `^[A-Za-z][A-Za-z0-9+.-]*:` is
 /// a location prefix; only `host:` is known, any other is a usage error. A
 /// container path that starts like a prefix is written with a leading `/`.
-pub fn locate(arg: &str) -> Location<'_> {
+pub fn locate(arg: &str) -> Result<Location, Failure> {
     if let Some((prefix, rest)) = arg.split_once(':') {
         let b = prefix.as_bytes();
         let is_prefix = b.first().is_some_and(u8::is_ascii_alphabetic)
             && b.iter().all(|&c| c.is_ascii_alphanumeric() || b"+.-".contains(&c));
         if is_prefix {
             if prefix == "host" {
-                return Location::Host(rest);
+                return Ok(Location::Host(rest.to_string()));
             }
-            crate::output::usage(&format!(
+            return Err(Failure::usage(format!(
                 "unknown location '{prefix}:'; a container path containing ':' must start with '/'"
-            ));
+            )));
         }
     }
-    Location::Container(arg)
+    Ok(Location::Container(arg.to_string()))
 }
 
-/// A path argument of a command that works in the container only.
-pub fn in_container<'a>(command: &str, arg: &'a str) -> &'a str {
-    match locate(arg) {
-        Location::Container(p) => p,
-        Location::Host(_) => crate::output::usage(&format!(
+/// Checks a path argument of a command that works in the container only.
+pub fn in_container(command: &str, arg: &str) -> Result<(), Failure> {
+    match locate(arg)? {
+        Location::Container(_) => Ok(()),
+        Location::Host(_) => Err(Failure::usage(format!(
             "{command} works on container paths only; use cp to copy between host: and the container"
-        )),
+        ))),
     }
 }
 
@@ -123,12 +123,14 @@ mod tests {
 
     #[test]
     fn locations() {
-        assert_eq!(locate("host:a/b"), Location::Host("a/b"));
-        assert_eq!(locate("host:C:\\x"), Location::Host("C:\\x"));
-        assert_eq!(locate("host:-"), Location::Host("-"));
-        assert_eq!(locate("/host:notes"), Location::Container("/host:notes"));
-        assert_eq!(locate("a b:c"), Location::Container("a b:c"));
-        assert_eq!(locate("1x:c"), Location::Container("1x:c"));
-        assert_eq!(locate("plain"), Location::Container("plain"));
+        let at = |s: &str| locate(s).unwrap();
+        assert_eq!(at("host:a/b"), Location::Host("a/b".into()));
+        assert_eq!(at("host:C:\\x"), Location::Host("C:\\x".into()));
+        assert_eq!(at("host:-"), Location::Host("-".into()));
+        assert_eq!(at("/host:notes"), Location::Container("/host:notes".into()));
+        assert_eq!(at("a b:c"), Location::Container("a b:c".into()));
+        assert_eq!(at("1x:c"), Location::Container("1x:c".into()));
+        assert_eq!(at("plain"), Location::Container("plain".into()));
+        assert!(locate("server:x").is_err());
     }
 }

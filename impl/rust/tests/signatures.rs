@@ -2,7 +2,9 @@
 
 mod common;
 
-use amqhora::{Code, Container, CreateOptions, Ed25519Signer, Error, Id, SignatureStatus, SigningKey, VersionOptions};
+use amqhora::{
+    Code, Container, CreateOptions, Ed25519Signer, Error, Id, SignatureStatus, SignerError, SigningKey, VersionOptions,
+};
 use common::*;
 
 fn key() -> SigningKey {
@@ -68,18 +70,70 @@ impl Ed25519Signer for Unplugged {
         [0; 32]
     }
 
-    fn sign(&self, _: &[u8]) -> amqhora::Result<[u8; 64]> {
-        Err(Error::Io(std::io::Error::other("unplugged")))
+    fn sign(&self, _: &[u8]) -> Result<[u8; 64], SignerError> {
+        Err(Box::new(std::io::Error::other("unplugged")))
     }
 }
 
-// The key's error is returned as it is, and nothing is written.
+// The key's error comes back as the source of `Error::Signer`, and nothing
+// is written.
 #[test]
 fn a_failing_key_writes_nothing() {
     let (c, _t) = new_container();
     let before = c.maintenance().dump().unwrap();
     let err = c.signatures().sign_container(&Unplugged, "").unwrap_err();
-    assert!(matches!(err, Error::Io(_)), "{err}");
+    assert!(matches!(err, Error::Signer(_)), "{err}");
+    let source = std::error::Error::source(&err).expect("the signer's error is the source");
+    assert_eq!(source.downcast_ref::<std::io::Error>().map(ToString::to_string).as_deref(), Some("unplugged"));
+    assert_eq!(c.maintenance().dump().unwrap(), before);
+}
+
+/// A key that signs with another key than the public key it names.
+struct Mismatched {
+    named: SigningKey,
+    signing: SigningKey,
+}
+
+impl Ed25519Signer for Mismatched {
+    fn public_key(&self) -> [u8; 32] {
+        self.named.public_key()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<[u8; 64], SignerError> {
+        self.signing.sign(message)
+    }
+}
+
+/// A key whose signature is not 64 bytes of any valid signature.
+struct Garbage;
+
+impl Ed25519Signer for Garbage {
+    fn public_key(&self) -> [u8; 32] {
+        key().public_key()
+    }
+
+    fn sign(&self, _: &[u8]) -> Result<[u8; 64], SignerError> {
+        Ok([0xff; 64])
+    }
+}
+
+// A signature that does not verify against the signer's own public key is
+// refused before anything is stored, as an invalid argument.
+#[test]
+fn a_signature_that_does_not_verify_is_refused() {
+    let (c, _t) = new_container();
+    let file = c.create_file(Id::ROOT, "a.txt").unwrap();
+    let v = c.write(file, b"hello", "text/plain", VersionOptions::new()).unwrap();
+    let before = c.maintenance().dump().unwrap();
+    let wrong = Mismatched { named: key(), signing: key() };
+    for err in [
+        c.signatures().sign_version(file, v, &wrong, "").unwrap_err(),
+        c.signatures().sign_container(&wrong, "").unwrap_err(),
+        c.signatures().sign_version(file, v, &Garbage, "").unwrap_err(),
+        c.signatures().sign_container(&Garbage, "").unwrap_err(),
+    ] {
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err}");
+    }
     assert_eq!(c.maintenance().dump().unwrap(), before);
 }
 
@@ -95,7 +149,7 @@ impl Ed25519Signer for Blocking<'_> {
         self.inner.public_key()
     }
 
-    fn sign(&self, message: &[u8]) -> amqhora::Result<[u8; 64]> {
+    fn sign(&self, message: &[u8]) -> Result<[u8; 64], SignerError> {
         (self.during)();
         self.inner.sign(message)
     }

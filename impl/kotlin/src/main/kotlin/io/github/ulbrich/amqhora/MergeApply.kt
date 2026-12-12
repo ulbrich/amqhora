@@ -18,8 +18,11 @@ internal val MERGE_GUARDS =
         "nodes_hard_delete",
     )
 
-/** Writes [m] over this copy ([a]), only what differs; new content comes from [other] ([b]). */
-internal fun Session.applyMerge(m: MergeResult, a: MergeCopy, b: MergeCopy, other: Session) {
+/**
+ * The SQL of the triggers [MERGE_GUARDS], to create them again after the merge; `CORRUPT` if one is missing (the schema
+ * check on open makes sure every guard is there).
+ */
+internal fun Session.checkMergeGuards(): List<String> {
     val placeholders = MERGE_GUARDS.joinToString(", ") { "?" }
     val saved =
         rows(
@@ -29,13 +32,17 @@ internal fun Session.applyMerge(m: MergeResult, a: MergeCopy, b: MergeCopy, othe
         ) {
             it.text(0)
         }
-    // the schema check on open makes sure every guard is there
-    if (saved.size != MERGE_GUARDS.size) {
-        throw fail(
-            Code.CORRUPT,
-            "${MERGE_GUARDS.size - saved.size} of the ${MERGE_GUARDS.size} triggers a merge suspends are missing",
-        )
+    ensure(saved.size == MERGE_GUARDS.size, Code.CORRUPT) {
+        "${MERGE_GUARDS.size - saved.size} of the ${MERGE_GUARDS.size} triggers a merge suspends are missing"
     }
+    return saved
+}
+
+/**
+ * Writes [m] over this copy ([a]), only what differs; new content comes from [other] ([b]), whose chunks
+ * [checkMergeChunks] checked. [saved] is what [checkMergeGuards] gave.
+ */
+internal fun Session.applyMerge(m: MergeResult, a: MergeCopy, b: MergeCopy, other: Session, saved: List<String>) {
     for (g in MERGE_GUARDS) conn.exec("DROP TRIGGER IF EXISTS $g")
     mergeContent(m, a, b, other) // first: versions refer to it
     mergeNodeRows(m, a)
@@ -89,7 +96,10 @@ internal fun Session.applyMerge(m: MergeResult, a: MergeCopy, b: MergeCopy, othe
     for (s in saved) conn.exec(s)
 }
 
-/** Step 9, content: what only [b] has, copied one chunk at a time and as stored (sealed, and with its compression). */
+/**
+ * Step 9, content: what only [b] has, copied one chunk at a time and as stored (sealed, and with its compression),
+ * from [other] in the read transaction [b] was loaded in, after [checkMergeChunks].
+ */
 private fun Session.mergeContent(m: MergeResult, a: MergeCopy, b: MergeCopy, other: Session) {
     for ((hash, blob) in b.blobs) {
         if (hash in a.blobs || hash in m.droppedBlobs) continue
@@ -102,17 +112,16 @@ private fun Session.mergeContent(m: MergeResult, a: MergeCopy, b: MergeCopy, oth
             encryption,
         )
         other.each(CHUNK_COLUMNS, "FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", hash) { r ->
-            val seq = r.long(0)
             val data =
                 when (val d = r.value(2)) {
                     is SqlValue.Blob -> d.bytes
                     is SqlValue.Text -> d.bytes
-                    else -> throw fail(Code.CORRUPT, "chunk $seq of $hash is missing in the other copy")
+                    else -> throw InternalException("a chunk checked as stored is missing")
                 }
             execute(
                 "INSERT INTO blob_chunks (blob_hash, seq, size, data) VALUES (?, ?, ?, ?)",
                 hash,
-                seq,
+                r.long(0),
                 r.long(1),
                 data,
             )
@@ -266,7 +275,7 @@ private fun Session.mergePreviewRows(m: MergeResult, a: MergeCopy) {
         var encryption: String? = null
         if (p.sealed) {
             encryption = CIPHER
-            if (!p.rawSealed) data = seal(previewContext(p.node, p.maxPx), p.image)
+            if (!p.rawSealed) data = sealPlanned(previewContext(p.node, p.maxPx), p.image)
         }
         execute(
             "INSERT OR REPLACE INTO previews (node_id, max_px, media_type, encryption, data, created_at) " +

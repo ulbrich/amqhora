@@ -7,7 +7,8 @@ import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
 import 'package:amqhora/src/encryption.dart';
-import 'package:amqhora/src/inflate.dart' show InflateBackend, availableInflateBackends, debugUseInflateBackend;
+import 'package:amqhora/src/inflate.dart' show InflateBackend, availableInflateBackends;
+import 'package:amqhora/src/testing.dart' show useInflateBackendForTesting;
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
@@ -327,8 +328,8 @@ void main() {
 
     group('$slice${inflater == null ? '' : ', inflated by ${inflater.name}'} '
         '(${cases.length} cases from ${doc['generated_by']})', () {
-      setUp(() => debugUseInflateBackend(inflater));
-      tearDown(() => debugUseInflateBackend(null));
+      setUp(() => useInflateBackendForTesting(inflater));
+      tearDown(() => useInflateBackendForTesting(null));
       for (final (caseIndex, c) in cases.indexed) {
         test(c['name'] as String, () async {
           final clock = ScriptedClock(c['created_at'] as int);
@@ -446,7 +447,7 @@ Future<String?> _runStreaming(AmqhoraContainer container, ScriptedIds ids, Map<S
       await container.createFileFrom(
         step['name'] as String,
         pieces,
-        parent: NodeId.parse(step['parent'] as String),
+        into: NodeId.parse(step['parent'] as String),
         sealedName: step['sealed_name'] == true,
         mediaType: step['media_type'] as String,
         comment: step['comment'] as String?,
@@ -526,7 +527,7 @@ String _import(AmqhoraContainer container, Map<String, dynamic> step, _Exchange?
     }
   }
   try {
-    final files = container.importFrom(
+    final files = container.exchange.importFrom(
       path,
       format: _formats[step['format']]!,
       into: NodeId.parse(step['into'] as String),
@@ -534,7 +535,7 @@ String _import(AmqhoraContainer container, Map<String, dynamic> step, _Exchange?
     );
     expect(files, step['files'], reason: 'files imported');
     return 'ok';
-  } on FormatException {
+  } on DamagedArchiveException {
     return 'DAMAGED_ARCHIVE';
   }
 }
@@ -545,7 +546,11 @@ String _export(AmqhoraContainer container, Map<String, dynamic> step, _Exchange?
   final format = step['format'] as String;
   final path = exchange!.next(format);
   try {
-    final files = container.exportTo(path, format: _formats[format]!, from: NodeId.parse(step['from'] as String));
+    final files = container.exchange.exportTo(
+      path,
+      format: _formats[format]!,
+      from: NodeId.parse(step['from'] as String),
+    );
     expect(files, step['files'], reason: 'files exported');
     final entries = switch (format) {
       'zip' => _zipEntries(File(path).readAsBytesSync()),
@@ -563,20 +568,15 @@ String _export(AmqhoraContainer container, Map<String, dynamic> step, _Exchange?
     }
     exchange.lastExport = path;
     return 'ok';
-  } on FileSystemException catch (e) {
+  } on AmqhoraFailure catch (e) {
+    expect(FileSystemEntity.typeSync(path), FileSystemEntityType.notFound, reason: 'a failed export leaves nothing');
     // a folder export that refuses a name, or a ZIP file that would need
     // ZIP64, before it writes anything
-    final code = e.message.startsWith('The name of node')
-        ? 'UNPORTABLE_NAME'
-        : e.message.startsWith('The export is too large for a ZIP file')
-        ? 'TOO_LARGE_FOR_ZIP'
-        : null;
-    if (code == null) rethrow;
-    expect(FileSystemEntity.typeSync(path), FileSystemEntityType.notFound, reason: 'a failed export leaves nothing');
-    return code;
-  } on AmqhoraException {
-    expect(FileSystemEntity.typeSync(path), FileSystemEntityType.notFound, reason: 'a failed export leaves nothing');
-    rethrow;
+    return switch (e) {
+      UnportableNameException() => 'UNPORTABLE_NAME',
+      TooLargeForZipException() => 'TOO_LARGE_FOR_ZIP',
+      _ => throw e,
+    };
   }
 }
 
@@ -650,10 +650,10 @@ String _run(
     switch (step['op']) {
       case 'create_folder':
         ids.queue.add(id('id'));
-        container.createFolder(step['name'] as String, parent: id('parent'), sealedName: sealed);
+        container.createFolder(step['name'] as String, into: id('parent'), sealedName: sealed);
       case 'create_file':
         ids.queue.add(id('id'));
-        container.createFile(step['name'] as String, parent: id('parent'), sealedName: sealed);
+        container.createFile(step['name'] as String, into: id('parent'), sealedName: sealed);
       case 'rename':
         container.rename(id('id'), step['name'] as String);
       case 'move':
@@ -685,7 +685,7 @@ String _run(
         container.createFileWithContent(
           step['name'] as String,
           Uint8List.fromList(utf8.encode(step['content'] as String)),
-          parent: id('parent'),
+          into: id('parent'),
           sealedName: step['sealed_name'] == true,
           mediaType: step['media_type'] as String,
           comment: step['comment'] as String?,
@@ -693,12 +693,12 @@ String _run(
           sealed: sealed,
         );
       case 'set_head':
-        container.setHead(id('id'), to: id('version_id'));
+        container.setHead(id('id'), id('version_id'));
       case 'revert':
         ids.queue.add(id('new_version_id'));
         container.revert(
           id('id'),
-          to: id('version_id'),
+          id('version_id'),
           comment: step['comment'] as String?,
           createdBy: step['created_by'] as String?,
         );
@@ -725,7 +725,7 @@ String _run(
       case 'restore_version':
         container.trash.restoreVersion(id('id'), id('version_id'));
       case 'set_keep_copies':
-        container.setKeepCopies(id('id'), copies: step['value'] as int?);
+        container.setKeepCopies(id('id'), step['value'] as int?);
       case 'empty_trash':
         container.trash.empty();
       case 'gc_blobs':
@@ -771,7 +771,7 @@ String _run(
         ids
           ..queue.addAll([for (final i in step['new_ids'] as List) NodeId.parse(i as String)])
           ..rootWhenEmpty = true;
-        container.copy(id('id'), into: id('parent'), name: step['name'] as String?);
+        container.copy(id('id'), into: id('parent'), newName: step['name'] as String?);
       case 'seal':
         container.encryption.seal(id('id'));
       case 'import':

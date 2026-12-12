@@ -3,11 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::params;
-
 use super::{CleanCopyOptions, random_suffix};
 use crate::container::{Inner, remove_database_files, sqlite_uri};
-use crate::error::{Error, Result};
+use crate::error::{Db, Error, Result, sqlite};
 use crate::groups::Maintenance;
 
 impl Maintenance<'_> {
@@ -37,13 +35,13 @@ impl Maintenance<'_> {
         let temporary = PathBuf::from(temporary);
         left.temporary = Some(temporary.clone());
         // a URI, so that no path is read as one
-        inner.conn.execute("VACUUM INTO ?", [sqlite_uri(&temporary)?])?;
+        inner.conn.execute("VACUUM INTO ?", [sqlite_uri(&temporary)?]).db()?;
         // foreign_keys and secure_delete are on, as for every container
-        let copy = Inner::connect(Some(&temporary), inner.sources())?;
+        let mut copy = Inner::connect(Some(&temporary), inner.sources())?;
         copy.transaction(true, |c| c.clean(options.history))?;
         copy.conn.flush_prepared_statement_cache();
-        copy.conn.execute_batch("VACUUM")?;
-        copy.conn.close().map_err(|(_, e)| Error::Sqlite(e))?;
+        copy.conn.execute_batch("VACUUM").db()?;
+        copy.conn.close().map_err(|(_, e)| sqlite(e))?;
         fs::rename(&temporary, path)?;
         left.placeholder = None;
         left.temporary = None;
@@ -57,12 +55,14 @@ impl Inner {
     fn clean(&self, history: bool) -> Result<()> {
         // the trash goes as a whole, also what was protected inside it
         let protected = self.select_ids("SELECT id FROM nodes WHERE is_deletable = 0", [])?;
-        self.conn.execute_batch(
-            "UPDATE nodes SET is_deletable = 1 WHERE is_deletable = 0;
+        self.conn
+            .execute_batch(
+                "UPDATE nodes SET is_deletable = 1 WHERE is_deletable = 0;
              DELETE FROM nodes WHERE deleted_at IS NOT NULL;",
-        )?;
+            )
+            .db()?;
         for id in protected {
-            self.conn.execute("UPDATE nodes SET is_deletable = 0 WHERE id = ?", [id])?;
+            self.conn.execute("UPDATE nodes SET is_deletable = 0 WHERE id = ?", [id.sql()]).db()?;
         }
         for file in self.select_ids("SELECT id FROM nodes WHERE type = 'file'", [])? {
             let gone = self.select_ids(
@@ -72,13 +72,17 @@ impl Inner {
             )?;
             self.remove_versions(file, &gone)?;
         }
-        self.conn.execute_batch(
-            "DELETE FROM signatures WHERE scope = 'container';
+        self.conn
+            .execute_batch(
+                "DELETE FROM signatures WHERE scope = 'container';
              DELETE FROM tombstones;
              DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash);",
-        )?;
+            )
+            .db()?;
         self.drop_derived_tables()?;
-        self.conn.execute("UPDATE meta SET value = ? WHERE key = 'container_id'", [self.ids.next_id().to_string()])?;
+        self.conn
+            .execute("UPDATE meta SET value = ? WHERE key = 'container_id'", [self.ids.next_id().to_string()])
+            .db()?;
         Ok(())
     }
 }
@@ -93,11 +97,11 @@ impl Inner {
                 r"SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'cache\_%' ESCAPE '\'
                   ORDER BY sql NOT LIKE 'CREATE VIRTUAL%', name LIMIT 1",
                 [],
-                |r| Ok(r.get_ref(0)?.as_bytes().map(<[u8]>::to_vec).unwrap_or_default()),
+                |r| Ok(r.get_ref(0).db()?.as_bytes().map(<[u8]>::to_vec).unwrap_or_default()),
             )?;
             let Some(name) = name else { return Ok(()) };
             let name = String::from_utf8(name).map_err(|_| Error::Internal("a table name is not UTF-8".into()))?;
-            self.conn.execute_batch(&format!("DROP TABLE \"{}\"", name.replace('"', "\"\"")))?;
+            self.conn.execute_batch(&format!("DROP TABLE \"{}\"", name.replace('"', "\"\""))).db()?;
         }
     }
 }

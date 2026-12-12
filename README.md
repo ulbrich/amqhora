@@ -142,7 +142,7 @@ try {
   final docs = c.createFolder('Docs'); // in the root
   final readme = c.createFile('readme.md', parent: docs);
 
-  c.setKeepCopies(readme, copies: null); // null keeps every version
+  c.setKeepCopies(readme, null); // null keeps every version
   final v1 = c.write(readme, utf8.encode('# Notes'), mediaType: 'text/markdown', comment: 'First draft');
   c.write(readme, utf8.encode('# Notes\n\nMilk.'), mediaType: 'text/markdown');
   print(utf8.decode(c.read(readme)!)); // the head
@@ -171,7 +171,8 @@ methods of the container; everything else is grouped:
 
 | Group | Go | Dart | Rust | Kotlin | What it does |
 |---|---|---|---|---|---|
-| Tree, content | `c.…` | `c.…` | `c.…` | `c.…` | Create, rename, move (also under a new name), copy; write, read, stream; versions, head, revert; import, export, merge |
+| Tree, content | `c.…` | `c.…` | `c.…` | `c.…` | Create, rename, move (also under a new name), copy; write, read, stream; versions, head, revert; merge |
+| Exchange | `c.…` | `exchange` | `c.…` | `c.…` | Import from and export to ZIP files, SQLite Archives and folders |
 | Trash | `Trash()` | `trash` | `trash()` | `trash` | Delete, restore, purge, empty; the same for single versions |
 | App properties | `Properties()` | `properties` | `properties()` | `properties` | Text metadata of the whole container |
 | Node properties | `NodeProperties()` | `nodeProperties` | `node_properties()` | `nodeProperties` | Text metadata per file or folder |
@@ -255,8 +256,16 @@ Three promises hold in every implementation:
 - **An operation that would change nothing succeeds and changes nothing**:
   renaming to the current name moves no timestamp.
 
-Errors that are not about the format (a busy or full disk, I/O, a cancelled
-context) pass through as the platform's own. The full list of codes and the
+A few errors have no code because they are not about the file: the container
+is closed, content changed while it was read or signed, an argument is invalid,
+an archive to import is damaged, a name cannot be exported or a ZIP file would
+be too large. The libraries give them their own types (`ErrClosed`,
+`ErrInvalidArgument` and so on in Go, variants of `Error` in Rust,
+`ContainerClosedException` and its siblings in Kotlin and Dart), except where
+the language has an idiom: Dart reports a wrong argument as `ArgumentError`,
+and Rust needs no closed error because `close` consumes the container. Each
+README lists them. Errors from below (a busy or full disk, I/O, a cancelled context)
+keep their cause. The full list of codes and the
 check order of each operation are in
 [SPECIFICATION.md, section 3](SPECIFICATION.md#3-operations-and-errors).
 

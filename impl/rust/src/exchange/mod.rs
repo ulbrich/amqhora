@@ -6,6 +6,10 @@ mod clean_copy;
 mod export;
 mod import;
 
+pub use export::{portable_name, portable_name_key};
+#[cfg(test)]
+pub(crate) use import::{ImportItem, Source};
+
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
@@ -18,6 +22,7 @@ use crate::id::to_hex;
 
 /// A format of [`Container::export`] and [`Container::import`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Archive {
     /// A folder of the file system.
     Folder,

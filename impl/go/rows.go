@@ -142,8 +142,13 @@ func storedText(texts ...string) error {
 // openName opens a node's name like openText; a sealed name, once opened,
 // must be a valid name (SPECIFICATION 2.2), which the schema cannot check.
 func (c *Container) openName(id []byte, stored any) (name string, sealed bool, err error) {
-	name, sealed, err = c.openText(sealContext("nodes.name", id), stored)
-	if err == nil && sealed && c.key != nil && !ValidName(name) {
+	return openNameWith(c.key, id, stored)
+}
+
+// openNameWith is openName with key (nil: locked).
+func openNameWith(key *dataKey, id []byte, stored any) (name string, sealed bool, err error) {
+	name, sealed, err = openTextWith(key, sealContext("nodes.name", id), stored)
+	if err == nil && sealed && key != nil && !ValidName(name) {
 		return "", true, fail(CodeCorrupt, "a sealed name is not a valid name")
 	}
 	return name, sealed, err

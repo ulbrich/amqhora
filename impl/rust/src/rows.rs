@@ -9,8 +9,8 @@ use rusqlite::{Params, Row, Statement, ToSql};
 
 use crate::container::Inner;
 use crate::content::Version;
-use crate::error::{Code, Result, fail};
-use crate::id::Id;
+use crate::error::{Code, Db, Result, fail};
+use crate::id::{ContentHash, Id};
 use crate::node::{Kind, Node};
 
 pub(crate) const NODE_SELECT: &str = "SELECT id, parent_id, type, name, head_version_id, is_writable, is_deletable, \
@@ -27,16 +27,102 @@ pub(crate) const VERSION_SELECT: &str = "SELECT v.id, v.node_id, v.parent_id, v.
 pub(crate) const COUNT_CHANGE: &str = "change_count = CASE change_count WHEN 9223372036854775807 \
      THEN -9223372036854775807 - 1 ELSE change_count + 1 END";
 
+/// A type a column can hold. Crate-private, unlike rusqlite's `FromSql`,
+/// so that the public types ([`Id`], [`ContentHash`], …) implement no trait
+/// of SQLite's binding.
+pub(crate) trait Column: Sized {
+    /// The value; `CORRUPT` for one of the wrong type or size, or text that
+    /// is not UTF-8.
+    fn column(v: ValueRef<'_>) -> Result<Self>;
+}
+
+/// The value of a type rusqlite reads.
+fn from_sql<T: FromSql>(v: ValueRef<'_>) -> Result<T> {
+    T::column_result(v).map_err(|e| fail(Code::Corrupt, format!("a stored value is damaged: {e}")))
+}
+
+macro_rules! column_from_sql {
+    ($($t:ty),*) => {
+        $(impl Column for $t {
+            fn column(v: ValueRef<'_>) -> Result<Self> {
+                from_sql(v)
+            }
+        })*
+    };
+}
+
+column_from_sql!(i64, u32, bool, String, Vec<u8>, SqlValue, [u8; 16]);
+
+impl<T: Column> Column for Option<T> {
+    fn column(v: ValueRef<'_>) -> Result<Self> {
+        match v {
+            ValueRef::Null => Ok(None),
+            v => T::column(v).map(Some),
+        }
+    }
+}
+
+/// A stored ID: a BLOB of 16 bytes.
+impl Column for Id {
+    fn column(v: ValueRef<'_>) -> Result<Self> {
+        from_sql::<[u8; 16]>(v).map(Id)
+    }
+}
+
+/// A stored hash: a BLOB of 32 bytes.
+impl Column for ContentHash {
+    fn column(v: ValueRef<'_>) -> Result<Self> {
+        from_sql::<[u8; 32]>(v).map(ContentHash)
+    }
+}
+
+/// A value bound as a parameter by [`params!`]: anything rusqlite binds, and
+/// IDs and hashes as their bytes.
+pub(crate) trait Param {
+    /// The value as rusqlite binds it.
+    fn param(&self) -> &dyn ToSql;
+}
+
+impl<T: ToSql> Param for T {
+    fn param(&self) -> &dyn ToSql {
+        self
+    }
+}
+
+impl Param for Id {
+    fn param(&self) -> &dyn ToSql {
+        &self.0
+    }
+}
+
+impl Param for ContentHash {
+    fn param(&self) -> &dyn ToSql {
+        &self.0
+    }
+}
+
+impl Param for &Id {
+    fn param(&self) -> &dyn ToSql {
+        &self.0
+    }
+}
+
+impl Param for &ContentHash {
+    fn param(&self) -> &dyn ToSql {
+        &self.0
+    }
+}
+
 /// Typed columns of a row.
 pub(crate) trait RowExt {
     /// Column `i` as `T`; a value of the wrong type or size, or text that is
     /// not UTF-8, is `CORRUPT`. `Option<T>` reads `NULL` as `None`.
-    fn col<T: FromSql>(&self, i: usize) -> Result<T>;
+    fn col<T: Column>(&self, i: usize) -> Result<T>;
 }
 
 impl RowExt for Row<'_> {
-    fn col<T: FromSql>(&self, i: usize) -> Result<T> {
-        T::column_result(self.get_ref(i)?).map_err(|e| fail(Code::Corrupt, format!("a stored value is damaged: {e}")))
+    fn col<T: Column>(&self, i: usize) -> Result<T> {
+        T::column(self.get_ref(i).db()?)
     }
 }
 
@@ -59,9 +145,9 @@ pub(crate) fn collect<T>(
     params: impl Params,
     mut f: impl FnMut(&Row<'_>) -> Result<T>,
 ) -> Result<Vec<T>> {
-    let mut rows = stmt.query(params)?;
+    let mut rows = stmt.query(params).db()?;
     let mut found = Vec::new();
-    while let Some(r) = rows.next()? {
+    while let Some(r) = rows.next().db()? {
         found.push(f(r)?);
     }
     Ok(found)
@@ -174,7 +260,7 @@ impl Inner {
         params: impl Params,
         f: impl FnMut(&Row<'_>) -> Result<T>,
     ) -> Result<Vec<T>> {
-        collect(&mut *self.conn.prepare_cached(sql)?, params, f)
+        collect(&mut *self.conn.prepare_cached(sql).db()?, params, f)
     }
 
     /// The value of the first row a query gives; `None` without rows.
@@ -184,9 +270,9 @@ impl Inner {
         params: impl Params,
         f: impl FnOnce(&Row<'_>) -> Result<T>,
     ) -> Result<Option<T>> {
-        let mut stmt = self.conn.prepare_cached(sql)?;
-        let mut rows = stmt.query(params)?;
-        match rows.next()? {
+        let mut stmt = self.conn.prepare_cached(sql).db()?;
+        let mut rows = stmt.query(params).db()?;
+        match rows.next().db()? {
             Some(r) => f(r).map(Some),
             None => Ok(None),
         }
@@ -197,7 +283,7 @@ impl Inner {
         self.rows(sql, params, |r| {
             let id: Id = r.col(0)?;
             let kind = Kind::parse(&r.col::<String>(2)?).ok_or_else(|| fail(Code::Corrupt, "unknown node type"))?;
-            let (name, name_sealed) = self.open_name(id, r.get_ref(3)?)?;
+            let (name, name_sealed) = self.open_name(id, r.get_ref(3).db()?)?;
             let keep_copies = match r.col::<Option<i64>>(7)? {
                 None => None,
                 Some(k) => Some(unsigned(k, "keep_copies")?),
@@ -230,7 +316,7 @@ impl Inner {
             let Some(size) = r.col::<Option<i64>>(5)? else {
                 return Err(fail(Code::Corrupt, format!("the content of version {id} is missing")));
             };
-            let (comment_value, created_by_value) = (r.get_ref(7)?, r.get_ref(8)?);
+            let (comment_value, created_by_value) = (r.get_ref(7).db()?, r.get_ref(8).db()?);
             let has_text = comment_value != ValueRef::Null || created_by_value != ValueRef::Null;
             let (comment, _) = self.open_text(&version_context("comment", id), comment_value)?;
             let (created_by, _) = self.open_text(&version_context("created_by", id), created_by_value)?;
@@ -254,8 +340,8 @@ impl Inner {
 
     /// Whether a query that selects one boolean gives true.
     pub(crate) fn flag(&self, sql: &str, params: impl Params) -> Result<bool> {
-        let mut stmt = self.conn.prepare_cached(sql)?;
-        Ok(stmt.query_row(params, |r| r.get::<_, bool>(0))?)
+        let mut stmt = self.conn.prepare_cached(sql).db()?;
+        stmt.query_row(params, |r| r.get::<_, bool>(0)).db()
     }
 
     /// The IDs a query selects.
