@@ -12,6 +12,9 @@ pub enum Report {
     Done { text: String, json: Value },
     /// The command wrote content to stdout itself (`cat`, `cp` to `host:-`).
     Streamed,
+    /// A report that ends in a failure (`verify`): the report is printed
+    /// on stdout as for [`Report::Done`], then the failure on stderr.
+    Failed { text: String, json: Value, failure: Failure },
 }
 
 impl Report {
@@ -21,6 +24,18 @@ impl Report {
         let json = serde_json::to_value(report)
             .map_err(|e| Failure::new(ErrorCode::Internal, format!("the report cannot be written as JSON: {e}")))?;
         Ok(Report::Done { text: text.into(), json })
+    }
+
+    /// The report of [`Report::new`], ending in `failure` if there is one.
+    pub fn ending(
+        text: impl Into<String>,
+        report: &impl Serialize,
+        failure: Option<Failure>,
+    ) -> Result<Report, Failure> {
+        match (Report::new(text, report)?, failure) {
+            (Report::Done { text, json }, Some(failure)) => Ok(Report::Failed { text, json, failure }),
+            (report, _) => Ok(report),
+        }
     }
 }
 
@@ -81,6 +96,14 @@ pub enum ErrorCode {
     Signing,
     /// The signer failed.
     Signer,
+    /// A key file is not a key the command line can use.
+    InvalidKey,
+    /// The passphrase of a key is wrong.
+    WrongPassphrase,
+    /// `verify` found a signature that is not valid.
+    InvalidSignature,
+    /// `verify --public-key` found no valid signature by a trusted key.
+    NoTrustedSignature,
     /// The library's errors outside the format.
     Sqlite,
     ContentChanged,
@@ -104,6 +127,10 @@ impl ErrorCode {
             ErrorCode::TooLargeForZip => "TOO_LARGE_FOR_ZIP",
             ErrorCode::Signing => "SIGNING",
             ErrorCode::Signer => "SIGNER",
+            ErrorCode::InvalidKey => "INVALID_KEY",
+            ErrorCode::WrongPassphrase => "WRONG_PASSPHRASE",
+            ErrorCode::InvalidSignature => "INVALID_SIGNATURE",
+            ErrorCode::NoTrustedSignature => "NO_TRUSTED_SIGNATURE",
             ErrorCode::Sqlite => "SQLITE",
             ErrorCode::ContentChanged => "CONTENT_CHANGED",
             ErrorCode::Internal => "INTERNAL",

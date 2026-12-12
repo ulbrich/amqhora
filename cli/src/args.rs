@@ -16,7 +16,11 @@ prefix; only host: is known. Write a container path whose first name contains
 
 Environment:
   AMQHORA_FILE     The container, if -f/--file is not given
-  AMQHORA_AUTHOR   The author of new versions cp writes, if --author is not given
+  AMQHORA_AUTHOR   The author of new versions cp writes, if --author is not given,
+                   and the signer's name of sign, if --signer is not given
+  AMQHORA_KEY      The private key file of sign, if --key is not given
+  AMQHORA_KEY_PASSPHRASE_FILE
+                   The file of the key's passphrase, if --passphrase-file is not given
 
 Exit codes:
   0  success
@@ -125,6 +129,42 @@ restored. Trash commands (list, restore, purge, empty) are planned.
 Example:
   amqhora rm -r /Docs/old")]
     Rm(RmArgs),
+
+    /// Sign the current version of files, or the whole container, with an Ed25519 key
+    #[command(after_help = "\
+The key file is an OpenSSH private key of type ssh-ed25519 (ssh-keygen -t
+ed25519), a file of the 32-byte Ed25519 seed, or the seed as 64 hex digits.
+The passphrase of a protected OpenSSH key is the first line of
+--passphrase-file, else typed at a prompt on the terminal. Neither the key nor
+the passphrase ever comes from the command line itself.
+
+The signer's name is --signer, else AMQHORA_AUTHOR, else the OpenSSH key's
+comment; --signer '' signs without a name. A signature does not make a file
+read-only, and a signed version is never pruned.
+
+Example:
+  amqhora sign --key ~/.ssh/id_ed25519 /Docs/contract.pdf
+  amqhora sign --key ~/.ssh/id_ed25519 --container")]
+    Sign(SignArgs),
+
+    /// Check signatures: every one in the container, or those of files
+    #[command(after_help = "\
+Without PATH, every signature in the container; with PATH, the signatures of
+every version of those files. Each is valid, changed (a container signature
+whose files changed since), invalid, or unverified (the library could not
+check it, e.g. LOCKED).
+
+--public-key FILE names trusted keys: OpenSSH public key lines
+(ssh-ed25519 AAAA…, as in authorized_keys) or 64 hex digits per line.
+
+Fails (exit code 1) if a signature is not valid (INVALID_SIGNATURE, or the
+library's code), or, with --public-key, if the current version of a PATH,
+or the container without PATH, has no valid signature by a trusted key
+(NO_TRUSTED_SIGNATURE). The report is printed first.
+
+Example:
+  amqhora verify --public-key ~/.ssh/id_ed25519.pub /Docs/contract.pdf")]
+    Verify(VerifyArgs),
 
     /// Generate the autocompletion script for amqhora for the specified shell
     #[command(
@@ -330,4 +370,32 @@ pub struct RmArgs {
     /// Ignore paths that do not exist
     #[arg(short = 'f')]
     pub force: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SignArgs {
+    /// The files whose current version to sign
+    #[arg(required_unless_present = "container", conflicts_with = "container")]
+    pub paths: Vec<String>,
+    /// Sign the whole container instead: every file outside the trash with its current version
+    #[arg(long)]
+    pub container: bool,
+    /// The private key file: OpenSSH (ssh-ed25519), or the 32-byte seed raw or in hex
+    #[arg(long, value_name = "FILE", env = "AMQHORA_KEY")]
+    pub key: PathBuf,
+    /// The file whose first line is the passphrase of the key [default: ask on the terminal]
+    #[arg(long, value_name = "FILE", env = "AMQHORA_KEY_PASSPHRASE_FILE")]
+    pub passphrase_file: Option<PathBuf>,
+    /// The signer's name [default: AMQHORA_AUTHOR, else the OpenSSH key's comment]
+    #[arg(long, value_name = "NAME")]
+    pub signer: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct VerifyArgs {
+    /// The files whose signatures to check, of every version [default: every signature]
+    pub paths: Vec<String>,
+    /// A file of trusted public keys (OpenSSH lines or hex); may be given more than once
+    #[arg(long = "public-key", value_name = "FILE")]
+    pub public_keys: Vec<PathBuf>,
 }

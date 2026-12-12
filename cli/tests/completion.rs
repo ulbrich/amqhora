@@ -20,7 +20,9 @@ fn script(shell: &str) -> String {
 fn every_shell_gets_a_script_that_knows_the_commands() {
     for shell in ["bash", "zsh", "fish", "powershell"] {
         let s = script(shell);
-        for word in ["amqhora", "ls", "cp", "mkdir", "rmdir", "completion", "json", "file"] {
+        for word in
+            ["amqhora", "ls", "cp", "mkdir", "rmdir", "sign", "verify", "public-key", "completion", "json", "file"]
+        {
             assert!(s.contains(word), "{shell} script lacks {word}");
         }
     }

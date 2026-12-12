@@ -429,10 +429,11 @@ has the details and the test counts.
 ## Command line
 
 `amqhora` is a command-line tool on top of the Rust library: `init`, `info`,
-`ls`, `tree`, `stat`, `cat`, `cp`, `mv`, `mkdir`, `rmdir` and `rm`, with
-`--json` output and the library's error codes. `cp` addresses the local file
-system as in `scp`, with `host:PATH`; copying to an existing file writes a new
-version, both from `host:` and within the container. `rm` moves to the trash.
+`ls`, `tree`, `stat`, `cat`, `cp`, `mv`, `mkdir`, `rmdir`, `rm`, `sign` and
+`verify`, with `--json` output and the library's error codes. `cp` addresses
+the local file system as in `scp`, with `host:PATH`; copying to an existing
+file writes a new version, both from `host:` and within the container. `rm`
+moves to the trash. `sign` and `verify` use Ed25519 keys, also OpenSSH ones.
 Error messages name nodes by path. `amqhora completion bash|zsh|fish|powershell`
 writes a shell completion script.
 
@@ -441,10 +442,13 @@ make cli-install   # or: cargo install --path cli
 export AMQHORA_FILE=notes.amqhora
 amqhora init && amqhora cp -p host:draft.md /Docs/readme.md && amqhora ls -l /Docs
 amqhora cp -r /Docs host:docs-copy
+amqhora sign --key ~/.ssh/id_ed25519 /Docs/readme.md
+amqhora verify --public-key ~/.ssh/id_ed25519.pub /Docs/readme.md
 ```
 
 [cli/README.md](cli/README.md) has the commands, the JSON fields and the exit
-codes.
+codes, and a step-by-step
+[example of signing a file and checking it](cli/README.md#example-sign-a-file-and-check-it).
 
 ## Working on this repository
 

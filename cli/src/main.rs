@@ -4,8 +4,11 @@
 mod args;
 mod commands;
 mod content;
+mod keys;
 mod output;
 mod paths;
+mod secret;
+mod signing;
 
 use std::process::ExitCode;
 
@@ -26,6 +29,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Report::Streamed) => ExitCode::SUCCESS,
+        Ok(Report::Failed { text, json, failure }) => {
+            output::print(cli.json, &text, &json);
+            failure.print(cli.json);
+            ExitCode::from(failure.code.exit_code())
+        }
         Err(f) => {
             f.print(cli.json);
             ExitCode::from(f.code.exit_code())
@@ -89,6 +97,8 @@ fn check_locations(command: &Cmd) -> Result<Vec<paths::Location>, Failure> {
         Cmd::Mkdir(a) => only("mkdir", &a.paths.iter().collect::<Vec<_>>())?,
         Cmd::Rmdir(a) => only("rmdir", &a.paths.iter().collect::<Vec<_>>())?,
         Cmd::Rm(a) => only("rm", &a.paths.iter().collect::<Vec<_>>())?,
+        Cmd::Sign(a) => only("sign", &a.paths.iter().collect::<Vec<_>>())?,
+        Cmd::Verify(a) => only("verify", &a.paths.iter().collect::<Vec<_>>())?,
         Cmd::Mv(a) => {
             for p in [&a.src, &a.dest] {
                 if matches!(locate(p)?, Location::Host(_)) {
@@ -122,5 +132,7 @@ fn run(
         Cmd::Mkdir(a) => commands::mkdir(c, a),
         Cmd::Rmdir(a) => commands::rmdir(c, a),
         Cmd::Rm(a) => commands::rm(c, a),
+        Cmd::Sign(a) => signing::sign(c, a),
+        Cmd::Verify(a) => signing::verify(c, a),
     }
 }
