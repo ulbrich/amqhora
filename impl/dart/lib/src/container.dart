@@ -2082,7 +2082,8 @@ final class AmqhoraContainer {
       if (password != null) derived = _derive(password);
       _transaction(() {
         _checkAddKey(wid, password, raw, label); // again: another connection may have written meanwhile
-        _insertWrapping(wid, _key ?? created!, password, raw, label, now, derived: derived);
+        final key = _key ?? created!;
+        _storeWrapping(wid, key, _wrap(wid, key, password, raw, derived: derived), label, now);
       });
     } catch (_) {
       created?.wipe();
@@ -2124,18 +2125,6 @@ final class AmqhoraContainer {
     final salt = _random.bytes(saltSize);
     return (salt: salt, kek: _sodium.argon2id(password, salt, memoryKiB: _argon2MemoryKiB, passes: _argon2Passes));
   }
-
-  /// Stores [key] wrapped with a password (Argon2id) or a raw key. [derived]
-  /// is the salt and key already derived from [password], if any.
-  void _insertWrapping(
-    NodeId wid,
-    DataKey key,
-    Uint8List? password,
-    Uint8List? raw,
-    String? label,
-    int now, {
-    _Derived? derived,
-  }) => _storeWrapping(wid, key, _wrap(wid, key, password, raw, derived: derived), label, now);
 
   /// [key] wrapped with a password (Argon2id, a new salt unless [derived]
   /// gives salt and key) or a raw key, with a new nonce: what
@@ -2618,8 +2607,6 @@ const _nonDeletableSql =
     '  UNION $_childrenStep'
     ') SELECT EXISTS (SELECT 1 FROM down CROSS JOIN nodes n ON n.id = down.id WHERE n.is_deletable = 0)';
 
-/// For tests only, not exported: the queries that walk down a subtree, to
-/// check their query plans.
 /// For tests only: runs in [AmqhoraContainer.merge] after both copies are
 /// loaded, before anything is written.
 @visibleForTesting
@@ -2635,6 +2622,8 @@ void Function()? closeForTesting;
 @visibleForTesting
 void Function()? unlockDerivedForTesting;
 
+/// For tests only, not exported: the queries that walk down a subtree, to
+/// check their query plans.
 @visibleForTesting
 const subtreeWalksForTesting = [
   _heightSql,

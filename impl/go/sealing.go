@@ -291,15 +291,15 @@ func (c *Container) rekey(ctx context.Context, password, raw []byte, label strin
 
 // rekeyPlan is a checked rekey: everything sealed, opened with the old key.
 type rekeyPlan struct {
-	wid           ID
-	password, raw []byte
-	label         string
-	now           int64
-	old           *dataKey
-	blobs         []*checkedBlob
-	names         []openedValue
-	texts         []openedValue
-	previews      []openedValue
+	wid      ID
+	raw      []byte
+	label    string
+	now      int64
+	old      *dataKey
+	blobs    []*checkedBlob
+	names    []openedValue
+	texts    []openedValue
+	previews []openedValue
 }
 
 // wipe clears the opened plaintexts once they are sealed again.
@@ -342,7 +342,7 @@ func (c *Container) checkRekeyStart(ctx context.Context, wid ID, password, raw [
 // faults fails with the same error everywhere. Order: SPECIFICATION 3.3,
 // rekey.
 func (c *Container) checkRekey(ctx context.Context, wid ID, password, raw []byte, label string, now int64) (rekeyPlan, error) {
-	p := rekeyPlan{wid: wid, password: password, raw: raw, label: label, now: now, old: c.key}
+	p := rekeyPlan{wid: wid, raw: raw, label: label, now: now, old: c.key}
 	if err := c.checkRekeyStart(ctx, wid, password, raw, label); err != nil {
 		return p, err
 	}

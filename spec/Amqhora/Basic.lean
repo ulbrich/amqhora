@@ -16,6 +16,11 @@ abbrev Time := Nat
 /-- The root's ID: the nil UUID. -/
 def rootId : Id := 0
 
+/-- An ID as 32 lowercase hex digits: the UUID's bytes without dashes. -/
+def idHex (n : Id) : String :=
+  let hex := String.ofList (Nat.toDigits 16 n)
+  String.ofList (List.replicate (32 - hex.length) '0') ++ hex
+
 inductive Kind where
   | root
   | folder

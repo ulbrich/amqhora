@@ -334,7 +334,7 @@ def KeepsNodes (s s' : State) : Prop :=
 theorem KeepsNodes.of_frame {ps : List Part} {s s' : State} (fr : Frame ps s s')
     (h : .nodes ∉ ps ∧ .tombstones ∉ ps ∧ .versions ∉ ps ∧ .versionTombstones ∉ ps) : KeepsNodes s s' :=
   ⟨fr.nodes h.1, fr.tombstones h.2.1,
-    VersionsKept.of_subset (fun v hv => (fr.versions h.2.2.1) ▸ hv) (fr.versionTombstones h.2.2.2)⟩
+    VersionsKept.of_subset (fun _ hv => (fr.versions h.2.2.1) ▸ hv) (fr.versionTombstones h.2.2.2)⟩
 
 theorem KeepsNodes.removeVersions (s : State) (ids : List Id) : KeepsNodes s (s.removeVersions ids) :=
   ⟨rfl, rfl, removeVersions_kept s ids⟩

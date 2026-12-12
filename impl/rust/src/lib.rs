@@ -92,9 +92,6 @@ macro_rules! need {
 /// and hashes, which implement no trait of rusqlite (the public API has none),
 /// bind as their bytes through [`rows::Param`].
 macro_rules! params {
-    () => {
-        &[] as &[&dyn rusqlite::ToSql]
-    };
     ($($param:expr),+ $(,)?) => {
         &[$($crate::rows::Param::param(&$param)),+] as &[&dyn rusqlite::ToSql]
     };

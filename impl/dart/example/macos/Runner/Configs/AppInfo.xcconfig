@@ -8,7 +8,7 @@
 PRODUCT_NAME = Amqhora Browser
 
 // The application's bundle identifier
-PRODUCT_BUNDLE_IDENTIFIER = dev.amqhora.amqhoraExample
+PRODUCT_BUNDLE_IDENTIFIER = org.amqhora.amqhoraExample
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2026 dev.amqhora. All rights reserved.
+PRODUCT_COPYRIGHT = Copyright © 2026 Jan Ulbrich

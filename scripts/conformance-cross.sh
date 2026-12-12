@@ -21,7 +21,7 @@ echo "Rust"
 (cd impl/rust && AMQHORA_RAW_DUMP_DIR="$tmp/rust" cargo test --quiet --test conformance)
 echo "Kotlin"
 (cd impl/kotlin && AMQHORA_RAW_DUMP_DIR="$tmp/kotlin" ./gradlew --no-daemon --quiet test --rerun \
-  --tests 'io.github.ulbrich.amqhora.ConformanceTest')
+  --tests 'org.amqhora.ConformanceTest')
 
 count=$(ls "$tmp/go" 2>/dev/null | wc -l | tr -d ' ')
 [ "$count" -gt 0 ] || { echo "no raw dumps were written"; exit 1; }

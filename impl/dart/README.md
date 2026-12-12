@@ -93,7 +93,7 @@ argument); a version is positional (`setHead(file, version)`,
 | `extensions` | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables |
 | `search` | `query`, `refresh`, `drop` |
 | `maintenance` | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage`, `dump` |
-| `exchange` | `exportTo`, `importFrom`: folders and zip or tar archives |
+| `exchange` | `exportTo`, `importFrom`: folders, ZIP files and SQLite Archives |
 
 `createContainer` and `openContainer` work on files by path;
 `AmqhoraContainer.create` and `.open` take any database of `package:sqlite3`,

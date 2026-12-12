@@ -1,5 +1,10 @@
 name = "amqhora"
 version = "0.1.0"
+description = "Executable Lean 4 model of the Amqhora file format, its proofs and the generator of its conformance tests"
+authors = ["Jan Ulbrich <jan@ulbrich.net>"]
+license = "CC0-1.0"
+homepage = "https://amqhora.org"
+readmeFile = "README.md"
 defaultTargets = ["Amqhora", "vectors"]
 
 # The model and its proofs. Depends on nothing but Lean's core library.

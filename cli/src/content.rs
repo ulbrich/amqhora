@@ -558,19 +558,40 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Whether the local path `target` is the journal, WAL or shared-memory file
 /// of the container `file` (which SQLite names by appending `-journal`,
 /// `-wal` or `-shm`), whether it exists or not: in the same directory, under
-/// that name or (on a file system that ignores case) as that existing file.
+/// that name or as that existing file. SQLite names them after the path it
+/// opens, and a link at `file` may lead to the real file, so both the side
+/// files next to `file` and those next to the file it resolves to count. On
+/// file systems that usually ignore case (macOS, Windows) names are compared
+/// without ASCII case.
 fn side_file(target: &Path, file: &Path) -> bool {
     let folder =
         |p: &Path| fs::canonicalize(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")));
-    let (Some(name), Ok(dir)) = (file.file_name(), folder(file)) else { return false };
-    if folder(target).ok().as_ref() != Some(&dir) {
-        return false;
-    }
-    ["-journal", "-wal", "-shm"].iter().any(|suffix| {
-        let mut side = name.to_os_string();
-        side.push(suffix);
-        target.file_name() == Some(side.as_os_str()) || same_file(target, &dir.join(&side))
+    let (Some(target_name), Ok(target_dir)) = (target.file_name(), folder(target)) else { return false };
+    // the container as given (its folder resolved), and the file it resolves to
+    let given = file.file_name().and_then(|name| Some((folder(file).ok()?, name.to_os_string())));
+    let real =
+        fs::canonicalize(file).ok().and_then(|p| Some((p.parent()?.to_path_buf(), p.file_name()?.to_os_string())));
+    given.into_iter().chain(real).any(|(dir, name)| {
+        ["-journal", "-wal", "-shm"].iter().any(|suffix| {
+            let mut side = name.clone();
+            side.push(suffix);
+            (dir == target_dir && same_name(target_name, &side)) || same_file(target, &dir.join(&side))
+        })
     })
+}
+
+/// Whether two file names are the same to the file system: byte for byte,
+/// or on macOS and Windows, whose file systems usually ignore case, without
+/// ASCII case.
+fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        a == b
+    }
 }
 
 /// Streams the head of `n` to the local file `target`. Without `force` it

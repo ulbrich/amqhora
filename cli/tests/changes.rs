@@ -278,8 +278,7 @@ fn cp_onto_a_file_that_keeps_its_versions_keeps_the_old_content() {
     assert_eq!(e.json(&["stat", "/b.txt"])["versions"], 2);
 }
 
-// A copy onto a node of the name that cannot take it: the name is taken. A
-// file without content has nothing to replace another's content with.
+// A copy onto a node of the name that cannot take it: the name is taken.
 #[test]
 fn copy_onto_what_cannot_take_it() {
     let e = Env::init();
@@ -293,8 +292,42 @@ fn copy_onto_what_cannot_take_it() {
     e.ok(&["mkdir", "/D"]);
     e.ok(&["mkdir", "/D/f"]);
     e.fails(&["cp", "/B/f", "/D"], "NAME_TAKEN");
+}
+
+// A file without content onto a file: the target gets an empty version with
+// its own media type, and the usual comment and author. Onto an empty head
+// it is the same content; onto a file without content nothing changes.
+#[test]
+fn cp_of_a_file_without_content_onto_a_file() {
+    let e = Env::init();
+    let local = e.local("f.txt", b"text");
+    e.ok(&["cp", &host(&local), "/f.txt"]);
     let c = e.container();
     c.create_file(amqhora::Id::ROOT, "empty").unwrap();
+    c.create_file(amqhora::Id::ROOT, "other").unwrap();
     drop(c);
-    e.fails(&["cp", "/empty", "/B/f"], "NO_CONTENT");
+    let out = e.ok(&["cp", "-m", "cleared", "--author", "Ann", "/empty", "/f.txt"]);
+    assert_eq!(out, "updated /f.txt: version 2, 0 bytes\n");
+    let st = e.json(&["stat", "/f.txt"]);
+    assert_eq!(st["head"]["size"], 0);
+    assert_eq!(st["head"]["media_type"], "text/plain");
+    assert_eq!(st["head"]["comment"], "cleared");
+    assert_eq!(st["head"]["author"], "Ann");
+    assert_eq!(e.ok(&["cat", "/f.txt"]), "");
+    // the head is empty already: a version with the same content
+    let j = e.json(&["cp", "/empty", "/f.txt"]);
+    let f = &j["files"][0];
+    assert_eq!(f["action"], "updated");
+    assert_eq!(f["version"], "3");
+    assert_eq!(f["size"], 0);
+    assert_eq!(f["media_type"], "text/plain");
+    assert_eq!(f["same_content"], true);
+    assert_eq!(e.ok(&["cp", "/empty", "/f.txt"]), "updated /f.txt: version 4, 0 bytes (same content as before)\n");
+    // neither has content: nothing changes
+    let before = e.json(&["stat", "/other"]);
+    assert_eq!(e.ok(&["cp", "/empty", "/other"]), "unchanged /other: neither file has content\n");
+    let j = e.json(&["cp", "/empty", "/other"]);
+    assert_eq!(j["files"][0]["action"], "unchanged");
+    assert_eq!(j["files"][0]["path"], "/other");
+    assert_eq!(e.json(&["stat", "/other"]), before);
 }

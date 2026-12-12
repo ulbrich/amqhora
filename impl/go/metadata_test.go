@@ -195,7 +195,7 @@ func TestCheckReportsAMissingExtensionTable(t *testing.T) {
 	}
 }
 
-// searchIDs runs a query and returns the hits' paths.
+// searchPaths runs a query and returns the hits' paths.
 func searchPaths(t *testing.T, c *amqhora.Container, query string) []string {
 	t.Helper()
 	hits := must[[]amqhora.SearchHit](t)(c.Search().Query(context.Background(), query, amqhora.DefaultSearchLimit))

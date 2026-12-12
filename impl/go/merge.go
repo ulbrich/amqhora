@@ -1489,7 +1489,7 @@ func (m *mergeResult) fixVersionStrings() {
 			}
 			v.parent = parent
 		}
-		f.release(v.version, v.id)
+		f.release(v.version)
 		v.version = renumbered
 		f.hold(renumbered, v.id)
 		if long {
@@ -1631,7 +1631,7 @@ func (f *fileStrings) compare(x, y ID) int {
 	return compareKeys(f.versions[x].createdAt, x, f.versions[y].createdAt, y)
 }
 
-func (f *fileStrings) release(s string, id ID) {
+func (f *fileStrings) release(s string) {
 	f.holders[s]--
 	if f.holders[s] == 0 {
 		delete(f.holders, s)

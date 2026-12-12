@@ -785,13 +785,6 @@ theorem setWritable_checks {id value now s s'} (h : setWritable id value now s =
   simp only [setWritable] at h
   op_cases h
 
-@[simp] theorem prune_nodes (file : Id) (s : State) : (prune file s).nodes = s.nodes := rfl
-
-@[simp] theorem addVersion_nodes (file vid : Id) (blob : Blob) (mediaType : String)
-    (comment createdBy : Option String) (now : Time) (s : State) :
-    (addVersion file vid blob mediaType comment createdBy now s).nodes =
-      (s.modify file fun n => { n with head := some vid, updatedAt := now }).nodes := rfl
-
 theorem writeAs_checks {sealed file vid content mediaType comment createdBy now s s'}
     (h : writeAs sealed file vid content mediaType comment createdBy now s = .ok s') :
     ∃ n, s.find? file = some n ∧ n.kind = .file ∧

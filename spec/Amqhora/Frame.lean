@@ -65,10 +65,6 @@ structure Frame (ps : List Part) (s s' : State) : Prop where
   chunkSize : s'.chunkSize = s.chunkSize
   containerId : s'.containerId = s.containerId
 
-theorem Frame.refl (ps : List Part) (s : State) : Frame ps s s :=
-  ⟨fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl,
-   fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, rfl, rfl⟩
-
 /-- A frame of no parts is equality. The proof names every field of `State`,
 so a new field breaks the build until it is a `Part` with a field of `Frame`
 (or, like the chunk size, a field that never changes). -/

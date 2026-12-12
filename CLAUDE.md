@@ -20,7 +20,7 @@ implementations that must behave identically:
 | `spec/Vectors.lean`, `spec/Vectors/*.lean` | Generator of the conformance tests: JSON, harness, random steps, one file of scenarios per slice | Yes |
 | `spec/ExchangeVectors.lean` | Generator of `conformance/exchange.json`: archives built byte by byte, imports as model operations | Yes |
 | `conformance/*.json` | Generated tests | **No**: `make conformance` |
-| `SPECIFICATION.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql`, `impl/rust/schema.sql`, `impl/kotlin/src/main/resources/io/github/ulbrich/amqhora/schema.sql` | Copies of the schema | **No**: `make schema-sync` |
+| `SPECIFICATION.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql`, `impl/rust/schema.sql`, `impl/kotlin/src/main/resources/org/amqhora/schema.sql` | Copies of the schema | **No**: `make schema-sync` |
 | `impl/dart/` | Dart package (synchronous API on `package:sqlite3`) | Yes |
 | `impl/dart/example/` | Amqhora Browser: Flutter app, state with Riverpod | Yes |
 | `impl/dart/example/assets/example.amqhora` | The app's bundled container | **No**: `make example-container` |

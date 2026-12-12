@@ -74,8 +74,7 @@ partial def JValue.render : JValue → String
 /-- An ID as a UUID in its usual text form, lowercase:
 `00000000-0000-0000-0000-000000000001`. -/
 def uuidText (n : Id) : String :=
-  let hex := String.ofList (Nat.toDigits 16 n)
-  let h := String.ofList (List.replicate (32 - hex.length) '0') ++ hex
+  let h := idHex n
   let part (a b : Nat) := String.ofList ((h.toList.drop a).take (b - a))
   part 0 8 ++ "-" ++ part 8 12 ++ "-" ++ part 12 16 ++ "-" ++ part 16 20 ++ "-" ++ part 20 32
 

@@ -16,9 +16,9 @@ import (
 // openListedIn opens the file at path, listed as listed in the folder
 // folder, component by component from the root of the import: each folder
 // without following a link and checked to be the folder listed (device and
-// inode), then the file as in openListed. A link or another folder swapped in
-// anywhere on the way since the listing is content that changed:
-// errEntryChanged.
+// inode), then the file in the same way, which must be a regular file. A link
+// or another folder or file swapped in anywhere on the way since the listing
+// is content that changed: errEntryChanged.
 func openListedIn(folder *listedFolder, path string, listed fs.FileInfo) (io.ReadCloser, error) {
 	var chain []*listedFolder
 	for f := folder; f != nil; f = f.parent {

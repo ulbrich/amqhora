@@ -254,12 +254,17 @@ fn writes_onto_sealed_content_stay_sealed() {
         .unwrap();
     c.create_file_with_content(Id::ROOT, "plain", b"open", "text/plain", NodeOptions::new(), VersionOptions::new())
         .unwrap();
+    c.create_file(Id::ROOT, "empty").unwrap();
     drop(c);
     let before = e.json(&["stat", "/secret"]);
     let local = e.local("x", b"new");
     let message = e.fails(&["cp", &host(&local), "/secret"], "LOCKED");
     assert!(message.contains("/secret") && message.contains("sealed"), "{message}");
     e.fails(&["cp", "/plain", "/secret"], "LOCKED");
+    // no content is content too: the empty version would be sealed
+    let message = e.fails(&["cp", "/empty", "/secret"], "LOCKED");
+    assert!(message.contains("/secret") && message.contains("sealed"), "{message}");
+    e.fails(&["cp", &host(e.local("zero", b"")), "/secret"], "LOCKED");
     e.fails(&["cp", "host:-", "/secret"], "LOCKED");
     // into the folder under the local file's name
     e.fails(&["cp", &host(e.local("dir/secret", b"new")), "/"], "LOCKED");
@@ -695,4 +700,106 @@ fn cp_force_keeps_the_mode() {
     e.ok(&["cp", "-f", "/f", &host(&target)]);
     assert_eq!(fs::read(&target).unwrap(), b"new");
     assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o7777, 0o640);
+}
+
+// Files without content and empty local files in every direction: out to a
+// 0-byte local file (with -f over an existing one), in -r folders, and a
+// 0-byte local file in as a new version.
+#[test]
+fn empty_content_in_every_direction() {
+    let e = Env::init();
+    e.ok(&["mkdir", "/D"]);
+    let c = e.container();
+    let d = c.node_at("D").unwrap().id;
+    c.create_file(d, "none").unwrap();
+    c.create_file(Id::ROOT, "none").unwrap();
+    drop(c);
+    e.ok(&["cp", &host(e.local("a.txt", b"a")), "/D/a.txt"]);
+    // out: a 0-byte file, and with -f over an existing one
+    let out = e.path("none");
+    let j = e.json(&["cp", "/none", &host(&out)]);
+    assert_eq!(j["files"][0]["size"], 0);
+    assert_eq!(fs::read(&out).unwrap(), b"");
+    fs::write(&out, b"old").unwrap();
+    e.fails(&["cp", "/none", &host(&out)], "EXISTS");
+    e.ok(&["cp", "-f", "/none", &host(&out)]);
+    assert_eq!(fs::read(&out).unwrap(), b"");
+    // a folder with such a file, out and back in
+    let dir = e.path("out");
+    e.ok(&["cp", "-r", "/D", &host(&dir)]);
+    assert_eq!(fs::read(dir.join("none")).unwrap(), b"");
+    assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"a");
+    e.ok(&["cp", "-r", "/D", "/E"]);
+    assert_eq!(e.json(&["stat", "/E/none"])["head"], serde_json::Value::Null);
+    let j = e.json(&["cp", "-r", &host(&dir), "/D"]);
+    assert_eq!(j["files"].as_array().unwrap().len(), 2);
+    // in: a 0-byte local file onto a file with content, and onto one without
+    let zero = e.local("zero", b"");
+    let text = e.ok(&["cp", &host(&zero), "/D/a.txt"]);
+    assert!(text.starts_with("updated /D/a.txt: version "), "{text}");
+    assert!(text.contains(", 0 bytes"), "{text}");
+    assert_eq!(e.ok(&["cat", "/D/a.txt"]), "");
+    assert_eq!(e.json(&["stat", "/D/a.txt"])["head"]["media_type"], "text/plain");
+    let j = e.json(&["cp", &host(&zero), "/none"]);
+    assert_eq!(j["files"][0]["action"], "updated");
+    assert_eq!(j["files"][0]["size"], 0);
+    assert_eq!(j["files"][0]["same_content"], false);
+    let j = e.json(&["cp", &host(&zero), "/new"]);
+    assert_eq!(j["files"][0]["action"], "created");
+    assert_eq!(j["files"][0]["size"], 0);
+}
+
+// The side-file guard resolves a container reached through a link: the
+// journal, WAL and shared-memory files next to the link and next to the real
+// file are both refused, also when the link has another name.
+#[cfg(unix)]
+#[test]
+fn cp_to_host_refuses_side_files_of_a_linked_container() {
+    let e = Env::init();
+    e.ok(&["cp", &host(e.local("x", b"x")), "/x"]);
+    let links = e.path("links");
+    fs::create_dir(&links).unwrap();
+    let link = links.join("other.amqhora");
+    std::os::unix::fs::symlink(&e.file, &link).unwrap();
+    let real = e.file.file_name().unwrap().to_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        let mut full = vec!["-f", link.to_str().unwrap()];
+        full.extend_from_slice(args);
+        bare(&full).output().unwrap()
+    };
+    for suffix in ["-journal", "-wal", "-shm"] {
+        for side in [e.path(&format!("{real}{suffix}")), links.join(format!("other.amqhora{suffix}"))] {
+            for force in [false, true] {
+                let mut args = vec!["cp"];
+                if force {
+                    args.push("-f");
+                }
+                let target = host(&side);
+                args.extend(["/x", &target]);
+                let out = run(&args);
+                assert_fails(&out, "SAME_FILE", &args);
+                assert!(!side.exists(), "{} written", side.display());
+            }
+        }
+    }
+    // a file of another name next to the real file is fine
+    let fine = e.path(&format!("{real}-other"));
+    let target = host(&fine);
+    assert_ok(&run(&["cp", "/x", &target]), &["cp", "/x", &target]);
+    assert_eq!(fs::read(&fine).unwrap(), b"x");
+}
+
+// On file systems that usually ignore case, a side file's name in other
+// case is the side file.
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn cp_to_host_refuses_side_files_in_other_case() {
+    let e = Env::init();
+    e.ok(&["cp", &host(e.local("x", b"x")), "/x"]);
+    let name = e.file.file_name().unwrap().to_str().unwrap().to_ascii_uppercase();
+    for suffix in ["-JOURNAL", "-Wal", "-shm"] {
+        let side = e.path(&format!("{name}{suffix}"));
+        e.fails(&["cp", "-f", "/x", &host(&side)], "SAME_FILE");
+        e.fails(&["cp", "/x", &host(&side)], "SAME_FILE");
+    }
 }

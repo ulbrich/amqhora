@@ -82,9 +82,10 @@ first to fail in each failing step, and, for each pair of neighbouring
 checks, whether a step failed both. Every check must be the first failing
 check of some step, unless no container fails it (`neverFails`) or it runs
 on a file just created (`writeOnNewFile`). A pair is either covered, has the
-same code twice, is unreachable (`Vectors/Harness.lean`: `neverFails` and
-`unreachable` give the reason; `writeOnNewFile` is only a test, whose reason
-`unreachable` gives), or not covered. A pair of a helper is unreachable by
+same code twice, is unreachable, or not covered. `neverFails` and
+`unreachable` in `Vectors/Harness.lean` give each unreachable pair its reason.
+`writeOnNewFile` only tells which checks run on the file just created; its
+reason is the one `unreachable` gives. A pair of a helper is unreachable by
 its position, not by its names: the generator takes the positions of the
 proven helpers from `Op.pairs`, and computes each helper's checks from its
 tag (`PairKind.checks`). Two exemptions go by name instead, each backed by a

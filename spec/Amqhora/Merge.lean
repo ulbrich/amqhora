@@ -20,7 +20,7 @@ The steps, in order:
    (`WRONG_KEY`); keys but neither copy unlocked (`LOCKED`).
 2. Tombstones: the union; nothing with a tombstone comes back.
 3. Nodes: for a node in both copies, the row with the later `changedAt`
-   wins (`Node.mergeOrder` breaks ties); `changeCount` and `updatedAt` are
+   wins (`nodeOrder` breaks ties); `changeCount` and `updatedAt` are
    the larger of the two.
 4. Fix-ups of the tree, each a change of the node (`changeCount + 1`) and a
    conflict for the app: a node whose folder was hard-deleted goes to the
@@ -125,9 +125,6 @@ def unionBy {α : Type} (key : α → Id) (pick : α → α → α) (xs ys : Lis
     | some x, none => some x
     | none, some y => some y
     | none, none => none
-
-/-- The larger of two by a key, the second on a tie. -/
-def maxBy {α : Type} (lt : α → α → Bool) (x y : α) : α := if lt y x then x else y
 
 /-- Times and IDs as one key: later first, then the larger ID. -/
 def later (x y : Time × Id) : Bool := x.1 > y.1 || (x.1 == y.1 && x.2 > y.2)

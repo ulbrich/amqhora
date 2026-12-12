@@ -286,7 +286,7 @@ func (c *Container) addKey(ctx context.Context, password, raw []byte, label stri
 	if password != nil {
 		// the first pass: the checks, then the draws up to the salt
 		if err := c.transaction(ctx, false, func() error {
-			p, err := c.checkAddKey(ctx, wid, password, raw, label, now)
+			p, err := c.checkAddKey(ctx, wid, password, raw, label)
 			if err == nil && p.newKey {
 				created, err = c.newDataKey()
 			}
@@ -300,7 +300,7 @@ func (c *Container) addKey(ctx context.Context, password, raw []byte, label stri
 	}
 	install := false
 	err = c.transaction(ctx, true, func() error {
-		p, err := c.checkAddKey(ctx, wid, password, raw, label, now)
+		p, err := c.checkAddKey(ctx, wid, password, raw, label)
 		if err != nil {
 			return err
 		}
@@ -326,17 +326,13 @@ func (c *Container) addKey(ctx context.Context, password, raw []byte, label stri
 
 // addKeyPlan is a checked AddPassword or AddKey.
 type addKeyPlan struct {
-	wid           ID
-	password, raw []byte
-	label         string
-	newKey        bool // the first password or key: it creates the data key
-	now           int64
+	newKey bool // the first password or key: it creates the data key
 }
 
 // checkAddKey runs the checks of AddPassword and AddKey with the new
 // wrapping's ID. Order: SPECIFICATION 3.3, add_password and add_key.
-func (c *Container) checkAddKey(ctx context.Context, wid ID, password, raw []byte, label string, now int64) (addKeyPlan, error) {
-	p := addKeyPlan{wid: wid, password: password, raw: raw, label: label, now: now}
+func (c *Container) checkAddKey(ctx context.Context, wid ID, password, raw []byte, label string) (addKeyPlan, error) {
+	var p addKeyPlan
 	if err := c.checkNewID(ctx, wid); err != nil { // ID_TAKEN, HARD_DELETED
 		return p, err
 	}

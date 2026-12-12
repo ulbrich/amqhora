@@ -3,9 +3,15 @@ package amqhora
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
 	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
+
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 // A connection whose data key another connection has rekeyed away forgets
@@ -238,5 +244,134 @@ func TestMissingBlobRowIsCorrupt(t *testing.T) {
 	}
 	if _, err := c.OpenReader(ctx, f); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("open_reader: %v", err)
+	}
+}
+
+// panicSwitch is a random source and an ID source that panics while on is
+// set.
+type panicSwitch struct {
+	on  atomic.Bool
+	ids *UUIDv7Source
+}
+
+func (p *panicSwitch) check() {
+	if p.on.Load() {
+		panic("a source panicked")
+	}
+}
+
+func (p *panicSwitch) Read(b []byte) (int, error) {
+	p.check()
+	return rand.Read(b)
+}
+
+func (p *panicSwitch) NextID() ID {
+	p.check()
+	return p.ids.NextID()
+}
+
+// panicSigner is an Ed25519 key whose Sign panics.
+type panicSigner struct{ ed25519.PrivateKey }
+
+func (panicSigner) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) {
+	panic("a signer panicked")
+}
+
+// sealedNonces gives the nonce of every value sealed with the data key:
+// names, comments, authors, content chunks and previews.
+func sealedNonces(t *testing.T, c *Container) [][]byte {
+	t.Helper()
+	var out [][]byte
+	for _, query := range []string{
+		"SELECT name FROM nodes WHERE typeof(name) = 'blob'",
+		"SELECT comment FROM versions WHERE typeof(comment) = 'blob'",
+		"SELECT created_by FROM versions WHERE typeof(created_by) = 'blob'",
+		"SELECT c.data FROM blob_chunks c JOIN blobs b ON b.hash = c.blob_hash WHERE b.encryption IS NOT NULL",
+		"SELECT data FROM previews WHERE encryption IS NOT NULL",
+	} {
+		rows, err := c.conn.QueryContext(context.Background(), query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var v []byte
+			if err := rows.Scan(&v); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, v[1+keyIDSize:1+keyIDSize+chacha20poly1305.NonceSizeX])
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out
+}
+
+// A panic anywhere, in a source, a reader or a signer the container calls,
+// inside a transaction or outside, leaves no state behind that changes later
+// writes: every value sealed afterwards has a random nonce.
+func TestNoZeroNonceAfterAPanic(t *testing.T) {
+	ctx := context.Background()
+	random := &panicSwitch{ids: NewUUIDv7Source(SystemClock{})}
+	ids := &panicSwitch{ids: NewUUIDv7Source(SystemClock{})}
+	c := get[*Container](t)(Create(ctx, Memory, WithArgon2(8, 1), WithRandom(random), WithIDSource(ids)))
+	defer c.Close()
+	get[ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
+	sealed := []VersionOption{Sealed(), WithComment("c"), WithAuthor("a")}
+	fileOpts := []FileOption{SealedName(), Sealed(), WithComment("c"), WithAuthor("a")}
+	f := get[ID](t)(c.CreateFile(ctx, RootID, "f", SealedName()))
+	get[ID](t)(c.Write(ctx, f, []byte("v1"), "text/plain"))
+	expectPanic := func(what string, f func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatalf("%s did not panic", what)
+			}
+		}()
+		f()
+	}
+	// in the random source, while sealing in a write transaction
+	random.on.Store(true)
+	expectPanic("seal", func() { _, _ = c.Write(ctx, f, []byte("v2"), "text/plain", sealed...) })
+	expectPanic("seal a container", func() { _ = c.Encryption().Seal(ctx, RootID) })
+	random.on.Store(false)
+	// in the ID source, with the lock held
+	ids.on.Store(true)
+	expectPanic("ids", func() { _, _ = c.CreateFolder(ctx, RootID, "d", SealedName()) })
+	ids.on.Store(false)
+	// in a reader while content is staged, after the first checks
+	expectPanic("CreateFileFrom", func() { _, _ = c.CreateFileFrom(ctx, RootID, "g", panicReader{}, "text/plain", fileOpts...) })
+	expectPanic("WriteFrom", func() { _, _ = c.WriteFrom(ctx, f, panicReader{}, "text/plain", sealed...) })
+	// in a signer
+	_, key, _ := ed25519.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{1}, 64)))
+	head := get[Node](t)(c.Node(ctx, f)).Head
+	expectPanic("sign", func() { _, _ = c.Signatures().SignVersion(ctx, f, *head, panicSigner{key}, "") })
+
+	g := get[ID](t)(c.CreateFile(ctx, RootID, "g", SealedName()))
+	get[ID](t)(c.Write(ctx, g, []byte("content"), "text/plain", sealed...))
+	get[ID](t)(c.WriteFrom(ctx, f, bytes.NewReader([]byte("streamed")), "text/plain", sealed...))
+	get[ID](t)(c.CreateFileFrom(ctx, RootID, "h", bytes.NewReader([]byte("streamed")), "text/plain", fileOpts...))
+	if err := c.Previews().Set(ctx, g, []byte("\x89PNG\r\n\x1a\nimage"), 64); err != nil {
+		t.Fatal(err)
+	}
+	get[ID](t)(c.CopyAs(ctx, g, RootID, "g2"))
+	if err := c.Encryption().Seal(ctx, RootID); err != nil {
+		t.Fatal(err)
+	}
+	zero := make([]byte, chacha20poly1305.NonceSizeX)
+	nonces := sealedNonces(t, c)
+	if len(nonces) < 12 {
+		t.Fatalf("only %d sealed values", len(nonces))
+	}
+	for _, n := range nonces {
+		if bytes.Equal(n, zero) {
+			t.Fatal("a value was sealed with a zero nonce")
+		}
+	}
+	get[ID](t)(c.Encryption().RekeyWithPassword(ctx, "new", ""))
+	for _, n := range sealedNonces(t, c) {
+		if bytes.Equal(n, zero) {
+			t.Fatal("a value was sealed again with a zero nonce")
+		}
 	}
 }

@@ -152,7 +152,7 @@ breaking change. The `testing` feature adds `maintenance().dump()` and
   most twice without the lock, re-checking the wrapping that matched; if
   it changed both times, the third derivation runs inside the transaction,
   so `unlock` can hold the lock for one derivation when keys change
-  concurrently, and never fails as "busy".
+  concurrently.
 - `merge` reads the other copy in one read transaction, held from its
   first check to the last chunk it copies: a change to the other file
   through another connection meanwhile is not seen at all. Its checks

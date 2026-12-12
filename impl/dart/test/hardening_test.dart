@@ -466,6 +466,66 @@ void main() {
       c.encryption.unlock('pw');
       expect(c.encryption.keys, hasLength(1));
     });
+
+    test('no value is sealed with a zero nonce after a source or a stream fails midway', () async {
+      final random = _FailingRandom(), ids = _FailingIds();
+      final c = create('z.amqhora', random: random, ids: ids)..encryption.addPassword('pw');
+      addTearDown(c.close);
+      final f = c.createFile('f', sealedName: true);
+      c.write(f, bytes('v1'), mediaType: 'text/plain');
+      Stream<List<int>> failing() async* {
+        yield bytes('part');
+        throw StateError('the stream failed');
+      }
+
+      // in the random source, while sealing in a write transaction
+      random.fail = true;
+      expect(() => c.write(f, bytes('v2'), mediaType: 'text/plain', sealed: true, comment: 'c'), throwsStateError);
+      expect(() => c.encryption.seal(NodeId.root), throwsStateError);
+      random.fail = false;
+      // in the ID source
+      ids.fail = true;
+      expect(() => c.createFolder('d', sealedName: true), throwsStateError);
+      ids.fail = false;
+      // in a stream, after the first checks
+      await expectLater(
+        c.createFileFrom('g', failing(), sealedName: true, mediaType: 'text/plain', sealed: true),
+        throwsStateError,
+      );
+      await expectLater(c.writeStream(f, failing(), mediaType: 'text/plain', sealed: true), throwsStateError);
+
+      final g = c.createFile('g', sealedName: true);
+      c.write(g, bytes('content'), mediaType: 'text/plain', sealed: true, comment: 'c', createdBy: 'a');
+      await c.writeStream(f, Stream.value(bytes('streamed')), mediaType: 'text/plain', sealed: true);
+      await c.createFileFrom('h', Stream.value(bytes('streamed')), sealedName: true, mediaType: 'text/plain');
+      c.previews.set(g, Uint8List.fromList([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]), maxPx: 64);
+      c.copy(g, into: NodeId.root, newName: 'g2');
+      c.encryption.seal(NodeId.root);
+
+      List<Uint8List> nonces() {
+        final db = sqlite3.open(at('z.amqhora'));
+        try {
+          return [
+            for (final sql in [
+              "SELECT name FROM nodes WHERE typeof(name) = 'blob'",
+              "SELECT comment FROM versions WHERE typeof(comment) = 'blob'",
+              "SELECT created_by FROM versions WHERE typeof(created_by) = 'blob'",
+              'SELECT c.data FROM blob_chunks c JOIN blobs b ON b.hash = c.blob_hash WHERE b.encryption IS NOT NULL',
+              'SELECT data FROM previews WHERE encryption IS NOT NULL',
+            ])
+              for (final row in db.select(sql)) Uint8List.sublistView(row.values.first as Uint8List, 17, 41),
+          ];
+        } finally {
+          db.close();
+        }
+      }
+
+      final zero = Uint8List(24);
+      expect(nonces().length, greaterThanOrEqualTo(12));
+      expect(nonces(), everyElement(isNot(zero)), reason: 'a value was sealed with a zero nonce');
+      c.encryption.rekeyWithPassword('new');
+      expect(nonces(), everyElement(isNot(zero)), reason: 'a value was sealed again with a zero nonce');
+    });
   });
 
   group('version strings with many tombstones', () {
@@ -2050,6 +2110,24 @@ String _writeFolder(String root, Map<String, String> files) {
       ..writeAsStringSync(value);
   }
   return root;
+}
+
+/// Random bytes that throw while [fail] is set.
+final class _FailingRandom implements RandomSource {
+  var fail = false;
+  final _random = SecureRandomSource();
+
+  @override
+  Uint8List bytes(int length) => fail ? throw StateError('the random source failed') : _random.bytes(length);
+}
+
+/// IDs that throw while [fail] is set.
+final class _FailingIds implements IdSource {
+  var fail = false;
+  final _ids = UuidV7Source();
+
+  @override
+  NodeId next() => fail ? throw StateError('the ID source failed') : _ids.next();
 }
 
 /// Random bytes that note each draw's length and whether the write lock of

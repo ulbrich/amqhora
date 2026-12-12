@@ -303,9 +303,6 @@ def readRange (file : Id) (version : Option Id) (start : Int) (stop : Option Int
     Except Error (Option (List UInt8)) :=
   (readContent file version s).map (byteRange · start stop)
 
-theorem byteRange_whole (bytes : List UInt8) : byteRange bytes 0 none = some bytes := by
-  simp [byteRange]
-
 /-! ### App properties
 
 `container_properties` holds the app's own metadata. Setting a key replaces its

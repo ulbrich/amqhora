@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "dev.amqhora" "\0"
-            VALUE "FileDescription", "amqhora_example" "\0"
+            VALUE "CompanyName", "Jan Ulbrich" "\0"
+            VALUE "FileDescription", "Amqhora Browser" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
             VALUE "InternalName", "amqhora_example" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 dev.amqhora. All rights reserved." "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Jan Ulbrich" "\0"
             VALUE "OriginalFilename", "amqhora_example.exe" "\0"
-            VALUE "ProductName", "amqhora_example" "\0"
+            VALUE "ProductName", "Amqhora Browser" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

@@ -612,8 +612,8 @@ func (c *Container) acquire(ctx context.Context) (unlock func(), err error) {
 
 // firstPassHook, if set, runs inside the first pass of a two-pass operation
 // (the checks before the long work), with the lock held; for tests. The test
-// hooks (this, beforeDerive, mergeHook, beforeImportRead) are package
-// variables: a test that sets one must not call t.Parallel, nor may any
+// hooks (this, afterStaleCheckHook, beforeDerive, beforeImportRead,
+// mergeHook, newKeyHook) are package variables: a test that sets one must not call t.Parallel, nor may any
 // test that could run while it is set.
 var firstPassHook func()
 

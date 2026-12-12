@@ -34,7 +34,7 @@ cp "$schema" "$tmp/schema.sql"
 
 status=0
 for pair in "SPECIFICATION.md:SPECIFICATION.md" "schema.dart:impl/dart/lib/src/schema.dart" "schema.sql:impl/go/schema.sql" "schema.sql:impl/rust/schema.sql" \
-  "schema.sql:impl/kotlin/src/main/resources/io/github/ulbrich/amqhora/schema.sql"; do
+  "schema.sql:impl/kotlin/src/main/resources/org/amqhora/schema.sql"; do
   generated="$tmp/${pair%%:*}"
   target="${pair#*:}"
   if [ "${1:-}" = "--check" ]; then

@@ -8,7 +8,7 @@ builds with JDK 21 and runs on Java 17 or later, so Android can use it too.
 ## Install
 
 The library is not published to a public repository yet. Its coordinates are
-`io.github.ulbrich:amqhora`. `./gradlew publishToMavenLocal` in this folder
+`org.amqhora:amqhora`. `./gradlew publishToMavenLocal` in this folder
 puts the jar, a sources jar, a javadoc jar (made by Dokka from the KDoc
 comments) and the POM into `~/.m2`. Or use it from another Gradle build as an
 included build:
@@ -18,7 +18,7 @@ included build:
 includeBuild("path/to/amqhora/impl/kotlin")
 
 // build.gradle.kts
-dependencies { implementation("io.github.ulbrich:amqhora") }
+dependencies { implementation("org.amqhora:amqhora") }
 ```
 
 The version is set once, in `build.gradle.kts`; the build generates
@@ -27,12 +27,12 @@ the Gradle properties `signingKey` (ASCII-armoured) and `signingPassword`, for
 example as `ORG_GRADLE_PROJECT_signingKey` and
 `ORG_GRADLE_PROJECT_signingPassword`. The POM's list of developers is a
 placeholder until the first release. The jar's manifest names the module
-`io.github.ulbrich.amqhora` (`Automatic-Module-Name`) for the module path.
+`org.amqhora` (`Automatic-Module-Name`) for the module path.
 
 ## Quick start
 
 ```kotlin
-import io.github.ulbrich.amqhora.*
+import org.amqhora.*
 import java.nio.file.Path
 
 Container.create(Path.of("notes.amqhora")).use { c -> // Container.open for an existing file

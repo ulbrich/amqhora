@@ -87,9 +87,9 @@ fails if a step does. Each claim is proven in `Amqhora/ProofsChecks.lean`
 * `id.not_root`, then `id.not_soft_deleted` of `soft_delete`: the root is
   never soft-deleted (`softDelete_root_passes`).
 
-The first and the last are exempted by name, each backed by its theorem.
-`writeOnNewFile` is only a test and carries no reason of its own; the reason
-is the one given here. -/
+The first and the last go by name, each backed by its theorem; the helper
+pairs go by position. `writeOnNewFile` only tells which checks run on the file
+just created; their reason is the one given here. -/
 def unreachable (keyOnly : List String) (proven : List (String × Nat × String)) (op : String) (i : Nat)
     (a b : String) : Option String :=
   match neverFails keyOnly op a, neverFails keyOnly op b with

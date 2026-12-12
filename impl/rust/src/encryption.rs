@@ -229,7 +229,7 @@ pub(crate) fn open_with(key: &[u8; 32], key_id: &[u8; KEY_ID_SIZE], context: &[u
 }
 
 /// A row of `encryption_keys` without its label and time, from
-/// [`Inner::wrap_key`].
+/// [`Inner::wrap_with`].
 pub(crate) struct WrappedKey {
     wid: Id,
     key_id: [u8; KEY_ID_SIZE],
@@ -674,7 +674,7 @@ impl Inner {
         Ok(())
     }
 
-    /// Stores a key wrapping made by [`Wrapper::wrap_key`].
+    /// Stores a key wrapping made by [`Inner::wrap_with`].
     pub(crate) fn insert_wrapping(&self, w: &WrappedKey, label: &str, now: i64) -> Result<()> {
         let label = (!label.is_empty()).then_some(label);
         self.conn
@@ -883,6 +883,8 @@ impl Container {
         for _ in 0..LOCK_FREE_DERIVATIONS {
             let all = self.view(Inner::wrappings)?;
             let (found, matched) = find_key(&all, secret)?;
+            #[cfg(test)]
+            AFTER_DERIVE.with(|h| h.borrow().as_ref().map(|h| h()));
             let mut inner = self.guard();
             let now = inner.transaction(false, |i| i.wrapping(matched.id))?;
             if now.is_some_and(|w| w.key_id == matched.key_id && w.wrapped == matched.wrapped) {
@@ -900,8 +902,15 @@ impl Container {
 /// How often unlocking derives (Argon2id) without the container's lock when
 /// the wrapping it opened changes meanwhile; the next time derives inside
 /// the transaction, so that the call ends with its result or a format error
-/// code, never with "busy".
+/// code.
 const LOCK_FREE_DERIVATIONS: usize = 2;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in an unlock after each derivation without the lock, before the
+    /// wrapping is read again: a test replaces the wrapping there.
+    pub(crate) static AFTER_DERIVE: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
 
 impl Encryption<'_> {
     /// Adds a password that unlocks the container and returns the ID of its

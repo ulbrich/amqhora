@@ -9,9 +9,7 @@ open Lean (Json ToJson toJson)
 open Amqhora
 
 /-- ID `n` as the UUID whose last bytes hold `n` (32 lowercase hex digits). -/
-def uuid (n : Id) : String :=
-  let hex := String.ofList (Nat.toDigits 16 n)
-  String.ofList (List.replicate (32 - hex.length) '0') ++ hex
+def uuid (n : Id) : String := idHex n
 
 def jsonTime (t : Option Time) : Json :=
   match t with
@@ -65,10 +63,7 @@ def versionJson (s : State) (v : Version) : Json :=
     ("sealed", toJson v.sealed)]
 
 /-- Bytes as lowercase hex digits. -/
-def hexBytes (bytes : List UInt8) : String :=
-  String.join (bytes.map fun b =>
-    let h := String.ofList (Nat.toDigits 16 b.toNat)
-    if h.length == 1 then "0" ++ h else h)
+def hexBytes (bytes : List UInt8) : String := hexOf ⟨bytes.toArray⟩
 
 def previewJson (s : State) (p : Preview) : Json :=
   Json.mkObj [

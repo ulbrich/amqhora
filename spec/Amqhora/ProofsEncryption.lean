@@ -88,8 +88,6 @@ theorem EncInv.frame {s s' : State} (ei : EncInv s) (hk : s'.keys = s.keys) (hu 
     obtain ⟨v, hv, -, evn, evs⟩ := hv v' hv'
     rw [← evs]; exact ei.previews p hp (eps.trans hps) v hv (by rw [evn, hvn, epn])
 
-theorem refl_mem {α} {l : List α} : ∀ a ∈ l, ∃ b ∈ l, b = a := fun a ha => ⟨a, ha, rfl⟩
-
 /-- Nothing but nodes changes, each keeping its ID, kind and sealed name. -/
 theorem EncInv.nodes {s s' : State} (ei : EncInv s)
     (hrest : s'.keys = s.keys ∧ s'.unlocked = s.unlocked ∧ s'.signatures = s.signatures ∧

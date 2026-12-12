@@ -3,6 +3,14 @@ description: >-
   Read and write Amqhora containers: an open file format that stores a tree of
   versioned files in a single SQLite database.
 version: 0.1.0-dev.1
+homepage: https://amqhora.org
+repository: https://github.com/ulbrich/amqhora/tree/main/impl/dart
+issue_tracker: https://github.com/ulbrich/amqhora/issues
+topics:
+  - sqlite
+  - file-format
+  - versioning
+  - encryption
 publish_to: none
 
 environment:

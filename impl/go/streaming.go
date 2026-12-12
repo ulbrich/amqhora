@@ -87,8 +87,10 @@ func (c *Container) OpenReader(ctx context.Context, file ID, opts ...ReadOption)
 			return err
 		}
 		r = &contentReader{c: c, ctx: ctx, hash: hash, size: v.Size, sealed: sealed}
-		// only a whole read checks the hash; hmac.New keeps no reference
-		// to the key, so the reader holds no copy of it
+		// only a whole read checks the hash. hmac.New keeps no reference
+		// to the key but pads derived from it, which Lock cannot wipe: the
+		// reader drops them at EOF and on Close, and they stay in memory
+		// until the garbage collector reclaims them
 		if o.start == 0 && (!o.hasEnd || o.end == v.Size) {
 			if sealed {
 				r.hashing = hmac.New(sha256.New, c.key.content)

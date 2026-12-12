@@ -109,7 +109,7 @@ usage error. `mv` between `host:` and the container is 📐.
 
 | Direction | What it does |
 |---|---|
-| Container to container | The library's copy (new IDs, one version, no history). Into DEST if it is an existing folder, else to DEST's parent under DEST's name. If a file of that name is there already, the source's current content becomes a new version of it, with the source's media type (`-m`, `--author`), as `cp host:` does |
+| Container to container | The library's copy (new IDs, one version, no history). Into DEST if it is an existing folder, else to DEST's parent under DEST's name. If a file of that name is there already, the source's current content becomes a new version of it, with the source's media type (`-m`, `--author`), as `cp host:` does. A source without content gives it an empty version with its own media type; if it has no content either, nothing changes (`unchanged`) |
 | `cp host:SRC... DEST` | An existing file DEST gets a new version; into an existing folder DEST (or one written with a trailing `/`) files are created or updated by name; otherwise a new file is made at DEST. `host:-` reads stdin. `-m` comment, `--author`, `--type`, `-p` creates missing folders, `-r` copies directories |
 | `cp SRC... host:DEST` | Copies files out; `host:-` is stdout. `-r` copies folders to local directories. Existing local files are never overwritten without `-f/--force` |
 | `cp host:A host:B` | A usage error: use your shell |
@@ -133,6 +133,11 @@ Details:
   file's media type and a new file gets one guessed from its extension, or
   `application/octet-stream`. Old versions are kept as the file's
   `keep_copies` says (by default only the newest of each branch).
+- **Files without content.** A file without content reads as empty: `cat`
+  prints nothing, `cp … host:` writes a 0-byte local file (also inside a
+  folder copied with `-r`), and `cp` onto a file within the container
+  writes an empty version (above). A 0-byte local file copied in is an
+  empty version like any other.
 - **Streaming.** `cat` and `cp` to and from `host:` never hold a whole file
   in memory: into the container through the library's `create_file_from` and
   `write_from`, out through its `open_reader`. A new file and its first
@@ -160,7 +165,9 @@ Details:
   `INVALID_ARGUMENT`), and without `-f/--force` no file that exists
   (`EXISTS`), and no file that is the container itself (`SAME_FILE`, also
   through a link) or its `-journal`, `-wal` or `-shm` file (`SAME_FILE`,
-  also with `-f/--force`). `cp host:… DEST` never reads the container
+  also with `-f/--force`). These are the side files next to the container
+  path as given and, if that is a link, next to the file it leads to. On
+  macOS and Windows their names match without regard to ASCII case. `cp host:… DEST` never reads the container
   itself, also not inside a directory copied with `-r` (`SAME_FILE`).
   It reads every local directory and checks
   every name in it (`INVALID_NAME`) before it writes, and also that no
@@ -184,7 +191,8 @@ Details:
 ## Output and `--json`
 
 Commands that change the container print nothing (`cp` from `host:` prints
-one line per file it wrote). With `--json`, which may stand anywhere on the line, every
+one line per file it wrote, `cp` within the container one per file it
+updated or left unchanged). With `--json`, which may stand anywhere on the line, every
 command prints one JSON document on stdout; `cat`, and `cp` to `host:-`, write
 the content itself and use `--json` for errors only. Times are UTC in ISO
 8601 with milliseconds (`2026-12-11T09:30:00.000Z`), IDs UUIDs, sizes bytes.
@@ -196,7 +204,7 @@ A value that is not set is `null`. These field names are stable:
 | `ls` | `path`, `entries`: `name`, `path`, `id`, `type` (`root`, `folder`, `file`), `size`, `version`, `media_type`, `modified`, `read_only`, `protected`, `sealed`, `in_trash` |
 | `tree` | The node: `name`, `type`, `id`, and for folders `children`, each the same; the top one adds `path` |
 | `stat` | `id`, `type`, `name`, `path`, `role`, `read_only`, `protected`, `sealed_name`, `in_trash`, `keep_copies`, `change_count`, `created_at`, `updated_at`, `changed_at`, `versions` (a count), `head` (`id`, `label`, `size`, `media_type`, `author`, `comment`, `created_at`, `sealed`, `hash`), `properties` |
-| `cp` within the container | `files`: `source`, `path`, `id`, `action` (`copied`, or `updated` with `version`, `size`, `media_type`, `same_content` as for `cp host:`) |
+| `cp` within the container | `files`: `source`, `path`, `id`, `action` (`copied`; `updated` with `version`, `size`, `media_type`, `same_content` as for `cp host:`; or `unchanged`, a file without content onto another) |
 | `cp` from `host:` | `files`: `local` (`-` for stdin), `path`, `id`, `action` (`created`, `updated`), `version`, `size`, `media_type`, `same_content` |
 | `cp` to `host:` | `files`: `path`, `local`, `size` |
 | `mv` | `source`, `path`, `id` |
@@ -233,7 +241,6 @@ command line adds its own for what the format does not cover:
 | `IS_A_FOLDER` | A folder or local directory without `-r`, or a folder copied to `host:-` |
 | `NOT_EMPTY` | `rmdir` of a folder with something in it that is not in the trash |
 | `SAME_FILE` | `cp` within the container to the place the source already is (`cp /a /a`, or `cp /a /` for a file in the root), `cp … host:` onto the container's own file or its `-journal`, `-wal` or `-shm` file, or `cp host:…` of the container's own file (also inside a directory); nothing is copied |
-| `NO_CONTENT` | `cp` within the container of a file without content onto a file; nothing is copied |
 | `IO` | A local file or the container file cannot be read or written |
 | `INVALID_ARGUMENT` | An option the library refuses, such as a chunk size of 0 |
 | `DAMAGED_ARCHIVE` 📐 | An archive to import is damaged or not supported |

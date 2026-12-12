@@ -506,22 +506,27 @@ struct Copied {
     action: CopyAction,
 }
 
-/// A copy, or a new version of the file that was there.
+/// A copy, a new version of the file that was there, or nothing: a file
+/// without content onto a file without content.
 #[derive(Serialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 enum CopyAction {
     Copied,
     Updated { version: String, size: u64, media_type: String, same_content: bool },
+    Unchanged,
 }
 
 impl Copied {
-    /// The line text mode prints: only an update says something.
+    /// The line text mode prints: a plain copy says nothing.
     fn text(&self) -> Option<String> {
-        let CopyAction::Updated { version, size, same_content, .. } = &self.action else {
-            return None;
-        };
-        let same = if *same_content { " (same content as before)" } else { "" };
-        Some(format!("updated {}: version {version}, {size} bytes{same}\n", self.path))
+        match &self.action {
+            CopyAction::Copied => None,
+            CopyAction::Updated { version, size, same_content, .. } => {
+                let same = if *same_content { " (same content as before)" } else { "" };
+                Some(format!("updated {}: version {version}, {size} bytes{same}\n", self.path))
+            }
+            CopyAction::Unchanged => Some(format!("unchanged {}: neither file has content\n", self.path)),
+        }
     }
 }
 
@@ -572,29 +577,34 @@ fn copy(c: &Container, a: &CpArgs, sources: &[&str], dest: &str) -> Result<Repor
 
 /// `cp` of a file onto an existing file: the source's current content,
 /// streamed, becomes a new version of the target, with the source's media
-/// type. The target keeps its ID and history.
+/// type. The target keeps its ID and history. A source without content
+/// gives the target an empty version with the target's media type; if the
+/// target has no content either, nothing changes.
 fn replace(c: &Container, a: &CpArgs, src: &Node, source: &str, target: &Node, path: &str) -> Result<Copied, Failure> {
-    let Some(head) = src.head else {
-        return Err(Failure::new(ErrorCode::NoContent, format!("{source} has no content; nothing copied")));
+    let from = match src.head {
+        Some(h) => Some(c.version(h).map_err(|e| Failure::from(e).at(source))?),
+        None => None,
     };
-    let from = c.version(head).map_err(|e| Failure::from(e).at(source))?;
     let previous = match target.head {
         Some(h) => Some(c.version(h).map_err(|e| Failure::from(e).at(path))?),
         None => None,
     };
+    let copied =
+        |action| Copied { source: source.to_string(), path: path.to_string(), id: target.id.to_string(), action };
+    let media_type = match (&from, &previous) {
+        (Some(f), _) => f.media_type.clone(),
+        (None, Some(p)) => p.media_type.clone(),
+        (None, None) => return Ok(copied(CopyAction::Unchanged)),
+    };
     let options = version_options(a, previous.as_ref());
+    // without a head the reader is empty
     let reader = c.open_reader(src.id, amqhora::ReadOptions::new()).map_err(|e| Failure::from(e).at(source))?;
     let version = c
-        .write_from(target.id, reader, &from.media_type, options)
+        .write_from(target.id, reader, &media_type, options)
         .map_err(|e| sealed_failure(Failure::from(e), previous.as_ref()).at(path))?;
     let v = c.version(version)?;
     let same_content = previous.as_ref().is_some_and(|p| p.hash == v.hash);
-    Ok(Copied {
-        source: source.to_string(),
-        path: path.to_string(),
-        id: target.id.to_string(),
-        action: CopyAction::Updated { version: v.label, size: v.size, media_type: v.media_type, same_content },
-    })
+    Ok(copied(CopyAction::Updated { version: v.label, size: v.size, media_type: v.media_type, same_content }))
 }
 
 /// A failed write onto a file whose head is sealed: `LOCKED` says why.

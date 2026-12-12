@@ -463,7 +463,12 @@ make help     # all commands
 | `impl/` | The implementations |
 | [`cli/`](cli/README.md) | The `amqhora` command line, on the Rust library |
 | [`TODO.md`](TODO.md) | Agreed work that is not done |
+| [`SECURITY.md`](SECURITY.md) | How to report a vulnerability, and what counts as one |
 | [`CLAUDE.md`](CLAUDE.md) | How to change this repository (Lean model first, then tests, then every implementation), for people and coding agents |
+
+The project's home is [amqhora.org](https://amqhora.org); the code lives at
+[github.com/ulbrich/amqhora](https://github.com/ulbrich/amqhora). The
+maintainer is Jan Ulbrich (<jan@ulbrich.net>).
 
 ## Licences
 

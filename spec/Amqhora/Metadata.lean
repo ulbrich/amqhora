@@ -135,12 +135,6 @@ def indexedMediaType (m : String) : Bool :=
      "application/toml"].contains t ||
     t.endsWith "+json" || t.endsWith "+xml"
 
-/-- An ID as 32 lowercase hex digits, as the view `live_nodes` writes a sealed
-name in a path. -/
-def idHex (n : Id) : String :=
-  let hex := String.ofList (Nat.toDigits 16 n)
-  String.ofList (List.replicate (32 - hex.length) '0') ++ hex
-
 namespace State
 
 /-- The content search indexes for a node: its head version's, if plain,

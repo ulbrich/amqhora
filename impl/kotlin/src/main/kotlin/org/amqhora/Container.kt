@@ -1,0 +1,501 @@
+package org.amqhora
+
+import java.io.Closeable
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
+import java.sql.SQLException
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/**
+ * An open Amqhora container. Its operations run one at a time on one SQLite connection, each in its own transaction:
+ * one either succeeds completely or changes nothing. An operation that would change nothing, such as renaming a node
+ * to its own name, succeeds without counting a change. A container can be shared between threads.
+ *
+ * A broken rule of the format is a [FormatException] whose [AmqhoraException.code] is one of the codes of SPECIFICATION 3.2;
+ * the checks, and their order, follow the specification (the Lean model in `spec/Amqhora`), so the codes are the same in every
+ * implementation. Every other failure is another [AmqhoraException].
+ */
+public class Container internal constructor(
+    private val session: Session,
+    /** What the format records about this container. */
+    public val info: Info,
+) : Closeable {
+    private val mutex = ReentrantLock()
+    private var closed = false
+
+    /** Runs before an import reads entry k, without the lock; for tests. */
+    @Volatile
+    @JvmSynthetic
+    internal var beforeImportRead: ((Int) -> Unit)? = null
+
+    /** Runs in a merge after the other copy is read and before anything is written; for tests. */
+    @Volatile
+    @JvmSynthetic
+    internal var beforeMergeApply: (() -> Unit)? = null
+
+    /** The order in which an operation on two containers locks them. */
+    internal val serial: Long = CONTAINERS.incrementAndGet()
+
+    public companion object {
+        /** Counts the containers this process opened. */
+        private val CONTAINERS = AtomicLong()
+
+        /**
+         * Makes a new container at [path], which must not exist ([StorageException] with a
+         * [java.nio.file.FileAlreadyExistsException]); if creating fails, nothing is left behind. An invalid option is
+         * an [InvalidArgumentException].
+         */
+        @JvmStatic
+        @JvmOverloads
+        public fun create(path: Path, options: CreateOptions = CreateOptions()): Container = createAt(path, options)
+
+        /** Makes a new container that lives in memory only. */
+        @JvmStatic
+        @JvmOverloads
+        public fun createInMemory(options: CreateOptions = CreateOptions()): Container = createAt(null, options)
+
+        /**
+         * Opens an existing container at [path]. It fails with `NOT_A_CONTAINER` if the file is not one (also a
+         * directory, or if its schema has unknown triggers or views or lacks a part), `CORRUPT` if it is damaged, and
+         * `UNSUPPORTED_VERSION` if it needs a newer version of this library; a missing file is a [StorageException].
+         */
+        @JvmStatic
+        @JvmOverloads
+        public fun open(path: Path, options: OpenOptions = OpenOptions()): Container {
+            val sources = options.resolve()
+            translate {
+                if (Files.readAttributes(path, BasicFileAttributes::class.java).isDirectory) {
+                    // SQLite cannot open it; like any other file that is not a container
+                    throw fail(Code.NOT_A_CONTAINER, "$path is a directory")
+                }
+                val session = connect(path, sources)
+                return cleanUpOnFailure({ session.close() }) { Container(session, session.verifyOnOpen()) }
+            }
+        }
+
+        private fun createAt(path: Path?, o: CreateOptions): Container {
+            val sources = o.open.resolve()
+            if (o.chunkSize !in 1..MAX_CHUNK_SIZE) {
+                throw InvalidArgumentException("chunk size ${o.chunkSize} is not between 1 and $MAX_CHUNK_SIZE")
+            }
+            val createdBy = utf8OrNull(o.createdBy)
+            if (createdBy == null || createdBy.size > MAX_CREATED_BY_BYTES) {
+                throw InvalidArgumentException("created-by is longer than $MAX_CREATED_BY_BYTES bytes or not Unicode")
+            }
+            if (o.documentType != null && !isValidMediaType(o.documentType)) {
+                throw InvalidArgumentException("document type ${quote(o.documentType)} is not a media type")
+            }
+            return translate {
+                // fails if the file exists, also when another process creates it now
+                if (path != null) Files.createFile(path)
+                cleanUpOnFailure({ if (path != null) removeDatabaseFiles(path) }) {
+                    val session = connect(path, sources)
+                    cleanUpOnFailure({ session.close() }) { Container(session, session.initialize(o)) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Closes the container. Closing twice does nothing; any other operation on a closed container throws
+     * [ContainerClosedException], also one that was running and needs the lock again: a streamed write or an unlock
+     * between its passes, or a [ContentReader] between its reads.
+     */
+    override fun close() {
+        mutex.withLock {
+            if (closed) return
+            closed = true
+            translate { session.close() }
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------------------------
+    // The groups of operations beyond the tree, content and versions
+
+    /** The trash: soft-deleting, restoring and purging nodes and versions. */
+    public val trash: Trash = Trash(this)
+
+    /** The app's own container metadata. */
+    public val properties: Properties = Properties(this)
+
+    /** Free metadata of single folders and files. */
+    public val nodeProperties: NodeProperties = NodeProperties(this)
+
+    /** The register of the tables apps add to the container. */
+    public val extensions: Extensions = Extensions(this)
+
+    /** Full-text search over names, some node properties and the content of text files. */
+    public val search: Search = Search(this)
+
+    /** The previews of nodes and of the container. */
+    public val previews: Previews = Previews(this)
+
+    /** Field encryption: passwords and keys, locking, sealing and rekeying. */
+    public val encryption: Encryption = Encryption(this)
+
+    /** Signing versions and the container, and checking signatures. */
+    public val signatures: Signatures = Signatures(this)
+
+    /** Checking, repairing and compacting the file, clean copies, unused content and the canonical dump. */
+    public val maintenance: Maintenance = Maintenance(this)
+
+    // -------------------------------------------------------------------------------------------------------------
+    // The lock and transactions
+
+    /**
+     * Runs [body] with the container's lock, turning SQLite and I/O errors into [AmqhoraException]s;
+     * [ContainerClosedException] once closed.
+     */
+    internal fun <T> locked(body: (Session) -> T): T = mutex.withLock {
+        if (closed) throw ContainerClosedException()
+        translate { body(session) }
+    }
+
+    /** Runs [body] in a write transaction with the time of the call. */
+    internal fun <T> change(body: (Session, Long) -> T): T = locked { s ->
+        val now = s.now()
+        s.write { body(it, now) }
+    }
+
+    /** Runs [body] in a read transaction, so that it sees one state of the container. */
+    internal fun <T> view(body: (Session) -> T): T = locked { s -> s.read(body) }
+
+    /** Runs [body] in a write transaction with a new ID, after checking that the ID is unused; returns the ID. */
+    internal fun insertNew(body: (Session, Id, Long) -> Unit): Id = locked { it.writeWithNewId(body) }
+
+    // -------------------------------------------------------------------------------------------------------------
+    // Reading the tree
+
+    /** The root folder. */
+    public fun root(): Node = node(Id.ROOT)
+
+    /** The node with this ID, also if it is in the trash; `NOT_FOUND` for an unknown ID. */
+    public fun node(id: Id): Node = view { it.existing(id) }
+
+    /**
+     * The nodes directly inside [parent] that are not soft-deleted, sorted by name (byte order; sealed names read as
+     * empty while locked), then ID. `NOT_FOUND` for an unknown parent.
+     */
+    public fun children(parent: Id): List<Node> = view { it.sortedChildren(parent, " AND deleted_at IS NULL") }
+
+    /** [children] including soft-deleted nodes. */
+    public fun allChildren(parent: Id): List<Node> = view { it.sortedChildren(parent, "") }
+
+    /**
+     * The node at a `/`-separated path from the root, e.g. `Docs/readme.md`. Only nodes outside the trash are found;
+     * the empty path is the root, and empty parts are skipped (`/Docs//readme.md` is `Docs/readme.md`). `NOT_FOUND`
+     * if there is no such node, `LOCKED` if it could be one with a sealed name.
+     */
+    public fun nodeAt(path: String): Node = view { it.nodeAt(path) }
+
+    /**
+     * The `/`-separated path of a node from the root, e.g. `Docs/readme.md`; empty for the root. `NOT_FOUND` for an
+     * unknown ID, `LOCKED` for a path with a sealed name while locked, `CORRUPT` when the chain of parents does not
+     * reach the root within 255 names (a loop or a too-deep chain).
+     */
+    public fun pathOf(id: Id): String = view { it.pathOf(id) }
+
+    // -------------------------------------------------------------------------------------------------------------
+    // Changing the tree
+
+    /** Creates a folder in [parent] and returns its ID. */
+    @JvmOverloads
+    public fun createFolder(parent: Id, name: String, options: NodeOptions = NodeOptions()): Id =
+        insertNew { s, id, now -> s.createBody(Kind.FOLDER, parent, name, options.sealedName, id, now) }
+
+    /** Creates a file without content in [parent] and returns its ID; [write] adds content. */
+    @JvmOverloads
+    public fun createFile(parent: Id, name: String, options: NodeOptions = NodeOptions()): Id =
+        insertNew { s, id, now -> s.createBody(Kind.FILE, parent, name, options.sealedName, id, now) }
+
+    /** Renames a node. A soft-deleted node may take a name that is in use. */
+    public fun rename(id: Id, name: String): Unit =
+        change { s, now -> s.checkRename(id, name)?.let { s.applyMove(it, now) } }
+
+    /**
+     * Moves a node into the folder [into], which must not be in the trash, under its own name or [name], in one
+     * change. With a name it checks what a move checks, with the name checks of [rename] after the target's lookup;
+     * `NAME_TAKEN` is about the new name in [into]. Staying in the same folder is then a [rename], which a folder in
+     * the trash allows; a sealed name needs the container unlocked even if it stays (a new one is sealed again).
+     * Moving to the same folder under the same name changes nothing.
+     */
+    @JvmOverloads
+    public fun move(id: Id, into: Id, name: String? = null): Unit = change { s, now ->
+        val plan = if (name == null) s.checkMove(id, into) else s.checkMoveAs(id, into, name)
+        if (plan != null) s.applyMove(plan, now)
+    }
+
+    /**
+     * The role of a node: what it means to the app, such as `main-document` (the column `nodes.role`, which the format
+     * copies but does not interpret); `null` if it has none. `NOT_FOUND` for an unknown ID, `CORRUPT` for a role that
+     * is not UTF-8. [Node] does not carry the role, so that a damaged role never stops the node from being read.
+     */
+    public fun role(id: Id): String? = view { it.role(id) }
+
+    /** Protects a node against deletion, also through a folder above it, or lifts the protection. */
+    public fun setDeletable(id: Id, deletable: Boolean): Unit = change { s, now ->
+        if (s.checkSetDeletable(id, deletable)) s.applySetDeletable(id, deletable, now)
+    }
+
+    /**
+     * Makes a file's content read-only or writable again. Renaming and moving stay possible. Folders have no content:
+     * `NOT_A_FILE`.
+     */
+    public fun setWritable(id: Id, writable: Boolean): Unit = change { s, now ->
+        if (s.checkSetWritable(id, writable)) s.applySetWritable(id, writable, now)
+    }
+
+    // -------------------------------------------------------------------------------------------------------------
+    // Content and versions
+
+    /**
+     * Stores new content as a new version on top of the file's current one, which it becomes, and returns the new
+     * version's ID.
+     */
+    @JvmOverloads
+    public fun write(file: Id, content: ByteArray, mediaType: String, options: VersionOptions = VersionOptions()): Id {
+        val sum = MessageDigest.getInstance("SHA-256").digest(content) // outside the lock: hashing takes time
+        val source = BytesSource(content, sum)
+        return insertNew {
+            s,
+            vid,
+            now,
+            ->
+            s.writeBody(file, content.size.toLong(), mediaType, options, source, vid, now)
+        }
+    }
+
+    /**
+     * Creates a file in [parent] with [content] as its first version, in one transaction, and returns the file's ID.
+     * It creates and writes as [createFile] and [write] would, at the same time, with their checks in that order: if
+     * either fails, nothing changes.
+     */
+    @JvmOverloads
+    public fun createFileWithContent(
+        parent: Id,
+        name: String,
+        content: ByteArray,
+        mediaType: String,
+        nodeOptions: NodeOptions = NodeOptions(),
+        versionOptions: VersionOptions = VersionOptions(),
+    ): Id {
+        val sum = MessageDigest.getInstance("SHA-256").digest(content) // outside the lock: hashing takes time
+        val source = BytesSource(content, sum)
+        return locked { s ->
+            val id = s.ids.nextId()
+            val vid = s.ids.nextId()
+            val now = s.now()
+            s.write {
+                val (file, version) = s.checkCreateFileWithContent(
+                    parent,
+                    name,
+                    mediaType,
+                    nodeOptions,
+                    versionOptions,
+                    id,
+                    vid,
+                )
+                s.applyCreate(file, now)
+                s.applyWrite(version, content.size.toLong(), source, now)
+            }
+            id
+        }
+    }
+
+    /**
+     * Makes an older version the current one; the next write starts a branch from it. A version in the trash cannot
+     * become the current one (`IN_TRASH`). Nothing changes if it already is the current one.
+     */
+    public fun setHead(file: Id, to: Id): Unit = change { s, now ->
+        if (s.checkSetHead(file, to)) s.applySetHead(file, to, now)
+    }
+
+    /**
+     * Writes the content and media type of the old version [to] again, as a new version on top of the current one,
+     * and returns the new version's ID. The old version may be in the trash. The copy of a sealed version is sealed,
+     * which needs the container unlocked; [VersionOptions.sealed] is ignored.
+     */
+    @JvmOverloads
+    public fun revert(file: Id, to: Id, options: VersionOptions = VersionOptions()): Id =
+        insertNew { s, vid, now -> s.applyRevert(s.checkRevert(file, to, options, vid), now) }
+
+    /** The content of a file's current version; `null` if the file has no content yet. */
+    public fun read(file: Id): ByteArray? = view { s ->
+        val n = s.file(file)
+        n.head?.let { s.readBlob(s.versionOf(n, it)) }
+    }
+
+    /** The content of one version of a file. */
+    public fun readVersion(file: Id, version: Id): ByteArray =
+        view { s -> s.readBlob(s.versionOf(s.file(file), version)) }
+
+    /** One version, or `NOT_FOUND`. */
+    public fun version(id: Id): Version = view { it.version(id) }
+
+    /** All versions of a file, oldest first; versions made in the same millisecond in the order of their IDs. */
+    public fun versions(file: Id): List<Version> = view { s ->
+        s.file(file)
+        s.versions("WHERE v.node_id = ? ORDER BY v.created_at, v.id", file)
+    }
+
+    /**
+     * Sets how many previous versions per branch a file keeps (`null`: every version) and prunes the others at once.
+     * A new file keeps 0: only the current version and the tip of every branch. Every write and revert prunes too.
+     * The current version, the branch tips, signed versions and versions in the trash are never pruned. Like a
+     * content change, it needs a writable file outside the trash. A negative count is an [InvalidArgumentException].
+     */
+    public fun setKeepCopies(file: Id, copies: Long?) {
+        if (copies != null && copies < 0) throw InvalidArgumentException("keep copies $copies is negative")
+        change { s, now -> s.checkSetKeepCopies(file, copies)?.let { s.applySetKeepCopies(file, copies, now, it) } }
+    }
+
+    /**
+     * The content of a file's current version, or of the version [ReadOptions.version] names, from
+     * [ReadOptions.start] up to [ReadOptions.end], read one chunk at a time. A file without content reads as empty.
+     * Reading everything checks the content's hash at the end: the last read fails with `CORRUPT` instead of
+     * returning the end if it does not match. Sealed chunks are opened and checked one by one; like [read], sealed
+     * content is `LOCKED` while the container is locked. A start or end outside the content is an
+     * [InvalidArgumentException].
+     *
+     * Other operations can run between the reader's reads. If they replace or remove the content (sealing, a new data
+     * key, [Maintenance.collectGarbage]), the reader fails with a [ContentChangedException]; a chunk missing from content that is still
+     * there is `CORRUPT`. The reader's errors are [ContentReadException]s with the [AmqhoraException] inside.
+     */
+    @JvmOverloads
+    public fun openReader(file: Id, options: ReadOptions = ReadOptions()): ContentReader =
+        newContentReader(file, options)
+
+    /**
+     * [write] with content read from [input] until its end, chunk by chunk, so it never has to fit in memory; [input]
+     * is not closed. The checks of [write] run before the first byte is read and again when the version is made;
+     * until then the content waits in a temporary table of this container's connection, and other operations can
+     * run. Sealed content waits there sealed with a throw-away key of this call, since temporary tables can reach the
+     * disk; staging draws nothing from the container's random source. If the data key changes meanwhile, sealed
+     * content fails with `LOCKED`. An [IOException] of [input] is a [StorageException].
+     */
+    @JvmOverloads
+    public fun writeFrom(
+        file: Id,
+        input: java.io.InputStream,
+        mediaType: String,
+        options: VersionOptions = VersionOptions(),
+    ): Id = writeStaged(file, input, mediaType, options)
+
+    /**
+     * [createFileWithContent] with content read from [input] until its end, chunk by chunk, as [writeFrom] reads it;
+     * [input] is not closed. The IDs of the file and its version and the time are drawn once, before the first check.
+     * The checks of [createFileWithContent] run, in their order, before the first byte is read and again when the file
+     * is made; none of them depends on the content, and the first run draws nothing from the random source. If either
+     * run fails, or [input] does, there is no new file. An [IOException] of [input] is a [StorageException].
+     */
+    @JvmOverloads
+    public fun createFileFrom(
+        parent: Id,
+        name: String,
+        input: java.io.InputStream,
+        mediaType: String,
+        nodeOptions: NodeOptions = NodeOptions(),
+        versionOptions: VersionOptions = VersionOptions(),
+    ): Id = createStaged(parent, name, input, mediaType, nodeOptions, versionOptions)
+
+    // -------------------------------------------------------------------------------------------------------------
+    // Copies, export and import
+
+    /**
+     * Copies the node [id] with everything below it into the folder [into], under its own name or [name], and
+     * returns the ID of the copy. Each file gets one version, a copy of its current one ("1"), and is writable;
+     * properties, previews, roles and settings come along; signatures, history and what is in the trash do not.
+     */
+    @JvmOverloads
+    public fun copy(id: Id, into: Id, name: String? = null): Id = change { s, now -> s.copy(id, into, name, now) }
+
+    /**
+     * Writes the current content of everything in the folder [from] ([Id.ROOT] for all) to [path]: a folder with
+     * files and subfolders, a ZIP file or an SQLite Archive. A file without content becomes an empty file; times are
+     * those of the current versions. Sealed names and content need the key (`LOCKED`). It returns the number of files
+     * written. A name that is not valid (SPECIFICATION 2.2), which only a damaged file can hold, is `CORRUPT`: an export
+     * never writes outside [path]. [from] must not be in the trash (`IN_TRASH`), and what is inside a folder in the
+     * trash is left out.
+     *
+     * It fails with a [StorageException] holding a [java.nio.file.FileAlreadyExistsException] if [path] exists. For a
+     * folder it fails with [UnportableNameException], before anything is written, if a name is not a portable file
+     * name (one of `\ : * ? " < > |`, a dot or space at the end, a name Windows reserves such as `CON` or `nul.txt`)
+     * or two names in one folder are the same after the simple lowercase mapping of each character. Every file and
+     * folder is created only if nothing is there, so a clash the file system sees and this rule does not fails as
+     * well. For a ZIP file it fails with [TooLargeForZipException] if the export would need ZIP64 or a path longer
+     * than 65,535 bytes. The folder is filled under a temporary name next to [path] and renamed at the end; ZIP and
+     * SQLite Archive files are created only if [path] does not exist. On failure nothing is left at [path], and
+     * nothing that was there before is touched.
+     */
+    @JvmOverloads
+    public fun export(path: Path, format: Archive, from: Id = Id.ROOT): Long = exportTo(path, format, from)
+
+    /**
+     * Imports a folder of the file system, a ZIP file or an SQLite Archive into the folder [into], in one
+     * transaction: all of it or nothing. The target is checked first (`NOT_FOUND`, `NOT_A_FOLDER`), then what the
+     * archive declares, then the entries are imported in order. Only a source that cannot be read as the format at
+     * all fails before the target is checked: a folder that is missing, a ZIP file whose directory is damaged or uses
+     * what is not supported, an SQLite Archive that is no database, has no `sqlar` table or a value of the wrong type
+     * in it. Folders that exist already are reused; a file whose name is taken fails with `NAME_TAKEN`, a name that
+     * breaks the rules (SPECIFICATION 2.2), also one that is not UTF-8, with `INVALID_NAME` at its entry. Every file gets
+     * one version with its content. Symbolic links are skipped. It returns the number of files.
+     *
+     * Archives are untrusted: the content of a file in a folder or of a ZIP entry is read, inflated and hashed one
+     * piece at a time, into a temporary table of this container's connection, with no lock held, so that other
+     * operations can run meanwhile; the transaction then stores it. An SQLite Archive entry's stored BLOB is read into
+     * memory whole. A damaged archive, an entry
+     * that inflates to more or less than it declares, and an SQLite Archive whose `sqlar` is not a table or holds
+     * values of the wrong type fail with [DamagedArchiveException].
+     */
+    @JvmOverloads
+    @JvmName("importFrom")
+    public fun import(
+        path: Path,
+        format: Archive,
+        into: Id = Id.ROOT,
+        options: ImportOptions = ImportOptions(),
+    ): Long = importFrom(path, format, into, options)
+
+    // -------------------------------------------------------------------------------------------------------------
+    // Merging
+
+    /**
+     * Merges [other], another copy of this container, into this one, in one transaction, and returns the conflicts
+     * it fixed that changed this copy, sorted by kind name and ID. [other] does not change. The result does not depend
+     * on which copy merges which: `a.merge(b)` leaves `a` as `b.merge(a)` leaves `b`, and merging again changes nothing
+     * and reports nothing. Only what differs is written.
+     *
+     * It fails with `OTHER_CONTAINER` for a copy of another container, `CORRUPT` if the root of either copy is damaged
+     * (or other stored data of either, such as chunks), `WRONG_KEY` if the copies have different data keys, and
+     * `LOCKED` if either has keys but neither is unlocked. Afterwards this container is unlocked if either was: it
+     * takes the other's key if needed. A closed container, this or [other], gives [ContainerClosedException],
+     * also when [other] is this container.
+     */
+    public fun merge(other: Container): List<Conflict> {
+        if (other === this) return locked { emptyList() }
+        // a fixed order, so that a.merge(b) and b.merge(a) at once cannot deadlock
+        val (first, second) = if (other.serial < serial) other.mutex to mutex else mutex to other.mutex
+        return first.withLock {
+            second.withLock {
+                if (closed || other.closed) throw ContainerClosedException()
+                translate {
+                    mergeSessions(session, other.session, info.containerId == other.info.containerId, beforeMergeApply)
+                }
+            }
+        }
+    }
+}
+
+/** Runs [body], turning SQLite and I/O errors into [AmqhoraException]s. */
+internal inline fun <T> translate(body: () -> T): T = try {
+    body()
+} catch (e: SQLException) {
+    throw DatabaseException(e)
+} catch (e: IOException) {
+    throw StorageException(e)
+}

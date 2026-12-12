@@ -31,16 +31,6 @@ def u32 (n : Nat) : Bytes := u16 (n % 65536) ++ u16 (n / 65536 % 65536)
 def u32be (n : Nat) : Bytes := (u32 n).reverse
 def utf8 (s : String) : Bytes := s.toUTF8.toList
 
-def hex (bytes : Bytes) : String :=
-  String.join (bytes.map fun b =>
-    let h := String.ofList (Nat.toDigits 16 b.toNat)
-    if h.length == 1 then "0" ++ h else h)
-
-/-- ID `n` as the conformance tests write it (32 lowercase hex digits). -/
-def uuid (n : Id) : String :=
-  let h := String.ofList (Nat.toDigits 16 n)
-  String.ofList (List.replicate (32 - h.length) '0') ++ h
-
 def crcTable : Array UInt32 := Id.run do
   let mut t : Array UInt32 := #[]
   for n in [0:256] do
@@ -325,8 +315,6 @@ def dosTime (ms : Nat) : Nat × Nat :=
     let t := secs % 86400
     (((y - 1980) <<< 9) ||| (m <<< 5) ||| d, ((t / 3600) <<< 11) ||| ((t / 60 % 60) <<< 5) ||| (t % 60 / 2))
 
-def optNat (n : Option Nat) : Json := match n with | some n => toJson n | none => Json.null
-
 def zipEntryJson (e : Exported) : Json :=
   let c := utf8 (e.content.getD "")
   let (date, time) := dosTime e.time
@@ -491,7 +479,7 @@ def runCase (c : Case) :
         s := s'
       | .error e => throw s!"setup step fails in '{c.name}': {e.code}"
     | .zip into bytes items directory whole sealed =>
-      (s, out) := importStep s "zip" (toJson (hex bytes)) into now items directory whole sealed out
+      (s, out) := importStep s "zip" (toJson (hexBytes bytes)) into now items directory whole sealed out
     | .sqlar into sql items directory sealed =>
       (s, out) := importStep s "sqlar" (Json.arr (sql.map toJson).toArray) into now items directory false sealed out
     | .folderImport into entries sealed =>
@@ -808,7 +796,7 @@ structure Row where
   content : String := ""
   damaged : Bool := false
 
-def blobSql (b : Bytes) : String := s!"x'{hex b}'"
+def blobSql (b : Bytes) : String := s!"x'{hexBytes b}'"
 
 def Row.sql (r : Row) : String :=
   s!"INSERT INTO sqlar (name, mode, mtime, sz, data) VALUES ({r.nameSql.getD s!"CAST({blobSql r.name} AS TEXT)"}, " ++

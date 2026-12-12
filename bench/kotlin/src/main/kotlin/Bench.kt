@@ -4,21 +4,21 @@
 // With -repeat n the workload runs n times in this process, each time in a new subfolder with new sources, and the
 // result is that of the last run: the figure of a warmed-up JVM. run.sh reports it as "kotlin-warm".
 
-import io.github.ulbrich.amqhora.Archive
-import io.github.ulbrich.amqhora.CheckOptions
-import io.github.ulbrich.amqhora.Clock
-import io.github.ulbrich.amqhora.Conflict
-import io.github.ulbrich.amqhora.Container
-import io.github.ulbrich.amqhora.CreateOptions
-import io.github.ulbrich.amqhora.Id
-import io.github.ulbrich.amqhora.IdSource
-import io.github.ulbrich.amqhora.NodeOptions
-import io.github.ulbrich.amqhora.OpenOptions
-import io.github.ulbrich.amqhora.Problem
-import io.github.ulbrich.amqhora.RandomSource
-import io.github.ulbrich.amqhora.SignatureStatus
-import io.github.ulbrich.amqhora.SigningKey
-import io.github.ulbrich.amqhora.VersionOptions
+import org.amqhora.Archive
+import org.amqhora.CheckOptions
+import org.amqhora.Clock
+import org.amqhora.Conflict
+import org.amqhora.Container
+import org.amqhora.CreateOptions
+import org.amqhora.Id
+import org.amqhora.IdSource
+import org.amqhora.NodeOptions
+import org.amqhora.OpenOptions
+import org.amqhora.Problem
+import org.amqhora.RandomSource
+import org.amqhora.SignatureStatus
+import org.amqhora.SigningKey
+import org.amqhora.VersionOptions
 import java.io.File
 import java.io.InputStream
 import java.nio.file.Files

@@ -3,12 +3,14 @@ plugins {
     application
 }
 
+group = "org.amqhora"
+
 repositories {
     mavenCentral()
 }
 
 dependencies {
-    implementation("io.github.ulbrich:amqhora")
+    implementation("org.amqhora:amqhora")
 }
 
 kotlin {

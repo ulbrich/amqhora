@@ -672,6 +672,41 @@ fn adding_a_secret_wraps_the_current_data_key() {
     assert_eq!(c.guard().key.as_ref().unwrap().id, key, "the new password unwraps the current data key");
 }
 
+// Unlocking installs a key only if the wrapping that unwrapped it is still
+// there: when another connection replaces it meanwhile, it derives again,
+// twice in all without the lock, then once in a read transaction.
+#[test]
+fn unlock_derives_again_when_the_wrapping_changes() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    for rekeys in 0..=3 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.amqhora");
+        let options = || OpenOptions::new().argon2(8, 1);
+        let c = Container::create(&path, CreateOptions::from(options())).unwrap();
+        c.encryption().add_password("pw", "").unwrap();
+        c.encryption().lock();
+        let other = Rc::new(Container::open(&path, options()).unwrap());
+        other.encryption().unlock("pw").unwrap();
+        let derived = Rc::new(Cell::new(0));
+        let (o, d) = (other.clone(), derived.clone());
+        crate::encryption::AFTER_DERIVE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                d.set(d.get() + 1);
+                if d.get() <= rekeys {
+                    o.encryption().rekey_with_password("pw", "").unwrap();
+                }
+            }))
+        });
+        let result = c.encryption().unlock("pw");
+        crate::encryption::AFTER_DERIVE.with(|h| h.borrow_mut().take());
+        result.unwrap();
+        assert_eq!(derived.get(), (rekeys + 1).min(2), "{rekeys} rekeys: derivations without the lock");
+        let key = c.guard().key.as_ref().unwrap().id;
+        assert_eq!(Some(key), other.guard().key.as_ref().map(|k| k.id), "{rekeys} rekeys: not the current key");
+    }
+}
+
 /// An archive whose files count how often they are opened.
 struct CountingSource {
     items: Vec<crate::exchange::ImportItem>,

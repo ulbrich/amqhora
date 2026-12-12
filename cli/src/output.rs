@@ -67,8 +67,6 @@ pub enum ErrorCode {
     NotEmpty,
     /// `cp` within the container onto the source itself.
     SameFile,
-    /// `cp` of a file without content onto a file.
-    NoContent,
     /// A local file or the container file cannot be read or written.
     Io,
     /// An option the library refuses.
@@ -99,7 +97,6 @@ impl ErrorCode {
             ErrorCode::IsAFolder => "IS_A_FOLDER",
             ErrorCode::NotEmpty => "NOT_EMPTY",
             ErrorCode::SameFile => "SAME_FILE",
-            ErrorCode::NoContent => "NO_CONTENT",
             ErrorCode::Io => "IO",
             ErrorCode::InvalidArgument => "INVALID_ARGUMENT",
             ErrorCode::DamagedArchive => "DAMAGED_ARCHIVE",

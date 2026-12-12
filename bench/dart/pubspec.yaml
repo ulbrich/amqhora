@@ -1,5 +1,8 @@
 name: amqhora_bench
 description: Runs the Amqhora benchmark workloads on the Dart implementation.
+homepage: https://amqhora.org
+repository: https://github.com/ulbrich/amqhora/tree/main/bench/dart
+issue_tracker: https://github.com/ulbrich/amqhora/issues
 publish_to: none
 
 environment:
