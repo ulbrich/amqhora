@@ -1,0 +1,334 @@
+//! Field encryption: keys (list, add, remove, generate), unlocking with a
+//! password or an unlock key from a file, sealing new and stored data,
+//! rekey, and what commands show while locked.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::{Env, host};
+use serde_json::Value;
+
+const PASSWORD: &str = "correct horse battery staple";
+
+/// A container with a password (from the file `pw`) as its only key.
+fn with_password() -> Env {
+    let e = Env::init();
+    e.local("pw", format!("{PASSWORD}\n").as_bytes());
+    let v = e.json(&["keys", "add", "--new-password-file", &arg(&e.path("pw")), "--label", "me"]);
+    assert_eq!(v["kdf"], "argon2id");
+    e
+}
+
+fn arg(p: &Path) -> String {
+    p.display().to_string()
+}
+
+/// `--password-file` with the file `pw`.
+fn pw(e: &Env) -> [String; 2] {
+    ["--password-file".into(), arg(&e.path("pw"))]
+}
+
+/// The arguments `extra`, then `args`.
+fn with<'a>(extra: &'a [String], args: &[&'a str]) -> Vec<&'a str> {
+    extra.iter().map(String::as_str).chain(args.iter().copied()).collect()
+}
+
+/// A new unlock key file made by `keys generate`.
+fn generated(e: &Env, name: &str) -> PathBuf {
+    let path = e.path(name);
+    common::assert_ok(&common::bare(&["keys", "generate", &arg(&path)]).output().unwrap(), &["keys", "generate"]);
+    path
+}
+
+#[test]
+fn keys_generate_writes_a_private_file_and_never_overwrites() {
+    let e = Env::new();
+    let path = generated(&e, "k.key");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.len(), 65, "{text:?}");
+    assert!(text.ends_with('\n') && text.trim().bytes().all(|b| b.is_ascii_hexdigit()), "{text:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // no container needed, and an existing file stays as it was
+    let out = common::bare(&["keys", "generate", &arg(&path)]).output().unwrap();
+    common::assert_fails(&out, "EXISTS", &["keys", "generate"]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    assert_ne!(std::fs::read_to_string(generated(&e, "other.key")).unwrap(), text);
+}
+
+#[test]
+fn keys_add_list_and_unlock_with_each() {
+    let e = with_password();
+    let key = generated(&e, "k.key");
+    // a second key needs the container unlocked
+    let m = e.fails(&["keys", "add", "--new-unlock-key-file", &arg(&key)], "LOCKED");
+    assert!(m.contains("--password-file") && m.contains("--unlock-key-file"), "{m}");
+    let pw = pw(&e);
+    let v = e.json(&with(&pw, &["keys", "add", "--new-unlock-key-file", &arg(&key), "--label", "recovery key"]));
+    assert_eq!(v["kdf"], "raw");
+    assert_eq!(v["label"], "recovery key");
+    let list = e.json(&["keys"]);
+    let keys = list["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0]["kdf"], "argon2id");
+    assert_eq!(keys[0]["label"], "me");
+    assert_eq!(keys[1]["id"], v["id"]);
+    assert_eq!(keys[0]["key_id"], keys[1]["key_id"], "both wrap the one data key");
+    for k in keys {
+        let fields: Vec<&str> = k.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(fields, ["created_at", "id", "kdf", "key_id", "label"]);
+    }
+    assert_eq!(e.json(&["keys", "list"]), list);
+    let text = e.ok(&["keys"]);
+    assert!(text.contains("argon2id") && text.contains("raw") && text.contains("recovery key"), "{text}");
+    assert_eq!(e.json(&["info"])["keys"], 2);
+    // each unlocks: the raw key as a file of 32 bytes too
+    e.ok(&with(&pw, &["cp", "--seal", &host(e.local("in", b"hidden")), "/s"]));
+    assert_eq!(e.ok(&with(&pw, &["cat", "/s"])), "hidden");
+    assert_eq!(e.ok(&["--unlock-key-file", &arg(&key), "cat", "/s"]), "hidden");
+    let hex = std::fs::read_to_string(&key).unwrap();
+    let raw: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+    let raw_file = e.local("raw.key", &raw);
+    assert_eq!(e.ok(&["--unlock-key-file", &arg(&raw_file), "cat", "/s"]), "hidden");
+    // and from the environment
+    let out = e.cmd(&["cat", "/s"]).env("AMQHORA_PASSWORD_FILE", e.path("pw")).output().unwrap();
+    assert_eq!(out.stdout, b"hidden");
+    let out = e.cmd(&["cat", "/s"]).env("AMQHORA_UNLOCK_KEY_FILE", &key).output().unwrap();
+    assert_eq!(out.stdout, b"hidden");
+}
+
+#[test]
+fn wrong_and_unusable_secrets() {
+    let e = with_password();
+    e.ok(&with(&pw(&e), &["cp", "--seal", &host(e.local("in", b"hidden")), "/s"]));
+    let bad = e.local("bad", b"not it\n");
+    let m = e.fails(&["--password-file", &arg(&bad), "cat", "/s"], "WRONG_KEY");
+    assert!(m.contains("bad") && !m.contains("/s:"), "{m}");
+    let other = generated(&e, "other.key");
+    e.fails(&["--unlock-key-file", &arg(&other), "cat", "/s"], "WRONG_KEY");
+    // not an unlock key: too short, or a signing key
+    let short = e.local("short", b"abcd");
+    e.fails(&["--unlock-key-file", &arg(&short), "cat", "/s"], "INVALID_KEY");
+    let ssh = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/keys/ed25519");
+    let m = e.fails(&["--unlock-key-file", &arg(&ssh), "cat", "/s"], "INVALID_KEY");
+    assert!(m.contains("cannot unlock"), "{m}");
+    e.fails(&["--password-file", &arg(&e.path("missing")), "cat", "/s"], "IO");
+    // only one secret at a time
+    let out = e.run(&["--password-file", &arg(&bad), "--unlock-key-file", &arg(&other), "ls"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn cp_seal_and_read_back_with_and_without_the_key() {
+    let e = with_password();
+    let pw = pw(&e);
+    let v = e.json(&with(&pw, &["cp", "--seal", "-m", "draft", &host(e.local("in.txt", b"hidden")), "/secret.txt"]));
+    let id = v["files"][0]["id"].as_str().unwrap().to_string();
+    e.ok(&with(&pw, &["cp", "--seal-content", &host(e.local("plain-name.txt", b"also hidden")), "/"]));
+    // locked: the sealed name is ?<ID>, the content LOCKED, the other name plain
+    let ls = e.json(&["ls", "-l"]);
+    let names: Vec<&Value> = ls["entries"].as_array().unwrap().iter().map(|e| &e["name"]).collect();
+    assert!(names.contains(&&Value::Null) && names.contains(&&Value::from("plain-name.txt")), "{ls}");
+    assert!(e.ok(&["ls"]).contains(&format!("?{id}\n")));
+    let m = e.fails(&["cat", "/secret.txt"], "LOCKED");
+    assert!(m.contains("--password-file"), "{m}");
+    e.fails(&["cat", "/plain-name.txt"], "LOCKED");
+    e.fails(&["cp", "/plain-name.txt", &host(e.path("out"))], "LOCKED");
+    assert!(!e.path("out").exists());
+    // unlocked: names, content, comment
+    assert_eq!(e.ok(&with(&pw, &["cat", "/secret.txt"])), "hidden");
+    assert!(e.ok(&with(&pw, &["ls"])).contains("secret.txt\n"));
+    let stat = e.json(&with(&pw, &["stat", "/secret.txt"]));
+    assert_eq!(stat["sealed_name"], true);
+    assert_eq!(stat["head"]["sealed"], true);
+    assert_eq!(stat["head"]["comment"], "draft");
+    e.ok(&with(&pw, &["cp", "/plain-name.txt", &host(e.path("out"))]));
+    assert_eq!(std::fs::read(e.path("out")).unwrap(), b"also hidden");
+    // a new version of sealed content is sealed, also without --seal
+    e.ok(&with(&pw, &["cp", &host(e.local("v2", b"second")), "/secret.txt"]));
+    assert_eq!(e.json(&with(&pw, &["stat", "/secret.txt"]))["head"]["sealed"], true);
+    // a copy of sealed content onto a plain file stays sealed
+    // a plain name among sealed ones needs the key to compare with them
+    e.fails(&["cp", &host(e.local("open", b"open")), "/open.txt"], "LOCKED");
+    e.ok(&with(&pw, &["cp", &host(e.local("open", b"open")), "/open.txt"]));
+    e.ok(&with(&pw, &["cp", "/secret.txt", "/open.txt"]));
+    assert_eq!(e.json(&["stat", "/open.txt"])["head"]["sealed"], true);
+    // --seal belongs to copies from host:
+    let out = e.run(&with(&pw, &["cp", "--seal", "/open.txt", "/x"]));
+    assert_eq!(out.status.code(), Some(2));
+}
+
+#[test]
+fn mkdir_seal_and_ls_locked_and_unlocked() {
+    let e = with_password();
+    let pw = pw(&e);
+    e.fails(&["mkdir", "--seal", "/Private"], "LOCKED");
+    e.ok(&with(&pw, &["mkdir", "--seal", "-p", "/Private/Deeper"]));
+    std::fs::create_dir_all(e.path("dir/sub")).unwrap();
+    e.local("dir/sub/f.txt", b"in a directory");
+    e.ok(&with(&pw, &["cp", "-r", "--seal", &host(e.path("dir")), "/Private/dir"]));
+    // locked: every name below the root is sealed
+    let tree = e.ok(&["tree"]);
+    assert!(!tree.contains("Private") && !tree.contains("f.txt") && tree.contains("└── ?"), "{tree}");
+    e.fails(&["ls", "/Private"], "LOCKED");
+    // unlocked
+    let tree = e.ok(&with(&pw, &["tree"]));
+    assert!(tree.contains("Private/") && tree.contains("Deeper/") && tree.contains("f.txt"), "{tree}");
+    assert_eq!(e.ok(&with(&pw, &["ls", "/Private"])), "Deeper/\ndir/\n");
+    assert_eq!(e.ok(&with(&pw, &["cat", "/Private/dir/sub/f.txt"])), "in a directory");
+    let v = e.json(&with(&pw, &["ls", "-l", "/Private"]));
+    assert!(v["entries"].as_array().unwrap().iter().all(|n| n["sealed"] == true), "{v}");
+}
+
+#[test]
+fn seal_a_stored_tree_then_read_it() {
+    let e = with_password();
+    let pw = pw(&e);
+    e.ok(&["cp", "-p", "-m", "plain", &host(e.local("a", b"first")), "/Docs/a.txt"]);
+    e.ok(&["cp", "-p", &host(e.local("b", b"second")), "/Other/b.txt"]);
+    e.fails(&["seal", "/Docs"], "LOCKED");
+    let v = e.json(&with(&pw, &["seal", "/Docs"]));
+    assert_eq!(v["sealed"][0]["path"], "/Docs");
+    let ls = e.json(&["ls", "-l"]);
+    let mut sealed: Vec<(bool, String)> = ls["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["sealed"].as_bool().unwrap(), n["name"].as_str().unwrap_or("-").to_string()))
+        .collect();
+    sealed.sort();
+    assert_eq!(sealed, [(false, "Other".to_string()), (true, "-".to_string())]);
+    assert_eq!(e.ok(&with(&pw, &["cat", "/Docs/a.txt"])), "first");
+    assert_eq!(e.json(&with(&pw, &["stat", "/Docs/a.txt"]))["head"]["comment"], "plain");
+    // a key that unlocks nothing is not tried by a command that needs none
+    assert!(e.json(&["--unlock-key-file", &arg(&generated(&e, "k")), "keys"])["keys"].is_array());
+    // the root seals everything
+    e.ok(&with(&pw, &["seal", "/"]));
+    e.fails(&["cat", "/Other/b.txt"], "LOCKED");
+    assert_eq!(e.ok(&with(&pw, &["cat", "/Other/b.txt"])), "second");
+    // without any key, nothing can be sealed
+    let plain = Env::init();
+    plain.ok(&["mkdir", "/D"]);
+    plain.fails(&["seal", "/D"], "NOT_ENCRYPTED");
+    plain.fails(&["mkdir", "--seal", "/E"], "NOT_ENCRYPTED");
+    plain.fails(&["cp", "--seal", &host(plain.local("x", b"x")), "/x"], "NOT_ENCRYPTED");
+}
+
+#[test]
+fn rekey_revokes_the_other_secrets() {
+    let e = with_password();
+    let pw = pw(&e);
+    let key = generated(&e, "k.key");
+    e.ok(&with(&pw, &["keys", "add", "--new-unlock-key-file", &arg(&key)]));
+    e.ok(&with(&pw, &["cp", "--seal", &host(e.local("in", b"hidden")), "/s"]));
+    let new = e.local("new-pw", b"a new password\n");
+    // no terminal to confirm on: --yes is required
+    let out = e.run(&with(&pw, &["rekey", "--new-password-file", &arg(&new)]));
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(e.json(&["keys"])["keys"].as_array().unwrap().len(), 2);
+    let v = e.json(&with(&pw, &["rekey", "--new-password-file", &arg(&new), "--label", "after", "--yes"]));
+    assert_eq!(v["key"]["label"], "after");
+    assert_eq!(v["removed"].as_array().unwrap().len(), 2);
+    let keys = e.json(&["keys"]);
+    assert_eq!(keys["keys"].as_array().unwrap().len(), 1);
+    assert_eq!(keys["keys"][0]["id"], v["key"]["id"]);
+    e.fails(&with(&pw, &["cat", "/s"]), "WRONG_KEY");
+    e.fails(&["--unlock-key-file", &arg(&key), "cat", "/s"], "WRONG_KEY");
+    assert_eq!(e.ok(&["--password-file", &arg(&new), "cat", "/s"]), "hidden");
+}
+
+#[test]
+fn keys_remove_and_the_last_key() {
+    let e = with_password();
+    let pw = pw(&e);
+    let key = generated(&e, "k.key");
+    let added = e.json(&with(&pw, &["keys", "add", "--new-unlock-key-file", &arg(&key)]));
+    let id = added["id"].as_str().unwrap();
+    e.fails(&["keys", "remove", id], "LOCKED");
+    let v = e.json(&["--unlock-key-file", &arg(&key), "keys", "remove", id]);
+    assert_eq!(v["removed"], id);
+    let keys = e.json(&["keys"]);
+    let last = keys["keys"][0]["id"].as_str().unwrap();
+    e.fails(&with(&pw, &["keys", "remove", last]), "LAST_KEY");
+    e.fails(&with(&pw, &["keys", "remove", id]), "NOT_FOUND");
+    assert_eq!(e.run(&["keys", "remove", "not-an-id"]).status.code(), Some(2));
+}
+
+// With stdin not a terminal and no secret given, commands that touch
+// nothing sealed run as on a container without keys: nothing asks.
+#[test]
+fn plain_commands_need_no_secret() {
+    let e = with_password();
+    e.ok(&["mkdir", "-p", "/Plain/Sub"]);
+    e.ok(&with(&pw(&e), &["cp", "--seal", &host(e.local("in", b"hidden")), "/Sealed"]));
+    let out = e.cmd(&["cp", &host(e.local("p", b"plain")), "/Plain/p.txt"]).output().unwrap();
+    common::assert_ok(&out, &["cp"]);
+    assert_eq!(e.ok(&["cat", "/Plain/p.txt"]), "plain");
+    e.ok(&["ls", "-l", "/Plain"]);
+    e.ok(&["tree"]);
+    e.ok(&["stat", "/Plain/p.txt"]);
+    e.ok(&["info"]);
+    e.ok(&["keys"]);
+    e.ok(&["mv", "/Plain/p.txt", "/Plain/Sub/"]);
+    e.ok(&["cp", "/Plain/Sub/p.txt", "/Plain/q.txt"]);
+    e.ok(&["cp", "-r", "/Plain", &host(e.path("out"))]);
+    e.ok(&["rm", "/Plain/q.txt"]);
+    // a wrong secret given but never needed is never read
+    assert_eq!(e.ok(&["--password-file", &arg(&e.path("missing")), "cat", "/Plain/Sub/p.txt"]), "plain");
+}
+
+// Unlocked, the signature of a sealed version with a comment covers the
+// comment's MAC: sign and verify work; locked, verify reports it unverified.
+#[test]
+fn sign_and_verify_a_sealed_version_with_a_comment() {
+    let e = with_password();
+    let pw = pw(&e);
+    e.ok(&with(&pw, &["cp", "--seal", "-m", "secret note", "--author", "Jane", &host(e.local("in", b"x")), "/s"]));
+    let key = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/keys/ed25519");
+    let public = key.with_extension("pub");
+    e.fails(&["sign", "--key", &arg(&key), "--signer", "T", "/s"], "LOCKED");
+    e.ok(&with(&pw, &["sign", "--key", &arg(&key), "--signer", "T", "/s"]));
+    let v = e.json(&with(&pw, &["verify", "--public-key", &arg(&public), "/s"]));
+    assert_eq!(v["signatures"][0]["status"], "valid");
+    assert_eq!(v["ok"], true);
+    let out = e.run(&["--json", "verify"]);
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["signatures"][0]["status"], "unverified");
+    assert_eq!(doc["signatures"][0]["error"]["code"], "LOCKED");
+    // the container signature too
+    e.ok(&with(&pw, &["sign", "--key", &arg(&key), "--signer", "T", "--container"]));
+    assert_eq!(e.json(&with(&pw, &["verify"]))["ok"], true);
+}
+
+// `seal` of a file signed while plain is refused: the message names the
+// signed version and the way out, nothing is sealed, and a new version
+// written with --seal-content is sealed while the signed one stays plain.
+#[test]
+fn seal_of_a_signed_plain_version_says_why_and_what_to_do() {
+    let e = with_password();
+    let pw = pw(&e);
+    e.ok(&["cp", &host(e.local("r", b"readme")), "/README.md"]);
+    e.ok(&["cp", &host(e.local("o", b"other")), "/other.md"]);
+    let key = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/keys/ed25519");
+    e.ok(&["sign", "--key", &arg(&key), "--signer", "T", "/README.md"]);
+    let err = e.fails(&with(&pw, &["seal", "README.md"]), "SIGNED");
+    assert!(err.contains("/README.md (version 1) is signed while plain"), "{err}");
+    assert!(err.contains("cp --seal-content"), "{err}");
+    let err = e.fails(&with(&pw, &["seal", "/"]), "SIGNED");
+    assert!(err.contains("/README.md (version 1)"), "{err}");
+    // nothing was sealed: both still read without the key
+    assert_eq!(e.ok(&["cat", "/README.md"]), "readme");
+    assert_eq!(e.ok(&["cat", "/other.md"]), "other");
+    // a file without a signature seals, and seal says so
+    assert_eq!(e.ok(&with(&pw, &["seal", "/other.md"])), "sealed /other.md\n");
+    e.fails(&["cat", "/other.md"], "LOCKED");
+    // the way out: a new, sealed version
+    e.ok(&with(&pw, &["cp", "--seal-content", &host(e.local("r2", b"readme 2")), "/README.md"]));
+    e.fails(&["cat", "/README.md"], "LOCKED");
+    assert_eq!(e.ok(&with(&pw, &["cat", "/README.md"])), "readme 2");
+}

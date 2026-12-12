@@ -21,6 +21,16 @@ Environment:
   AMQHORA_KEY      The private key file of sign, if --key is not given
   AMQHORA_KEY_PASSPHRASE_FILE
                    The file of the key's passphrase, if --passphrase-file is not given
+  AMQHORA_PASSWORD_FILE
+                   The file of the password that unlocks sealed data, if
+                   --password-file is not given
+  AMQHORA_UNLOCK_KEY_FILE
+                   The file of the unlock key, if --unlock-key-file is not given
+
+Sealed data: a command that needs the key asks for the password on the
+terminal unless --password-file or --unlock-key-file gives the secret; without
+a terminal it fails with LOCKED. Commands that only show names unlock only
+with a secret given, and never ask.
 
 Exit codes:
   0  success
@@ -44,6 +54,14 @@ pub struct Cli {
     /// Print one JSON document on stdout; errors as JSON on stderr
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// The file whose first line is the password that unlocks sealed data [default: ask on the terminal]
+    #[arg(long, global = true, value_name = "FILE", env = "AMQHORA_PASSWORD_FILE")]
+    pub password_file: Option<PathBuf>,
+
+    /// The file of the 256-bit unlock key: 32 bytes, or 64 hex digits (not an SSH key)
+    #[arg(long, global = true, value_name = "FILE", env = "AMQHORA_UNLOCK_KEY_FILE")]
+    pub unlock_key_file: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Cmd,
@@ -92,11 +110,17 @@ or its -journal, -wal or -shm file, nor from it (SAME_FILE).
 DEST must be a folder or directory if there are several SRCs. Folders and
 directories need -r.
 
+--seal (from host: only) seals the content, comment and author of every version
+written and the names of new files and folders; --seal-content seals only the
+content, comment and author. A new version of a file whose content is sealed
+is always sealed. Sealing needs the container unlocked.
+
 Example:
   amqhora cp -m \"Second draft\" host:draft.md /Docs/readme.md
   tar c src | amqhora cp --type application/x-tar host:- /Backups/src.tar
   amqhora cp -r /Docs host:docs-copy
-  amqhora cp -r /Docs /Archive/Docs-2026")]
+  amqhora cp -r /Docs /Archive/Docs-2026
+  amqhora --password-file pw.txt cp --seal host:salary.xlsx /Private/")]
     Cp(CpArgs),
 
     /// Rename or move a file or folder
@@ -109,7 +133,7 @@ Example:
     Mv(MvArgs),
 
     /// Create folders
-    #[command(after_help = "Example:\n  amqhora mkdir -p /Projects/2026/Q4")]
+    #[command(after_help = "Example:\n  amqhora mkdir -p /Projects/2026/Q4\n  amqhora mkdir --seal /Private")]
     Mkdir(MkdirArgs),
 
     /// Move empty folders to the trash
@@ -166,6 +190,47 @@ Example:
   amqhora verify --public-key ~/.ssh/id_ed25519.pub /Docs/contract.pdf")]
     Verify(VerifyArgs),
 
+    /// List, add and remove the passwords and unlock keys of sealed data
+    #[command(after_help = "\
+Without a subcommand, lists them, as keys list does. A password or a 256-bit
+unlock key unwraps the data key that seals names and content. An SSH or
+signing key cannot unlock: an unlock key is a secret of its own.
+
+The first password or key creates the data key; adding another needs the
+container unlocked (--password-file, --unlock-key-file, or the prompt).
+
+Example:
+  amqhora keys add --new-password --label 'Jane'
+  amqhora keys generate recovery.key
+  amqhora keys add --new-unlock-key-file recovery.key --label 'recovery key'
+  amqhora keys")]
+    Keys(KeysArgs),
+
+    /// Replace the data key; every other password and unlock key stops working
+    #[command(after_help = "\
+Makes a new data key, wrapped only with the new password or unlock key, removes
+every other password and key, and seals everything sealed again with the new
+key. Whoever knew a removed password or key, or had the old data key, cannot
+read what is sealed from now on (but keeps any copy of the file made before).
+A signed sealed version blocks it (SIGNED).
+
+Asks for confirmation on a terminal; without one, --yes is required.
+
+Example:
+  amqhora rekey --new-password-file new-password.txt --label 'after audit'")]
+    Rekey(RekeyArgs),
+
+    /// Seal what is stored under paths: names, content, comments, authors
+    #[command(after_help = "\
+Seals the names (never the root's), the content, comments and authors of every
+version, and the previews of each node and everything below it, also in the
+trash. Sealing / seals the whole container. Needs the container unlocked; a
+version signed while plain blocks it (SIGNED).
+
+Example:
+  amqhora seal /Private")]
+    Seal(SealArgs),
+
     /// Generate the autocompletion script for amqhora for the specified shell
     #[command(
         long_about = "Generate the autocompletion script for amqhora for the specified shell.\n\
@@ -173,6 +238,94 @@ Example:
         arg_required_else_help = true
     )]
     Completion(CompletionArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct KeysArgs {
+    #[command(subcommand)]
+    pub command: Option<KeysCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum KeysCmd {
+    /// List the passwords and unlock keys: ID, kind, time and label, no secrets
+    List,
+    /// Add a password or unlock key
+    #[command(after_help = "\
+The first one creates the data key and needs no unlocking; any later one needs
+the container unlocked with an existing password or key.
+
+Example:
+  amqhora keys add --new-password --label Jane
+  amqhora --password-file pw.txt keys add --new-unlock-key-file recovery.key --label 'recovery key'")]
+    Add(KeyAddArgs),
+    /// Remove a password or unlock key by its ID; the last one stays
+    #[command(after_help = "Example:\n  amqhora keys remove 019b0c2e-5d1a-7f00-8000-000000000001")]
+    Remove(KeyRemoveArgs),
+    /// Write a new random unlock key to a file (mode 0600); never overwrites
+    #[command(after_help = "\
+Writes 32 random bytes from the operating system as 64 hex digits. The file is
+the secret: keep it safe. It does not change any container; add it with
+keys add --new-unlock-key-file FILE.
+
+Example:
+  amqhora keys generate ~/.config/amqhora/notes.key")]
+    Generate(KeyGenerateArgs),
+}
+
+/// The new secret of `keys add` and `rekey`: exactly one.
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+pub struct NewSecret {
+    /// Ask for a new password on the terminal, twice
+    #[arg(long)]
+    pub new_password: bool,
+    /// The file whose first line is the new password
+    #[arg(long, value_name = "FILE")]
+    pub new_password_file: Option<PathBuf>,
+    /// The file of a new 256-bit unlock key: 32 bytes, or 64 hex digits
+    #[arg(long, value_name = "FILE")]
+    pub new_unlock_key_file: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct KeyAddArgs {
+    #[command(flatten)]
+    pub secret: NewSecret,
+    /// What it is, e.g. 'recovery key' (at most 1 KiB)
+    #[arg(long, value_name = "TEXT", default_value = "")]
+    pub label: String,
+}
+
+#[derive(Args, Debug)]
+pub struct KeyRemoveArgs {
+    /// The ID of the password or key, as keys lists it
+    pub id: String,
+}
+
+#[derive(Args, Debug)]
+pub struct KeyGenerateArgs {
+    /// The new file; it must not exist
+    pub file: PathBuf,
+}
+
+#[derive(Args, Debug)]
+pub struct RekeyArgs {
+    #[command(flatten)]
+    pub secret: NewSecret,
+    /// What the new password or key is (at most 1 KiB)
+    #[arg(long, value_name = "TEXT", default_value = "")]
+    pub label: String,
+    /// Do not ask for confirmation
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SealArgs {
+    /// The files and folders to seal, with everything in them
+    #[arg(required = true)]
+    pub paths: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -332,6 +485,12 @@ pub struct CpArgs {
     /// From host: create missing parent folders
     #[arg(short = 'p')]
     pub parents: bool,
+    /// From host: seal the content, comment and author, and the names of new files and folders
+    #[arg(long)]
+    pub seal: bool,
+    /// From host: seal the content, comment and author only; new names stay plain
+    #[arg(long, conflicts_with = "seal")]
+    pub seal_content: bool,
 }
 
 #[derive(Args, Debug)]
@@ -350,6 +509,9 @@ pub struct MkdirArgs {
     /// Create missing parents; no error if the folder exists
     #[arg(short = 'p')]
     pub parents: bool,
+    /// Seal the names of the folders created
+    #[arg(long)]
+    pub seal: bool,
 }
 
 #[derive(Args, Debug)]

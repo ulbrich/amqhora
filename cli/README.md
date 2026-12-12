@@ -61,6 +61,8 @@ the container is `AMQHORA_FILE`; with neither, it is a usage error.
 | `AMQHORA_AUTHOR` | The author of the versions `cp` writes, if `--author` is not given; else none. Also the signer's name of `sign`, if `--signer` is not given |
 | `AMQHORA_KEY` | The private key file of `sign`, if `--key` is not given |
 | `AMQHORA_KEY_PASSPHRASE_FILE` | The file of the key's passphrase for `sign`, if `--passphrase-file` is not given |
+| `AMQHORA_PASSWORD_FILE` | The file of the password that unlocks sealed data, if `--password-file` is not given ([Encryption](#encryption)) |
+| `AMQHORA_UNLOCK_KEY_FILE` | The file of the unlock key, if `--unlock-key-file` is not given |
 
 ## Paths
 
@@ -95,18 +97,24 @@ usage error. `mv` between `host:` and the container is 📐.
 | Command | What it does |
 |---|---|
 | `init` | Creates the container; fails if the file exists. `--chunk-size`, `--document-type`, `--created-by` (default `amqhora-cli <version>`) |
-| `info` | ID, format version, creation time and creator, document type, chunk size, and the container properties `title` and `purpose` |
+| `info` | ID, format version, creation time and creator, document type, chunk size, the container properties `title` and `purpose`, and the number of passwords and unlock keys |
 | `ls [PATH]` | A folder's children sorted by name (byte order), folders with a trailing `/`; a file alone. `-l`: type, size and label of the current version, modification time (UTC), flags `r` read-only, `p` protected, `s` sealed, `t` in the trash. `-a`: with nodes in the trash, marked `(in trash)` |
 | `tree [PATH]` | The folder and everything in it, indented |
 | `stat PATH` | ID, type, path, role, flags, times, the current version (label, size, media type, author, comment), the number of versions, node properties |
 | `cat PATH...` | The current content, streamed to stdout; a file without content prints nothing |
 | `cp SRC... DEST` | Copies within the container, in from `host:` or out to `host:` (below). Several SRCs need a folder or directory as DEST; folders and directories need `-r` |
 | `mv SRC DEST` | Renames or moves, with the same rule for DEST |
-| `mkdir PATH...` | Creates folders; `-p` creates parents and accepts existing folders |
+| `mkdir PATH...` | Creates folders; `-p` creates parents and accepts existing folders; `--seal` seals the names of the folders it creates |
 | `rmdir PATH...` | Moves empty folders to the trash (nodes already in the trash do not count) |
 | `rm PATH...` | Moves files to the trash; folders need `-r`; `-f` ignores missing paths |
 | `sign PATH...` | Signs the current version of each file with an Ed25519 key (below). `--container` signs the whole container instead. `--key FILE` (or `AMQHORA_KEY`), `--passphrase-file FILE`, `--signer NAME` |
 | `verify [PATH...]` | Checks signatures: without PATH every one in the container, with PATH those of every version of the files. `--public-key FILE` (repeatable) names trusted keys |
+| `keys` | Lists the passwords and unlock keys: ID, kind (`argon2id` for a password, `raw` for an unlock key), time, label; never a secret. Also `keys list` |
+| `keys add` | Adds a password (`--new-password`, asked twice on the terminal, or `--new-password-file FILE`) or an unlock key (`--new-unlock-key-file FILE`), with `--label TEXT` |
+| `keys remove ID` | Removes a password or unlock key; the last one stays (`LAST_KEY`) |
+| `keys generate FILE` | Writes a new random unlock key to a new file, mode 0600; needs no container |
+| `rekey` | Replaces the data key; only the new password or unlock key opens the container afterwards (below). `--yes` skips the question |
+| `seal PATH...` | Seals what is stored under each path: names, content, comments and authors; `seal /` seals everything |
 | `completion SHELL` | Writes the autocompletion script for `bash`, `zsh`, `fish` or `powershell` to stdout; needs no container. `amqhora completion SHELL --help` says how to load it |
 
 `cp` by direction:
@@ -114,12 +122,13 @@ usage error. `mv` between `host:` and the container is 📐.
 | Direction | What it does |
 |---|---|
 | Container to container | The library's copy (new IDs, one version, no history). Into DEST if it is an existing folder, else to DEST's parent under DEST's name. If a file of that name is there already, the source's current content becomes a new version of it, with the source's media type (`-m`, `--author`), as `cp host:` does. A source without content gives it an empty version with its own media type; if it has no content either, nothing changes (`unchanged`) |
-| `cp host:SRC... DEST` | An existing file DEST gets a new version; into an existing folder DEST (or one written with a trailing `/`) files are created or updated by name; otherwise a new file is made at DEST. `host:-` reads stdin. `-m` comment, `--author`, `--type`, `-p` creates missing folders, `-r` copies directories |
+| `cp host:SRC... DEST` | An existing file DEST gets a new version; into an existing folder DEST (or one written with a trailing `/`) files are created or updated by name; otherwise a new file is made at DEST. `host:-` reads stdin. `-m` comment, `--author`, `--type`, `-p` creates missing folders, `-r` copies directories, `--seal` seals the content and new names, `--seal-content` only the content |
 | `cp SRC... host:DEST` | Copies files out; `host:-` is stdout. `-r` copies folders to local directories. Existing local files are never overwritten without `-f/--force` |
 | `cp host:A host:B` | A usage error: use your shell |
 
-`--type` and `-p` only apply from `host:`, `-m` and `--author` only into the
-container, and `-f` only to `host:`; elsewhere they are usage errors.
+`--type`, `-p`, `--seal` and `--seal-content` only apply from `host:`, `-m`
+and `--author` only into the container, and `-f` only to `host:`; elsewhere
+they are usage errors.
 
 A file keeps its previous versions only as its `keep_copies` setting says; new
 files keep none (SPECIFICATION 2.3), so writing a new version over a file
@@ -127,8 +136,7 @@ replaces its content unless the file keeps copies.
 
 Nothing is deleted for good: `rm` and `rmdir` move nodes to the trash, with
 everything in them. Commands for the trash, history, properties, search,
-exchange, maintenance and keys (`unlock`, `seal`, `keys`) are 📐
-([TODO.md](../TODO.md)).
+exchange and maintenance are 📐 ([TODO.md](../TODO.md)).
 
 Details:
 
@@ -159,8 +167,8 @@ Details:
   container names only if an export to a folder could (on every platform):
   no `\ : * ? " < > |`, no dot or space at the end, no name Windows
   reserves such as `CON` or `nul.txt`, and no two names in one folder that
-  differ only in case. A sealed name shown as `?<ID>` is never one. Any
-  other name fails with `UNPORTABLE_NAME` before anything is written; a
+  differ only in case. A sealed name needs the key (`LOCKED` without it)
+  and is checked once unsealed. Any other name fails with `UNPORTABLE_NAME` before anything is written; a
   local name of your own (`cp /CON host:con.txt`) is fine.
 - **Several paths.** `cat`, `cp`, `mkdir`, `rmdir` and `rm` work through
   their paths in order and stop at the first error; what came before it is
@@ -183,11 +191,10 @@ Details:
 - **`mv` to a new name** is one operation of the library, `move_as`, also
   into another folder: it succeeds whole or changes nothing, and only the
   target folder's names count.
-- **Encrypted containers.** Sealed names show as `?<ID>` while the container
-  is locked, and reading sealed content fails with `LOCKED`. Writing never
-  unseals: `cp` onto a file whose current version is sealed writes a sealed
-  version, which needs the key, so it fails with `LOCKED` and changes
-  nothing. Unlocking comes with the key commands (📐).
+- **Encrypted containers.** Writing never unseals: `cp` onto a file whose
+  current version is sealed, or of a file with sealed content onto another
+  file, writes a sealed version, which needs the key. See
+  [Encryption](#encryption).
 - **Directories in `cp -r host:…`** are read in name order. A link given
   on the command line is followed; links inside a directory are not (one
   to a directory could lead back up) and are skipped, as is anything that
@@ -335,18 +342,200 @@ No signatures at all is `no signatures`, a success without `--public-key`.
 ### Sealed versions
 
 The signature of a sealed version covers MACs of its comment and author
-instead of the text (SPECIFICATION 2.10), which need the key. The command
-line cannot unlock yet, so signing a sealed version that has a comment or
-an author fails with `LOCKED` and stores nothing, and `verify` reports a
-signature of such a version as `unverified` (`LOCKED`). A sealed version
+instead of the text (SPECIFICATION 2.10), which need the key. `sign` of
+such a version unlocks the container as any command that needs the key
+does ([Encryption](#encryption)): with `--password-file` or
+`--unlock-key-file`, else with a password asked on the terminal; without
+either it fails with `LOCKED` and stores nothing. `verify` only shows, so
+it unlocks only with a secret given by option or environment; without one
+it reports such a signature as `unverified` (`LOCKED`). A sealed version
 without comment and author is signed and verified while locked: the
 payload holds only its hash, size, media type and time.
+
+## Encryption
+
+Field encryption (SPECIFICATION 2.11) seals single values in the
+container: names, content, and the comment and author of versions. The
+tree, sizes, times, media types, flags, roles, properties and signatures
+stay readable. A sealed name or comment reads as empty while the container
+is locked, and sealed content cannot be read at all.
+
+One random data key seals everything. The container stores it only
+wrapped, once per way of unlocking:
+
+- a **password** (`argon2id`): 1 to 1,024 bytes of UTF-8, stretched with
+  Argon2id;
+- an **unlock key** (`raw`): 256 random bits, e.g. a recovery key kept
+  offline or in a password manager.
+
+The SSH or Ed25519 key of `sign` cannot unlock a container: an unlock key
+is a secret of its own.
+
+```sh
+amqhora keys add --new-password --label Jane          # asks twice; the first creates the data key
+amqhora mkdir --seal /Private                          # asks for the password
+amqhora cp --seal host:salary.xlsx /Private/           # content and name sealed
+amqhora seal /Docs                                     # seals what is stored under /Docs
+amqhora --password-file ~/.amqhora-pw cat /Private/salary.xlsx > salary.xlsx
+```
+
+### Secrets
+
+The secret that unlocks the container is never an argument value. It comes
+from one of:
+
+- `--password-file FILE` (or `AMQHORA_PASSWORD_FILE`): the first line,
+  without its line break;
+- `--unlock-key-file FILE` (or `AMQHORA_UNLOCK_KEY_FILE`): exactly 32
+  bytes, or 64 hex digits with white space around them allowed;
+- without either, a prompt on the terminal, without echo, if stdin is a
+  terminal.
+
+Both options may stand anywhere on the line. Giving both files is a usage
+error. Without any of them a command that needs
+the key fails with `LOCKED`, and the message names the options. A wrong
+password or key is `WRONG_KEY`; a key file that is not 32 bytes or 64 hex
+digits (an SSH key, for example) is `INVALID_KEY`. The secrets are wiped from
+memory after use. The names differ from `sign --key` and
+`--passphrase-file` on purpose: those are the signing key and its
+passphrase.
+
+Unlocking is lazy. Opening a container leaves it locked, and the secret is
+read, the password asked for and Argon2id run only once a command meets
+something sealed:
+
+- **Needs the key:** a sealed name on a path given (a path through a sealed
+  folder, or a new plain name in a folder with sealed names, which only the
+  key can compare), sealed content (`cat`, `cp`), anything that seals
+  (`--seal`, `mkdir --seal`, `seal`, a new version of sealed content,
+  `rekey`), adding a second key or removing one, and `sign` of a sealed
+  version with a comment or author. These ask on the terminal.
+- **Shows more with the key:** `ls`, `tree`, `stat` and `verify` show
+  sealed names, comments and authors, and verify sealed versions, only if a
+  secret is given by option or environment. They never ask; without a
+  secret a sealed name shows as `?<ID>` (`null` in JSON) and a comment or
+  author as missing.
+
+A command that touches nothing sealed runs as on a container without keys,
+also without a terminal, and never reads the secret files.
+
+### Commands
+
+| Command | Needs the key | Notes |
+|---|---|---|
+| `keys`, `keys list` | No | Lists the wrappings: ID, kind, time, label |
+| `keys add` | Only if the container has a key already | Exactly one of `--new-password` (asked twice on the terminal; both must match), `--new-password-file FILE`, `--new-unlock-key-file FILE`; `--label TEXT` (at most 1 KiB). Prints the new ID |
+| `keys remove ID` | Yes | `NOT_FOUND` for an unknown ID; the last password or key stays (`LAST_KEY`) |
+| `keys generate FILE` | No container | 32 bytes from the operating system's random source, as 64 hex digits and a line break, into a new file with mode 0600; an existing file is `EXISTS` and stays as it was. It changes no container |
+| `rekey` | Yes | The new secret as for `keys add`. Makes a new data key, wrapped only with the new secret, removes every other password and unlock key, and seals everything sealed again. Asks for confirmation on a terminal; without one, `--yes` is required |
+| `seal PATH...` | Yes | Names (never the root's), the content, comments and authors of every version, and previews, of each node and everything below it, the trash included. `seal /` seals the container |
+| `cp --seal host:…` | Yes | Seals the content, comment and author of every version written, and the names of the files and folders it creates (also with `-r` and `-p`). `--seal-content` seals only the content, comment and author |
+| `mkdir --seal` | Yes | Seals the names of the folders it creates (with `-p` also the parents) |
+
+What happens to what is sealed:
+
+- **Writing never unseals.** A new version of a file whose current version
+  is sealed is sealed, also without `--seal`; so is a version that `cp`
+  within the container copies from sealed content. A file renamed or
+  moved keeps its name sealed. A copy within the container keeps sealed
+  names and content sealed.
+- **What is stored stays as it is** unless `seal` seals it: `cp --seal`
+  onto an existing file seals the new version, not the file's name or older
+  versions.
+- **`rekey` is final.** Whoever knew a removed password or unlock key, or
+  kept the old data key, cannot read what is sealed from now on; a copy of
+  the file made before still opens with the old secrets. A version signed
+  while sealed blocks it (`SIGNED`): its signature covers the stored hash,
+  which changes. To change a password without revoking anything, add the
+  new one and remove the old one.
+- **`seal` and signatures.** A version signed while plain cannot be sealed
+  (`SIGNED`): the signature covers its plain hash. `seal` then seals
+  nothing under that path, and its message names the signed versions. To
+  seal such a file from now on, write a new version with `cp --seal-content
+  host:FILE PATH`; the signed version stays plain, and readable without the
+  key, as long as it exists.
+- **Nothing unseals**: the format has no operation for it.
+
+### Example: seal a folder and read it back
+
+This seals `/Private` in `example.amqhora` with a password for daily use
+and an unlock key for recovery.
+
+1. Make the recovery key. Keep the file somewhere safe, away from the
+   container: whoever has it can read everything sealed.
+
+   ```sh
+   amqhora keys generate ~/.config/amqhora/example.key
+   ```
+
+2. Add a password. It is asked twice; the first password or key creates
+   the data key, so nothing needs unlocking yet. This prints `added
+   password 01a269e3-2436-79bc-b3ab-911e2aa0ec10`.
+
+   ```sh
+   amqhora --file example.amqhora keys add --new-password --label Jane
+   ```
+
+3. Add the recovery key. This needs the container unlocked, so it asks for
+   the password first.
+
+   ```sh
+   amqhora --file example.amqhora keys add --label "recovery key" \
+     --new-unlock-key-file ~/.config/amqhora/example.key
+   amqhora --file example.amqhora keys
+   ```
+
+   ```text
+   01a269e3-2436-79bc-b3ab-911e2aa0ec10  argon2id  2026-12-12T10:53:43.350Z  Jane
+   01a269e3-24d5-74fb-9e33-250e96cb79c6  raw       2026-12-12T10:53:43.509Z  recovery key
+   ```
+
+4. Seal the folder and everything in it (asks for the password):
+
+   ```sh
+   amqhora --file example.amqhora seal /Private
+   ```
+
+   It prints `sealed /Private`. A file in it that was signed while plain
+   stops it with `SIGNED`, and nothing is sealed (see above).
+
+5. Without a secret, the folder's name is hidden and its content locked:
+
+   ```sh
+   amqhora --file example.amqhora ls -l
+   ```
+
+   ```text
+   folder            - -        2026-12-12T10:53:43.314Z --s- ?01a269e3-2412-7540-a64e-3b6e559a77d8/
+   file              8 1        2026-12-12T10:53:43.333Z ---- readme.md
+   ```
+
+   `cat /Private/notes.md` asks for the password on a terminal; in a script
+   without a secret it fails with `LOCKED`.
+
+6. Read it back with either secret:
+
+   ```sh
+   amqhora --file example.amqhora --unlock-key-file ~/.config/amqhora/example.key cat /Private/notes.md
+   amqhora --file example.amqhora --unlock-key-file ~/.config/amqhora/example.key ls -l
+   ```
+
+   The second shows `Private/` with the flag `s`.
+
+In scripts, the variables keep the secret off the command line:
+
+```sh
+export AMQHORA_FILE=example.amqhora AMQHORA_UNLOCK_KEY_FILE=~/.config/amqhora/example.key
+amqhora cp --seal host:report.pdf /Private/
+amqhora cat /Private/report.pdf > report.pdf
+```
 
 ## Output and `--json`
 
 Commands that change the container print nothing (`cp` from `host:` prints
 one line per file it wrote, `cp` within the container one per file it
-updated or left unchanged, `sign` one per signature). With `--json`, which may stand anywhere on the line, every
+updated or left unchanged, `sign` one per signature, `seal` one per path it
+sealed). With `--json`, which may stand anywhere on the line, every
 command prints one JSON document on stdout; `cat`, and `cp` to `host:-`, write
 the content itself and use `--json` for errors only. Times are UTC in ISO
 8601 with milliseconds (`2026-12-11T09:30:00.000Z`), IDs UUIDs, sizes bytes.
@@ -354,7 +543,7 @@ A value that is not set is `null`. These field names are stable:
 
 | Command | Document |
 |---|---|
-| `init`, `info` | `container_id`, `format_version`, `min_reader_version`, `created_at`, `created_by`, `document_type`, `chunk_size`, `title`, `purpose`; `init` adds `file` |
+| `init`, `info` | `container_id`, `format_version`, `min_reader_version`, `created_at`, `created_by`, `document_type`, `chunk_size`, `title`, `purpose`, `keys` (the number of passwords and unlock keys); `init` adds `file` |
 | `ls` | `path`, `entries`: `name`, `path`, `id`, `type` (`root`, `folder`, `file`), `size`, `version`, `media_type`, `modified`, `read_only`, `protected`, `sealed`, `in_trash` |
 | `tree` | The node: `name`, `type`, `id`, and for folders `children`, each the same; the top one adds `path` |
 | `stat` | `id`, `type`, `name`, `path`, `role`, `read_only`, `protected`, `sealed_name`, `in_trash`, `keep_copies`, `change_count`, `created_at`, `updated_at`, `changed_at`, `versions` (a count), `head` (`id`, `label`, `size`, `media_type`, `author`, `comment`, `created_at`, `sealed`, `hash`), `properties` |
@@ -365,9 +554,16 @@ A value that is not set is `null`. These field names are stable:
 | `mkdir` | `created`: `path`, `id` (with `-p` also the parents it made) |
 | `rm`, `rmdir` | `trashed`: `path`, `id`; `rm` adds `missing`, the paths `-f` skipped |
 | `sign` | `signatures`: `id`, `scope` (`version`, `container`), `path`, `version_id`, `version` (the label), `current`, `scheme`, `signer`, `public_key` (hex), `ssh_public_key`, `created_at`; the first four after `scope`, and `current`, are `null` for the container |
+| `keys`, `keys list` | `keys`: `id`, `key_id` (the data key it unlocks), `kdf` (`argon2id`, `raw`), `label`, `created_at` |
+| `keys add` | The new key, as one entry of `keys` |
+| `keys remove` | `removed`: the ID |
+| `keys generate` | `file` |
+| `rekey` | `key`: the new key, as one entry of `keys`; `removed`: the IDs of the others |
+| `seal` | `sealed`: `path`, `id` |
 | `verify` | `signatures`: as for `sign`, and `status` (`valid`, `changed`, `invalid`, `unverified`), `trusted` (`null` without `--public-key`), `error` (`code`, `message` if `unverified`); `untrusted`: the PATHs, or `container`, without a valid signature by a trusted key (`null` without `--public-key`); `ok`. A failing `verify` writes this document to stdout and the error to stderr |
 
-A sealed name read while locked is `null`.
+A sealed name read while locked is `null`, and so are a sealed version's
+`comment` and `author`.
 
 ## Exit codes and errors
 
@@ -375,7 +571,7 @@ A sealed name read while locked is `null`.
 |---|---|
 | 0 | Success |
 | 1 | The operation failed: `amqhora: CODE: message` on stderr, or `{"error":{"code":…,"message":…}}` with `--json`. A failing `verify` prints its report on stdout first |
-| 2 | Wrong usage (unknown option, missing argument, no container file, an unknown location prefix, `host:` where it does not belong, no passphrase for a protected key without a terminal) |
+| 2 | Wrong usage (unknown option, missing argument, no container file, an unknown location prefix, `host:` where it does not belong, no passphrase for a protected key without a terminal, both `--password-file` and `--unlock-key-file`, no new password without a terminal or two that differ, `rekey` without `--yes` or confirmation) |
 
 Usage errors are written as clap writes its own (`error: …`). Those the
 command line finds itself, such as a location prefix where it does not
@@ -385,8 +581,8 @@ belong, come as `{"error":{"code":"USAGE",…}}` with `--json`; clap's own
 CODE is the library's code wherever the format has one, the same in every
 implementation: `NOT_FOUND`, `NAME_TAKEN`, `IN_TRASH`, `NOT_A_FOLDER`,
 `NOT_A_FILE`, `NOT_WRITABLE`, `NOT_DELETABLE`, `IS_ROOT`, `CYCLE`,
-`INVALID_NAME`, `INVALID_MEDIA_TYPE`, `LOCKED`, `NOT_A_CONTAINER`,
-`CORRUPT` and the others of
+`INVALID_NAME`, `INVALID_MEDIA_TYPE`, `LOCKED`, `WRONG_KEY`, `LAST_KEY`,
+`NOT_ENCRYPTED`, `SIGNED`, `NOT_A_CONTAINER`, `CORRUPT` and the others of
 [SPECIFICATION.md, section 3.2](../SPECIFICATION.md#3-operations-and-errors).
 Messages name nodes by their path (`/` for the root), never by ID. The
 command line adds its own for what the format does not cover:
@@ -403,7 +599,7 @@ command line adds its own for what the format does not cover:
 | `UNPORTABLE_NAME` | `cp` to `host:` of a name that is not a portable file name (above); nothing is written |
 | `TOO_LARGE_FOR_ZIP` 📐 | An export to a ZIP file cannot hold a name or the size |
 | `SIGNING`, `SIGNER` | A signature was discarded because the container changed while signing, or the signer failed |
-| `INVALID_KEY` | A file of `--key` or `--public-key` is not a key the command line can use (above) |
+| `INVALID_KEY` | A file of `--key` or `--public-key` is not a key the command line can use (above), a file of `--unlock-key-file` or `--new-unlock-key-file` is not 32 bytes or 64 hex digits, or a password is not UTF-8. The format's `INVALID_KEY` (a password longer than 1,024 bytes or empty) has the same name |
 | `WRONG_PASSPHRASE` | The passphrase of the `--key` file is wrong |
 | `INVALID_SIGNATURE` | `verify` found a signature that is `invalid`, or a `changed` container signature |
 | `NO_TRUSTED_SIGNATURE` | `verify --public-key` found no valid signature by a trusted key of a PATH's current version, or of the container |

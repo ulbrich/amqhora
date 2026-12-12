@@ -4,12 +4,15 @@
 mod args;
 mod commands;
 mod content;
+mod encryption;
 mod keys;
 mod output;
 mod paths;
 mod secret;
 mod signing;
+mod unlock;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
@@ -22,7 +25,10 @@ fn main() -> ExitCode {
     if let Cmd::Completion(a) = &cli.command {
         return completion(a.shell);
     }
-    let result = execute(cli.file, cli.command);
+    let result = match &cli.command {
+        Cmd::Keys(args::KeysArgs { command: Some(args::KeysCmd::Generate(a)) }) => encryption::generate(a),
+        _ => execute(cli.file, cli.password_file, cli.unlock_key_file, cli.command),
+    };
     match result {
         Ok(Report::Done { text, json }) => {
             output::print(cli.json, &text, &json);
@@ -42,13 +48,20 @@ fn main() -> ExitCode {
 }
 
 /// Runs a command on the container `file`: the usage checks first, then
-/// the container is opened (created by `init`), then the command runs.
-fn execute(file: Option<std::path::PathBuf>, command: Cmd) -> Result<Report, Failure> {
+/// the container is opened (created by `init`), then the command runs. The
+/// secret files are read only if the command needs the data key.
+fn execute(
+    file: Option<PathBuf>,
+    password_file: Option<PathBuf>,
+    unlock_key_file: Option<PathBuf>,
+    command: Cmd,
+) -> Result<Report, Failure> {
     let Some(file) = file else {
         return Err(Failure::usage(
             "no container file: give -f/--file PATH or set the environment variable AMQHORA_FILE",
         ));
     };
+    unlock::init(password_file, unlock_key_file, &file)?;
     let locations = check_locations(&command)?;
     match command {
         Cmd::Init(a) => commands::init(&file, a),
@@ -89,7 +102,8 @@ fn check_locations(command: &Cmd) -> Result<Vec<paths::Location>, Failure> {
     use paths::{Location, in_container, locate};
     let only = |name: &str, args: &[&String]| args.iter().try_for_each(|a| in_container(name, a));
     match command {
-        Cmd::Init(_) | Cmd::Info | Cmd::Completion(_) => {}
+        Cmd::Init(_) | Cmd::Info | Cmd::Completion(_) | Cmd::Keys(_) | Cmd::Rekey(_) => {}
+        Cmd::Seal(a) => only("seal", &a.paths.iter().collect::<Vec<_>>())?,
         Cmd::Ls(a) => only("ls", &[&a.path])?,
         Cmd::Tree(a) => only("tree", &[&a.path])?,
         Cmd::Stat(a) => only("stat", &[&a.path])?,
@@ -134,5 +148,8 @@ fn run(
         Cmd::Rm(a) => commands::rm(c, a),
         Cmd::Sign(a) => signing::sign(c, a),
         Cmd::Verify(a) => signing::verify(c, a),
+        Cmd::Keys(a) => encryption::keys(c, a),
+        Cmd::Rekey(a) => encryption::rekey(c, a),
+        Cmd::Seal(a) => encryption::seal(c, a),
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use amqhora::{Code, Container, Id, Scheme, Signature, SignatureStatus, SigningKey, Version};
+use amqhora::{Code, Container, Id, Scheme, Signature, SignatureStatus, SigningKey};
 use serde::Serialize;
 
 use crate::args::{SignArgs, VerifyArgs};
@@ -116,7 +116,9 @@ pub fn sign(c: &Container, a: SignArgs) -> Result<Report, Failure> {
     let mut ids = Vec::new();
     let mut text = String::new();
     if a.container {
-        ids.push(c.signatures().sign_container(&key, &signer)?);
+        let reason = "the container has sealed versions with a comment or author, whose MACs the signature \
+                      covers; signing it needs the key";
+        ids.push(crate::unlock::retry(c, reason, || c.signatures().sign_container(&key, &signer))?);
         text.push_str("signed the container\n");
     }
     for path in &a.paths {
@@ -127,7 +129,10 @@ pub fn sign(c: &Container, a: SignArgs) -> Result<Report, Failure> {
         let Some(head) = n.head else {
             return Err(Failure::new(Code::NotFound, "has no version to sign").at(path));
         };
-        let id = c.signatures().sign_version(n.id, head, &key, &signer).map_err(|e| locked(e, c, head, path))?;
+        let reason = "the version is sealed and has a comment or author, whose MACs the signature covers; \
+                      signing it needs the key";
+        let id = crate::unlock::retry(c, reason, || c.signatures().sign_version(n.id, head, &key, &signer))
+            .map_err(|f| f.at(path))?;
         let label = c.version(head)?.label;
         text.push_str(&format!("signed {}, version {label}\n", paths::path_of(c, n.id)?));
         ids.push(id);
@@ -141,17 +146,6 @@ pub fn sign(c: &Container, a: SignArgs) -> Result<Report, Failure> {
         })
         .collect::<Result<_, _>>()?;
     Report::new(text, &SignReport { signatures })
-}
-
-/// A failed signing of the sealed version `head`: `LOCKED` says why.
-fn locked(e: amqhora::Error, c: &Container, head: Id, path: &str) -> Failure {
-    let mut f = Failure::from(e);
-    if f.code == ErrorCode::Format(Code::Locked) && c.version(head).is_ok_and(|v: Version| v.sealed) {
-        f.message = "the version is sealed and has a comment or author, whose MACs the signature covers; \
-                     signing it needs the key"
-            .into();
-    }
-    f.at(path)
 }
 
 /// What `verify` reports.
@@ -222,7 +216,8 @@ pub fn verify(c: &Container, a: VerifyArgs) -> Result<Report, Failure> {
             .as_deref()
             .and_then(|k| <[u8; 32]>::try_from(k).ok())
             .is_some_and(|k| s.scheme == Scheme::Ed25519 && trusted_keys.contains(&k));
-        let (status, error) = match c.signatures().verify(s.id) {
+        // a sealed version's comment and author need the key, if one is given
+        let (status, error) = match crate::unlock::retry_if_given(c, || c.signatures().verify(s.id))? {
             Ok(status) => (status.as_str(), None),
             Err(e) => {
                 let f = Failure::from(e);

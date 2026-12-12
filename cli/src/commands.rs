@@ -52,6 +52,8 @@ struct InfoReport {
     chunk_size: u64,
     title: Option<String>,
     purpose: Option<String>,
+    /// The number of passwords and unlock keys; 0 if nothing can be sealed.
+    keys: usize,
 }
 
 impl InfoReport {
@@ -67,12 +69,14 @@ impl InfoReport {
             chunk_size: i.chunk_size,
             title: c.properties().get("title")?,
             purpose: c.properties().get("purpose")?,
+            keys: c.encryption().keys()?.len(),
         })
     }
 
     /// One line per field that has a value.
     fn text(&self) -> String {
         let chunk_size = self.chunk_size.to_string();
+        let keys = if self.keys == 0 { "none".to_string() } else { self.keys.to_string() };
         let lines = [
             ("container id", Some(&self.container_id)),
             ("format version", Some(&self.format_version)),
@@ -83,6 +87,7 @@ impl InfoReport {
             ("chunk size", Some(&chunk_size)),
             ("title", self.title.as_ref()),
             ("purpose", self.purpose.as_ref()),
+            ("keys", Some(&keys)),
         ];
         lines.into_iter().filter_map(|(k, v)| v.map(|v| format!("{:<19}{v}\n", format!("{k}:")))).collect()
     }
@@ -127,6 +132,7 @@ struct Entry {
 
 impl Entry {
     fn new(c: &Container, node: Node, path: String) -> Result<Entry, Failure> {
+        let node = paths::reveal(c, node, false)?;
         let head = match node.head {
             Some(h) => Some(c.version(h).map_err(|e| Failure::from(e).at(&path))?),
             None => None,
@@ -194,6 +200,7 @@ pub fn ls(c: &Container, a: LsArgs) -> Result<Report, Failure> {
         children
             .into_iter()
             .map(|child| {
+                let child = paths::reveal(c, child, false)?;
                 let p = paths::join(&path, &paths::name(&child));
                 Entry::new(c, child, p)
             })
@@ -218,7 +225,7 @@ struct TreeReport {
 }
 
 pub fn tree(c: &Container, a: TreeArgs) -> Result<Report, Failure> {
-    let n = paths::lookup(c, &a.path)?;
+    let n = paths::reveal(c, paths::lookup(c, &a.path)?, false)?;
     let path = paths::path_of(c, n.id)?;
     let mut text = format!("{path}\n");
     let mut report = tree_report(c, &n, "", &mut text)?;
@@ -234,7 +241,8 @@ fn tree_report(c: &Container, n: &Node, indent: &str, text: &mut String) -> Resu
     if n.is_file() {
         return Ok(v);
     }
-    let children = c.children(n.id)?;
+    let children =
+        c.children(n.id)?.into_iter().map(|child| paths::reveal(c, child, false)).collect::<Result<Vec<_>, _>>()?;
     let mut list = Vec::with_capacity(children.len());
     for (i, child) in children.iter().enumerate() {
         let last = i + 1 == children.len();
@@ -285,10 +293,10 @@ struct HeadReport {
 }
 
 pub fn stat(c: &Container, a: StatArgs) -> Result<Report, Failure> {
-    let n = paths::lookup(c, &a.path)?;
+    let n = paths::reveal(c, paths::lookup(c, &a.path)?, false)?;
     let path = paths::path_of(c, n.id)?;
     let head = match n.head {
-        Some(h) => Some(c.version(h)?),
+        Some(h) => Some(paths::reveal_version(c, c.version(h)?)?),
         None => None,
     };
     let versions = if n.is_file() { c.versions(n.id)?.len() } else { 0 };
@@ -377,14 +385,14 @@ pub fn mkdir(c: &Container, a: MkdirArgs) -> Result<Report, Failure> {
     let mut created = Vec::new();
     for path in &a.paths {
         if a.parents {
-            created.extend(paths::ensure_folder(c, path)?.1);
+            created.extend(paths::ensure_folder(c, path, a.seal)?.1);
             continue;
         }
         let Some((parent, name)) = paths::split(path) else {
             return Err(Failure::new(Code::IsRoot, "the root exists").at(path));
         };
         let p = paths::folder(c, parent)?;
-        let id = c.create_folder(p.id, name).map_err(|e| Failure::from(e).at(path))?;
+        let id = paths::create_folder(c, p.id, name, a.seal, path)?;
         created.push((paths::path_of(c, id)?, id));
     }
     let created = created.into_iter().map(|(path, id)| NodeReport { path, id: id.to_string() }).collect();
@@ -422,11 +430,9 @@ fn moved(c: &Container, source: String, id: Id) -> Result<Report, Failure> {
 }
 
 /// The options of a new version: the comment and author from `-m` and
-/// `--author`, and sealed if the version it follows is sealed, so that
-/// writing never unseals a file. The command line cannot unlock, so the
-/// library refuses a sealed write with `LOCKED` (see [`sealed_failure`]).
-pub fn version_options(a: &CpArgs, previous: Option<&Version>) -> VersionOptions {
-    let mut options = VersionOptions::new().sealed(previous.is_some_and(|v| v.sealed));
+/// `--author`, sealed if `sealed`.
+pub fn version_options(a: &CpArgs, sealed: bool) -> VersionOptions {
+    let mut options = VersionOptions::new().sealed(sealed);
     if let Some(m) = &a.message {
         options = options.comment(m.clone());
     }
@@ -465,6 +471,11 @@ pub fn cp(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>
         (false, dest) => {
             if a.media_type.is_some() || a.parents {
                 return Err(Failure::usage("--type and -p apply only when copying from host:"));
+            }
+            if a.seal || a.seal_content {
+                return Err(Failure::usage(
+                    "--seal and --seal-content apply only when copying from host:; use amqhora seal PATH",
+                ));
             }
             let sources: Vec<&str> = sources
                 .iter()
@@ -563,11 +574,12 @@ fn copy(c: &Container, a: &CpArgs, sources: &[&str], dest: &str) -> Result<Repor
             files.push(replace(c, a, &src, &source, &existing, &target_path)?);
             continue;
         }
-        let id = match &name {
+        let reason = "the copy has sealed names, or goes among them, which needs the key";
+        let id = crate::unlock::retry(c, reason, || match &name {
             None => c.copy(src.id, folder.id),
             Some(name) => c.copy_as(src.id, folder.id, name),
-        }
-        .map_err(|e| Failure::from(e).at(dest))?;
+        })
+        .map_err(|f| f.at(dest))?;
         let path = paths::path_of(c, id)?;
         files.push(Copied { source, path, id: id.to_string(), action: CopyAction::Copied });
     }
@@ -596,35 +608,50 @@ fn replace(c: &Container, a: &CpArgs, src: &Node, source: &str, target: &Node, p
         (None, Some(p)) => p.media_type.clone(),
         (None, None) => return Ok(copied(CopyAction::Unchanged)),
     };
-    let options = version_options(a, previous.as_ref());
+    let sealed = seal_version(c, a, previous.as_ref(), from.as_ref(), path)?;
+    let options = version_options(a, sealed);
     // without a head the reader is empty
     let reader = c.open_reader(src.id, amqhora::ReadOptions::new()).map_err(|e| Failure::from(e).at(source))?;
-    let version = c
-        .write_from(target.id, reader, &media_type, options)
-        .map_err(|e| sealed_failure(Failure::from(e), previous.as_ref()).at(path))?;
+    let version = c.write_from(target.id, reader, &media_type, options).map_err(|e| Failure::from(e).at(path))?;
     let v = c.version(version)?;
     let same_content = previous.as_ref().is_some_and(|p| p.hash == v.hash);
     Ok(copied(CopyAction::Updated { version: v.label, size: v.size, media_type: v.media_type, same_content }))
 }
 
-/// A failed write onto a file whose head is sealed: `LOCKED` says why.
-pub fn sealed_failure(mut f: Failure, previous: Option<&Version>) -> Failure {
-    if f.code == ErrorCode::Format(Code::Locked) && previous.is_some_and(|v| v.sealed) {
-        f.message = "the content is sealed; a new version must be sealed too, which needs the key".into();
+/// Whether a new version is sealed: with `--seal` or `--seal-content`, or
+/// if the version it follows, or the content it copies (`from`), is
+/// sealed, so that writing never unseals. Unlocks the container if it is
+/// (`path` names the file in messages).
+pub fn seal_version(
+    c: &Container,
+    a: &CpArgs,
+    previous: Option<&Version>,
+    from: Option<&Version>,
+    path: &str,
+) -> Result<bool, Failure> {
+    let follows = previous.is_some_and(|v| v.sealed) || from.is_some_and(|v| v.sealed);
+    let sealed = a.seal || a.seal_content || follows;
+    if sealed {
+        let reason = if follows {
+            "the content is sealed; a new version must be sealed too, which needs the key"
+        } else {
+            "sealing needs the key"
+        };
+        crate::unlock::need(c, reason).map_err(|f| f.at(path))?;
     }
-    f
+    Ok(sealed)
 }
 
 pub fn mv(c: &Container, a: MvArgs) -> Result<Report, Failure> {
     let src = paths::lookup(c, &a.src)?;
     let source = paths::path_of(c, src.id)?;
     let (folder, name) = destination(c, &a.dest)?;
-    match name {
+    crate::unlock::retry(c, paths::SEALED_IN_FOLDER, || match &name {
         None => c.move_node(src.id, folder.id),
         // a new name, in the same folder or another, is one change
-        Some(name) => c.move_as(src.id, folder.id, &name),
-    }
-    .map_err(|e| Failure::from(e).at(&a.dest))?;
+        Some(name) => c.move_as(src.id, folder.id, name),
+    })
+    .map_err(|f| f.at(&a.dest))?;
     moved(c, source, src.id)
 }
 

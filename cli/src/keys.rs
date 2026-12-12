@@ -126,6 +126,59 @@ fn openssh_private(path: &Path, text: &str, passphrase_file: Option<&Path>) -> R
     Ok(PrivateKey { seed, comment: (!comment.is_empty()).then_some(comment) })
 }
 
+/// The unlock key of `--unlock-key-file` or `--new-unlock-key-file`: a
+/// 256-bit key that unwraps the container's data key (a `raw` wrapping), as
+/// a file of exactly 32 bytes or 64 hex digits (surrounding white space
+/// allowed). An SSH key cannot unlock a container: it is refused with a
+/// message that says so.
+pub fn unlock_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, Failure> {
+    let bytes = read_small(path)?;
+    if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+        return Ok(Zeroizing::new(key));
+    }
+    let text = std::str::from_utf8(&bytes).unwrap_or_default().trim();
+    if let Some(key) = hex32(text) {
+        return Ok(key);
+    }
+    if text.starts_with("-----BEGIN ") || text.starts_with("ssh-") {
+        return Err(invalid(
+            path,
+            "is an SSH or other signing key, which cannot unlock a container; an unlock key is a secret of \
+             its own: 32 bytes or 64 hex digits (amqhora keys generate FILE makes one)",
+        ));
+    }
+    Err(invalid(path, "is not an unlock key: give a file of 32 bytes or of 64 hex digits"))
+}
+
+/// Writes a new unlock key to `path`: 32 bytes from the operating system's
+/// random source, as 64 hex digits and a line break. The file must not
+/// exist (`EXISTS`); on Unix only its owner may read it (mode 0600) from the
+/// start.
+pub fn generate_unlock_key(path: &Path) -> Result<(), Failure> {
+    use std::io::Write;
+    let mut key = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut key[..])
+        .map_err(|e| Failure::new(ErrorCode::Internal, format!("no random bytes from the system: {e}")))?;
+    // written into wiped memory directly: no copy of the key stays behind
+    let mut text = Zeroizing::new(String::with_capacity(65));
+    for b in key.iter() {
+        let _ = std::fmt::Write::write_fmt(&mut *text, format_args!("{b:02x}"));
+    }
+    text.push('\n');
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path).map_err(|e| Failure::from(e).local(path))?;
+    let written = file.write_all(text.as_bytes()).and_then(|_| file.sync_all());
+    if let Err(e) = written {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(Failure::from(e).local(path));
+    }
+    Ok(())
+}
+
 /// 64 hex digits as 32 bytes.
 fn hex32(text: &str) -> Option<Zeroizing<[u8; 32]>> {
     let t = text.as_bytes();

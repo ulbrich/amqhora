@@ -493,13 +493,19 @@ fn cp_to_host_refuses_unportable_names() {
     fs::create_dir(&out).unwrap();
     e.fails(&["cp", "/tree/fine.txt", "/tree/Fine.TXT", &host(&out)], "UNPORTABLE_NAME");
     assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
-    // a sealed name the locked container shows as ?<ID>
+    // a sealed name needs the key, which unseals it into a local name
     let hidden = c.create_folder(Id::ROOT, "hidden").unwrap();
     c.encryption().add_key(&[7; 32], "test").unwrap();
     c.create_file_with(hidden, "secret name", NodeOptions::new().sealed_name(true)).unwrap();
+    c.create_file_with(hidden, "CON", NodeOptions::new().sealed_name(true)).unwrap();
     drop(c);
     let out = e.path("hidden-out");
-    e.fails(&["cp", "-r", "/hidden", &host(&out)], "UNPORTABLE_NAME");
+    e.fails(&["cp", "-r", "/hidden", &host(&out)], "LOCKED");
+    assert!(!out.exists());
+    let key = e.local("unlock.key", &[7; 32]);
+    let key = key.display().to_string();
+    let m = e.fails(&["--unlock-key-file", &key, "cp", "-r", "/hidden", &host(&out)], "UNPORTABLE_NAME");
+    assert!(m.contains("/hidden/CON"), "{m}");
     assert!(!out.exists());
 }
 

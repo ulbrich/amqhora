@@ -71,6 +71,7 @@ dependencies = [
  "amqhora",
  "clap",
  "clap_complete",
+ "getrandom",
  "rpassword",
  "rusqlite",
  "serde",

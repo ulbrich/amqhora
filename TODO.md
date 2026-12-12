@@ -6,8 +6,9 @@ SPECIFICATION.md (sections 7 and 8.6).
 ## Command line
 
 The first set (`init`, `info`, `ls`, `tree`, `stat`, `cat`, `cp` with
-`host:` addressing, `mv`, `mkdir`, `rmdir`, `rm`, `sign`, `verify`) is in
-`cli/`. The next sets,
+`host:` addressing, `mv`, `mkdir`, `rmdir`, `rm`, `sign`, `verify`, and for
+field encryption `keys`, `rekey`, `seal`, `--seal` and the unlock options)
+is in `cli/`. The next sets,
 each with `--json`, tests that run the binary, and a row in `cli/README.md`:
 
 - **History:** `log` (versions of a file as a tree), `show` (one version),
@@ -20,9 +21,6 @@ each with `--json`, tests that run the binary, and a row in `cli/README.md`:
 - **Search:** `search` over names, properties and text content.
 - **Exchange:** `export`, `import` (folders, ZIP, SQLite Archives), `merge`.
 - **Maintenance:** `check`, `repair`, `compact`, `clean-copy`.
-- **Keys:** `unlock` (a password from a prompt or a file, never an
-  argument, as `cli/src/secret.rs` reads a key's passphrase), `seal`,
-  `keys`.
 - **`mcp`:** a Model Context Protocol server over stdio on the same commands.
 - **Other location prefixes**, e.g. ssh to other machines
   (`server:PATH`); the syntax `^[A-Za-z][A-Za-z0-9+.-]*:` is reserved for

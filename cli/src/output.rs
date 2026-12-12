@@ -156,11 +156,13 @@ pub struct Failure {
     pub code: ErrorCode,
     pub message: String,
     subject: Option<amqhora::Id>,
+    /// The message says where already: [`Failure::at`] adds no path.
+    located: bool,
 }
 
 impl Failure {
     pub fn new(code: impl Into<ErrorCode>, message: impl Into<String>) -> Failure {
-        Failure { code: code.into(), message: message.into(), subject: None }
+        Failure { code: code.into(), message: message.into(), subject: None, located: false }
     }
 
     /// A usage error: exit code 2, reported as clap reports its own.
@@ -170,7 +172,16 @@ impl Failure {
 
     /// The same failure, with the path it is about in front of the message.
     pub fn at(mut self, path: &str) -> Failure {
-        self.message = format!("{}: {}", shown(path), self.message);
+        if !self.located {
+            self.message = format!("{}: {}", shown(path), self.message);
+        }
+        self
+    }
+
+    /// The same failure, whose message needs no container path in front:
+    /// one about a secret, such as a wrong password, which no path caused.
+    pub fn located(mut self) -> Failure {
+        self.located = true;
         self
     }
 
@@ -232,7 +243,7 @@ impl From<amqhora::Error> for Failure {
             E::Format { message, .. } => message.clone(),
             _ => e.to_string(),
         };
-        Failure { code, message, subject: e.subject() }
+        Failure { code, message, subject: e.subject(), located: false }
     }
 }
 

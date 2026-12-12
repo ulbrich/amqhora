@@ -429,12 +429,14 @@ has the details and the test counts.
 ## Command line
 
 `amqhora` is a command-line tool on top of the Rust library: `init`, `info`,
-`ls`, `tree`, `stat`, `cat`, `cp`, `mv`, `mkdir`, `rmdir`, `rm`, `sign` and
-`verify`, with `--json` output and the library's error codes. `cp` addresses
+`ls`, `tree`, `stat`, `cat`, `cp`, `mv`, `mkdir`, `rmdir`, `rm`, `sign`,
+`verify`, `keys`, `rekey` and `seal`, with `--json` output and the library's error codes. `cp` addresses
 the local file system as in `scp`, with `host:PATH`; copying to an existing
 file writes a new version, both from `host:` and within the container. `rm`
 moves to the trash. `sign` and `verify` use Ed25519 keys, also OpenSSH ones.
-Error messages name nodes by path. `amqhora completion bash|zsh|fish|powershell`
+`keys`, `seal`, `rekey` and `cp --seal` manage field encryption; a password or
+an unlock key comes from a file or a prompt, never from an argument, and only
+when a command meets something sealed. Error messages name nodes by path. `amqhora completion bash|zsh|fish|powershell`
 writes a shell completion script.
 
 ```sh
@@ -444,11 +446,13 @@ amqhora init && amqhora cp -p host:draft.md /Docs/readme.md && amqhora ls -l /Do
 amqhora cp -r /Docs host:docs-copy
 amqhora sign --key ~/.ssh/id_ed25519 /Docs/readme.md
 amqhora verify --public-key ~/.ssh/id_ed25519.pub /Docs/readme.md
+amqhora keys add --new-password && amqhora cp -p --seal host:salary.xlsx /Private/
 ```
 
 [cli/README.md](cli/README.md) has the commands, the JSON fields and the exit
-codes, and a step-by-step
-[example of signing a file and checking it](cli/README.md#example-sign-a-file-and-check-it).
+codes, and step-by-step examples of
+[signing a file and checking it](cli/README.md#example-sign-a-file-and-check-it)
+and of [sealing a folder and reading it back](cli/README.md#example-seal-a-folder-and-read-it-back).
 
 ## Working on this repository
 

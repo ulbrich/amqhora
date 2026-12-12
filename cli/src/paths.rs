@@ -4,22 +4,64 @@
 //! there is nothing to escape. The only parsing here is splitting off the
 //! last name of a path that does not exist yet.
 
-use amqhora::{Code, Container, Id, Node};
+use amqhora::{Code, Container, Id, Node, NodeOptions, Version};
 
-use crate::output::Failure;
+use crate::output::{ErrorCode, Failure};
+use crate::unlock;
 
-/// The live node at `path`.
+/// Why a lookup needs the key: the library's `LOCKED` of `node_at`.
+const SEALED_ON_PATH: &str = "a name on the path may be sealed, which needs the key";
+
+/// Why creating or moving a node into a folder needs the key.
+pub const SEALED_IN_FOLDER: &str =
+    "the folder has sealed names, and comparing a name with them, or sealing one, needs the key";
+
+/// The live node at `path`. A path that may have a sealed name unlocks the
+/// container (or fails with `LOCKED`).
 pub fn lookup(c: &Container, path: &str) -> Result<Node, Failure> {
-    c.node_at(path).map_err(|e| Failure::from(e).at(path))
+    unlock::retry(c, SEALED_ON_PATH, || c.node_at(path)).map_err(|f| f.at(path))
 }
 
 /// The live node at `path`, or `None` if there is none.
 pub fn find(c: &Container, path: &str) -> Result<Option<Node>, Failure> {
-    match c.node_at(path) {
+    match lookup(c, path) {
         Ok(n) => Ok(Some(n)),
-        Err(e) if e.is(Code::NotFound) => Ok(None),
-        Err(e) => Err(Failure::from(e).at(path)),
+        Err(f) if f.code == ErrorCode::Format(Code::NotFound) => Ok(None),
+        Err(f) => Err(f),
     }
+}
+
+/// `n` again, with its name, if the name is sealed and read while locked
+/// and the container can be unlocked: with `need`, as [`unlock::need`]
+/// does (asking if no secret is given), else only with a secret given.
+pub fn reveal(c: &Container, n: Node, need: bool) -> Result<Node, Failure> {
+    if !n.name_sealed || n.name.is_some() {
+        return Ok(n);
+    }
+    let unlocked = if need {
+        unlock::need(c, "the name is sealed, which needs the key")?;
+        true
+    } else {
+        unlock::want(c)?
+    };
+    if unlocked { Ok(c.node(n.id)?) } else { Ok(n) }
+}
+
+/// `v` again, with its comment and author, if it is sealed and read while
+/// locked and a secret is given to unlock with.
+pub fn reveal_version(c: &Container, v: Version) -> Result<Version, Failure> {
+    if v.sealed && !c.encryption().is_unlocked() && unlock::want(c)? { Ok(c.version(v.id)?) } else { Ok(v) }
+}
+
+/// Unlocks the container if the current version of `n` is sealed: reading
+/// it needs the key.
+pub fn readable(c: &Container, n: &Node, path: &str) -> Result<(), Failure> {
+    if let Some(h) = n.head
+        && c.version(h).map_err(|e| Failure::from(e).at(path))?.sealed
+    {
+        unlock::need(c, "the content is sealed, which needs the key").map_err(|f| f.at(path))?;
+    }
+    Ok(())
 }
 
 /// A path split into its parent's path and its last name; `None` for the
@@ -30,10 +72,34 @@ pub fn split(path: &str) -> Option<(&str, &str)> {
     (!name.is_empty()).then_some((parent, name))
 }
 
-/// The path of a node with a leading `/`: `/` for the root.
+/// The path of a node with a leading `/`: `/` for the root. A sealed name
+/// on it while locked, unless a secret is given to unlock with, shows as
+/// `?<ID>`, as [`name`] shows it.
 pub fn path_of(c: &Container, id: Id) -> Result<String, Failure> {
-    Ok(format!("/{}", c.path_of(id)?))
+    match c.path_of(id) {
+        Ok(p) => Ok(format!("/{p}")),
+        Err(e) if e.is(Code::Locked) => {
+            if unlock::want(c)? {
+                return Ok(format!("/{}", c.path_of(id)?));
+            }
+            let mut names = Vec::new();
+            let mut n = c.node(id)?;
+            while let Some(parent) = n.parent {
+                if names.len() > MAX_DEPTH {
+                    return Err(Failure::from(e));
+                }
+                names.push(name(&n));
+                n = c.node(parent)?;
+            }
+            names.reverse();
+            Ok(format!("/{}", names.join("/")))
+        }
+        Err(e) => Err(Failure::from(e)),
+    }
 }
+
+/// How deep a node can be: the root is level 0 (SPECIFICATION R13).
+pub const MAX_DEPTH: usize = 255;
 
 /// `parent/name` with a leading `/`.
 pub fn join(parent: &str, name: &str) -> String {
@@ -50,9 +116,21 @@ pub fn folder(c: &Container, path: &str) -> Result<Node, Failure> {
     Ok(n)
 }
 
+/// Creates the folder `name` in `parent`, its name sealed if `seal`;
+/// `path` names it in messages. Sealing, or a plain name among sealed ones,
+/// unlocks the container.
+pub fn create_folder(c: &Container, parent: Id, name: &str, seal: bool, path: &str) -> Result<Id, Failure> {
+    if seal {
+        unlock::need(c, "sealing a name needs the key").map_err(|f| f.at(path))?;
+    }
+    let options = NodeOptions::new().sealed_name(seal);
+    unlock::retry(c, SEALED_IN_FOLDER, || c.create_folder_with(parent, name, options)).map_err(|f| f.at(path))
+}
+
 /// The folder at `path`, created with every missing folder above it
-/// (`mkdir -p`). Returns the folder and the paths of the folders created.
-pub fn ensure_folder(c: &Container, path: &str) -> Result<(Node, Vec<(String, Id)>), Failure> {
+/// (`mkdir -p`), their names sealed if `seal`. Returns the folder and the
+/// paths of the folders created.
+pub fn ensure_folder(c: &Container, path: &str, seal: bool) -> Result<(Node, Vec<(String, Id)>), Failure> {
     let mut current = c.root()?;
     let mut prefix = String::new();
     let mut created = Vec::new();
@@ -62,7 +140,7 @@ pub fn ensure_folder(c: &Container, path: &str) -> Result<(Node, Vec<(String, Id
             Some(n) if n.is_file() => return Err(Failure::new(Code::NotAFolder, "is a file").at(&prefix)),
             Some(n) => n,
             None => {
-                let id = c.create_folder(current.id, name).map_err(|e| Failure::from(e).at(&prefix))?;
+                let id = create_folder(c, current.id, name, seal, &prefix)?;
                 created.push((prefix.clone(), id));
                 c.node(id)?
             }

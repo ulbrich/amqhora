@@ -91,7 +91,17 @@ impl Default for Env {
 /// The binary with no container file in its environment.
 pub fn bare(args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_amqhora"));
-    c.env_remove("AMQHORA_FILE").env_remove("AMQHORA_AUTHOR").env_remove("AMQHORA_KEY").args(args);
+    for var in [
+        "AMQHORA_FILE",
+        "AMQHORA_AUTHOR",
+        "AMQHORA_KEY",
+        "AMQHORA_KEY_PASSPHRASE_FILE",
+        "AMQHORA_PASSWORD_FILE",
+        "AMQHORA_UNLOCK_KEY_FILE",
+    ] {
+        c.env_remove(var);
+    }
+    c.args(args);
     c
 }
 

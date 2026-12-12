@@ -12,7 +12,7 @@ use amqhora::{Code, Container, Node, NodeOptions, ReadOptions};
 use serde::Serialize;
 
 use crate::args::*;
-use crate::commands::{sealed_failure, version_options};
+use crate::commands::{seal_version, version_options};
 use crate::output::{ErrorCode, Failure, Report};
 use crate::paths;
 
@@ -20,6 +20,7 @@ pub fn cat(c: &Container, a: CatArgs) -> Result<Report, Failure> {
     let mut out = io::stdout().lock();
     for path in &a.paths {
         let n = paths::lookup(c, path)?;
+        paths::readable(c, &n, path)?;
         let mut r = c.open_reader(n.id, ReadOptions::new()).map_err(|e| Failure::from(e).at(path))?;
         match io::copy(&mut r, &mut out).and_then(|_| out.flush()) {
             Ok(()) => {}
@@ -191,7 +192,7 @@ pub fn put(c: &Container, file: &Path, a: &CpArgs, locals: &[&str], dest: &str) 
         }
         None if wants_folder => {
             check_into(c, dest, false, &sources)?;
-            let folder = if a.parents { paths::ensure_folder(c, dest)?.0 } else { paths::lookup(c, dest)? };
+            let folder = if a.parents { paths::ensure_folder(c, dest, a.seal)?.0 } else { paths::lookup(c, dest)? };
             for s in &sources {
                 p.put_in(&folder, s)?;
             }
@@ -199,7 +200,7 @@ pub fn put(c: &Container, file: &Path, a: &CpArgs, locals: &[&str], dest: &str) 
         None => {
             let Some((parent, name)) = paths::split(dest) else { unreachable!("the root exists") };
             check_tree(c, &paths::join(parent, name), false, &sources[0])?;
-            let folder = if a.parents { paths::ensure_folder(c, parent)?.0 } else { paths::folder(c, parent)? };
+            let folder = if a.parents { paths::ensure_folder(c, parent, a.seal)?.0 } else { paths::folder(c, parent)? };
             let path = paths::join(&paths::path_of(c, folder.id)?, name);
             if sources[0].is_dir() {
                 p.directory(&sources[0], &folder, name, &path)?;
@@ -250,8 +251,10 @@ fn check_into(c: &Container, folder: &str, exists: bool, sources: &[Source]) -> 
 /// directory meeting a file (`NOT_A_FOLDER`), a local file meeting a folder
 /// (`NOT_A_FILE`).
 fn check_tree(c: &Container, path: &str, exists: bool, source: &Source) -> Result<(), Failure> {
-    if path.split('/').filter(|n| !n.is_empty()).count() > MAX_DEPTH {
-        return Err(Failure::new(Code::NestedTooDeep, format!("would be more than {MAX_DEPTH} levels deep")).at(path));
+    if path.split('/').filter(|n| !n.is_empty()).count() > paths::MAX_DEPTH {
+        return Err(
+            Failure::new(Code::NestedTooDeep, format!("would be more than {} levels deep", paths::MAX_DEPTH)).at(path)
+        );
     }
     let existing = if exists { paths::find(c, path)? } else { None };
     match (source, &existing) {
@@ -268,9 +271,6 @@ fn check_tree(c: &Container, path: &str, exists: bool, source: &Source) -> Resul
     }
     Ok(())
 }
-
-/// How deep a node can be: the root is level 0 (SPECIFICATION R13).
-const MAX_DEPTH: usize = 255;
 
 impl Put<'_> {
     /// Puts `source` into `folder` under its own name.
@@ -295,7 +295,7 @@ impl Put<'_> {
             Some(n) if n.is_file() => return Err(Failure::new(Code::NotAFolder, "is a file").at(path)),
             Some(n) => n,
             None => {
-                let id = self.c.create_folder(parent.id, name).map_err(|e| Failure::from(e).at(path))?;
+                let id = paths::create_folder(self.c, parent.id, name, self.a.seal, path)?;
                 self.c.node(id)?
             }
         };
@@ -326,19 +326,32 @@ impl Put<'_> {
             (None, Some(v)) => v.media_type.clone(),
             (None, None) => guess_media_type(name).to_string(),
         };
-        let options = version_options(self.a, previous.as_ref());
+        let sealed = seal_version(c, self.a, previous.as_ref(), None, path)?;
+        let seal_name = existing.is_none() && self.a.seal;
+        if seal_name {
+            crate::unlock::need(c, "sealing a name needs the key").map_err(|f| f.at(path))?;
+        }
+        let options = version_options(self.a, sealed);
         let reader: Box<dyn Read> = match source {
             Source::Stdin => Box::new(io::stdin().lock()),
             Source::Local(p) | Source::Dir(p, _) => Box::new(fs::File::open(p).map_err(|e| Failure::from(e).local(p))?),
         };
         let fail = |e: amqhora::Error| match (&e, source) {
             (amqhora::Error::Io(_), Source::Local(p) | Source::Dir(p, _)) => Failure::from(e).local(p),
-            _ => sealed_failure(Failure::from(e), previous.as_ref()).at(path),
+            _ => Failure::from(e).at(path),
         };
         let (id, version) = match &existing {
             Some(n) => (n.id, Some(c.write_from(n.id, reader, &media_type, options).map_err(fail)?)),
             None => (
-                c.create_file_from(parent, name, reader, &media_type, NodeOptions::new(), options).map_err(fail)?,
+                c.create_file_from(
+                    parent,
+                    name,
+                    reader,
+                    &media_type,
+                    NodeOptions::new().sealed_name(seal_name),
+                    options,
+                )
+                .map_err(fail)?,
                 None,
             ),
         };
@@ -447,6 +460,10 @@ pub fn get(c: &Container, file: &Path, a: &CpArgs, sources: &[&str], local: &str
         }
     }
     plan.check(file, a.force)?;
+    // sealed content needs the key: unlock before the first write
+    for (n, _) in &plan.files {
+        paths::readable(c, n, &paths::path_of(c, n.id)?)?;
+    }
     let mut files = Vec::new();
     for dir in &plan.dirs {
         match fs::create_dir(dir) {
@@ -528,6 +545,9 @@ impl Plan {
         self.dirs.push(target.clone());
         let mut taken = HashSet::new();
         for child in c.children(n.id)? {
+            // a local name needs the sealed one
+            let shown = paths::join(path, &paths::name(&child));
+            let child = paths::reveal(c, child, true).map_err(|f| f.at(&shown))?;
             let child_path = paths::join(path, &paths::name(&child));
             let local = target.join(portable(&child, &mut taken).map_err(|f| f.at(&child_path))?);
             if child.is_file() {
