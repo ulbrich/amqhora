@@ -156,6 +156,9 @@ pub use options::{
     OpenOptions,
 };
 pub use previews::{MAX_PREVIEW_PX, MIN_PREVIEW_PX, Preview, preview_media_type};
+/// The SQLite binding of this crate, for [`Container::open_app_connection`]:
+/// use it instead of a `rusqlite` of your own, so that the versions match.
+pub use rusqlite;
 pub use schema::SCHEMA_VERSION;
 pub use search::{DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchHit};
 pub use signatures::{Ed25519Signer, Scheme, Signature, SignatureStatus, SignerError, SigningKey};

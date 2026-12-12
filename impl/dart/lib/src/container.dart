@@ -5,7 +5,7 @@ import 'dart:typed_data';
 
 import 'package:meta/meta.dart' show visibleForTesting;
 import 'package:sqlite3/common.dart';
-import 'package:sqlite3/sqlite3.dart' show OpenMode, sqlite3;
+import 'package:sqlite3/sqlite3.dart' show Database, OpenMode, sqlite3;
 
 import 'chains.dart';
 import 'connection.dart';
@@ -429,15 +429,36 @@ final class AmqhoraContainer {
   /// also the second pass of a streamed write and a stream still reading,
   /// throws [ContainerClosedException], whether or not the container owns
   /// the database. Closing again does nothing.
+  ///
+  /// If the file is in WAL mode and this container owns the database, closing
+  /// switches it back to `journal_mode = DELETE` (rule R6), unless another
+  /// connection still has the file open: then it stays as it is, for the last
+  /// one to close.
   void close() {
     if (_closed) return;
     _closed = true;
     _keyHeld?.wipe();
     _keyHeld = null;
     _clearStatements();
+    final file = _ownsDatabase && !_queryOnly(_database) ? _fileOf(_database) : null;
     if (_ownsDatabase) _database.close();
+    if (file != null) _switchFromWal(file);
     closeForTesting?.call();
   }
+
+  /// Opens a new database on this container's file, for the app's own tables
+  /// (rule R12): `x_<vendor>_<name>`, with foreign keys to the core tables.
+  /// The library runs no SQL on them; this database is the app's, with what
+  /// every connection needs: foreign keys on (R3), `trusted_schema` off (R4)
+  /// and a busy timeout of 5 s, as the library's. It is read-only if the
+  /// container is ([openContainer] with `readOnly`). Close it when done.
+  ///
+  /// It uses this library's SQLite (`package:sqlite3`), so both may work on
+  /// the file at the same time in one process, from any isolate; a write
+  /// waits for the other's. A file operation and the app's SQL are two
+  /// transactions: they cannot commit together. A container in memory has no
+  /// file to open ([StateError]). See the README, "Your own tables and SQL".
+  Database openAppDatabase() => openAppDatabaseAt(appDatabaseTarget(this));
 
   /// Runs [body] in one read transaction (a savepoint inside one of the
   /// caller's), so that every read in it sees the container as it was when
@@ -2730,3 +2751,57 @@ final _hexPairs = RegExp(r'^(?:[0-9a-fA-F]{2})*$');
 /// Whether a table may be added to a container (rule R12): its name starts
 /// with `x_` (app data) or `cache_` (derived data).
 bool isExtensionTable(String name) => name.startsWith('x_') || name.startsWith('cache_');
+
+/// What [AmqhoraContainer.openAppDatabase] opens: the container's file
+/// (`null` in memory) and whether it is read-only. A record, so that
+/// `AmqhoraIsolate` can send it to the isolate that opens the database.
+({String? file, bool readOnly}) appDatabaseTarget(AmqhoraContainer c) =>
+    (file: _fileOf(c._db), readOnly: _queryOnly(c._db));
+
+/// Opens the app's database on [target] ([AmqhoraContainer.openAppDatabase]).
+Database openAppDatabaseAt(({String? file, bool readOnly}) target) {
+  final file = target.file;
+  if (file == null) throw StateError('A container in memory has no file to connect to');
+  final db = sqlite3.open(file, mode: target.readOnly ? OpenMode.readOnly : OpenMode.readWrite);
+  try {
+    db.execute('PRAGMA foreign_keys = ON');
+    db.execute('PRAGMA trusted_schema = OFF');
+    db.execute('PRAGMA busy_timeout = 5000');
+    if (target.readOnly) db.execute('PRAGMA query_only = ON');
+  } catch (_) {
+    db.close();
+    rethrow;
+  }
+  return db;
+}
+
+/// The file of [db]'s main database, or `null` in memory.
+String? _fileOf(CommonDatabase db) {
+  for (final row in db.select('PRAGMA database_list')) {
+    if (row['name'] == 'main') {
+      final file = row['file'] as String?;
+      return file == null || file.isEmpty ? null : file;
+    }
+  }
+  return null;
+}
+
+/// Whether [db] has `query_only` on, as a container opened read-only has.
+bool _queryOnly(CommonDatabase db) => db.select('PRAGMA query_only').first.columnAt(0) == 1;
+
+/// Switches the file at [path] back from WAL to `journal_mode = DELETE`
+/// (rule R6), if no other connection has it open: it never waits, and leaves
+/// the file as it is when the switch fails, for the last one to close.
+void _switchFromWal(String path) {
+  Database? db;
+  try {
+    db = sqlite3.open(path, mode: OpenMode.readWrite);
+    db.execute('PRAGMA busy_timeout = 0');
+    final mode = db.select('PRAGMA journal_mode').first.columnAt(0);
+    if (mode is String && mode.toLowerCase() == 'wal') db.select('PRAGMA journal_mode = DELETE');
+  } catch (_) {
+    // busy: another connection has the file; it stays in WAL mode
+  } finally {
+    db?.close();
+  }
+}

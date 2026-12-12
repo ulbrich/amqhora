@@ -331,6 +331,25 @@ Tips for a schema that an LLM can read:
 The register may name a table before it exists, so a migration can register
 first; `Check` reports a registered table that is missing.
 
+The libraries run no SQL on your tables: your app writes them through its own
+SQLite connection, also while a library has the file open. Each library opens
+one for you, with the right settings and on the same copy of SQLite
+(`open_app_connection`; `OpenAppDB` in Go, `openAppConnection` in Kotlin,
+`openAppDatabase` in Dart):
+
+```go
+db, err := c.OpenAppDB(ctx) // a *sql.DB on the container's file
+_, err = db.ExecContext(ctx, "INSERT INTO x_acme_tasks (title, node_id) VALUES (?, ?)", "Review", file[:])
+```
+
+Reads on both sides run in parallel; writes take turns, and a file operation
+and your SQL are two transactions. Keep the rules of SPECIFICATION.md section
+5 ("Writing app tables through your own connection"): never two copies of
+SQLite in one process on the same file, `auto_vacuum` left at `INCREMENTAL`,
+and WAL only while the file is open (`close` switches back when it is the
+last connection). Each library's README, under "Your own tables and SQL",
+shows the setup.
+
 ### Full-text search
 
 `Search` finds files and folders by the words in their name, their `title`,

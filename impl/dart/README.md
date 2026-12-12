@@ -193,6 +193,57 @@ set.
   checks again in the write transaction, so a slow key holds no lock of the
   file.
 
+## Your own tables and SQL
+
+The library runs no SQL on your app's tables. `openAppDatabase` opens a
+database of your own on the container's file, with foreign keys on,
+`trusted_schema` off and a busy timeout of 5 s; read-only if the container
+is. It is a `Database` of `package:sqlite3`, the package this library uses
+(`drift`'s `NativeDatabase` is built on it too), so both load the same
+SQLite library. Do not use `sqflite` on the same file: it reaches SQLite
+through the platform (Android's own SQLite, on iOS usually the system's), a
+second copy in the same process unless `package:sqlite3` uses the system's
+library too, and two copies of SQLite can corrupt the file.
+
+```dart
+final c = createContainer('site.amqhora'); // first: the file and its schema
+final db = c.openAppDatabase()
+  ..execute('''CREATE TABLE IF NOT EXISTS x_acme_uploads (
+                 node_id BLOB PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE, -- the file's 16-byte ID
+                 owner   TEXT NOT NULL
+               ) STRICT''');
+final file = c.createFile('report.pdf');
+db.execute('INSERT INTO x_acme_uploads VALUES (?, ?)', [file.bytes, 'jane']);
+```
+
+`AmqhoraIsolate.openAppDatabase` opens it on the calling isolate, since a
+`Database` cannot move between isolates; any isolate may hold one. A
+container in memory has no file to connect to (`StateError`).
+
+- **Two transactions, not one.** A file operation and your SQL run on two
+  connections, so they cannot commit together. Create the file first, then
+  the row that refers to it: if the process stops in between, a file without
+  a row is left, which a clean-up at start can find; the reverse cannot
+  happen.
+- **One writer at a time.** Reads on both sides run in parallel; a write
+  waits for the other side's write, up to the busy timeout. A streamed write
+  stores its content in one transaction at the end, and your writes wait for
+  it.
+- **Journal mode.** The library uses SQLite's rollback journal, where a
+  commit and readers block each other briefly. Under parallel load, set
+  `PRAGMA journal_mode = WAL` on your connection. WAL mode is stored in the
+  file; `close` (when the container owns its database) switches it back to `DELETE` (rule R6) when no other
+  connection has the file open any more, so close your connections first.
+  For a backup of an open file, `VACUUM INTO` a new file and check its
+  journal mode.
+- **Your tables** follow rule R12: named `x_<vendor>_<name>`, no triggers or
+  views, foreign keys to core tables on their primary key with `ON DELETE
+  CASCADE`. The next open checks the schema and refuses anything else. Leave
+  `auto_vacuum` alone (R5).
+
+The rules in full: [SPECIFICATION.md, "Writing app tables through your own
+connection"](../../SPECIFICATION.md#extensions).
+
 ## Platform notes
 
 - **libsodium** provides Ed25519, XChaCha20-Poly1305 and Argon2id through

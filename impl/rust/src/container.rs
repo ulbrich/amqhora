@@ -84,6 +84,32 @@ pub(crate) struct Inner {
     /// `PRAGMA data_version`).
     pub(crate) search_trusted: bool,
     pub(crate) search_data_version: i64,
+    /// Declared after `conn`, so it runs once the connection is closed.
+    wal: LeaveWal,
+}
+
+/// Rule R6 on closing: a file that another connection put in WAL mode goes
+/// back to `journal_mode = DELETE`, if no connection has it open any more.
+/// Armed only for a container that opened, so a failed `open` never writes to
+/// a file that is not one.
+struct LeaveWal(Option<PathBuf>);
+
+impl Drop for LeaveWal {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else { return };
+        let Ok(conn) = open_database(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX) else {
+            return;
+        };
+        // never wait: with another connection open the switch fails, and the
+        // file stays as it is for the last one to close
+        if conn.busy_timeout(Duration::ZERO).is_err() {
+            return;
+        }
+        let mode: rusqlite::Result<String> = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0));
+        if mode.is_ok_and(|m| m.eq_ignore_ascii_case("wal")) {
+            let _ = conn.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0));
+        }
+    }
 }
 
 impl std::fmt::Debug for Container {
@@ -212,8 +238,32 @@ impl Container {
         Ok(Container::new(inner, info))
     }
 
-    fn new(inner: Inner, info: Info) -> Container {
+    fn new(mut inner: Inner, info: Info) -> Container {
+        inner.wal = LeaveWal(inner.database_file());
         Container { inner: Mutex::new(inner), info, serial: CONTAINERS.fetch_add(1, Ordering::Relaxed) + 1 }
+    }
+
+    /// Opens a new SQLite connection on this container's file, for the app's
+    /// own tables (rule R12): `x_<vendor>_<name>`, with foreign keys to the
+    /// core tables. The library runs no SQL on them; this connection is the
+    /// app's, with what every connection needs: foreign keys on (R3),
+    /// `trusted_schema` off (R4) and a busy timeout of 5 s, as the library's.
+    ///
+    /// It shares this crate's SQLite ([`rusqlite`] is re-exported), so both
+    /// may work on the file at the same time in one process; a write waits
+    /// for the other's. A file operation and the app's SQL are two
+    /// transactions: they cannot commit together. A container in memory has
+    /// no file to open ([`Error::InvalidArgument`]). See the README, "Your own
+    /// tables and SQL".
+    pub fn open_app_connection(&self) -> Result<Connection> {
+        let path = self
+            .guard()
+            .database_file()
+            .ok_or_else(|| Error::InvalidArgument("a container in memory has no file to connect to".into()))?;
+        let conn = open_database(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;").db()?;
+        conn.busy_timeout(Duration::from_secs(5)).db()?;
+        Ok(conn)
     }
 
     /// Closes the container and wipes the data key. It takes the container,
@@ -361,7 +411,13 @@ impl Inner {
             key: None,
             search_trusted: false,
             search_data_version: 0,
+            wal: LeaveWal(None),
         })
+    }
+
+    /// The file of the connection, or `None` in memory.
+    fn database_file(&self) -> Option<PathBuf> {
+        self.conn.path().filter(|p| !p.is_empty()).map(PathBuf::from)
     }
 
     /// Writes the schema, `meta` and the root into a new, empty database.

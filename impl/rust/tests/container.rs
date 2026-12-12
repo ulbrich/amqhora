@@ -358,3 +358,63 @@ fn errors_name_their_subject() {
     let e = c.create_file(Id::ROOT, "a/b").unwrap_err();
     assert_eq!((e.code(), e.subject()), (Some(Code::InvalidName), None));
 }
+
+#[test]
+fn app_connection_shares_the_file() {
+    let t = temp_path("site.amqhora");
+    let c = Container::create(&t.path, CreateOptions::new()).unwrap();
+    let db = c.open_app_connection().unwrap();
+    let fk: i64 = db.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap();
+    let busy: i64 = db.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap();
+    assert_eq!((fk, busy), (1, 5000));
+    db.execute_batch(
+        "CREATE TABLE x_acme_uploads (
+           node_id BLOB PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
+           owner   TEXT NOT NULL
+         ) STRICT;",
+    )
+    .unwrap();
+    let file = c.create_file(Id::ROOT, "report.pdf").unwrap();
+    db.execute("INSERT INTO x_acme_uploads VALUES (?, ?)", (&file.as_bytes()[..], "jane")).unwrap();
+    c.close().unwrap();
+
+    // the app's table passes the schema check; purging the file takes its row
+    let c = open(&t.path).unwrap();
+    c.trash().delete(file).unwrap();
+    c.trash().purge(file).unwrap();
+    let rows: i64 = db.query_row("SELECT count(*) FROM x_acme_uploads", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn app_connection_needs_a_file() {
+    let c = Container::create_in_memory(CreateOptions::new()).unwrap();
+    assert!(matches!(c.open_app_connection(), Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn close_leaves_wal_when_it_is_the_last() {
+    let t = temp_path("wal.amqhora");
+    let c = Container::create(&t.path, CreateOptions::new()).unwrap();
+    let db = c.open_app_connection().unwrap();
+    let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    c.create_file(Id::ROOT, "a.txt").unwrap();
+
+    // another connection still has the file: closing leaves it as it is
+    c.close().unwrap();
+    let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    drop(db);
+
+    // the last one to close switches back (rule R6), also when dropped
+    let c = open(&t.path).unwrap();
+    drop(c);
+    let probe = rusqlite::Connection::open(&t.path).unwrap();
+    let mode: String = probe.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "delete");
+    drop(probe);
+    let mut wal = t.path.clone().into_os_string();
+    wal.push("-wal");
+    assert!(!std::path::Path::new(&wal).exists());
+}

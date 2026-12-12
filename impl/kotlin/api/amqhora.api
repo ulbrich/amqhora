@@ -186,6 +186,7 @@ public final class org/amqhora/Container : java/io/Closeable {
 	public final fun nodeAt (Ljava/lang/String;)Lorg/amqhora/Node;
 	public static final fun open (Ljava/nio/file/Path;)Lorg/amqhora/Container;
 	public static final fun open (Ljava/nio/file/Path;Lorg/amqhora/OpenOptions;)Lorg/amqhora/Container;
+	public final fun openAppConnection ()Ljava/sql/Connection;
 	public final fun openReader (Lorg/amqhora/Id;)Lorg/amqhora/ContentReader;
 	public final fun openReader (Lorg/amqhora/Id;Lorg/amqhora/ReadOptions;)Lorg/amqhora/ContentReader;
 	public static synthetic fun openReader$default (Lorg/amqhora/Container;Lorg/amqhora/Id;Lorg/amqhora/ReadOptions;ILjava/lang/Object;)Lorg/amqhora/ContentReader;

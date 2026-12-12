@@ -163,6 +163,58 @@ back.
   given to `OpenReader`: cancelling it ends them. Each chunk is read in
   its own read transaction.
 
+## Your own tables and SQL
+
+The library runs no SQL on your app's tables. `OpenAppDB` opens a
+`database/sql` handle of your own on the container's file, with foreign keys
+on, `trusted_schema` off and a busy timeout of 5 s on every connection of
+its pool. It uses this module's driver, `modernc.org/sqlite`, so both share
+one copy of SQLite: Go builds one version of a module into a binary. Do not
+open the file with another driver that has SQLite of its own, such as
+`github.com/mattn/go-sqlite3`, in the same process: two copies of SQLite can
+corrupt the file.
+
+```go
+c, err := amqhora.Create(ctx, "site.amqhora") // first: the file and its schema
+db, err := c.OpenAppDB(ctx)
+defer db.Close()
+_, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS x_acme_uploads (
+  node_id BLOB PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE, -- the file's 16-byte ID
+  owner   TEXT NOT NULL
+) STRICT`)
+file, err := c.CreateFile(ctx, amqhora.RootID, "report.pdf")
+_, err = db.ExecContext(ctx, "INSERT INTO x_acme_uploads VALUES (?, ?)", file[:], "jane")
+```
+
+A pragma run with `Exec` applies only to the pooled connection that ran it;
+set further ones in a DSN of your own, `file:…?_pragma=…`, as `OpenAppDB`
+does. A container in memory has no file to connect to
+(`ErrInvalidArgument`).
+
+- **Two transactions, not one.** A file operation and your SQL run on two
+  connections, so they cannot commit together. Create the file first, then
+  the row that refers to it: if the process stops in between, a file without
+  a row is left, which a clean-up at start can find; the reverse cannot
+  happen.
+- **One writer at a time.** Reads on both sides run in parallel; a write
+  waits for the other side's write, up to the busy timeout. A streamed write
+  stores its content in one transaction at the end, and your writes wait for
+  it.
+- **Journal mode.** The library uses SQLite's rollback journal, where a
+  commit and readers block each other briefly. Under parallel load, set
+  `PRAGMA journal_mode = WAL` on your connection. WAL mode is stored in the
+  file; `Close` switches it back to `DELETE` (rule R6) when no other
+  connection has the file open any more, so close your connections first.
+  For a backup of an open file, `VACUUM INTO` a new file and check its
+  journal mode.
+- **Your tables** follow rule R12: named `x_<vendor>_<name>`, no triggers or
+  views, foreign keys to core tables on their primary key with `ON DELETE
+  CASCADE`. The next open checks the schema and refuses anything else. Leave
+  `auto_vacuum` alone (R5).
+
+The rules in full: [SPECIFICATION.md, "Writing app tables through your own
+connection"](../../SPECIFICATION.md#extensions).
+
 ## Platform notes
 
 - `modernc.org/sqlite` is a translation of SQLite's C code to Go. It applies

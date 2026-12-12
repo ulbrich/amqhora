@@ -57,6 +57,9 @@ type Container struct {
 	key                      *dataKey // nil while locked
 	serial                   uint64   // the order in which Merge locks two containers
 
+	dbPath     string // the absolute path of the file; "" in memory
+	walOnClose bool   // set once Create or Open succeeded: Close switches back from WAL (rule R6)
+
 	// cache_search was made or refreshed on this connection, and no other
 	// connection had committed then (PRAGMA data_version)
 	searchTrusted     bool
@@ -117,6 +120,7 @@ func Create(ctx context.Context, path string, opts ...CreateOption) (*Container,
 		}
 		return nil, err
 	}
+	c.walOnClose = c.dbPath != ""
 	return c, nil
 }
 
@@ -147,6 +151,7 @@ func Open(ctx context.Context, path string, opts ...OpenOption) (*Container, err
 		}
 		return nil, err
 	}
+	c.walOnClose = true
 	return c, nil
 }
 
@@ -154,11 +159,67 @@ func Open(ctx context.Context, path string, opts ...OpenOption) (*Container, err
 // "C:\x" becomes "file:///C:/x": without the third slash, "C:" would be read as
 // the URI's host, which SQLite refuses.
 func fileURI(abs string) string {
+	return fileURIWith(abs, "mode=rw&"+defensiveParam)
+}
+
+// fileURIWith is fileURI with the query given.
+func fileURIWith(abs, query string) string {
 	p := filepath.ToSlash(abs)
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
-	return (&url.URL{Scheme: "file", Path: p, RawQuery: "mode=rw&" + defensiveParam}).String()
+	return (&url.URL{Scheme: "file", Path: p, RawQuery: query}).String()
+}
+
+// OpenAppDB opens a database/sql handle on this container's file, for the
+// app's own tables (rule R12): x_<vendor>_<name>, with foreign keys to the
+// core tables. The package runs no SQL on them; this handle is the app's,
+// with what every connection needs, set on each connection of its pool:
+// foreign keys on (R3), trusted_schema off (R4) and a busy timeout of 5 s,
+// as the package's.
+//
+// It uses this package's driver (modernc.org/sqlite), so both may work on
+// the file at the same time in one process; a write waits for the other's.
+// A file operation and the app's SQL are two transactions: they cannot
+// commit together. A container in memory has no file to open
+// (ErrInvalidArgument). See the README, "Your own tables and SQL".
+func (c *Container) OpenAppDB(ctx context.Context) (*sql.DB, error) {
+	unlock, err := c.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	file := c.dbPath
+	unlock()
+	if file == "" {
+		return nil, invalidArgument("a container in memory has no file to connect to")
+	}
+	db, err := sql.Open("sqlite", fileURIWith(file,
+		"mode=rw&_pragma=foreign_keys(1)&_pragma=trusted_schema(0)&_pragma=busy_timeout(5000)"))
+	if err != nil {
+		return nil, err
+	}
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+// switchFromWAL switches the file at abs back from WAL to journal_mode DELETE
+// (rule R6), if no other connection has it open: it never waits, and leaves
+// the file as it is when the switch fails, for the last one to close.
+func switchFromWAL(abs string) {
+	db, err := sql.Open("sqlite", fileURIWith(abs, "mode=rw"))
+	if err != nil {
+		return
+	}
+	defer db.Close()
+	ctx := context.Background()
+	var mode string
+	if db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode) != nil || !strings.EqualFold(mode, "wal") {
+		return
+	}
+	_ = db.QueryRowContext(ctx, "PRAGMA journal_mode = DELETE").Scan(&mode)
 }
 
 // Rule R10: every connection is defensive (SQLITE_DBCONFIG_DEFENSIVE, which
@@ -189,6 +250,10 @@ func connect(ctx context.Context, path string, o openOptions) (*Container, error
 	if err != nil {
 		return nil, err
 	}
+	file := ""
+	if path != Memory {
+		file, _ = filepath.Abs(path) // succeeded above
+	}
 	db.SetMaxOpenConns(1)
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -206,7 +271,7 @@ func connect(ctx context.Context, path string, o openOptions) (*Container, error
 		}
 	}
 	c := &Container{sem: make(chan struct{}, 1), db: db, conn: newDBConn(conn), clock: o.clock, ids: o.ids, random: o.random,
-		argonMemory: o.argonMemory, argonPasses: o.argonPasses, serial: containers.Add(1)}
+		argonMemory: o.argonMemory, argonPasses: o.argonPasses, serial: containers.Add(1), dbPath: file}
 	// Settings every connection needs; SQLite does not store them in the file.
 	// busy_timeout: wait up to 5 s for another connection's write instead of
 	// failing at once.
@@ -413,7 +478,11 @@ func (c *Container) Close() error {
 		c.key.wipe()
 		c.key = nil
 	}
-	return errors.Join(c.conn.Close(), c.db.Close())
+	err := errors.Join(c.conn.Close(), c.db.Close())
+	if c.walOnClose {
+		switchFromWAL(c.dbPath)
+	}
+	return err
 }
 
 // Info returns what the format records about this container.

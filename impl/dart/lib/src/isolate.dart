@@ -5,6 +5,7 @@ library;
 import 'dart:async';
 import 'dart:isolate';
 import 'dart:typed_data';
+import 'package:sqlite3/sqlite3.dart' show Database;
 
 import 'container.dart';
 import 'container_info.dart';
@@ -147,6 +148,11 @@ final class AmqhoraIsolate {
   /// runs, returns the same `Future`. [AmqhoraIsolate.inline] behaves the
   /// same.
   Future<void> close() => _runner.close();
+
+  /// [AmqhoraContainer.openAppDatabase], opened on the calling isolate: a
+  /// `Database` cannot move between isolates. The container's isolate only
+  /// says which file to open.
+  Future<Database> openAppDatabase() async => openAppDatabaseAt(await run(appDatabaseTarget));
 
   // ---------------------------------------------------------------------------
   // Groups

@@ -332,3 +332,46 @@ internal fun compareSpecVersions(a: String, b: String): Int {
     }
     return 0
 }
+
+/**
+ * Opens a connection of the app on the container at [path] ([Container.openAppConnection]): read and write, never
+ * creating the file, foreign keys on, `trusted_schema` off and a busy timeout of 5 s.
+ */
+internal fun openAppSqlite(path: Path): java.sql.Connection {
+    val config = SQLiteConfig()
+    config.resetOpenMode(SQLiteOpenMode.CREATE)
+    config.setOpenMode(SQLiteOpenMode.READWRITE)
+    config.setOpenMode(SQLiteOpenMode.OPEN_URI)
+    config.enforceForeignKeys(true)
+    config.setBusyTimeout(5000)
+    val conn = config.createConnection("jdbc:sqlite:" + sqliteUri(path))
+    try {
+        conn.createStatement().use { it.execute("PRAGMA trusted_schema = OFF") }
+    } catch (e: Throwable) {
+        runCatching { conn.close() }
+        throw e
+    }
+    return conn
+}
+
+/**
+ * Switches the file at [path] back from WAL to `journal_mode = DELETE` (rule R6), if no other connection has it
+ * open: it never waits, and leaves the file as it is when the switch fails, for the last one to close.
+ */
+internal fun switchFromWal(path: Path) {
+    runCatching {
+        val config = SQLiteConfig()
+        config.resetOpenMode(SQLiteOpenMode.CREATE)
+        config.setOpenMode(SQLiteOpenMode.READWRITE)
+        config.setOpenMode(SQLiteOpenMode.OPEN_URI)
+        config.setBusyTimeout(0)
+        config.createConnection("jdbc:sqlite:" + sqliteUri(path)).use { conn ->
+            conn.createStatement().use { st ->
+                val mode = st.executeQuery("PRAGMA journal_mode").use { if (it.next()) it.getString(1) else null }
+                if (mode.equals("wal", ignoreCase = true)) {
+                    st.executeQuery("PRAGMA journal_mode = DELETE").close()
+                }
+            }
+        }
+    }
+}

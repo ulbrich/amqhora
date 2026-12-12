@@ -207,6 +207,64 @@ containers keep the key they had.
   signing run before and again after it. An exception of the signer is passed
   on unchanged.
 
+## Your own tables and SQL
+
+The library runs no SQL on your app's tables. `openAppConnection` opens a
+JDBC connection of your own on the container's file, with foreign keys on,
+`trusted_schema` off and a busy timeout of 5 s. It uses this library's
+driver, `org.xerial:sqlite-jdbc`, which comes with it as an `api`
+dependency, so both share one copy of SQLite. Do not open the file with
+another SQLite in the same process, such as Android's
+`android.database.sqlite` or Room, or sqlite-jdbc loaded twice by two class
+loaders: two copies of SQLite can corrupt the file.
+
+```kotlin
+val c = Container.create(Path.of("site.amqhora")) // first: the file and its schema
+c.openAppConnection().use { db ->
+    db.createStatement().use {
+        it.execute(
+            """CREATE TABLE IF NOT EXISTS x_acme_uploads (
+                 node_id BLOB PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE, -- the file's 16-byte ID
+                 owner   TEXT NOT NULL
+               ) STRICT""",
+        )
+    }
+    val file = c.createFile(Id.ROOT, "report.pdf")
+    db.prepareStatement("INSERT INTO x_acme_uploads VALUES (?, ?)").use {
+        it.setBytes(1, file.toBytes())
+        it.setString(2, "jane")
+        it.executeUpdate()
+    }
+}
+```
+
+A container in memory has no file to connect to
+(`InvalidArgumentException`).
+
+- **Two transactions, not one.** A file operation and your SQL run on two
+  connections, so they cannot commit together. Create the file first, then
+  the row that refers to it: if the process stops in between, a file without
+  a row is left, which a clean-up at start can find; the reverse cannot
+  happen.
+- **One writer at a time.** Reads on both sides run in parallel; a write
+  waits for the other side's write, up to the busy timeout. A streamed write
+  stores its content in one transaction at the end, and your writes wait for
+  it.
+- **Journal mode.** The library uses SQLite's rollback journal, where a
+  commit and readers block each other briefly. Under parallel load, set
+  `PRAGMA journal_mode = WAL` on your connection. WAL mode is stored in the
+  file; `close` switches it back to `DELETE` (rule R6) when no other
+  connection has the file open any more, so close your connections first.
+  For a backup of an open file, `VACUUM INTO` a new file and check its
+  journal mode.
+- **Your tables** follow rule R12: named `x_<vendor>_<name>`, no triggers or
+  views, foreign keys to core tables on their primary key with `ON DELETE
+  CASCADE`. The next open checks the schema and refuses anything else. Leave
+  `auto_vacuum` alone (R5).
+
+The rules in full: [SPECIFICATION.md, "Writing app tables through your own
+connection"](../../SPECIFICATION.md#extensions).
+
 ## Platform notes
 
 - **SQLite** comes from `org.xerial:sqlite-jdbc` through plain JDBC, with the

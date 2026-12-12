@@ -893,6 +893,7 @@ the row says so, by unit tests); 📐 designed in this document, not implemented
 | App properties | `set_property`, `remove_property`, `property`, `properties` | ✅ |
 | Node properties | `set_node_property`, `remove_node_property`, `node_property`, `node_properties` (2.8) | ✅ |
 | Extension tables | `register_extension`, `remove_extension`, `extension`, `extensions` (2.14) | ✅ |
+| Extension tables | `open_app_connection`: the app's own connection on the container's file, for its tables (5, "Writing app tables through your own connection"); `close` switches a file in WAL mode back to `DELETE` when it is the last connection (R6); unit-tested | ✅ |
 | Search | `search(query, limit)`, `refresh_search`, `drop_search` (2.14) | ✅ |
 | Reading the tree | `node`, `children`, `is_in_trash`, `node_at(path)`, `path_of` | ✅ |
 | Reading the tree | `role(id)`: the node's role, if any; `CORRUPT` for one that is not UTF-8; unit-tested | ✅ |
@@ -1305,12 +1306,59 @@ flowchart TD
   a purpose (2.14), so that people, tools and LLMs can tell what it is for.
   Extensions MUST NOT add triggers or views and MUST NOT change the core
   tables; for metadata of single files and folders, `node_properties` (2.8)
-  needs no table at all. Tips for a schema an LLM can read:
+  needs no table at all. A foreign key from an extension table to a core
+  table MUST refer to that table's primary key and use `ON DELETE CASCADE`,
+  so that rows that belong to a node, a version or a blob go with it, and no
+  app table can block a core operation or a merge. Tips for a schema an LLM
+  can read:
   - SQLite keeps each `CREATE` statement, comments included, in
     `sqlite_schema`, so a comment on each column is what a reader sees;
   - one row per thing, one column per fact;
   - a foreign key to `nodes(id) ON DELETE CASCADE` when rows belong to a
     node, so that they go with it.
+
+**Writing app tables through your own connection.** The libraries offer no
+SQL on the app's tables. An app writes them through its own SQLite
+connection (a driver, an ORM, `sqlite3`), also while a library has the same
+file open, for example a server that keeps documents in the container and
+its own data in `x_…` tables. Each library opens such a connection on an
+open container's file, as the driver's own type, with the settings of R3,
+R4 and a busy timeout of 5 s (`open_app_connection`; a container in memory
+has no file). Nothing guards such a connection, so the app keeps the rules
+itself:
+
+- **R12** for its tables, foreign keys included. A table without the prefix,
+  a trigger or a view makes the next `open` fail (R9).
+- **R3:** `foreign_keys = ON` on every connection, or the cascades of R12 do
+  nothing.
+- **R5:** never set `auto_vacuum` to anything but `INCREMENTAL`. Some
+  drivers set `NONE` on every connection by default; that does nothing
+  until the next `VACUUM`, which then makes the file unable to shrink.
+- **R6:** WAL is fine while the file is open, and lets readers and the one
+  writer work at the same time, but a file that travels (a backup, a copy, a
+  closed container) is in `journal_mode = DELETE`. Switching back needs the
+  file to itself. The libraries' `close` switches a file in WAL mode back
+  when no other connection has it open, without waiting; so close the app's
+  connections first. For a backup of a file that stays open, `VACUUM INTO`
+  a new file and check its journal mode.
+- **A separate process.** Two copies of SQLite in one process MUST NOT open
+  the same file: for example a driver with its own bundled SQLite and a
+  library with another, both loaded into one process. File locks belong to
+  the process, so closing the file in one copy drops the locks of the
+  other, which can corrupt the file (SQLite, "How To Corrupt An SQLite
+  Database File", 2.2.1). Run the library in a process of its own, or reach
+  the file through one copy of SQLite only: each library's README names the
+  driver that shares its copy (`rusqlite`, `modernc.org/sqlite`,
+  `sqlite-jdbc`, `package:sqlite3`).
+- **One writer at a time.** SQLite lets one transaction write at a time, so
+  each side waits for the other's write transactions. The libraries wait up
+  to 5 seconds; give the app's connection a busy timeout of its own. A
+  library writes large content in one transaction at the end of a streamed
+  write, and the app's writes wait for it.
+- **Changes from both sides are seen.** A library notices what another
+  connection changed: search brings its index up to date (2.14), and a
+  connection that holds the data key forgets it when another one rekeys
+  (2.11).
 
 ### Limits
 
@@ -1445,7 +1493,11 @@ flowchart LR
    real; the model has text only); a node's properties go
    with the node. Of two entries of the register of extension tables
    (`extension_tables`), the later `changed_at` wins, then the larger
-   purpose, then the larger owner (none first). Removing a property or an
+   purpose, then the larger owner (none first). The rows of the app's own
+   tables (`x_…`, `cache_…`) are not merged, since only the app knows what
+   they mean: the merged copy keeps this copy's rows, and rows that refer to
+   nodes, versions or blobs the merge removes go by their foreign keys
+   (R12). Removing a property or an
    entry is not merged: there is no tombstone for it, so it comes back from a
    copy that still has it. A signature payload that is not UTF-8 matches nothing.
    Only content that a version of the merged copy uses stays: plain content

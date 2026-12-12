@@ -24,6 +24,8 @@ public class Container internal constructor(
     private val session: Session,
     /** What the format records about this container. */
     public val info: Info,
+    /** The absolute path of the file; `null` in memory. */
+    private val file: Path?,
 ) : Closeable {
     private val mutex = ReentrantLock()
     private var closed = false
@@ -74,7 +76,9 @@ public class Container internal constructor(
                     throw fail(Code.NOT_A_CONTAINER, "$path is a directory")
                 }
                 val session = connect(path, sources)
-                return cleanUpOnFailure({ session.close() }) { Container(session, session.verifyOnOpen()) }
+                return cleanUpOnFailure({ session.close() }) {
+                    Container(session, session.verifyOnOpen(), path.toAbsolutePath())
+                }
             }
         }
 
@@ -95,7 +99,9 @@ public class Container internal constructor(
                 if (path != null) Files.createFile(path)
                 cleanUpOnFailure({ if (path != null) removeDatabaseFiles(path) }) {
                     val session = connect(path, sources)
-                    cleanUpOnFailure({ session.close() }) { Container(session, session.initialize(o)) }
+                    cleanUpOnFailure({ session.close() }) {
+                        Container(session, session.initialize(o), path?.toAbsolutePath())
+                    }
                 }
             }
         }
@@ -110,8 +116,32 @@ public class Container internal constructor(
         mutex.withLock {
             if (closed) return
             closed = true
-            translate { session.close() }
+            try {
+                translate { session.close() }
+            } finally {
+                // rule R6: back from WAL, if no other connection has the file open
+                file?.let { switchFromWal(it) }
+            }
         }
+    }
+
+    /**
+     * Opens a new JDBC connection on this container's file, for the app's own tables (rule R12):
+     * `x_<vendor>_<name>`, with foreign keys to the core tables. The library runs no SQL on them; this connection is
+     * the app's, with what every connection needs: foreign keys on (R3), `trusted_schema` off (R4) and a busy timeout
+     * of 5 s, as the library's. Close it when done.
+     *
+     * It uses this library's driver (`org.xerial:sqlite-jdbc`, an `api` dependency), so both may work on the file at
+     * the same time in one process; a write waits for the other's. A file operation and the app's SQL are two
+     * transactions: they cannot commit together. A container in memory has no file to open
+     * ([InvalidArgumentException]). See the README, "Your own tables and SQL".
+     */
+    public fun openAppConnection(): java.sql.Connection {
+        val path = mutex.withLock {
+            if (closed) throw ContainerClosedException()
+            file
+        } ?: throw InvalidArgumentException("a container in memory has no file to connect to")
+        return translate { openAppSqlite(path) }
     }
 
     // -------------------------------------------------------------------------------------------------------------

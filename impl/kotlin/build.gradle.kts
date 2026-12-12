@@ -19,7 +19,8 @@ repositories {
 }
 
 dependencies {
-    implementation("org.xerial:sqlite-jdbc:3.50.3.0")
+    // api: Container.openAppConnection returns its connections, and the app's own SQL must use the same SQLite
+    api("org.xerial:sqlite-jdbc:3.50.3.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.82")
     testImplementation(kotlin("test"))
     testImplementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
