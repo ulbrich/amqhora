@@ -552,12 +552,14 @@ public final class org/amqhora/Problem {
 
 public final class org/amqhora/ProblemKind : java/lang/Enum {
 	public static final field DAMAGED_CONTENT Lorg/amqhora/ProblemKind;
+	public static final field EXTENSION_FOREIGN_KEY Lorg/amqhora/ProblemKind;
 	public static final field FOREIGN_KEY Lorg/amqhora/ProblemKind;
 	public static final field INTEGRITY Lorg/amqhora/ProblemKind;
 	public static final field MISSING_EXTENSION_TABLE Lorg/amqhora/ProblemKind;
 	public static final field MISSING_INDEX Lorg/amqhora/ProblemKind;
 	public static final field ORPHANED_BLOB Lorg/amqhora/ProblemKind;
 	public static final field UNREACHABLE_NODE Lorg/amqhora/ProblemKind;
+	public static final field UNREGISTERED_EXTENSION_TABLE Lorg/amqhora/ProblemKind;
 	public static fun getEntries ()Lkotlin/enums/EnumEntries;
 	public final fun getText ()Ljava/lang/String;
 	public fun toString ()Ljava/lang/String;

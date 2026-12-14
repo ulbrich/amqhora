@@ -7,8 +7,8 @@ import java.nio.file.Path
 /** What [Maintenance.check] finds wrong with a container file. [text] is the same in every implementation. */
 public enum class ProblemKind(
     /**
-     * `integrity`, `foreign_key`, `unreachable_node`, `orphaned_blob`, `damaged_content`, `missing_index` or
-     * `missing_extension_table`.
+     * `integrity`, `foreign_key`, `unreachable_node`, `orphaned_blob`, `damaged_content`, `missing_index`,
+     * `missing_extension_table`, `unregistered_extension_table` or `extension_foreign_key`.
      */
     public val text: String,
 ) {
@@ -35,6 +35,18 @@ public enum class ProblemKind(
      * (a migration), so [Maintenance.repair] leaves it alone.
      */
     MISSING_EXTENSION_TABLE("missing_extension_table"),
+
+    /**
+     * A table `x_…` that the register of extension tables does not name (R12 recommends registering every one);
+     * FTS5's own tables of a registered one are not reported.
+     */
+    UNREGISTERED_EXTENSION_TABLE("unregistered_extension_table"),
+
+    /**
+     * A foreign key from an extension table to a core table that does not refer to that table's primary key or lacks
+     * `ON DELETE CASCADE` (R12): it could block a delete or a merge.
+     */
+    EXTENSION_FOREIGN_KEY("extension_foreign_key"),
     ;
 
     override fun toString(): String = text
@@ -74,6 +86,39 @@ public class CheckOptions
         override fun toString(): String = describe("CheckOptions", "content" to content)
     }
 
+/**
+ * The tables `x_…` the register does not name, but the shadow tables of an FTS5 table (which R9 allows next to it), as
+ * `table <name>`.
+ */
+private const val UNREGISTERED_SQL =
+    "SELECT CAST('table ' || name AS BLOB) FROM sqlite_schema AS t " +
+        "WHERE type = 'table' AND substr(name, 1, 2) = 'x_' " +
+        "AND name NOT IN (SELECT name FROM extension_tables) " +
+        "AND NOT EXISTS (SELECT 1 FROM sqlite_schema AS v WHERE v.type = 'table' AND v.rootpage = 0 " +
+        "AND t.name IN (v.name || '_data', v.name || '_idx', v.name || '_content', v.name || '_docsize', " +
+        "v.name || '_config')) " +
+        "ORDER BY name"
+
+/**
+ * The foreign keys from extension tables to other tables that do not refer to the other table's primary key, column
+ * by column, or lack `ON DELETE CASCADE` (R12), as `table <name>: foreign key (<columns>) to <table>`, in the order of
+ * the table's definition (SQLite numbers them backwards).
+ */
+private const val EXTENSION_FK_SQL =
+    "WITH f AS (" +
+        "SELECT t.name AS tbl, k.id, k.seq, k.\"table\" AS parent, " +
+        "k.\"from\" AS col, k.\"to\" AS target, k.on_delete " +
+        "FROM sqlite_schema AS t, pragma_foreign_key_list(t.name) AS k " +
+        "WHERE t.type = 'table' AND t.rootpage <> 0 " +
+        "AND (substr(t.name, 1, 2) = 'x_' OR substr(t.name, 1, 6) = 'cache_') " +
+        "AND NOT (substr(k.\"table\", 1, 2) = 'x_' OR substr(k.\"table\", 1, 6) = 'cache_')) " +
+        "SELECT CAST('table ' || tbl || ': foreign key (' || group_concat(col, ', ') || ') to ' || parent AS BLOB) " +
+        "FROM f GROUP BY tbl, id " +
+        "HAVING max(on_delete <> 'CASCADE' OR (target IS NOT NULL AND lower(target) IS NOT " +
+        "(SELECT lower(name) FROM pragma_table_info(parent) WHERE pk = seq + 1))) " +
+        "OR count(*) <> (SELECT count(*) FROM pragma_table_info(parent) WHERE pk > 0) " +
+        "ORDER BY tbl, id DESC"
+
 /** Every problem of the container's file; the content of blobs only with [content]. */
 internal fun Session.problems(content: Boolean): List<Problem> {
     val problems = ArrayList<Problem>()
@@ -88,16 +133,33 @@ internal fun Session.problems(content: Boolean): List<Problem> {
             }
         }
     }
-    // a statement of its own, as for integrity_check: no cached one, whatever runs it now
-    conn.prepareStatement("SELECT \"table\", typeof(rowid), rowid, parent FROM pragma_foreign_key_check").use { st ->
-        st.executeQuery().use { rs ->
-            while (rs.next()) {
-                val row = if (rs.getString(2) == "integer") rs.getLong(3).toString() else "null"
-                val table = lossy(rs.getBytes(1))
-                val parent = lossy(rs.getBytes(4))
-                problems.add(Problem(ProblemKind.FOREIGN_KEY, "$table row $row refers to a missing $parent"))
-            }
+    // table by table: a foreign key to columns that are not unique makes SQLite refuse to check its table, and only
+    // that table
+    val tables =
+        rows(listOf("name"), "FROM sqlite_schema WHERE type = 'table' AND rootpage <> 0 ORDER BY name") {
+            bytesOf(it.value(0))
         }
+    for (table in tables) {
+        // a statement of its own, as for integrity_check: no cached one, whatever runs it now
+        val found =
+            try {
+                conn.prepareStatement(
+                    "SELECT \"table\", typeof(rowid), rowid, parent FROM pragma_foreign_key_check(?)",
+                ).use { st ->
+                    st.setBytes(1, table)
+                    st.executeQuery().use { rs ->
+                        buildList {
+                            while (rs.next()) {
+                                val row = if (rs.getString(2) == "integer") rs.getLong(3).toString() else "null"
+                                add("${lossy(rs.getBytes(1))} row $row refers to a missing ${lossy(rs.getBytes(4))}")
+                            }
+                        }
+                    }
+                }
+            } catch (_: java.sql.SQLException) {
+                listOf("${lossy(table)} has a foreign key to columns that are not unique")
+            }
+        for (detail in found) problems.add(Problem(ProblemKind.FOREIGN_KEY, detail))
     }
     val unreachable =
         rows(
@@ -125,6 +187,14 @@ internal fun Session.problems(content: Boolean): List<Problem> {
                 "ORDER BY name",
         ) { bytesOf(it.value(0)) }
     for (name in unregistered) problems.add(Problem(ProblemKind.MISSING_EXTENSION_TABLE, "table ${lossy(name)}"))
+    for ((kind, sql) in listOf(
+        ProblemKind.UNREGISTERED_EXTENSION_TABLE to UNREGISTERED_SQL,
+        ProblemKind.EXTENSION_FOREIGN_KEY to EXTENSION_FK_SQL,
+    )) {
+        conn.prepareStatement(sql).use { st ->
+            st.executeQuery().use { rs -> while (rs.next()) problems.add(Problem(kind, lossy(rs.getBytes(1)))) }
+        }
+    }
     if (!content) return problems
     val cols = listOf("hash", "size", "encryption IS NOT NULL", "compression IS NOT NULL")
     val blobs =

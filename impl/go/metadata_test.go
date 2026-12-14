@@ -195,6 +195,52 @@ func TestCheckReportsAMissingExtensionTable(t *testing.T) {
 	}
 }
 
+func TestCheckReportsUnregisteredTablesAndBadForeignKeys(t *testing.T) {
+	ctx := context.Background()
+	c := newContainer(t)
+	check(t, c.Extensions().Register(ctx, "x_tasks", "One row per task", ""))
+	check(t, c.Extensions().Register(ctx, "x_find", "Full-text search over the tasks", ""))
+	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	for _, stmt := range appTables {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, repair := range []bool{false, true} {
+		run := c.Maintenance().Check
+		if repair {
+			run = c.Maintenance().Repair
+		}
+		var got []string
+		for _, p := range must[[]amqhora.Problem](t)(run(ctx, false)) {
+			got = append(got, p.String())
+		}
+		if strings.Join(got, "\n") != strings.Join(checkFinds, "\n") {
+			t.Fatalf("repair %v: got\n%s", repair, strings.Join(got, "\n"))
+		}
+	}
+}
+
+// appTables has one table missing from the register and two foreign keys
+// that break R12; the same in every implementation's tests.
+var appTables = []string{
+	"CREATE TABLE x_tasks (id INTEGER PRIMARY KEY, node BLOB REFERENCES nodes(id) ON DELETE CASCADE, title TEXT)",
+	`CREATE TABLE x_notes (
+  node BLOB REFERENCES nodes ON DELETE CASCADE,
+  parent BLOB REFERENCES nodes(parent_id) ON DELETE CASCADE,
+  version BLOB REFERENCES versions(id),
+  task INTEGER REFERENCES x_tasks)`,
+	"CREATE VIRTUAL TABLE x_find USING fts5(text)",
+}
+
+var checkFinds = []string{
+	"foreign_key: x_notes has a foreign key to columns that are not unique",
+	"unregistered_extension_table: table x_notes",
+	"extension_foreign_key: table x_notes: foreign key (parent) to nodes",
+	"extension_foreign_key: table x_notes: foreign key (version) to versions",
+}
+
 // searchPaths runs a query and returns the hits' paths.
 func searchPaths(t *testing.T, c *amqhora.Container, query string) []string {
 	t.Helper()

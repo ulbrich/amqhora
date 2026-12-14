@@ -179,6 +179,19 @@ void main() {
       expect(c.maintenance.repair(content: false), problems);
     });
 
+    test('check reports unregistered tables and foreign keys that break R12; repair leaves them', () {
+      final c = createContainer(p.join(dir.path, 'app.amqhora'));
+      addTearDown(c.close);
+      c.extensions
+        ..register('x_tasks', purpose: 'One row per task')
+        ..register('x_find', purpose: 'Full-text search over the tasks');
+      final db = c.openAppDatabase();
+      _appTables.forEach(db.execute);
+      db.close();
+      expect([for (final problem in c.maintenance.check(content: false)) '$problem'], _checkFinds);
+      expect([for (final problem in c.maintenance.repair(content: false)) '$problem'], _checkFinds);
+    });
+
     test('merge: per name the later entry wins; a removal is not merged', () {
       final clock = StepClock(1000);
       final aPath = p.join(dir.path, 'a.amqhora'), bPath = p.join(dir.path, 'b.amqhora');
@@ -399,3 +412,23 @@ void main() {
     });
   });
 }
+
+/// App tables with one table missing from the register and two foreign keys
+/// that break R12; the same in every implementation's tests.
+const _appTables = [
+  'CREATE TABLE x_tasks (id INTEGER PRIMARY KEY, node BLOB REFERENCES nodes(id) ON DELETE CASCADE, title TEXT)',
+  '''
+CREATE TABLE x_notes (
+  node BLOB REFERENCES nodes ON DELETE CASCADE,
+  parent BLOB REFERENCES nodes(parent_id) ON DELETE CASCADE,
+  version BLOB REFERENCES versions(id),
+  task INTEGER REFERENCES x_tasks)''',
+  'CREATE VIRTUAL TABLE x_find USING fts5(text)',
+];
+
+const _checkFinds = [
+  'foreign_key: x_notes has a foreign key to columns that are not unique',
+  'unregistered_extension_table: table x_notes',
+  'extension_foreign_key: table x_notes: foreign key (parent) to nodes',
+  'extension_foreign_key: table x_notes: foreign key (version) to versions',
+];

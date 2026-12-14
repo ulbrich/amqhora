@@ -115,6 +115,11 @@ usage error. `mv` between `host:` and the container is 📐.
 | `keys generate FILE` | Writes a new random unlock key to a new file, mode 0600; needs no container |
 | `rekey` | Replaces the data key; only the new password or unlock key opens the container afterwards (below). `--yes` skips the question |
 | `seal PATH...` | Seals what is stored under each path: names, content, comments and authors; `seal /` seals everything |
+| `check` | Looks for damage in the file and reports one problem per line (`KIND: DETAIL`); fails with `PROBLEMS_FOUND` after the report if there is any. Also reports what apps' own tables break of rule R12: a table `x_…` that is not registered, and a foreign key to a core table without its primary key and `ON DELETE CASCADE`. `--content` also checks every blob against its hash (sealed content only with `--password-file` or `--unlock-key-file`) |
+| `repair` | Creates missing optimisation indexes, rebuilds the indexes, removes unused content and rows that belong to nothing, then reports what `check` still finds, as `check` does. Never changes apps' tables. `--content` as for `check` |
+| `compact` | Gives the space of deleted data back to the file system; prints how many bytes |
+| `clean-copy FILE` | Writes a copy to share (SPECIFICATION R11): without the trash, soft-deleted versions, tombstones, unused content, container signatures and `cache_` tables; without `--history` only the current version of each file. The copy gets a new container ID. Below |
+| `backup FILE` | Writes a complete copy, as one snapshot, also while other processes use the container. Below |
 | `completion SHELL` | Writes the autocompletion script for `bash`, `zsh`, `fish` or `powershell` to stdout; needs no container. `amqhora completion SHELL --help` says how to load it |
 
 `cp` by direction:
@@ -135,8 +140,8 @@ files keep none (SPECIFICATION 2.3), so writing a new version over a file
 replaces its content unless the file keeps copies.
 
 Nothing is deleted for good: `rm` and `rmdir` move nodes to the trash, with
-everything in them. Commands for the trash, history, properties, search,
-exchange and maintenance are 📐 ([TODO.md](../TODO.md)).
+everything in them. Commands for the trash, history, properties, search and
+exchange are 📐 ([TODO.md](../TODO.md)).
 
 Details:
 
@@ -530,12 +535,35 @@ amqhora cp --seal host:report.pdf /Private/
 amqhora cat /Private/report.pdf > report.pdf
 ```
 
+## Copies of the container
+
+`clean-copy FILE` and `backup FILE` write a new file and never overwrite one
+(`EXISTS`), nor write onto the container or its `-journal`, `-wal` or `-shm`
+file (`SAME_FILE`). Neither needs the key: sealed data stays sealed with the
+same keys.
+
+- **`clean-copy`** is for sharing: what a recipient should not see stays
+  behind, and the copy is vacuumed, so its free pages hold nothing deleted.
+  Apps' `x_` tables are copied as they are.
+- **`backup`** keeps everything: the trash, all versions, the keys, the
+  container ID and apps' own tables. It copies one consistent snapshot with
+  SQLite's `VACUUM INTO` through a connection of its own, so a server may go
+  on reading and writing the container meanwhile, also in WAL mode. The copy
+  is switched to journal mode `DELETE`, as a file at rest must be (rule R6),
+  and opened as a container to check it, under a temporary name next to
+  FILE; only then does it get its name. On failure nothing is left behind.
+
+```sh
+amqhora -f /srv/site.amqhora backup /backups/site-$(date +%F).amqhora
+amqhora -f notes.amqhora clean-copy --history ~/Shared/notes.amqhora
+```
+
 ## Output and `--json`
 
 Commands that change the container print nothing (`cp` from `host:` prints
 one line per file it wrote, `cp` within the container one per file it
 updated or left unchanged, `sign` one per signature, `seal` one per path it
-sealed). With `--json`, which may stand anywhere on the line, every
+sealed, `repair` what is left, `compact` the bytes freed). With `--json`, which may stand anywhere on the line, every
 command prints one JSON document on stdout; `cat`, and `cp` to `host:-`, write
 the content itself and use `--json` for errors only. Times are UTC in ISO
 8601 with milliseconds (`2026-12-11T09:30:00.000Z`), IDs UUIDs, sizes bytes.
@@ -560,6 +588,9 @@ A value that is not set is `null`. These field names are stable:
 | `keys generate` | `file` |
 | `rekey` | `key`: the new key, as one entry of `keys`; `removed`: the IDs of the others |
 | `seal` | `sealed`: `path`, `id` |
+| `check`, `repair` | `problems`: `kind` (`integrity`, `foreign_key`, `unreachable_node`, `orphaned_blob`, `damaged_content`, `missing_index`, `missing_extension_table`, `unregistered_extension_table`, `extension_foreign_key`), `detail`; `ok`. With problems the document goes to stdout and the error to stderr |
+| `compact` | `freed`: bytes |
+| `clean-copy`, `backup` | `file`, `size` |
 | `verify` | `signatures`: as for `sign`, and `status` (`valid`, `changed`, `invalid`, `unverified`), `trusted` (`null` without `--public-key`), `error` (`code`, `message` if `unverified`); `untrusted`: the PATHs, or `container`, without a valid signature by a trusted key (`null` without `--public-key`); `ok`. A failing `verify` writes this document to stdout and the error to stderr |
 
 A sealed name read while locked is `null`, and so are a sealed version's
@@ -570,7 +601,7 @@ A sealed name read while locked is `null`, and so are a sealed version's
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | The operation failed: `amqhora: CODE: message` on stderr, or `{"error":{"code":…,"message":…}}` with `--json`. A failing `verify` prints its report on stdout first |
+| 1 | The operation failed: `amqhora: CODE: message` on stderr, or `{"error":{"code":…,"message":…}}` with `--json`. A failing `verify`, `check` or `repair` prints its report on stdout first |
 | 2 | Wrong usage (unknown option, missing argument, no container file, an unknown location prefix, `host:` where it does not belong, no passphrase for a protected key without a terminal, both `--password-file` and `--unlock-key-file`, no new password without a terminal or two that differ, `rekey` without `--yes` or confirmation) |
 
 Usage errors are written as clap writes its own (`error: …`). Those the
@@ -603,6 +634,7 @@ command line adds its own for what the format does not cover:
 | `WRONG_PASSPHRASE` | The passphrase of the `--key` file is wrong |
 | `INVALID_SIGNATURE` | `verify` found a signature that is `invalid`, or a `changed` container signature |
 | `NO_TRUSTED_SIGNATURE` | `verify --public-key` found no valid signature by a trusted key of a PATH's current version, or of the container |
+| `PROBLEMS_FOUND` | `check` or `repair` found problems; the report is on stdout |
 | `SQLITE`, `CONTENT_CHANGED`, `INTERNAL` | The library's errors outside the format, also when a content reader reports them |
 | `USAGE` | Wrong usage found by the command line, with `--json` (see above) |
 
@@ -611,11 +643,35 @@ onto a file writes a new version; a folder onto a file is `NOT_A_FOLDER`;
 anything onto a folder of that name (`cp -r /A /B` with `/B/A` there) is
 `NAME_TAKEN`, as the library reports a name taken in a folder.
 
+## How it is built
+
+The command line is a thin layer: parsing, paths, secrets and output are
+its own; every change to a container is a call of the
+[Rust library](../impl/rust/README.md). A command that needs behaviour the
+format does not define yet needs it in the library first, through the Lean
+model ([CLAUDE.md](../CLAUDE.md)).
+
+| File | What it does |
+|---|---|
+| `main.rs` | Opens the container, runs the command, turns errors into codes and exit codes |
+| `args.rs` | Global options, commands and their arguments (`clap`) |
+| `paths.rs` | Paths inside the container, and `host:` locations |
+| `commands.rs` | `init`, `info`, `ls`, `tree`, `stat`, `cp` and `mv` within the container, `mkdir`, `rmdir`, `rm` |
+| `content.rs` | `cat`, and `cp` from and to `host:`, streamed both ways |
+| `signing.rs`, `keys.rs` | `sign` and `verify`; Ed25519 keys from files, OpenSSH ones included |
+| `encryption.rs`, `unlock.rs`, `secret.rs` | `keys`, `rekey` and `seal`; unlocking only when a command meets something sealed; passwords from a file or a prompt |
+| `maintenance.rs` | `check`, `repair`, `compact`, `clean-copy`, `backup` |
+| `output.rs` | Text, or one JSON document on stdout; errors with their code on stderr |
+
 ## Tests
 
 ```sh
 make cli-test    # integration tests that run the built binary
 make cli-lint    # cargo fmt --check and clippy -D warnings
 ```
+
+The tests in `tests/` run the binary as a user would, one file per group of
+commands; `tests/json.rs` checks `--json` across commands, since scripts
+rely on its fields. `tests/fixtures/keys/` holds fixed test keys.
 
 Licence: MIT or Apache-2.0, at your option.

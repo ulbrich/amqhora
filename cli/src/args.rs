@@ -231,6 +231,68 @@ Example:
   amqhora seal /Private")]
     Seal(SealArgs),
 
+    /// Look for damage in the container file; fails if it finds any
+    #[command(after_help = "\
+Reports one problem per line, as KIND: DETAIL, and fails with PROBLEMS_FOUND
+(exit code 1) after the report if there is any. Besides damage of the file
+it reports what apps' own tables break of rule R12: a table x_... that is not
+registered, and a foreign key to a core table that does not use its primary
+key and ON DELETE CASCADE. Run it in a test after an app's migrations.
+
+--content also reads every blob and checks its hash, which reads the whole
+file. Sealed content is checked only with --password-file or
+--unlock-key-file; without them only its chunk sizes are.
+
+Example:
+  amqhora check --content")]
+    Check(CheckArgs),
+
+    /// Fix what can be fixed without losing anything; reports what is left
+    #[command(after_help = "\
+Creates missing optimisation indexes, rebuilds the indexes, and removes
+content no version uses and rows that belong to nothing. Then reports what
+check still finds, and fails with PROBLEMS_FOUND if anything is left:
+damaged content and broken nodes or versions need a backup. It never changes
+apps' own tables.
+
+Example:
+  amqhora repair")]
+    Repair(CheckArgs),
+
+    /// Give the space of deleted data back to the file system
+    #[command(after_help = "Example:\n  amqhora compact")]
+    Compact,
+
+    /// Write a copy to share: without the trash, old versions and derived tables
+    #[command(after_help = "\
+Leaves out the trash, soft-deleted versions, tombstones, unused content,
+container signatures and every cache_ table such as the search index, and,
+without --history, every version but the current one of each file. The copy
+gets a new container ID. Sealed data stays sealed with the same keys. Apps'
+x_ tables are copied as they are.
+
+FILE must not exist (EXISTS) and must not be the container or its -journal,
+-wal or -shm file (SAME_FILE).
+
+Example:
+  amqhora clean-copy --history ~/Shared/notes.amqhora")]
+    CleanCopy(CleanCopyArgs),
+
+    /// Write a complete copy of the container to a new file, also while others use it
+    #[command(after_help = "\
+Copies everything, the trash, history, keys and apps' own tables included, as
+one consistent snapshot (VACUUM INTO): other processes may go on reading and
+writing the container meanwhile. The copy is in journal mode DELETE, as a
+file at rest must be (R6), and is opened as a container to check it before
+it gets its name; on failure nothing is left behind.
+
+FILE must not exist (EXISTS) and must not be the container or its -journal,
+-wal or -shm file (SAME_FILE).
+
+Example:
+  amqhora backup /backups/notes-2026-12-13.amqhora")]
+    Backup(BackupArgs),
+
     /// Generate the autocompletion script for amqhora for the specified shell
     #[command(
         long_about = "Generate the autocompletion script for amqhora for the specified shell.\n\
@@ -560,4 +622,26 @@ pub struct VerifyArgs {
     /// A file of trusted public keys (OpenSSH lines or hex); may be given more than once
     #[arg(long = "public-key", value_name = "FILE")]
     pub public_keys: Vec<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct CheckArgs {
+    /// Also read every blob and check its hash; reads the whole file
+    #[arg(long)]
+    pub content: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct CleanCopyArgs {
+    /// The new file
+    pub file: PathBuf,
+    /// Keep every version that is not in the trash, not only the current one
+    #[arg(long)]
+    pub history: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct BackupArgs {
+    /// The new file
+    pub file: PathBuf,
 }

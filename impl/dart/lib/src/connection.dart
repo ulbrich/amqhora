@@ -10,6 +10,7 @@ const maxValueBytes = 256 << 20;
 /// The longest SQL statement, also of the stored schema (rule R10).
 const maxSqlBytes = 1 << 20;
 
+const _dbconfigEnableQpsg = 1007;
 const _dbconfigDefensive = 1010;
 const _dbconfigTrustedSchema = 1017;
 const _limitLength = 0;
@@ -48,7 +49,12 @@ int? _limit(Database db, int id, int value) {
 /// library allows it, bounded lengths of values and SQL. SQLite keeps none
 /// of this in the file. Returns whether the lengths are bounded: not if the
 /// SQLite library lacks `sqlite3_limit`.
+///
+/// Also plans that do not depend on the values bound (QPSG): without it,
+/// SQLite compiles some cached statements again for every new value once
+/// they were compiled again for any reason, such as a schema change.
 bool makeDefensive(CommonDatabase db) {
+  db.config.setIntConfig(_dbconfigEnableQpsg, 1);
   db.config.setIntConfig(_dbconfigDefensive, 1);
   db.config.setIntConfig(_dbconfigTrustedSchema, 0);
   if (db is! Database) return false;

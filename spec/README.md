@@ -4,6 +4,22 @@ The executable model of every Amqhora operation, proofs of its invariants, and
 the generator of the conformance tests. It depends on nothing but Lean's core
 library. License: CC0 1.0.
 
+The model exists so that four implementations in four languages cannot
+read the specification four ways. It runs: every operation is a function
+from a state to a new state or an error code. It is proven: no sequence of
+operations breaks an invariant. And it writes the tests that every
+implementation must pass, so what is proven here is also checked there.
+
+**Where to start reading:** `Basic.lean` (the state and the error codes),
+`Check.lean` (how an operation is a list of named checks and an effect),
+`Tree.lean` (the simplest operations in that form, and the rule behind
+their check order), `Ops.lean` (all operations as one type), then
+`Vectors/Harness.lean` and `Vectors/Tree.lean` (how scenarios become
+tests). The proofs can wait until you change an operation; the build tells
+you which ones need a new case. Lean without Mathlib is plain functional
+programming with `simp`, `cases` and `omega`; no prior Lean is needed to
+read the operations.
+
 | File | Content |
 |---|---|
 | `Amqhora/Basic.lean` | Types: IDs, nodes, error codes, limits, valid names and version strings |
@@ -139,9 +155,11 @@ numbers; operations never reach the wrap. `keep_copies` may be anything up to
 
 ## Not modelled
 
-These decisions of the review rounds concern bytes, files on disk, SQLite,
-archives or cryptographic primitives. The model has nothing to say about them;
-SPECIFICATION.md and each implementation's own tests define them.
+These decisions concern bytes, files on disk, SQLite, archives or
+cryptographic primitives. The model has nothing to say about them;
+SPECIFICATION.md and each implementation's own tests define them. Code
+comments and tests cite them by their IDs (`decision D1`), so this table is
+where to look one up.
 
 | Decision | Subject | Why it is outside the model |
 |---|---|---|
@@ -158,7 +176,7 @@ SPECIFICATION.md and each implementation's own tests define them.
 | G1 (roles, `kdf_params`, node property values that are not text) | Copied byte for byte by merge | Not in the model's state (node properties are, as text); signers and key labels are, and compare by code point, which is byte order |
 | Search ranking, snippets, FTS5 query syntax beyond plain words, content that is not UTF-8 or over 16 MiB | SQLite's FTS5 | The model's reference matcher covers plain ASCII words; Go's unit tests cover the rest |
 | G4 | A tombstone whose `node_id` is not 16 bytes | Bytes of a stored row |
-| G5, G6 | Archive paths in Dart, file times in Kotlin | Implementation fixes |
+| G5, G6 | Archive paths in Dart, file times in Kotlin | Details of one implementation |
 | Stale key after `unlock` (SPECIFICATION 2.11) | An unlocked connection whose key's `key_id` is no longer in `encryption_keys` forgets the key and fails with `LOCKED` | The model has one connection per container: `unlocked` is that connection's state, and only its own `rekey` changes `keyId`, which keeps it unlocked. No step can make a key stale: the `sql` steps only change the search index table, insert signatures of scheme `cms` (which the model cannot compute) and, in the exchange tests, overwrite blob sizes; none touches `encryption_keys`, and merge copies are separate containers. The implementations' own tests cover it |
 
 Damaged copies that operations cannot make, so that no conformance case can

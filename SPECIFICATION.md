@@ -807,7 +807,12 @@ Removing a name that is not registered changes nothing. The table does not
 need to exist yet, so a migration may register first; `check` reports a
 registered table that does not exist (`missing_extension_table`), and
 `repair` leaves it alone. The register is SHOULD, not MUST: a table without
-an entry is still allowed.
+an entry is still allowed, and `check` reports a table `x_…` without one
+(`unregistered_extension_table`; the shadow tables of an FTS5 table are not
+reported). `check` also reports a foreign key from an extension table to a
+core table that breaks R12 (`extension_foreign_key`): one that does not
+refer to the core table's primary key, column by column, or lacks
+`ON DELETE CASCADE`. `repair` changes neither.
 
 **Full-text search.** The group `Search()` (Go) has `query(text, limit)`,
 `refresh` and `drop`. The index is a derived table with exactly this
@@ -889,7 +894,7 @@ the row says so, by unit tests); 📐 designed in this document, not implemented
 |---|---|---|
 | Container | `create`, `open` (with the checks of rules R8–R10), `close`, `info` | ✅ |
 | Container | `check` (integrity, foreign keys, unreachable nodes, orphaned blobs, damaged content, missing optimisation indexes), `repair` (also creates those indexes), `compact` (incremental vacuum); unit-tested, not in the conformance tests | ✅ |
-| Container | `check` reports a registered extension table that does not exist (`missing_extension_table`); unit-tested | ✅ |
+| Container | `check` reports a registered extension table that does not exist (`missing_extension_table`), a table `x_…` that is not registered (`unregistered_extension_table`) and a foreign key that breaks R12 (`extension_foreign_key`); it checks foreign keys table by table, so that a table SQLite refuses to check ("foreign key mismatch") is reported as `foreign_key` rather than failing the check; unit-tested | ✅ |
 | App properties | `set_property`, `remove_property`, `property`, `properties` | ✅ |
 | Node properties | `set_node_property`, `remove_node_property`, `node_property`, `node_properties` (2.8) | ✅ |
 | Extension tables | `register_extension`, `remove_extension`, `extension`, `extensions` (2.14) | ✅ |
@@ -1309,7 +1314,10 @@ flowchart TD
   needs no table at all. A foreign key from an extension table to a core
   table MUST refer to that table's primary key and use `ON DELETE CASCADE`,
   so that rows that belong to a node, a version or a blob go with it, and no
-  app table can block a core operation or a merge. Tips for a schema an LLM
+  app table can block a core operation or a merge. (A foreign key to columns
+  that are not unique, such as `nodes(parent_id)`, is worse: SQLite then
+  refuses every delete from the core table with "foreign key mismatch".)
+  `check` reports both (2.14). Tips for a schema an LLM
   can read:
   - SQLite keeps each `CREATE` statement, comments included, in
     `sqlite_schema`, so a comment on each column is what a reader sees;
@@ -1324,11 +1332,14 @@ file open, for example a server that keeps documents in the container and
 its own data in `x_…` tables. Each library opens such a connection on an
 open container's file, as the driver's own type, with the settings of R3,
 R4 and a busy timeout of 5 s (`open_app_connection`; a container in memory
-has no file). Nothing guards such a connection, so the app keeps the rules
-itself:
+has no file). Only the schema's triggers and CHECK constraints guard the
+core tables against such a connection (they hold the limits of R13, among
+others), so the app keeps the rules itself:
 
 - **R12** for its tables, foreign keys included. A table without the prefix,
-  a trigger or a view makes the next `open` fail (R9).
+  a trigger or a view makes the next `open` fail (R9). A foreign key that
+  breaks R12 and a table missing from the register only `check` reports, so
+  run it in a test after the app's migrations.
 - **R3:** `foreign_keys = ON` on every connection, or the cascades of R12 do
   nothing.
 - **R5:** never set `auto_vacuum` to anything but `INCREMENTAL`. Some
@@ -1340,7 +1351,8 @@ itself:
   file to itself. The libraries' `close` switches a file in WAL mode back
   when no other connection has it open, without waiting; so close the app's
   connections first. For a backup of a file that stays open, `VACUUM INTO`
-  a new file and check its journal mode.
+  a new file and check its journal mode, as the command line's
+  `amqhora backup` does.
 - **A separate process.** Two copies of SQLite in one process MUST NOT open
   the same file: for example a driver with its own bundled SQLite and a
   library with another, both loaded into one process. File locks belong to
@@ -1894,9 +1906,13 @@ CREATE TABLE versions (
                         AND version NOT GLOB '*.0*'
                         AND version NOT GLOB '*.'),
   blob_hash   BLOB    NOT NULL REFERENCES blobs(hash),
-  media_type  TEXT    NOT NULL,                                         -- per version: an avatar may go from JPEG to PNG
-  comment     ANY CHECK (comment IS NULL OR typeof(comment) IN ('text', 'blob')),        -- optional; BLOB = sealed
-  created_by  ANY CHECK (created_by IS NULL OR typeof(created_by) IN ('text', 'blob')),  -- optional, e.g. 'Jane Doe <jane@example.com>'
+  media_type  TEXT    NOT NULL CHECK (                                  -- per version: an avatar may go from JPEG to PNG
+                        length(CAST(media_type AS BLOB)) <= 255
+                        AND media_type GLOB '[A-Za-z0-9]*/[A-Za-z0-9]*'),
+  comment     ANY CHECK (comment IS NULL OR typeof(comment) = 'blob'    -- optional; BLOB = sealed
+                         OR (typeof(comment) = 'text' AND length(CAST(comment AS BLOB)) <= 65536)),
+  created_by  ANY CHECK (created_by IS NULL OR typeof(created_by) = 'blob'  -- optional, e.g. 'Jane Doe <jane@example.com>'
+                         OR (typeof(created_by) = 'text' AND length(CAST(created_by AS BLOB)) <= 1024)),
   created_at  INTEGER NOT NULL,
   deleted_at  INTEGER,                                                  -- soft delete of a single version
   UNIQUE (node_id, version)
@@ -1962,7 +1978,7 @@ CREATE TABLE encryption_keys (
   kdf         TEXT    NOT NULL CHECK (kdf IN ('argon2id', 'raw')),      -- password or app-supplied 256-bit key
   kdf_params  TEXT    CHECK (kdf_params IS NULL OR json_valid(kdf_params)),  -- salt, memory, passes, lanes
   wrapped_key BLOB    NOT NULL,                                         -- data key sealed with the key-encryption key
-  label       TEXT,                                                     -- e.g. 'user password', 'app key'
+  label       TEXT    CHECK (length(CAST(label AS BLOB)) <= 1024),      -- e.g. 'user password', 'app key'
   created_at  INTEGER NOT NULL,
   CHECK ((kdf = 'argon2id') = (kdf_params IS NOT NULL))
 ) STRICT;
@@ -1975,7 +1991,7 @@ CREATE TABLE signatures (
   scope       TEXT    NOT NULL CHECK (scope IN ('version', 'container')),
   version_id  BLOB    REFERENCES versions(id) ON DELETE CASCADE,        -- scope 'version' only
   scheme      TEXT    NOT NULL CHECK (scheme IN ('ed25519', 'cms')),
-  signer      TEXT,                                                     -- display name
+  signer      TEXT    CHECK (length(CAST(signer AS BLOB)) <= 1024),     -- display name
   public_key  BLOB,                                                     -- ed25519: 32 bytes; cms: in the signature
   payload     BLOB    NOT NULL,                                         -- the exact signed bytes (RFC 8785 JSON)
   signature   BLOB    NOT NULL,                                         -- ed25519: 64 bytes; cms: detached SignedData (DER)

@@ -111,6 +111,63 @@ fn connection_settings() {
     assert!(too_long.is_err());
 }
 
+// QPSG: a cached statement is not compiled again for every new value bound,
+// also after a schema change (here of a temporary table, as streamed writes
+// make one), which expires it once.
+#[test]
+fn cached_statements_stay_compiled() {
+    let c = Container::create_in_memory(CreateOptions::new()).unwrap();
+    let mut versions = Vec::new();
+    for k in 0..10 {
+        let f = c.create_file(Id::ROOT, &format!("f{k}")).unwrap();
+        versions.push(c.write(f, format!("content {k}").as_bytes(), "text/plain", VersionOptions::new()).unwrap());
+    }
+    let sql = format!("{} WHERE v.id = ?", crate::rows::VERSION_SELECT);
+    let inner = c.guard();
+    inner.conn.execute_batch("CREATE TABLE temp.t (x); DROP TABLE temp.t").unwrap();
+    for v in &versions {
+        let mut stmt = inner.conn.prepare_cached(&sql).unwrap();
+        assert!(stmt.query([v.sql()]).unwrap().next().unwrap().is_some());
+    }
+    let stmt = inner.conn.prepare_cached(&sql).unwrap();
+    assert!(stmt.get_status(rusqlite::StatementStatus::RePrepare) <= 1, "compiled again for new values");
+}
+
+// A write that meets another connection's write lock waits for it, in steps
+// of at most 1 ms (SQLite's own handler sleeps up to 100 ms at a time, so a
+// write went on tens of milliseconds after the lock was free); a lock held
+// past the limit fails the wait.
+#[test]
+fn waits_for_another_connection_in_short_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.amqhora");
+    let c = Container::create(&path, CreateOptions::new()).unwrap();
+    let other = c.open_app_connection().unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        other.execute_batch("COMMIT").unwrap();
+        tx.send(std::time::Instant::now()).unwrap();
+    });
+    c.create_file(Id::ROOT, "x").unwrap();
+    let written = std::time::Instant::now();
+    let released = rx.recv().unwrap();
+    holder.join().unwrap();
+    assert!(written >= released);
+    let steps: Vec<u128> = (0..10).map(|n| crate::container::busy_step(n).as_micros()).collect();
+    assert_eq!(steps, [20, 40, 80, 160, 320, 640, 1000, 1000, 1000, 1000]);
+    assert_eq!(crate::container::busy_step(-1).as_micros(), 20);
+    // past the limit: busy
+    let mut conn = rusqlite::Connection::open(&path).unwrap();
+    crate::container::wait_when_busy(&mut conn, std::time::Duration::from_millis(50)).unwrap();
+    let other = c.open_app_connection().unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    assert!(conn.execute_batch("BEGIN IMMEDIATE").is_err());
+    assert!(started.elapsed() >= std::time::Duration::from_millis(50));
+}
+
 // ---------------------------------------------------------------------------
 // Cryptography
 

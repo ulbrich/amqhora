@@ -47,6 +47,11 @@ fn every_command_prints_one_json_document() {
         ("rm", e.json(&["rm", "/h.txt"])),
         ("rmdir", e.json(&["mkdir", "/E"])),
         ("rmdir", e.json(&["rmdir", "/E"])),
+        ("check", e.json(&["check"])),
+        ("repair", e.json(&["repair"])),
+        ("compact", e.json(&["compact"])),
+        ("clean-copy", e.json(&["clean-copy", e.path("clean.amqhora").to_str().unwrap()])),
+        ("backup", e.json(&["backup", e.path("backup.amqhora").to_str().unwrap()])),
     ];
     for (cmd, v) in docs {
         assert!(v.is_object(), "{cmd}: {v}");

@@ -1,0 +1,18 @@
+[package]
+name = "amqhorad-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Load generator comparing amqhorad with sqld (Hrana) and MinIO (S3)"
+
+# not part of amqhorad's build
+[workspace]
+
+[dependencies]
+aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }

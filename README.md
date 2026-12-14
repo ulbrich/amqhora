@@ -4,7 +4,7 @@ Amqhora is an open file format that stores **a tree of folders and files, with
 a version history per file, in one SQLite database**. It plays the role that
 ZIP plays for `.docx`, `.odt` or `.epub`, but a container is edited in place,
 kept consistent by transactions, and can be read with plain SQL. Libraries in
-Dart, Go, Rust and Kotlin implement it and pass the same conformance tests.
+Dart, Go, Kotlin and Rust implement it and pass the same conformance tests.
 
 The name is an amphora with a twist: SQLite as the clever storage jar of
 antiquity.
@@ -24,7 +24,7 @@ flowchart LR
     ext["x_… tables of your app, registered in extension_tables"]
     nodes --> versions --> blobs
   end
-  app["Your app"] -- "Dart, Go, Rust or Kotlin library" --> file
+  app["Your app"] -- "Dart, Go, Kotlin, Rust library" --> file
   sql["Any SQL tool or LLM agent"] -. "read-only queries" .-> file
 ```
 
@@ -82,14 +82,17 @@ this repository.
 
 | Language | Add it | Needs |
 |---|---|---|
-| Go | `go get github.com/ulbrich/amqhora/impl/go` | Go 1.26; pure Go, no C compiler |
 | Dart | `amqhora: {git: {url: https://github.com/ulbrich/amqhora, path: impl/dart}}` in `pubspec.yaml` | Dart 3.10; libsodium for signatures and encryption |
-| Rust | `amqhora = { git = "https://github.com/ulbrich/amqhora" }` in `Cargo.toml` | Rust 1.88; SQLite is compiled in |
+| Go | `go get github.com/ulbrich/amqhora/impl/go` | Go 1.26; pure Go, no C compiler |
 | Kotlin | `./gradlew build` in `impl/kotlin`, or an included build | JDK 21 to build, Java 17 or later to run (Android too) |
+| Rust | `amqhora = { git = "https://github.com/ulbrich/amqhora" }` in `Cargo.toml` | Rust 1.88; SQLite is compiled in |
 
 Each implementation's README has the details:
-[Go](impl/go/README.md), [Dart](impl/dart/README.md),
-[Rust](impl/rust/README.md), [Kotlin](impl/kotlin/README.md).
+
+- [Dart](impl/dart/README.md),
+- [Go](impl/go/README.md)
+- [Kotlin](impl/kotlin/README.md).
+- [Rust](impl/rust/README.md)
 
 ## Quick start
 
@@ -166,72 +169,83 @@ Rust and Kotlin look the same; their READMEs have the quick start in full.
 
 ## A tour of the API
 
-Every operation runs in its own transaction. The tree and the content are
-methods of the container; everything else is grouped:
+The API is split by subject. The everyday work, on the tree and on content,
+consists of methods of the container itself. Everything else sits in a
+group: a small object that you reach from the container and that holds no
+state of its own. An app uses only the groups it needs, and a feature it
+does not use costs nothing: no encryption until the first key, no search
+index until the first search. A group has the same name in every language,
+written as the language writes names: `c.Trash()` in Go, `c.trash()` in
+Rust, `c.trash` in Dart and Kotlin. Every operation runs in its own
+transaction.
 
-| Group | Go | Dart | Rust | Kotlin | What it does |
-|---|---|---|---|---|---|
-| Tree, content | `c.…` | `c.…` | `c.…` | `c.…` | Create, rename, move (also under a new name), copy; write, read, stream; versions, head, revert; merge |
-| Exchange | `c.…` | `exchange` | `c.…` | `c.…` | Import from and export to ZIP files, SQLite Archives and folders |
-| Trash | `Trash()` | `trash` | `trash()` | `trash` | Delete, restore, purge, empty; the same for single versions |
-| App properties | `Properties()` | `properties` | `properties()` | `properties` | Text metadata of the whole container |
-| Node properties | `NodeProperties()` | `nodeProperties` | `node_properties()` | `nodeProperties` | Text metadata per file or folder |
-| Previews | `Previews()` | `previews` | `previews()` | `previews` | PNG, JPEG or WebP thumbnails per node and for the container |
-| Encryption | `Encryption()` | `encryption` | `encryption()` | `encryption` | Passwords and keys, unlock, lock, seal, rekey |
-| Signatures | `Signatures()` | `signatures` | `signatures()` | `signatures` | Ed25519 signatures of versions and of the container |
-| Extensions | `Extensions()` | `extensions` | `extensions()` | `extensions` | The register of your own tables |
-| Search | `Search()` | `search` | `search()` | `search` | Full-text search over names, properties and text content |
-| Maintenance | `Maintenance()` | `maintenance` | `maintenance()` | `maintenance` | Check, repair, compact, clean copy, garbage collection, dump |
-
-**Tree.** One root (`RootID`, `Id::ROOT`, `Id.ROOT`; in Dart the default
-`parent`). Names are 1 to 255 UTF-8 bytes, compared byte for byte and
-case-sensitive, unique per folder. `NodeAt("Docs/readme.md")` and `PathOf`
-convert between paths and IDs. IDs are UUIDv7 and never reused. `MoveAs`
-moves a node into a folder under a new name in one change. `Copy` copies a
-file or a folder with what is inside it. `SetWritable(false)` freezes a file's
-content; `SetDeletable(false)` protects a node from deletion.
+**Tree.** Folders and files under one root (`RootID` in Go, `Id::ROOT` in
+Rust, `Id.ROOT` in Kotlin; in Dart the default `parent`). Names are 1 to 255
+UTF-8 bytes, compared byte for byte and case-sensitive, unique per folder.
+`NodeAt("Docs/readme.md")` and `PathOf` convert between paths and IDs. IDs
+are UUIDv7 and never reused. You can create, rename, move, and `MoveAs` (move
+under a new name in one change). `Copy` copies a file or a folder with what
+is inside it. `SetWritable(false)` freezes a file's content;
+`SetDeletable(false)` protects a node from deletion.
 
 **Content and versions.** `Write` stores bytes with a media type and an
 optional comment and author; `CreateFileWithContent` creates a file and its
 first version in one step. Content is stored once per SHA-256 in chunks of
 4 MiB, so large files stream (`OpenReader` with a byte range, `WriteFrom`,
-`CreateFileFrom`).
-Versions form a tree: `SetHead` moves back, the next write starts a branch,
-and `Revert` copies an old version on top. `SetKeepCopies` says how many older
-versions each branch keeps; the default, 0, keeps only the tips.
+`CreateFileFrom`). Versions form a tree: `SetHead` moves back, the next
+write starts a branch, and `Revert` copies an old version on top.
+`SetKeepCopies` says how many older versions each branch keeps; the default,
+0, keeps only the tips. `Merge` takes another copy of the same container
+(for example one that went back and forth by email) and returns the
+conflicts it fixed; nothing is lost, concurrent edits become branches.
 
-**Trash.** Deleting marks only the node itself; what is inside a deleted
+**Trash.** Delete, restore, purge and empty, for nodes and for single
+versions. Deleting marks only the node itself; what is inside a deleted
 folder counts as in the trash with it, and comes back with it. `Purge`
-deletes for good and leaves a tombstone, so the ID can never come back, also
-not through a merge. `Empty` purges everything in the trash that can be.
+deletes for good and leaves a tombstone, so the ID can never come back, not
+even through a merge. `Empty` purges everything in the trash that can be.
 
-**Previews.** Your app renders the images; the library stores them by size
-(16 to 4,096 pixels) and returns the best fit. The container's preview is what
-file managers can show without opening your app.
+**Exchange.** `Export` and `Import` handle folders, ZIP files and SQLite
+Archives, so content moves in and out with standard tools.
+
+**App properties.** Text values by key for the whole container: what your
+app needs to know about the document before it reads any file.
+
+**Node properties.** Text values by key per file or folder, such as a title,
+a description or a `purpose` ([below](#describing-your-data-for-people-and-llms)). They need
+no table of your own.
+
+**Previews.** PNG, JPEG or WebP thumbnails per node and for the container.
+Your app renders the images; the library stores them by size (16 to 4,096
+pixels) and returns the best fit. The container's preview is what file
+managers can show without opening your app.
 
 **Encryption** is optional: everything works without it, and it costs nothing
 until you add the first password or key. Then you choose per file and per
 write what to seal: names, content, comments and previews, with
 XChaCha20-Poly1305. The structure stays readable, so a locked container still
 opens and lists its tree. Passwords use Argon2id; several passwords or keys
-can unlock the same container. Whole-file encryption (SQLCipher) can be used
-on top.
+can unlock the same container (add, remove, unlock, lock, seal, rekey).
+Whole-file encryption (SQLCipher) can be used on top.
 
 **Signatures** are Ed25519 over a canonical JSON payload: one version, or
 every current file of the container. `Verify` says `valid`, `changed` or
 `invalid`; whether you trust the key is your app's decision. CMS signatures
 with X.509 certificates are 📐.
 
-**Exchange and merging.** `Export` and `Import` handle folders, ZIP files and
-SQLite Archives. `Merge` takes another copy of the same container (for
-example one that went back and forth by email) and returns the conflicts it
-fixed; nothing is lost, concurrent edits become branches.
+**Extensions.** The register of your app's own tables: what each one is for
+and who owns it, so that people, tools and LLMs can tell ([below](#your-own-tables)).
+
+**Search.** Full-text search over names, properties and the content of text
+files, with an index that keeps itself up to date ([below](#full-text-search)).
 
 **Maintenance.** `Check` and `Repair` find and fix damage; `Compact` gives
 space back; `CleanCopy` writes a copy without the trash, old versions and
-deleted data, to share.
+deleted data, to share. It also holds garbage collection and the canonical
+dump that the conformance tests compare.
 
-The exact behaviour of every operation is in
+Names above are Go's; each implementation's README lists its own. The exact
+behaviour of every operation is in
 [SPECIFICATION.md, sections 2 and 3](SPECIFICATION.md#2-concepts).
 
 ## Errors
@@ -329,7 +343,11 @@ Tips for a schema that an LLM can read:
   folders, node properties need no table at all.
 
 The register may name a table before it exists, so a migration can register
-first; `Check` reports a registered table that is missing.
+first. `Check` reports a registered table that is missing, a table `x_…` that
+is not registered, and a foreign key to a core table that does not refer to
+its primary key with `ON DELETE CASCADE` (such a key could block deletes and
+merges). Run it in a test after your migrations, or `amqhora check` from the
+command line.
 
 The libraries run no SQL on your tables: your app writes them through its own
 SQLite connection, also while a library has the file open. Each library opens
@@ -347,8 +365,9 @@ and your SQL are two transactions. Keep the rules of SPECIFICATION.md section
 5 ("Writing app tables through your own connection"): never two copies of
 SQLite in one process on the same file, `auto_vacuum` left at `INCREMENTAL`,
 and WAL only while the file is open (`close` switches back when it is the
-last connection). Each library's README, under "Your own tables and SQL",
-shows the setup.
+last connection). For a backup of a file in use, `amqhora backup FILE` writes
+a consistent snapshot at rest. Each library's README, under "Your own tables
+and SQL", shows the setup.
 
 ### Full-text search
 
@@ -439,8 +458,8 @@ generated from the Lean model.
 | Kotlin | [`impl/kotlin`](impl/kotlin/README.md) | `sqlite-jdbc`, bundled | ✅ Complete |
 | TypeScript | | | 📐 Planned |
 
-The web is not a target: a browser cannot edit a user's file in place.
-[`impl/dart/example`](impl/dart/example/README.md) is Amqhora Browser, a
+The web is not a target: a browser cannot edit a user's file in place. Example
+app [`impl/dart/example`](impl/dart/example/README.md) is Amqhora Browser, a
 Flutter app that shows what is inside a container.
 [SPECIFICATION.md, section 8.6](SPECIFICATION.md#86-implementations-and-status)
 has the details and the test counts.
@@ -449,7 +468,8 @@ has the details and the test counts.
 
 `amqhora` is a command-line tool on top of the Rust library: `init`, `info`,
 `ls`, `tree`, `stat`, `cat`, `cp`, `mv`, `mkdir`, `rmdir`, `rm`, `sign`,
-`verify`, `keys`, `rekey` and `seal`, with `--json` output and the library's error codes. `cp` addresses
+`verify`, `keys`, `rekey`, `seal`, `check`, `repair`, `compact`, `clean-copy`
+and `backup`, with `--json` output and the library's error codes. `cp` addresses
 the local file system as in `scp`, with `host:PATH`; copying to an existing
 file writes a new version, both from `host:` and within the container. `rm`
 moves to the trash. `sign` and `verify` use Ed25519 keys, also OpenSSH ones.
@@ -468,18 +488,48 @@ amqhora verify --public-key ~/.ssh/id_ed25519.pub /Docs/readme.md
 amqhora keys add --new-password && amqhora cp -p --seal host:salary.xlsx /Private/
 ```
 
-[cli/README.md](cli/README.md) has the commands, the JSON fields and the exit
-codes, and step-by-step examples of
+See [cli/README.md](cli/README.md) with the commands, the JSON fields and the
+exit codes, and step-by-step examples of
 [signing a file and checking it](cli/README.md#example-sign-a-file-and-check-it)
 and of [sealing a folder and reading it back](cli/README.md#example-seal-a-folder-and-read-it-back).
+
+## Serving containers over S3, WebDAV and SQL
+
+Amqhorad is a file format and needs to be recognized as that. We still
+could not resist and implement a small server as a dropin or starting point
+for your own projects:
+
+Optional `amqhorad` serves the containers of a folder, one bucket per file
+(`<bucket>.amqhora`), to S3 clients and, under `/dav/`, to WebDAV clients
+such as Finder and Explorer. A PUT is a new version, a DELETE moves to the
+trash, and S3's versioning shows the history. With `--sql`, libSQL clients
+use the app's own tables in each container over Hrana, the protocol of the
+Turso server, so one file holds an app's documents and its database.
+
+```sh
+make amqhorad-build
+AMQHORAD_ACCESS_KEY=… AMQHORAD_SECRET_KEY=… amqhorad/target/release/amqhorad --data ./buckets
+aws --endpoint-url http://127.0.0.1:9000 s3 cp report.pdf s3://docs/2026/
+```
+
+See [amqhorad/README.md](amqhorad/README.md) with the options, what maps to what,
+and what is not supported.
 
 ## Working on this repository
 
 ```sh
 make setup    # Dart, Go and Flutter (asdf), Rust (rustup), a JDK 21, Lean (elan)
-make check    # everything CI checks: schema copies, proofs, conformance, all implementations, the example app
+make check    # everything CI checks: schema copies, proofs, conformance, all implementations, the tools, the example app
 make help     # all commands
 ```
+
+The format is defined once and implemented four times. An executable Lean
+model says what every operation does and generates the conformance tests;
+each library must pass all of them, so a behaviour changes in the model
+first and in every library after it. [CLAUDE.md](CLAUDE.md) is the guide for
+contributors, people and coding agents alike: where to start reading, why
+the rules are what they are, where each operation lives in each language,
+and the checklist for a change.
 
 | Path | Content |
 |---|---|
@@ -489,9 +539,12 @@ make help     # all commands
 | [`conformance/`](conformance/README.md) | Generated tests every implementation must pass (`make conformance`) |
 | `impl/` | The implementations |
 | [`cli/`](cli/README.md) | The `amqhora` command line, on the Rust library |
+| [`amqhorad/`](amqhorad/README.md) | A server for the containers of a folder over S3, WebDAV and SQL (Hrana), on the Rust library |
+| [`bench/`](bench/README.md) | The same workloads timed on all four libraries (`make bench`) |
+| `scripts/` | The schema copy and the cross-language byte comparison that `make` runs |
 | [`TODO.md`](TODO.md) | Agreed work that is not done |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability, and what counts as one |
-| [`CLAUDE.md`](CLAUDE.md) | How to change this repository (Lean model first, then tests, then every implementation), for people and coding agents |
+| [`CLAUDE.md`](CLAUDE.md) | How to work on this repository: first steps, reasons, a map of the code, the checklist for a change; for people and coding agents |
 
 The project's home is [amqhora.org](https://amqhora.org); the code lives at
 [github.com/ulbrich/amqhora](https://github.com/ulbrich/amqhora). The

@@ -37,11 +37,20 @@ pub enum ProblemKind {
     /// have, as when an app registers it before a migration makes it;
     /// [`Maintenance::repair`] leaves it alone.
     MissingExtensionTable,
+    /// A table `x_…` that the register of extension tables does not name
+    /// (R12 recommends registering every one); FTS5's own tables of a
+    /// registered one are not reported.
+    UnregisteredExtensionTable,
+    /// A foreign key from an extension table to a core table that does not
+    /// refer to that table's primary key or lacks `ON DELETE CASCADE` (R12):
+    /// it could block a delete or a merge.
+    ExtensionForeignKey,
 }
 
 impl ProblemKind {
     /// `integrity`, `foreign_key`, `unreachable_node`, `orphaned_blob`,
-    /// `damaged_content`, `missing_index` or `missing_extension_table`.
+    /// `damaged_content`, `missing_index`, `missing_extension_table`,
+    /// `unregistered_extension_table` or `extension_foreign_key`.
     pub fn as_str(self) -> &'static str {
         match self {
             ProblemKind::Integrity => "integrity",
@@ -51,6 +60,8 @@ impl ProblemKind {
             ProblemKind::DamagedContent => "damaged_content",
             ProblemKind::MissingIndex => "missing_index",
             ProblemKind::MissingExtensionTable => "missing_extension_table",
+            ProblemKind::UnregisteredExtensionTable => "unregistered_extension_table",
+            ProblemKind::ExtensionForeignKey => "extension_foreign_key",
         }
     }
 }
@@ -161,6 +172,35 @@ pub(crate) const UNREACHABLE_SQL: &str = concat!(
     ") SELECT id FROM nodes WHERE id NOT IN (SELECT id FROM down) ORDER BY id"
 );
 
+/// The tables `x_…` the register does not name, but the shadow tables of an
+/// FTS5 table (which R9 allows next to it); as `table <name>`.
+const UNREGISTERED_SQL: &str = "\
+SELECT CAST('table ' || name AS BLOB) FROM sqlite_schema AS t \
+WHERE type = 'table' AND substr(name, 1, 2) = 'x_' \
+  AND name NOT IN (SELECT name FROM extension_tables) \
+  AND NOT EXISTS (SELECT 1 FROM sqlite_schema AS v WHERE v.type = 'table' AND v.rootpage = 0 \
+    AND t.name IN (v.name || '_data', v.name || '_idx', v.name || '_content', v.name || '_docsize', \
+      v.name || '_config')) \
+ORDER BY name";
+
+/// The foreign keys from extension tables to other tables that do not refer
+/// to the other table's primary key, column by column, or lack `ON DELETE
+/// CASCADE` (R12); as `table <name>: foreign key (<columns>) to <table>`, in
+/// the order of the table's definition (SQLite numbers them backwards).
+const EXTENSION_FK_SQL: &str = "\
+WITH f AS ( \
+  SELECT t.name AS tbl, k.id, k.seq, k.\"table\" AS parent, k.\"from\" AS col, k.\"to\" AS target, k.on_delete \
+  FROM sqlite_schema AS t, pragma_foreign_key_list(t.name) AS k \
+  WHERE t.type = 'table' AND t.rootpage <> 0 \
+    AND (substr(t.name, 1, 2) = 'x_' OR substr(t.name, 1, 6) = 'cache_') \
+    AND NOT (substr(k.\"table\", 1, 2) = 'x_' OR substr(k.\"table\", 1, 6) = 'cache_')) \
+SELECT CAST('table ' || tbl || ': foreign key (' || group_concat(col, ', ') || ') to ' || parent AS BLOB) \
+FROM f GROUP BY tbl, id \
+HAVING max(on_delete <> 'CASCADE' OR (target IS NOT NULL AND lower(target) IS NOT \
+    (SELECT lower(name) FROM pragma_table_info(parent) WHERE pk = seq + 1))) \
+  OR count(*) <> (SELECT count(*) FROM pragma_table_info(parent) WHERE pk > 0) \
+ORDER BY tbl, id DESC";
+
 impl Inner {
     fn problems(&self, content: bool) -> Result<Vec<Problem>> {
         let mut problems = Vec::new();
@@ -177,16 +217,35 @@ impl Inner {
                 }
             }
         }
-        {
-            let mut stmt = self.conn.prepare("SELECT \"table\", rowid, parent FROM pragma_foreign_key_check").db()?;
-            let mut rows = stmt.query([]).db()?;
-            while let Some(r) = rows.next().db()? {
-                let row = match r.get_ref(1).db()? {
-                    ValueRef::Integer(n) => n.to_string(),
-                    _ => "null".to_owned(),
-                };
-                let (table, parent) = (lossy(r.get_ref(0).db()?), lossy(r.get_ref(2).db()?));
-                add(ProblemKind::ForeignKey, format!("{table} row {row} refers to a missing {parent}"));
+        // table by table: a foreign key to columns that are not unique makes
+        // SQLite refuse to check its table, and only that table
+        let tables = self.rows(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND rootpage <> 0 ORDER BY name",
+            [],
+            |r| Ok(bytes(r.get_ref(0).db()?)),
+        )?;
+        for table in tables {
+            let mut stmt =
+                self.conn.prepare("SELECT \"table\", rowid, parent FROM pragma_foreign_key_check(?)").db()?;
+            let checked = (|| -> rusqlite::Result<Vec<String>> {
+                let mut rows = stmt.query([&table])?;
+                let mut found = Vec::new();
+                while let Some(r) = rows.next()? {
+                    let row = match r.get_ref(1)? {
+                        ValueRef::Integer(n) => n.to_string(),
+                        _ => "null".to_owned(),
+                    };
+                    let (table, parent) = (lossy(r.get_ref(0)?), lossy(r.get_ref(2)?));
+                    found.push(format!("{table} row {row} refers to a missing {parent}"));
+                }
+                Ok(found)
+            })();
+            match checked {
+                Ok(found) => found.into_iter().for_each(|d| add(ProblemKind::ForeignKey, d)),
+                Err(_) => add(
+                    ProblemKind::ForeignKey,
+                    format!("{} has a foreign key to columns that are not unique", String::from_utf8_lossy(&table)),
+                ),
             }
         }
         {
@@ -227,6 +286,16 @@ impl Inner {
             let mut rows = stmt.query([]).db()?;
             while let Some(r) = rows.next().db()? {
                 add(ProblemKind::MissingExtensionTable, format!("table {}", lossy(r.get_ref(0).db()?)));
+            }
+        }
+        for (kind, sql) in [
+            (ProblemKind::UnregisteredExtensionTable, UNREGISTERED_SQL),
+            (ProblemKind::ExtensionForeignKey, EXTENSION_FK_SQL),
+        ] {
+            let mut stmt = self.conn.prepare(sql).db()?;
+            let mut rows = stmt.query([]).db()?;
+            while let Some(r) = rows.next().db()? {
+                add(kind, lossy(r.get_ref(0).db()?));
             }
         }
         if !content {

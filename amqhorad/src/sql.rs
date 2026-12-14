@@ -1,0 +1,792 @@
+//! SQL at `/sql/<bucket>`, over Hrana (the libSQL HTTP protocol, versions 2
+//! and 3, JSON): the app's own tables in the bucket's container, so that a
+//! libSQL client can use the file as its database.
+//!
+//! Each stream has its own connection on the file. A guard (SQLite's
+//! authorizer) lets it write only extension tables (`x_…`, `cache_…`),
+//! make no triggers, views or temporary objects, attach nothing and change
+//! no settings, and read everything but `encryption_keys`. A statement that
+//! makes or alters a table runs in a savepoint and is undone if a foreign
+//! key of the table breaks R12; tables made this way are registered in
+//! `extension_tables`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use amqhora::rusqlite::{self, Connection, types::ValueRef};
+use amqhora::valid_extension_name;
+use base64::Engine;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use serde_json::{Value, json};
+
+use crate::store::{Bucket, Store, StoreError};
+
+/// How many idle connections a bucket keeps for requests without a stream.
+const POOL: usize = 64;
+
+/// Pragmas a statement may read.
+const SAFE_PRAGMAS: &[&str] = &[
+    "table_info",
+    "table_xinfo",
+    "table_list",
+    "index_list",
+    "index_info",
+    "index_xinfo",
+    "foreign_key_list",
+    "foreign_key_check",
+    "user_version",
+    "schema_version",
+    "page_count",
+    "page_size",
+    "freelist_count",
+    "data_version",
+    "compile_options",
+    "function_list",
+    "module_list",
+    "pragma_list",
+    "collation_list",
+    "database_list",
+];
+
+/// What the guard saw while a statement was prepared.
+#[derive(Default)]
+struct Seen {
+    /// Tables made or altered: their foreign keys are checked.
+    tables: Vec<String>,
+    /// Whether the statement changes the schema's tables.
+    ddl: bool,
+    /// Why the guard refused, if it did.
+    refused: Option<String>,
+}
+
+/// A connection with the guard.
+pub struct Guarded {
+    conn: Connection,
+    /// The bucket's queue for SQL writes, and whether this connection is
+    /// first in it until its pipeline ends.
+    gate: Arc<Gate>,
+    holding: bool,
+    seen: Arc<Mutex<Seen>>,
+    /// Tables made, and tables dropped or renamed, since the connection was
+    /// last in autocommit: registered and unregistered then.
+    made: HashSet<String>,
+    gone: HashSet<String>,
+}
+
+/// Whether a table is the app's.
+fn extension(name: &str) -> bool {
+    name.starts_with("x_") || name.starts_with("cache_")
+}
+
+/// The guard's decision.
+fn authorize(ctx: AuthContext<'_>, seen: &Mutex<Seen>) -> Authorization {
+    use Authorization::{Allow, Deny};
+    let mut s = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut refuse = |why: String| {
+        s.refused.get_or_insert(why);
+        Deny
+    };
+    // statements of the schema's own triggers, which the library made
+    if ctx.accessor.is_some() {
+        return Allow;
+    }
+    match ctx.action {
+        AuthAction::Read { table_name: "encryption_keys", .. } => refuse("encryption_keys cannot be read".into()),
+        AuthAction::Read { .. }
+        | AuthAction::Select
+        | AuthAction::Recursive
+        | AuthAction::Transaction { .. }
+        | AuthAction::Savepoint { .. }
+        | AuthAction::Analyze { .. }
+        | AuthAction::Reindex { .. } => Allow,
+        AuthAction::Function { function_name } if function_name.eq_ignore_ascii_case("load_extension") => {
+            refuse("extensions cannot be loaded".into())
+        }
+        AuthAction::Function { .. } => Allow,
+        AuthAction::Insert { table_name }
+        | AuthAction::Delete { table_name }
+        | AuthAction::Update { table_name, .. } => {
+            // sqlite_… tables change when the schema does
+            if extension(table_name) || table_name.starts_with("sqlite_") {
+                Allow
+            } else {
+                refuse(format!("{table_name} is a core table: change it through the library"))
+            }
+        }
+        AuthAction::CreateTable { table_name } => {
+            if valid_extension_name(table_name) {
+                drop(refuse);
+                s.tables.push(table_name.to_string());
+                s.ddl = true;
+                Allow
+            } else {
+                refuse(format!("{table_name}: the app's tables are named x_… or cache_… with a-z, 0-9 and _ (R12)"))
+            }
+        }
+        AuthAction::AlterTable { table_name, .. } => {
+            if extension(table_name) {
+                drop(refuse);
+                s.tables.push(table_name.to_string());
+                s.ddl = true;
+                Allow
+            } else {
+                refuse(format!("{table_name} is a core table"))
+            }
+        }
+        AuthAction::CreateVtable { table_name, module_name } => {
+            if valid_extension_name(table_name) && module_name.eq_ignore_ascii_case("fts5") {
+                drop(refuse);
+                s.tables.push(table_name.to_string());
+                s.ddl = true;
+                Allow
+            } else {
+                refuse(format!("{table_name}: only fts5 virtual tables named x_… or cache_… (R9)"))
+            }
+        }
+        AuthAction::DropTable { table_name } | AuthAction::DropVtable { table_name, .. } => {
+            if extension(table_name) {
+                drop(refuse);
+                s.ddl = true;
+                Allow
+            } else {
+                refuse(format!("{table_name} is a core table"))
+            }
+        }
+        AuthAction::CreateIndex { table_name, .. } | AuthAction::DropIndex { table_name, .. } => {
+            if extension(table_name) { Allow } else { refuse(format!("{table_name} is a core table")) }
+        }
+        AuthAction::Pragma { pragma_name, pragma_value } => {
+            let name = pragma_name.to_ascii_lowercase();
+            let reads = pragma_value.is_none() || name.ends_with("_list") || name.ends_with("_info");
+            if reads && SAFE_PRAGMAS.contains(&name.as_str()) {
+                Allow
+            } else {
+                refuse(format!("PRAGMA {pragma_name} cannot be used here"))
+            }
+        }
+        _ => refuse("triggers, views, temporary objects and attached databases are not allowed (R12)".into()),
+    }
+}
+
+impl Guarded {
+    /// A new connection with the guard on the bucket's file.
+    fn open(b: &Bucket) -> Result<Guarded, String> {
+        let mut conn = b.container.open_app_connection().map_err(|e| e.to_string())?;
+        crate::store::tune(&mut conn).map_err(|e| e.to_string())?;
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let s = seen.clone();
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| authorize(ctx, &s))).map_err(|e| e.to_string())?;
+        conn.set_prepared_statement_cache_capacity(64);
+        Ok(Guarded { conn, gate: b.sql_gate.clone(), holding: false, seen, made: HashSet::new(), gone: HashSet::new() })
+    }
+
+    /// Lets the next writer go, if this connection was first.
+    fn leave(&mut self) {
+        if std::mem::take(&mut self.holding) {
+            self.gate.leave();
+        }
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+/// A queue for the SQL writes of one bucket. Writers on separate
+/// connections otherwise meet in SQLite's busy handler, which polls: the
+/// unlucky ones waited far longer than the lock was held, and many writers
+/// polling took CPU from the one writing. A connection that is about to
+/// write, or to begin a transaction, while it holds no lock waits here
+/// first; its pipeline ends its turn. A transaction left open across
+/// pipelines holds no turn, and the next pipeline of its stream does not
+/// queue (it may hold SQLite's lock that the first in the queue waits for).
+#[derive(Default)]
+pub struct Gate {
+    busy: Mutex<bool>,
+    freed: std::sync::Condvar,
+}
+
+impl Gate {
+    /// Waits for the turn, up to 5 s; whether it got it (else the busy
+    /// handler decides).
+    fn enter(&self) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        while *busy {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            busy = self.freed.wait_timeout(busy, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        *busy = true;
+        true
+    }
+
+    fn leave(&self) {
+        *self.busy.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.freed.notify_one();
+    }
+}
+
+/// Whether `sql` begins a transaction or a savepoint (which reads nothing
+/// and writes nothing yet, but then holds the connection's lock).
+fn begins(sql: &str) -> bool {
+    let word: String = sql.trim_start().chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    word.eq_ignore_ascii_case("begin") || word.eq_ignore_ascii_case("savepoint")
+}
+
+/// An error of a statement, as Hrana sends it.
+fn error(message: impl Into<String>, code: &str) -> Value {
+    json!({ "message": message.into(), "code": code })
+}
+
+/// A failed statement; the guard's reason if it refused.
+fn sql_error(g: &Guarded, e: rusqlite::Error) -> Value {
+    if let Some(why) = g.seen().refused.take() {
+        return error(format!("not authorized: {why}"), "SQLITE_AUTH");
+    }
+    let code = match &e {
+        rusqlite::Error::SqliteFailure(f, _) => format!("SQLITE_{:?}", f.code).to_uppercase(),
+        _ => "SQLITE_ERROR".to_string(),
+    };
+    error(e.to_string(), &code)
+}
+
+/// A Hrana value as SQLite's.
+fn to_sql(v: &Value) -> Result<rusqlite::types::Value, String> {
+    use rusqlite::types::Value as V;
+    let bad = || format!("not a Hrana value: {v}");
+    Ok(match v["type"].as_str().ok_or_else(bad)? {
+        "null" => V::Null,
+        "integer" => match &v["value"] {
+            Value::String(s) => V::Integer(s.parse().map_err(|_| bad())?),
+            Value::Number(n) => V::Integer(n.as_i64().ok_or_else(bad)?),
+            _ => return Err(bad()),
+        },
+        "float" => V::Real(v["value"].as_f64().ok_or_else(bad)?),
+        "text" => V::Text(v["value"].as_str().ok_or_else(bad)?.to_string()),
+        "blob" => V::Blob(
+            base64::engine::general_purpose::STANDARD.decode(v["base64"].as_str().unwrap_or("")).map_err(|_| bad())?,
+        ),
+        _ => return Err(bad()),
+    })
+}
+
+/// A value of SQLite as Hrana's.
+fn from_sql(v: ValueRef<'_>) -> Value {
+    match v {
+        ValueRef::Null => json!({"type": "null"}),
+        ValueRef::Integer(i) => json!({"type": "integer", "value": i.to_string()}),
+        ValueRef::Real(f) => json!({"type": "float", "value": f}),
+        ValueRef::Text(t) => json!({"type": "text", "value": String::from_utf8_lossy(t)}),
+        ValueRef::Blob(b) => json!({"type": "blob", "base64": base64::engine::general_purpose::STANDARD.encode(b)}),
+    }
+}
+
+/// Why a table's foreign keys break R12, if they do: one to a core table
+/// must be to its primary key and cascade on delete.
+fn r12(conn: &Connection, table: &str) -> rusqlite::Result<Option<String>> {
+    let mut keys: Vec<(i64, i64, String, String, Option<String>, String)> = Vec::new();
+    let mut stmt =
+        conn.prepare("SELECT id, seq, \"table\", \"from\", \"to\", on_delete FROM pragma_foreign_key_list(?)")?;
+    for row in stmt.query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))? {
+        keys.push(row?);
+    }
+    let mut by_id: HashMap<i64, Vec<_>> = HashMap::new();
+    for k in keys {
+        by_id.entry(k.0).or_default().push(k);
+    }
+    for (_, mut cols) in by_id {
+        cols.sort_by_key(|c| c.1);
+        let parent = cols[0].2.clone();
+        if extension(&parent) {
+            continue;
+        }
+        let from: Vec<&str> = cols.iter().map(|c| c.3.as_str()).collect();
+        let why = || {
+            format!(
+                "{table}: the foreign key ({}) to {parent} breaks R12: a foreign key to a core table must be to its primary key with ON DELETE CASCADE",
+                from.join(", ")
+            )
+        };
+        if cols.iter().any(|c| !c.5.eq_ignore_ascii_case("CASCADE")) {
+            return Ok(Some(why()));
+        }
+        let mut pk: Vec<(i64, String)> = Vec::new();
+        let mut info = conn.prepare("SELECT pk, name FROM pragma_table_info(?) WHERE pk > 0")?;
+        for row in info.query_map([&parent], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            pk.push(row?);
+        }
+        pk.sort();
+        let to_pk = cols.len() == pk.len()
+            && cols.iter().zip(&pk).all(|(c, p)| c.4.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(&p.1)));
+        if !to_pk {
+            return Ok(Some(why()));
+        }
+    }
+    Ok(None)
+}
+
+/// The names of the tables in the file.
+fn table_names(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")?;
+    let mut names = HashSet::new();
+    for name in stmt.query_map([], |r| r.get(0))? {
+        names.insert(name?);
+    }
+    Ok(names)
+}
+
+/// Checks what a statement did to the tables: every new table (a renamed
+/// one too) has a name the register accepts, and the foreign keys of new
+/// and altered tables keep R12. The tables made and the tables gone.
+fn schema_change(
+    conn: &Connection,
+    before: &HashSet<String>,
+    altered: &[String],
+) -> Result<(Vec<String>, Vec<String>), Value> {
+    let after = table_names(conn).map_err(|e| error(e.to_string(), "SQLITE_ERROR"))?;
+    let made: Vec<String> = after.difference(before).cloned().collect();
+    let gone: Vec<String> = before.difference(&after).cloned().collect();
+    if let Some(bad) = made.iter().find(|t| !valid_extension_name(t)) {
+        return Err(error(
+            format!("not authorized: {bad}: the app's tables are named x_… or cache_… with a-z, 0-9 and _ (R12)"),
+            "SQLITE_AUTH",
+        ));
+    }
+    for t in made.iter().chain(altered).filter(|t| after.contains(*t)) {
+        if let Some(why) = r12(conn, t).map_err(|e| error(e.to_string(), "SQLITE_ERROR"))? {
+            return Err(error(why, "SQLITE_CONSTRAINT"));
+        }
+    }
+    Ok((made, gone))
+}
+
+/// Runs one statement: its result, or an error.
+fn execute(g: &mut Guarded, stmt: &Value, sqls: &HashMap<i64, String>) -> Result<Value, Value> {
+    let sql = match (stmt["sql"].as_str(), stmt["sql_id"].as_i64()) {
+        (Some(s), _) => s.to_string(),
+        (None, Some(id)) => {
+            sqls.get(&id).cloned().ok_or_else(|| error(format!("no stored SQL {id}"), "SQL_NO_STATEMENT"))?
+        }
+        _ => return Err(error("a statement needs sql or sql_id", "SQL_NO_STATEMENT")),
+    };
+    run(g, &sql, &stmt["args"], &stmt["named_args"], stmt["want_rows"].as_bool().unwrap_or(true))
+}
+
+/// Prepares, binds and runs `sql`, in a savepoint if it makes or alters a
+/// table.
+fn run(g: &mut Guarded, sql: &str, args: &Value, named: &Value, want_rows: bool) -> Result<Value, Value> {
+    *g.seen() = Seen::default();
+    let prepared = g.conn.prepare_cached(sql);
+    let mut st = match prepared {
+        Ok(st) => st,
+        Err(e) => {
+            let refused = g.seen().refused.take();
+            return Err(match refused {
+                Some(why) => error(format!("not authorized: {why}"), "SQLITE_AUTH"),
+                None => {
+                    let code = match &e {
+                        rusqlite::Error::SqliteFailure(f, _) => format!("SQLITE_{:?}", f.code).to_uppercase(),
+                        _ => "SQLITE_ERROR".into(),
+                    };
+                    error(e.to_string(), &code)
+                }
+            });
+        }
+    };
+    let (tables, ddl) = {
+        let mut seen = g.seen();
+        (std::mem::take(&mut seen.tables), seen.ddl)
+    };
+    for (i, a) in args.as_array().into_iter().flatten().enumerate() {
+        let v = to_sql(a).map_err(|m| error(m, "ARGS_INVALID"))?;
+        st.raw_bind_parameter(i + 1, v).map_err(|e| error(e.to_string(), "ARGS_INVALID"))?;
+    }
+    for a in named.as_array().into_iter().flatten() {
+        let name = a["name"].as_str().unwrap_or("");
+        let v = to_sql(&a["value"]).map_err(|m| error(m, "ARGS_INVALID"))?;
+        let index = [name.to_string(), format!(":{name}"), format!("@{name}"), format!("${name}")]
+            .iter()
+            .find_map(|n| st.parameter_index(n).ok().flatten())
+            .ok_or_else(|| error(format!("no parameter {name}"), "ARGS_INVALID"))?;
+        st.raw_bind_parameter(index, v).map_err(|e| error(e.to_string(), "ARGS_INVALID"))?;
+    }
+    let cols: Vec<Value> = st.column_names().map(|n| json!({"name": n, "decltype": null})).collect();
+    let readonly = st.readonly();
+    if !g.holding && g.conn.is_autocommit() && (!readonly || begins(sql)) {
+        g.holding = g.gate.enter();
+    }
+    // the statement and the savepoint share the connection
+    let conn = &g.conn;
+    let mut before = HashSet::new();
+    if ddl {
+        conn.execute_batch("SAVEPOINT amqhorad_ddl").map_err(|e| error(e.to_string(), "SQLITE_ERROR"))?;
+        before = table_names(conn).map_err(|e| error(e.to_string(), "SQLITE_ERROR"))?;
+    }
+    let mut rows = Vec::new();
+    let stepped = (|| -> rusqlite::Result<()> {
+        let mut q = st.raw_query();
+        while let Some(row) = q.next()? {
+            if want_rows {
+                rows.push(Value::Array((0..cols.len()).map(|i| from_sql(row.get_ref_unwrap(i))).collect()));
+            }
+        }
+        Ok(())
+    })();
+    drop(st);
+    if let Err(e) = stepped {
+        if ddl {
+            let _ = conn.execute_batch("ROLLBACK TO amqhorad_ddl; RELEASE amqhorad_ddl");
+        }
+        return Err(sql_error(g, e));
+    }
+    let mut changed = (Vec::new(), Vec::new());
+    if ddl {
+        match schema_change(conn, &before, &tables) {
+            Ok(c) => changed = c,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK TO amqhorad_ddl; RELEASE amqhorad_ddl");
+                return Err(e);
+            }
+        }
+        conn.execute_batch("RELEASE amqhorad_ddl").map_err(|e| error(e.to_string(), "SQLITE_ERROR"))?;
+    }
+    let affected = if readonly { 0 } else { conn.changes() };
+    let rowid = (affected > 0).then(|| conn.last_insert_rowid().to_string());
+    let (made, gone) = changed;
+    for t in &gone {
+        g.made.remove(t);
+    }
+    g.gone.extend(gone);
+    g.made.extend(made);
+    Ok(json!({
+        "cols": cols,
+        "rows": rows,
+        "affected_row_count": affected,
+        "last_insert_rowid": rowid,
+        "rows_read": 0,
+        "rows_written": affected,
+    }))
+}
+
+/// Whether `sql` ends with a complete statement (`sqlite3_complete`).
+fn complete(sql: &str) -> bool {
+    let Ok(c) = std::ffi::CString::new(sql) else { return false };
+    // SAFETY: `c` is a valid NUL-terminated string for the call.
+    unsafe { rusqlite::ffi::sqlite3_complete(c.as_ptr()) != 0 }
+}
+
+/// Runs a sequence of statements, each as `run` does; stops at the first
+/// error.
+fn sequence(g: &mut Guarded, sql: &str) -> Result<(), Value> {
+    let mut rest = sql.trim();
+    while !rest.is_empty() {
+        // split at the end of one complete statement
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices() {
+            if c == ';' && complete(&rest[..=i]) {
+                end = i + 1;
+                break;
+            }
+        }
+        let one = rest[..end].trim().trim_end_matches(';').trim();
+        if !one.is_empty() {
+            run(g, one, &Value::Null, &Value::Null, false)?;
+        }
+        rest = rest[end..].trim();
+    }
+    Ok(())
+}
+
+/// Whether a batch condition holds.
+fn holds(cond: &Value, results: &[Option<bool>], conn: &Connection) -> bool {
+    let step = |c: &Value| c["step"].as_u64().and_then(|i| results.get(i as usize).copied().flatten());
+    match cond["type"].as_str() {
+        Some("ok") => step(cond) == Some(true),
+        Some("error") => step(cond) == Some(false),
+        Some("not") => !holds(&cond["cond"], results, conn),
+        Some("and") => cond["conds"].as_array().into_iter().flatten().all(|c| holds(c, results, conn)),
+        Some("or") => cond["conds"].as_array().into_iter().flatten().any(|c| holds(c, results, conn)),
+        Some("is_autocommit") => conn.is_autocommit(),
+        _ => false,
+    }
+}
+
+/// One stream: a connection, its stored SQL, and when it was last used.
+struct Stream {
+    // before the bucket: the connection that closes last switches the file
+    // back from WAL (R6)
+    conn: Guarded,
+    bucket: Arc<Bucket>,
+    sqls: HashMap<i64, String>,
+    used: Instant,
+}
+
+/// The SQL endpoint.
+pub struct SqlService {
+    store: Arc<Store>,
+    streams: Mutex<HashMap<String, Stream>>,
+    timeout: Duration,
+}
+
+/// How a pipeline ended.
+pub enum Outcome {
+    /// The response body.
+    Ok(Value),
+    /// The HTTP status and message of a request that failed as a whole.
+    Failed(u16, String),
+}
+
+impl SqlService {
+    pub fn new(store: Arc<Store>, timeout: Duration) -> Arc<SqlService> {
+        Arc::new(SqlService { store, streams: Mutex::new(HashMap::new()), timeout })
+    }
+
+    /// Ends the streams idle for longer than the timeout: their open
+    /// transactions roll back when their connections close.
+    pub fn sweep(&self) {
+        let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        streams.retain(|_, s| s.used.elapsed() < self.timeout);
+    }
+
+    /// How often to sweep.
+    pub fn sweep_every(&self) -> Duration {
+        (self.timeout / 3).max(Duration::from_millis(50))
+    }
+
+    /// Runs a pipeline on the bucket `name` (blocking).
+    pub fn pipeline(&self, name: &str, body: &[u8]) -> Outcome {
+        let Ok(body) = serde_json::from_slice::<Value>(body) else {
+            return Outcome::Failed(400, "the body is not a JSON pipeline".into());
+        };
+        let bucket = match self.store.get(name) {
+            Ok(b) => b,
+            Err(StoreError::NoSuchBucket) => return Outcome::Failed(404, format!("no bucket {name}")),
+            Err(e) => return Outcome::Failed(500, format!("{e:?}")),
+        };
+        let mut stream = match body["baton"].as_str() {
+            Some(baton) => {
+                let found = self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(baton);
+                match found {
+                    Some(s) if s.used.elapsed() < self.timeout && Arc::ptr_eq(&s.bucket, &bucket) => s,
+                    _ => {
+                        return Outcome::Failed(
+                            400,
+                            "the stream has ended, or the baton is not one of this server".into(),
+                        );
+                    }
+                }
+            }
+            None => {
+                let pooled = bucket.sql_pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
+                let conn = match pooled {
+                    Some(c) => c,
+                    None => match Guarded::open(&bucket) {
+                        Ok(c) => c,
+                        Err(e) => return Outcome::Failed(500, e),
+                    },
+                };
+                Stream { bucket: bucket.clone(), conn, sqls: HashMap::new(), used: Instant::now() }
+            }
+        };
+        let mut results = Vec::new();
+        let mut closed = false;
+        for req in body["requests"].as_array().into_iter().flatten() {
+            if closed {
+                results.push(json!({"type": "error", "error": error("the stream is closed", "STREAM_CLOSED")}));
+                continue;
+            }
+            let r = self.request(&mut stream, req, &mut closed);
+            results.push(match r {
+                Ok(response) => json!({"type": "ok", "response": response}),
+                Err(e) => json!({"type": "error", "error": e}),
+            });
+        }
+        self.register(&mut stream);
+        stream.conn.leave();
+        let baton = if closed {
+            let Stream { conn, .. } = stream;
+            if !conn.conn.is_autocommit() {
+                let _ = conn.conn.execute_batch("ROLLBACK");
+            }
+            let mut pool = bucket.sql_pool.lock().unwrap_or_else(PoisonError::into_inner);
+            if pool.len() < POOL && conn.conn.is_autocommit() {
+                pool.push(conn);
+            }
+            Value::Null
+        } else {
+            let baton = uuid::Uuid::new_v4().simple().to_string();
+            stream.used = Instant::now();
+            self.streams.lock().unwrap_or_else(PoisonError::into_inner).insert(baton.clone(), stream);
+            Value::String(baton)
+        };
+        Outcome::Ok(json!({"baton": baton, "base_url": null, "results": results}))
+    }
+
+    /// One request of a pipeline.
+    fn request(&self, s: &mut Stream, req: &Value, closed: &mut bool) -> Result<Value, Value> {
+        match req["type"].as_str() {
+            Some("execute") => {
+                let result = execute(&mut s.conn, &req["stmt"], &s.sqls)?;
+                Ok(json!({"type": "execute", "result": result}))
+            }
+            Some("batch") => {
+                let steps = req["batch"]["steps"].as_array().cloned().unwrap_or_default();
+                let mut done: Vec<Option<bool>> = Vec::new();
+                let mut step_results = Vec::new();
+                let mut step_errors = Vec::new();
+                for step in &steps {
+                    let cond = &step["condition"];
+                    if !cond.is_null() && !holds(cond, &done, &s.conn.conn) {
+                        done.push(None);
+                        step_results.push(Value::Null);
+                        step_errors.push(Value::Null);
+                        continue;
+                    }
+                    match execute(&mut s.conn, &step["stmt"], &s.sqls) {
+                        Ok(r) => {
+                            done.push(Some(true));
+                            step_results.push(r);
+                            step_errors.push(Value::Null);
+                        }
+                        Err(e) => {
+                            done.push(Some(false));
+                            step_results.push(Value::Null);
+                            step_errors.push(e);
+                        }
+                    }
+                }
+                Ok(json!({"type": "batch", "result": {"step_results": step_results, "step_errors": step_errors}}))
+            }
+            Some("sequence") => {
+                let sql = match (req["sql"].as_str(), req["sql_id"].as_i64()) {
+                    (Some(sql), _) => sql.to_string(),
+                    (None, Some(id)) => {
+                        s.sqls.get(&id).cloned().ok_or_else(|| error("no stored SQL", "SQL_NO_STATEMENT"))?
+                    }
+                    _ => return Err(error("a sequence needs sql or sql_id", "SQL_NO_STATEMENT")),
+                };
+                sequence(&mut s.conn, &sql)?;
+                Ok(json!({"type": "sequence"}))
+            }
+            Some("store_sql") => {
+                let id = req["sql_id"].as_i64().ok_or_else(|| error("store_sql needs sql_id", "PROTO"))?;
+                s.sqls.insert(id, req["sql"].as_str().unwrap_or("").to_string());
+                Ok(json!({"type": "store_sql"}))
+            }
+            Some("close_sql") => {
+                if let Some(id) = req["sql_id"].as_i64() {
+                    s.sqls.remove(&id);
+                }
+                Ok(json!({"type": "close_sql"}))
+            }
+            Some("get_autocommit") => {
+                Ok(json!({"type": "get_autocommit", "is_autocommit": s.conn.conn.is_autocommit()}))
+            }
+            Some("close") => {
+                *closed = true;
+                Ok(json!({"type": "close"}))
+            }
+            Some(other) => Err(error(format!("{other} is not supported"), "NOT_SUPPORTED")),
+            None => Err(error("a request needs a type", "PROTO")),
+        }
+    }
+
+    /// Registers the tables the stream made, and unregisters those it
+    /// dropped or renamed, once it is out of its transaction; shadow tables
+    /// of virtual tables are not registered.
+    fn register(&self, s: &mut Stream) {
+        if !s.conn.conn.is_autocommit() || (s.conn.made.is_empty() && s.conn.gone.is_empty()) {
+            return;
+        }
+        let ext = s.bucket.container.extensions();
+        let gone: Vec<String> = s.conn.gone.drain().collect();
+        let exists = |name: &str| {
+            s.conn
+                .conn
+                .query_row("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?", [name], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .is_ok_and(|n| n > 0)
+        };
+        for name in gone {
+            if !exists(&name) && ext.get(&name).ok().flatten().is_some() {
+                let _ = ext.remove(&name);
+            }
+        }
+        let made: Vec<String> = s.conn.made.drain().collect();
+        for name in made {
+            let exists: bool = s
+                .conn
+                .conn
+                .query_row("SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = ?", [&name], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .map(|n| n > 0)
+                .unwrap_or(false);
+            let shadow = ["_data", "_idx", "_content", "_docsize", "_config"].iter().any(|suffix| {
+                name.strip_suffix(suffix).is_some_and(|base| {
+                    s.conn
+                        .conn
+                        .query_row("SELECT count(*) FROM sqlite_schema WHERE name = ? AND rootpage = 0", [base], |r| {
+                            r.get::<_, i64>(0)
+                        })
+                        .is_ok_and(|n| n > 0)
+                })
+            });
+            if !exists || shadow {
+                continue;
+            }
+            if ext.get(&name).ok().flatten().is_none() {
+                let _ = ext.register(&name, "Made over SQL (Hrana) by a client of amqhorad", &crate::store::creator());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transactions_begin() {
+        for sql in ["BEGIN", " begin immediate", "SAVEPOINT a", "\nBegin;"] {
+            assert!(begins(sql), "{sql}");
+        }
+        for sql in ["SELECT 1", "COMMIT", "beginning", "RELEASE a", ""] {
+            assert!(!begins(sql), "{sql}");
+        }
+    }
+
+    // One turn at a time; the next waits until it is freed, and gives up
+    // after 5 s.
+    #[test]
+    fn one_writer_at_a_time() {
+        let gate = Arc::new(Gate::default());
+        assert!(gate.enter());
+        let other = gate.clone();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            assert!(other.enter());
+            other.leave();
+            started.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        gate.leave();
+        assert!(waiter.join().unwrap() >= Duration::from_millis(40));
+        assert!(gate.enter());
+        let started = Instant::now();
+        let other = gate.clone();
+        assert!(!std::thread::spawn(move || other.enter()).join().unwrap());
+        assert!(started.elapsed() >= Duration::from_secs(5));
+    }
+}

@@ -1,0 +1,66 @@
+//! Buckets: one container file each in the data folder.
+
+mod common;
+
+use common::*;
+
+async fn names(c: &aws_sdk_s3::Client) -> Vec<String> {
+    let out = c.list_buckets().send().await.unwrap();
+    out.buckets().iter().map(|b| b.name().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn create_list_head_delete() {
+    let s = Server::start().await;
+    let c = s.client();
+    assert!(names(&c).await.is_empty());
+    c.create_bucket().bucket("photos").send().await.unwrap();
+    c.create_bucket().bucket("docs.2026").send().await.unwrap();
+    assert_eq!(names(&c).await, ["docs.2026", "photos"]);
+    // a bucket is a container file
+    let file = s.data().join("photos.amqhora");
+    amqhora::Container::open(&file, amqhora::OpenOptions::new()).unwrap().close().unwrap();
+    c.head_bucket().bucket("photos").send().await.unwrap();
+    assert_eq!(code(c.head_bucket().bucket("nothing").send().await), "NotFound");
+    assert_eq!(code(c.create_bucket().bucket("photos").send().await), "BucketAlreadyOwnedByYou");
+    c.delete_bucket().bucket("photos").send().await.unwrap();
+    assert!(!file.exists());
+    assert_eq!(names(&c).await, ["docs.2026"]);
+    assert_eq!(code(c.delete_bucket().bucket("photos").send().await), "NoSuchBucket");
+}
+
+#[tokio::test]
+async fn bucket_names_follow_s3_rules() {
+    let s = Server::start().await;
+    let c = s.client();
+    for bad in ["ab", "Bad", "has_underscore", "-dash", "dash-", "a..b", "192.168.1.1", &"x".repeat(64)] {
+        assert_eq!(code(c.create_bucket().bucket(bad).send().await), "InvalidBucketName", "{bad}");
+    }
+    assert!(names(&c).await.is_empty());
+}
+
+// Containers already in the data folder are buckets; other files are not.
+#[tokio::test]
+async fn existing_containers_are_buckets() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["notes", "Not-A-Bucket"] {
+        let path = dir.path().join(format!("{name}.amqhora"));
+        amqhora::Container::create(&path, amqhora::CreateOptions::new()).unwrap().close().unwrap();
+    }
+    std::fs::write(dir.path().join("readme.txt"), "not a container").unwrap();
+    std::fs::write(dir.path().join("broken.amqhora"), "not a container either").unwrap();
+    let s = Server::start_in(dir).await;
+    let c = s.client();
+    assert_eq!(names(&c).await, ["notes"]);
+    c.head_bucket().bucket("notes").send().await.unwrap();
+    assert_eq!(code(c.head_bucket().bucket("broken").send().await), "NotFound");
+}
+
+#[tokio::test]
+async fn wrong_credentials_are_refused() {
+    let s = Server::start().await;
+    let c = s.client_with(ACCESS_KEY, "wrong");
+    assert_eq!(code(c.list_buckets().send().await), "SignatureDoesNotMatch");
+    let c = s.client_with("UNKNOWN", SECRET_KEY);
+    assert_eq!(code(c.list_buckets().send().await), "NotSignedUp");
+}

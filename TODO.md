@@ -7,7 +7,8 @@ SPECIFICATION.md (sections 7 and 8.6).
 
 The first set (`init`, `info`, `ls`, `tree`, `stat`, `cat`, `cp` with
 `host:` addressing, `mv`, `mkdir`, `rmdir`, `rm`, `sign`, `verify`, and for
-field encryption `keys`, `rekey`, `seal`, `--seal` and the unlock options)
+field encryption `keys`, `rekey`, `seal`, `--seal` and the unlock options,
+and for maintenance `check`, `repair`, `compact`, `clean-copy` and `backup`)
 is in `cli/`. The next sets,
 each with `--json`, tests that run the binary, and a row in `cli/README.md`:
 
@@ -20,11 +21,37 @@ each with `--json`, tests that run the binary, and a row in `cli/README.md`:
   tables).
 - **Search:** `search` over names, properties and text content.
 - **Exchange:** `export`, `import` (folders, ZIP, SQLite Archives), `merge`.
-- **Maintenance:** `check`, `repair`, `compact`, `clean-copy`.
 - **`mcp`:** a Model Context Protocol server over stdio on the same commands.
 - **Other location prefixes**, e.g. ssh to other machines
   (`server:PATH`); the syntax `^[A-Za-z][A-Za-z0-9+.-]*:` is reserved for
   them. With them, `mv` between locations.
+
+## Server (amqhorad)
+
+S3 (buckets, objects, listings, ranges, conditions, copies, multipart,
+versioning, presigned URLs, DeleteObjects), WebDAV with locks, and SQL over
+Hrana with a guard are in `amqhorad/`. Next:
+
+- **Encrypted buckets:** unlock with a password per bucket (key file or
+  prompt at start), sealed names and content; today such a container
+  serves only what is plain.
+- **Paging** of ListObjectVersions and ListMultipartUploads (all in one
+  page today), and a delimiter for ListObjectVersions.
+- **S3 user metadata** (`x-amz-meta-*`) and other headers (`Content-Disposition`,
+  `Cache-Control`) per version, in the server's own table.
+- **Accounts:** more than one key pair, rights per bucket, read-only keys.
+- **A MOVE or COPY onto an existing file as a new version of it**, instead
+  of moving the old file to the trash (`dav-server` deletes the destination
+  first).
+- **Locks that survive a restart** and that S3 writes respect.
+- **TLS**, or a documented setup behind a reverse proxy.
+- **Hrana over WebSocket**, `describe` and cursors; some libSQL clients
+  prefer WebSocket when the URL starts with `libsql://`.
+- **Speed** (`amqhorad/bench/README.md`, "What is left"): downloads of
+  1 MiB and more reach a half to a third of MinIO's rate (256 KiB pieces,
+  copied twice, through a channel); group commit for queued writes; the
+  ETag in the version's transaction instead of on a second connection
+  (needs library API); one queue that S3 writes share with SQL.
 
 ## Search index
 
@@ -36,6 +63,16 @@ each with `--json`, tests that run the binary, and a row in `cli/README.md`:
 
 ## Other
 
+- **Statements recompiled on every call in Go and Kotlin:** SQLite
+  recompiles cached statements for every new value bound once they were
+  recompiled for any reason, under its global memory mutex, so reads get
+  slower with more connections. Rust and Dart turn on
+  `SQLITE_DBCONFIG_ENABLE_QPSG` (reads 1.5–39× in the Rust library);
+  modernc and sqlite-jdbc offer no call for it.
+- **R6 on close switches back a fresh WAL switch:** a container that
+  closes after another connection put the file in WAL mode, but before
+  that connection used it, switches the file back to DELETE; the open
+  connections then work with the rollback journal.
 - Proofs still missing (see `spec/README.md`): version strings (valid, at
   most 255 bytes, descending from the parent's), unique blob hashes, a
   signature's payload, a version sealed exactly when its blob is.

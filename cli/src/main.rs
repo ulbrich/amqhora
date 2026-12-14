@@ -6,6 +6,7 @@ mod commands;
 mod content;
 mod encryption;
 mod keys;
+mod maintenance;
 mod output;
 mod paths;
 mod secret;
@@ -102,7 +103,16 @@ fn check_locations(command: &Cmd) -> Result<Vec<paths::Location>, Failure> {
     use paths::{Location, in_container, locate};
     let only = |name: &str, args: &[&String]| args.iter().try_for_each(|a| in_container(name, a));
     match command {
-        Cmd::Init(_) | Cmd::Info | Cmd::Completion(_) | Cmd::Keys(_) | Cmd::Rekey(_) => {}
+        Cmd::Init(_)
+        | Cmd::Info
+        | Cmd::Completion(_)
+        | Cmd::Keys(_)
+        | Cmd::Rekey(_)
+        | Cmd::Check(_)
+        | Cmd::Repair(_)
+        | Cmd::Compact
+        | Cmd::CleanCopy(_)
+        | Cmd::Backup(_) => {}
         Cmd::Seal(a) => only("seal", &a.paths.iter().collect::<Vec<_>>())?,
         Cmd::Ls(a) => only("ls", &[&a.path])?,
         Cmd::Tree(a) => only("tree", &[&a.path])?,
@@ -151,5 +161,10 @@ fn run(
         Cmd::Keys(a) => encryption::keys(c, a),
         Cmd::Rekey(a) => encryption::rekey(c, a),
         Cmd::Seal(a) => encryption::seal(c, a),
+        Cmd::Check(a) => maintenance::check(c, a),
+        Cmd::Repair(a) => maintenance::repair(c, a),
+        Cmd::Compact => maintenance::compact(c),
+        Cmd::CleanCopy(a) => maintenance::clean_copy(c, file, a),
+        Cmd::Backup(a) => maintenance::backup(c, file, a),
     }
 }

@@ -6,6 +6,36 @@ const _unreachableSql =
     '  UNION $_childrenStep) '
     'SELECT id FROM nodes WHERE id NOT IN (SELECT id FROM down) ORDER BY id';
 
+/// The tables `x_…` the register does not name, but the shadow tables of an
+/// FTS5 table (which R9 allows next to it), as `table <name>`.
+const _unregisteredSql =
+    "SELECT CAST('table ' || name AS BLOB) AS detail FROM sqlite_schema AS t "
+    "WHERE type = 'table' AND substr(name, 1, 2) = 'x_' "
+    'AND name NOT IN (SELECT name FROM extension_tables) '
+    "AND NOT EXISTS (SELECT 1 FROM sqlite_schema AS v WHERE v.type = 'table' AND v.rootpage = 0 "
+    "AND t.name IN (v.name || '_data', v.name || '_idx', v.name || '_content', v.name || '_docsize', "
+    "v.name || '_config')) "
+    'ORDER BY name';
+
+/// The foreign keys from extension tables to other tables that do not refer
+/// to the other table's primary key, column by column, or lack
+/// `ON DELETE CASCADE` (R12), as
+/// `table <name>: foreign key (<columns>) to <table>`, in the order of the
+/// table's definition (SQLite numbers them backwards).
+const _extensionForeignKeySql =
+    'WITH f AS ('
+    'SELECT t.name AS tbl, k.id, k.seq, k."table" AS parent, k."from" AS col, k."to" AS target, k.on_delete '
+    'FROM sqlite_schema AS t, pragma_foreign_key_list(t.name) AS k '
+    "WHERE t.type = 'table' AND t.rootpage <> 0 "
+    "AND (substr(t.name, 1, 2) = 'x_' OR substr(t.name, 1, 6) = 'cache_') "
+    "AND NOT (substr(k.\"table\", 1, 2) = 'x_' OR substr(k.\"table\", 1, 6) = 'cache_')) "
+    "SELECT CAST('table ' || tbl || ': foreign key (' || group_concat(col, ', ') || ') to ' || parent AS BLOB) AS detail "
+    'FROM f GROUP BY tbl, id '
+    "HAVING max(on_delete <> 'CASCADE' OR (target IS NOT NULL AND lower(target) IS NOT "
+    '(SELECT lower(name) FROM pragma_table_info(parent) WHERE pk = seq + 1))) '
+    'OR count(*) <> (SELECT count(*) FROM pragma_table_info(parent) WHERE pk > 0) '
+    'ORDER BY tbl, id DESC';
+
 /// What [AmqhoraMaintenance.check] finds wrong with a container file.
 enum AmqhoraProblemKind {
   /// `PRAGMA integrity_check` reports damage of the SQLite file itself.
@@ -32,7 +62,17 @@ enum AmqhoraProblemKind {
   /// The register of extension tables names a table the file does not
   /// have. Registering may come before the table (a migration), so
   /// [AmqhoraMaintenance.repair] leaves it alone.
-  missingExtensionTable('missing_extension_table');
+  missingExtensionTable('missing_extension_table'),
+
+  /// A table `x_…` that the register of extension tables does not name (R12
+  /// recommends registering every one); FTS5's own tables of a registered
+  /// one are not reported.
+  unregisteredExtensionTable('unregistered_extension_table'),
+
+  /// A foreign key from an extension table to a core table that does not
+  /// refer to that table's primary key or lacks `ON DELETE CASCADE` (R12):
+  /// it could block a delete or a merge.
+  extensionForeignKey('extension_foreign_key');
 
   const AmqhoraProblemKind(this.value);
 
@@ -69,8 +109,13 @@ extension _Maintenance on AmqhoraContainer {
       for (final check in AmqhoraContainer._integrityChecks(_db, 'integrity_check'))
         for (final row in _select(check))
           if (row.values.first != 'ok') AmqhoraProblem(AmqhoraProblemKind.integrity, '${row.values.first}'),
-      for (final row in _select('PRAGMA foreign_key_check'))
-        AmqhoraProblem(AmqhoraProblemKind.foreignKey, _brokenReference(row)),
+      // table by table: a foreign key to columns that are not unique makes
+      // SQLite refuse to check its table, and only that table
+      for (final row in _select(
+        "SELECT CAST(name AS BLOB) AS name FROM sqlite_schema WHERE type = 'table' AND rootpage <> 0 ORDER BY name",
+      ))
+        for (final detail in _brokenReferences(row['name'] as Uint8List))
+          AmqhoraProblem(AmqhoraProblemKind.foreignKey, detail),
       for (final row in _select(_unreachableSql))
         AmqhoraProblem(AmqhoraProblemKind.unreachableNode, 'node ${_id(row['id'])}'),
       for (final row in _select(
@@ -86,6 +131,12 @@ extension _Maintenance on AmqhoraContainer {
           AmqhoraProblemKind.missingExtensionTable,
           'table ${decodeUtf8(row['name'] as Uint8List, allowMalformed: true)}',
         ),
+      for (final (kind, sql) in [
+        (AmqhoraProblemKind.unregisteredExtensionTable, _unregisteredSql),
+        (AmqhoraProblemKind.extensionForeignKey, _extensionForeignKeySql),
+      ])
+        for (final row in _select(sql))
+          AmqhoraProblem(kind, decodeUtf8(row['detail'] as Uint8List, allowMalformed: true)),
     ];
     if (content) {
       for (final row in _select('SELECT hash, size, compression, encryption FROM blobs ORDER BY hash')) {
@@ -140,6 +191,19 @@ extension _Maintenance on AmqhoraContainer {
     final before = pages();
     _db.execute('PRAGMA incremental_vacuum');
     return (before - pages()) * pageSize;
+  }
+
+  /// The rows of the table [table] that refer to rows that do not exist, for
+  /// people; SQLite refuses to check a table with a foreign key to columns
+  /// that are not unique.
+  List<String> _brokenReferences(Uint8List table) {
+    try {
+      return [
+        for (final row in _select('SELECT * FROM pragma_foreign_key_check(?)', [table])) _brokenReference(row),
+      ];
+    } on SqliteException {
+      return ['${decodeUtf8(table, allowMalformed: true)} has a foreign key to columns that are not unique'];
+    }
   }
 
   /// A row of `PRAGMA foreign_key_check` for people. Tables without row IDs

@@ -1,0 +1,245 @@
+//! Multipart uploads. Each upload is a folder of the data folder,
+//! `.amqhorad/uploads/<id>/`: a file `upload` with the bucket, the key, the
+//! media type and the time it began, one line each, and a file per part,
+//! `<number>.<md5>`. Completing joins the parts into one new version and
+//! removes the folder; parts on disk survive a restart.
+
+use std::fs::{self, File};
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::conditions::Conditions;
+use crate::objects::{self, Md5Reader, ObjectError, ObjectInfo};
+use crate::store::Bucket;
+
+/// The smallest part but the last, as in S3.
+pub const MIN_PART: u64 = 5 << 20;
+
+/// The highest part number, as in S3.
+pub const MAX_PART_NUMBER: i32 = 10_000;
+
+/// Why a multipart operation failed.
+#[derive(Debug)]
+pub enum UploadError {
+    NoSuchUpload,
+    /// A part number outside 1 to 10,000.
+    InvalidPartNumber,
+    /// A completion that names no parts.
+    NoParts,
+    /// The parts named are not in ascending order.
+    InvalidPartOrder,
+    /// A part named is missing, or its ETag differs.
+    InvalidPart(i32),
+    /// A part but the last is smaller than 5 MiB.
+    EntityTooSmall(i32),
+    Object(ObjectError),
+}
+
+impl From<io::Error> for UploadError {
+    fn from(e: io::Error) -> Self {
+        UploadError::Object(ObjectError::Io(e))
+    }
+}
+
+impl From<ObjectError> for UploadError {
+    fn from(e: ObjectError) -> Self {
+        UploadError::Object(e)
+    }
+}
+
+/// An upload that has begun.
+#[derive(Debug, Clone)]
+pub struct Upload {
+    pub id: String,
+    pub bucket: String,
+    pub key: String,
+    pub media_type: String,
+    /// Unix milliseconds.
+    pub initiated: i64,
+}
+
+/// A part that has arrived.
+#[derive(Debug, Clone)]
+pub struct Part {
+    pub number: i32,
+    pub etag: String,
+    pub size: u64,
+    /// Unix milliseconds.
+    pub modified: i64,
+    path: PathBuf,
+}
+
+/// The uploads of a data folder.
+pub struct Uploads {
+    dir: PathBuf,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+fn modified_ms(path: &Path) -> i64 {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+impl Uploads {
+    pub fn new(data: &Path) -> io::Result<Uploads> {
+        let dir = data.join(".amqhorad").join("uploads");
+        fs::create_dir_all(&dir)?;
+        Ok(Uploads { dir })
+    }
+
+    /// The folder of upload `id`; IDs are 32 lowercase hex digits, so no
+    /// ID reaches outside.
+    fn folder(&self, id: &str) -> Result<PathBuf, UploadError> {
+        let valid = id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        let folder = self.dir.join(id);
+        if !valid || !folder.is_dir() {
+            return Err(UploadError::NoSuchUpload);
+        }
+        Ok(folder)
+    }
+
+    /// Begins an upload of `key` into `bucket`.
+    pub fn create(&self, bucket: &str, key: &str, media_type: &str) -> Result<Upload, UploadError> {
+        objects::parse_key(key)?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let folder = self.dir.join(&id);
+        fs::create_dir(&folder)?;
+        let initiated = now_ms();
+        let mut f = File::create(folder.join("upload"))?;
+        writeln!(f, "{bucket}\n{key}\n{media_type}\n{initiated}")?;
+        f.sync_all()?;
+        Ok(Upload { id, bucket: bucket.into(), key: key.into(), media_type: media_type.into(), initiated })
+    }
+
+    /// The upload `id` of `key` in `bucket`.
+    pub fn get(&self, bucket: &str, key: &str, id: &str) -> Result<Upload, UploadError> {
+        let u = self.read(id)?;
+        if u.bucket != bucket || u.key != key {
+            return Err(UploadError::NoSuchUpload);
+        }
+        Ok(u)
+    }
+
+    fn read(&self, id: &str) -> Result<Upload, UploadError> {
+        let folder = self.folder(id)?;
+        let f = File::open(folder.join("upload")).map_err(|_| UploadError::NoSuchUpload)?;
+        let lines: Vec<String> = io::BufReader::new(f).lines().collect::<io::Result<_>>()?;
+        let [bucket, key, media_type, initiated] = lines.as_slice() else {
+            return Err(UploadError::NoSuchUpload);
+        };
+        Ok(Upload {
+            id: id.into(),
+            bucket: bucket.clone(),
+            key: key.clone(),
+            media_type: media_type.clone(),
+            initiated: initiated.parse().unwrap_or(0),
+        })
+    }
+
+    /// The uploads into `bucket` whose key starts with `prefix`, by key and
+    /// then by when they began.
+    pub fn list(&self, bucket: &str, prefix: &str) -> Vec<Upload> {
+        let mut out: Vec<Upload> = fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter_map(|id| self.read(&id).ok())
+            .filter(|u| u.bucket == bucket && u.key.starts_with(prefix))
+            .collect();
+        out.sort_by(|a, b| (&a.key, a.initiated, &a.id).cmp(&(&b.key, b.initiated, &b.id)));
+        out
+    }
+
+    /// Stores part `number` of `upload`, replacing one of that number.
+    pub fn put_part(&self, upload: &Upload, number: i32, content: impl Read) -> Result<Part, UploadError> {
+        if !(1..=MAX_PART_NUMBER).contains(&number) {
+            return Err(UploadError::InvalidPartNumber);
+        }
+        let folder = self.folder(&upload.id)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(&folder)?;
+        let mut reader = Md5Reader::new(content);
+        let size = io::copy(&mut reader, &mut tmp).map_err(objects::read_error)?;
+        tmp.as_file().sync_all()?;
+        let etag = reader.hex();
+        let path = folder.join(format!("{number}.{etag}"));
+        for old in self.parts_in(&folder)?.into_iter().filter(|p| p.number == number) {
+            let _ = fs::remove_file(old.path);
+        }
+        tmp.persist(&path).map_err(|e| e.error)?;
+        Ok(Part { number, etag, size, modified: now_ms(), path })
+    }
+
+    /// The parts of `upload` by number.
+    pub fn parts(&self, upload: &Upload) -> Result<Vec<Part>, UploadError> {
+        self.parts_in(&self.folder(&upload.id)?)
+    }
+
+    fn parts_in(&self, folder: &Path) -> Result<Vec<Part>, UploadError> {
+        let mut parts = Vec::new();
+        for e in fs::read_dir(folder)? {
+            let e = e?;
+            let Some(name) = e.file_name().to_str().map(String::from) else { continue };
+            let Some((n, etag)) = name.split_once('.') else { continue };
+            let Ok(number) = n.parse::<i32>() else { continue };
+            let size = e.metadata()?.len();
+            parts.push(Part { number, etag: etag.into(), size, modified: modified_ms(&e.path()), path: e.path() });
+        }
+        parts.sort_by_key(|p| p.number);
+        Ok(parts)
+    }
+
+    /// Joins the parts named, `(number, etag)` in ascending order, into a
+    /// new version of the upload's key, then removes the upload.
+    pub fn complete(
+        &self,
+        b: &Bucket,
+        upload: &Upload,
+        named: &[(i32, String)],
+        conditions: &Conditions,
+    ) -> Result<ObjectInfo, UploadError> {
+        if named.is_empty() {
+            return Err(UploadError::NoParts);
+        }
+        if named.windows(2).any(|w| w[0].0 >= w[1].0) {
+            return Err(UploadError::InvalidPartOrder);
+        }
+        let parts = self.parts(upload)?;
+        let mut chosen = Vec::new();
+        for (number, etag) in named {
+            let part = parts
+                .iter()
+                .find(|p| p.number == *number && p.etag == etag.trim_matches('"'))
+                .ok_or(UploadError::InvalidPart(*number))?;
+            chosen.push(part.clone());
+        }
+        if let Some(small) = chosen[..chosen.len() - 1].iter().find(|p| p.size < MIN_PART) {
+            return Err(UploadError::EntityTooSmall(small.number));
+        }
+        let mut md5s = Vec::new();
+        for p in &chosen {
+            md5s.extend(hex::decode(&p.etag).map_err(|_| UploadError::InvalidPart(p.number))?);
+        }
+        let etag = format!("{}-{}", hex::encode(<md5::Md5 as md5::Digest>::digest(&md5s)), chosen.len());
+        let mut content: Box<dyn Read + Send> = Box::new(io::empty());
+        for p in &chosen {
+            content = Box::new(content.chain(File::open(&p.path)?));
+        }
+        let info = objects::put(b, &upload.key, content, &upload.media_type, Some(etag), conditions)?;
+        let _ = fs::remove_dir_all(self.folder(&upload.id)?);
+        Ok(info)
+    }
+
+    /// Drops the upload and its parts.
+    pub fn abort(&self, upload: &Upload) -> Result<(), UploadError> {
+        fs::remove_dir_all(self.folder(&upload.id)?)?;
+        Ok(())
+    }
+}

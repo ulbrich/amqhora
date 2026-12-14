@@ -8,6 +8,8 @@ build/
 # Rust
 impl/rust/target
 cli/target
+amqhorad/target
+amqhorad/bench/target
 
 # Kotlin
 impl/kotlin/build

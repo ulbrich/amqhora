@@ -206,10 +206,13 @@ does. A container in memory has no file to connect to
   file; `Close` switches it back to `DELETE` (rule R6) when no other
   connection has the file open any more, so close your connections first.
   For a backup of an open file, `VACUUM INTO` a new file and check its
-  journal mode.
+  journal mode, as `amqhora backup` does.
 - **Your tables** follow rule R12: named `x_<vendor>_<name>`, no triggers or
   views, foreign keys to core tables on their primary key with `ON DELETE
-  CASCADE`. The next open checks the schema and refuses anything else. Leave
+  CASCADE`. The next open refuses other names, triggers and views. Only
+  `c.Maintenance().Check(ctx, false)` reports a table missing from the register and a
+  foreign key that breaks the rule (one to columns that are not unique makes
+  every delete fail), so run it in a test after your migrations. Leave
   `auto_vacuum` alone (R5).
 
 The rules in full: [SPECIFICATION.md, "Writing app tables through your own
@@ -235,5 +238,16 @@ make go-test    # from the repository root; make go-vet for gofmt and go vet
 `conformance_test.go` runs every case in [`../../conformance/`](../../conformance/README.md);
 unit tests cover what the conformance tests cannot reach, such as damaged
 files and rollback.
+
+## Working on this library
+
+This library is one of four that must behave identically. What an
+operation does, which checks it runs and in which order, and which error it
+reports are defined by the Lean model in [`../../spec/`](../../spec/README.md)
+and fixed by the conformance tests; change the model first, then all four
+libraries ([CLAUDE.md](../../CLAUDE.md), "Changing behaviour: spec first").
+Speed, internals and platform details are this library's own.
+[CLAUDE.md](../../CLAUDE.md), "Where things live", maps each subject to its
+file here and in the other three.
 
 Licence: MIT or Apache-2.0, at your option.

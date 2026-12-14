@@ -61,7 +61,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             impl/rust/target
-          key: rust-${{ matrix.os }}-${{ hashFiles('rust-toolchain.toml', 'impl/rust/Cargo.lock') }}
+            amqhorad/target
+          key: rust-${{ matrix.os }}-${{ hashFiles('rust-toolchain.toml', 'impl/rust/Cargo.lock', 'amqhorad/Cargo.lock') }}
 
       - name: Lean (elan)
         shell: bash

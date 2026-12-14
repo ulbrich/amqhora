@@ -142,6 +142,18 @@ class MetadataTest {
         }
     }
 
+    @Test
+    fun checkReportsUnregisteredTablesAndBadForeignKeys() {
+        val (c, _) = testContainer()
+        c.use {
+            c.extensions.register("x_tasks", "One row per task")
+            c.extensions.register("x_find", "Full-text search over the tasks")
+            c.openAppConnection().use { db -> db.createStatement().use { st -> APP_TABLES.forEach(st::execute) } }
+            assertEquals(CHECK_FINDS, c.maintenance.check().map { it.toString() })
+            assertEquals(CHECK_FINDS, c.maintenance.repair().map { it.toString() }, "repair changed them")
+        }
+    }
+
     private fun paths(c: Container, query: String): List<String> = c.search.query(query).map { it.path }
 
     @Test
@@ -354,3 +366,24 @@ class MetadataTest {
         }
     }
 }
+
+/** App tables with one table missing from the register and two foreign keys that break R12; the same in every
+ * implementation's tests. */
+private val APP_TABLES =
+    listOf(
+        "CREATE TABLE x_tasks (id INTEGER PRIMARY KEY, node BLOB REFERENCES nodes(id) ON DELETE CASCADE, title TEXT)",
+        """CREATE TABLE x_notes (
+             node BLOB REFERENCES nodes ON DELETE CASCADE,
+             parent BLOB REFERENCES nodes(parent_id) ON DELETE CASCADE,
+             version BLOB REFERENCES versions(id),
+             task INTEGER REFERENCES x_tasks)""",
+        "CREATE VIRTUAL TABLE x_find USING fts5(text)",
+    )
+
+private val CHECK_FINDS =
+    listOf(
+        "foreign_key: x_notes has a foreign key to columns that are not unique",
+        "unregistered_extension_table: table x_notes",
+        "extension_foreign_key: table x_notes: foreign key (parent) to nodes",
+        "extension_foreign_key: table x_notes: foreign key (version) to versions",
+    )

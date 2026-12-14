@@ -1,0 +1,43 @@
+[package]
+name = "amqhorad"
+version = "0.1.0-dev.1"
+edition = "2024"
+description = "A server that serves Amqhora containers over S3 and WebDAV, one bucket per container"
+authors = ["Jan Ulbrich <jan@ulbrich.net>"]
+license = "MIT OR Apache-2.0"
+homepage = "https://amqhora.org"
+repository = "https://github.com/ulbrich/amqhora"
+publish = false
+
+[[bin]]
+name = "amqhorad"
+path = "src/main.rs"
+
+[dependencies]
+amqhora = { path = "../impl/rust" }
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env", "wrap_help"] }
+dav-server = { version = "0.12", default-features = false }
+futures = "0.3"
+hex = "0.4"
+http = "1"
+md-5 = "0.10"
+mime_guess = "2"
+rusqlite = { version = "0.43", features = ["hooks"] }
+s3s = "0.17"
+serde_json = "1"
+tempfile = "3"
+time = "0.3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+aws-sdk-s3 = { version = "1", features = ["behavior-version-latest"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde_json = "1"

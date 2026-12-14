@@ -562,7 +562,7 @@ impl Plan {
 
 /// Whether the local paths `a` and `b` are one existing file: the same
 /// canonical path, or on Unix the same device and inode (a hard link).
-fn same_file(a: &Path, b: &Path) -> bool {
+pub fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -583,7 +583,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// files next to `file` and those next to the file it resolves to count. On
 /// file systems that usually ignore case (macOS, Windows) names are compared
 /// without ASCII case.
-fn side_file(target: &Path, file: &Path) -> bool {
+pub fn side_file(target: &Path, file: &Path) -> bool {
     let folder =
         |p: &Path| fs::canonicalize(p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")));
     let (Some(target_name), Ok(target_dir)) = (target.file_name(), folder(target)) else { return false };
@@ -667,7 +667,7 @@ fn keep_mode(target: &Path, written: &Path) -> io::Result<()> {
 
 /// Makes a rename into the folder of `target` durable (on Unix; elsewhere
 /// a folder cannot be opened to sync it).
-fn sync_folder_of(target: &Path) -> io::Result<()> {
+pub fn sync_folder_of(target: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         let folder = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -680,7 +680,7 @@ fn sync_folder_of(target: &Path) -> io::Result<()> {
 
 /// A new file in the folder of `target`, under a short name no other file
 /// has (`.amq-` and 8 hex digits), so that it fits wherever `target` does.
-fn temporary_next_to(target: &Path) -> Result<(fs::File, PathBuf), Failure> {
+pub fn temporary_next_to(target: &Path) -> Result<(fs::File, PathBuf), Failure> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let mut state = (stamp as u64) ^ (u64::from(std::process::id()) << 32);
     for _ in 0..100u32 {

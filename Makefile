@@ -1,4 +1,4 @@
-.PHONY: help setup doctor check schema-sync schema-check spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
+.PHONY: help setup doctor check schema-sync schema-check spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall amqhorad-lint amqhorad-test amqhorad-build kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
 
 default: help
 
@@ -54,7 +54,7 @@ doctor: ## Show the versions of all tools this repository uses
 	@printf "%-10s %s (pinned: %s)\n" "flutter pin" "`sed -n 's/^flutter //p' .tool-versions`" ".tool-versions"
 	@printf "%-10s %s (pinned: %s)\n" "rust pin" "`sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml`" "rust-toolchain.toml"
 
-check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test kotlin-lint kotlin-test conformance-cross example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin, the command line and the example app
+check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test amqhorad-lint amqhorad-test kotlin-lint kotlin-test conformance-cross example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin, the command line, the server and the example app
 
 schema-sync: ## Copy schema/amqhora-1.sql into SPECIFICATION.md and the implementations
 	scripts/schema-sync.sh
@@ -121,6 +121,16 @@ cli-install: ## Install the amqhora command line into ~/.cargo/bin, or PREFIX/bi
 cli-uninstall: ## Remove the amqhora command line installed by cli-install (same PREFIX)
 	cargo uninstall amqhora-cli $(if $(PREFIX),--root "$(PREFIX)")
 
+amqhorad-lint: ## Check the amqhorad server's formatting and run clippy
+	cd amqhorad && cargo fmt --check
+	cd amqhorad && cargo clippy --all-targets -- -D warnings
+
+amqhorad-test: ## Run the amqhorad server's tests: S3 through the AWS SDK, WebDAV over HTTP, the binary
+	cd amqhorad && cargo test
+
+amqhorad-build: ## Build the amqhorad server (release) into amqhorad/target/release/amqhorad
+	cd amqhorad && cargo build --release --locked
+
 kotlin-lint: ## Check the Kotlin library's formatting with ktlint (warnings are errors when compiling)
 	cd impl/kotlin && ./gradlew --no-daemon ktlintCheck
 
@@ -148,7 +158,7 @@ bench: ## Run the benchmark on every implementation and write bench/results.md (
 clean: ## Remove build outputs and caches: Lean's .lake, Dart's .dart_tool, Rust's targets, Kotlin's build and Gradle caches, the example app's build and generated Flutter files, the benchmark programs, stray test containers
 	rm -rf spec/.lake
 	rm -rf impl/dart/.dart_tool
-	rm -rf impl/rust/target cli/target
+	rm -rf impl/rust/target cli/target amqhorad/target
 	rm -rf impl/kotlin/build impl/kotlin/.gradle impl/kotlin/.kotlin
 	rm -rf bench/dart/out bench/dart/.dart_tool bench/go/out bench/rust/out bench/rust/target bench/kotlin/out
 	rm -rf impl/dart/example/.dart_tool impl/dart/example/build impl/dart/example/.flutter-plugins-dependencies

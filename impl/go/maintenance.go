@@ -45,7 +45,44 @@ const (
 	// table the file does not have. Registering may come before the table
 	// (a migration), so Repair leaves it alone.
 	ProblemMissingExtensionTable ProblemKind = "missing_extension_table"
+	// ProblemUnregisteredExtensionTable: a table x_… that the register of
+	// extension tables does not name (R12 recommends registering every
+	// one); FTS5's own tables of a registered one are not reported.
+	ProblemUnregisteredExtensionTable ProblemKind = "unregistered_extension_table"
+	// ProblemExtensionForeignKey: a foreign key from an extension table to a
+	// core table that does not refer to that table's primary key or lacks
+	// ON DELETE CASCADE (R12): it could block a delete or a merge.
+	ProblemExtensionForeignKey ProblemKind = "extension_foreign_key"
 )
+
+// unregisteredSQL lists the tables x_… the register does not name, but the
+// shadow tables of an FTS5 table (which R9 allows next to it), as
+// "table <name>".
+const unregisteredSQL = `SELECT CAST('table ' || name AS BLOB) FROM sqlite_schema AS t
+WHERE type = 'table' AND substr(name, 1, 2) = 'x_'
+  AND name NOT IN (SELECT name FROM extension_tables)
+  AND NOT EXISTS (SELECT 1 FROM sqlite_schema AS v WHERE v.type = 'table' AND v.rootpage = 0
+    AND t.name IN (v.name || '_data', v.name || '_idx', v.name || '_content', v.name || '_docsize',
+      v.name || '_config'))
+ORDER BY name`
+
+// extensionFKSQL lists the foreign keys from extension tables to other
+// tables that do not refer to the other table's primary key, column by
+// column, or lack ON DELETE CASCADE (R12), as "table <name>: foreign key
+// (<columns>) to <table>", in the order of the table's definition (SQLite
+// numbers them backwards).
+const extensionFKSQL = `WITH f AS (
+  SELECT t.name AS tbl, k.id, k.seq, k."table" AS parent, k."from" AS col, k."to" AS target, k.on_delete
+  FROM sqlite_schema AS t, pragma_foreign_key_list(t.name) AS k
+  WHERE t.type = 'table' AND t.rootpage <> 0
+    AND (substr(t.name, 1, 2) = 'x_' OR substr(t.name, 1, 6) = 'cache_')
+    AND NOT (substr(k."table", 1, 2) = 'x_' OR substr(k."table", 1, 6) = 'cache_'))
+SELECT CAST('table ' || tbl || ': foreign key (' || group_concat(col, ', ') || ') to ' || parent AS BLOB)
+FROM f GROUP BY tbl, id
+HAVING max(on_delete <> 'CASCADE' OR (target IS NOT NULL AND lower(target) IS NOT
+    (SELECT lower(name) FROM pragma_table_info(parent) WHERE pk = seq + 1)))
+  OR count(*) <> (SELECT count(*) FROM pragma_table_info(parent) WHERE pk > 0)
+ORDER BY tbl, id DESC`
 
 // Problem is one problem Check found.
 type Problem struct {
@@ -95,20 +132,46 @@ func (c *Container) problems(ctx context.Context, content bool) ([]Problem, erro
 			return nil, err
 		}
 	}
-	if err := c.eachRow(ctx, "SELECT \"table\", rowid, parent FROM pragma_foreign_key_check", nil, func(rows *sql.Rows) error {
-		var table, parent string
-		var rowid sql.NullInt64
-		if err := rows.Scan(&table, &rowid, &parent); err != nil {
-			return err
-		}
-		row := "null"
-		if rowid.Valid {
-			row = fmt.Sprint(rowid.Int64)
-		}
-		add(ProblemForeignKey, "%s row %s refers to a missing %s", table, row, parent)
-		return nil
-	}); err != nil {
+	// table by table: a foreign key to columns that are not unique makes
+	// SQLite refuse to check its table, and only that table
+	var tables [][]byte
+	if err := c.eachRow(ctx, "SELECT name FROM sqlite_schema WHERE type = 'table' AND rootpage <> 0 ORDER BY name",
+		nil, func(rows *sql.Rows) error {
+			var name []byte
+			if err := rows.Scan(&name); err != nil {
+				return err
+			}
+			tables = append(tables, name)
+			return nil
+		}); err != nil {
 		return nil, err
+	}
+	for _, table := range tables {
+		var found []string
+		err := c.eachRow(ctx, "SELECT \"table\", rowid, parent FROM pragma_foreign_key_check(?)", []any{string(table)},
+			func(rows *sql.Rows) error {
+				var child, parent []byte
+				var rowid sql.NullInt64
+				if err := rows.Scan(&child, &rowid, &parent); err != nil {
+					return err
+				}
+				row := "null"
+				if rowid.Valid {
+					row = fmt.Sprint(rowid.Int64)
+				}
+				found = append(found, fmt.Sprintf("%s row %s refers to a missing %s", lossyUTF8(child), row, lossyUTF8(parent)))
+				return nil
+			})
+		switch {
+		case ctx.Err() != nil:
+			return nil, ctx.Err()
+		case err != nil:
+			add(ProblemForeignKey, "%s has a foreign key to columns that are not unique", lossyUTF8(table))
+		default:
+			for _, d := range found {
+				add(ProblemForeignKey, "%s", d)
+			}
+		}
 	}
 	if err := c.eachRow(ctx, "WITH RECURSIVE down(id) AS (SELECT id FROM nodes WHERE parent_id IS NULL "+
 		childStep+") "+
@@ -154,6 +217,21 @@ func (c *Container) problems(ctx context.Context, content bool) ([]Problem, erro
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+	for _, q := range []struct {
+		kind ProblemKind
+		sql  string
+	}{{ProblemUnregisteredExtensionTable, unregisteredSQL}, {ProblemExtensionForeignKey, extensionFKSQL}} {
+		if err := c.eachRow(ctx, q.sql, nil, func(rows *sql.Rows) error {
+			var detail []byte
+			if err := rows.Scan(&detail); err != nil {
+				return err
+			}
+			add(q.kind, "%s", lossyUTF8(detail))
+			return nil
+		}); err != nil {
+			return nil, err
+		}
 	}
 	if !content {
 		return problems, nil

@@ -71,9 +71,13 @@ CREATE TABLE versions (
                         AND version NOT GLOB '*.0*'
                         AND version NOT GLOB '*.'),
   blob_hash   BLOB    NOT NULL REFERENCES blobs(hash),
-  media_type  TEXT    NOT NULL,                                         -- per version: an avatar may go from JPEG to PNG
-  comment     ANY CHECK (comment IS NULL OR typeof(comment) IN ('text', 'blob')),        -- optional; BLOB = sealed
-  created_by  ANY CHECK (created_by IS NULL OR typeof(created_by) IN ('text', 'blob')),  -- optional, e.g. 'Jane Doe <jane@example.com>'
+  media_type  TEXT    NOT NULL CHECK (                                  -- per version: an avatar may go from JPEG to PNG
+                        length(CAST(media_type AS BLOB)) <= 255
+                        AND media_type GLOB '[A-Za-z0-9]*/[A-Za-z0-9]*'),
+  comment     ANY CHECK (comment IS NULL OR typeof(comment) = 'blob'    -- optional; BLOB = sealed
+                         OR (typeof(comment) = 'text' AND length(CAST(comment AS BLOB)) <= 65536)),
+  created_by  ANY CHECK (created_by IS NULL OR typeof(created_by) = 'blob'  -- optional, e.g. 'Jane Doe <jane@example.com>'
+                         OR (typeof(created_by) = 'text' AND length(CAST(created_by AS BLOB)) <= 1024)),
   created_at  INTEGER NOT NULL,
   deleted_at  INTEGER,                                                  -- soft delete of a single version
   UNIQUE (node_id, version)
@@ -139,7 +143,7 @@ CREATE TABLE encryption_keys (
   kdf         TEXT    NOT NULL CHECK (kdf IN ('argon2id', 'raw')),      -- password or app-supplied 256-bit key
   kdf_params  TEXT    CHECK (kdf_params IS NULL OR json_valid(kdf_params)),  -- salt, memory, passes, lanes
   wrapped_key BLOB    NOT NULL,                                         -- data key sealed with the key-encryption key
-  label       TEXT,                                                     -- e.g. 'user password', 'app key'
+  label       TEXT    CHECK (length(CAST(label AS BLOB)) <= 1024),      -- e.g. 'user password', 'app key'
   created_at  INTEGER NOT NULL,
   CHECK ((kdf = 'argon2id') = (kdf_params IS NOT NULL))
 ) STRICT;
@@ -152,7 +156,7 @@ CREATE TABLE signatures (
   scope       TEXT    NOT NULL CHECK (scope IN ('version', 'container')),
   version_id  BLOB    REFERENCES versions(id) ON DELETE CASCADE,        -- scope 'version' only
   scheme      TEXT    NOT NULL CHECK (scheme IN ('ed25519', 'cms')),
-  signer      TEXT,                                                     -- display name
+  signer      TEXT    CHECK (length(CAST(signer AS BLOB)) <= 1024),     -- display name
   public_key  BLOB,                                                     -- ed25519: 32 bytes; cms: in the signature
   payload     BLOB    NOT NULL,                                         -- the exact signed bytes (RFC 8785 JSON)
   signature   BLOB    NOT NULL,                                         -- ed25519: 64 bytes; cms: detached SignedData (DER)

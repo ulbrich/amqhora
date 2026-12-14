@@ -104,6 +104,8 @@ pub enum ErrorCode {
     InvalidSignature,
     /// `verify --public-key` found no valid signature by a trusted key.
     NoTrustedSignature,
+    /// `check` or `repair` found problems.
+    ProblemsFound,
     /// The library's errors outside the format.
     Sqlite,
     ContentChanged,
@@ -131,6 +133,7 @@ impl ErrorCode {
             ErrorCode::WrongPassphrase => "WRONG_PASSPHRASE",
             ErrorCode::InvalidSignature => "INVALID_SIGNATURE",
             ErrorCode::NoTrustedSignature => "NO_TRUSTED_SIGNATURE",
+            ErrorCode::ProblemsFound => "PROBLEMS_FOUND",
             ErrorCode::Sqlite => "SQLITE",
             ErrorCode::ContentChanged => "CONTENT_CHANGED",
             ErrorCode::Internal => "INTERNAL",

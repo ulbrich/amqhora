@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
@@ -86,6 +86,30 @@ pub(crate) struct Inner {
     pub(crate) search_data_version: i64,
     /// Declared after `conn`, so it runs once the connection is closed.
     wal: LeaveWal,
+}
+
+/// Waits up to `limit` for another connection's lock instead of failing at
+/// once, as `busy_timeout` does, but in short steps: SQLite's own handler
+/// sleeps 1 to 100 ms at a time, so a write that collides with another
+/// connection's waited milliseconds for a lock held for microseconds.
+pub(crate) fn wait_when_busy(conn: &mut Connection, limit: Duration) -> rusqlite::Result<()> {
+    let mut since = Instant::now();
+    conn.busy_handler(Some(move |count: i32| {
+        // SQLite counts the calls of one wait from 0
+        if count == 0 {
+            since = Instant::now();
+        } else if since.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(busy_step(count));
+        true
+    }))
+}
+
+/// How long to sleep before try `count` (from 0) of one wait: 20 µs,
+/// doubling to 1 ms.
+pub(crate) fn busy_step(count: i32) -> Duration {
+    Duration::from_micros((20u64 << count.clamp(0, 6)).min(1000))
 }
 
 /// Rule R6 on closing: a file that another connection put in WAL mode goes
@@ -388,19 +412,26 @@ impl Drop for Rollback<'_> {
 
 impl Inner {
     pub(crate) fn connect(path: Option<&Path>, s: Sources) -> Result<Inner> {
-        let conn = match path {
+        let mut conn = match path {
             None => Connection::open_in_memory().db()?,
             Some(p) => open_database(p, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?,
         };
         // Rule R10: defensive, bounded. Settings every connection needs;
-        // SQLite does not store them in the file. busy_timeout: wait up to
-        // 5 s for another connection's write instead of failing at once.
+        // SQLite does not store them in the file.
+        //
+        // QPSG: plans that do not depend on the values bound. Without it,
+        // SQLite recompiles some cached statements whenever a new value is
+        // bound, once they were recompiled for any reason (a schema change,
+        // even of a temporary table), so they are compiled on every call,
+        // under SQLite's global memory mutex: reads got slower with more
+        // connections (amqhorad/bench/README.md, "Where the time goes").
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true).db()?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).db()?;
         conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false).db()?;
         conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES).db()?;
         conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES).db()?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;").db()?;
-        conn.busy_timeout(Duration::from_secs(5)).db()?;
+        wait_when_busy(&mut conn, Duration::from_secs(5)).db()?;
         Ok(Inner {
             conn,
             clock: s.clock,

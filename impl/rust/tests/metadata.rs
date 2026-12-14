@@ -182,6 +182,39 @@ fn check_reports_a_missing_extension_table() {
 }
 
 #[test]
+fn check_reports_unregistered_tables_and_bad_foreign_keys() {
+    let (c, _t) = new_container();
+    c.extensions().register("x_tasks", "One row per task", "").unwrap();
+    c.extensions().register("x_find", "Full-text search over the tasks", "").unwrap();
+    let app = c.open_app_connection().unwrap();
+    app.execute_batch(APP_TABLES).unwrap();
+    let problems: Vec<String> =
+        c.maintenance().check(CheckOptions::new()).unwrap().iter().map(ToString::to_string).collect();
+    assert_eq!(problems, CHECK_FINDS);
+    let repaired: Vec<String> =
+        c.maintenance().repair(CheckOptions::new()).unwrap().iter().map(ToString::to_string).collect();
+    assert_eq!(repaired, CHECK_FINDS, "repair changed them");
+}
+
+/// App tables with one table missing from the register and two foreign keys
+/// that break R12; the same in every implementation's tests.
+const APP_TABLES: &str = "
+    CREATE TABLE x_tasks (id INTEGER PRIMARY KEY, node BLOB REFERENCES nodes(id) ON DELETE CASCADE, title TEXT);
+    CREATE TABLE x_notes (
+      node BLOB REFERENCES nodes ON DELETE CASCADE,
+      parent BLOB REFERENCES nodes(parent_id) ON DELETE CASCADE,
+      version BLOB REFERENCES versions(id),
+      task INTEGER REFERENCES x_tasks);
+    CREATE VIRTUAL TABLE x_find USING fts5(text);";
+
+const CHECK_FINDS: [&str; 4] = [
+    "foreign_key: x_notes has a foreign key to columns that are not unique",
+    "unregistered_extension_table: table x_notes",
+    "extension_foreign_key: table x_notes: foreign key (parent) to nodes",
+    "extension_foreign_key: table x_notes: foreign key (version) to versions",
+];
+
+#[test]
 fn search() {
     let (c, _t) = new_container();
     let docs = c.create_folder(Id::ROOT, "Docs").unwrap();

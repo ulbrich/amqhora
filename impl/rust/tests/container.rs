@@ -386,6 +386,63 @@ fn app_connection_shares_the_file() {
     assert_eq!(rows, 0);
 }
 
+// The schema's CHECK constraints hold R13's limits also against an app's
+// own connection, which nothing else guards.
+#[test]
+fn app_connection_cannot_break_the_limits_of_core_tables() {
+    let t = temp_path("limits.amqhora");
+    let c = Container::create(&t.path, CreateOptions::new()).unwrap();
+    let f = c
+        .create_file_with_content(
+            Id::ROOT,
+            "a.txt",
+            b"a",
+            "text/plain",
+            amqhora::NodeOptions::new(),
+            amqhora::VersionOptions::new(),
+        )
+        .unwrap();
+    let hash: Vec<u8> = {
+        let db = c.open_app_connection().unwrap();
+        db.query_row("SELECT blob_hash FROM versions", [], |r| r.get(0)).unwrap()
+    };
+    let db = c.open_app_connection().unwrap();
+    let version = |media_type: &str, comment: &str, author: &str| {
+        db.execute(
+            "INSERT INTO versions (id, node_id, version, blob_hash, media_type, comment, created_by, created_at) \
+             VALUES (randomblob(16), ?, '9', ?, ?, ?, ?, 0)",
+            (&f.as_bytes()[..], &hash, media_type, comment, author),
+        )
+    };
+    let long = |n: usize| "x".repeat(n);
+    for (media_type, comment, author) in [
+        (format!("text/{}", long(251)), String::new(), String::new()),
+        ("plain".to_string(), String::new(), String::new()),
+        ("text/plain".to_string(), long(65_537), String::new()),
+        ("text/plain".to_string(), String::new(), long(1025)),
+    ] {
+        let e = version(&media_type, &comment, &author).expect_err("a CHECK constraint");
+        assert!(e.to_string().contains("CHECK constraint failed"), "{e}");
+    }
+    version(&format!("text/{}", long(250)), &long(65_536), &long(1024)).unwrap();
+    let e = db
+        .execute(
+            "INSERT INTO encryption_keys (id, key_id, kdf, wrapped_key, label, created_at) \
+             VALUES (randomblob(16), randomblob(16), 'raw', x'00', ?, 0)",
+            [long(1025)],
+        )
+        .expect_err("label");
+    assert!(e.to_string().contains("CHECK constraint failed"), "{e}");
+    let e = db
+        .execute(
+            "INSERT INTO signatures (id, scope, scheme, signer, payload, signature, created_at) \
+             VALUES (randomblob(16), 'container', 'cms', ?, x'00', x'00', 0)",
+            [long(1025)],
+        )
+        .expect_err("signer");
+    assert!(e.to_string().contains("CHECK constraint failed"), "{e}");
+}
+
 #[test]
 fn app_connection_needs_a_file() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();

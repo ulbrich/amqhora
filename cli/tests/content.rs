@@ -584,9 +584,11 @@ fn cp_r_from_host_skips_links_and_checks_names_first() {
     let odd = e.path("odd");
     fs::create_dir(&odd).unwrap();
     fs::write(odd.join("a.txt"), b"a").unwrap();
-    fs::write(odd.join(std::ffi::OsStr::from_bytes(b"\xff")), b"x").unwrap();
-    e.fails(&["cp", "-r", &host(&odd), "/"], "INVALID_NAME");
-    e.fails(&["ls", "/odd"], "NOT_FOUND");
+    // APFS (macOS) refuses names that are not UTF-8: nothing to test there
+    if fs::write(odd.join(std::ffi::OsStr::from_bytes(b"\xff")), b"x").is_ok() {
+        e.fails(&["cp", "-r", &host(&odd), "/"], "INVALID_NAME");
+        e.fails(&["ls", "/odd"], "NOT_FOUND");
+    }
 }
 
 // cp to host: never writes over the open container, by its own path, a link
