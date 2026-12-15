@@ -28,9 +28,11 @@ amqhorad --data ./buckets --anonymous         # no keys: anyone who reaches it m
 | `--listen ADDRESS` | `AMQHORAD_LISTEN` | Where to listen; default `127.0.0.1:9000`, port 0 picks a free one |
 | `--access-key KEY` | `AMQHORAD_ACCESS_KEY` | The access key every request is signed with |
 | `--secret-key SECRET` | `AMQHORAD_SECRET_KEY` | Its secret key |
-| `--anonymous` | | Serve without keys. Needed when no keys are given, so that this is never an accident |
+| `--config FILE` | `AMQHORAD_CONFIG` | Accounts and the passwords of encrypted buckets ("Accounts and encrypted buckets" below) |
+| `--anonymous` | | Serve without keys. Needed when no keys are given, so that this is never an accident; not together with accounts |
 | `--sql` | `AMQHORAD_SQL` | Serve SQL at `/sql/BUCKET` (off by default) |
 | `--no-wal` | `AMQHORAD_NO_WAL` | Keep the containers in the rollback journal while the server runs. By default they are in WAL mode, so that readers and the one writer do not wait for each other, and each is switched back when the server stops (R6). Without WAL, uploads next to SQL writes wait for seconds |
+| `--full-sync BOOL` | `AMQHORAD_FULL_SYNC` | Whether each commit waits until it is on the disk itself (default `true` on macOS). A plain `fsync` on macOS stops at the drive's cache, so a power failure can lose commits the server confirmed; a full sync takes milliseconds instead. Other systems ignore it |
 | `--readers N` | `AMQHORAD_READERS` | How many more connections each bucket opens for reads (default 4): a container has one connection behind one lock, so reads on it would wait for each other. They open in the background after the bucket opens |
 
 On start it prints `amqhorad listening on http://ADDRESS`; Ctrl-C stops it
@@ -38,6 +40,60 @@ after the requests in progress. `RUST_LOG=amqhorad=debug` logs more.
 
 It speaks plain HTTP. Put it behind a reverse proxy for TLS (📐 TLS of its
 own).
+
+## Accounts and encrypted buckets
+
+The keys on the command line are one account that may do everything. A
+configuration file in TOML adds more, and gives buckets a password:
+
+```toml
+[[accounts]]
+access_key = "app"
+secret_key_file = "app.secret"   # or secret_key = "…"
+buckets = ["docs", "team-*"]     # default: every bucket ("*")
+
+[[accounts]]
+access_key = "reader"
+secret_key = "a long random secret"
+buckets = ["docs"]
+read_only = true
+
+[buckets.docs]
+password_file = "docs.password"  # or password = "…"
+```
+
+File names are relative to the configuration file's folder; a trailing line
+break is not part of the secret. Unknown keys are errors, and no two
+accounts may share an access key or a secret key (a bearer token names its
+account by the secret alone).
+
+| An account | May |
+|---|---|
+| `buckets` | Use the buckets named, and those that match a pattern ending in `*`. Others do not exist for it: ListBuckets and the WebDAV root leave them out, and S3 answers `AccessDenied` |
+| `read_only = true` | GET, HEAD and listings over S3; GET, HEAD, OPTIONS and PROPFIND over WebDAV; SQL that only reads (anything else fails as the guard's refusals do). No bucket creation |
+| Otherwise | Everything in its buckets, creating buckets that match its patterns included. CopyObject needs the right to use the source's bucket as well |
+
+A Hrana stream belongs to the account that began it: another account's
+request with its baton fails.
+
+A bucket with a password is encrypted (SPECIFICATION.md, section 2): the
+server unlocks it when it opens it, and seals the names and the content of
+everything written from then on. A new bucket, or a plain container that is
+given a password, gets it as its first key, labelled `amqhorad`. A container
+with keys must be unlocked by the password; if it is not, the bucket's
+requests fail and the log says why. Without the password, the server serves
+only what is plain in it.
+
+What stays readable in an encrypted bucket's file:
+
+- Sizes, times, the tree's shape, and media types (as the format leaves
+  them).
+- No MD5 is stored, since it would tell whether a guess of the content is
+  right: the ETag is the keyed hash of the content instead, and so not the
+  MD5 that some clients compare with the content they sent.
+- Multipart parts and the spool files of WebDAV uploads in
+  `<data>/.amqhorad/` are plain until the upload is complete. 📐 Sealed
+  spool files.
 
 ## S3
 
@@ -65,6 +121,16 @@ aws --endpoint-url http://127.0.0.1:9000 s3api list-object-versions --bucket doc
 | DELETE of a delete marker | Takes the file out of the trash. If its folder is in the trash too, the file goes into folders made again at its old key |
 | DeleteBucket | Only if nothing is outside the trash; the container file and its trash go |
 
+A GET of a whole object checks the content against its hash while it is
+sent, and holds back the last byte until the check passes: damaged content
+ends the response short of its length, so the client sees a failed
+download, not wrong bytes. A range is not checked, as in the library.
+
+Writes that arrive at the same time share commits (group commit): a PUT
+returns only once its version, and its ETag with it, is on the disk, but
+many PUTs need only one sync between them. SQL writes in autocommit group
+the same way (see "SQL").
+
 Supported: ListBuckets, CreateBucket, HeadBucket, DeleteBucket; PutObject,
 GetObject (ranges), HeadObject, DeleteObject, DeleteObjects, CopyObject;
 ListObjects and ListObjectsV2 (prefix, delimiter, pages, `start-after`,
@@ -81,10 +147,9 @@ Two things differ from S3:
 - **A key cannot be both an object and a prefix.** If `a` is an object, a
   write of `a/b` fails with `ObjectConflict` (409), and the other way round.
 
-Not supported (📐 in [TODO.md](../TODO.md)): encrypted containers (only
-what is plain is served), user metadata (`x-amz-meta-*`), paging of
-ListObjectVersions and ListMultipartUploads, more than one key pair,
-policies, ACLs, tagging, lifecycle rules.
+Not supported (📐 in [TODO.md](../TODO.md)): user metadata (`x-amz-meta-*`),
+paging of ListObjectVersions and ListMultipartUploads, policies, ACLs,
+tagging, lifecycle rules.
 
 Multipart parts wait in `<data>/.amqhorad/uploads/` until the upload is
 complete or aborted. A restart keeps them.
@@ -139,6 +204,14 @@ await db.execute("CREATE TABLE x_notes (id INTEGER PRIMARY KEY, body TEXT)");
 | Streams (the baton): interactive transactions over several requests | Yes; a stream idle for 10 s ends and its transaction rolls back |
 | `describe`, cursors, WebSocket | No |
 
+Pipelines that only write rows in autocommit (`INSERT`, `UPDATE`,
+`DELETE`, `REPLACE`, judged by the first word of each statement) wait for
+each other briefly and run together in one transaction: one sync of the
+disk for all of them. Each pipeline still gets its own results, a
+statement that fails is undone alone, and a pipeline answers only after the
+commit. Everything else (a transaction of the client's own, a change to the
+schema, reads) runs alone.
+
 The core tables belong to the library, so a guard (SQLite's authorizer)
 stands between SQL and them:
 
@@ -191,6 +264,7 @@ flowchart TD
 |---|---|
 | `main.rs` | Options and start-up of the binary |
 | `lib.rs` | The configuration and the HTTP router, as a library, so that the tests start a server in their own process |
+| `config.rs`, `access.rs` | The configuration file; accounts, and what each may do over S3, WebDAV and SQL |
 | `store.rs` | The data folder: one container file per bucket, opened once and kept open, with its read connections and its write queue |
 | `objects.rs` | Objects independent of the protocol: a key is a path, an object a file, a write a new version; folders made and removed on the way |
 | `versions.rs` | Versions as S3 sees them, delete markers included |

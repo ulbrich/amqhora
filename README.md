@@ -21,7 +21,7 @@ flowchart LR
     nodes["nodes (folder tree), node_properties"]
     versions["versions (version tree per file)"]
     blobs["blobs, blob_chunks (content, stored once per SHA-256)"]
-    ext["x_… tables of your app, registered in extension_tables"]
+    ext["x_tables (app tables registered in extension_tables"]
     nodes --> versions --> blobs
   end
   app["Your app"] -- "Dart, Go, Kotlin, Rust library" --> file
@@ -32,7 +32,7 @@ The full definition of the format (concepts, operations, error codes and
 their order, data model, rules R1–R13, merging, the schema) is in
 [SPECIFICATION.md](SPECIFICATION.md).
 
-## Why Amqhora
+## Why Amqhora?
 
 Many apps save a document that is really a small tree of files: a text and its
 images, a project and its assets, a set of records and their attachments. The

@@ -14,6 +14,7 @@ use dav_server::fs::{
 };
 use futures::FutureExt;
 
+use crate::access::Who;
 use crate::conditions::Conditions;
 use crate::objects::{self, ObjectError};
 use crate::store::{Bucket, Store, StoreError};
@@ -22,6 +23,8 @@ use crate::store::{Bucket, Store, StoreError};
 #[derive(Clone)]
 pub struct AmqhoraFs {
     pub(crate) store: Arc<Store>,
+    /// Who makes the request: it sees only the buckets it may use.
+    pub(crate) who: Who,
 }
 
 /// Where a path leads.
@@ -89,6 +92,9 @@ impl AmqhoraFs {
             return Ok(Place::Top);
         }
         let (bucket, rest) = text.split_once('/').unwrap_or((text, ""));
+        if !self.who.may_use(bucket) {
+            return Err(FsError::NotFound);
+        }
         let bucket = self.store.get(bucket)?;
         Ok(Place::In(bucket, rest.to_string()))
     }
@@ -185,6 +191,9 @@ struct File {
     meta: Meta,
     pos: u64,
     write: Option<Spool>,
+    /// The chunk read last and where it starts: dav-server reads in small
+    /// pieces, and each would otherwise read its whole chunk again.
+    chunk: Option<(u64, Bytes)>,
 }
 
 struct Spool {
@@ -257,19 +266,35 @@ impl DavFile for File {
             if start >= end {
                 return Ok(Bytes::new());
             }
+            // from the chunk read last; a read across its end stops there,
+            // and dav-server asks for the rest
+            if let Some((at, chunk)) = &self.chunk
+                && *at <= start
+                && start < at + chunk.len() as u64
+            {
+                let from = (start - at) as usize;
+                let data = chunk.slice(from..chunk.len().min(from + (end - start) as usize));
+                self.pos = start + data.len() as u64;
+                return Ok(data);
+            }
+            // the rest of the chunk that holds `start`, kept for the reads after
             let bucket = self.bucket.clone();
-            let data = blocking(move || {
-                let mut reader = bucket
+            let size = self.meta.len;
+            let chunk = blocking(move || {
+                let view = bucket.reader();
+                let mut reader = view
                     .container
-                    .open_reader(file, objects::read_options(version, Some((start, end))))
+                    .open_reader(file, objects::read_options(version, Some((start, size))))
                     .map_err(|e| library_error(&e))?;
-                let mut buf = Vec::with_capacity((end - start) as usize);
-                reader.read_to_end(&mut buf).map_err(|_| FsError::GeneralFailure)?;
-                Ok(buf)
+                let data = reader.next_chunk().map_err(|_| FsError::GeneralFailure)?;
+                Ok(Bytes::from(data.unwrap_or_default()))
             })
             .await?;
-            self.pos += data.len() as u64;
-            Ok(Bytes::from(data))
+            let n = chunk.len().min((end - start) as usize);
+            let data = chunk.slice(..n);
+            self.chunk = Some((start, chunk));
+            self.pos = start + n as u64;
+            Ok(data)
         }
         .boxed()
     }
@@ -363,7 +388,7 @@ impl DavFileSystem for AmqhoraFs {
                 Some((id, head, meta, media_type)) => (Some((id, head)), meta, media_type),
                 None => (None, Meta { len: 0, modified: now, created: now, dir: false, etag: None }, guess(&key)),
             };
-            let mut file = File { bucket, path: key, read, meta, pos: 0, write: None };
+            let mut file = File { bucket, path: key, read, meta, pos: 0, write: None, chunk: None };
             if writing {
                 let spool = tempfile::tempfile_in(&file.bucket.spool).map_err(|_| FsError::GeneralFailure)?;
                 file.write = Some(Spool { file: spool, dirty: false, media_type, append: options.append });
@@ -392,11 +417,12 @@ impl DavFileSystem for AmqhoraFs {
         async move {
             let entries: Vec<Box<dyn DavDirEntry>> = match self.place(path)? {
                 Place::Top => {
-                    let store = self.store.clone();
+                    let (store, who) = (self.store.clone(), self.who.clone());
                     blocking(move || {
                         Ok(store
                             .list()
                             .into_iter()
+                            .filter(|b| who.may_use(&b.name))
                             .map(|b| {
                                 let meta = Meta::dir(time(b.container.info().created_at));
                                 Box::new(Entry { name: b.name.clone(), meta }) as Box<dyn DavDirEntry>
@@ -412,7 +438,8 @@ impl DavFileSystem for AmqhoraFs {
                             return Err(FsError::Forbidden);
                         }
                         let mut out = Vec::new();
-                        for child in b.container.children(folder.id).map_err(|e| library_error(&e))? {
+                        let view = b.reader();
+                        for child in view.container.children(folder.id).map_err(|e| library_error(&e))? {
                             let Some(name) = child.name.clone() else { continue };
                             let meta = Meta::of(&b, &child)?;
                             out.push(Box::new(Entry { name, meta }) as Box<dyn DavDirEntry>);
@@ -445,6 +472,9 @@ impl DavFileSystem for AmqhoraFs {
     fn create_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
         async move {
             if let Some(name) = Self::bucket_name(path) {
+                if !self.who.may_write(&name) {
+                    return Err(FsError::Forbidden);
+                }
                 let store = self.store.clone();
                 return blocking(move || store.create(&name).map(|_| ()).map_err(FsError::from)).await;
             }
@@ -460,7 +490,10 @@ impl DavFileSystem for AmqhoraFs {
                     return Err(FsError::Forbidden);
                 }
                 let _held = b.lock_key(&key);
-                b.container.create_folder(parent.id, name).map(|_| ()).map_err(|e| library_error(&e))
+                b.container
+                    .create_folder_with(parent.id, name, b.node_options())
+                    .map(|_| ())
+                    .map_err(|e| library_error(&e))
             })
             .await
         }

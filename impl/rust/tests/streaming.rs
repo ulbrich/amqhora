@@ -96,6 +96,94 @@ fn whole_read_checks_the_hash() {
     assert_eq!(code(read_all(&c, f, ReadOptions::new().start_at(4))), Code::Corrupt, "missing chunk");
 }
 
+/// Every part `next_chunk` gives until the end.
+fn chunks(r: &mut ContentReader<'_>) -> io::Result<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    while let Some(part) = r.next_chunk()? {
+        assert!(!part.is_empty(), "an empty part");
+        out.push(part);
+    }
+    Ok(out)
+}
+
+#[test]
+fn next_chunk_gives_the_chunks_within_the_range() {
+    let (c, t) = streaming_container();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
+    let parts = chunks(&mut r).unwrap();
+    assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [4, 4, 4, 4, 4, 1]);
+    assert_eq!(parts.concat(), TEXT);
+    assert_eq!(r.next_chunk().unwrap(), None, "the end again");
+    let mut r = c.open_reader(f, ReadOptions::new().range(3, 9)).unwrap();
+    assert_eq!(chunks(&mut r).unwrap(), [b"3".to_vec(), b"4567".to_vec(), b"8".to_vec()]);
+    // mixed with read: what is left of the chunk, then the next
+    let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
+    let mut two = [0; 2];
+    r.read_exact(&mut two).unwrap();
+    assert_eq!(&two, b"01");
+    assert_eq!(r.next_chunk().unwrap().unwrap(), b"23");
+    assert_eq!(r.next_chunk().unwrap().unwrap(), b"4567");
+    // the hash check at the end, and the same error after it
+    raw_sql(&t.path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0");
+    let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
+    let err = chunks(&mut r).unwrap_err();
+    assert_eq!(Error::from_io(&err).and_then(Error::code), Some(Code::Corrupt));
+    let again = r.next_chunk().unwrap_err();
+    assert_eq!(Error::from_io(&again).and_then(Error::code), Some(Code::Corrupt));
+}
+
+#[test]
+fn take_check_moves_the_hash_check_to_the_caller() {
+    let (c, t) = streaming_container();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
+    let mut check = r.take_check().unwrap();
+    assert!(r.take_check().is_none(), "taken once");
+    for part in chunks(&mut r).unwrap() {
+        check.update(&part);
+    }
+    check.finish().unwrap();
+    // only before the first read, and only for the whole content
+    let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
+    r.next_chunk().unwrap();
+    assert!(r.take_check().is_none(), "after a read");
+    assert!(c.open_reader(f, ReadOptions::new().range(0, 4)).unwrap().take_check().is_none(), "a range");
+    let empty = c.create_file(Id::ROOT, "empty").unwrap();
+    assert!(c.open_reader(empty, ReadOptions::new()).unwrap().take_check().is_none(), "no content");
+    // too little, or other bytes, is CORRUPT
+    let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
+    let mut check = r.take_check().unwrap();
+    check.update(&TEXT[..20]);
+    assert_eq!(check.finish().unwrap_err().code(), Some(Code::Corrupt));
+    // damaged content: the reader no longer notices, the check does
+    raw_sql(&t.path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0");
+    let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
+    let mut check = r.take_check().unwrap();
+    for part in chunks(&mut r).unwrap() {
+        check.update(&part);
+    }
+    assert_eq!(check.finish().unwrap_err().code(), Some(Code::Corrupt));
+}
+
+#[test]
+fn take_check_of_sealed_content() {
+    let (c, _t) = streaming_container();
+    c.encryption().add_password("pw", "").unwrap();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.write(f, TEXT, "text/plain", VersionOptions::new().sealed(true)).unwrap();
+    let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
+    let mut check = r.take_check().unwrap();
+    let parts = chunks(&mut r).unwrap();
+    assert_eq!(parts.concat(), TEXT);
+    for part in &parts {
+        check.update(part);
+    }
+    check.finish().unwrap();
+}
+
 /// Gives its parts one read at a time, the last one byte by byte.
 struct Pieces(Vec<Vec<u8>>);
 
@@ -423,4 +511,76 @@ fn create_file_from_checks_again_at_the_end() {
     let r = c.create_file_from(Id::ROOT, "a", source, "text/plain", NodeOptions::new(), VersionOptions::new());
     assert_eq!(code(r), Code::NameTaken);
     assert!(c.maintenance().dump().unwrap().blobs.is_empty());
+}
+
+#[test]
+fn write_from_with_commits_app_rows_with_the_version() {
+    let (c, _t) = streaming_container();
+    let app = c.open_app_connection().unwrap();
+    app.execute_batch(
+        "CREATE TABLE x_test_tags (version_id BLOB PRIMARY KEY REFERENCES versions(id) ON DELETE CASCADE, tag TEXT)",
+    )
+    .unwrap();
+    let tags = || -> Vec<String> {
+        let mut s = app.prepare("SELECT tag FROM x_test_tags ORDER BY tag").unwrap();
+        s.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    let (f, v) = c
+        .create_file_from_with(
+            Id::ROOT,
+            "a",
+            TEXT,
+            "text/plain",
+            NodeOptions::new(),
+            VersionOptions::new(),
+            |tx, f, v| {
+                tx.set_keep_copies(f, None)?;
+                tx.execute("INSERT INTO x_test_tags VALUES (?, 'first')", [v.as_bytes().to_vec()])?;
+                Ok(v)
+            },
+        )
+        .unwrap();
+    assert_eq!(c.node(f).unwrap().head, Some(v));
+    assert_eq!(c.node(f).unwrap().keep_copies, None);
+    let (v2, n) = c
+        .write_from_with(f, &b"more"[..], "text/plain", VersionOptions::new(), |tx, v| {
+            tx.execute("INSERT INTO x_test_tags VALUES (?, 'second')", [v.as_bytes().to_vec()])
+        })
+        .unwrap();
+    assert_eq!((c.node(f).unwrap().head, n), (Some(v2), 1));
+    assert_eq!(tags(), ["first", "second"]);
+    // an error in `then` rolls the version back too
+    let failed = c.write_from_with(f, &b"gone"[..], "text/plain", VersionOptions::new(), |tx, v| {
+        tx.execute("INSERT INTO x_test_tags VALUES (?, 'third')", [v.as_bytes().to_vec()])?;
+        Err::<(), _>(Error::InvalidArgument("no".into()))
+    });
+    assert!(matches!(failed, Err(Error::InvalidArgument(_))));
+    assert_eq!(c.node(f).unwrap().head, Some(v2));
+    assert_eq!(tags(), ["first", "second"]);
+    // the checks of set_keep_copies, and only the app's tables
+    let other = c.create_folder(Id::ROOT, "folder").unwrap();
+    let failed =
+        c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |tx, _| tx.set_keep_copies(other, None));
+    assert_eq!(code(failed), Code::NotAFile);
+    for sql in [
+        "UPDATE nodes SET name = 'b'",
+        "DELETE FROM versions",
+        "INSERT INTO container_properties VALUES ('k', 'v')",
+        "CREATE TABLE x_test_more (a)",
+        "DROP TABLE x_test_tags",
+        "PRAGMA foreign_keys = OFF",
+    ] {
+        let failed = c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |tx, _| tx.execute(sql, []));
+        assert!(matches!(failed, Err(Error::InvalidArgument(_))), "{sql}: {failed:?}");
+    }
+    assert_eq!(c.node(f).unwrap().head, Some(v2));
+    assert_eq!(c.node(f).unwrap().name.as_deref(), Some("a"));
+    // reading any table, and the library's own statements afterwards
+    let (_, n) = c
+        .write_from_with(f, &b"y"[..], "text/plain", VersionOptions::new(), |tx, _| {
+            tx.execute("UPDATE x_test_tags SET tag = tag || '!' WHERE version_id IN (SELECT id FROM versions)", [])
+        })
+        .unwrap();
+    assert_eq!(n, 2);
+    c.rename(f, "b").unwrap();
 }

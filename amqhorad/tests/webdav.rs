@@ -205,3 +205,23 @@ async fn no_bucket_called_dav() {
     amqhora::Container::create(s.data().join("dav.amqhora"), amqhora::CreateOptions::new()).unwrap().close().unwrap();
     assert_eq!(d.list("/").await, ["/dav/", "/dav/box/"]);
 }
+
+#[tokio::test]
+async fn reads_across_chunks() {
+    let s = Server::start().await;
+    let dav = Dav::new(&s);
+    assert_eq!(dav.status("MKCOL", "/box").await, StatusCode::CREATED);
+    // three chunks of the default 4 MiB, the last one short
+    let body: Vec<u8> = (0..(9u32 << 20) + 123).map(|i| (i % 251) as u8).collect();
+    let r = dav.req("PUT", "/box/big").body(body.clone()).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let r = dav.req("GET", "/box/big").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.bytes().await.unwrap() == body, "the whole file");
+    // ranges inside one chunk, and across the end of one
+    for (start, end) in [(10u64, 20u64), ((4 << 20) - 5, (4 << 20) + 5), ((8 << 20) - 1, (9 << 20) + 122)] {
+        let r = dav.req("GET", "/box/big").header("Range", format!("bytes={start}-{end}")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(r.bytes().await.unwrap() == body[start as usize..=end as usize], "{start}-{end}");
+    }
+}

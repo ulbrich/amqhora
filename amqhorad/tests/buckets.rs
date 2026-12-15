@@ -62,5 +62,5 @@ async fn wrong_credentials_are_refused() {
     let c = s.client_with(ACCESS_KEY, "wrong");
     assert_eq!(code(c.list_buckets().send().await), "SignatureDoesNotMatch");
     let c = s.client_with("UNKNOWN", SECRET_KEY);
-    assert_eq!(code(c.list_buckets().send().await), "NotSignedUp");
+    assert_eq!(code(c.list_buckets().send().await), "InvalidAccessKeyId");
 }

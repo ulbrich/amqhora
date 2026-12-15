@@ -29,17 +29,17 @@ each with `--json`, tests that run the binary, and a row in `cli/README.md`:
 ## Server (amqhorad)
 
 S3 (buckets, objects, listings, ranges, conditions, copies, multipart,
-versioning, presigned URLs, DeleteObjects), WebDAV with locks, and SQL over
-Hrana with a guard are in `amqhorad/`. Next:
+versioning, presigned URLs, DeleteObjects), WebDAV with locks, SQL over
+Hrana with a guard, accounts with rights per bucket, and encrypted buckets
+are in `amqhorad/`. Next:
 
-- **Encrypted buckets:** unlock with a password per bucket (key file or
-  prompt at start), sealed names and content; today such a container
-  serves only what is plain.
+- **Sealed spool files:** multipart parts and WebDAV uploads wait in
+  `<data>/.amqhorad/` in plain text until they are complete, also for an
+  encrypted bucket.
 - **Paging** of ListObjectVersions and ListMultipartUploads (all in one
   page today), and a delimiter for ListObjectVersions.
 - **S3 user metadata** (`x-amz-meta-*`) and other headers (`Content-Disposition`,
   `Cache-Control`) per version, in the server's own table.
-- **Accounts:** more than one key pair, rights per bucket, read-only keys.
 - **A MOVE or COPY onto an existing file as a new version of it**, instead
   of moving the old file to the trash (`dav-server` deletes the destination
   first).
@@ -47,11 +47,8 @@ Hrana with a guard are in `amqhorad/`. Next:
 - **TLS**, or a documented setup behind a reverse proxy.
 - **Hrana over WebSocket**, `describe` and cursors; some libSQL clients
   prefer WebSocket when the URL starts with `libsql://`.
-- **Speed** (`amqhorad/bench/README.md`, "What is left"): downloads of
-  1 MiB and more reach a half to a third of MinIO's rate (256 KiB pieces,
-  copied twice, through a channel); group commit for queued writes; the
-  ETag in the version's transaction instead of on a second connection
-  (needs library API); one queue that S3 writes share with SQL.
+- **Speed** (`amqhorad/bench/README.md`, "What is left"): one queue that
+  S3 writes share with SQL; group commit for SQL in explicit transactions.
 
 ## Search index
 
@@ -63,6 +60,12 @@ Hrana with a guard are in `amqhorad/`. Next:
 
 ## Other
 
+- **Rust-only API:** `ContentReader::next_chunk` and `take_check`,
+  `write_from_with` and `create_file_from_with` (app rows in the version's
+  transaction), `OpenOptions::full_sync`, and group commit of writes at the
+  same time are in the Rust library only. Decide which the other three
+  get; group commit and `full_sync` matter wherever several threads write
+  or a power failure must not lose a commit on macOS.
 - **Statements recompiled on every call in Go and Kotlin:** SQLite
   recompiles cached statements for every new value bound once they were
   recompiled for any reason, under its global memory mutex, so reads get

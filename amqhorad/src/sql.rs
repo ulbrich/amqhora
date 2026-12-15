@@ -20,6 +20,7 @@ use base64::Engine;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use serde_json::{Value, json};
 
+use crate::access::Who;
 use crate::store::{Bucket, Store, StoreError};
 
 /// How many idle connections a bucket keeps for requests without a stream.
@@ -58,6 +59,8 @@ struct Seen {
     ddl: bool,
     /// Why the guard refused, if it did.
     refused: Option<String>,
+    /// Whether the stream's key may only read; kept between statements.
+    read_only: bool,
 }
 
 /// A connection with the guard.
@@ -83,6 +86,7 @@ fn extension(name: &str) -> bool {
 fn authorize(ctx: AuthContext<'_>, seen: &Mutex<Seen>) -> Authorization {
     use Authorization::{Allow, Deny};
     let mut s = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    let read_only = s.read_only;
     let mut refuse = |why: String| {
         s.refused.get_or_insert(why);
         Deny
@@ -90,6 +94,19 @@ fn authorize(ctx: AuthContext<'_>, seen: &Mutex<Seen>) -> Authorization {
     // statements of the schema's own triggers, which the library made
     if ctx.accessor.is_some() {
         return Allow;
+    }
+    let reads = matches!(
+        ctx.action,
+        AuthAction::Read { .. }
+            | AuthAction::Select
+            | AuthAction::Recursive
+            | AuthAction::Transaction { .. }
+            | AuthAction::Savepoint { .. }
+            | AuthAction::Function { .. }
+            | AuthAction::Pragma { .. }
+    );
+    if read_only && !reads {
+        return refuse("this key may only read".into());
     }
     match ctx.action {
         AuthAction::Read { table_name: "encryption_keys", .. } => refuse("encryption_keys cannot be read".into()),
@@ -234,6 +251,78 @@ impl Gate {
         *self.busy.lock().unwrap_or_else(PoisonError::into_inner) = false;
         self.freed.notify_one();
     }
+}
+
+/// Group commit for SQL writes: pipelines that only write in autocommit
+/// (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`; no transaction of their own)
+/// wait here, and one of them runs all that wait on its connection in one
+/// transaction, so that they share one commit and one sync of the disk.
+/// Every pipeline gets its own results, as if it had run alone: a statement
+/// that fails is undone alone, as in autocommit. Each returns only after the
+/// commit; if the commit fails, so does every pipeline of the group.
+#[derive(Default)]
+pub struct SqlGroup {
+    queue: Mutex<Vec<Arc<Job>>>,
+    /// Held by the pipeline that runs a group.
+    lead: Mutex<()>,
+}
+
+/// A pipeline waiting in a [`SqlGroup`].
+struct Job {
+    requests: Vec<Value>,
+    /// The stream's stored SQL, before and after.
+    sqls: Mutex<HashMap<i64, String>>,
+    /// The results of its requests, or why the group failed.
+    done: Mutex<Option<Result<Vec<Value>, String>>>,
+}
+
+/// The first word of `sql`, in capitals.
+fn first_word(sql: &str) -> String {
+    sql.trim_start().chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_uppercase()
+}
+
+/// Whether a pipeline can run in a group: it only writes rows, in
+/// autocommit, and asks nothing about the connection's state. Statements are
+/// judged by their first word; one that is not plainly a write runs alone.
+fn groupable(requests: &[Value], sqls: &HashMap<i64, String>) -> bool {
+    let mut sqls = sqls.clone();
+    let mut writes = 0;
+    let writes_rows = |stmt: &Value, sqls: &HashMap<i64, String>| {
+        let sql = match (stmt["sql"].as_str(), stmt["sql_id"].as_i64()) {
+            (Some(s), _) => Some(s),
+            (None, Some(id)) => sqls.get(&id).map(String::as_str),
+            _ => None,
+        };
+        sql.is_some_and(|s| matches!(first_word(s).as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE"))
+    };
+    for req in requests {
+        match req["type"].as_str() {
+            Some("execute") if writes_rows(&req["stmt"], &sqls) => writes += 1,
+            Some("batch") => {
+                let steps = req["batch"]["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
+                let fine = steps.iter().all(|step| {
+                    writes_rows(&step["stmt"], &sqls) && !step["condition"].to_string().contains("is_autocommit")
+                });
+                if !fine || steps.is_empty() {
+                    return false;
+                }
+                writes += 1;
+            }
+            Some("store_sql") => {
+                if let Some(id) = req["sql_id"].as_i64() {
+                    sqls.insert(id, req["sql"].as_str().unwrap_or("").to_string());
+                }
+            }
+            Some("close_sql") => {
+                if let Some(id) = req["sql_id"].as_i64() {
+                    sqls.remove(&id);
+                }
+            }
+            Some("close") => {}
+            _ => return false,
+        }
+    }
+    writes > 0
 }
 
 /// Whether `sql` begins a transaction or a savepoint (which reads nothing
@@ -385,7 +474,8 @@ fn execute(g: &mut Guarded, stmt: &Value, sqls: &HashMap<i64, String>) -> Result
 /// Prepares, binds and runs `sql`, in a savepoint if it makes or alters a
 /// table.
 fn run(g: &mut Guarded, sql: &str, args: &Value, named: &Value, want_rows: bool) -> Result<Value, Value> {
-    *g.seen() = Seen::default();
+    let read_only = g.seen().read_only;
+    *g.seen() = Seen { read_only, ..Seen::default() };
     let prepared = g.conn.prepare_cached(sql);
     let mut st = match prepared {
         Ok(st) => st,
@@ -526,6 +616,8 @@ struct Stream {
     // before the bucket: the connection that closes last switches the file
     // back from WAL (R6)
     conn: Guarded,
+    /// The access key of the account that began it; only it may go on.
+    owner: Option<String>,
     bucket: Arc<Bucket>,
     sqls: HashMap<i64, String>,
     used: Instant,
@@ -564,7 +656,11 @@ impl SqlService {
     }
 
     /// Runs a pipeline on the bucket `name` (blocking).
-    pub fn pipeline(&self, name: &str, body: &[u8]) -> Outcome {
+    pub fn pipeline(&self, name: &str, body: &[u8], who: &Who) -> Outcome {
+        let owner = match who {
+            Who::Anyone => None,
+            Who::Account(a) => Some(a.access_key.clone()),
+        };
         let Ok(body) = serde_json::from_slice::<Value>(body) else {
             return Outcome::Failed(400, "the body is not a JSON pipeline".into());
         };
@@ -577,7 +673,11 @@ impl SqlService {
             Some(baton) => {
                 let found = self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(baton);
                 match found {
-                    Some(s) if s.used.elapsed() < self.timeout && Arc::ptr_eq(&s.bucket, &bucket) => s,
+                    Some(s)
+                        if s.used.elapsed() < self.timeout && Arc::ptr_eq(&s.bucket, &bucket) && s.owner == owner =>
+                    {
+                        s
+                    }
                     _ => {
                         return Outcome::Failed(
                             400,
@@ -595,12 +695,24 @@ impl SqlService {
                         Err(e) => return Outcome::Failed(500, e),
                     },
                 };
-                Stream { bucket: bucket.clone(), conn, sqls: HashMap::new(), used: Instant::now() }
+                Stream { bucket: bucket.clone(), conn, owner, sqls: HashMap::new(), used: Instant::now() }
             }
         };
+        stream.conn.seen().read_only = who.read_only();
+        let requests = body["requests"].as_array().map(Vec::as_slice).unwrap_or_default();
+        if !who.read_only() && stream.conn.conn.is_autocommit() && groupable(requests, &stream.sqls) {
+            let sqls = std::mem::take(&mut stream.sqls);
+            let (results, sqls) = match self.grouped(&bucket, requests.to_vec(), sqls) {
+                Ok(r) => r,
+                Err(e) => return Outcome::Failed(500, e),
+            };
+            stream.sqls = sqls;
+            let closed = requests.iter().any(|r| r["type"] == "close");
+            return self.finish(&bucket, stream, results, closed);
+        }
         let mut results = Vec::new();
         let mut closed = false;
-        for req in body["requests"].as_array().into_iter().flatten() {
+        for req in requests {
             if closed {
                 results.push(json!({"type": "error", "error": error("the stream is closed", "STREAM_CLOSED")}));
                 continue;
@@ -611,6 +723,12 @@ impl SqlService {
                 Err(e) => json!({"type": "error", "error": e}),
             });
         }
+        self.finish(&bucket, stream, results, closed)
+    }
+
+    /// Ends a pipeline: registers the tables its stream made, lets the
+    /// next writer go, and keeps the stream for its baton or ends it.
+    fn finish(&self, bucket: &Arc<Bucket>, mut stream: Stream, results: Vec<Value>, closed: bool) -> Outcome {
         self.register(&mut stream);
         stream.conn.leave();
         let baton = if closed {
@@ -630,6 +748,109 @@ impl SqlService {
             Value::String(baton)
         };
         Outcome::Ok(json!({"baton": baton, "base_url": null, "results": results}))
+    }
+
+    /// Runs a write pipeline in a group (see [`SqlGroup`]): its results,
+    /// and the stream's stored SQL after it.
+    fn grouped(
+        &self,
+        bucket: &Arc<Bucket>,
+        requests: Vec<Value>,
+        sqls: HashMap<i64, String>,
+    ) -> Result<(Vec<Value>, HashMap<i64, String>), String> {
+        let job = Arc::new(Job { requests, sqls: Mutex::new(sqls), done: Mutex::new(None) });
+        let group = &bucket.sql_group;
+        group.queue.lock().unwrap_or_else(PoisonError::into_inner).push(job.clone());
+        loop {
+            let take = || job.done.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(r) = take() {
+                let sqls = std::mem::take(&mut *job.sqls.lock().unwrap_or_else(PoisonError::into_inner));
+                return r.map(|results| (results, sqls));
+            }
+            // whoever runs a group takes every pipeline that waits then,
+            // this one's too: those that come meanwhile form the next
+            let _lead = group.lead.lock().unwrap_or_else(PoisonError::into_inner);
+            if job.done.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+                continue;
+            }
+            let jobs = std::mem::take(&mut *group.queue.lock().unwrap_or_else(PoisonError::into_inner));
+            self.run_group(bucket, &jobs);
+        }
+    }
+
+    /// Runs `jobs` in one transaction on one connection and sets their
+    /// results.
+    fn run_group(&self, bucket: &Arc<Bucket>, jobs: &[Arc<Job>]) {
+        let fail_all = |jobs: &[Arc<Job>], why: &str| {
+            for j in jobs {
+                *j.done.lock().unwrap_or_else(PoisonError::into_inner) = Some(Err(why.to_string()));
+            }
+        };
+        let pooled = bucket.sql_pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        let mut conn = match pooled.map_or_else(|| Guarded::open(bucket), Ok) {
+            Ok(c) => c,
+            Err(e) => return fail_all(jobs, &e),
+        };
+        conn.holding = conn.gate.enter();
+        conn.seen().read_only = false;
+        let mut stream =
+            Stream { conn, bucket: bucket.clone(), owner: None, sqls: HashMap::new(), used: Instant::now() };
+        // the jobs since the transaction began, and their results
+        let mut pending: Vec<(&Arc<Job>, Vec<Value>)> = Vec::new();
+        let mut begun = false;
+        for job in jobs {
+            if !begun {
+                if let Err(e) = stream.conn.conn.execute_batch("BEGIN IMMEDIATE") {
+                    fail_all(std::slice::from_ref(job), &e.to_string());
+                    continue;
+                }
+                begun = true;
+            }
+            stream.sqls = std::mem::take(&mut *job.sqls.lock().unwrap_or_else(PoisonError::into_inner));
+            let mut results = Vec::new();
+            let mut closed = false;
+            for req in &job.requests {
+                let r = if closed {
+                    Err(error("the stream is closed", "STREAM_CLOSED"))
+                } else {
+                    self.request(&mut stream, req, &mut closed)
+                };
+                results.push(match r {
+                    Ok(response) => json!({"type": "ok", "response": response}),
+                    Err(e) => json!({"type": "error", "error": e}),
+                });
+            }
+            *job.sqls.lock().unwrap_or_else(PoisonError::into_inner) = std::mem::take(&mut stream.sqls);
+            pending.push((job, results));
+            if stream.conn.conn.is_autocommit() {
+                // an error that rolls back the whole transaction (a full
+                // disk, an I/O error) took the others' writes with it
+                let gone: Vec<Arc<Job>> = pending.drain(..).map(|(j, _)| j.clone()).collect();
+                fail_all(&gone, "the transaction of a group of writes was rolled back");
+                begun = false;
+            }
+        }
+        if begun {
+            match stream.conn.conn.execute_batch("COMMIT") {
+                Ok(()) => {
+                    for (job, results) in pending {
+                        *job.done.lock().unwrap_or_else(PoisonError::into_inner) = Some(Ok(results));
+                    }
+                }
+                Err(e) => {
+                    if !stream.conn.conn.is_autocommit() {
+                        let _ = stream.conn.conn.execute_batch("ROLLBACK");
+                    }
+                    let gone: Vec<Arc<Job>> = pending.into_iter().map(|(j, _)| j.clone()).collect();
+                    fail_all(&gone, &format!("committing a group of writes: {e}"));
+                }
+            }
+        }
+        stream.conn.leave();
+        let mut pool = bucket.sql_pool.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < POOL && stream.conn.conn.is_autocommit() {
+            pool.push(stream.conn);
+        }
     }
 
     /// One request of a pipeline.

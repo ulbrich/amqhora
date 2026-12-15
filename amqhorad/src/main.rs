@@ -28,6 +28,12 @@ struct Args {
     #[arg(long, value_name = "SECRET", env = "AMQHORAD_SECRET_KEY", hide_env_values = true)]
     secret_key: Option<String>,
 
+    /// A TOML file with more accounts (key pairs, each limited to some
+    /// buckets or to reading) and the passwords of encrypted buckets; see
+    /// the README.
+    #[arg(long, value_name = "FILE", env = "AMQHORAD_CONFIG")]
+    config: Option<PathBuf>,
+
     /// Serve without keys: anyone who reaches the address may read and
     /// write every bucket.
     #[arg(long, conflicts_with_all = ["access_key", "secret_key"])]
@@ -47,6 +53,14 @@ struct Args {
     /// How many more connections each bucket opens for reads.
     #[arg(long, value_name = "N", default_value_t = 4, env = "AMQHORAD_READERS")]
     readers: usize,
+
+    /// Whether each commit waits until it is on the disk itself, not only
+    /// in the drive's cache (macOS only: a plain fsync there stops at the
+    /// cache, so a power failure can lose commits). On by default on macOS;
+    /// a commit then takes milliseconds. Other systems ignore it.
+    #[arg(long, value_name = "BOOL", default_value_t = cfg!(target_vendor = "apple"), action = clap::ArgAction::Set,
+          env = "AMQHORAD_FULL_SYNC")]
+    full_sync: bool,
 }
 
 #[tokio::main]
@@ -56,11 +70,29 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
+    let settings = match &args.config {
+        Some(path) => match amqhorad::config::read(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("amqhorad: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => amqhorad::config::Settings::default(),
+    };
+    if args.anonymous && !settings.accounts.is_empty() {
+        eprintln!("amqhorad: --anonymous and accounts in the configuration file exclude each other");
+        return ExitCode::from(2);
+    }
     let credentials = match (args.access_key, args.secret_key, args.anonymous) {
         (Some(a), Some(s), false) => Some((a, s)),
         (None, None, true) => None,
+        (None, None, false) if !settings.accounts.is_empty() => None,
         (None, None, false) => {
-            eprintln!("amqhorad: give an access key and a secret key, or --anonymous to serve without them");
+            eprintln!(
+                "amqhorad: give an access key and a secret key, accounts in --config, or --anonymous to serve \
+                 without them"
+            );
             return ExitCode::from(2);
         }
         _ => {
@@ -70,13 +102,16 @@ async fn main() -> ExitCode {
     };
     let mut config = amqhorad::Config::new(&args.data);
     config.credentials = credentials;
+    config.accounts = settings.accounts;
+    config.passwords = settings.passwords;
     config.sql = args.sql;
     config.wal = !args.no_wal;
     config.readers = args.readers;
+    config.full_sync = args.full_sync;
     let app = match amqhorad::app(config) {
         Ok(app) => app,
         Err(e) => {
-            eprintln!("amqhorad: the data folder {} cannot be used: {e}", args.data.display());
+            eprintln!("amqhorad: cannot serve the data folder {}: {e}", args.data.display());
             return ExitCode::FAILURE;
         }
     };

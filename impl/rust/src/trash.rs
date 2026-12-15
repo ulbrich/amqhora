@@ -24,13 +24,19 @@ impl Container {
                 Some(i64::try_from(c).map_err(|_| Error::InvalidArgument(format!("keep copies {c} is too large")))?)
             }
         };
-        self.change(|i, now| {
-            if !i.check_set_keep_copies(file, copies)? {
-                return Ok(());
-            }
-            i.modify(file, "keep_copies = ?, changed_at = ?", &[&value, &now])?;
-            i.prune(file)
-        })
+        self.change(|i, now| i.set_keep_copies(file, copies, value, now))
+    }
+}
+
+impl Inner {
+    /// [`Container::set_keep_copies`] in the transaction of the caller;
+    /// `value` is `copies` as SQLite stores it.
+    pub(crate) fn set_keep_copies(&self, file: Id, copies: Option<u64>, value: Option<i64>, now: i64) -> Result<()> {
+        if !self.check_set_keep_copies(file, copies)? {
+            return Ok(());
+        }
+        self.modify(file, "keep_copies = ?, changed_at = ?", &[&value, &now])?;
+        self.prune(file)
     }
 }
 

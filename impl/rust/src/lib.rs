@@ -98,6 +98,7 @@ macro_rules! params {
 }
 
 mod chains;
+mod commit;
 mod container;
 mod content;
 mod copy;
@@ -163,7 +164,7 @@ pub use schema::SCHEMA_VERSION;
 pub use search::{DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchHit};
 pub use signatures::{Ed25519Signer, Scheme, Signature, SignatureStatus, SignerError, SigningKey};
 pub use sources::{Clock, IdSource, OsRandom, RandomSource, SystemClock, UuidV7Source};
-pub use streaming::{ContentReader, ReadOptions};
+pub use streaming::{ContentCheck, ContentReader, ReadOptions, WriteTx};
 pub use validation::{valid_media_type, valid_name};
 
 /// The version of this library, written to `meta.created_by` by default.

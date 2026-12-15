@@ -7,10 +7,20 @@ it answers: does one container file serve an app's documents and its
 database as well as two specialised servers do?
 
 ```sh
-cd amqhorad && cargo build --release && cd bench && cargo build --release
-./run.sh all > results.jsonl     # or sql, s3, mixed; SECS=10 per case
-./run.sh fair > results-fair.jsonl
+cd amqhorad/bench                         # from the repository root, not the top-level bench/
+./run.sh all > results/DATE.jsonl         # or sql, s3, mixed; SECS=10 per case
+./run.sh fair > results/DATE-fair.jsonl
+./run.sh native > results/DATE-native.jsonl   # amqhorad on the host, on its disk
 ```
+
+The script builds amqhorad and the generator first. On a host other than
+Linux it also builds both for Linux in a Rust container, into
+`target/linux/`, since the servers run in containers; the first build takes
+a few minutes.
+
+Run it on a machine that stays awake and on mains power: a laptop that
+sleeps with its lid closed runs a few seconds at a time, and its numbers
+mean nothing.
 
 It needs Docker. Every server runs in a container with 4 CPUs and 4 GB,
 behind the same port forwarding; the generator runs on the host. Each case
@@ -23,10 +33,14 @@ commit can be.
 |---|---|
 | `all` (`sql`, `s3`, `mixed`) | A new Hrana stream for every request, as HTTP clients send single statements |
 | `fair` | One stream per worker, kept open: spares sqld the cost of a new connection per request |
+| `native` | amqhorad alone, on the host, with the SQL client of `fair` and the S3 cases of `all`. In Docker a sync reaches only the VM's cache; on the host amqhorad syncs as in production (on macOS a full sync, `--full-sync`) |
 
 ## Read the numbers with care
 
-The results below come from a Linux VM (arm64, 14 cores) on 13 December
+The results below come from a build before the download path without
+copies, group commit, and the ETag in the version's transaction; numbers
+for the current build are 📐 (a run on a real disk with `native` included).
+They come from a Linux VM (arm64, 14 cores) on 13 December
 2026, with sqld 0.24.33 and MinIO RELEASE.2026-12-10. Two conditions favour
 amqhorad, so quote ratios, not absolute rates, until a run on a real disk
 exists:
@@ -163,17 +177,25 @@ counted `fsync` calls.
 6. **WAL by default** (`--no-wal` to turn it off): see the mixed table. The
    server closes the library's connection last, so that the file goes back
    to `DELETE` when it stops, as R6 requires of a file at rest.
-7. **A failed ETag write fails the PUT.** The ETag is written on a second
-   connection; if its error were ignored, a later GET under load could
-   answer another ETag.
+7. **The ETag in the version's transaction** (`write_from_with`): one
+   commit per PUT, and no version without its ETag.
+8. **Group commit.** Writes at the same time share a transaction, each in a
+   savepoint of its own, so a failed write leaves the others; queued SQL
+   writes in autocommit share one as well. With a full sync of 4 ms, PUTs
+   of 4 KiB from 16 clients rose from 94 to about 1,600 per second, and
+   SQL inserts from 242 to about 1,700 (natively on an M4 Pro).
+9. **Downloads without copies.** Chunks go to the HTTP body as they come
+   from SQLite, and the hash check runs beside the sending on its own
+   thread for content over 256 KiB; the last byte waits for it, so damaged
+   content never arrives whole. A GET of 32 MiB from one client went from
+   26 to 16.5 ms natively, and over WebDAV (16 KiB reads before) from 1,355
+   to 30 ms.
 
 ## What is left
 
 | Change | Where | Expected effect |
 |---|---|---|
-| Downloads without the double copy and the channel | amqhorad | GETs of 1 MiB and more towards MinIO's rate |
-| Group commit: several queued writes in one transaction | library | small writes beyond one sync each, which matters on a real disk |
-| The ETag in the version's transaction, not on a second connection | library API | one commit per PUT instead of two |
 | Staging without a temporary table for small content | library | `write_from` about 2× |
 | A queue that S3 writes share with SQL | amqhorad, library | fairer split of the one writer in mixed loads |
-| amqhorad's half of `fair`, and a run on a real disk | bench | ratios that hold outside this VM |
+| Group commit for SQL in explicit transactions (`txn`) | amqhorad | transactions beyond one sync each |
+| A run of the current build, `native` included, on a machine that stays awake | bench | tables for the current build, and rates on a real disk |

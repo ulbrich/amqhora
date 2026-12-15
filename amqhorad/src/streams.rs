@@ -13,10 +13,7 @@ use tokio::sync::mpsc;
 use crate::objects::read_options;
 use crate::store::Bucket;
 
-/// How much one message of a download carries.
-const PIECE: usize = 256 << 10;
-
-/// A download: the content a blocking task reads, piece by piece.
+/// A download: the content a blocking task reads, chunk by chunk.
 pub struct Download(mpsc::Receiver<io::Result<Bytes>>);
 
 impl Stream for Download {
@@ -30,13 +27,22 @@ impl Stream for Download {
 /// Streams the content of `file` (one `version` of it, or the current one;
 /// the byte range `start..end` or all of it) from a blocking task. The
 /// library takes its lock per chunk, so a slow client holds nothing.
+///
+/// A whole read checks the content against its hash on a second task while
+/// the chunks go out, since hashing costs about as much as reading. The last
+/// byte waits for the check: if the content does not match, the body ends
+/// short of its length with an error, so the client sees a failed download
+/// instead of damaged content.
 pub fn download(
     bucket: Arc<Bucket>,
     file: amqhora::Id,
     version: Option<amqhora::Id>,
     range: Option<(u64, u64)>,
 ) -> Download {
-    let (tx, rx) = mpsc::channel(4);
+    // one chunk (4 MiB by default) waits while the body sends the one
+    // before: enough to keep both sides busy, and memory per download stays
+    // at about two chunks
+    let (tx, rx) = mpsc::channel(1);
     tokio::task::spawn_blocking(move || {
         let view = bucket.reader();
         let mut reader = match view.container.open_reader(file, read_options(version, range)) {
@@ -46,23 +52,99 @@ pub fn download(
                 return;
             }
         };
-        let mut buf = vec![0; PIECE];
+        let size = reader.content_size();
+        let mut check = reader.take_check().map(|c| Check::start(c, size));
+        let mut sent = 0u64;
+        // each chunk goes to the body in the buffer it was read into
         loop {
-            match reader.read(&mut buf) {
-                Ok(0) => return,
-                Ok(n) => {
-                    if tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
-                        return; // the client went away
-                    }
-                }
+            let mut piece = match reader.next_chunk() {
+                Ok(Some(data)) => Bytes::from(data),
+                Ok(None) => break,
                 Err(e) => {
                     let _ = tx.blocking_send(Err(e));
                     return;
                 }
+            };
+            sent += piece.len() as u64;
+            let Some(c) = &mut check else {
+                if tx.blocking_send(Ok(piece)).is_err() {
+                    return; // the client went away
+                }
+                continue;
+            };
+            c.feed(piece.clone());
+            if sent < size {
+                if tx.blocking_send(Ok(piece)).is_err() {
+                    return;
+                }
+                continue;
             }
+            // the last chunk: all but its last byte, then the check
+            let last = piece.split_off(piece.len() - 1);
+            if tx.blocking_send(Ok(piece)).is_err() {
+                return;
+            }
+            let verdict = check.take().map_or(Ok(()), Check::finish);
+            let _ = tx.blocking_send(verdict.map(|()| last));
+            return;
+        }
+        // content that ended early, or is empty: the check reports it
+        if let Some(c) = check
+            && let Err(e) = c.finish()
+        {
+            let _ = tx.blocking_send(Err(e));
         }
     });
     Download(rx)
+}
+
+/// Content up to this size is hashed where it is read: a second task costs
+/// more than hashing it.
+const HASH_INLINE: u64 = 256 << 10;
+
+/// A hash check, on its own blocking task for large content.
+enum Check {
+    Inline(amqhora::ContentCheck),
+    Task { feed: std::sync::mpsc::SyncSender<Bytes>, done: tokio::task::JoinHandle<amqhora::Result<()>> },
+}
+
+impl Check {
+    fn start(mut c: amqhora::ContentCheck, size: u64) -> Check {
+        if size <= HASH_INLINE {
+            return Check::Inline(c);
+        }
+        // two chunks ahead at most: reading waits for hashing, not memory
+        let (feed, chunks) = std::sync::mpsc::sync_channel::<Bytes>(2);
+        let done = tokio::task::spawn_blocking(move || {
+            for b in chunks {
+                c.update(&b);
+            }
+            c.finish()
+        });
+        Check::Task { feed, done }
+    }
+
+    fn feed(&mut self, b: Bytes) {
+        match self {
+            Check::Inline(c) => c.update(&b),
+            // if the task is gone, finish reports why
+            Check::Task { feed, .. } => drop(feed.send(b)),
+        }
+    }
+
+    /// Waits for the verdict, from a blocking task.
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Check::Inline(c) => c.finish().map_err(io::Error::other),
+            Check::Task { feed, done } => {
+                drop(feed);
+                match tokio::runtime::Handle::current().block_on(done) {
+                    Ok(r) => r.map_err(io::Error::other),
+                    Err(e) => Err(io::Error::other(e)),
+                }
+            }
+        }
+    }
 }
 
 /// An upload body as a blocking reader, for a blocking task: made in the

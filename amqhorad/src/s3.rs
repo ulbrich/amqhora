@@ -7,6 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use s3s::dto::*;
 use s3s::{S3, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 
+use crate::access::Who;
 use crate::conditions::{Conditions, Tag, Verdict};
 use crate::listing::{self, Entry};
 use crate::multipart::{UploadError, Uploads};
@@ -233,12 +234,15 @@ impl AmqhoraS3 {
 
 #[async_trait::async_trait]
 impl S3 for AmqhoraS3 {
-    async fn list_buckets(&self, _req: S3Request<ListBucketsInput>) -> S3Result<S3Response<ListBucketsOutput>> {
+    async fn list_buckets(&self, req: S3Request<ListBucketsInput>) -> S3Result<S3Response<ListBucketsOutput>> {
         let store = self.store.clone();
+        // set by the access check; none when the server serves anonymously
+        let who = req.extensions.get::<Who>().cloned().unwrap_or(Who::Anyone);
         let buckets = blocking(move || {
             Ok(store
                 .list()
                 .into_iter()
+                .filter(|b| who.may_use(&b.name))
                 .map(|b| Bucket {
                     name: Some(b.name.clone()),
                     creation_date: Some(timestamp(b.container.info().created_at)),

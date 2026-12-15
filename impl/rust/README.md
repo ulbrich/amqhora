@@ -63,8 +63,12 @@ The tree and the content are methods of `Container`: `create_folder`,
 `create_file_with_content`, `create_file_from`, `rename`, `move_node`, `move_as`
 (a move under a new name, in one transaction), `copy`, `root`, `node`, `role` (the app's role of a node, if any), `children`, `all_children`, `node_at`,
 `path_of`, `set_writable`,
-`set_deletable`, `write`, `write_from`, `read`, `read_version`, `open_reader`
-(with `ReadOptions`), `version`, `versions`, `set_head`, `revert`,
+`set_deletable`, `write`, `write_from` (and `write_from_with`,
+`create_file_from_with`, which write your own rows in the version's
+transaction), `read`, `read_version`, `open_reader` (with `ReadOptions`; a
+`ContentReader` is a `Read` and also hands out whole chunks with
+`next_chunk`, and `take_check` moves the hash check of a whole read to the
+caller, to run on another thread), `version`, `versions`, `set_head`, `revert`,
 `set_keep_copies`, `export`, `import`, `merge` and `info`. The rest is
 grouped:
 
@@ -82,7 +86,8 @@ grouped:
 
 Options are builders passed by value as the last argument: `VersionOptions`,
 `NodeOptions`, `ImportOptions`, `CleanCopyOptions`, `CreateOptions` and
-`OpenOptions` (clock, ID source, random source, Argon2id cost).
+`OpenOptions` (clock, ID source, random source, Argon2id cost, and
+`full_sync`, which makes every commit reach the disk on macOS and iOS).
 `CreateOptions::from` takes the `OpenOptions` of a new container.
 `Container::create_in_memory` makes a container in memory.
 
@@ -168,6 +173,16 @@ breaking change. The `testing` feature adds `maintenance().dump()` and
   current secret. A merge compares the key it works with against both
   copies' key IDs in its checks, and wipes it in both copies if it is
   stale.
+- Writes from several threads at the same time share commits (group
+  commit, in `src/commit.rs`): a write that finishes while others are
+  waiting for the lock or reading their content leaves its transaction open
+  for them, each write in a savepoint of its own, and returns only once the
+  group is committed. A failed write rolls back only itself; a failed commit
+  fails every write of the group. A group stays open at most about as long
+  as one commit takes, and any other call that takes the lock commits it
+  first, so reads see only committed state. With syncs of milliseconds
+  (`full_sync`, or a disk without a write cache), this multiplies what
+  concurrent writers get done.
 - `close` takes the `Container`, so no call can follow it, and wipes the
   data key. Dropping a `Container` does the same without reporting errors.
 - Streamed and imported content waits in a temporary table, sealed (if it
@@ -209,7 +224,10 @@ connect to (`Error::InvalidArgument`).
   connections, so they cannot commit together. Create the file first, then
   the row that refers to it: if the process stops in between, a file without
   a row is left, which a clean-up at start can find; the reverse cannot
-  happen.
+  happen. For rows that belong to a new version, `write_from_with` and
+  `create_file_from_with` run your statements in the version's own
+  transaction (`WriteTx::execute`, which may write only `x_…` and `cache_…`
+  tables), so both commit or neither does.
 - **One writer at a time.** Reads on both sides run in parallel; a write
   waits for the other side's write, up to the busy timeout. A streamed write
   stores its content in one transaction at the end, and your writes wait for

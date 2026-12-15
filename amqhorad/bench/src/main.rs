@@ -437,7 +437,20 @@ async fn main() {
             out["test"] = json!(format!("s3-{mode}"));
             out["size"] = json!(size);
             if mode == "setup" {
-                let _ = c.create_bucket().bucket(&bucket).send().await;
+                // a server can answer its health check before it takes buckets
+                for attempt in 0.. {
+                    match c.create_bucket().bucket(&bucket).send().await {
+                        Ok(_) => break,
+                        Err(e) => {
+                            let code = e.as_service_error().and_then(|e| e.meta().code()).unwrap_or("");
+                            if code == "BucketAlreadyOwnedByYou" || code == "BucketAlreadyExists" {
+                                break;
+                            }
+                            assert!(attempt < 50, "cannot create the bucket {bucket}: {e:?}");
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                }
                 for k in 0..objects {
                     c.put_object()
                         .bucket(&bucket)

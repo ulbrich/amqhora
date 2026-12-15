@@ -5,6 +5,7 @@
 #
 #   amqhorad/bench/run.sh [sql|s3|mixed|all] > results.jsonl   # first benchmark
 #   amqhorad/bench/run.sh fair > results-fair.jsonl            # second benchmark
+#   amqhorad/bench/run.sh native > results-native.jsonl        # amqhorad on the host
 #
 # The first benchmark opens a new Hrana stream for every SQL request, the way
 # HTTP clients send single statements. The second keeps one stream per worker
@@ -13,24 +14,64 @@
 # a commit can be: results from disks with very different sync times don't
 # compare.
 #
-# Needs Docker, a release build of amqhorad (cargo build --release in
-# amqhorad/) and of the generator (cargo build --release in amqhorad/bench/).
+# `native` runs amqhorad on the host instead, on the host's disk, with the
+# cases of both benchmarks (SQL with streams kept open). In Docker, a sync
+# reaches only the VM's disk cache; on the host, amqhorad syncs as it would
+# in production (on macOS a full sync, --full-sync).
+#
+# Needs Docker and cargo. It builds amqhorad and the generator (release) for
+# the host first; on a host other than Linux also for Linux, in a Rust
+# container, into target/linux/, since the containers run them.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-server=$here/../target/release/amqhorad
+repo=$(cd "$here/../.." && pwd)
+what=${1:-all}
+case $what in
+  sql | s3 | mixed | all | fair | native) ;;
+  *)
+    echo "usage: $0 [sql|s3|mixed|all|fair|native]" >&2
+    exit 2
+    ;;
+esac
+
+(cd "$here/.." && cargo build --release --quiet)
+(cd "$here" && cargo build --release --quiet)
 gen=$here/target/release/amqhorad-bench
+native=$here/../target/release/amqhorad
+if [[ $(uname -s) == Linux ]]; then
+  server=$native
+  gen_linux=$gen
+elif [[ $what != native ]]; then
+  toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$repo/rust-toolchain.toml")
+  for crate in amqhorad amqhorad/bench; do
+    docker run --rm -v "$repo":/src -v amqhorad-bench-cargo:/usr/local/cargo/registry \
+      -e CARGO_TARGET_DIR=/src/amqhorad/bench/target/linux -e RUSTUP_TOOLCHAIN="$toolchain" -w "/src/$crate" "rust:$toolchain-trixie" \
+      cargo build --release --quiet
+  done
+  server=$here/target/linux/release/amqhorad
+  gen_linux=$here/target/linux/release/amqhorad-bench
+fi
+native_pid=
+native_data=
 secs=${SECS:-10}
 limits=(--cpus 4 --memory 4g)
 key=bench
 secret=benchsecret
-what=${1:-all}
 
 SQLD_IMAGE=${SQLD_IMAGE:-ghcr.io/tursodatabase/libsql-server:latest}
 MINIO_IMAGE=${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
 BASE_IMAGE=${BASE_IMAGE:-debian:trixie-slim}
 
 # -v: each start begins with empty volumes
-stop() { docker rm -fv bench-sqld bench-minio bench-amqhorad >/dev/null 2>&1 || true; }
+stop() {
+  docker rm -fv bench-sqld bench-minio bench-amqhorad >/dev/null 2>&1 || true
+  if [ -n "$native_pid" ]; then
+    kill "$native_pid" 2>/dev/null || true
+    wait "$native_pid" 2>/dev/null || true
+    rm -rf "$native_data"
+    native_pid=
+  fi
+}
 trap stop EXIT
 
 wait_for() { # url
@@ -65,14 +106,24 @@ start_amqhorad() { # extra flags
   "$gen" s3 --endpoint http://127.0.0.1:19000 --key $key --secret $secret --bucket box --mode setup --size 1 >/dev/null
 }
 
+start_native() { # extra flags
+  stop
+  native_data=$(mktemp -d)
+  "$native" --data "$native_data" --listen 127.0.0.1:19000 --access-key $key --secret-key $secret --sql "$@" \
+    >/dev/null 2>&1 &
+  native_pid=$!
+  wait_for http://127.0.0.1:19000/sql/box/v2
+  "$gen" s3 --endpoint http://127.0.0.1:19000 --key $key --secret $secret --bucket box --mode setup --size 1 >/dev/null
+}
+
 sql_cases() { # label url [token]; CLIENT=--reuse for one stream per worker
   local label=$1 url=$2 token=() client=()
   [ $# -gt 2 ] && token=(--token "$3")
   [ -n "${CLIENT:-}" ] && client=("$CLIENT")
-  "$gen" sql --url "$url" "${token[@]}" --mode setup >/dev/null
+  "$gen" sql --url "$url" ${token[@]+"${token[@]}"} --mode setup >/dev/null
   for mode in insert select txn; do
     for conc in 1 16 64; do
-      "$gen" sql --url "$url" "${token[@]}" "${client[@]}" --mode $mode --conc $conc --secs "$secs" --label "$label"
+      "$gen" sql --url "$url" ${token[@]+"${token[@]}"} ${client[@]+"${client[@]}"} --mode $mode --conc $conc --secs "$secs" --label "$label"
     done
   done
 }
@@ -101,8 +152,20 @@ s3_cases() { # label endpoint start-command...
   done
 }
 
+if [[ $what == native ]]; then
+  # one disk sync on the host's temporary folder, as the generator does it
+  # (on macOS a full sync, F_FULLFSYNC)
+  sync_dir=$(mktemp -d)
+  "$gen" fsync --dir "$sync_dir" --label host
+  rm -rf "$sync_dir"
+  start_native
+  CLIENT=--reuse sql_cases amqhorad-native http://127.0.0.1:19000/sql/box $secret
+  s3_cases amqhorad-native http://127.0.0.1:19000 start_native
+  exit 0
+fi
+
 # one disk sync, on the same storage the servers' /data uses
-docker run --rm "${limits[@]}" -v "$gen":/usr/local/bin/gen:ro "$BASE_IMAGE" gen fsync --dir /tmp --label docker
+docker run --rm "${limits[@]}" -v "$gen_linux":/usr/local/bin/gen:ro "$BASE_IMAGE" gen fsync --dir /tmp --label docker
 
 if [[ $what == sql || $what == all ]]; then
   start_sqld

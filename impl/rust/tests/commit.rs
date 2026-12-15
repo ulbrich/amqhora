@@ -1,0 +1,118 @@
+//! Group commit: writes of threads at the same time share a commit.
+
+mod common;
+
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Duration;
+
+use amqhora::{Code, Container, Id, VersionOptions};
+use common::*;
+
+/// A container whose first write holds the lock for `hold`, inside its
+/// transaction, while `others` threads each make a folder; returns what
+/// they returned.
+fn crowd(
+    c: &Container,
+    others: usize,
+    hold: Duration,
+    name: impl Fn(usize) -> String + Sync,
+) -> Vec<amqhora::Result<Id>> {
+    let f = c.create_file(Id::ROOT, "slow").unwrap();
+    let start = Barrier::new(others + 1);
+    thread::scope(|s| {
+        let slow = s.spawn(|| {
+            c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |_, _| {
+                start.wait();
+                // the others now wait for the lock
+                thread::sleep(hold);
+                Ok(())
+            })
+            .unwrap();
+        });
+        let handles: Vec<_> = (0..others)
+            .map(|n| {
+                let (start, name) = (&start, &name);
+                s.spawn(move || {
+                    start.wait();
+                    c.create_folder(Id::ROOT, &name(n))
+                })
+            })
+            .collect();
+        slow.join().unwrap();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    })
+}
+
+#[test]
+fn writes_at_the_same_time_share_commits() {
+    let t = temp_path("g.amqhora");
+    let c = Container::create(&t.path, cheap(4)).unwrap();
+    let before = c.group_commits();
+    let made = crowd(&c, 8, Duration::from_millis(100), |n| format!("f{n}"));
+    let ids: Vec<Id> = made.into_iter().map(Result::unwrap).collect();
+    let (writes, commits) = c.group_commits();
+    assert_eq!(writes - before.0, 10, "a file, its version and 8 folders");
+    assert!(commits - before.1 < 5, "{} commits for 10 writes", commits - before.1);
+    // all of it is there, also for another connection
+    let other = Container::open(&t.path, amqhora::OpenOptions::new()).unwrap();
+    for (n, id) in ids.iter().enumerate() {
+        assert_eq!(other.node(*id).unwrap().name.as_deref(), Some(format!("f{n}").as_str()));
+    }
+    // one write alone commits at once
+    let before = c.group_commits();
+    c.create_folder(Id::ROOT, "alone").unwrap();
+    assert_eq!(c.group_commits(), (before.0 + 1, before.1 + 1));
+}
+
+#[test]
+fn a_failed_write_leaves_the_others_of_its_group() {
+    let (c, _t) = (Container::create_in_memory(cheap(4)).unwrap(), ());
+    // two of them want the same name: one of the two fails
+    let made = crowd(&c, 6, Duration::from_millis(50), |n| if n < 2 { "same".into() } else { format!("f{n}") });
+    let failed: Vec<_> = made.iter().filter(|r| r.is_err()).collect();
+    assert_eq!(failed.len(), 1, "{made:?}");
+    assert_eq!(failed[0].as_ref().unwrap_err().code(), Some(Code::NameTaken));
+    let names: Vec<String> =
+        c.children(Id::ROOT).unwrap().into_iter().filter_map(|n| n.name).filter(|n| n != "slow").collect();
+    assert_eq!(names.len(), 5, "{names:?}");
+    for r in made.iter().filter(|r| r.is_ok()) {
+        assert!(c.node(*r.as_ref().unwrap()).is_ok());
+    }
+}
+
+#[test]
+fn a_panic_in_a_write_leaves_the_others_of_its_group() {
+    let t = temp_path("p.amqhora");
+    let c = Arc::new(Container::create(&t.path, cheap(4)).unwrap());
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let start = Arc::new(Barrier::new(5));
+    let panicking = {
+        let (c, start) = (c.clone(), start.clone());
+        thread::spawn(move || {
+            let _ =
+                c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |_, _| -> amqhora::Result<()> {
+                    start.wait();
+                    thread::sleep(Duration::from_millis(50));
+                    panic!("in the transaction");
+                });
+        })
+    };
+    let others: Vec<_> = (0..4)
+        .map(|n| {
+            let (c, start) = (c.clone(), start.clone());
+            thread::spawn(move || {
+                start.wait();
+                c.create_folder(Id::ROOT, &format!("f{n}"))
+            })
+        })
+        .collect();
+    assert!(panicking.join().is_err());
+    for h in others {
+        let id = h.join().unwrap().unwrap();
+        assert!(c.node(id).is_ok());
+    }
+    assert_eq!(c.node(f).unwrap().head, None, "the panicking write left nothing");
+    // and the container works on
+    c.write(f, b"after", "text/plain", VersionOptions::new()).unwrap();
+}

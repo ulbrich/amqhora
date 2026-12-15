@@ -196,3 +196,29 @@ async fn files_written_by_others() {
     assert_eq!(empty.content_length(), Some(0));
     assert_eq!(empty.e_tag(), Some("\"d41d8cd98f00b204e9800998ecf8427e\""));
 }
+
+/// Damages the first chunk of every blob, as a broken disk might, with the
+/// same length so that only the hash notices.
+fn damage(s: &Server) {
+    let conn = amqhora::rusqlite::Connection::open(s.data().join("box.amqhora")).unwrap();
+    conn.execute("UPDATE blob_chunks SET data = zeroblob(length(data)) WHERE seq = 0", []).unwrap();
+}
+
+#[tokio::test]
+async fn damaged_content_fails_the_download() {
+    let (s, c) = setup().await;
+    let small = vec![7u8; 1000];
+    let large = vec![9u8; 3 << 20]; // hashed on a task of its own
+    put(&c, "small", &small).await;
+    put(&c, "large", &large).await;
+    assert_eq!(get(&c, "large").await, large);
+    damage(&s);
+    for key in ["small", "large"] {
+        let out = c.get_object().bucket("box").key(key).send().await.unwrap();
+        let body = out.body.collect().await;
+        assert!(body.is_err(), "{key}: a damaged object downloads in full");
+    }
+    // a range is not checked against the hash
+    let out = c.get_object().bucket("box").key("small").range("bytes=0-3").send().await.unwrap();
+    assert_eq!(out.body.collect().await.unwrap().into_bytes().as_ref(), [0, 0, 0, 0]);
+}

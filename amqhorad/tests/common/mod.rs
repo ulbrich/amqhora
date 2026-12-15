@@ -43,6 +43,12 @@ impl Server {
         Server { dir: Some(dir), ..Server::start_config(path, change).await }
     }
 
+    /// Another server on this one's data folder with a changed
+    /// configuration, as after a restart.
+    pub async fn another_with(&self, change: impl FnOnce(&mut amqhorad::Config)) -> Server {
+        Server::start_config(self.path.clone(), change).await
+    }
+
     async fn start_at(path: PathBuf) -> Server {
         Server::start_config(path, |_| {}).await
     }

@@ -54,6 +54,8 @@ pub struct Bucket {
     pub(crate) sql_pool: Mutex<Vec<crate::sql::Guarded>>,
     /// The queue for SQL writes.
     pub(crate) sql_gate: Arc<crate::sql::Gate>,
+    /// Group commit of SQL writes.
+    pub(crate) sql_group: crate::sql::SqlGroup,
     /// More connections for reads, opened in the background after the
     /// bucket opens: each container has one connection behind one lock,
     /// so reads on one would wait for each other.
@@ -69,6 +71,9 @@ pub struct Bucket {
     /// Where uploads wait before they go into the container: the data
     /// folder, so that they are on the same disk.
     pub spool: PathBuf,
+    /// Whether the container is unlocked with the bucket's password: new
+    /// names and content are then sealed.
+    pub sealed: bool,
     /// The connection writes go through (and reads until the readers are
     /// open).
     pub container: Container,
@@ -113,12 +118,17 @@ impl Drop for Bucket {
 }
 
 /// Opens the readers of the container at `path` one after the other.
-fn open_readers(path: PathBuf, readers: Arc<Readers>) {
+fn open_readers(path: PathBuf, readers: Arc<Readers>, options: OpenOptions, password: Option<String>) {
     for slot in &readers.slots {
         if readers.closed.load(Ordering::Relaxed) {
             return;
         }
-        let Ok(container) = Container::open(&path, OpenOptions::new()) else { return };
+        let Ok(container) = Container::open(&path, options.clone()) else { return };
+        if let Some(p) = &password
+            && container.encryption().unlock(p).is_err()
+        {
+            return;
+        }
         let Ok(mut db) = container.open_app_connection() else { return };
         if tune(&mut db).is_err() {
             return;
@@ -163,6 +173,17 @@ impl Drop for KeyGuard<'_> {
 }
 
 impl Bucket {
+    /// The options of a new file or folder: a sealed name in an encrypted
+    /// bucket.
+    pub fn node_options(&self) -> amqhora::NodeOptions {
+        amqhora::NodeOptions::new().sealed_name(self.sealed)
+    }
+
+    /// The options of a new version: sealed content in an encrypted bucket.
+    pub fn version_options(&self) -> amqhora::VersionOptions {
+        amqhora::VersionOptions::new().sealed(self.sealed)
+    }
+
     /// Waits until no other write holds `key`, then holds it. A key that
     /// names a folder (`dir/`) is the same as `dir`.
     pub fn lock_key(&self, key: &str) -> KeyGuard<'_> {
@@ -173,11 +194,6 @@ impl Bucket {
         }
         keys.insert(key.clone());
         KeyGuard { bucket: self, key }
-    }
-
-    /// Runs `f` on the server's own connection.
-    pub fn sql<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
-        f(&self.db.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The connections for a read: the next reader that is open, round
@@ -213,6 +229,10 @@ pub struct Store {
     wal: bool,
     /// How many read connections each bucket opens.
     readers: usize,
+    /// Whether commits reach the disk itself on macOS ([`OpenOptions::full_sync`]).
+    full_sync: bool,
+    /// The passwords of encrypted buckets, by name.
+    passwords: HashMap<String, String>,
     open: Mutex<HashMap<String, Arc<Bucket>>>,
 }
 
@@ -223,13 +243,56 @@ impl Store {
     pub fn new(dir: impl Into<PathBuf>, wal: bool) -> io::Result<Store> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir)?;
-        Ok(Store { dir, wal, readers: 0, open: Mutex::new(HashMap::new()) })
+        Ok(Store {
+            dir,
+            wal,
+            readers: 0,
+            full_sync: false,
+            passwords: HashMap::new(),
+            open: Mutex::new(HashMap::new()),
+        })
     }
 
     /// Each bucket opens `n` more connections for reads.
     pub fn readers(mut self, n: usize) -> Store {
         self.readers = n;
         self
+    }
+
+    /// Every connection makes commits reach the disk itself on macOS
+    /// ([`OpenOptions::full_sync`]).
+    pub fn full_sync(mut self, on: bool) -> Store {
+        self.full_sync = on;
+        self
+    }
+
+    /// The passwords of encrypted buckets, by name: such a bucket is
+    /// unlocked when it opens, and is made encrypted when it is created, or
+    /// when it opens without a password yet.
+    pub fn passwords(mut self, passwords: HashMap<String, String>) -> Store {
+        self.passwords = passwords;
+        self
+    }
+
+    /// Unlocks the container of bucket `name` with its password, if it has
+    /// one, adding the password first to a container that has none; whether
+    /// it is unlocked.
+    fn unlock(&self, name: &str, container: &Container) -> Result<bool, StoreError> {
+        let Some(password) = self.passwords.get(name) else { return Ok(false) };
+        let unlocked = if container.encryption().keys()?.is_empty() {
+            container.encryption().add_password(password, "amqhorad").map(|_| ())
+        } else {
+            container.encryption().unlock(password)
+        };
+        if let Err(e) = &unlocked {
+            tracing::error!(bucket = name, error = %e, "the bucket's password does not unlock it");
+        }
+        unlocked?;
+        Ok(true)
+    }
+
+    fn options(&self) -> OpenOptions {
+        OpenOptions::new().full_sync(self.full_sync)
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -270,8 +333,9 @@ impl Store {
         if !path.is_file() {
             return Err(StoreError::NoSuchBucket);
         }
-        let container = Container::open(&path, OpenOptions::new()).map_err(|_| StoreError::NoSuchBucket)?;
-        let bucket = Arc::new(prepare(name, container, &path, self.dir.clone(), self.wal, self.readers)?);
+        let container = Container::open(&path, self.options()).map_err(|_| StoreError::NoSuchBucket)?;
+        let sealed = self.unlock(name, &container)?;
+        let bucket = Arc::new(prepare(name, container, &path, self, sealed)?);
         open.insert(name.to_string(), bucket.clone());
         Ok(bucket)
     }
@@ -286,8 +350,16 @@ impl Store {
         if open.contains_key(name) || path.exists() {
             return Err(StoreError::Exists);
         }
-        let container = Container::create(&path, CreateOptions::new().created_by(creator()))?;
-        let bucket = Arc::new(prepare(name, container, &path, self.dir.clone(), self.wal, self.readers)?);
+        let container = Container::create(&path, CreateOptions::from(self.options()).created_by(creator()))?;
+        let sealed = match self.unlock(name, &container) {
+            Ok(sealed) => sealed,
+            Err(e) => {
+                drop(container);
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+        };
+        let bucket = Arc::new(prepare(name, container, &path, self, sealed)?);
         open.insert(name.to_string(), bucket.clone());
         Ok(bucket)
     }
@@ -313,14 +385,9 @@ pub fn creator() -> String {
 }
 
 /// Opens the server's own connection on the container and makes its table.
-fn prepare(
-    name: &str,
-    container: Container,
-    path: &Path,
-    spool: PathBuf,
-    wal: bool,
-    readers: usize,
-) -> Result<Bucket, StoreError> {
+fn prepare(name: &str, container: Container, path: &Path, store: &Store, sealed: bool) -> Result<Bucket, StoreError> {
+    let (spool, wal, readers, options) = (store.dir.clone(), store.wal, store.readers, store.options());
+    let password = store.passwords.get(name).filter(|_| sealed).cloned();
     let mut db = container.open_app_connection()?;
     tune(&mut db).map_err(|e| StoreError::Library(amqhora::Error::Internal(e.to_string())))?;
     if wal {
@@ -334,7 +401,7 @@ fn prepare(
     let readers = Arc::new(Readers { slots: (0..readers).map(|_| OnceLock::new()).collect(), closed: false.into() });
     if !readers.slots.is_empty() {
         let (path, readers) = (path.to_path_buf(), readers.clone());
-        std::thread::spawn(move || open_readers(path, readers));
+        std::thread::spawn(move || open_readers(path, readers, options, password));
     }
     Ok(Bucket {
         name: name.to_string(),
@@ -346,7 +413,9 @@ fn prepare(
         freed: Condvar::new(),
         sql_pool: Mutex::new(Vec::new()),
         sql_gate: Arc::default(),
+        sql_group: Default::default(),
         spool,
+        sealed,
     })
 }
 

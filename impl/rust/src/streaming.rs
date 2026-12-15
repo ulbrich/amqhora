@@ -134,27 +134,45 @@ impl Container {
     /// returned as [`Error::Io`]. The ID of the version and the time are
     /// drawn once, before the first check.
     pub fn write_from(&self, file: Id, reader: impl Read, media_type: &str, options: VersionOptions) -> Result<Id> {
+        self.write_from_with(file, reader, media_type, options, |_, _| Ok(())).map(|(vid, ())| vid)
+    }
+
+    /// [`Container::write_from`] that also runs `then` in the transaction
+    /// that makes the version, after it, with the version's ID: what `then`
+    /// writes commits with the version, or neither does. An error from
+    /// `then` rolls the version back and is returned. `then` must not call
+    /// the container, whose lock it runs under; [`WriteTx`] offers what it
+    /// can do instead.
+    pub fn write_from_with<T>(
+        &self,
+        file: Id,
+        reader: impl Read,
+        media_type: &str,
+        options: VersionOptions,
+        then: impl FnOnce(&WriteTx<'_>, Id) -> Result<T>,
+    ) -> Result<(Id, T)> {
+        let coming = self.groups.coming();
         let (vid, now) = {
-            let inner = self.guard();
+            let inner = self.guard_joining();
             (inner.ids.next_id(), inner.now())
         };
         // the chunk size the container checked when it was opened
-        let (key, chunk_size) = self.view(|i| {
+        let (key, chunk_size) = self.view_joining(|i| {
             let plan = i.check_write(vid, file, media_type, &options)?;
             Ok((staging_key(plan.key), i.chunk_size))
         })?;
         let staging = Staging::create(self, key, chunk_size)?;
         let mut source = staging.stage(reader, None).map_err(|e| e.into_error(Error::Io))?;
         let size = source.size;
-        let written = self.guard().transaction(true, |i| {
+        let written = self.grouped_after(Some(coming), |i| {
             let plan = i.check_write(vid, file, media_type, &options)?;
             staging.check_key(plan.key)?;
-            i.apply_write(&plan, size, &mut source, now)
+            i.apply_write(&plan, size, &mut source, now)?;
+            then(&WriteTx { i, now }, vid)
         });
         // dropping the table takes the lock, which the transaction released
         drop(staging);
-        written?;
-        Ok(vid)
+        Ok((vid, written?))
     }
 
     /// [`Container::create_file_with_content`] with content read from
@@ -174,29 +192,89 @@ impl Container {
         node: NodeOptions,
         version: VersionOptions,
     ) -> Result<Id> {
+        self.create_file_from_with(parent, name, reader, media_type, node, version, |_, _, _| Ok(())).map(|(id, ())| id)
+    }
+
+    /// [`Container::create_file_from`] that also runs `then` in the
+    /// transaction that makes the file, after it, with the IDs of the file
+    /// and its version, as [`Container::write_from_with`] does.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_file_from_with<T>(
+        &self,
+        parent: Id,
+        name: &str,
+        reader: impl Read,
+        media_type: &str,
+        node: NodeOptions,
+        version: VersionOptions,
+        then: impl FnOnce(&WriteTx<'_>, Id, Id) -> Result<T>,
+    ) -> Result<(Id, T)> {
+        let coming = self.groups.coming();
         let (id, vid, now) = {
-            let inner = self.guard();
+            let inner = self.guard_joining();
             (inner.ids.next_id(), inner.ids.next_id(), inner.now())
         };
         let check = |i: &Inner| {
             i.check_create_file_with_content(id, vid, parent, name, node.sealed_name, media_type, &version)
                 .map(|(_, write)| (staging_key(write.key), i.chunk_size))
         };
-        let (key, chunk_size) = self.view(check)?;
+        let (key, chunk_size) = self.view_joining(check)?;
         let staging = Staging::create(self, key, chunk_size)?;
         let mut source = staging.stage(reader, None).map_err(|e| e.into_error(Error::Io))?;
         let size = source.size;
-        let created = self.guard().transaction(true, |i| {
+        let created = self.grouped_after(Some(coming), |i| {
             let (create, write) =
                 i.check_create_file_with_content(id, vid, parent, name, node.sealed_name, media_type, &version)?;
             staging.check_key(write.key)?;
             i.apply_create(&create, now)?;
-            i.apply_write(&write, size, &mut source, now)
+            i.apply_write(&write, size, &mut source, now)?;
+            then(&WriteTx { i, now }, id, vid)
         });
         // dropping the table takes the lock, which the transaction released
         drop(staging);
-        created?;
-        Ok(id)
+        Ok((id, created?))
+    }
+}
+
+/// The transaction of [`Container::write_from_with`] and
+/// [`Container::create_file_from_with`], for what an app writes with a
+/// version: its own rows, and settings of the file. Everything commits with
+/// the version, or nothing does.
+pub struct WriteTx<'a> {
+    i: &'a Inner,
+    now: i64,
+}
+
+impl std::fmt::Debug for WriteTx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteTx").finish_non_exhaustive()
+    }
+}
+
+impl WriteTx<'_> {
+    /// Runs one SQL statement in the transaction and returns the number of
+    /// rows it changed. It may read any table, but write only the app's
+    /// own tables, named `x_…` or `cache_…` (rule R12): anything else, and
+    /// any change to the schema, fails with [`Error::InvalidArgument`]
+    /// before it runs, since it would skip the library's checks.
+    pub fn execute(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+        // checked when it is compiled, so not a cached statement
+        self.i.app_only.store(true, std::sync::atomic::Ordering::Relaxed);
+        let prepared = self.i.conn.prepare(sql);
+        self.i.app_only.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut stmt = prepared.map_err(|e| Error::InvalidArgument(format!("{sql}: {e}")))?;
+        stmt.execute(params).db()
+    }
+
+    /// [`Container::set_keep_copies`], with its checks, in this transaction.
+    pub fn set_keep_copies(&self, file: Id, copies: Option<u64>) -> Result<()> {
+        let value = match copies {
+            None => None,
+            Some(c) => {
+                Some(i64::try_from(c).map_err(|_| Error::InvalidArgument(format!("keep copies {c} is too large")))?)
+            }
+        };
+        self.i.set_keep_copies(file, copies, value, self.now)
     }
 }
 
@@ -281,7 +359,7 @@ impl<'a> Staging<'a> {
             }
         };
         let name = format!("temp.amqhora_staging_{}", STAGING_TABLES.fetch_add(1, Ordering::Relaxed) + 1);
-        c.guard()
+        c.guard_joining()
             .conn
             .execute_batch(&format!("CREATE TABLE {name} (seq INTEGER PRIMARY KEY, data BLOB NOT NULL)"))
             .db()?;
@@ -335,7 +413,8 @@ impl<'a> Staging<'a> {
                 .encrypt_in_place(&nonce(seq), &[], &mut data)
                 .map_err(|_| Error::Internal("a chunk is too long to stage".into()))?;
         }
-        let inner = self.c.guard();
+        // temporary, so it may run inside a group of writes
+        let inner = self.c.guard_joining();
         inner.conn.execute(&format!("INSERT INTO {} (seq, data) VALUES (?, ?)", self.name), params![seq, data]).db()?;
         self.next.set(seq + 1);
         Ok(())
@@ -352,7 +431,7 @@ impl<'a> Staging<'a> {
 
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
-        let _ = self.c.guard().conn.execute_batch(&format!("DROP TABLE {}", self.name));
+        let _ = self.c.guard_joining().conn.execute_batch(&format!("DROP TABLE {}", self.name));
     }
 }
 
@@ -446,6 +525,20 @@ impl ContentReader<'_> {
         self.size
     }
 
+    /// Takes the hash check out of a reader that reads the whole content and
+    /// has not read yet: the reader then returns the end without checking,
+    /// and the caller feeds every byte it read to the [`ContentCheck`]
+    /// instead, in order. Hashing costs about as much as reading, so a
+    /// caller can run it on another thread while it sends the content.
+    /// `None` for a range, for empty content, and once the reader has read.
+    pub fn take_check(&mut self) -> Option<ContentCheck> {
+        if self.seq != 0 || !matches!(self.state, State::Reading) {
+            return None;
+        }
+        let hasher = self.hashing.take()?;
+        Some(ContentCheck { hasher, hash: self.hash, size: self.size, seen: 0 })
+    }
+
     /// Fills `buf` with the next part of the range, if any, or ends.
     fn next(&mut self) -> Result<()> {
         if self.seq >= self.sizes.len() || (self.hashing.is_none() && self.offset >= self.stop) {
@@ -454,14 +547,17 @@ impl ContentReader<'_> {
         let (seq, chunk_size) = (self.seq, self.sizes[self.seq]);
         let chunk_end = self.offset.saturating_add(chunk_size);
         if chunk_end > self.start && self.offset < self.stop {
-            let data = self.chunk(seq, chunk_size)?;
+            let mut data = self.chunk(seq, chunk_size)?;
             if let Some(h) = &mut self.hashing {
                 h.update(&data);
             }
-            // within the chunk, whose length is `chunk_size`
+            // within the chunk, whose length is `chunk_size`; cut in place,
+            // since a copy of every chunk costs as much as reading it
             let from = self.start.saturating_sub(self.offset) as usize;
             let to = (self.stop - self.offset).min(chunk_size) as usize;
-            self.buf = data[from..to].to_vec();
+            data.truncate(to);
+            data.drain(..from);
+            self.buf = data;
             self.pos = 0;
         }
         self.offset = chunk_end;
@@ -482,8 +578,8 @@ impl ContentReader<'_> {
                 }
                 return Err(fail(Code::Corrupt, format!("chunk {seq} of {} is missing", self.hash)));
             };
-            let key = if self.sealed { Some(i.key()?) } else { None };
-            let data = open_chunk(key, &self.hash, seq, &data)?.into_owned();
+            let data =
+                if self.sealed { open_chunk(Some(i.key()?), &self.hash, seq, &data)?.into_owned() } else { data };
             if data.len() as u64 != size {
                 return Err(fail(Code::Corrupt, format!("chunk {seq} of {} is damaged", self.hash)));
             }
@@ -503,6 +599,76 @@ impl ContentReader<'_> {
     }
 }
 
+/// The hash check of a whole read, taken out of a [`ContentReader`] with
+/// [`ContentReader::take_check`].
+pub struct ContentCheck {
+    hasher: Hasher,
+    hash: ContentHash,
+    size: u64,
+    seen: u64,
+}
+
+impl std::fmt::Debug for ContentCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContentCheck").field("size", &self.size).field("seen", &self.seen).finish_non_exhaustive()
+    }
+}
+
+impl ContentCheck {
+    /// Adds the next bytes the reader returned.
+    pub fn update(&mut self, data: &[u8]) {
+        self.hasher.update(data);
+        self.seen = self.seen.saturating_add(data.len() as u64);
+    }
+
+    /// `CORRUPT` unless the bytes added are the whole content and match its
+    /// hash, as the reader's last read would have reported it.
+    pub fn finish(self) -> Result<()> {
+        if self.seen != self.size || self.hasher.finish() != self.hash {
+            return Err(fail(Code::Corrupt, format!("content {} does not match its hash", self.hash)));
+        }
+        Ok(())
+    }
+}
+
+impl ContentReader<'_> {
+    /// The next part of the content as one buffer: what is left of the
+    /// chunk read last, or the next chunk's part within the range; `None` at
+    /// the end. Unlike [`Read::read`], it hands over the buffer the chunk was
+    /// read into instead of copying it, so a server can send it as it is.
+    /// The two can be mixed; the checks, errors and the hash check at the end
+    /// are the same.
+    pub fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            if self.pos < self.buf.len() {
+                let mut part = std::mem::take(&mut self.buf);
+                part.drain(..self.pos);
+                self.pos = 0;
+                return Ok(Some(part));
+            }
+            if !self.advance()? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Reads the next chunk into `buf` unless the reader is done (`false`)
+    /// or failed before (the same error again).
+    fn advance(&mut self) -> io::Result<bool> {
+        match &self.state {
+            State::Done => return Ok(false),
+            State::Failed(e) => return Err(into_io(e.duplicate())),
+            State::Reading => {}
+        }
+        if let Err(e) = self.next() {
+            let repeat = e.duplicate();
+            self.state = State::Failed(repeat);
+            return Err(into_io(e));
+        }
+        Ok(true)
+    }
+}
+
 impl Read for ContentReader<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         loop {
@@ -512,18 +678,15 @@ impl Read for ContentReader<'_> {
                 self.pos += n;
                 return Ok(n);
             }
-            match &self.state {
-                State::Done => return Ok(0),
-                State::Failed(e) => return Err(into_io(e.duplicate())),
-                State::Reading => {}
-            }
             if out.is_empty() {
-                return Ok(0);
+                // the same answers as with room: the end, or the error again
+                return match &self.state {
+                    State::Failed(e) => Err(into_io(e.duplicate())),
+                    _ => Ok(0),
+                };
             }
-            if let Err(e) = self.next() {
-                let repeat = e.duplicate();
-                self.state = State::Failed(repeat);
-                return Err(into_io(e));
+            if !self.advance()? {
+                return Ok(0);
             }
         }
     }

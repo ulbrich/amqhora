@@ -3,9 +3,11 @@
 //! that a write needs are made on the way and marked, so that they go again
 //! when they are empty; a key ending in `/` names a folder itself.
 
+use std::cell::RefCell;
 use std::io::{self, Read};
+use std::rc::Rc;
 
-use amqhora::{Container, Id, Kind, Node, NodeOptions, ReadOptions, VersionOptions};
+use amqhora::{Container, Id, Kind, Node, NodeOptions, ReadOptions, WriteTx};
 use md5::{Digest, Md5};
 
 use crate::conditions::{Conditions, Verdict};
@@ -196,19 +198,16 @@ pub fn etag(b: &Bucket, v: &amqhora::Version) -> String {
     stored.unwrap_or_else(|| if v.size == 0 { EMPTY_ETAG.into() } else { v.hash.to_string()[..32].to_string() })
 }
 
-/// Records the ETag of a version the server wrote.
-pub fn store_etag(b: &Bucket, version: Id, etag: &str) -> Result<(), ObjectError> {
-    b.sql(|db| {
-        db.prepare_cached("INSERT OR REPLACE INTO x_amqhorad_objects (version_id, etag) VALUES (?, ?)")
-            .and_then(|mut s| s.execute((&version.as_bytes()[..], etag)))
-    })
-    .map(|_| ())
-    .map_err(|e| ObjectError::Library(amqhora::Error::Internal(format!("storing the ETag: {e}"))))
-}
-
 /// The folders of `key`, made where missing (and marked as made on the
-/// way); returns the innermost. A file in the way is a conflict.
-pub fn ensure_folders(c: &Container, folders: &[&str]) -> Result<Id, ObjectError> {
+/// way); returns the innermost. A file in the way is a conflict. It looks
+/// on `read` (a reader's connection, which does not commit the writes of
+/// other threads waiting to commit together), and makes folders on `c`.
+pub fn ensure_folders(
+    c: &Container,
+    read: &Container,
+    folders: &[&str],
+    options: &NodeOptions,
+) -> Result<Id, ObjectError> {
     let mut current = Id::ROOT;
     let mut path = String::new();
     for name in folders {
@@ -216,51 +215,74 @@ pub fn ensure_folders(c: &Container, folders: &[&str]) -> Result<Id, ObjectError
             path.push('/');
         }
         path.push_str(name);
-        current = match c.node_at(&path) {
+        current = match read.node_at(&path) {
             Ok(n) if n.kind == Kind::File => {
                 return Err(ObjectError::Conflict(format!("{path} is an object, so it cannot hold others")));
             }
             Ok(n) => n.id,
-            Err(e) if e.code() == Some(amqhora::Code::NotFound) => match c.create_folder(current, name) {
-                Ok(id) => {
-                    c.node_properties().set(id, IMPLICIT, "1")?;
-                    id
-                }
-                // another write made it meanwhile
-                Err(e) if e.code() == Some(amqhora::Code::NameTaken) => match c.node_at(&path)? {
-                    n if n.kind == Kind::File => {
-                        return Err(ObjectError::Conflict(format!("{path} is an object, so it cannot hold others")));
+            Err(e) if e.code() == Some(amqhora::Code::NotFound) => {
+                match c.create_folder_with(current, name, *options) {
+                    Ok(id) => {
+                        c.node_properties().set(id, IMPLICIT, "1")?;
+                        id
                     }
-                    n => n.id,
-                },
-                Err(e) => return Err(e.into()),
-            },
+                    // another write made it meanwhile, maybe not yet committed
+                    Err(e) if e.code() == Some(amqhora::Code::NameTaken) => match c.node_at(&path)? {
+                        n if n.kind == Kind::File => {
+                            return Err(ObjectError::Conflict(format!(
+                                "{path} is an object, so it cannot hold others"
+                            )));
+                        }
+                        n => n.id,
+                    },
+                    Err(e) => return Err(e.into()),
+                }
+            }
             Err(e) => return Err(e.into()),
         };
     }
     Ok(current)
 }
 
-/// Hashes what passes through with MD5, for the ETag.
+/// Stores the ETag of a version.
+const STORE_ETAG: &str = "INSERT OR REPLACE INTO x_amqhorad_objects (version_id, etag) VALUES (?, ?)";
+
+/// Hashes what passes through with MD5, for the ETag. [`Md5Reader::sum`]
+/// gives the MD5 so far while the reader is lent out.
 pub struct Md5Reader<R> {
     inner: R,
-    md5: Md5,
+    md5: Rc<RefCell<Md5>>,
 }
 
 impl<R: Read> Md5Reader<R> {
     pub fn new(inner: R) -> Self {
-        Md5Reader { inner, md5: Md5::new() }
+        Md5Reader { inner, md5: Rc::default() }
+    }
+
+    /// A handle on the MD5 of what passed.
+    pub fn sum(&self) -> Md5Sum {
+        Md5Sum(self.md5.clone())
     }
 
     pub fn hex(self) -> String {
-        hex::encode(self.md5.finalize())
+        self.sum().hex()
+    }
+}
+
+/// The MD5 of what an [`Md5Reader`] read.
+pub struct Md5Sum(Rc<RefCell<Md5>>);
+
+impl Md5Sum {
+    /// In hex, as an ETag.
+    pub fn hex(&self) -> String {
+        hex::encode(self.0.borrow().clone().finalize())
     }
 }
 
 impl<R: Read> Read for Md5Reader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        self.md5.update(&buf[..n]);
+        self.md5.borrow_mut().update(&buf[..n]);
         Ok(n)
     }
 }
@@ -310,33 +332,55 @@ fn write(
     etag: Option<String>,
 ) -> Result<ObjectInfo, ObjectError> {
     let c = &b.container;
+    // reads on a reader's connection: one on `c` would commit the writes of
+    // other threads waiting to commit together with the next
+    let view = b.reader();
     let Some(name) = key.name else {
         let mut content = content;
         if content.read(&mut [0u8; 1]).map_err(ObjectError::Io)? > 0 {
             return Err(ObjectError::MarkerWithContent);
         }
-        let folder = ensure_folders(c, &key.folders)?;
+        let folder = ensure_folders(c, view.container, &key.folders, &b.node_options())?;
         // made on purpose now: it stays when empty
         c.node_properties().remove(folder, IMPLICIT)?;
         return Ok(folder_info(&c.node(folder)?));
     };
-    let parent = ensure_folders(c, &key.folders)?;
-    let mut reader = Md5Reader::new(content);
-    let version = match find(c, key)? {
+    let parent = ensure_folders(c, view.container, &key.folders, &b.node_options())?;
+    let reader = Md5Reader::new(content);
+    let sum = reader.sum();
+    // the ETag commits with the version: one commit per PUT, and never a
+    // version without its ETag
+    // not in an encrypted bucket: the MD5 of content, kept in plain text,
+    // would tell whether it is a file someone knows; its ETag comes from the
+    // keyed content hash instead
+    let sealed = b.sealed;
+    let etag_row = |tx: &WriteTx<'_>, version: Id| {
+        if sealed {
+            return Ok(());
+        }
+        let etag = etag.unwrap_or_else(|| sum.hex());
+        tx.execute(STORE_ETAG, (&version.as_bytes()[..], etag)).map(|_| ())
+    };
+    let version = match find(view.container, key)? {
         Some(n) if n.kind != Kind::File => {
             return Err(ObjectError::Conflict(format!("{} is a folder", key.path())));
         }
-        Some(n) => c.write_from(n.id, &mut reader, media_type, VersionOptions::new())?,
+        Some(n) => c.write_from_with(n.id, reader, media_type, b.version_options(), etag_row)?.0,
         None => {
-            let id =
-                c.create_file_from(parent, name, &mut reader, media_type, NodeOptions::new(), VersionOptions::new())?;
-            c.set_keep_copies(id, None)?;
-            c.node(id)?.head.ok_or_else(|| ObjectError::Library(amqhora::Error::Internal("no version".into())))?
+            let then = |tx: &WriteTx<'_>, file, version| {
+                // every version is kept, as S3 keeps them with versioning on
+                tx.set_keep_copies(file, None)?;
+                etag_row(tx, version)
+            };
+            let (id, ()) =
+                c.create_file_from_with(parent, name, reader, media_type, b.node_options(), b.version_options(), then)?;
+            view.container
+                .node(id)?
+                .head
+                .ok_or_else(|| ObjectError::Library(amqhora::Error::Internal("no version".into())))?
         }
     };
-    let etag = etag.unwrap_or_else(|| reader.hex());
-    store_etag(b, version, &etag)?;
-    let node = c.node(c.version(version)?.file)?;
+    let node = view.container.node(view.container.version(version)?.file)?;
     version_info(b, node.id, version)
 }
 

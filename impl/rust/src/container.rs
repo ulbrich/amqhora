@@ -3,14 +3,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
+use crate::commit::{Groups, OpenGroup};
 use crate::encryption::DataKey;
 use crate::error::{Code, Db, Error, Result, fail, sqlite, sqlite_code};
 use crate::groups::Properties;
@@ -64,6 +65,8 @@ pub struct Info {
 /// changes nothing. A container can be shared between threads.
 pub struct Container {
     pub(crate) inner: Mutex<Inner>,
+    /// Group commit ([`crate::commit`]).
+    pub(crate) groups: Groups,
     info: Info,
     /// The order in which an operation on two containers locks them.
     pub(crate) serial: u64,
@@ -76,6 +79,11 @@ pub(crate) struct Inner {
     pub(crate) ids: Arc<dyn IdSource>,
     pub(crate) random: Arc<dyn RandomSource>,
     pub(crate) argon2: (u32, u32),
+    /// [`OpenOptions::full_sync`].
+    pub(crate) full_sync: bool,
+    /// While set, statements compiled on `conn` may write only the app's
+    /// tables ([`crate::WriteTx::execute`]).
+    pub(crate) app_only: Arc<AtomicBool>,
     pub(crate) chunk_size: usize,
     /// The data key; `None` while locked.
     pub(crate) key: Option<DataKey>,
@@ -84,8 +92,42 @@ pub(crate) struct Inner {
     /// `PRAGMA data_version`).
     pub(crate) search_trusted: bool,
     pub(crate) search_data_version: i64,
+    /// The group of writes whose transaction is open ([`crate::commit`]).
+    pub(crate) group: Option<OpenGroup>,
     /// Declared after `conn`, so it runs once the connection is closed.
     wal: LeaveWal,
+}
+
+/// SQLite's authorizer for the library's connection: while `on` is set, a
+/// statement may read anything but write only the app's tables (`x_…` and
+/// `cache_…`, rule R12), and not change the schema. SQLite asks it when it
+/// compiles a statement, so it costs nothing per call.
+fn app_tables_only(
+    on: Arc<AtomicBool>,
+) -> impl FnMut(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization + Send + 'static {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    move |ctx| {
+        if !on.load(Ordering::Relaxed) {
+            return Authorization::Allow;
+        }
+        let app = |t: &str| t.starts_with("x_") || t.starts_with("cache_");
+        match ctx.action {
+            AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name }
+                if app(table_name) =>
+            {
+                Authorization::Allow
+            }
+            AuthAction::Read { .. } | AuthAction::Select | AuthAction::Function { .. } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }
+    }
+}
+
+/// [`OpenOptions::full_sync`] on `conn`.
+fn set_full_sync(conn: &Connection) -> Result<()> {
+    conn.execute_batch("PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;").db()
 }
 
 /// Waits up to `limit` for another connection's lock instead of failing at
@@ -264,7 +306,12 @@ impl Container {
 
     fn new(mut inner: Inner, info: Info) -> Container {
         inner.wal = LeaveWal(inner.database_file());
-        Container { inner: Mutex::new(inner), info, serial: CONTAINERS.fetch_add(1, Ordering::Relaxed) + 1 }
+        Container {
+            inner: Mutex::new(inner),
+            groups: Groups::default(),
+            info,
+            serial: CONTAINERS.fetch_add(1, Ordering::Relaxed) + 1,
+        }
     }
 
     /// Opens a new SQLite connection on this container's file, for the app's
@@ -280,12 +327,18 @@ impl Container {
     /// no file to open ([`Error::InvalidArgument`]). See the README, "Your own
     /// tables and SQL".
     pub fn open_app_connection(&self) -> Result<Connection> {
-        let path = self
-            .guard()
-            .database_file()
-            .ok_or_else(|| Error::InvalidArgument("a container in memory has no file to connect to".into()))?;
+        let (path, full_sync) = {
+            let inner = self.guard();
+            let path = inner
+                .database_file()
+                .ok_or_else(|| Error::InvalidArgument("a container in memory has no file to connect to".into()))?;
+            (path, inner.full_sync)
+        };
         let conn = open_database(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;").db()?;
+        if full_sync {
+            set_full_sync(&conn)?;
+        }
         conn.busy_timeout(Duration::from_secs(5)).db()?;
         Ok(conn)
     }
@@ -306,17 +359,11 @@ impl Container {
     // -----------------------------------------------------------------------
     // The lock and transactions
 
-    /// Takes the container's lock. A panic inside an operation rolled its
-    /// transaction back, so a poisoned lock is safe to take.
-    pub(crate) fn guard(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Runs `body` in a write transaction with the time of the call.
+    /// Runs `body` in a write transaction with the time of the call; writes
+    /// of other threads at the same time may share its commit
+    /// ([`Container::grouped`]).
     pub(crate) fn change<T>(&self, body: impl FnOnce(&Inner, i64) -> Result<T>) -> Result<T> {
-        let mut inner = self.guard();
-        let now = inner.now();
-        inner.transaction(true, |i| body(i, now))
+        self.grouped(|i| body(i, i.now()))
     }
 
     /// Runs `body` in a read transaction, so that it sees one state of the
@@ -328,11 +375,11 @@ impl Container {
     /// Runs `body` in a write transaction with a new ID and the time of the
     /// call, and returns the ID. `body` checks the ID first.
     pub(crate) fn insert_new(&self, body: impl FnOnce(&Inner, Id, i64) -> Result<()>) -> Result<Id> {
-        let mut inner = self.guard();
-        let id = inner.ids.next_id();
-        let now = inner.now();
-        inner.transaction(true, |i| body(i, id, now))?;
-        Ok(id)
+        self.grouped(|i| {
+            let id = i.ids.next_id();
+            body(i, id, i.now())?;
+            Ok(id)
+        })
     }
 }
 
@@ -432,16 +479,24 @@ impl Inner {
         conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES).db()?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;").db()?;
         wait_when_busy(&mut conn, Duration::from_secs(5)).db()?;
+        if s.full_sync {
+            set_full_sync(&conn)?;
+        }
+        let app_only = Arc::new(AtomicBool::new(false));
+        conn.authorizer(Some(app_tables_only(app_only.clone()))).db()?;
         Ok(Inner {
             conn,
             clock: s.clock,
             ids: s.ids,
             random: s.random,
             argon2: (s.argon2_memory_kib, s.argon2_passes),
+            full_sync: s.full_sync,
+            app_only,
             chunk_size: 0,
             key: None,
             search_trusted: false,
             search_data_version: 0,
+            group: None,
             wal: LeaveWal(None),
         })
     }
@@ -681,6 +736,7 @@ impl Inner {
             random: self.random.clone(),
             argon2_memory_kib: self.argon2.0,
             argon2_passes: self.argon2.1,
+            full_sync: self.full_sync,
         }
     }
 }

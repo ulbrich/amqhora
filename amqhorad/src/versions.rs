@@ -199,7 +199,7 @@ fn restore(b: &Bucket, file: Id, rows: &HashMap<Id, Row>) -> Result<(), ObjectEr
         if objects::find(c, &parse_key(&key)?)?.is_some() {
             return Err(ObjectError::Conflict("an object of that key exists".into()));
         }
-        let parent = objects::ensure_folders(c, &names)?;
+        let parent = objects::ensure_folders(c, c, &names, &b.node_options())?;
         if row.deleted_at.is_some() {
             c.trash().restore(file).map_err(conflict)?;
         }

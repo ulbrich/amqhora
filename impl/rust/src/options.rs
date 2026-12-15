@@ -31,6 +31,7 @@ pub struct OpenOptions {
     pub(crate) ids: Option<Arc<dyn IdSource>>,
     pub(crate) random: Option<Arc<dyn RandomSource>>,
     pub(crate) argon2: Option<(u32, u32)>,
+    pub(crate) full_sync: bool,
 }
 
 impl fmt::Debug for OpenOptions {
@@ -40,6 +41,7 @@ impl fmt::Debug for OpenOptions {
             .field("id_source", &self.ids.is_some())
             .field("random", &self.random.is_some())
             .field("argon2", &self.argon2)
+            .field("full_sync", &self.full_sync)
             .finish()
     }
 }
@@ -81,6 +83,19 @@ impl OpenOptions {
         self
     }
 
+    /// Makes every commit reach the disk itself on macOS and iOS, not only
+    /// the drive's cache (`PRAGMA fullfsync` and `checkpoint_fullfsync`): there
+    /// a plain `fsync` leaves the data in the drive's cache, where a power
+    /// failure loses it. A full sync takes milliseconds instead of
+    /// microseconds. Other systems flush with every `fsync` already and
+    /// ignore it. Default: off, as in SQLite. Connections from
+    /// [`Container::open_app_connection`](crate::Container::open_app_connection)
+    /// get the same setting.
+    pub fn full_sync(mut self, on: bool) -> Self {
+        self.full_sync = on;
+        self
+    }
+
     pub(crate) fn resolve(&self) -> Result<Sources> {
         let (argon2_memory_kib, argon2_passes) =
             self.argon2.unwrap_or((DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PASSES));
@@ -98,7 +113,7 @@ impl OpenOptions {
         let clock = self.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
         let ids = self.ids.clone().unwrap_or_else(|| Arc::new(UuidV7Source::new(clock.clone())));
         let random = self.random.clone().unwrap_or_else(|| Arc::new(OsRandom));
-        Ok(Sources { clock, ids, random, argon2_memory_kib, argon2_passes })
+        Ok(Sources { clock, ids, random, argon2_memory_kib, argon2_passes, full_sync: self.full_sync })
     }
 }
 
@@ -188,4 +203,5 @@ pub(crate) struct Sources {
     pub(crate) random: Arc<dyn RandomSource>,
     pub(crate) argon2_memory_kib: u32,
     pub(crate) argon2_passes: u32,
+    pub(crate) full_sync: bool,
 }

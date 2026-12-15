@@ -421,3 +421,36 @@ async fn rolled_back_tables_are_not_registered() {
     assert!(ct.extensions().get("x_t").unwrap().is_none());
     assert!(ct.maintenance().check(amqhora::CheckOptions::new()).unwrap().is_empty());
 }
+
+// Many writes at once share commits (group commit): each pipeline still gets
+// its own results, a statement that fails is undone alone, and everything
+// that succeeded is there afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn writes_at_once_keep_their_own_results() {
+    let (_s, _c, q) = setup().await;
+    q.ok("CREATE TABLE x_t (id INTEGER PRIMARY KEY, v TEXT NOT NULL)").await;
+    let q = std::sync::Arc::new(q);
+    let tasks: Vec<_> = (0..64)
+        .map(|n| {
+            let q = q.clone();
+            tokio::spawn(async move {
+                // every eighth one breaks NOT NULL in its second statement
+                let second = if n % 8 == 0 { "NULL".to_string() } else { format!("'b{n}'") };
+                let stmts = [
+                    json!({"sql": "INSERT INTO x_t (id, v) VALUES (?, ?)", "args": [
+                        {"type": "integer", "value": (n * 2).to_string()}, {"type": "text", "value": format!("a{n}")}]}),
+                    json!({"sql": format!("INSERT INTO x_t (id, v) VALUES ({}, {second})", n * 2 + 1)}),
+                ];
+                (n, q.run(&stmts).await)
+            })
+        })
+        .collect();
+    for t in tasks {
+        let (n, results) = t.await.unwrap();
+        assert_eq!(results[0]["type"], "ok", "{n}: {results:?}");
+        assert_eq!(results[0]["response"]["result"]["last_insert_rowid"], (n * 2).to_string());
+        assert_eq!(results[1]["type"], if n % 8 == 0 { "error" } else { "ok" }, "{n}: {results:?}");
+    }
+    let count = q.ok("SELECT count(*) FROM x_t").await;
+    assert_eq!(count["rows"][0][0]["value"], (64 * 2 - 8).to_string());
+}

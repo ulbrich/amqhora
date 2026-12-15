@@ -21,7 +21,7 @@ flate2 = "1"
 getrandom = "0.4"
 hkdf = "0.13"
 hmac = { version = "0.13", features = ["zeroize"] }
-rusqlite = { version = "0.43", features = ["bundled", "limits"] }
+rusqlite = { version = "0.43", features = ["bundled", "hooks", "limits"] }
 serde = "1"
 serde_json = "1"
 sha2 = { version = "0.11", features = ["zeroize"] }
