@@ -114,7 +114,7 @@ Run from the repository root. `make help` lists every target.
 | `make dart-test`, `make go-test`, `make rust-test`, `make kotlin-test` | One implementation's tests, conformance included |
 | `make dart-analyze`, `make go-vet`, `make rust-lint`, `make kotlin-lint` | Formatting and static checks (`rust-lint`: `cargo fmt --check` and clippy; `kotlin-lint`: ktlint) |
 | `make cli-test`, `make cli-lint` | The command line's tests, and its `cargo fmt --check` and clippy |
-| `make cli-build`, `make cli-install`, `make cli-uninstall` | Build the command line (release), install it into `~/.cargo/bin` (or `PREFIX/bin` with `PREFIX=…`), remove it again |
+| `make cli-build`, `make cli-install`, `make cli-uninstall` | Build the command line (release), install it into `~/bin` (or `PREFIX/bin` with `PREFIX=…`), remove it again |
 | `make amqhorad-test`, `make amqhorad-lint`, `make amqhorad-build` | The server's tests, its `cargo fmt --check` and clippy, and a release build |
 | `make example-analyze`, `make example-test` | The Flutter example app; the tests also check that its bundled container is current |
 | `make example-container` | Rewrite the bundled container after changing `example/lib/src/example_content.dart` |

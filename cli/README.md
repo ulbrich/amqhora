@@ -9,14 +9,16 @@
 From the repository root:
 
 ```sh
-make cli-install                     # into ~/.cargo/bin
+make cli-install                     # into ~/bin
 make cli-install PREFIX=/usr/local   # into /usr/local/bin
 make cli-build                       # only build: cli/target/release/amqhora
 make cli-uninstall                   # remove it again (same PREFIX)
 ```
 
-`make cli-install` runs `cargo install --locked --path cli`, so the versions in
-`cli/Cargo.lock` are used.
+`make cli-install` builds with `cargo build --release --locked`, so the
+versions in `cli/Cargo.lock` are used, and copies the binary into
+`PREFIX/bin` (`PREFIX` is your home folder unless you give one). It says so
+when that folder is not on your `PATH`.
 
 It needs the Rust toolchain of `rust-toolchain.toml` and a C compiler (SQLite
 is compiled in).

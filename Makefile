@@ -115,11 +115,17 @@ cli-test: ## Run the amqhora command line's tests against the built binary
 cli-build: ## Build the amqhora command line (release) into cli/target/release/amqhora
 	cd cli && cargo build --release --locked
 
-cli-install: ## Install the amqhora command line into ~/.cargo/bin, or PREFIX/bin with PREFIX=...
-	cargo install --locked --force --path cli $(if $(PREFIX),--root "$(PREFIX)")
+# where cli-install puts the command line: PREFIX/bin. A copy of the release
+# build, not `cargo install`, which would leave its records in PREFIX too.
+PREFIX ?= $(HOME)
+
+cli-install: cli-build ## Install the amqhora command line into ~/bin, or PREFIX/bin with PREFIX=...
+	install -d "$(PREFIX)/bin"
+	install -m 755 cli/target/release/amqhora "$(PREFIX)/bin/amqhora"
+	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "note: $(PREFIX)/bin is not on PATH";; esac
 
 cli-uninstall: ## Remove the amqhora command line installed by cli-install (same PREFIX)
-	cargo uninstall amqhora-cli $(if $(PREFIX),--root "$(PREFIX)")
+	rm -f "$(PREFIX)/bin/amqhora"
 
 amqhorad-lint: ## Check the amqhorad server's formatting and run clippy
 	cd amqhorad && cargo fmt --check
