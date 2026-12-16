@@ -10,6 +10,7 @@ use s3s::{S3, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 use crate::access::Who;
 use crate::conditions::{Conditions, Tag, Verdict};
 use crate::listing::{self, Entry};
+use crate::locks::Locks;
 use crate::multipart::{UploadError, Uploads};
 use crate::objects::{self, ObjectError, ObjectInfo};
 use crate::store::{Bucket as Box_, Store, StoreError};
@@ -21,6 +22,23 @@ use crate::versions::{self, Deleted, VersionEntry};
 pub struct AmqhoraS3 {
     pub(crate) store: Arc<Store>,
     pub(crate) uploads: Arc<Uploads>,
+    /// The WebDAV locks, which refuse S3 writes to what they cover.
+    pub(crate) locks: Locks,
+}
+
+impl AmqhoraS3 {
+    /// `Locked` (423) if a WebDAV lock covers `key`: S3 sends no lock token,
+    /// so it cannot hold one.
+    fn unlocked(&self, bucket: &str, key: &str) -> S3Result<()> {
+        if self.locks.locked(bucket, key) {
+            return Err(locked(key));
+        }
+        Ok(())
+    }
+}
+
+fn locked(key: &str) -> S3Error {
+    custom("Locked", format!("a WebDAV lock covers {key}"), http::StatusCode::LOCKED)
 }
 
 /// Runs blocking library calls off the async runtime.
@@ -57,6 +75,10 @@ impl From<ObjectError> for S3Error {
             ObjectError::NoSuchKey => s3_error!(NoSuchKey),
             ObjectError::NoSuchVersion => s3_error!(NoSuchVersion),
             ObjectError::PreconditionFailed => s3_error!(PreconditionFailed),
+            ObjectError::HeadersInSealedBucket => s3_error!(
+                NotImplemented,
+                "an encrypted bucket keeps no headers or user metadata: they would be stored in plain text"
+            ),
             ObjectError::Library(e) => library_error(e),
             ObjectError::Io(e) => s3_error!(IncompleteBody, "{e}"),
         }
@@ -127,6 +149,28 @@ pub(crate) fn library_error(e: amqhora::Error) -> S3Error {
 
 /// How many keys a page holds unless the client asks for fewer.
 const MAX_KEYS: i32 = 1000;
+
+/// The headers and user metadata a request gives, checked against S3's
+/// limit of 2 KiB of user metadata.
+fn headers_from(
+    cache_control: Option<String>,
+    content_disposition: Option<String>,
+    content_encoding: Option<String>,
+    content_language: Option<String>,
+    expires: Option<String>,
+    metadata: Option<Metadata>,
+) -> S3Result<objects::Headers> {
+    let metadata: std::collections::BTreeMap<String, String> = metadata.into_iter().flatten().collect();
+    if metadata.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > objects::MAX_METADATA_BYTES {
+        return Err(s3_error!(MetadataTooLarge, "user metadata is limited to 2 KiB"));
+    }
+    Ok(objects::Headers { cache_control, content_disposition, content_encoding, content_language, expires, metadata })
+}
+
+/// The user metadata of `h` as S3 returns it; `None` if there is none.
+fn metadata_of(h: &objects::Headers) -> Option<Metadata> {
+    (!h.metadata.is_empty()).then(|| h.metadata.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+}
 
 /// The listing as S3 sends it: objects, common prefixes, both URL-encoded
 /// if the client asked so.
@@ -279,20 +323,30 @@ impl S3 for AmqhoraS3 {
     async fn put_object(&self, req: S3Request<PutObjectInput>) -> S3Result<S3Response<PutObjectOutput>> {
         let input = req.input;
         let bucket = self.bucket(&input.bucket).await?;
+        self.unlocked(&input.bucket, &input.key)?;
         let body: Box<dyn std::io::Read + Send> = match input.body {
             Some(body) => Box::new(streams::upload(body)),
             None => Box::new(std::io::empty()),
         };
         let key = input.key;
         let media_type = objects::media_type(input.content_type.as_deref()).to_string();
+        let headers = headers_from(
+            input.cache_control,
+            input.content_disposition,
+            input.content_encoding,
+            input.content_language,
+            input.expires,
+            input.metadata,
+        )?;
         let conds = Conditions {
             if_match: tag(&input.if_match),
             if_none_match: tag(&input.if_none_match),
             ..Default::default()
         };
-        let info =
-            blocking(move || objects::put(&bucket, &key, body, &media_type, None, &conds).map_err(S3Error::from))
-                .await?;
+        let info = blocking(move || {
+            objects::put(&bucket, &key, body, &media_type, &headers, None, &conds).map_err(S3Error::from)
+        })
+        .await?;
         Ok(S3Response::new(PutObjectOutput {
             e_tag: Some(etag(&info)),
             version_id: info.version.map(|v| v.to_string()),
@@ -330,6 +384,12 @@ impl S3 for AmqhoraS3 {
             e_tag: Some(etag(&info)),
             last_modified: Some(timestamp(info.modified)),
             version_id: info.version.map(|v| v.to_string()),
+            metadata: metadata_of(&info.headers),
+            expires: info.headers.expires,
+            cache_control: info.headers.cache_control,
+            content_disposition: info.headers.content_disposition,
+            content_encoding: info.headers.content_encoding,
+            content_language: info.headers.content_language,
             ..Default::default()
         }))
     }
@@ -351,6 +411,12 @@ impl S3 for AmqhoraS3 {
             e_tag: Some(etag(&info)),
             last_modified: Some(timestamp(info.modified)),
             version_id: info.version.map(|v| v.to_string()),
+            metadata: metadata_of(&info.headers),
+            expires: info.headers.expires,
+            cache_control: info.headers.cache_control,
+            content_disposition: info.headers.content_disposition,
+            content_encoding: info.headers.content_encoding,
+            content_language: info.headers.content_language,
             ..Default::default()
         }))
     }
@@ -362,6 +428,7 @@ impl S3 for AmqhoraS3 {
         };
         let source = self.bucket(src_bucket).await?;
         let target = self.bucket(&i.bucket).await?;
+        self.unlocked(&i.bucket, &i.key)?;
         let replace = i.metadata_directive.as_ref().is_some_and(|d| d.as_str() == MetadataDirective::REPLACE);
         if src_bucket.as_ref() == i.bucket && src_key.as_ref() == i.key && version_id.is_none() && !replace {
             return Err(s3_error!(
@@ -385,13 +452,25 @@ impl S3 for AmqhoraS3 {
             (true, Some(t)) => objects::media_type(Some(t)).to_string(),
             _ => info.media_type.clone(),
         };
+        let headers = if replace {
+            headers_from(
+                i.cache_control,
+                i.content_disposition,
+                i.content_encoding,
+                i.content_language,
+                i.expires,
+                i.metadata,
+            )?
+        } else {
+            (*info.headers).clone()
+        };
         let conds =
             Conditions { if_match: tag(&i.if_match), if_none_match: tag(&i.if_none_match), ..Default::default() };
         let key = i.key;
         let written = blocking(move || {
             {
                 let content = objects::spool(&source, info.node, info.version)?;
-                objects::put(&target, &key, content, &media_type, None, &conds)
+                objects::put(&target, &key, content, &media_type, &headers, None, &conds)
             }
             .map_err(S3Error::from)
         })
@@ -411,6 +490,7 @@ impl S3 for AmqhoraS3 {
     async fn delete_object(&self, req: S3Request<DeleteObjectInput>) -> S3Result<S3Response<DeleteObjectOutput>> {
         let i = req.input;
         let bucket = self.bucket(&i.bucket).await?;
+        self.unlocked(&i.bucket, &i.key)?;
         let key = i.key;
         let out = match version_id(&i.version_id)? {
             Some(v) => {
@@ -440,11 +520,14 @@ impl S3 for AmqhoraS3 {
         let bucket = self.bucket(&i.bucket).await?;
         let quiet = i.delete.quiet.unwrap_or(false);
         let objects = i.delete.objects;
+        let locks = self.locks.clone();
+        let name = i.bucket.clone();
         let (deleted, errors) = blocking(move || {
             let mut deleted = Vec::new();
             let mut errors = Vec::new();
             for o in objects {
                 let result = match version_id(&o.version_id) {
+                    _ if locks.locked(&name, &o.key) => Err(locked(&o.key)),
                     Err(e) => Err(e),
                     Ok(Some(v)) => versions::delete(&bucket, &o.key, v)
                         .map(|d| (d == Deleted::Marker, Some(v.to_string())))
@@ -508,11 +591,32 @@ impl S3 for AmqhoraS3 {
         let bucket = self.bucket(&i.bucket).await?;
         let prefix = i.prefix.clone().unwrap_or_default();
         let entries = blocking(move || versions::list(&bucket, &prefix).map_err(S3Error::from)).await?;
+        let max = i.max_keys.unwrap_or(MAX_KEYS).clamp(0, MAX_KEYS);
+        let page = listing::page_by_key(
+            entries,
+            VersionEntry::key,
+            VersionEntry::version_id,
+            &listing::Markers {
+                prefix: i.prefix.as_deref().unwrap_or(""),
+                delimiter: i.delimiter.as_deref(),
+                key_marker: i.key_marker.as_deref(),
+                id_marker: i.version_id_marker.as_deref(),
+                max: max as usize,
+            },
+        );
         let url = wants_url(&i.encoding_type);
         let enc = |k: String| if url { listing::url_encode(&k) } else { k };
         let mut list = Vec::new();
         let mut markers = Vec::new();
-        for e in entries {
+        let mut prefixes = Vec::new();
+        for item in page.items {
+            let e = match item {
+                listing::Item::Entry(e) => e,
+                listing::Item::Prefix(p) => {
+                    prefixes.push(CommonPrefix { prefix: Some(enc(p)) });
+                    continue;
+                }
+            };
             match e {
                 VersionEntry::Version { key, info, latest } => list.push(ObjectVersion {
                     key: Some(enc(key)),
@@ -534,11 +638,18 @@ impl S3 for AmqhoraS3 {
         }
         Ok(S3Response::new(ListObjectVersionsOutput {
             name: Some(i.bucket),
-            prefix: i.prefix,
+            prefix: i.prefix.map(&enc),
+            delimiter: i.delimiter.map(&enc),
+            key_marker: i.key_marker.map(&enc),
+            version_id_marker: i.version_id_marker,
+            max_keys: Some(max),
+            is_truncated: Some(page.truncated),
+            next_key_marker: page.next_key.map(&enc),
+            next_version_id_marker: page.next_id,
             encoding_type: i.encoding_type,
-            is_truncated: Some(false),
             versions: Some(list),
             delete_markers: Some(markers),
+            common_prefixes: Some(prefixes),
             ..Default::default()
         }))
     }
@@ -604,11 +715,22 @@ impl S3 for AmqhoraS3 {
         req: S3Request<CreateMultipartUploadInput>,
     ) -> S3Result<S3Response<CreateMultipartUploadOutput>> {
         let i = req.input;
-        self.bucket(&i.bucket).await?;
+        let target = self.bucket(&i.bucket).await?;
         let uploads = self.uploads.clone();
         let media_type = objects::media_type(i.content_type.as_deref()).to_string();
+        let headers = headers_from(
+            i.cache_control,
+            i.content_disposition,
+            i.content_encoding,
+            i.content_language,
+            i.expires,
+            i.metadata,
+        )?;
+        if target.sealed && !headers.is_empty() {
+            return Err(ObjectError::HeadersInSealedBucket.into());
+        }
         let (bucket, key) = (i.bucket.clone(), i.key.clone());
-        let u = blocking(move || uploads.create(&bucket, &key, &media_type).map_err(S3Error::from)).await?;
+        let u = blocking(move || uploads.create(&bucket, &key, &media_type, &headers).map_err(S3Error::from)).await?;
         Ok(S3Response::new(CreateMultipartUploadOutput {
             bucket: Some(i.bucket),
             key: Some(i.key),
@@ -691,6 +813,7 @@ impl S3 for AmqhoraS3 {
     ) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
         let i = req.input;
         let bucket = self.bucket(&i.bucket).await?;
+        self.unlocked(&i.bucket, &i.key)?;
         let named: Vec<(i32, String)> = i
             .multipart_upload
             .and_then(|m| m.parts)
@@ -786,20 +909,47 @@ impl S3 for AmqhoraS3 {
         let uploads = self.uploads.clone();
         let (bucket, prefix) = (i.bucket.clone(), i.prefix.clone().unwrap_or_default());
         let list = blocking(move || Ok(uploads.list(&bucket, &prefix))).await?;
-        let uploads = list
-            .into_iter()
-            .map(|u| MultipartUpload {
-                key: Some(u.key),
-                upload_id: Some(u.id),
-                initiated: Some(timestamp(u.initiated)),
-                ..Default::default()
-            })
-            .collect();
+        let max = i.max_uploads.unwrap_or(MAX_KEYS).clamp(0, MAX_KEYS);
+        let page = listing::page_by_key(
+            list,
+            |u| u.key.as_str(),
+            |u| u.id.clone(),
+            &listing::Markers {
+                prefix: i.prefix.as_deref().unwrap_or(""),
+                delimiter: i.delimiter.as_deref(),
+                key_marker: i.key_marker.as_deref(),
+                id_marker: i.upload_id_marker.as_deref(),
+                max: max as usize,
+            },
+        );
+        let url = wants_url(&i.encoding_type);
+        let enc = |k: String| if url { listing::url_encode(&k) } else { k };
+        let mut uploads = Vec::new();
+        let mut prefixes = Vec::new();
+        for item in page.items {
+            match item {
+                listing::Item::Entry(u) => uploads.push(MultipartUpload {
+                    key: Some(enc(u.key)),
+                    upload_id: Some(u.id),
+                    initiated: Some(timestamp(u.initiated)),
+                    ..Default::default()
+                }),
+                listing::Item::Prefix(p) => prefixes.push(CommonPrefix { prefix: Some(enc(p)) }),
+            }
+        }
         Ok(S3Response::new(ListMultipartUploadsOutput {
             bucket: Some(i.bucket),
-            prefix: i.prefix,
-            is_truncated: Some(false),
+            prefix: i.prefix.map(&enc),
+            delimiter: i.delimiter.map(&enc),
+            key_marker: i.key_marker.map(&enc),
+            upload_id_marker: i.upload_id_marker,
+            max_uploads: Some(max),
+            is_truncated: Some(page.truncated),
+            next_key_marker: page.next_key.map(&enc),
+            next_upload_id_marker: page.next_id,
+            encoding_type: i.encoding_type,
             uploads: Some(uploads),
+            common_prefixes: Some(prefixes),
             ..Default::default()
         }))
     }

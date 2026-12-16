@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/src/testing.dart' show connectionForTesting;
+import 'package:sqlite3/common.dart' show CommonDatabase;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
 
@@ -62,6 +64,76 @@ void main() {
     expect(single(db, 'PRAGMA foreign_keys'), 1);
     db.close();
     await c.close();
+  });
+
+  // An app database opened in WAL mode holds the WAL from the start: a
+  // container that closes before the app's SQL ran leaves the file in WAL mode
+  // (R6 switches back only for the last connection), and the last close
+  // switches it back.
+  test('app database in WAL mode keeps it until it closes', () async {
+    String fileMode(String path) {
+      final probe = sqlite3.open(path);
+      try {
+        return single(probe, 'PRAGMA journal_mode') as String;
+      } finally {
+        probe.close();
+      }
+    }
+
+    final path = '${dir.path}/fresh-wal.amqhora';
+    final c = createContainer(path);
+    final db = c.openAppDatabase(wal: true);
+    expect(fileMode(path), 'wal');
+    c.close();
+    expect(fileMode(path), 'wal');
+    db.close();
+    openContainer(path).close();
+    expect(fileMode(path), 'delete');
+
+    final i = await AmqhoraIsolate.open(path);
+    final db2 = await i.openAppDatabase(wal: true);
+    await i.close();
+    expect(fileMode(path), 'wal');
+    db2.close();
+    openContainer(path).close();
+    expect(fileMode(path), 'delete');
+  });
+
+  // fullfsync is a flag of the connection, so it reads back on every
+  // platform, also where SQLite ignores it (not macOS or iOS)
+  test('full sync reaches the library connection and the app database', () async {
+    List<Object?> flags(CommonDatabase db) => [
+      db.select('PRAGMA fullfsync').first.columnAt(0),
+      db.select('PRAGMA checkpoint_fullfsync').first.columnAt(0),
+    ];
+    for (final on in [true, false]) {
+      final path = '${dir.path}/sync-$on.amqhora';
+      final c = createContainer(path, fullSync: on);
+      expect(flags(connectionForTesting(c)), [on ? 1 : 0, on ? 1 : 0], reason: 'create, $on');
+      final app = c.openAppDatabase();
+      expect(flags(app), [on ? 1 : 0, on ? 1 : 0], reason: 'app database, $on');
+      app.close();
+      c.close();
+
+      final o = openContainer(path, fullSync: on);
+      expect(flags(connectionForTesting(o)), [on ? 1 : 0, on ? 1 : 0], reason: 'open, $on');
+      o.close();
+
+      final db = sqlite3.open(path);
+      final d = AmqhoraContainer.open(db, fullSync: on, ownsDatabase: true);
+      expect(flags(db), [on ? 1 : 0, on ? 1 : 0], reason: 'open a database, $on');
+      d.close();
+
+      final i = await AmqhoraIsolate.open(path, fullSync: on);
+      final fromIsolate = await i.openAppDatabase();
+      expect(flags(fromIsolate), [on ? 1 : 0, on ? 1 : 0], reason: 'isolate, $on');
+      fromIsolate.close();
+      await i.close();
+    }
+    final memory = sqlite3.openInMemory();
+    AmqhoraContainer.create(memory, fullSync: true, ownsDatabase: true);
+    expect(flags(memory), [1, 1]);
+    memory.close();
   });
 
   test('close leaves WAL when it is the last', () {

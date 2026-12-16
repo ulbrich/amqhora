@@ -153,6 +153,7 @@ internal fun connect(path: Path?, sources: Sources): Session {
         conn.exec("PRAGMA secure_delete = ON")
         // wait up to 5 s for another connection's write instead of failing at once
         conn.busyTimeout = 5000
+        if (sources.fullSync) setFullSync(conn)
     } catch (e: Throwable) {
         runCatching { conn.close() }
         throw e
@@ -333,11 +334,18 @@ internal fun compareSpecVersions(a: String, b: String): Int {
     return 0
 }
 
+/** [OpenOptions.fullSync] on [conn]. */
+internal fun setFullSync(conn: java.sql.Connection) {
+    conn.exec("PRAGMA fullfsync = ON")
+    conn.exec("PRAGMA checkpoint_fullfsync = ON")
+}
+
 /**
  * Opens a connection of the app on the container at [path] ([Container.openAppConnection]): read and write, never
- * creating the file, foreign keys on, `trusted_schema` off and a busy timeout of 5 s.
+ * creating the file, foreign keys on, `trusted_schema` off, a busy timeout of 5 s, and [OpenOptions.fullSync] as the
+ * container has it.
  */
-internal fun openAppSqlite(path: Path): java.sql.Connection {
+internal fun openAppSqlite(path: Path, wal: Boolean = false, fullSync: Boolean = false): java.sql.Connection {
     val config = SQLiteConfig()
     config.resetOpenMode(SQLiteOpenMode.CREATE)
     config.setOpenMode(SQLiteOpenMode.READWRITE)
@@ -347,6 +355,21 @@ internal fun openAppSqlite(path: Path): java.sql.Connection {
     val conn = config.createConnection("jdbc:sqlite:" + sqliteUri(path))
     try {
         conn.createStatement().use { it.execute("PRAGMA trusted_schema = OFF") }
+        if (fullSync) setFullSync(conn)
+        if (wal) {
+            // the switch, then a read: only a read opens the WAL and takes the lock that tells a closing
+            // connection this one is here
+            conn.createStatement().use { st ->
+                val mode = st.executeQuery("PRAGMA journal_mode = WAL").use {
+                    it.next()
+                    it.getString(1)
+                }
+                if (!mode.equals("wal", ignoreCase = true)) {
+                    throw java.sql.SQLException("the file stays in journal mode $mode")
+                }
+                st.executeQuery("SELECT count(*) FROM meta").use { it.next() }
+            }
+        }
     } catch (e: Throwable) {
         runCatching { conn.close() }
         throw e

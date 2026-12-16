@@ -70,7 +70,7 @@ public class ContentReader internal constructor(
 
     /** Where the next chunk starts. */
     private var offset = 0L
-    private var buf = ByteArray(0)
+    private var buf = EMPTY
     private var pos = 0
     private var done = source == null
     private var failed: AmqhoraException? = null
@@ -87,25 +87,67 @@ public class ContentReader internal constructor(
                 pos += n
                 return n
             }
-            failed?.let { throw ContentReadException(it) }
-            val src = source
-            if (done || src == null) return -1
-            if (len == 0) return 0
-            try {
-                next(src)
-            } catch (e: AmqhoraException) {
-                failed = e
-                throw ContentReadException(e)
+            if (len == 0) {
+                // the same answers as with room: the error again, or the end
+                failed?.let { throw ContentReadException(it) }
+                return if (done || source == null) -1 else 0
             }
+            if (!advance()) return -1
         }
     }
 
     override fun available(): Int = buf.size - pos
 
+    /**
+     * The next part of the content as one buffer: what is left of the chunk read last, or the next chunk's part within
+     * the range; `null` at the end. Unlike [read], it hands over the buffer the chunk was read into instead of copying
+     * it, so that a server can send it as it is; only what is left of a chunk that [read] began is a copy. The two
+     * can be mixed; the checks, errors ([ContentReadException]) and the hash check at the end are the same.
+     */
+    public fun nextChunk(): ByteArray? {
+        while (true) {
+            if (pos < buf.size) {
+                val part = if (pos == 0) buf else buf.copyOfRange(pos, buf.size)
+                buf = EMPTY
+                pos = 0
+                return part
+            }
+            if (!advance()) return null
+        }
+    }
+
+    /**
+     * Takes the hash check out of a reader that reads the whole content and has not read yet: the reader then returns
+     * the end without checking, and the caller feeds every byte it read to the [ContentCheck] instead, in order.
+     * Hashing costs about as much as reading, so a caller can run it on another thread while it sends the content.
+     * `null` for a range, for a file without content, and once the reader has read or was closed.
+     */
+    public fun takeCheck(): ContentCheck? {
+        val src = source ?: return null
+        if (seq != 0 || done || failed != null) return null
+        val h = hashing ?: return null
+        hashing = null
+        return ContentCheck(h, src.hash, contentSize)
+    }
+
+    /** Reads the next chunk into [buf] unless the reader is done (`false`) or failed before (the same error again). */
+    private fun advance(): Boolean {
+        failed?.let { throw ContentReadException(it) }
+        val src = source
+        if (done || src == null) return false
+        try {
+            next(src)
+        } catch (e: AmqhoraException) {
+            failed = e
+            throw ContentReadException(e)
+        }
+        return true
+    }
+
     /** Ends reading; later reads return the end. */
     override fun close() {
         done = true
-        buf = ByteArray(0)
+        buf = EMPTY
         pos = 0
         hashing = null
     }
@@ -118,10 +160,11 @@ public class ContentReader internal constructor(
         if (chunkEnd > src.start && offset < src.stop) {
             val data = chunk(src, seq.toLong(), chunkSize)
             hashing?.update(data)
-            // within the chunk, whose length is chunkSize
+            // within the chunk, whose length is chunkSize; a whole chunk as it is, since a copy costs as much as
+            // reading it
             val from = maxOf(src.start - offset, 0L).toInt()
             val to = minOf(src.stop - offset, chunkSize).toInt()
-            buf = data.copyOfRange(from, to)
+            buf = if (from == 0 && to == data.size) data else data.copyOfRange(from, to)
             pos = 0
         }
         offset = chunkEnd
@@ -151,6 +194,39 @@ public class ContentReader internal constructor(
         }
         done = true
     }
+}
+
+/** The buffer of a reader with nothing in it. */
+private val EMPTY = ByteArray(0)
+
+/**
+ * The hash check of a whole read, taken out of a [ContentReader] with [ContentReader.takeCheck]. Like the reader, it is
+ * for one thread at a time; it may be another thread than the reader's.
+ */
+public class ContentCheck internal constructor(
+    private val hasher: Hasher,
+    private val hash: ContentHash,
+    private val size: Long,
+) {
+    private var seen = 0L
+
+    /** Adds the next [length] bytes the reader returned, from [offset] in [data]. */
+    @JvmOverloads
+    public fun update(data: ByteArray, offset: Int = 0, length: Int = data.size - offset) {
+        java.util.Objects.checkFromIndexSize(offset, length, data.size)
+        hasher.update(data, offset, length)
+        seen += length
+    }
+
+    /**
+     * `CORRUPT` unless the bytes added are the whole content and match its hash, as the reader's last read would have
+     * reported it.
+     */
+    public fun finish() {
+        if (seen != size || hasher.finish() != hash) throw fail(Code.CORRUPT, "content $hash does not match its hash")
+    }
+
+    override fun toString(): String = "ContentCheck(size=$size, seen=$seen)"
 }
 
 /** What [Container.openReader] reads, found in one view of the container. */
@@ -219,7 +295,8 @@ private fun stagingNonce(item: Int, seq: Long): ByteArray = java.nio.ByteBuffer
 /**
  * A temporary table of the container's connection that holds content to be stored, chunk by chunk, for one or more
  * items: sealed with a throw-away key if [sealed], since temporary tables can reach the disk. It draws nothing from
- * the container's random source. [close] drops it. Each insert takes the container's lock for itself only.
+ * the container's random source. [close] drops it. Each insert takes the container's lock for itself only, and may
+ * run inside an open group of writes (`Commit.kt`), since a temporary table changes nothing in the file.
  */
 internal class StagingTable(private val container: Container, sealed: Boolean) : AutoCloseable {
     private val table = "temp.amqhora_staging_${STAGING_TABLES.incrementAndGet()}"
@@ -236,7 +313,7 @@ internal class StagingTable(private val container: Container, sealed: Boolean) :
                 chaCha20Poly1305(true, staging, stagingNonce(item, seq), ByteArray(0), plain)
                     ?: throw InternalException("a chunk could not be staged")
             }
-        container.locked { s ->
+        container.lockedJoining { s ->
             if (!created) {
                 s.conn.exec(
                     "CREATE TABLE $table (item INTEGER, seq INTEGER, data BLOB NOT NULL, PRIMARY KEY (item, seq))",
@@ -262,7 +339,7 @@ internal class StagingTable(private val container: Container, sealed: Boolean) :
 
     override fun close() {
         staging?.fill(0)
-        if (created) runCatching { container.locked { it.conn.exec("DROP TABLE IF EXISTS $table") } }
+        if (created) runCatching { container.lockedJoining { it.conn.exec("DROP TABLE IF EXISTS $table") } }
     }
 
     /** Content staged in the table. */
@@ -329,56 +406,61 @@ private fun stagingKey(p: VersionPlan): Pair<ByteArray, ByteArray>? =
     p.key?.let { it.id.copyOf() to it.content.copyOf() }
 
 /**
- * [Container.writeFrom], in two passes: the new ID and the time, the checks in a read transaction, the staging without
- * the lock, then the checks again and the version in one write transaction.
+ * [Container.writeFromWith], in two passes: the new ID and the time, the checks in a read transaction (or the open
+ * group's), the staging without the lock, then the checks again, the version and [then] as one write of a group
+ * (`Commit.kt`). Until it waits for the lock to write, the write is coming: other writes leave their group open for it.
  */
-internal fun Container.writeStaged(file: Id, input: InputStream, mediaType: String, options: VersionOptions): Id {
-    var vid = Id.ROOT
-    var now = 0L
-    val key =
-        locked { s ->
-            vid = s.ids.nextId()
-            now = s.now()
-            s.read { stagingKey(s.checkWrite(file, vid, mediaType, options)) }
+internal fun <T> Container.writeStaged(
+    file: Id,
+    input: InputStream,
+    mediaType: String,
+    options: VersionOptions,
+    then: (WriteTx, Id) -> T,
+): Pair<Id, T> = Coming(groups).use { coming ->
+    val (vid, now) = lockedJoining { s -> s.ids.nextId() to s.now() }
+    val key = viewJoining { s -> stagingKey(s.checkWrite(file, vid, mediaType, options)) }
+    val value =
+        staged(input, key) { source, size ->
+            grouped(coming) { s ->
+                s.applyWrite(s.checkWrite(file, vid, mediaType, options, source), size, source, now)
+                callback(s, now) { then(it, vid) }
+            }
         }
-    return staged(input, key) { source, size ->
-        locked { s -> s.write { s.applyWrite(s.checkWrite(file, vid, mediaType, options, source), size, source, now) } }
-        vid
-    }
+    vid to value
 }
 
-/** [Container.createFileFrom], in two passes as [writeStaged]. */
-internal fun Container.createStaged(
+/** [Container.createFileFromWith], in two passes as [writeStaged]. */
+internal fun <T> Container.createStaged(
     parent: Id,
     name: String,
     input: InputStream,
     mediaType: String,
     nodeOptions: NodeOptions,
     versionOptions: VersionOptions,
-): Id {
+    then: (WriteTx, Id, Id) -> T,
+): Pair<Id, T> = Coming(groups).use { coming ->
     var id = Id.ROOT
     var vid = Id.ROOT
     var now = 0L
 
     fun Session.check(source: ContentSource?) =
         checkCreateFileWithContent(parent, name, mediaType, nodeOptions, versionOptions, id, vid, source)
-    val key =
-        locked { s ->
-            id = s.ids.nextId()
-            vid = s.ids.nextId()
-            now = s.now()
-            s.read { stagingKey(s.check(null).second) }
-        }
-    return staged(input, key) { source, size ->
-        locked { s ->
-            s.write {
+    lockedJoining { s ->
+        id = s.ids.nextId()
+        vid = s.ids.nextId()
+        now = s.now()
+    }
+    val key = viewJoining { s -> stagingKey(s.check(null).second) }
+    val value =
+        staged(input, key) { source, size ->
+            grouped(coming) { s ->
                 val (file, version) = s.check(source)
                 s.applyCreate(file, now)
                 s.applyWrite(version, size, source, now)
+                callback(s, now) { then(it, id, vid) }
             }
         }
-        id
-    }
+    id to value
 }
 
 /**

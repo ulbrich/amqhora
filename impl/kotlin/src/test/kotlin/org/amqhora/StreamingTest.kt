@@ -503,4 +503,215 @@ class StreamingTest {
             }
         }
     }
+
+    /** Every part [ContentReader.nextChunk] gives, none of them empty. */
+    private fun chunks(r: ContentReader): List<ByteArray> {
+        val out = ArrayList<ByteArray>()
+        while (true) {
+            val part = r.nextChunk() ?: return out
+            assertTrue(part.isNotEmpty(), "an empty part")
+            out.add(part)
+        }
+    }
+
+    private fun List<ByteArray>.concat(): ByteArray = fold(ByteArray(0)) { all, part -> all + part }
+
+    @Test
+    fun nextChunkGivesTheChunksWithinTheRange() {
+        val (c, path) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+        c.use {
+            val f = c.createFile(Id.ROOT, "a")
+            c.write(f, text, "text/plain")
+            c.openReader(f).use { r ->
+                val parts = chunks(r)
+                assertEquals(listOf(4, 4, 4, 4, 4, 1), parts.map { it.size })
+                assertContentEquals(text, parts.concat())
+                assertEquals(null, r.nextChunk(), "the end again")
+            }
+            c.openReader(f, ReadOptions(start = 3, end = 9)).use { r ->
+                assertEquals(listOf("3", "4567", "8"), chunks(r).map { String(it) })
+            }
+            // mixed with read: what is left of the chunk, then the next
+            c.openReader(f).use { r ->
+                assertEquals("01", String(r.readNBytes(2)))
+                assertEquals("23", String(r.nextChunk()!!))
+                assertEquals("4567", String(r.nextChunk()!!))
+            }
+            // the hash check at the end, and the same error after it
+            rawSql(path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0")
+            c.openReader(f).use { r ->
+                assertEquals("CORRUPT", assertFailsWith<ContentReadException> { chunks(r) }.error.code)
+                assertEquals("CORRUPT", assertFailsWith<ContentReadException> { r.nextChunk() }.error.code)
+            }
+        }
+    }
+
+    @Test
+    fun takeCheckMovesTheHashCheckToTheCaller() {
+        val (c, path) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+        c.use {
+            val f = c.createFile(Id.ROOT, "a")
+            c.write(f, text, "text/plain")
+            c.openReader(f).use { r ->
+                val check = r.takeCheck()!!
+                assertEquals(null, r.takeCheck(), "taken once")
+                for (part in chunks(r)) check.update(part)
+                check.finish()
+            }
+            // only before the first read, and only for the whole content
+            c.openReader(f).use { r ->
+                r.nextChunk()
+                assertEquals(null, r.takeCheck(), "after a read")
+            }
+            assertEquals(null, c.openReader(f, ReadOptions(end = 4)).takeCheck(), "a range")
+            val empty = c.createFile(Id.ROOT, "empty")
+            assertEquals(null, c.openReader(empty).takeCheck(), "no content")
+            // too little, or other bytes, is CORRUPT
+            c.openReader(f).use { r ->
+                val check = r.takeCheck()!!
+                check.update(text, 0, 20)
+                assertCode(Code.CORRUPT) { check.finish() }
+            }
+            // damaged content: the reader no longer notices, the check does
+            rawSql(path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0")
+            c.openReader(f).use { r ->
+                val check = r.takeCheck()!!
+                for (part in chunks(r)) check.update(part)
+                assertCode(Code.CORRUPT) { check.finish() }
+            }
+        }
+    }
+
+    @Test
+    fun takeCheckOfSealedContent() {
+        val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+        c.use {
+            c.encryption.addPassword("pw")
+            val f = c.createFile(Id.ROOT, "a")
+            c.write(f, text, "text/plain", VersionOptions(sealed = true))
+            c.openReader(f).use { r ->
+                val check = r.takeCheck()!!
+                val parts = chunks(r)
+                assertContentEquals(text, parts.concat())
+                for (part in parts) check.update(part)
+                check.finish()
+            }
+        }
+    }
+
+    /** The tags of x_test_tags, sorted, read through the app's own connection. */
+    private fun java.sql.Connection.tags(): List<String> = createStatement().use { st ->
+        st.executeQuery("SELECT tag FROM x_test_tags ORDER BY tag").use { rs ->
+            buildList { while (rs.next()) add(rs.getString(1)) }
+        }
+    }
+
+    @Test
+    fun writeFromWithCommitsAppRowsWithTheVersion() {
+        val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+        c.use {
+            c.openAppConnection().use { app ->
+                app.createStatement().use {
+                    it.execute(
+                        "CREATE TABLE x_test_tags (version_id BLOB PRIMARY KEY REFERENCES versions(id) " +
+                            "ON DELETE CASCADE, tag TEXT)",
+                    )
+                }
+                val (f, v) =
+                    c.createFileFromWith(Id.ROOT, "a", ByteArrayInputStream(text), "text/plain") { tx, f, v ->
+                        tx.setKeepCopies(f, null)
+                        tx.execute("INSERT INTO x_test_tags VALUES (?, 'first')", v)
+                        v
+                    }
+                assertEquals(v, c.node(f).head)
+                assertEquals(null, c.node(f).keepCopies)
+                val (v2, n) =
+                    c.writeFromWith(f, ByteArrayInputStream("more".toByteArray()), "text/plain") { tx, v ->
+                        tx.execute("INSERT INTO x_test_tags VALUES (?, 'second')", v.toBytes())
+                    }
+                assertEquals(v2, c.node(f).head)
+                assertEquals(1, n)
+                assertEquals(listOf("first", "second"), app.tags())
+
+                // an exception in the callback rolls the version back too, and comes out as it is
+                class No : RuntimeException("no")
+                assertFailsWith<No> {
+                    c.writeFromWith(f, ByteArrayInputStream("gone".toByteArray()), "text/plain") { tx, v ->
+                        tx.execute("INSERT INTO x_test_tags VALUES (?, 'third')", v)
+                        throw No()
+                    }
+                }
+                assertEquals(v2, c.node(f).head)
+                assertEquals(listOf("first", "second"), app.tags())
+                // the checks of setKeepCopies, and only the app's tables
+                val other = c.createFolder(Id.ROOT, "folder")
+                assertCode(Code.NOT_A_FILE) {
+                    c.writeFromWith(f, ByteArrayInputStream("x".toByteArray()), "text/plain") { tx, _ ->
+                        tx.setKeepCopies(other, null)
+                    }
+                }
+                for (sql in listOf(
+                    "UPDATE nodes SET name = 'b'",
+                    "DELETE FROM versions",
+                    "DELETE FROM nodes WHERE id = x'00'",
+                    "INSERT INTO container_properties VALUES ('k', 'v')",
+                    "CREATE TABLE x_test_more (a)",
+                    "DROP TABLE x_test_tags",
+                    "PRAGMA foreign_keys = OFF",
+                    "/* a comment */ PRAGMA trusted_schema = ON",
+                    "SAVEPOINT s",
+                    "COMMIT",
+                    "ATTACH ':memory:' AS other",
+                    "UPDATE x_test_tags SET tag = 'y'; DELETE FROM nodes",
+                    "WITH t(a) AS (SELECT 1) DELETE FROM node_properties",
+                    "REPLACE INTO meta VALUES ('format', 'other')",
+                    "not even SQL",
+                )) {
+                    assertFailsWith<InvalidArgumentException>(sql) {
+                        c.writeFromWith(f, ByteArrayInputStream("x".toByteArray()), "text/plain") { tx, _ ->
+                            tx.execute(sql)
+                        }
+                    }
+                }
+                // what writes only the app's tables passes, also emptying one
+                assertFailsWith<No> {
+                    c.writeFromWith(f, ByteArrayInputStream("x".toByteArray()), "text/plain") { tx, _ ->
+                        for (sql in listOf(
+                            "DELETE FROM x_test_tags WHERE tag = 'none'",
+                            "INSERT INTO x_test_tags SELECT id, 'x' FROM versions WHERE 0",
+                            "WITH t(a) AS (SELECT 1) UPDATE x_test_tags SET tag = tag WHERE tag IN (SELECT a FROM t)",
+                            "REPLACE INTO x_test_tags SELECT version_id, tag FROM x_test_tags WHERE 0",
+                        )) {
+                            assertEquals(0, tx.execute(sql), sql)
+                        }
+                        assertEquals(2, tx.execute("DELETE FROM x_test_tags"))
+                        throw No()
+                    }
+                }
+                assertEquals(v2, c.node(f).head)
+                assertEquals("a", c.node(f).name)
+                assertEquals("1", c.locked { s -> s.long("PRAGMA foreign_keys").toString() })
+                assertEquals("0", c.locked { s -> s.long("PRAGMA trusted_schema").toString() })
+                // reading any table, and the library's own statements afterwards
+                val (_, changed) =
+                    c.writeFromWith(f, ByteArrayInputStream("y".toByteArray()), "text/plain") { tx, _ ->
+                        tx.execute(
+                            "-- every tag\nUPDATE x_test_tags SET tag = tag || ';' " +
+                                "WHERE version_id IN (SELECT id FROM versions)",
+                        )
+                    }
+                assertEquals(2, changed)
+                assertEquals(listOf("first;", "second;"), app.tags())
+                c.rename(f, "b")
+                // the transaction ends with the callback; the container may not be called inside it
+                var kept: WriteTx? = null
+                c.writeFromWith(f, ByteArrayInputStream("z".toByteArray()), "text/plain") { tx, _ -> kept = tx }
+                assertFailsWith<IllegalStateException> { kept!!.execute("DELETE FROM x_test_tags") }
+                assertFailsWith<IllegalStateException> {
+                    c.writeFromWith(f, ByteArrayInputStream("z".toByteArray()), "text/plain") { _, _ -> c.node(f) }
+                }
+                assertEquals(listOf("first;", "second;"), app.tags())
+            }
+        }
+    }
 }

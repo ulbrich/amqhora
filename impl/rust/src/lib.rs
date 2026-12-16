@@ -153,8 +153,8 @@ pub use metadata::{
 };
 pub use node::{Kind, Node};
 pub use options::{
-    CreateOptions, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PASSES, DEFAULT_CHUNK_SIZE, MAX_CHUNK_SIZE, NodeOptions,
-    OpenOptions,
+    AppConnectionOptions, CreateOptions, DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PASSES, DEFAULT_CHUNK_SIZE,
+    MAX_CHUNK_SIZE, NodeOptions, OpenOptions,
 };
 pub use previews::{MAX_PREVIEW_PX, MIN_PREVIEW_PX, Preview, preview_media_type};
 /// The SQLite binding of this crate, for [`Container::open_app_connection`]:

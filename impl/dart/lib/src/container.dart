@@ -150,6 +150,9 @@ final class AmqhoraContainer {
   /// passwords cost [argon2MemoryKiB] and [argon2Passes] (lower them only for
   /// tests; the cost is stored with each password).
   ///
+  /// With [fullSync], every commit reaches the disk itself on macOS and iOS
+  /// (see [open]).
+  ///
   /// With [ownsDatabase], [close] closes [db].
   static AmqhoraContainer create(
     CommonDatabase db, {
@@ -163,6 +166,7 @@ final class AmqhoraContainer {
     RandomSource? random,
     int argon2MemoryKiB = defaultArgon2MemoryKiB,
     int argon2Passes = defaultArgon2Passes,
+    bool fullSync = false,
   }) {
     RangeError.checkValueInInterval(argon2MemoryKiB, 8, maxArgon2MemoryKiB, 'argon2MemoryKiB');
     RangeError.checkValueInInterval(argon2Passes, 1, maxArgon2Passes, 'argon2Passes');
@@ -190,6 +194,7 @@ final class AmqhoraContainer {
       'document_type': ?documentType,
     };
     final limits = _configure(db);
+    if (fullSync) _setFullSync(db);
     // No effect inside a transaction, so before it; the schema repeats it. On
     // a database that was written to before (even if it is empty now) the
     // setting needs a VACUUM, which WAL mode does not allow.
@@ -231,6 +236,14 @@ final class AmqhoraContainer {
   /// anything if the SQLite library cannot bound the length of values and
   /// SQL statements (rule R10, [ContainerInfo.limitsEnforced]): use it for
   /// files from elsewhere.
+  ///
+  /// With [fullSync], every commit reaches the disk itself on macOS and iOS,
+  /// not only the drive's cache (`PRAGMA fullfsync` and
+  /// `checkpoint_fullfsync`): there a plain `fsync` leaves the data in the
+  /// drive's cache, where a power failure loses it. A full sync takes
+  /// milliseconds instead of microseconds. Other systems flush with every
+  /// `fsync` already and ignore it. Default: off, as in SQLite.
+  /// [openAppDatabase] gives its connections the same setting.
   static AmqhoraContainer open(
     CommonDatabase db, {
     Clock clock = const SystemClock(),
@@ -241,11 +254,13 @@ final class AmqhoraContainer {
     int argon2MemoryKiB = defaultArgon2MemoryKiB,
     int argon2Passes = defaultArgon2Passes,
     bool requireLimits = false,
+    bool fullSync = false,
   }) {
     // the reader limits of R10: a password must open in every reader
     RangeError.checkValueInInterval(argon2MemoryKiB, 8, maxArgon2MemoryKiB, 'argon2MemoryKiB');
     RangeError.checkValueInInterval(argon2Passes, 1, maxArgon2Passes, 'argon2Passes');
     final limits = _configure(db);
+    if (fullSync) _setFullSync(db);
     if (requireLimits && !limits) {
       throw UnsupportedError('This SQLite library cannot bound the length of values (sqlite3_limit, rule R10)');
     }
@@ -450,15 +465,26 @@ final class AmqhoraContainer {
   /// (rule R12): `x_<vendor>_<name>`, with foreign keys to the core tables.
   /// The library runs no SQL on them; this database is the app's, with what
   /// every connection needs: foreign keys on (R3), `trusted_schema` off (R4)
-  /// and a busy timeout of 5 s, as the library's. It is read-only if the
-  /// container is ([openContainer] with `readOnly`). Close it when done.
+  /// and a busy timeout of 5 s, as the library's, and its full sync
+  /// (`fullSync` of [open]). It is read-only if the container is
+  /// ([openContainer] with `readOnly`). Close it when done.
   ///
   /// It uses this library's SQLite (`package:sqlite3`), so both may work on
   /// the file at the same time in one process, from any isolate; a write
-  /// waits for the other's. A file operation and the app's SQL are two
-  /// transactions: they cannot commit together. A container in memory has no
+  /// waits for the other's. A file operation and the app's SQL on this
+  /// database are two transactions: they cannot commit together; rows that
+  /// must commit with a new version go through [writeStreamWith] or
+  /// [createFileFromWith] instead. A container in memory has no
   /// file to open ([StateError]). See the README, "Your own tables and SQL".
-  Database openAppDatabase() => openAppDatabaseAt(appDatabaseTarget(this));
+  ///
+  /// With [wal], the file goes into WAL mode, so that readers and the one
+  /// writer do not wait for each other, and the database opens the WAL at
+  /// once. A connection that only switched holds no lock until its first
+  /// read, so a container closing in between would see no other connection
+  /// and switch the file back to `DELETE` (rule R6). Opened this way, the file
+  /// stays in WAL mode until the last connection closes. A read-only
+  /// container gives a [StateError].
+  Database openAppDatabase({bool wal = false}) => openAppDatabaseAt(appDatabaseTarget(this), wal: wal);
 
   /// Runs [body] in one read transaction (a savepoint inside one of the
   /// caller's), so that every read in it sees the container as it was when
@@ -1209,6 +1235,19 @@ final class AmqhoraContainer {
   Stream<Uint8List> openRead(NodeId file, {VersionId? version, int start = 0, int? end}) =>
       _openRead(file, version: version, start: start, end: end);
 
+  /// The content of [openRead] through a synchronous reader, for a caller
+  /// that pulls: [AmqhoraContentReader.nextChunk] hands over each chunk as
+  /// it was read, [AmqhoraContentReader.readInto] copies into a buffer.
+  /// The checks, errors and the hash check at the end are those of
+  /// [openRead]; a start or end outside the content is a [RangeError] here,
+  /// and `LOCKED` and the like come at once. Each chunk is read in a read
+  /// transaction of its own, so other operations can run between reads.
+  ///
+  /// [AmqhoraContentReader.takeCheck] moves the hash check to the caller,
+  /// which can then hash elsewhere while it sends the content.
+  AmqhoraContentReader openReader(NodeId file, {VersionId? version, int start = 0, int? end}) =>
+      _openReader(file, version: version, start: start, end: end);
+
   /// [write] with content from a stream: chunk by chunk, so it never has to
   /// fit in memory. Until the version is made the content waits in a
   /// temporary table of this connection; sealed content is staged sealed with
@@ -1232,6 +1271,60 @@ final class AmqhoraContainer {
     String? createdBy,
     bool sealed = false,
   }) => _writeStream(file, content, mediaType: mediaType, comment: comment, createdBy: createdBy, sealed: sealed);
+
+  /// [writeStream], and then [then] in the same transaction that makes the
+  /// version, with its ID: what [then] writes through its
+  /// [AmqhoraWriteTransaction] (rows of the app's own tables, the file's
+  /// [setKeepCopies]) commits with the version, or neither does. An
+  /// exception of [then] rolls everything back and comes through as it is.
+  /// [then] must be synchronous (an [ArgumentError] otherwise, which rolls
+  /// back too). Returns the version's ID and what [then] returns.
+  ///
+  /// Use it for what belongs to a version, such as an app's index row: an
+  /// app database ([openAppDatabase]) commits on its own, so a failure
+  /// between the two would leave one without the other.
+  Future<(VersionId, T)> writeStreamWith<T>(
+    NodeId file,
+    Stream<List<int>> content,
+    T Function(AmqhoraWriteTransaction tx, VersionId version) then, {
+    required String mediaType,
+    String? comment,
+    String? createdBy,
+    bool sealed = false,
+  }) => _writeStreamWith(
+    file,
+    content,
+    then,
+    mediaType: mediaType,
+    comment: comment,
+    createdBy: createdBy,
+    sealed: sealed,
+  );
+
+  /// [createFileFrom], and then [then] in the same transaction that makes
+  /// the file and its version, with their IDs, as [writeStreamWith] does.
+  /// Returns the file's ID and what [then] returns.
+  Future<(NodeId, T)> createFileFromWith<T>(
+    String name,
+    Stream<List<int>> content,
+    T Function(AmqhoraWriteTransaction tx, NodeId file, VersionId version) then, {
+    NodeId? into,
+    bool sealedName = false,
+    required String mediaType,
+    String? comment,
+    String? createdBy,
+    bool sealed = false,
+  }) => _createFileFromWith(
+    name,
+    content,
+    then,
+    into: into,
+    sealedName: sealedName,
+    mediaType: mediaType,
+    comment: comment,
+    createdBy: createdBy,
+    sealed: sealed,
+  );
 
   /// [createFileWithContent] with content from a stream: chunk by chunk, so
   /// it never has to fit in memory, staged as by [writeStream]. Returns the
@@ -1522,7 +1615,12 @@ final class AmqhoraContainer {
   /// file outside the trash.
   void setKeepCopies(NodeId file, int? copies) {
     if (copies != null) RangeError.checkNotNegative(copies, 'copies');
-    final now = _now();
+    _setKeepCopies(file, copies, _now());
+  }
+
+  /// [setKeepCopies] at [now].
+  void _setKeepCopies(NodeId file, int? copies, int now) {
+    if (copies != null) RangeError.checkNotNegative(copies, 'copies');
     _transaction(() {
       if (!_checkSetKeepCopies(file, copies)) return;
       _modify(file, {'keep_copies': copies, 'changed_at': now});
@@ -2752,22 +2850,45 @@ final _hexPairs = RegExp(r'^(?:[0-9a-fA-F]{2})*$');
 /// with `x_` (app data) or `cache_` (derived data).
 bool isExtensionTable(String name) => name.startsWith('x_') || name.startsWith('cache_');
 
+/// The full sync of [AmqhoraContainer.open] on [db].
+void _setFullSync(CommonDatabase db) => db
+  ..execute('PRAGMA fullfsync = ON')
+  ..execute('PRAGMA checkpoint_fullfsync = ON');
+
+/// The library's own connection of [c], for this package's tests.
+@visibleForTesting
+CommonDatabase connectionForTesting(AmqhoraContainer c) => c._db;
+
 /// What [AmqhoraContainer.openAppDatabase] opens: the container's file
-/// (`null` in memory) and whether it is read-only. A record, so that
+/// (`null` in memory), whether it is read-only, and whether the container's
+/// connection syncs fully (read from the connection, which also covers a
+/// database the app opened with the pragma set). A record, so that
 /// `AmqhoraIsolate` can send it to the isolate that opens the database.
-({String? file, bool readOnly}) appDatabaseTarget(AmqhoraContainer c) =>
-    (file: _fileOf(c._db), readOnly: _queryOnly(c._db));
+({String? file, bool readOnly, bool fullSync}) appDatabaseTarget(AmqhoraContainer c) => (
+  file: _fileOf(c._db),
+  readOnly: _queryOnly(c._db),
+  fullSync: c._db.select('PRAGMA fullfsync').first.columnAt(0) == 1,
+);
 
 /// Opens the app's database on [target] ([AmqhoraContainer.openAppDatabase]).
-Database openAppDatabaseAt(({String? file, bool readOnly}) target) {
+Database openAppDatabaseAt(({String? file, bool readOnly, bool fullSync}) target, {bool wal = false}) {
   final file = target.file;
   if (file == null) throw StateError('A container in memory has no file to connect to');
+  if (wal && target.readOnly) throw StateError('A read-only container cannot put its file in WAL mode');
   final db = sqlite3.open(file, mode: target.readOnly ? OpenMode.readOnly : OpenMode.readWrite);
   try {
     db.execute('PRAGMA foreign_keys = ON');
     db.execute('PRAGMA trusted_schema = OFF');
     db.execute('PRAGMA busy_timeout = 5000');
+    if (target.fullSync) _setFullSync(db);
     if (target.readOnly) db.execute('PRAGMA query_only = ON');
+    if (wal) {
+      // the switch, then a read: only a read opens the WAL and takes the lock
+      // that tells a closing connection this one is here
+      final mode = db.select('PRAGMA journal_mode = WAL').first.columnAt(0) as String;
+      if (mode.toLowerCase() != 'wal') throw StateError('The file stays in journal mode $mode');
+      db.select('SELECT count(*) FROM meta');
+    }
   } catch (_) {
     db.close();
     rethrow;

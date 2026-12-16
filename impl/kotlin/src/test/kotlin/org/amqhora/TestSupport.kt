@@ -247,4 +247,5 @@ fun OpenOptions.copy(
     random: RandomSource? = this.random,
     argon2MemoryKib: Int = this.argon2MemoryKib,
     argon2Passes: Int = this.argon2Passes,
-) = OpenOptions(clock, idSource, random, argon2MemoryKib, argon2Passes)
+    fullSync: Boolean = this.fullSync,
+) = OpenOptions(clock, idSource, random, argon2MemoryKib, argon2Passes, fullSync)

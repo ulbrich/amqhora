@@ -64,8 +64,13 @@ transaction, so a failed write leaves no empty file behind.
 The tree and the content are methods of `*Container`: `CreateFolder`,
 `CreateFile`, `CreateFileWithContent`, `CreateFileFrom`, `Rename`, `Move`,
 `MoveAs`, `Copy`, `CopyAs`, `Node`, `Role`, `Children`, `AllChildren`,
-`NodeAt`, `PathOf`, `SetWritable`, `SetDeletable`, `Write`, `WriteFrom`, `Read`, `ReadVersion`, `OpenReader`
-(with `ByteRange`, `StartAt`, `OfVersion`), `Version`, `Versions`, `SetHead`,
+`NodeAt`, `PathOf`, `SetWritable`, `SetDeletable`, `Write`, `WriteFrom` (and
+`WriteFromWith`, `CreateFileFromWith`, which write your own rows in the
+version's transaction), `Read`, `ReadVersion`, `OpenReader` (with
+`ByteRange`, `StartAt`, `OfVersion`; a `*ContentReader` is an
+`io.ReadCloser` and also hands out whole chunks with `NextChunk`, and
+`TakeCheck` moves the hash check of a whole read to the caller, to run in
+another goroutine), `Version`, `Versions`, `SetHead`,
 `Revert`, `SetKeepCopies`, `Export`, `Import`, `Merge` and `Info`. The rest is
 grouped:
 
@@ -84,7 +89,9 @@ grouped:
 Options are functional: `WithComment`, `WithAuthor` and `Sealed()` for
 versions, `SealedName()` for nodes, `ImportSealed()` for imports, and
 `WithChunkSize`, `WithDocumentType`, `WithCreatedBy`, `WithClock`,
-`WithIDSource`, `WithRandom` and `WithArgon2` for `Create` and `Open`.
+`WithIDSource`, `WithRandom`, `WithArgon2` and `WithFullSync` (which makes
+every commit reach the disk on macOS and iOS, for the package's connection
+and those of `OpenAppDB`) for `Create` and `Open`.
 
 ## Errors
 
@@ -153,6 +160,20 @@ back.
     SQLite's rollback journal, a writer to that file waits for the merge, up
     to its busy timeout (5 s for this package), and then fails with
     `SQLITE_BUSY`.
+- Writes from several goroutines at the same time share commits (group
+  commit, in `commit.go`): a write that finishes while others are waiting
+  for the lock or reading their content leaves its transaction open for
+  them, each write in a savepoint of its own, and returns only once the
+  group is committed. A failed write, or one that panics, rolls back only
+  itself; a failed commit fails every write of the group. A group stays open
+  at most about as long as one commit takes, and any other call that takes
+  the lock commits it first, so reads see only committed state. With syncs
+  of milliseconds (`WithFullSync`, or a disk without a write cache), this
+  multiplies what concurrent writers get done. The writes that group are
+  those that run as one step under the lock (`Write`, `WriteFrom`,
+  `CreateFolder`, `Rename`, `Seal`, …); `CreateFileWithContent`, `Import`,
+  signing, merging, and adding a password, a key or a new data key commit
+  on their own.
 - A connection that holds the data key checks, in each operation, that
   the key is still stored. If another connection has rekeyed, it forgets
   the key and the operation fails with `ErrLocked`: unlock again with the
@@ -195,14 +216,20 @@ does. A container in memory has no file to connect to
   connections, so they cannot commit together. Create the file first, then
   the row that refers to it: if the process stops in between, a file without
   a row is left, which a clean-up at start can find; the reverse cannot
-  happen.
+  happen. For rows that belong to a new version, `WriteFromWith` and
+  `CreateFileFromWith` run your statements in the version's own transaction
+  (`WriteTx.Exec`, which may write only `x_…` and `cache_…` tables, as
+  SQLite's authorizer enforces), so both commit or neither does.
 - **One writer at a time.** Reads on both sides run in parallel; a write
   waits for the other side's write, up to the busy timeout. A streamed write
   stores its content in one transaction at the end, and your writes wait for
   it.
 - **Journal mode.** The library uses SQLite's rollback journal, where a
-  commit and readers block each other briefly. Under parallel load, set
-  `PRAGMA journal_mode = WAL` on your connection. WAL mode is stored in the
+  commit and readers block each other briefly. Under parallel load, open your
+  connection in WAL mode: `c.OpenAppDB(ctx, amqhora.WithWAL())`. It switches and opens
+  the WAL at once; a connection that only runs `PRAGMA journal_mode = WAL`
+  holds no lock until its first read, and a container closing before that
+  switches the file back. WAL mode is stored in the
   file; `Close` switches it back to `DELETE` (rule R6) when no other
   connection has the file open any more, so close your connections first.
   For a backup of an open file, `VACUUM INTO` a new file and check its

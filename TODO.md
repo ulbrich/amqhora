@@ -8,23 +8,12 @@ SPECIFICATION.md (sections 7 and 8.6).
 The first set (`init`, `info`, `ls`, `tree`, `stat`, `cat`, `cp` with
 `host:` addressing, `mv`, `mkdir`, `rmdir`, `rm`, `sign`, `verify`, and for
 field encryption `keys`, `rekey`, `seal`, `--seal` and the unlock options,
-and for maintenance `check`, `repair`, `compact`, `clean-copy` and `backup`)
-is in `cli/`. The next sets,
-each with `--json`, tests that run the binary, and a row in `cli/README.md`:
-
-- **History:** `log` (versions of a file as a tree), `show` (one version),
-  `diff` (two versions of a text file), `revert`, `checkout` (set the head).
-- **Trash:** list, `restore` (also under a new name), `purge`, `empty`; the
-  same for single versions.
-- **Metadata:** `prop` (node and container properties), `describe` (title,
-  purpose and description of a node), `tables` (the register of extension
-  tables).
-- **Search:** `search` over names, properties and text content.
-- **Exchange:** `export`, `import` (folders, ZIP, SQLite Archives), `merge`.
-- **`mcp`:** a Model Context Protocol server over stdio on the same commands.
-- **Other location prefixes**, e.g. ssh to other machines
-  (`server:PATH`); the syntax `^[A-Za-z][A-Za-z0-9+.-]*:` is reserved for
-  them. With them, `mv` between locations.
+for history `log`, `show`, `diff`, `revert` and `checkout`, `trash` with
+`restore`, `purge` and `empty`, for metadata `prop`, `describe` and
+`tables`, `search`, for exchange `export`, `import` and `merge`, for
+maintenance `check`, `repair`, `compact`, `clean-copy` and `backup`, and
+`mcp` for LLM agents), with `host:` and `ssh:` locations and `mv` between
+them and the container, is in `cli/`.
 
 ## Server (amqhorad)
 
@@ -33,22 +22,15 @@ versioning, presigned URLs, DeleteObjects), WebDAV with locks, SQL over
 Hrana with a guard, accounts with rights per bucket, and encrypted buckets
 are in `amqhorad/`. Next:
 
-- **Sealed spool files:** multipart parts and WebDAV uploads wait in
-  `<data>/.amqhorad/` in plain text until they are complete, also for an
-  encrypted bucket.
-- **Paging** of ListObjectVersions and ListMultipartUploads (all in one
-  page today), and a delimiter for ListObjectVersions.
-- **S3 user metadata** (`x-amz-meta-*`) and other headers (`Content-Disposition`,
-  `Cache-Control`) per version, in the server's own table.
-- **A MOVE or COPY onto an existing file as a new version of it**, instead
-  of moving the old file to the trash (`dav-server` deletes the destination
-  first).
-- **Locks that survive a restart** and that S3 writes respect.
-- **TLS**, or a documented setup behind a reverse proxy.
-- **Hrana over WebSocket**, `describe` and cursors; some libSQL clients
-  prefer WebSocket when the URL starts with `libsql://`.
 - **Speed** (`amqhorad/bench/README.md`, "What is left"): one queue that
-  S3 writes share with SQL; group commit for SQL in explicit transactions.
+  S3 writes share with SQL. SQL writers hand their turn on to each other
+  in the bucket's queue, while the library's group commit of S3 writes
+  meets them only in SQLite's busy handler, so with 4 clients each uploads
+  reach half of MinIO's rate. The likely shape: an option of the library
+  that it calls when its group transaction begins (`BEGIN IMMEDIATE`) and
+  after it commits, which amqhorad points at the queue. It is new library
+  API, so all four libraries; decide after a run of the mixed load on a
+  machine that stays awake shows the split.
 
 ## Search index
 
@@ -60,25 +42,20 @@ are in `amqhorad/`. Next:
 
 ## Other
 
-- **Rust-only API:** `ContentReader::next_chunk` and `take_check`,
-  `write_from_with` and `create_file_from_with` (app rows in the version's
-  transaction), `OpenOptions::full_sync`, and group commit of writes at the
-  same time are in the Rust library only. Decide which the other three
-  get; group commit and `full_sync` matter wherever several threads write
-  or a power failure must not lose a commit on macOS.
 - **Statements recompiled on every call in Go and Kotlin:** SQLite
   recompiles cached statements for every new value bound once they were
   recompiled for any reason, under its global memory mutex, so reads get
   slower with more connections. Rust and Dart turn on
   `SQLITE_DBCONFIG_ENABLE_QPSG` (reads 1.5–39× in the Rust library);
   modernc and sqlite-jdbc offer no call for it.
-- **R6 on close switches back a fresh WAL switch:** a container that
-  closes after another connection put the file in WAL mode, but before
-  that connection used it, switches the file back to DELETE; the open
-  connections then work with the rollback journal.
-- Proofs still missing (see `spec/README.md`): version strings (valid, at
-  most 255 bytes, descending from the parent's), unique blob hashes, a
-  signature's payload, a version sealed exactly when its blob is.
+- **Proofs that rest on hashes** (`spec/README.md`): unique blob hashes, a
+  signature's payload after `rekey`, and a version sealed exactly when its
+  blob is are checked after every generated step, not proven. Each holds
+  only while content hashes and keyed MACs do not collide, which no proof
+  can show of SHA-256 itself: a function from unbounded input to 32 bytes
+  is never injective, so assuming it would prove anything. A proof needs a
+  narrower assumption, that the values one run hashes do not collide,
+  carried through `Reachable`.
 - Dart hashes with CommonCrypto on macOS and iOS and with `libcrypto` 1.1
   where 3.x is missing; neither path has run yet (the tests ran on Linux with
   OpenSSL 3), so run `test/internals_test.dart` on a Mac and on a system with

@@ -2,7 +2,7 @@
 //! `/dav/<bucket>/` is the root folder of the bucket's container. A PUT
 //! writes a new version; a DELETE moves to the trash.
 
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, SeekFrom};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,11 +12,12 @@ use dav_server::davpath::DavPath;
 use dav_server::fs::{
     DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsResult, FsStream, OpenOptions, ReadDirMeta,
 };
+use dav_server::ls::DavLockSystem;
 use futures::FutureExt;
 
 use crate::access::Who;
 use crate::conditions::Conditions;
-use crate::objects::{self, ObjectError};
+use crate::objects::{self, Headers, ObjectError, Spooled};
 use crate::store::{Bucket, Store, StoreError};
 
 /// The containers of a store as one file system.
@@ -53,6 +54,8 @@ impl From<ObjectError> for FsError {
             ObjectError::PreconditionFailed => FsError::Exists,
             ObjectError::Library(e) => library_error(&e),
             ObjectError::Io(_) => FsError::GeneralFailure,
+            // WebDAV sends no headers to keep
+            ObjectError::HeadersInSealedBucket => FsError::NotImplemented,
         }
     }
 }
@@ -196,8 +199,28 @@ struct File {
     chunk: Option<(u64, Bytes)>,
 }
 
+/// The spool, whatever a panic left in its lock.
+fn lock(f: &std::sync::Mutex<Spooled>) -> std::sync::MutexGuard<'_, Spooled> {
+    f.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reads a spool from the start, for the write that flushes it.
+struct SpoolReader {
+    file: Arc<std::sync::Mutex<Spooled>>,
+    pos: u64,
+}
+
+impl Read for SpoolReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = lock(&self.file).read_at(self.pos, buf)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
 struct Spool {
-    file: std::fs::File,
+    /// Sealed in an encrypted bucket; shared with the blocking tasks.
+    file: Arc<std::sync::Mutex<Spooled>>,
     dirty: bool,
     media_type: String,
     /// Every write goes to the end, wherever the position is.
@@ -217,12 +240,9 @@ impl File {
             self.pos = self.meta.len;
         }
         let pos = self.pos;
-        let mut f = spool.file.try_clone().map_err(|_| FsError::GeneralFailure)?;
+        let f = spool.file.clone();
         let n = data.len() as u64;
-        blocking(move || {
-            f.seek(SeekFrom::Start(pos)).and_then(|_| f.write_all(&data)).map_err(|_| FsError::GeneralFailure)
-        })
-        .await?;
+        blocking(move || lock(&f).write_at(pos, &data).map_err(|_| FsError::GeneralFailure)).await?;
         spool.dirty = true;
         self.pos += n;
         self.meta.len = self.meta.len.max(self.pos);
@@ -248,12 +268,11 @@ impl DavFile for File {
     fn read_bytes(&mut self, count: usize) -> FsFuture<'_, Bytes> {
         async move {
             if let Some(spool) = &self.write {
-                let mut f = spool.file.try_clone().map_err(|_| FsError::GeneralFailure)?;
+                let f = spool.file.clone();
                 let pos = self.pos;
                 let data = blocking(move || {
                     let mut buf = vec![0; count];
-                    f.seek(SeekFrom::Start(pos)).map_err(|_| FsError::GeneralFailure)?;
-                    let n = f.read(&mut buf).map_err(|_| FsError::GeneralFailure)?;
+                    let n = lock(&f).read_at(pos, &mut buf).map_err(|_| FsError::GeneralFailure)?;
                     buf.truncate(n);
                     Ok(buf)
                 })
@@ -318,11 +337,18 @@ impl DavFile for File {
             if !spool.dirty && self.read.is_some() {
                 return Ok(());
             }
-            let mut content = spool.file.try_clone().map_err(|_| FsError::GeneralFailure)?;
+            let content = SpoolReader { file: spool.file.clone(), pos: 0 };
             let (bucket, path, media_type) = (self.bucket.clone(), self.path.clone(), spool.media_type.clone());
             let info = blocking(move || {
-                content.rewind().map_err(|_| FsError::GeneralFailure)?;
-                Ok(objects::put(&bucket, &path, content, &media_type, None, &Conditions::default())?)
+                Ok(objects::put(
+                    &bucket,
+                    &path,
+                    content,
+                    &media_type,
+                    &Headers::default(),
+                    None,
+                    &Conditions::default(),
+                )?)
             })
             .await?;
             spool.dirty = false;
@@ -390,18 +416,18 @@ impl DavFileSystem for AmqhoraFs {
             };
             let mut file = File { bucket, path: key, read, meta, pos: 0, write: None, chunk: None };
             if writing {
-                let spool = tempfile::tempfile_in(&file.bucket.spool).map_err(|_| FsError::GeneralFailure)?;
-                file.write = Some(Spool { file: spool, dirty: false, media_type, append: options.append });
+                let spool = Spooled::new(&file.bucket).map_err(|_| FsError::GeneralFailure)?;
+                let spool = Arc::new(std::sync::Mutex::new(spool));
+                file.write = Some(Spool { file: spool.clone(), dirty: false, media_type, append: options.append });
                 if let (Some((id, version)), false) = (file.read, options.truncate) {
                     // a partial write keeps the rest of the content
-                    let (b, mut f) = (file.bucket.clone(), file.write.as_ref().map(|s| s.file.try_clone()));
-                    let mut out = f.take().ok_or(FsError::GeneralFailure)?.map_err(|_| FsError::GeneralFailure)?;
+                    let b = file.bucket.clone();
                     blocking(move || {
                         let mut r = b
                             .container
                             .open_reader(id, objects::read_options(version, None))
                             .map_err(|e| library_error(&e))?;
-                        io::copy(&mut r, &mut out).map(|_| ()).map_err(|_| FsError::GeneralFailure)
+                        io::copy(&mut r, &mut *lock(&spool)).map(|_| ()).map_err(|_| FsError::GeneralFailure)
                     })
                     .await?;
                 } else {
@@ -575,7 +601,7 @@ impl DavFileSystem for AmqhoraFs {
                     None => objects::DEFAULT_MEDIA_TYPE.to_string(),
                 };
                 let content = objects::spool(&src, node.id, None)?;
-                objects::put(&dst, &to_key, content, &media_type, None, &Conditions::default())?;
+                objects::put(&dst, &to_key, content, &media_type, &Headers::default(), None, &Conditions::default())?;
                 Ok(())
             })
             .await
@@ -585,6 +611,99 @@ impl DavFileSystem for AmqhoraFs {
 
     fn get_quota(&self) -> FsFuture<'_, (u64, Option<u64>)> {
         async move { Err(FsError::NotImplemented) }.boxed()
+    }
+}
+
+/// The lock tokens an `If` header submits: every `<…>` in it that is not a
+/// URL of a resource.
+fn submitted_tokens(req: &http::Request<axum::body::Body>) -> Vec<String> {
+    let Some(h) = req.headers().get("if").and_then(|v| v.to_str().ok()) else { return Vec::new() };
+    h.split('<')
+        .skip(1)
+        .filter_map(|s| s.split('>').next())
+        .filter(|t| !t.starts_with("http://") && !t.starts_with("https://") && !t.starts_with('/'))
+        .map(String::from)
+        .collect()
+}
+
+fn status(code: http::StatusCode) -> http::Response<axum::body::Body> {
+    http::Response::builder().status(code).body(axum::body::Body::empty()).unwrap_or_default()
+}
+
+/// What [`overwrite`] needs of a MOVE or COPY with `Overwrite: T`: whether
+/// it moves, its source and destination, and the lock tokens it submits.
+/// `None` for every other request.
+pub struct Overwrite {
+    moves: bool,
+    from: DavPath,
+    to: DavPath,
+    tokens: Vec<String>,
+}
+
+pub fn overwrite_request(req: &http::Request<axum::body::Body>, prefix: &str) -> Option<Overwrite> {
+    let method = req.method().as_str();
+    if method != "MOVE" && method != "COPY" {
+        return None;
+    }
+    if req.headers().get("overwrite").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"F")) {
+        return None;
+    }
+    let dest = req.headers().get("destination")?.to_str().ok()?;
+    let dest = dest.parse::<http::Uri>().ok()?.path().to_string();
+    let path = |p: &str| {
+        let mut d = DavPath::new(p).ok()?;
+        d.set_prefix(prefix).ok()?;
+        Some(d)
+    };
+    let (from, to) = (path(req.uri().path())?, path(&dest)?);
+    if from == to {
+        return None;
+    }
+    Some(Overwrite { moves: method == "MOVE", from, to, tokens: submitted_tokens(req) })
+}
+
+/// A MOVE or COPY from a file onto an existing file, with `Overwrite: T`:
+/// the source's content becomes a new version of the destination, which
+/// keeps its history (dav-server would move it to the trash first); a MOVE
+/// then moves the source to the trash. Locks are checked as dav-server
+/// checks them, and the destination keeps its own. `None` when source or
+/// destination is not a file: dav-server handles that.
+pub async fn overwrite(
+    fs: &AmqhoraFs,
+    locks: &dyn DavLockSystem,
+    o: Overwrite,
+) -> Option<http::Response<axum::body::Body>> {
+    let Overwrite { moves, from, to, tokens } = o;
+    let is_file = |m: FsResult<Box<dyn DavMetaData>>| m.is_ok_and(|m| !m.is_dir());
+    if !is_file(fs.metadata(&from).await) || !is_file(fs.metadata(&to).await) {
+        return None;
+    }
+    if moves && locks.check(&from, None, false, true, &tokens).await.is_err() {
+        return Some(status(http::StatusCode::LOCKED));
+    }
+    if locks.check(&to, None, false, false, &tokens).await.is_err() {
+        return Some(status(http::StatusCode::LOCKED));
+    }
+    if let Err(e) = fs.copy(&from, &to).await {
+        return Some(status(fs_status(e)));
+    }
+    if moves {
+        if let Err(e) = fs.remove_file(&from).await {
+            return Some(status(fs_status(e)));
+        }
+        let _ = locks.delete(&from).await;
+    }
+    Some(status(http::StatusCode::NO_CONTENT))
+}
+
+/// The status of a failed file system call.
+fn fs_status(e: FsError) -> http::StatusCode {
+    match e {
+        FsError::NotFound => http::StatusCode::NOT_FOUND,
+        FsError::Forbidden | FsError::NotImplemented => http::StatusCode::FORBIDDEN,
+        FsError::Exists => http::StatusCode::PRECONDITION_FAILED,
+        FsError::InsufficientStorage => http::StatusCode::INSUFFICIENT_STORAGE,
+        _ => http::StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
 

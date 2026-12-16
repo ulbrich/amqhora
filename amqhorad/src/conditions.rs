@@ -88,6 +88,7 @@ mod tests {
             etag: etag.into(),
             media_type: "a/b".into(),
             modified: modified_s * 1000 + 999,
+            headers: Default::default(),
         }
     }
 

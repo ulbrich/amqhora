@@ -36,7 +36,10 @@ String returnOf(MethodMirror m) => typeName(m.returnType);
 
 /// Members the facade leaves out on purpose, with the reason.
 const notMirrored = {
-  AmqhoraContainer: {'readTransaction()': 'a transaction cannot span isolates: run one there with run(…)'},
+  AmqhoraContainer: {
+    'readTransaction()': 'a transaction cannot span isolates: run one there with run(…)',
+    'openReader()': 'a reader holds its place on the container\'s isolate: openRead streams the same parts',
+  },
 };
 
 /// Members only the facade has.

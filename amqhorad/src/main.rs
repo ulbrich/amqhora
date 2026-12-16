@@ -1,5 +1,5 @@
-//! `amqhorad`: serves the Amqhora containers of a folder over S3 and
-//! WebDAV.
+//! `amqhorad`: serves the Amqhora containers of a folder over S3, WebDAV
+//! and SQL.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -61,6 +61,15 @@ struct Args {
     #[arg(long, value_name = "BOOL", default_value_t = cfg!(target_vendor = "apple"), action = clap::ArgAction::Set,
           env = "AMQHORAD_FULL_SYNC")]
     full_sync: bool,
+
+    /// Serve HTTPS with this certificate chain (PEM), and its key from
+    /// --tls-key. Read once at start: restart to take a renewed one.
+    #[arg(long, value_name = "FILE", env = "AMQHORAD_TLS_CERT", requires = "tls_key")]
+    tls_cert: Option<PathBuf>,
+
+    /// The private key (PEM) of the certificate of --tls-cert.
+    #[arg(long, value_name = "FILE", env = "AMQHORAD_TLS_KEY", requires = "tls_cert")]
+    tls_key: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -108,6 +117,16 @@ async fn main() -> ExitCode {
     config.wal = !args.no_wal;
     config.readers = args.readers;
     config.full_sync = args.full_sync;
+    let tls = match (&args.tls_cert, &args.tls_key) {
+        (Some(cert), Some(key)) => match amqhorad::tls_config(cert, key) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("amqhorad: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        _ => None,
+    };
     let app = match amqhorad::app(config) {
         Ok(app) => app,
         Err(e) => {
@@ -123,11 +142,16 @@ async fn main() -> ExitCode {
         }
     };
     let addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_default();
-    println!("amqhorad listening on http://{addr}");
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    println!("amqhorad listening on {scheme}://{addr}");
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
     };
-    match amqhorad::serve(listener, app, shutdown).await {
+    let served = match tls {
+        Some(tls) => amqhorad::serve_tls(listener, app, tls, shutdown).await,
+        None => amqhorad::serve(listener, app, shutdown).await,
+    };
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("amqhorad: {e}");

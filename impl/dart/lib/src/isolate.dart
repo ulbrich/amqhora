@@ -83,6 +83,7 @@ final class AmqhoraIsolate {
     int argon2Passes = defaultArgon2Passes,
     bool readOnly = false,
     bool requireLimits = false,
+    bool fullSync = false,
   }) => spawn(
     () => openContainer(
       path,
@@ -94,6 +95,7 @@ final class AmqhoraIsolate {
       argon2Passes: argon2Passes,
       readOnly: readOnly,
       requireLimits: requireLimits,
+      fullSync: fullSync,
     ),
   );
 
@@ -109,6 +111,7 @@ final class AmqhoraIsolate {
     RandomSource? random,
     int argon2MemoryKiB = defaultArgon2MemoryKiB,
     int argon2Passes = defaultArgon2Passes,
+    bool fullSync = false,
   }) => spawn(
     () => createContainer(
       path,
@@ -121,6 +124,7 @@ final class AmqhoraIsolate {
       random: random,
       argon2MemoryKiB: argon2MemoryKiB,
       argon2Passes: argon2Passes,
+      fullSync: fullSync,
     ),
   );
 
@@ -152,7 +156,8 @@ final class AmqhoraIsolate {
   /// [AmqhoraContainer.openAppDatabase], opened on the calling isolate: a
   /// `Database` cannot move between isolates. The container's isolate only
   /// says which file to open.
-  Future<Database> openAppDatabase() async => openAppDatabaseAt(await run(appDatabaseTarget));
+  Future<Database> openAppDatabase({bool wal = false}) async =>
+      openAppDatabaseAt(await run(appDatabaseTarget), wal: wal);
 
   // ---------------------------------------------------------------------------
   // Groups
@@ -323,6 +328,57 @@ final class AmqhoraIsolate {
     (c, input) => c.createFileFrom(
       name,
       input,
+      into: into,
+      sealedName: sealedName,
+      mediaType: mediaType,
+      comment: comment,
+      createdBy: createdBy,
+      sealed: sealed,
+    ),
+  );
+
+  /// [AmqhoraContainer.writeStreamWith], with [content] as for
+  /// [writeStream]. [then] runs on the container's isolate, so it is copied
+  /// there as the action of [run] is, and its result is copied back.
+  Future<(VersionId, T)> writeStreamWith<T>(
+    NodeId file,
+    Stream<List<int>> content,
+    T Function(AmqhoraWriteTransaction tx, VersionId version) then, {
+    required String mediaType,
+    String? comment,
+    String? createdBy,
+    bool sealed = false,
+  }) => _runner.withInput(
+    content,
+    (c, input) => c.writeStreamWith(
+      file,
+      input,
+      then,
+      mediaType: mediaType,
+      comment: comment,
+      createdBy: createdBy,
+      sealed: sealed,
+    ),
+  );
+
+  /// [AmqhoraContainer.createFileFromWith], with [content] and [then] as for
+  /// [writeStreamWith].
+  Future<(NodeId, T)> createFileFromWith<T>(
+    String name,
+    Stream<List<int>> content,
+    T Function(AmqhoraWriteTransaction tx, NodeId file, VersionId version) then, {
+    NodeId? into,
+    bool sealedName = false,
+    required String mediaType,
+    String? comment,
+    String? createdBy,
+    bool sealed = false,
+  }) => _runner.withInput(
+    content,
+    (c, input) => c.createFileFromWith(
+      name,
+      input,
+      then,
       into: into,
       sealedName: sealedName,
       mediaType: mediaType,

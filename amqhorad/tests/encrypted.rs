@@ -102,3 +102,111 @@ async fn a_plain_bucket_gains_a_password() {
     assert!(!contains(&disk, b"new-name"));
     assert!(!contains(&disk, b"summer party"));
 }
+
+// Headers and user metadata would be stored in plain text: an encrypted
+// bucket refuses them, for single writes and for multipart uploads, and
+// accepts the same write without them.
+#[tokio::test]
+async fn headers_are_refused_in_an_encrypted_bucket() {
+    let s = Server::start_with(|c| with_password(c, "vault", "correct horse")).await;
+    let c = s.client();
+    c.create_bucket().bucket("vault").send().await.unwrap();
+    let r = c
+        .put_object()
+        .bucket("vault")
+        .key("a")
+        .body(ByteStream::from_static(b"x"))
+        .metadata("owner", "quartermaster-7")
+        .send()
+        .await;
+    assert_eq!(code(r), "NotImplemented");
+    let r = c.create_multipart_upload().bucket("vault").key("b").content_disposition("inline").send().await;
+    assert_eq!(code(r), "NotImplemented");
+    c.put_object().bucket("vault").key("a").body(ByteStream::from_static(b"x")).send().await.unwrap();
+    assert!(!contains(&on_disk(&s, "vault"), b"quartermaster-7"));
+}
+
+/// Every byte under the server's own folder of the data folder.
+fn spooled(s: &Server) -> Vec<u8> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<u8>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            out.extend(p.to_string_lossy().as_bytes());
+            if p.is_dir() {
+                walk(&p, out);
+            } else {
+                out.extend(std::fs::read(&p).unwrap_or_default());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&s.data().join(".amqhorad"), &mut out);
+    out
+}
+
+// The parts of a multipart upload into an encrypted bucket wait sealed: the
+// spool holds neither their content nor its MD5, and after a restart with
+// the same password the upload completes.
+#[tokio::test]
+async fn multipart_parts_wait_sealed() {
+    use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+    let s = Server::start_with(|c| with_password(c, "vault", "correct horse")).await;
+    let c = s.client();
+    c.create_bucket().bucket("vault").send().await.unwrap();
+    let up = c.create_multipart_upload().bucket("vault").key("plans.txt").send().await.unwrap();
+    let id = up.upload_id().unwrap().to_string();
+    let part = c
+        .upload_part()
+        .bucket("vault")
+        .key("plans.txt")
+        .upload_id(&id)
+        .part_number(1)
+        .body(ByteStream::from_static(SECRET_TEXT))
+        .send()
+        .await
+        .unwrap();
+    let spool = spooled(&s);
+    assert!(!contains(&spool, b"summer party"));
+    let md5 = format!("{:x}", <md5::Md5 as md5::Digest>::digest(SECRET_TEXT));
+    assert!(!contains(&spool, md5.as_bytes()), "the spool tells the MD5");
+    assert_ne!(part.e_tag().unwrap().trim_matches('"'), md5);
+
+    let again = s.another_with(|c| with_password(c, "vault", "correct horse")).await;
+    let c = again.client();
+    let listed = c.list_parts().bucket("vault").key("plans.txt").upload_id(&id).send().await.unwrap();
+    assert_eq!(listed.parts()[0].size(), Some(SECRET_TEXT.len() as i64));
+    assert_eq!(listed.parts()[0].e_tag(), part.e_tag());
+    let done = CompletedMultipartUpload::builder()
+        .parts(CompletedPart::builder().part_number(1).e_tag(part.e_tag().unwrap()).build())
+        .build();
+    c.complete_multipart_upload()
+        .bucket("vault")
+        .key("plans.txt")
+        .upload_id(&id)
+        .multipart_upload(done)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get(&c, "vault", "plans.txt").await.0, SECRET_TEXT);
+}
+
+// A WebDAV upload and a copy in an encrypted bucket go through sealed spool
+// files and arrive whole.
+#[tokio::test]
+async fn webdav_uploads_and_copies_arrive() {
+    let s = Server::start_with(|c| with_password(c, "vault", "correct horse")).await;
+    let c = s.client();
+    c.create_bucket().bucket("vault").send().await.unwrap();
+    let body = SECRET_TEXT.repeat(3000);
+    let r = reqwest::Client::new()
+        .put(format!("{}/dav/vault/big.txt", s.url()))
+        .basic_auth(ACCESS_KEY, Some(SECRET_KEY))
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    assert_eq!(get(&c, "vault", "big.txt").await.0, body);
+    c.copy_object().bucket("vault").key("copy.txt").copy_source("vault/big.txt").send().await.unwrap();
+    assert_eq!(get(&c, "vault", "copy.txt").await.0, body);
+}

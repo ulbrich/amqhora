@@ -282,3 +282,46 @@ async fn parts_copied_from_objects() {
         .await;
     assert_eq!(code(r), "NoSuchUpload");
 }
+
+// ListMultipartUploads pages by key and upload ID markers, and groups keys at
+// a delimiter.
+#[tokio::test]
+async fn upload_listings_page() {
+    let (_s, c) = setup().await;
+    let mut want = Vec::new();
+    for key in ["a", "a", "b", "dir/c", "dir/d"] {
+        want.push((key.to_string(), start(&c, key).await));
+    }
+    let mut got = Vec::new();
+    let (mut key, mut id) = (None::<String>, None::<String>);
+    let mut pages = 0;
+    loop {
+        let out = c
+            .list_multipart_uploads()
+            .bucket("box")
+            .max_uploads(2)
+            .set_key_marker(key.clone())
+            .set_upload_id_marker(id.clone())
+            .send()
+            .await
+            .unwrap();
+        pages += 1;
+        assert!(out.uploads().len() <= 2);
+        got.extend(out.uploads().iter().map(|u| (u.key().unwrap().to_string(), u.upload_id().unwrap().to_string())));
+        if out.is_truncated() != Some(true) {
+            break;
+        }
+        key = out.next_key_marker().map(String::from);
+        id = out.next_upload_id_marker().map(String::from);
+        assert!(pages < 10);
+    }
+    assert_eq!(pages, 3);
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+
+    let out = c.list_multipart_uploads().bucket("box").delimiter("/").send().await.unwrap();
+    let prefixes: Vec<_> = out.common_prefixes().iter().map(|p| p.prefix().unwrap()).collect();
+    assert_eq!(prefixes, ["dir/"]);
+    assert_eq!(out.uploads().len(), 3);
+}

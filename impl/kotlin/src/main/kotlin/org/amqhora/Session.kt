@@ -67,6 +67,7 @@ internal class Session(val conn: Connection, sources: Sources) {
     val random: RandomSource = sources.random
     val argon2MemoryKib: Int = sources.argon2MemoryKib
     val argon2Passes: Int = sources.argon2Passes
+    val fullSync: Boolean = sources.fullSync
 
     /** The size of the chunks new content is split into. */
     var chunkSize: Int = 0
@@ -247,12 +248,48 @@ internal class Session(val conn: Connection, sources: Sources) {
     }
 
     /**
+     * Begins the write transaction of a group of writes (`Commit.kt`), as [write] begins its own, with the stale key
+     * forgotten; the group commits it later.
+     */
+    fun beginGroup() {
+        conn.exec("BEGIN IMMEDIATE")
+        try {
+            forgetStaleKey()
+        } catch (e: Throwable) {
+            rollback()
+            throw e
+        }
+    }
+
+    /**
+     * Runs [body] in a savepoint of the open transaction, a group's: released if [body] returns, rolled back to and
+     * released if it throws, so that a failed write leaves the others of its group.
+     */
+    fun <T> inSavepoint(body: (Session) -> T): T {
+        conn.exec("SAVEPOINT amqhora_write")
+        var done = false
+        try {
+            val value = body(this)
+            conn.exec("RELEASE amqhora_write")
+            done = true
+            return value
+        } finally {
+            if (!done) {
+                runCatching {
+                    conn.exec("ROLLBACK TO amqhora_write")
+                    conn.exec("RELEASE amqhora_write")
+                }
+            }
+        }
+    }
+
+    /**
      * Forgets the data key, wiped, if no wrapping of it is stored any more: another connection replaced it (rekey).
      * Sealing with it would store what the container's secrets cannot open, so it counts as never unlocked, and every
      * operation that needs it fails with `LOCKED` where the check for the key sits (SPECIFICATION 2.11). Runs at the
      * start of every transaction, so that each operation sees the key that fits the state it reads.
      */
-    private fun forgetStaleKey() {
+    fun forgetStaleKey() {
         val k = key ?: return
         if (flag("SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE key_id = ?)", k.id)) return
         k.wipe()
@@ -301,7 +338,7 @@ internal class Session(val conn: Connection, sources: Sources) {
     fun idBuried(id: Id): Boolean = flag("SELECT EXISTS (SELECT 1 FROM tombstones WHERE id = ?)", id)
 
     /** The sources of this container, for another connection to work with the same. */
-    fun sources(): Sources = Sources(clock, ids, random, argon2MemoryKib, argon2Passes)
+    fun sources(): Sources = Sources(clock, ids, random, argon2MemoryKib, argon2Passes, fullSync)
 }
 
 /** The associated data of a version's sealed comment or author. */

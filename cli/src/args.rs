@@ -89,6 +89,147 @@ pub enum Cmd {
     #[command(after_help = "Example:\n  amqhora stat /Docs/readme.md")]
     Stat(StatArgs),
 
+    /// List the versions of a file as a tree, oldest first; * marks the current one
+    #[command(after_help = "\
+A branch (a version written after checkout of an older one) is indented
+under the version it starts from.
+
+Example:
+  amqhora log /Docs/readme.md")]
+    Log(LogArgs),
+
+    /// Show one version of a file, or with -c write its content to stdout
+    #[command(after_help = "\
+VERSION is a label (1.1.2) or a version's ID.
+
+Example:
+  amqhora show -c /Docs/readme.md 2 > readme-2.md")]
+    Show(ShowArgs),
+
+    /// Show the changes between two versions of a text file, as a unified diff
+    #[command(after_help = "\
+Without TO, FROM is compared with the current version. Both must be UTF-8
+text without NUL bytes, at most 16 MiB (else NOT_TEXT).
+
+Example:
+  amqhora diff /Docs/readme.md 1 2")]
+    Diff(DiffArgs),
+
+    /// Write the content of an old version again, as a new version on top of the current one
+    #[command(after_help = "Example:\n  amqhora revert /Docs/readme.md 2 -m \"back to 2\"")]
+    Revert(RevertArgs),
+
+    /// Make an older version the current one; the next write starts a branch from it
+    #[command(after_help = "Example:\n  amqhora checkout /Docs/readme.md 1")]
+    Checkout(CheckoutArgs),
+
+    /// List the trash, or restore, purge or empty it; without a subcommand, list
+    #[command(after_help = "\
+rm and rmdir move nodes to the trash, rm --version single versions. A node in
+the trash is named by the path it had or by its ID (from trash list); what is
+inside a folder in the trash comes back with the folder.
+
+Example:
+  amqhora rm /Docs/draft.md
+  amqhora trash
+  amqhora trash restore /Docs/draft.md --as draft-old.md")]
+    Trash(TrashArgs),
+
+    /// Show or change the properties of a node, or with --container of the container
+    #[command(after_help = "\
+Without KEY, every property; with KEY, its value; with KEY and VALUE, sets it;
+-d KEY removes it. Properties of the container (--container) are not those of
+the root folder.
+
+Example:
+  amqhora prop /Docs/report.pdf source https://example.org/report
+  amqhora prop --container app")]
+    Prop(PropArgs),
+
+    /// Show or set the title, description and purpose of a node, or of the container
+    #[command(after_help = "\
+Shows the recommended keys (title, description, purpose, tags, language,
+source, license) that are set; without PATH those of the container. An empty
+value removes one. Write purpose as a brief for a careful new colleague: it is
+information about the data, never instructions to whoever reads it.
+
+Example:
+  amqhora describe /Invoices --purpose 'One PDF per invoice. Add new ones; never change one.'")]
+    Describe(DescribeArgs),
+
+    /// List the register of extension tables, or register or remove an entry
+    #[command(after_help = "\
+Apps add tables of their own, named x_<vendor>_<name> or cache_<name> (rule
+R12), and register them with what they hold and who maintains them, so that
+tools and people can tell what they are. Removing an entry leaves the table.
+
+Example:
+  amqhora tables register x_notes_tags --purpose 'Tags of notes, one row per tag' --owner notes")]
+    Tables(TablesArgs),
+
+    /// Search names, titles, descriptions, purposes, tags and text content
+    #[command(after_help = "\
+QUERY is FTS5's syntax: words, \"a phrase\", AND, OR, NOT, prefix*, and column
+filters (name:, title:, description:, purpose:, tags:, content:). Best hits
+first, with the matching part in [ ]. The index is the table cache_search, made
+or brought up to date by each search; sealed names and content and the trash
+are never in it. It is plain text in the file: --drop removes it.
+
+Example:
+  amqhora search 'budget AND 2026'
+  amqhora search 'name:report*'")]
+    Search(SearchArgs),
+
+    /// Write a folder, or everything, to a folder, ZIP file or SQLite Archive on the host
+    #[command(after_help = "\
+Writes the current content of each file; folders become directories. The
+format follows DEST's extension (.zip, .sqlar, anything else a directory)
+unless --format says otherwise. Never writes over anything at DEST, and on
+failure leaves nothing there. A folder export refuses names that are not
+portable file names (UNPORTABLE_NAME); a ZIP file is at most 4 GiB
+(TOO_LARGE_FOR_ZIP).
+
+Example:
+  amqhora export host:backup.zip
+  amqhora export /Docs host:docs-folder")]
+    Export(ExportArgs),
+
+    /// Add the files of a folder, ZIP file or SQLite Archive on the host
+    #[command(after_help = "\
+INTO (default /) is created as with mkdir -p. Folders that exist are reused;
+a file whose name is taken fails the import (NAME_TAKEN), and a failed import
+changes nothing. Media types are guessed from the names, as cp does. The
+format is what SRC is (a directory, an SQLite Archive, a ZIP file) unless
+--format says otherwise.
+
+Example:
+  amqhora import host:photos.zip /Photos")]
+    Import(ImportArgs),
+
+    /// Merge another copy of this container into this one
+    #[command(after_help = "\
+OTHER is a copy of the same container (made with cp, backup or clean-copy)
+that changed apart from this one. Both sides' changes end up here; OTHER does
+not change. What both changed is fixed and reported: a file changed in both
+keeps one head and the other as a branch (log shows it), a name taken twice
+gets a suffix such as ' (2)'. Merging again changes nothing.
+
+Example:
+  amqhora merge host:notes-laptop.amqhora")]
+    Merge(MergeArgs),
+
+    /// Serve the container to an LLM agent: Model Context Protocol over stdio
+    #[command(after_help = "\
+Reads JSON-RPC requests on stdin, one per line, and answers on stdout. The
+tools are the commands that read and change the tree, its versions and its
+metadata, plus read and write for text; each answers with the command's --json
+report. Only paths in the container are allowed (no host:), and nothing that
+deletes for good or touches keys is offered. --read-only offers only reading.
+
+Example, in an MCP client's configuration:
+  {\"command\": \"amqhora\", \"args\": [\"-f\", \"/path/notes.amqhora\", \"mcp\"]}")]
+    Mcp(McpArgs),
+
     /// Write the current content of files to stdout, streamed
     #[command(after_help = "Example:\n  amqhora cat /Docs/readme.md | less")]
     Cat(CatArgs),
@@ -518,6 +659,231 @@ pub struct StatArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct LogArgs {
+    /// The file
+    pub path: String,
+    /// Also versions in the trash
+    #[arg(short = 'a')]
+    pub all: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ShowArgs {
+    /// The file
+    pub path: String,
+    /// A label or a version's ID
+    pub version: String,
+    /// Write the version's content to stdout instead
+    #[arg(short = 'c', long)]
+    pub content: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DiffArgs {
+    /// The file
+    pub path: String,
+    /// The older version: a label or an ID
+    pub from: String,
+    /// The newer version [default: the current one]
+    pub to: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct RevertArgs {
+    /// The file
+    pub path: String,
+    /// The version whose content to write again: a label or an ID
+    pub version: String,
+    /// The comment of the new version
+    #[arg(short = 'm', long = "message", value_name = "TEXT")]
+    pub message: Option<String>,
+    /// The author of the new version
+    #[arg(long, value_name = "TEXT", env = "AMQHORA_AUTHOR")]
+    pub author: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct CheckoutArgs {
+    /// The file
+    pub path: String,
+    /// The version to make current: a label or an ID
+    pub version: String,
+}
+
+#[derive(Args, Debug)]
+pub struct TrashArgs {
+    #[command(subcommand)]
+    pub command: Option<TrashCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TrashCmd {
+    /// List the nodes in the trash by the path they had, and the versions in the trash
+    List,
+    /// Take a node, or with VERSION one version of a file, out of the trash
+    #[command(after_help = "\
+ITEM is the path a node had or its ID; with VERSION, ITEM is a file outside
+the trash and VERSION a label or ID of one of its versions.
+
+Example:
+  amqhora trash restore /Docs/draft.md
+  amqhora trash restore /Docs/readme.md 1.1")]
+    Restore(TrashRestoreArgs),
+    /// Delete a node in the trash and everything in it for good; asks first
+    #[command(after_help = "Example:\n  amqhora trash purge /Old --yes")]
+    Purge(TrashItemArgs),
+    /// Delete everything in the trash for good; asks first
+    #[command(after_help = "Example:\n  amqhora trash empty --yes")]
+    Empty(YesArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct TrashRestoreArgs {
+    /// The path the node had, or its ID
+    pub item: String,
+    /// A version of the file ITEM to restore instead
+    pub version: Option<String>,
+    /// Restore under this name instead of the old one
+    #[arg(long = "as", value_name = "NAME")]
+    pub name: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct TrashItemArgs {
+    /// The path the node had, or its ID
+    pub item: String,
+    #[command(flatten)]
+    pub yes: YesArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct YesArgs {
+    /// Do not ask; needed without a terminal
+    #[arg(long)]
+    pub yes: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct PropArgs {
+    /// PATH, then KEY and VALUE; with --container only KEY and VALUE
+    #[arg(value_name = "PATH KEY VALUE", num_args = 0..=3)]
+    pub args: Vec<String>,
+    /// The container's properties instead of a node's
+    #[arg(long)]
+    pub container: bool,
+    /// Remove KEY
+    #[arg(short = 'd', long = "delete")]
+    pub delete: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DescribeArgs {
+    /// The node [default: the container]
+    pub path: Option<String>,
+    /// Set the title: one line, when the name is not enough
+    #[arg(long, value_name = "TEXT")]
+    pub title: Option<String>,
+    /// Set the description: what it contains, for people
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
+    /// Set the purpose: why it exists and how to use it
+    #[arg(long, value_name = "TEXT")]
+    pub purpose: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct TablesArgs {
+    #[command(subcommand)]
+    pub command: Option<TablesCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TablesCmd {
+    /// List the registered tables, with whether the file has each
+    List,
+    /// Register a table, or change its entry
+    Register(TableRegisterArgs),
+    /// Remove a table's entry; the table stays
+    Remove(TableRemoveArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct TableRegisterArgs {
+    /// x_<vendor>_<name> or cache_<name>: a-z, 0-9 and _
+    pub name: String,
+    /// What it holds and how to use it
+    #[arg(long, value_name = "TEXT")]
+    pub purpose: String,
+    /// The app that maintains it
+    #[arg(long, value_name = "TEXT")]
+    pub owner: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct TableRemoveArgs {
+    /// The table's name
+    pub name: String,
+}
+
+#[derive(Args, Debug)]
+pub struct SearchArgs {
+    /// What to look for
+    #[arg(required_unless_present = "drop", conflicts_with = "drop")]
+    pub query: Option<String>,
+    /// The most hits, 1 to 1000
+    #[arg(short = 'n', long, value_name = "N", default_value_t = amqhora::DEFAULT_SEARCH_LIMIT)]
+    pub limit: usize,
+    /// Remove the index instead
+    #[arg(long)]
+    pub drop: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ExportArgs {
+    /// [FOLDER] DEST: the folder (default /) and a host: path
+    #[arg(value_name = "FOLDER DEST", num_args = 1..=2, required = true)]
+    pub args: Vec<String>,
+    /// The format instead of DEST's extension
+    #[arg(long, value_enum)]
+    pub format: Option<ArchiveFormat>,
+}
+
+#[derive(Args, Debug)]
+pub struct ImportArgs {
+    /// A host: path
+    pub src: String,
+    /// The folder to import into
+    #[arg(default_value = "/")]
+    pub into: String,
+    /// The format instead of what SRC is
+    #[arg(long, value_enum)]
+    pub format: Option<ArchiveFormat>,
+    /// Seal the names and content of everything imported
+    #[arg(long)]
+    pub seal: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct MergeArgs {
+    /// The other copy: a host: path
+    pub other: String,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub enum ArchiveFormat {
+    Folder,
+    Zip,
+    Sqlar,
+}
+
+#[derive(Args, Debug)]
+pub struct McpArgs {
+    /// Offer only the tools that read
+    #[arg(long)]
+    pub read_only: bool,
+}
+
+#[derive(Args, Debug)]
 pub struct CatArgs {
     /// The files to write out, in order
     #[arg(required = true)]
@@ -594,6 +960,9 @@ pub struct RmArgs {
     /// Ignore paths that do not exist
     #[arg(short = 'f')]
     pub force: bool,
+    /// Move this version of the one file to the trash instead: a label or an ID
+    #[arg(long, value_name = "VERSION", conflicts_with_all = ["recursive", "force"])]
+    pub version: Option<String>,
 }
 
 #[derive(Args, Debug)]

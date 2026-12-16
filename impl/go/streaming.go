@@ -50,8 +50,8 @@ var ErrContentChanged = errors.New("amqhora: the content changed while it was re
 // version OfVersion names, from StartAt or within ByteRange, read one chunk
 // at a time, so a large file never has to fit in memory. A file without
 // content reads as empty. Reading everything checks the content's hash at
-// the end: the last Read returns ErrCorrupt instead of io.EOF if it does not
-// match. Sealed chunks are opened and checked one by one. Like Read, it
+// the end: the last Read or NextChunk returns ErrCorrupt instead of io.EOF if
+// it does not match, unless TakeCheck took the check. Sealed chunks are opened and checked one by one. Like Read, it
 // returns ErrLocked for sealed content while the container is locked. A start
 // or end outside the content returns an error matching ErrInvalidArgument.
 //
@@ -60,12 +60,12 @@ var ErrContentChanged = errors.New("amqhora: the content changed while it was re
 // between its Reads; if they replace or remove the content, the reader fails
 // with ErrContentChanged. A chunk missing from content that is still there
 // is ErrCorrupt.
-func (c *Container) OpenReader(ctx context.Context, file ID, opts ...ReadOption) (io.ReadCloser, error) {
+func (c *Container) OpenReader(ctx context.Context, file ID, opts ...ReadOption) (*ContentReader, error) {
 	var o readOptions
 	for _, opt := range opts {
 		opt(&o)
 	}
-	var r *contentReader
+	var r *ContentReader
 	err := c.view(ctx, func() error {
 		n, err := c.file(ctx, file)
 		if err != nil {
@@ -86,7 +86,7 @@ func (c *Container) OpenReader(ctx context.Context, file ID, opts ...ReadOption)
 		if err != nil {
 			return err
 		}
-		r = &contentReader{c: c, ctx: ctx, hash: hash, size: v.Size, sealed: sealed}
+		r = &ContentReader{c: c, ctx: ctx, hash: hash, size: v.Size, sealed: sealed}
 		// only a whole read checks the hash. hmac.New keeps no reference
 		// to the key but pads derived from it, which Lock cannot wipe: the
 		// reader drops them at EOF and on Close, and they stay in memory
@@ -116,7 +116,7 @@ func (c *Container) OpenReader(ctx context.Context, file ID, opts ...ReadOption)
 		if o.hasEnd && o.end != 0 {
 			return nil, invalidArgument("end %d is not 0 for a file without content", o.end)
 		}
-		return &contentReader{err: io.EOF}, nil
+		return &ContentReader{err: io.EOF}, nil
 	}
 	r.start, r.stop = o.start, r.size
 	if o.hasEnd {
@@ -133,8 +133,10 @@ func (c *Container) OpenReader(ctx context.Context, file ID, opts ...ReadOption)
 	return r, nil
 }
 
-// contentReader reads content chunk by chunk; see OpenReader.
-type contentReader struct {
+// ContentReader reads content chunk by chunk; see OpenReader. It is an
+// io.ReadCloser, and NextChunk hands out whole chunks. Once a read fails,
+// every later read fails with the same error.
+type ContentReader struct {
 	c           *Container
 	ctx         context.Context
 	hash        []byte
@@ -152,7 +154,8 @@ type contentReader struct {
 
 var errReaderClosed = errors.New("amqhora: read from a closed content reader")
 
-func (r *contentReader) Read(p []byte) (int, error) {
+// Read reads the next bytes of the content, as io.Reader.
+func (r *ContentReader) Read(p []byte) (int, error) {
 	for len(r.buf) == 0 {
 		if r.err != nil {
 			return 0, r.err
@@ -166,7 +169,7 @@ func (r *contentReader) Read(p []byte) (int, error) {
 
 // next fills buf with the next part of the range, if any, or returns io.EOF
 // or an error.
-func (r *contentReader) next() error {
+func (r *ContentReader) next() error {
 	if r.seq >= len(r.sizes) || (r.hashing == nil && r.offset >= r.stop) {
 		return r.finish()
 	}
@@ -192,7 +195,7 @@ func (r *contentReader) next() error {
 // chunk reads and opens one chunk in one read transaction, so that the
 // chunk and the check whether its blob is still there see one state:
 // ErrContentChanged if the content is gone, ErrCorrupt if only the chunk is.
-func (r *contentReader) chunk(seq int, size int64) (data []byte, err error) {
+func (r *ContentReader) chunk(seq int, size int64) (data []byte, err error) {
 	c := r.c
 	err = c.view(r.ctx, func() error {
 		var found bool
@@ -225,7 +228,7 @@ func (r *contentReader) chunk(seq int, size int64) (data []byte, err error) {
 // finish checks the hash after a whole read and resets the hash state. The
 // reader then drops its reference to it, but an HMAC keeps its padded key
 // (derived from the data key) across Reset until it is garbage collected.
-func (r *contentReader) finish() error {
+func (r *ContentReader) finish() error {
 	if h := r.hashing; h != nil {
 		r.hashing = nil
 		sum := h.Sum(nil)
@@ -239,12 +242,85 @@ func (r *contentReader) finish() error {
 
 // Close ends reading; further Reads fail. It resets the hash state and drops
 // the reader's reference to it (an HMAC keeps its padded key across Reset).
-func (r *contentReader) Close() error {
+func (r *ContentReader) Close() error {
 	if r.hashing != nil {
 		r.hashing.Reset()
 		r.hashing = nil
 	}
 	r.buf, r.err = nil, errReaderClosed
+	return nil
+}
+
+// NextChunk returns the next part of the content as one slice: what is left
+// of the chunk read last, or the next chunk's part within the range; io.EOF
+// at the end. Unlike Read, it hands over the slice the chunk was read into
+// instead of copying it, so a server can send it as it is; the caller may
+// keep it. Read and NextChunk can be mixed; the checks, the errors and the
+// hash check at the end are the same.
+func (r *ContentReader) NextChunk() ([]byte, error) {
+	for len(r.buf) == 0 {
+		if r.err != nil {
+			return nil, r.err
+		}
+		r.err = r.next()
+	}
+	part := r.buf
+	r.buf = nil
+	return part, nil
+}
+
+// TakeCheck takes the hash check out of a reader that reads the whole
+// content and has not read yet: the reader then returns io.EOF at the end
+// without checking, and the caller writes every byte it read to the
+// ContentCheck instead, in order, and calls Finish. Hashing costs about as
+// much as reading, so a caller can run it in another goroutine while it
+// sends the content. It returns nil for a range, for empty content, and once
+// the reader has read.
+func (r *ContentReader) TakeCheck() *ContentCheck {
+	if r.hashing == nil || r.seq != 0 || r.err != nil {
+		return nil
+	}
+	check := &ContentCheck{hashing: r.hashing, hash: r.hash, size: r.size}
+	r.hashing = nil
+	return check
+}
+
+// ContentCheck is the hash check of a whole read, taken out of a
+// ContentReader with TakeCheck. Like the reader's, a check of sealed content
+// holds pads derived from the data key until Finish resets them.
+type ContentCheck struct {
+	hashing gohash.Hash // nil after Finish
+	hash    []byte
+	size    int64
+	seen    int64
+}
+
+// Write adds the next bytes the reader returned; it never fails.
+func (k *ContentCheck) Write(p []byte) (int, error) {
+	if k.hashing != nil {
+		k.hashing.Write(p)
+		k.seen += int64(len(p))
+	}
+	return len(p), nil
+}
+
+var errCheckFinished = errors.New("amqhora: the content check is finished")
+
+// Finish returns ErrCorrupt unless the bytes written are the whole content
+// and match its hash, as the reader's last Read would have reported it. It
+// resets the hash state; a second call returns an error that is not an
+// *Error.
+func (k *ContentCheck) Finish() error {
+	h := k.hashing
+	if h == nil {
+		return errCheckFinished
+	}
+	k.hashing = nil
+	sum := h.Sum(nil)
+	h.Reset()
+	if k.seen != k.size || !hmac.Equal(sum, k.hash) {
+		return fail(CodeCorrupt, "content %x does not match its hash", k.hash)
+	}
 	return nil
 }
 
@@ -262,6 +338,17 @@ var stagingTables atomic.Int64
 // same content. If the data key changes meanwhile, sealed content fails with
 // ErrLocked. An error from r is returned as it is.
 func (c *Container) WriteFrom(ctx context.Context, file ID, r io.Reader, mediaType string, opts ...VersionOption) (ID, error) {
+	return c.WriteFromWith(ctx, file, r, mediaType, nil, opts...)
+}
+
+// WriteFromWith is WriteFrom that also runs then in the transaction that
+// makes the version, after it, with the version's ID: what then writes
+// commits with the version, or neither does. An error from then rolls the
+// version back and is returned; so does a panic, which goes on. then must not
+// call the container, whose lock it runs under; tx offers what it can do
+// instead. A nil then is WriteFrom.
+func (c *Container) WriteFromWith(ctx context.Context, file ID, r io.Reader, mediaType string,
+	then func(tx *WriteTx, version ID) error, opts ...VersionOption) (ID, error) {
 	note := buildNote(opts)
 	var vid ID
 	var now int64
@@ -270,7 +357,12 @@ func (c *Container) WriteFrom(ctx context.Context, file ID, r io.Reader, mediaTy
 			vid, now = c.ids.NextID(), c.now()
 		}
 		p, err := c.checkWrite(ctx, vid, file, nil, mediaType, note, src, now)
-		return func() error { return c.applyWrite(ctx, p) }, err
+		return func() error {
+			if err := c.applyWrite(ctx, p); err != nil || then == nil {
+				return err
+			}
+			return c.runThen(ctx, now, func(tx *WriteTx) error { return then(tx, vid) })
+		}, err
 	})
 	if err != nil {
 		return ID{}, err
@@ -287,6 +379,14 @@ func (c *Container) WriteFrom(ctx context.Context, file ID, r io.Reader, mediaTy
 // from r is returned as it is.
 func (c *Container) CreateFileFrom(ctx context.Context, parent ID, name string, r io.Reader, mediaType string,
 	opts ...FileOption) (ID, error) {
+	return c.CreateFileFromWith(ctx, parent, name, r, mediaType, nil, opts...)
+}
+
+// CreateFileFromWith is CreateFileFrom that also runs then in the
+// transaction that makes the file, after it, with the IDs of the file and
+// its version, as WriteFromWith does.
+func (c *Container) CreateFileFromWith(ctx context.Context, parent ID, name string, r io.Reader, mediaType string,
+	then func(tx *WriteTx, file, version ID) error, opts ...FileOption) (ID, error) {
 	var o nodeOptions
 	var note versionNote
 	for _, opt := range opts {
@@ -299,7 +399,12 @@ func (c *Container) CreateFileFrom(ctx context.Context, parent ID, name string, 
 			id, vid, now = c.ids.NextID(), c.ids.NextID(), c.now()
 		}
 		p, err := c.checkCreateWithContent(ctx, id, vid, parent, name, o.sealed, mediaType, note, src, now)
-		return func() error { return c.applyCreateWithContent(ctx, p) }, err
+		return func() error {
+			if err := c.applyCreateWithContent(ctx, p); err != nil || then == nil {
+				return err
+			}
+			return c.runThen(ctx, now, func(tx *WriteTx) error { return then(tx, id, vid) })
+		}, err
 	})
 	if err != nil {
 		return ID{}, err
@@ -307,15 +412,74 @@ func (c *Container) CreateFileFrom(ctx context.Context, parent ID, name string, 
 	return id, nil
 }
 
-// stream is the two passes of WriteFrom and CreateFileFrom. check runs the
-// operation's checks; without a source (src nil) it is the first pass, in a
-// read transaction, and draws the IDs and the time. Then r is staged without
-// the lock, and in one write transaction check runs again with the staged
-// content and the function it returns makes the change.
+// WriteTx is the transaction of WriteFromWith and CreateFileFromWith, for
+// what an app writes with a version: its own rows, and settings of the file.
+// Everything commits with the version, or nothing does. It is valid only
+// while the function it is passed to runs.
+type WriteTx struct {
+	c   *Container // nil once the function returned
+	now int64
+}
+
+var errWriteTxDone = errors.New("amqhora: the write transaction is over")
+
+// runThen runs then with a WriteTx of the write transaction; the caller
+// holds the lock.
+func (c *Container) runThen(ctx context.Context, now int64, then func(tx *WriteTx) error) error {
+	tx := &WriteTx{c: c, now: now}
+	defer func() { tx.c = nil }()
+	return then(tx)
+}
+
+// Exec runs one SQL statement in the transaction and returns the number of
+// rows it changed. It may read any table, but write only the app's own
+// tables, named x_… or cache_… (rule R12): anything else, and any change to
+// the schema, returns an error matching ErrInvalidArgument before it runs,
+// since it would skip the package's checks. SQLite's authorizer enforces
+// this while the statement is compiled.
+func (tx *WriteTx) Exec(ctx context.Context, query string, args ...any) (int64, error) {
+	c := tx.c
+	if c == nil {
+		return 0, errWriteTxDone
+	}
+	// checked when it is compiled, so not a cached statement; the flag stays
+	// set while it runs, in case SQLite compiles it again
+	c.appOnly.Store(true)
+	defer c.appOnly.Store(false)
+	stmt, err := c.conn.Conn.PrepareContext(ctx, query)
+	if err != nil {
+		return 0, invalidArgument("%s: %v", query, err)
+	}
+	defer stmt.Close()
+	res, err := stmt.ExecContext(ctx, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SetKeepCopies is Container.SetKeepCopies, with its checks, in this
+// transaction.
+func (tx *WriteTx) SetKeepCopies(ctx context.Context, file ID, copies int) error {
+	if tx.c == nil {
+		return errWriteTxDone
+	}
+	return tx.c.setKeepCopies(ctx, file, copies, tx.now)
+}
+
+// stream is the two passes of WriteFromWith and CreateFileFromWith. check
+// runs the operation's checks; without a source (src nil) it is the first
+// pass, in a read transaction or inside an open group of writes, and draws
+// the IDs and the time. Then r is staged without the lock, and in one write
+// (grouped) check runs again with the staged content and the function it
+// returns makes the change. Meanwhile the write counts as coming, so that
+// writes before it leave their group open for it.
 func (c *Container) stream(ctx context.Context, r io.Reader, note versionNote,
 	check func(src *contentSource) (apply func() error, err error)) error {
+	coming := c.groups.come()
+	defer coming.arrive()
 	var key stagingKey
-	err := c.view(ctx, func() error {
+	err := c.viewJoining(ctx, func() error {
 		runFirstPassHook()
 		if _, err := check(nil); err != nil {
 			return err
@@ -331,9 +495,10 @@ func (c *Container) stream(ctx context.Context, r io.Reader, note versionNote,
 	if err != nil {
 		return err
 	}
+	// dropping the table takes the lock, which the write released
 	defer st.drop(ctx)
 	src := st.source(ctx)
-	return c.writeTx(ctx, func() error {
+	return c.grouped(ctx, coming, func() error {
 		apply, err := check(&src)
 		if err != nil {
 			return err
@@ -376,15 +541,17 @@ func (c *Container) newStagingTable(ctx context.Context) (*stagingTable, error) 
 }
 
 // exec runs one statement on the staging table under the lock, taken with
-// acquire: staged content needs no data key, so the query for a stale one
+// acquireJoining: staged content needs no data key, so the query for a stale one
 // would only cost a read per chunk, and could keep drop from running.
 func (t *stagingTable) exec(ctx context.Context, query string, args ...any) error {
-	unlock, err := t.c.acquire(ctx)
+	// temporary, so it may run inside a group of writes
+	unlock, err := t.c.acquireJoining(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	_, err = t.c.conn.ExecContext(ctx, query, args...)
+	t.c.settleAfter(err)
 	return err
 }
 

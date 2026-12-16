@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use amqhora::{
-    Code, Container, CreateOptions, Error, FORMAT_VERSION, Id, IdSource, OpenOptions, UuidV7Source, valid_name,
+    AppConnectionOptions, Code, Container, CreateOptions, Error, FORMAT_VERSION, Id, IdSource, OpenOptions,
+    UuidV7Source, valid_name,
 };
 use common::*;
 
@@ -447,6 +448,29 @@ fn app_connection_cannot_break_the_limits_of_core_tables() {
 fn app_connection_needs_a_file() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();
     assert!(matches!(c.open_app_connection(), Err(Error::InvalidArgument(_))));
+}
+
+/// The journal mode the file's header records, as a new connection sees it.
+fn file_journal_mode(path: &std::path::Path) -> String {
+    let probe = rusqlite::Connection::open(path).unwrap();
+    probe.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap()
+}
+
+// An app connection opened in WAL mode holds the WAL from the start: a
+// container that closes before the app connection used it leaves the file in
+// WAL mode (R6 switches back only for the last connection), and the last
+// close switches it back.
+#[test]
+fn app_connection_in_wal_mode_keeps_it_until_it_closes() {
+    let t = temp_path("fresh-wal.amqhora");
+    let c = Container::create(&t.path, CreateOptions::new()).unwrap();
+    let db = c.open_app_connection_with(AppConnectionOptions::new().wal(true)).unwrap();
+    assert_eq!(file_journal_mode(&t.path), "wal");
+    c.close().unwrap();
+    assert_eq!(file_journal_mode(&t.path), "wal");
+    drop(db);
+    drop(open(&t.path).unwrap());
+    assert_eq!(file_journal_mode(&t.path), "delete");
 }
 
 #[test]

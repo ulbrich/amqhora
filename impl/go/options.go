@@ -23,6 +23,7 @@ type openOptions struct {
 	random                   io.Reader
 	argonMemory, argonPasses uint32
 	argonSet                 bool // by WithArgon2, checked by check
+	fullSync                 bool
 }
 
 type createOptions struct {
@@ -98,6 +99,16 @@ func WithArgon2(memoryKiB, passes uint32) Option {
 	})
 }
 
+// WithFullSync makes every commit reach the disk itself on macOS and iOS,
+// not only the drive's cache (PRAGMA fullfsync and checkpoint_fullfsync):
+// there a plain fsync leaves the data in the drive's cache, where a power
+// failure loses it. A full sync takes milliseconds instead of microseconds.
+// Other systems flush with every fsync already and ignore it. Default: off,
+// as in SQLite. The connections of OpenAppDB get the same setting.
+func WithFullSync(on bool) Option {
+	return sharedOption(func(o *openOptions) { o.fullSync = on })
+}
+
 // check returns an error matching ErrInvalidArgument for an option out of
 // range.
 func (o *openOptions) check() error {
@@ -140,4 +151,21 @@ func buildOpenOptions(opts []OpenOption) openOptions {
 	}
 	o.defaults()
 	return o
+}
+
+// AppDBOption configures OpenAppDB.
+type AppDBOption func(*appDBOptions)
+
+type appDBOptions struct {
+	wal bool
+}
+
+// WithWAL puts the file in WAL mode, so that readers and the one writer do
+// not wait for each other, and opens the WAL at once. A connection that only
+// switched holds no lock until its first read, so a container closing in
+// between would see no other connection and switch the file back to DELETE
+// (rule R6). Opened this way, the file stays in WAL mode while a connection
+// of the pool is open: keep at least one idle (the default keeps two).
+func WithWAL() AppDBOption {
+	return func(o *appDBOptions) { o.wal = true }
 }

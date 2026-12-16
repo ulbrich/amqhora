@@ -898,7 +898,7 @@ the row says so, by unit tests); 📐 designed in this document, not implemented
 | App properties | `set_property`, `remove_property`, `property`, `properties` | ✅ |
 | Node properties | `set_node_property`, `remove_node_property`, `node_property`, `node_properties` (2.8) | ✅ |
 | Extension tables | `register_extension`, `remove_extension`, `extension`, `extensions` (2.14) | ✅ |
-| Extension tables | `open_app_connection`: the app's own connection on the container's file, for its tables (5, "Writing app tables through your own connection"); `close` switches a file in WAL mode back to `DELETE` when it is the last connection (R6); unit-tested | ✅ |
+| Extension tables | `open_app_connection`: the app's own connection on the container's file, for its tables (5, "Writing app tables through your own connection"); `close` switches a file in WAL mode back to `DELETE` when it is the last connection (R6); a WAL option that switches and opens the WAL at once, so that no `close` switches back under it; unit-tested | ✅ |
 | Search | `search(query, limit)`, `refresh_search`, `drop_search` (2.14) | ✅ |
 | Reading the tree | `node`, `children`, `is_in_trash`, `node_at(path)`, `path_of` | ✅ |
 | Reading the tree | `role(id)`: the node's role, if any; `CORRUPT` for one that is not UTF-8; unit-tested | ✅ |
@@ -1350,7 +1350,12 @@ others), so the app keeps the rules itself:
   closed container) is in `journal_mode = DELETE`. Switching back needs the
   file to itself. The libraries' `close` switches a file in WAL mode back
   when no other connection has it open, without waiting; so close the app's
-  connections first. For a backup of a file that stays open, `VACUUM INTO`
+  connections first. SQLite sees another connection only once it has read
+  in WAL mode: one that has just run `PRAGMA journal_mode = WAL` holds no
+  lock yet, so a `close` in between switches the file back under it. The
+  libraries' app connection takes a WAL option that switches and reads at
+  once (`open_app_connection` with `wal`); an app that switches by hand
+  reads right after. For a backup of a file that stays open, `VACUUM INTO`
   a new file and check its journal mode, as the command line's
   `amqhora backup` does.
 - **A separate process.** Two copies of SQLite in one process MUST NOT open

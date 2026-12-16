@@ -32,7 +32,7 @@ func newDBConn(conn *sql.Conn) *dbConn {
 }
 
 // cachedPrefixes are the statements the cache keeps.
-var cachedPrefixes = []string{"SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "REPLACE", "BEGIN", "COMMIT", "ROLLBACK"}
+var cachedPrefixes = []string{"SELECT", "INSERT", "UPDATE", "DELETE", "WITH", "REPLACE", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE"}
 
 // cacheable reports whether query is a statement the cache keeps.
 func cacheable(query string) bool {

@@ -4,13 +4,16 @@
 //! when they are empty; a key ending in `/` names a folder itself.
 
 use std::cell::RefCell;
-use std::io::{self, Read};
+use std::collections::BTreeMap;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::rc::Rc;
 
 use amqhora::{Container, Id, Kind, Node, NodeOptions, ReadOptions, WriteTx};
 use md5::{Digest, Md5};
+use serde::{Deserialize, Serialize};
 
 use crate::conditions::{Conditions, Verdict};
+use crate::sealed_spool::SealedFile;
 use crate::store::Bucket;
 
 /// The node property that marks a folder a write made on the way.
@@ -21,6 +24,56 @@ pub const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
 
 /// The ETag of empty content: the MD5 of no bytes.
 pub const EMPTY_ETAG: &str = "d41d8cd98f00b204e9800998ecf8427e";
+
+/// The largest user metadata S3 accepts: keys and values, in bytes.
+pub const MAX_METADATA_BYTES: usize = 2048;
+
+/// What S3 keeps with an object besides its content and media type: the
+/// headers a GET returns as they were given, and the user metadata
+/// (`x-amz-meta-*`, keys without the prefix). Kept per version.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Headers {
+    pub cache_control: Option<String>,
+    pub content_disposition: Option<String>,
+    pub content_encoding: Option<String>,
+    pub content_language: Option<String>,
+    /// An HTTP date, e.g. `Fri, 15 Jan 2027 08:00:00 GMT`.
+    pub expires: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl Headers {
+    pub fn is_empty(&self) -> bool {
+        *self == Headers::default()
+    }
+}
+
+const STORE_HEADERS: &str = "INSERT OR REPLACE INTO x_amqhorad_headers (version_id, cache_control, \
+                             content_disposition, content_encoding, content_language, expires, metadata) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?)";
+
+/// The headers stored with `version`; none without a row.
+fn headers(b: &Bucket, version: Id) -> Headers {
+    b.reader().sql(|db| {
+        db.query_row(
+            "SELECT cache_control, content_disposition, content_encoding, content_language, expires, metadata \
+             FROM x_amqhorad_headers WHERE version_id = ?",
+            [&version.as_bytes()[..]],
+            |r| {
+                let metadata: Option<String> = r.get(5)?;
+                Ok(Headers {
+                    cache_control: r.get(0)?,
+                    content_disposition: r.get(1)?,
+                    content_encoding: r.get(2)?,
+                    content_language: r.get(3)?,
+                    expires: r.get(4)?,
+                    metadata: metadata.and_then(|m| serde_json::from_str(&m).ok()).unwrap_or_default(),
+                })
+            },
+        )
+        .unwrap_or_default()
+    })
+}
 
 /// Why an object operation failed.
 #[derive(Debug)]
@@ -37,6 +90,9 @@ pub enum ObjectError {
     NoSuchVersion,
     /// A condition of the request fails.
     PreconditionFailed,
+    /// Headers or user metadata for an encrypted bucket, where they would be
+    /// stored in plain text.
+    HeadersInSealedBucket,
     /// The library failed.
     Library(amqhora::Error),
     /// Reading the content failed.
@@ -100,6 +156,8 @@ pub struct ObjectInfo {
     pub media_type: String,
     /// Unix milliseconds.
     pub modified: i64,
+    /// Boxed: most objects have none, and listings hold many.
+    pub headers: Box<Headers>,
 }
 
 /// The node at `key`, if there is one outside the trash.
@@ -141,6 +199,7 @@ pub fn folder_info(node: &Node) -> ObjectInfo {
         etag: EMPTY_ETAG.into(),
         media_type: DEFAULT_MEDIA_TYPE.into(),
         modified: node.changed_at,
+        headers: Box::default(),
     }
 }
 
@@ -167,6 +226,7 @@ pub fn info(b: &Bucket, node: &Node) -> Result<ObjectInfo, ObjectError> {
             etag: EMPTY_ETAG.into(),
             media_type: DEFAULT_MEDIA_TYPE.into(),
             modified: node.updated_at,
+            headers: Box::default(),
         });
     };
     version_info(b, node.id, head)
@@ -185,6 +245,7 @@ pub fn version_info(b: &Bucket, node: Id, version: Id) -> Result<ObjectInfo, Obj
         etag: etag(b, &v),
         media_type: v.media_type.clone(),
         modified: v.created_at,
+        headers: Box::new(headers(b, v.id)),
     })
 }
 
@@ -302,10 +363,14 @@ pub fn put(
     key: &str,
     content: impl Read,
     media_type: &str,
+    headers: &Headers,
     etag: Option<String>,
     conditions: &Conditions,
 ) -> Result<ObjectInfo, ObjectError> {
     let parsed = parse_key(key)?;
+    if b.sealed && !headers.is_empty() {
+        return Err(ObjectError::HeadersInSealedBucket);
+    }
     let _held = b.lock_key(key);
     if conditions.any() {
         let current = match lookup(b, key) {
@@ -320,7 +385,7 @@ pub fn put(
             return Err(ObjectError::PreconditionFailed);
         }
     }
-    write(b, &parsed, content, media_type, etag)
+    write(b, &parsed, content, media_type, headers, etag)
 }
 
 /// [`put`] without conditions.
@@ -329,6 +394,7 @@ fn write(
     key: &Key<'_>,
     content: impl Read,
     media_type: &str,
+    headers: &Headers,
     etag: Option<String>,
 ) -> Result<ObjectInfo, ObjectError> {
     let c = &b.container;
@@ -359,7 +425,24 @@ fn write(
             return Ok(());
         }
         let etag = etag.unwrap_or_else(|| sum.hex());
-        tx.execute(STORE_ETAG, (&version.as_bytes()[..], etag)).map(|_| ())
+        tx.execute(STORE_ETAG, (&version.as_bytes()[..], etag))?;
+        if !headers.is_empty() {
+            let h = headers;
+            let metadata = (!h.metadata.is_empty()).then(|| serde_json::to_string(&h.metadata).unwrap_or_default());
+            tx.execute(
+                STORE_HEADERS,
+                (
+                    &version.as_bytes()[..],
+                    &h.cache_control,
+                    &h.content_disposition,
+                    &h.content_encoding,
+                    &h.content_language,
+                    &h.expires,
+                    metadata,
+                ),
+            )?;
+        }
+        Ok(())
     };
     let version = match find(view.container, key)? {
         Some(n) if n.kind != Kind::File => {
@@ -392,14 +475,81 @@ pub fn read_error(e: io::Error) -> ObjectError {
     }
 }
 
+/// A temporary file of content on its way into a bucket: plain, or in an
+/// encrypted bucket sealed under a random key of its own, so that the
+/// content is never on the disk in plain text.
+pub enum Spooled {
+    Plain(std::fs::File),
+    Sealed(SealedFile),
+}
+
+impl Spooled {
+    /// A new, empty spool file for bucket `b`.
+    pub fn new(b: &Bucket) -> io::Result<Spooled> {
+        Ok(if b.sealed {
+            Spooled::Sealed(SealedFile::temp_in(&b.spool)?)
+        } else {
+            Spooled::Plain(tempfile::tempfile_in(&b.spool)?)
+        })
+    }
+
+    pub fn write_at(&mut self, pos: u64, data: &[u8]) -> io::Result<()> {
+        match self {
+            Spooled::Plain(f) => f.seek(SeekFrom::Start(pos)).and_then(|_| f.write_all(data)),
+            Spooled::Sealed(f) => f.write_at(pos, data),
+        }
+    }
+
+    pub fn read_at(&mut self, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Spooled::Plain(f) => f.seek(SeekFrom::Start(pos)).and_then(|_| f.read(buf)),
+            Spooled::Sealed(f) => f.read_at(pos, buf),
+        }
+    }
+}
+
+impl Read for Spooled {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Spooled::Plain(f) => f.read(buf),
+            Spooled::Sealed(f) => f.read(buf),
+        }
+    }
+}
+
+impl Write for Spooled {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Spooled::Plain(f) => f.write(buf),
+            Spooled::Sealed(f) => f.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Spooled::Plain(f) => f.flush(),
+            Spooled::Sealed(f) => f.flush(),
+        }
+    }
+}
+
+impl Seek for Spooled {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        match self {
+            Spooled::Plain(f) => f.seek(to),
+            Spooled::Sealed(f) => f.seek(to),
+        }
+    }
+}
+
 /// The content of one version of a file (the current one if `None`) in a
 /// temporary file, for a copy: the read is over before the write begins.
-pub fn spool(b: &Bucket, file: Id, version: Option<Id>) -> Result<std::fs::File, ObjectError> {
-    let mut out = tempfile::tempfile_in(&b.spool).map_err(ObjectError::Io)?;
+pub fn spool(b: &Bucket, file: Id, version: Option<Id>) -> Result<Spooled, ObjectError> {
+    let mut out = Spooled::new(b).map_err(ObjectError::Io)?;
     let view = b.reader();
     let mut reader = view.container.open_reader(file, read_options(version, None))?;
     io::copy(&mut reader, &mut out).map_err(read_error)?;
-    io::Seek::rewind(&mut out).map_err(ObjectError::Io)?;
+    out.rewind().map_err(ObjectError::Io)?;
     Ok(out)
 }
 

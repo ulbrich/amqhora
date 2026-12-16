@@ -11,8 +11,8 @@ that no used string starts with as `p.b.`. Such a `b` is among the first
 applies (`free_branch_exists`). Every operation keeps the invariant
 (`op_vstrInv`), so every container has it (`reachable_versionStrings_unique`).
 
-Not proven here: that version strings are valid, at most 255 bytes, have an
-odd number of parts and descend from their parent's.
+That version strings are valid, at most 255 bytes, have an odd number of
+parts and descend from their parent's is `VFormInv` (`ProofsVersionForm.lean`).
 -/
 import Amqhora.ProofsVersions
 

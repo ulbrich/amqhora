@@ -105,7 +105,7 @@ fn sealed_names_while_locked() {
 fn json_usage_errors() {
     let e = Env::init();
     for args in
-        [&["--json", "ls", "host:x"][..], &["--json", "cp", "server:a", "/b"], &["--json", "mv", "host:a", "/b"]]
+        [&["--json", "ls", "host:x"][..], &["--json", "cp", "server:a", "/b"], &["--json", "mv", "host:a", "host:b"]]
     {
         let out = e.run(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");

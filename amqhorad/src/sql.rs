@@ -23,6 +23,8 @@ use serde_json::{Value, json};
 use crate::access::Who;
 use crate::store::{Bucket, Store, StoreError};
 
+pub mod ws;
+
 /// How many idle connections a bucket keeps for requests without a stream.
 const POOL: usize = 64;
 
@@ -75,6 +77,20 @@ pub struct Guarded {
     /// last in autocommit: registered and unregistered then.
     made: HashSet<String>,
     gone: HashSet<String>,
+    /// Whether it runs a group of writes ([`SqlGroup`]): the group's
+    /// transaction is SQLite's, and a pipeline's own BEGIN … COMMIT is a
+    /// savepoint in it.
+    in_group: bool,
+    /// Whether that savepoint is open: the pipeline's transaction, as far
+    /// as the pipeline can tell.
+    job_tx: bool,
+}
+
+impl Guarded {
+    /// Whether the connection is in autocommit as its pipeline sees it.
+    fn autocommit(&self) -> bool {
+        if self.in_group { !self.job_tx } else { self.conn.is_autocommit() }
+    }
 }
 
 /// Whether a table is the app's.
@@ -195,7 +211,16 @@ impl Guarded {
         let s = seen.clone();
         conn.authorizer(Some(move |ctx: AuthContext<'_>| authorize(ctx, &s))).map_err(|e| e.to_string())?;
         conn.set_prepared_statement_cache_capacity(64);
-        Ok(Guarded { conn, gate: b.sql_gate.clone(), holding: false, seen, made: HashSet::new(), gone: HashSet::new() })
+        Ok(Guarded {
+            conn,
+            gate: b.sql_gate.clone(),
+            holding: false,
+            seen,
+            made: HashSet::new(),
+            gone: HashSet::new(),
+            in_group: false,
+            job_tx: false,
+        })
     }
 
     /// Lets the next writer go, if this connection was first.
@@ -281,29 +306,72 @@ fn first_word(sql: &str) -> String {
     sql.trim_start().chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_ascii_uppercase()
 }
 
-/// Whether a pipeline can run in a group: it only writes rows, in
-/// autocommit, and asks nothing about the connection's state. Statements are
-/// judged by their first word; one that is not plainly a write runs alone.
+/// A statement that begins, commits or rolls back a transaction.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tx {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+/// Which of [`Tx`] `sql` is, if it is one plainly: `BEGIN [DEFERRED |
+/// IMMEDIATE | EXCLUSIVE] [TRANSACTION]`, `COMMIT` or `END [TRANSACTION]`,
+/// `ROLLBACK [TRANSACTION]` (not `ROLLBACK TO`), with or without a `;`.
+fn tx_word(sql: &str) -> Option<Tx> {
+    let words: Vec<String> =
+        sql.trim().trim_end_matches(';').split_whitespace().map(|w| w.to_ascii_uppercase()).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let words = match words.split_last() {
+        Some((&"TRANSACTION", rest)) if !rest.is_empty() => rest,
+        _ => &words[..],
+    };
+    match words {
+        ["BEGIN"] | ["BEGIN", "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE"] => Some(Tx::Begin),
+        ["COMMIT"] | ["END"] => Some(Tx::Commit),
+        ["ROLLBACK"] => Some(Tx::Rollback),
+        _ => None,
+    }
+}
+
+/// Whether a pipeline can run in a group: it only writes rows, and asks
+/// nothing about the connection's state, in autocommit or in transactions
+/// that end in the batch that begins them (as libSQL clients send a write
+/// transaction: BEGIN first, then writes and COMMIT, and last a ROLLBACK
+/// unless in autocommit). Statements are judged by their first word; one
+/// that is not plainly a write runs alone.
 fn groupable(requests: &[Value], sqls: &HashMap<i64, String>) -> bool {
     let mut sqls = sqls.clone();
     let mut writes = 0;
-    let writes_rows = |stmt: &Value, sqls: &HashMap<i64, String>| {
-        let sql = match (stmt["sql"].as_str(), stmt["sql_id"].as_i64()) {
-            (Some(s), _) => Some(s),
-            (None, Some(id)) => sqls.get(&id).map(String::as_str),
-            _ => None,
-        };
-        sql.is_some_and(|s| matches!(first_word(s).as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE"))
+    let sql_of = |stmt: &Value, sqls: &HashMap<i64, String>| match (stmt["sql"].as_str(), stmt["sql_id"].as_i64()) {
+        (Some(s), _) => Some(s.to_string()),
+        (None, Some(id)) => sqls.get(&id).cloned(),
+        _ => None,
     };
+    let writes_rows = |sql: &str| matches!(first_word(sql).as_str(), "INSERT" | "UPDATE" | "DELETE" | "REPLACE");
+    let rollback_unless_done = json!({"type": "not", "cond": {"type": "is_autocommit"}});
     for req in requests {
         match req["type"].as_str() {
-            Some("execute") if writes_rows(&req["stmt"], &sqls) => writes += 1,
+            Some("execute") if sql_of(&req["stmt"], &sqls).is_some_and(|s| writes_rows(&s)) => writes += 1,
             Some("batch") => {
                 let steps = req["batch"]["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
-                let fine = steps.iter().all(|step| {
-                    writes_rows(&step["stmt"], &sqls) && !step["condition"].to_string().contains("is_autocommit")
-                });
-                if !fine || steps.is_empty() {
+                let Some(first) = steps.first() else { return false };
+                let txn = sql_of(&first["stmt"], &sqls).and_then(|s| tx_word(&s)) == Some(Tx::Begin);
+                let last = steps.len() - 1;
+                for (i, step) in steps.iter().enumerate() {
+                    let Some(sql) = sql_of(&step["stmt"], &sqls) else { return false };
+                    let asks = step["condition"].to_string().contains("is_autocommit");
+                    let fine = match (txn, tx_word(&sql)) {
+                        (true, Some(Tx::Begin)) => i == 0 && step["condition"].is_null(),
+                        (true, Some(Tx::Commit)) => i > 0 && i < last && !asks,
+                        (true, Some(Tx::Rollback)) => i == last && step["condition"] == rollback_unless_done,
+                        (_, None) => writes_rows(&sql) && !asks,
+                        (false, Some(_)) => false,
+                    };
+                    if !fine {
+                        return false;
+                    }
+                }
+                if txn && sql_of(&steps[last]["stmt"], &sqls).and_then(|s| tx_word(&s)) != Some(Tx::Rollback) {
                     return false;
                 }
                 writes += 1;
@@ -461,19 +529,162 @@ fn schema_change(
 
 /// Runs one statement: its result, or an error.
 fn execute(g: &mut Guarded, stmt: &Value, sqls: &HashMap<i64, String>) -> Result<Value, Value> {
-    let sql = match (stmt["sql"].as_str(), stmt["sql_id"].as_i64()) {
-        (Some(s), _) => s.to_string(),
-        (None, Some(id)) => {
-            sqls.get(&id).cloned().ok_or_else(|| error(format!("no stored SQL {id}"), "SQL_NO_STATEMENT"))?
-        }
-        _ => return Err(error("a statement needs sql or sql_id", "SQL_NO_STATEMENT")),
-    };
+    let sql = statement_sql(stmt, sqls)?;
+    if g.in_group {
+        return execute_in_group(g, &sql, stmt);
+    }
     run(g, &sql, &stmt["args"], &stmt["named_args"], stmt["want_rows"].as_bool().unwrap_or(true))
 }
 
+/// How many deferred foreign key violations the connection's transaction
+/// holds: SQLite fails a COMMIT while there are any.
+fn deferred_violations(conn: &Connection) -> i32 {
+    let (mut now, mut highest) = (0, 0);
+    // SAFETY: the handle is the open connection's, and the call only reads
+    // a counter of it.
+    unsafe {
+        rusqlite::ffi::sqlite3_db_status(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_DBSTATUS_DEFERRED_FKS,
+            &mut now,
+            &mut highest,
+            0,
+        );
+    }
+    now
+}
+
+/// The error of a COMMIT that deferred foreign keys refuse, as SQLite gives
+/// it.
+fn deferred_failed(g: &Guarded) -> Value {
+    let e = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+        Some("FOREIGN KEY constraint failed".into()),
+    );
+    sql_error(g, e)
+}
+
+/// The result of a statement that changes no rows and returns none.
+fn empty_result() -> Value {
+    json!({"cols": [], "rows": [], "affected_row_count": 0, "last_insert_rowid": null, "rows_read": 0, "rows_written": 0})
+}
+
+/// Runs a statement of a pipeline in a group as it would run alone. The
+/// pipeline's BEGIN, COMMIT and ROLLBACK open, release and roll back a
+/// savepoint, and COMMIT fails as SQLite's would if deferred foreign keys
+/// are broken. A statement in autocommit runs in a savepoint of its own, so
+/// that a deferred violation undoes it alone, as its own commit would.
+fn execute_in_group(g: &mut Guarded, sql: &str, stmt: &Value) -> Result<Value, Value> {
+    let batch = |g: &Guarded, sql: &str| g.conn.execute_batch(sql).map_err(|e| sql_error(g, e));
+    match tx_word(sql) {
+        Some(Tx::Begin) if g.job_tx => Err(error("cannot start a transaction within a transaction", "SQLITE_ERROR")),
+        Some(Tx::Begin) => {
+            batch(g, "SAVEPOINT amqhorad_job")?;
+            g.job_tx = true;
+            Ok(empty_result())
+        }
+        Some(Tx::Commit) if !g.job_tx => Err(error("cannot commit - no transaction is active", "SQLITE_ERROR")),
+        Some(Tx::Commit) => {
+            if deferred_violations(&g.conn) > 0 {
+                // the transaction stays open, as after SQLite's failed COMMIT
+                return Err(deferred_failed(g));
+            }
+            batch(g, "RELEASE amqhorad_job")?;
+            g.job_tx = false;
+            Ok(empty_result())
+        }
+        Some(Tx::Rollback) if !g.job_tx => Err(error("cannot rollback - no transaction is active", "SQLITE_ERROR")),
+        Some(Tx::Rollback) => {
+            batch(g, "ROLLBACK TO amqhorad_job; RELEASE amqhorad_job")?;
+            g.job_tx = false;
+            Ok(empty_result())
+        }
+        None if g.job_tx => {
+            run(g, sql, &stmt["args"], &stmt["named_args"], stmt["want_rows"].as_bool().unwrap_or(true))
+        }
+        None => {
+            batch(g, "SAVEPOINT amqhorad_stmt")?;
+            let mut r = run(g, sql, &stmt["args"], &stmt["named_args"], stmt["want_rows"].as_bool().unwrap_or(true));
+            if r.is_ok() && deferred_violations(&g.conn) > 0 {
+                r = Err(deferred_failed(g));
+            }
+            let end =
+                if r.is_ok() { "RELEASE amqhorad_stmt" } else { "ROLLBACK TO amqhorad_stmt; RELEASE amqhorad_stmt" };
+            batch(g, end)?;
+            r
+        }
+    }
+}
+
+/// The SQL a statement names: its own, or stored under its `sql_id`.
+fn statement_sql(stmt: &Value, sqls: &HashMap<i64, String>) -> Result<String, Value> {
+    match (stmt["sql"].as_str(), stmt["sql_id"].as_i64()) {
+        (Some(s), _) => Ok(s.to_string()),
+        (None, Some(id)) => {
+            sqls.get(&id).cloned().ok_or_else(|| error(format!("no stored SQL {id}"), "SQL_NO_STATEMENT"))
+        }
+        _ => Err(error("a statement needs sql or sql_id", "SQL_NO_STATEMENT")),
+    }
+}
+
+/// What a statement takes and gives, without running it: its parameters,
+/// its columns with their declared types, and whether it is an `EXPLAIN` and
+/// only reads. The guard decides at preparing, so it refuses here what it
+/// would refuse to run.
+fn describe(g: &mut Guarded, sql: &str) -> Result<Value, Value> {
+    let read_only = g.seen().read_only;
+    *g.seen() = Seen { read_only, ..Seen::default() };
+    let st = match g.conn.prepare(sql) {
+        Ok(st) => st,
+        Err(e) => return Err(sql_error(g, e)),
+    };
+    g.seen().tables.clear();
+    let params: Vec<Value> = (1..=st.parameter_count()).map(|i| json!({ "name": st.parameter_name(i) })).collect();
+    let cols: Vec<Value> = st.columns().map(|c| json!({"name": c.name(), "decltype": c.decl_type()})).collect();
+    Ok(json!({
+        "params": params,
+        "cols": cols,
+        "is_explain": st.is_explain() != 0,
+        "is_readonly": st.readonly(),
+    }))
+}
+
 /// Prepares, binds and runs `sql`, in a savepoint if it makes or alters a
-/// table.
+/// table: its result, rows included.
 fn run(g: &mut Guarded, sql: &str, args: &Value, named: &Value, want_rows: bool) -> Result<Value, Value> {
+    let mut rows = Vec::new();
+    let mut result = run_into(g, sql, args, named, want_rows, &mut |e| {
+        if let Emit::Row(r) = e {
+            rows.push(r);
+        }
+        true
+    })?;
+    result["rows"] = Value::Array(rows);
+    Ok(result)
+}
+
+/// What [`run_into`] hands on while a statement runs.
+enum Emit<'a> {
+    /// Its columns, before the first row.
+    Cols(&'a [Value]),
+    Row(Value),
+}
+
+/// The client went away while a cursor sent rows.
+fn cursor_closed() -> Value {
+    error("the cursor was closed before its rows were read", "CURSOR_CLOSED")
+}
+
+/// Runs `sql` as [`run`] does, but hands its columns and each row to `emit`
+/// as they come; `emit` returns `false` to stop. The result has no rows.
+fn run_into(
+    g: &mut Guarded,
+    sql: &str,
+    args: &Value,
+    named: &Value,
+    want_rows: bool,
+    emit: &mut dyn FnMut(Emit<'_>) -> bool,
+) -> Result<Value, Value> {
     let read_only = g.seen().read_only;
     *g.seen() = Seen { read_only, ..Seen::default() };
     let prepared = g.conn.prepare_cached(sql);
@@ -510,7 +721,10 @@ fn run(g: &mut Guarded, sql: &str, args: &Value, named: &Value, want_rows: bool)
             .ok_or_else(|| error(format!("no parameter {name}"), "ARGS_INVALID"))?;
         st.raw_bind_parameter(index, v).map_err(|e| error(e.to_string(), "ARGS_INVALID"))?;
     }
-    let cols: Vec<Value> = st.column_names().map(|n| json!({"name": n, "decltype": null})).collect();
+    let cols: Vec<Value> = st.columns().map(|c| json!({"name": c.name(), "decltype": c.decl_type()})).collect();
+    if !emit(Emit::Cols(&cols)) {
+        return Err(cursor_closed());
+    }
     let readonly = st.readonly();
     if !g.holding && g.conn.is_autocommit() && (!readonly || begins(sql)) {
         g.holding = g.gate.enter();
@@ -522,22 +736,28 @@ fn run(g: &mut Guarded, sql: &str, args: &Value, named: &Value, want_rows: bool)
         conn.execute_batch("SAVEPOINT amqhorad_ddl").map_err(|e| error(e.to_string(), "SQLITE_ERROR"))?;
         before = table_names(conn).map_err(|e| error(e.to_string(), "SQLITE_ERROR"))?;
     }
-    let mut rows = Vec::new();
+    let mut gone_away = false;
     let stepped = (|| -> rusqlite::Result<()> {
         let mut q = st.raw_query();
         while let Some(row) = q.next()? {
-            if want_rows {
-                rows.push(Value::Array((0..cols.len()).map(|i| from_sql(row.get_ref_unwrap(i))).collect()));
+            if want_rows
+                && !emit(Emit::Row(Value::Array((0..cols.len()).map(|i| from_sql(row.get_ref_unwrap(i))).collect())))
+            {
+                gone_away = true;
+                break;
             }
         }
         Ok(())
     })();
     drop(st);
-    if let Err(e) = stepped {
+    if stepped.is_err() || gone_away {
         if ddl {
             let _ = conn.execute_batch("ROLLBACK TO amqhorad_ddl; RELEASE amqhorad_ddl");
         }
-        return Err(sql_error(g, e));
+        return Err(match stepped {
+            Err(e) => sql_error(g, e),
+            Ok(()) => cursor_closed(),
+        });
     }
     let mut changed = (Vec::new(), Vec::new());
     if ddl {
@@ -560,7 +780,6 @@ fn run(g: &mut Guarded, sql: &str, args: &Value, named: &Value, want_rows: bool)
     g.made.extend(made);
     Ok(json!({
         "cols": cols,
-        "rows": rows,
         "affected_row_count": affected,
         "last_insert_rowid": rowid,
         "rows_read": 0,
@@ -598,16 +817,83 @@ fn sequence(g: &mut Guarded, sql: &str) -> Result<(), Value> {
 }
 
 /// Whether a batch condition holds.
-fn holds(cond: &Value, results: &[Option<bool>], conn: &Connection) -> bool {
+fn holds(cond: &Value, results: &[Option<bool>], autocommit: bool) -> bool {
     let step = |c: &Value| c["step"].as_u64().and_then(|i| results.get(i as usize).copied().flatten());
     match cond["type"].as_str() {
         Some("ok") => step(cond) == Some(true),
         Some("error") => step(cond) == Some(false),
-        Some("not") => !holds(&cond["cond"], results, conn),
-        Some("and") => cond["conds"].as_array().into_iter().flatten().all(|c| holds(c, results, conn)),
-        Some("or") => cond["conds"].as_array().into_iter().flatten().any(|c| holds(c, results, conn)),
-        Some("is_autocommit") => conn.is_autocommit(),
+        Some("not") => !holds(&cond["cond"], results, autocommit),
+        Some("and") => cond["conds"].as_array().into_iter().flatten().all(|c| holds(c, results, autocommit)),
+        Some("or") => cond["conds"].as_array().into_iter().flatten().any(|c| holds(c, results, autocommit)),
+        Some("is_autocommit") => autocommit,
         _ => false,
+    }
+}
+
+/// A batch on its stream, run by [`Cursor::run`].
+pub struct Cursor {
+    bucket: Arc<Bucket>,
+    stream: Stream,
+    steps: Vec<Value>,
+}
+
+impl Cursor {
+    /// Runs the batch and hands each line of the answer to `send`: the
+    /// baton first, then for each step that runs its columns, its rows and
+    /// its end or its error. `send` returns `false` when the client has gone;
+    /// the cursor then stops, and its stream ends as an idle one does.
+    pub fn run(self, sql: &SqlService, send: &mut dyn FnMut(Value) -> bool) {
+        let Cursor { bucket, mut stream, steps } = self;
+        let baton = uuid::Uuid::new_v4().simple().to_string();
+        if send(json!({"baton": baton, "base_url": null})) {
+            run_steps(&mut stream, &steps, send);
+        }
+        sql.keep(&bucket, stream, Some(baton));
+    }
+}
+
+/// Runs the steps of a batch on `stream` and hands each entry of a cursor to
+/// `send`: for each step that runs its columns, its rows and its end, or its
+/// error; skipped steps send nothing. Stops when `send` returns `false`.
+fn run_steps(stream: &mut Stream, steps: &[Value], send: &mut dyn FnMut(Value) -> bool) {
+    let mut open = true;
+    let mut done: Vec<Option<bool>> = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        if !open {
+            break;
+        }
+        let cond = &step["condition"];
+        if !cond.is_null() && !holds(cond, &done, stream.conn.autocommit()) {
+            done.push(None);
+            continue;
+        }
+        let ran = statement_sql(&step["stmt"], &stream.sqls).and_then(|text| {
+            let stmt = &step["stmt"];
+            let want_rows = stmt["want_rows"].as_bool().unwrap_or(true);
+            run_into(&mut stream.conn, &text, &stmt["args"], &stmt["named_args"], want_rows, &mut |e| {
+                open = open
+                    && match e {
+                        Emit::Cols(cols) => send(json!({"type": "step_begin", "step": i, "cols": cols})),
+                        Emit::Row(row) => send(json!({"type": "row", "row": row})),
+                    };
+                open
+            })
+        });
+        match ran {
+            Ok(r) => {
+                done.push(Some(true));
+                open = open
+                    && send(json!({
+                        "type": "step_end",
+                        "affected_row_count": r["affected_row_count"],
+                        "last_insert_rowid": r["last_insert_rowid"],
+                    }));
+            }
+            Err(e) => {
+                done.push(Some(false));
+                open = open && send(json!({"type": "step_error", "step": i, "error": e}));
+            }
+        }
     }
 }
 
@@ -655,21 +941,19 @@ impl SqlService {
         (self.timeout / 3).max(Duration::from_millis(50))
     }
 
-    /// Runs a pipeline on the bucket `name` (blocking).
-    pub fn pipeline(&self, name: &str, body: &[u8], who: &Who) -> Outcome {
+    /// The stream a request goes on: the one its baton names, or a new one
+    /// on the bucket `name`. Fails with an HTTP status and a message.
+    fn stream(&self, name: &str, baton: &Value, who: &Who) -> Result<(Arc<Bucket>, Stream), (u16, String)> {
         let owner = match who {
             Who::Anyone => None,
             Who::Account(a) => Some(a.access_key.clone()),
         };
-        let Ok(body) = serde_json::from_slice::<Value>(body) else {
-            return Outcome::Failed(400, "the body is not a JSON pipeline".into());
-        };
         let bucket = match self.store.get(name) {
             Ok(b) => b,
-            Err(StoreError::NoSuchBucket) => return Outcome::Failed(404, format!("no bucket {name}")),
-            Err(e) => return Outcome::Failed(500, format!("{e:?}")),
+            Err(StoreError::NoSuchBucket) => return Err((404, format!("no bucket {name}"))),
+            Err(e) => return Err((500, format!("{e:?}"))),
         };
-        let mut stream = match body["baton"].as_str() {
+        let stream = match baton.as_str() {
             Some(baton) => {
                 let found = self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(baton);
                 match found {
@@ -678,27 +962,42 @@ impl SqlService {
                     {
                         s
                     }
-                    _ => {
-                        return Outcome::Failed(
-                            400,
-                            "the stream has ended, or the baton is not one of this server".into(),
-                        );
-                    }
+                    _ => return Err((400, "the stream has ended, or the baton is not one of this server".into())),
                 }
             }
             None => {
                 let pooled = bucket.sql_pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
                 let conn = match pooled {
                     Some(c) => c,
-                    None => match Guarded::open(&bucket) {
-                        Ok(c) => c,
-                        Err(e) => return Outcome::Failed(500, e),
-                    },
+                    None => Guarded::open(&bucket).map_err(|e| (500, e))?,
                 };
                 Stream { bucket: bucket.clone(), conn, owner, sqls: HashMap::new(), used: Instant::now() }
             }
         };
         stream.conn.seen().read_only = who.read_only();
+        Ok((bucket, stream))
+    }
+
+    /// Begins a cursor (Hrana 3) on the bucket `name` (blocking): the batch
+    /// of `body` on its stream, to run with [`Cursor::run`].
+    pub fn cursor(&self, name: &str, body: &[u8], who: &Who) -> Result<Cursor, (u16, String)> {
+        let Ok(body) = serde_json::from_slice::<Value>(body) else {
+            return Err((400, "the body is not a JSON cursor request".into()));
+        };
+        let steps = body["batch"]["steps"].as_array().cloned().unwrap_or_default();
+        let (bucket, stream) = self.stream(name, &body["baton"], who)?;
+        Ok(Cursor { bucket, stream, steps })
+    }
+
+    /// Runs a pipeline on the bucket `name` (blocking).
+    pub fn pipeline(&self, name: &str, body: &[u8], who: &Who) -> Outcome {
+        let Ok(body) = serde_json::from_slice::<Value>(body) else {
+            return Outcome::Failed(400, "the body is not a JSON pipeline".into());
+        };
+        let (bucket, mut stream) = match self.stream(name, &body["baton"], who) {
+            Ok(s) => s,
+            Err((status, message)) => return Outcome::Failed(status, message),
+        };
         let requests = body["requests"].as_array().map(Vec::as_slice).unwrap_or_default();
         if !who.read_only() && stream.conn.conn.is_autocommit() && groupable(requests, &stream.sqls) {
             let sqls = std::mem::take(&mut stream.sqls);
@@ -728,10 +1027,18 @@ impl SqlService {
 
     /// Ends a pipeline: registers the tables its stream made, lets the
     /// next writer go, and keeps the stream for its baton or ends it.
-    fn finish(&self, bucket: &Arc<Bucket>, mut stream: Stream, results: Vec<Value>, closed: bool) -> Outcome {
+    fn finish(&self, bucket: &Arc<Bucket>, stream: Stream, results: Vec<Value>, closed: bool) -> Outcome {
+        let baton = (!closed).then(|| uuid::Uuid::new_v4().simple().to_string());
+        let baton = self.keep(bucket, stream, baton);
+        Outcome::Ok(json!({"baton": baton, "base_url": null, "results": results}))
+    }
+
+    /// Registers the tables the stream made and lets the next writer go;
+    /// then keeps the stream under `baton`, or with none ends it.
+    fn keep(&self, bucket: &Arc<Bucket>, mut stream: Stream, baton: Option<String>) -> Value {
         self.register(&mut stream);
         stream.conn.leave();
-        let baton = if closed {
+        let Some(baton) = baton else {
             let Stream { conn, .. } = stream;
             if !conn.conn.is_autocommit() {
                 let _ = conn.conn.execute_batch("ROLLBACK");
@@ -740,14 +1047,11 @@ impl SqlService {
             if pool.len() < POOL && conn.conn.is_autocommit() {
                 pool.push(conn);
             }
-            Value::Null
-        } else {
-            let baton = uuid::Uuid::new_v4().simple().to_string();
-            stream.used = Instant::now();
-            self.streams.lock().unwrap_or_else(PoisonError::into_inner).insert(baton.clone(), stream);
-            Value::String(baton)
+            return Value::Null;
         };
-        Outcome::Ok(json!({"baton": baton, "base_url": null, "results": results}))
+        stream.used = Instant::now();
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner).insert(baton.clone(), stream);
+        Value::String(baton)
     }
 
     /// Runs a write pipeline in a group (see [`SqlGroup`]): its results,
@@ -793,6 +1097,7 @@ impl SqlService {
         };
         conn.holding = conn.gate.enter();
         conn.seen().read_only = false;
+        conn.in_group = true;
         let mut stream =
             Stream { conn, bucket: bucket.clone(), owner: None, sqls: HashMap::new(), used: Instant::now() };
         // the jobs since the transaction began, and their results
@@ -821,6 +1126,12 @@ impl SqlService {
                 });
             }
             *job.sqls.lock().unwrap_or_else(PoisonError::into_inner) = std::mem::take(&mut stream.sqls);
+            if stream.conn.job_tx {
+                // the shape groupable lets in always ends its transaction; a
+                // savepoint left open would take the next job's writes
+                let _ = stream.conn.conn.execute_batch("ROLLBACK TO amqhorad_job; RELEASE amqhorad_job");
+                stream.conn.job_tx = false;
+            }
             pending.push((job, results));
             if stream.conn.conn.is_autocommit() {
                 // an error that rolls back the whole transaction (a full
@@ -847,6 +1158,7 @@ impl SqlService {
             }
         }
         stream.conn.leave();
+        stream.conn.in_group = false;
         let mut pool = bucket.sql_pool.lock().unwrap_or_else(PoisonError::into_inner);
         if pool.len() < POOL && stream.conn.conn.is_autocommit() {
             pool.push(stream.conn);
@@ -867,7 +1179,7 @@ impl SqlService {
                 let mut step_errors = Vec::new();
                 for step in &steps {
                     let cond = &step["condition"];
-                    if !cond.is_null() && !holds(cond, &done, &s.conn.conn) {
+                    if !cond.is_null() && !holds(cond, &done, s.conn.autocommit()) {
                         done.push(None);
                         step_results.push(Value::Null);
                         step_errors.push(Value::Null);
@@ -910,9 +1222,11 @@ impl SqlService {
                 }
                 Ok(json!({"type": "close_sql"}))
             }
-            Some("get_autocommit") => {
-                Ok(json!({"type": "get_autocommit", "is_autocommit": s.conn.conn.is_autocommit()}))
+            Some("describe") => {
+                let sql = statement_sql(req, &s.sqls)?;
+                Ok(json!({"type": "describe", "result": describe(&mut s.conn, &sql)?}))
             }
+            Some("get_autocommit") => Ok(json!({"type": "get_autocommit", "is_autocommit": s.conn.autocommit()})),
             Some("close") => {
                 *closed = true;
                 Ok(json!({"type": "close"}))
@@ -986,6 +1300,49 @@ mod tests {
         for sql in ["SELECT 1", "COMMIT", "beginning", "RELEASE a", ""] {
             assert!(!begins(sql), "{sql}");
         }
+    }
+
+    /// A batch as libSQL clients send for a write transaction: BEGIN, the
+    /// statements each on the one before, COMMIT, and ROLLBACK unless the
+    /// transaction has ended.
+    fn txn_batch(begin: &str, stmts: &[&str]) -> Value {
+        let mut steps = vec![json!({"stmt": {"sql": begin}})];
+        for (i, s) in stmts.iter().enumerate() {
+            steps.push(json!({"stmt": {"sql": s}, "condition": {"type": "ok", "step": i}}));
+        }
+        steps.push(json!({"stmt": {"sql": "COMMIT"}, "condition": {"type": "ok", "step": stmts.len()}}));
+        steps.push(
+            json!({"stmt": {"sql": "ROLLBACK"}, "condition": {"type": "not", "cond": {"type": "is_autocommit"}}}),
+        );
+        json!({"type": "batch", "batch": {"steps": steps}})
+    }
+
+    // Write transactions in one batch that is sure to end them join a group;
+    // a transaction left open, or one that reads, runs alone.
+    #[test]
+    fn transactions_that_end_in_their_batch_are_groupable() {
+        let none = HashMap::new();
+        for begin in ["BEGIN", "BEGIN IMMEDIATE", "begin deferred", "BEGIN TRANSACTION"] {
+            let b = txn_batch(begin, &["INSERT INTO x_t VALUES (1)", "UPDATE x_t SET v = 2"]);
+            assert!(groupable(&[b], &none), "{begin}");
+        }
+        // no ROLLBACK at the end: the transaction may stay open
+        let mut open = txn_batch("BEGIN", &["INSERT INTO x_t VALUES (1)"]);
+        open["batch"]["steps"].as_array_mut().unwrap().pop();
+        assert!(!groupable(&[open], &none));
+        // BEGIN alone, as an execute
+        assert!(!groupable(&[json!({"type": "execute", "stmt": {"sql": "BEGIN"}})], &none));
+        // a read inside
+        assert!(!groupable(&[txn_batch("BEGIN", &["SELECT * FROM x_t"])], &none));
+        // a savepoint of the client's own
+        assert!(!groupable(&[txn_batch("SAVEPOINT a", &["INSERT INTO x_t VALUES (1)"])], &none));
+        // BEGIN not first
+        let mut late = txn_batch("BEGIN", &["INSERT INTO x_t VALUES (1)"]);
+        late["batch"]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"stmt": {"sql": "INSERT INTO x_t VALUES (0)"}}));
+        assert!(!groupable(&[late], &none));
     }
 
     // One turn at a time; the next waits until it is freed, and gives up

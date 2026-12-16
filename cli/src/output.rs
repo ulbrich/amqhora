@@ -106,6 +106,12 @@ pub enum ErrorCode {
     NoTrustedSignature,
     /// `check` or `repair` found problems.
     ProblemsFound,
+    /// `diff` of a version that is not text.
+    NotText,
+    /// A path names several nodes in the trash.
+    Ambiguous,
+    /// `mcp --read-only` was asked to write.
+    ReadOnly,
     /// The library's errors outside the format.
     Sqlite,
     ContentChanged,
@@ -134,6 +140,9 @@ impl ErrorCode {
             ErrorCode::InvalidSignature => "INVALID_SIGNATURE",
             ErrorCode::NoTrustedSignature => "NO_TRUSTED_SIGNATURE",
             ErrorCode::ProblemsFound => "PROBLEMS_FOUND",
+            ErrorCode::NotText => "NOT_TEXT",
+            ErrorCode::Ambiguous => "AMBIGUOUS",
+            ErrorCode::ReadOnly => "READ_ONLY",
             ErrorCode::Sqlite => "SQLITE",
             ErrorCode::ContentChanged => "CONTENT_CHANGED",
             ErrorCode::Internal => "INTERNAL",

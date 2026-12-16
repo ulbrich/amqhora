@@ -9,6 +9,9 @@ library;
 export 'src/container.dart'
     show
         AmqhoraContainer,
+        AmqhoraContentCheck,
+        AmqhoraContentReader,
+        AmqhoraWriteTransaction,
         AmqhoraArchive,
         AmqhoraExchange,
         AmqhoraConflict,

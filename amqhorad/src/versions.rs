@@ -17,6 +17,23 @@ pub enum VersionEntry {
     Marker { key: String, node: Id, deleted_at: i64, latest: bool },
 }
 
+impl VersionEntry {
+    pub fn key(&self) -> &str {
+        match self {
+            VersionEntry::Version { key, .. } | VersionEntry::Marker { key, .. } => key,
+        }
+    }
+
+    /// The version ID S3 shows: a version's ID (`null` for none), or for a
+    /// delete marker the file's ID.
+    pub fn version_id(&self) -> String {
+        match self {
+            VersionEntry::Version { info, .. } => info.version.map_or_else(|| "null".to_string(), |v| v.to_string()),
+            VersionEntry::Marker { node, .. } => node.to_string(),
+        }
+    }
+}
+
 /// A node as the listing reads it from the table.
 struct Row {
     parent: Option<Id>,

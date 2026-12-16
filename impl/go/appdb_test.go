@@ -143,3 +143,53 @@ func TestCloseLeavesWALWhenItIsTheLast(t *testing.T) {
 		t.Fatalf("a -wal file is left: %v", err)
 	}
 }
+
+// An app handle opened in WAL mode holds the WAL from the start: a container
+// that closes before the app's SQL ran leaves the file in WAL mode (R6
+// switches back only for the last connection), and the last close switches it
+// back.
+func TestAppDBInWALModeKeepsItUntilItCloses(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "fresh-wal.amqhora")
+	fileMode := func() string {
+		t.Helper()
+		probe, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer probe.Close()
+		var mode string
+		if err := probe.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
+			t.Fatal(err)
+		}
+		return mode
+	}
+	c, err := amqhora.Create(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := c.OpenAppDB(ctx, amqhora.WithWAL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fileMode(); got != "wal" {
+		t.Fatalf("after opening: %q", got)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := fileMode(); got != "wal" {
+		t.Fatalf("after the container closed: %q", got)
+	}
+	db.Close()
+	c, err = amqhora.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := fileMode(); got != "delete" {
+		t.Fatalf("after the last close: %q", got)
+	}
+}

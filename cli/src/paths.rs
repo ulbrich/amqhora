@@ -158,15 +158,16 @@ pub fn name(n: &Node) -> String {
 }
 
 /// Where a path argument points: `host:PATH` is the local file system,
-/// anything else the container.
+/// `ssh:[USER@]HOST:PATH` another machine, anything else the container.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Location {
     Container(String),
     Host(String),
+    Ssh(crate::remote::Remote),
 }
 
 /// The location of a path argument. A leading `^[A-Za-z][A-Za-z0-9+.-]*:` is
-/// a location prefix; only `host:` is known, any other is a usage error. A
+/// a location prefix; `host:` and `ssh:` are known, any other is a usage error. A
 /// container path that starts like a prefix is written with a leading `/`.
 pub fn locate(arg: &str) -> Result<Location, Failure> {
     if let Some((prefix, rest)) = arg.split_once(':') {
@@ -174,8 +175,10 @@ pub fn locate(arg: &str) -> Result<Location, Failure> {
         let is_prefix = b.first().is_some_and(u8::is_ascii_alphabetic)
             && b.iter().all(|&c| c.is_ascii_alphanumeric() || b"+.-".contains(&c));
         if is_prefix {
-            if prefix == "host" {
-                return Ok(Location::Host(rest.to_string()));
+            match prefix {
+                "host" => return Ok(Location::Host(rest.to_string())),
+                "ssh" => return Ok(Location::Ssh(crate::remote::Remote::parse(rest)?)),
+                _ => {}
             }
             return Err(Failure::usage(format!(
                 "unknown location '{prefix}:'; a container path containing ':' must start with '/'"
@@ -189,8 +192,8 @@ pub fn locate(arg: &str) -> Result<Location, Failure> {
 pub fn in_container(command: &str, arg: &str) -> Result<(), Failure> {
     match locate(arg)? {
         Location::Container(_) => Ok(()),
-        Location::Host(_) => Err(Failure::usage(format!(
-            "{command} works on container paths only; use cp to copy between host: and the container"
+        Location::Host(_) | Location::Ssh(_) => Err(Failure::usage(format!(
+            "{command} works on container paths only; use cp or mv between host: or ssh: and the container"
         ))),
     }
 }
@@ -210,5 +213,6 @@ mod tests {
         assert_eq!(at("1x:c"), Location::Container("1x:c".into()));
         assert_eq!(at("plain"), Location::Container("plain".into()));
         assert!(locate("server:x").is_err());
+        assert!(matches!(at("ssh:h:/x"), Location::Ssh(_)));
     }
 }

@@ -16,6 +16,11 @@ internal const val MAX_ARGON2_PASSES: Int = 16
  *   tests; the cost is stored with each password, so any reader can unlock. Out of range: creating or opening fails
  *   with [InvalidArgumentException].
  * @property argon2Passes The passes of new passwords, 1 to 16.
+ * @property fullSync Makes every commit reach the disk itself on macOS and iOS, not only the drive's cache (`PRAGMA
+ *   fullfsync` and `checkpoint_fullfsync`): there a plain `fsync` leaves the data in the drive's cache, where a power
+ *   failure loses it. A full sync takes milliseconds instead of microseconds. Other systems flush with every `fsync`
+ *   already and ignore it. Default: off, as in SQLite. Connections from [Container.openAppConnection] get the same
+ *   setting.
  */
 public class OpenOptions
     @JvmOverloads
@@ -25,6 +30,7 @@ public class OpenOptions
         public val random: RandomSource? = null,
         public val argon2MemoryKib: Int = DEFAULT_ARGON2_MEMORY_KIB,
         public val argon2Passes: Int = DEFAULT_ARGON2_PASSES,
+        public val fullSync: Boolean = false,
     ) {
         internal fun resolve(): Sources {
             if (argon2MemoryKib !in MIN_ARGON2_MEMORY_KIB..MAX_ARGON2_MEMORY_KIB) {
@@ -37,10 +43,17 @@ public class OpenOptions
                 throw InvalidArgumentException("$argon2Passes Argon2id passes are not between 1 and $MAX_ARGON2_PASSES")
             }
             val clock = clock ?: SystemClock
-            return Sources(clock, idSource ?: UuidV7Source(clock), random ?: OsRandom, argon2MemoryKib, argon2Passes)
+            return Sources(
+                clock,
+                idSource ?: UuidV7Source(clock),
+                random ?: OsRandom,
+                argon2MemoryKib,
+                argon2Passes,
+                fullSync,
+            )
         }
 
-        private fun parts(): List<Any?> = listOf(clock, idSource, random, argon2MemoryKib, argon2Passes)
+        private fun parts(): List<Any?> = listOf(clock, idSource, random, argon2MemoryKib, argon2Passes, fullSync)
 
         override fun equals(other: Any?): Boolean = this === other || other is OpenOptions && parts() == other.parts()
 
@@ -53,6 +66,7 @@ public class OpenOptions
             "random" to random,
             "argon2MemoryKib" to argon2MemoryKib,
             "argon2Passes" to argon2Passes,
+            "fullSync" to fullSync,
         )
     }
 
@@ -153,4 +167,6 @@ internal class Sources(
     val random: RandomSource,
     val argon2MemoryKib: Int,
     val argon2Passes: Int,
+    /** [OpenOptions.fullSync]. */
+    val fullSync: Boolean,
 )

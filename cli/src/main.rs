@@ -5,12 +5,19 @@ mod args;
 mod commands;
 mod content;
 mod encryption;
+mod exchange;
+mod history;
 mod keys;
 mod maintenance;
+mod mcp;
+mod metadata;
 mod output;
 mod paths;
+mod remote;
+mod search;
 mod secret;
 mod signing;
+mod trash;
 mod unlock;
 
 use std::path::PathBuf;
@@ -100,7 +107,7 @@ fn completion(shell: args::CompletionShell) -> ExitCode {
 /// unknown prefixes anywhere, `host:` where only container paths go.
 /// Returns the locations of `cp`'s arguments, each read once here.
 fn check_locations(command: &Cmd) -> Result<Vec<paths::Location>, Failure> {
-    use paths::{Location, in_container, locate};
+    use paths::{in_container, locate};
     let only = |name: &str, args: &[&String]| args.iter().try_for_each(|a| in_container(name, a));
     match command {
         Cmd::Init(_)
@@ -117,6 +124,42 @@ fn check_locations(command: &Cmd) -> Result<Vec<paths::Location>, Failure> {
         Cmd::Ls(a) => only("ls", &[&a.path])?,
         Cmd::Tree(a) => only("tree", &[&a.path])?,
         Cmd::Stat(a) => only("stat", &[&a.path])?,
+        Cmd::Log(a) => only("log", &[&a.path])?,
+        Cmd::Show(a) => only("show", &[&a.path])?,
+        Cmd::Diff(a) => only("diff", &[&a.path])?,
+        Cmd::Revert(a) => only("revert", &[&a.path])?,
+        Cmd::Checkout(a) => only("checkout", &[&a.path])?,
+        Cmd::Tables(_) | Cmd::Search(_) | Cmd::Mcp(_) => {}
+        Cmd::Export(a) => {
+            exchange::host_path("export", a.args.last().map_or("", String::as_str))?;
+            if a.args.len() == 2 {
+                only("export", &[&a.args[0]])?
+            }
+        }
+        Cmd::Import(a) => {
+            exchange::host_path("import", &a.src)?;
+            only("import", &[&a.into])?
+        }
+        Cmd::Merge(a) => {
+            exchange::host_path("merge", &a.other)?;
+        }
+        Cmd::Prop(a) => {
+            if !a.container
+                && let Some(p) = a.args.first()
+            {
+                only("prop", &[p])?
+            }
+        }
+        Cmd::Describe(a) => {
+            if let Some(p) = &a.path {
+                only("describe", &[p])?
+            }
+        }
+        Cmd::Trash(a) => match &a.command {
+            Some(args::TrashCmd::Restore(r)) => only("trash restore", &[&r.item])?,
+            Some(args::TrashCmd::Purge(p)) => only("trash purge", &[&p.item])?,
+            _ => {}
+        },
         Cmd::Cat(a) => only("cat", &a.paths.iter().collect::<Vec<_>>())?,
         Cmd::Mkdir(a) => only("mkdir", &a.paths.iter().collect::<Vec<_>>())?,
         Cmd::Rmdir(a) => only("rmdir", &a.paths.iter().collect::<Vec<_>>())?,
@@ -124,13 +167,9 @@ fn check_locations(command: &Cmd) -> Result<Vec<paths::Location>, Failure> {
         Cmd::Sign(a) => only("sign", &a.paths.iter().collect::<Vec<_>>())?,
         Cmd::Verify(a) => only("verify", &a.paths.iter().collect::<Vec<_>>())?,
         Cmd::Mv(a) => {
-            for p in [&a.src, &a.dest] {
-                if matches!(locate(p)?, Location::Host(_)) {
-                    return Err(Failure::usage(
-                        "mv between host: and the container is not yet supported; use cp, then rm",
-                    ));
-                }
-            }
+            // mv itself decides which pairs of locations it moves between
+            locate(&a.src)?;
+            locate(&a.dest)?;
         }
         Cmd::Cp(a) => return a.args.iter().map(|p| locate(p)).collect(),
     }
@@ -150,9 +189,23 @@ fn run(
         Cmd::Ls(a) => commands::ls(c, a),
         Cmd::Tree(a) => commands::tree(c, a),
         Cmd::Stat(a) => commands::stat(c, a),
+        Cmd::Log(a) => history::log(c, a),
+        Cmd::Show(a) => history::show(c, a),
+        Cmd::Diff(a) => history::diff(c, a),
+        Cmd::Revert(a) => history::revert(c, a),
+        Cmd::Checkout(a) => history::checkout(c, a),
+        Cmd::Trash(a) => trash::trash(c, a),
+        Cmd::Prop(a) => metadata::prop(c, a),
+        Cmd::Describe(a) => metadata::describe(c, a),
+        Cmd::Tables(a) => metadata::tables(c, a),
+        Cmd::Search(a) => search::search(c, a),
+        Cmd::Export(a) => exchange::export(c, a),
+        Cmd::Import(a) => exchange::import(c, a),
+        Cmd::Merge(a) => exchange::merge(c, a),
+        Cmd::Mcp(a) => mcp::serve(c, file, a),
         Cmd::Cat(a) => content::cat(c, a),
         Cmd::Cp(a) => commands::cp(c, file, a, locations),
-        Cmd::Mv(a) => commands::mv(c, a),
+        Cmd::Mv(a) => commands::mv(c, file, a),
         Cmd::Mkdir(a) => commands::mkdir(c, a),
         Cmd::Rmdir(a) => commands::rmdir(c, a),
         Cmd::Rm(a) => commands::rm(c, a),

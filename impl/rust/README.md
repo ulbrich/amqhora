@@ -233,8 +233,11 @@ connect to (`Error::InvalidArgument`).
   stores its content in one transaction at the end, and your writes wait for
   it.
 - **Journal mode.** The library uses SQLite's rollback journal, where a
-  commit and readers block each other briefly. Under parallel load, set
-  `PRAGMA journal_mode = WAL` on your connection. WAL mode is stored in the
+  commit and readers block each other briefly. Under parallel load, open your
+  connection in WAL mode: `c.open_app_connection_with(AppConnectionOptions::new().wal(true))`. It switches and opens
+  the WAL at once; a connection that only runs `PRAGMA journal_mode = WAL`
+  holds no lock until its first read, and a container closing before that
+  switches the file back. WAL mode is stored in the
   file; `close` (or dropping the container) switches it back to `DELETE` (rule R6) when no other
   connection has the file open any more, so close your connections first.
   For a backup of an open file, `VACUUM INTO` a new file and check its

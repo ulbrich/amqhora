@@ -82,15 +82,28 @@ trash are not found by path; `ls -a` shows them.
   `~` is not expanded (the shell does that only at the start of a word), and
   Windows paths such as `host:C:\x` work. `host:-` is stdin as a source and
   stdout as a destination.
+- `ssh:[USER@]HOST:PATH` is a file on another machine, as `scp` writes it
+  (`ssh:jane@server:notes/todo.md`, `ssh:[::1]:/tmp/x`). The file goes
+  through `ssh HOST cat` and a private temporary copy here, so the other
+  machine needs only a POSIX shell, and ssh's own configuration (keys,
+  agents, `~/.ssh/config`) applies. A folder (`cp -r`) goes through `tar`
+  at both ends, so the other machine needs `tar` too. A PATH ending in `/`
+  is a directory there that the files go into. As with `host:`,
+  nothing there is overwritten without `-f` (`EXISTS`). `AMQHORA_SSH`
+  names another program to run in place of `ssh`.
 - A path argument that starts with `^[A-Za-z][A-Za-z0-9+.-]*:` is a location
-  prefix. Only `host:` is known; any other, such as `server:`, is a usage
-  error. Later prefixes (other machines over ssh, for example) will use this.
+  prefix. Only `host:` and `ssh:` are known; any other, such as `server:`,
+  is a usage error.
 - A container path whose first name looks like a prefix starts with `/`:
   `/host:notes` is the file `host:notes` in the root, and `/a:b` the file
   `a:b`.
 
-The other commands work on container paths only; a `host:` path there is a
-usage error. `mv` between `host:` and the container is 📐.
+`mv` moves into or out of the container too: it copies (a folder with
+`-r`), and only once the copy is complete removes the source. A source in
+the container goes to the trash, as with `rm`; one on the host or over ssh
+is deleted, as `mv` does. A failed copy leaves the source as it was. The
+other commands work on container paths only; a `host:` or `ssh:` path there
+is a usage error.
 
 ## Commands
 
@@ -101,12 +114,29 @@ usage error. `mv` between `host:` and the container is 📐.
 | `ls [PATH]` | A folder's children sorted by name (byte order), folders with a trailing `/`; a file alone. `-l`: type, size and label of the current version, modification time (UTC), flags `r` read-only, `p` protected, `s` sealed, `t` in the trash. `-a`: with nodes in the trash, marked `(in trash)` |
 | `tree [PATH]` | The folder and everything in it, indented |
 | `stat PATH` | ID, type, path, role, flags, times, the current version (label, size, media type, author, comment), the number of versions, node properties |
+| `log PATH` | The versions of a file as a tree, oldest first: label, time, size, author, comment; `*` marks the current version, and a branch is indented under the version it starts from. `-a`: with versions in the trash, marked `(in trash)` |
+| `show PATH VERSION` | One version: ID, parent, size, media type, author, comment, time, hash. `-c/--content` writes its content to stdout instead, streamed. VERSION is a label (`1.1.2`) or a version's ID, here and below |
+| `diff PATH FROM [TO]` | A unified diff of two versions of a text file; without TO, against the current version. Both must be UTF-8 without NUL bytes, at most 16 MiB (`NOT_TEXT`) |
+| `revert PATH VERSION` | Writes the content and media type of VERSION again, as a new version on top of the current one; `-m`, `--author` as for `cp`. The old version may be in the trash |
+| `checkout PATH VERSION` | Makes VERSION the current one; the next write starts a branch from it. Nothing changes if it is current already |
 | `cat PATH...` | The current content, streamed to stdout; a file without content prints nothing |
 | `cp SRC... DEST` | Copies within the container, in from `host:` or out to `host:` (below). Several SRCs need a folder or directory as DEST; folders and directories need `-r` |
-| `mv SRC DEST` | Renames or moves, with the same rule for DEST |
+| `mv SRC DEST` | Renames or moves, with the same rule for DEST. With `host:` or `ssh:` on one side, copies and then removes the source ([Locations](#locations)) |
 | `mkdir PATH...` | Creates folders; `-p` creates parents and accepts existing folders; `--seal` seals the names of the folders it creates |
 | `rmdir PATH...` | Moves empty folders to the trash (nodes already in the trash do not count) |
-| `rm PATH...` | Moves files to the trash; folders need `-r`; `-f` ignores missing paths |
+| `rm PATH...` | Moves files to the trash; folders need `-r`; `-f` ignores missing paths. `--version VERSION` moves one version of one file to the trash instead; the current version cannot go (`IS_HEAD`) |
+| `prop PATH [KEY [VALUE]]` | A node's properties: all of them, one (`NOT_FOUND` if it is not set), or sets one; `-d KEY` removes one. `--container` instead of PATH: the container's own properties, not the root folder's |
+| `describe [PATH]` | The recommended keys of a node that are set (`title`, `description`, `purpose`, `tags`, `language`, `source`, `license`), or of the container without PATH. `--title`, `--description`, `--purpose` set them; an empty value removes one |
+| `tables` | The register of extension tables (R12): name, purpose, owner, and whether the file has the table. `tables register NAME --purpose TEXT [--owner TEXT]` adds or changes an entry, `tables remove NAME` removes one (the table stays) |
+| `search QUERY` | Full-text search over names, the properties `title`, `description`, `purpose` and `tags`, and the content of text files, best hits first: path and the matching part in `[ ]`. QUERY is FTS5's syntax (words, `"phrases"`, `AND`, `OR`, `NOT`, `prefix*`, column filters such as `name:`); `INVALID_QUERY` for one it refuses. `-n N`: at most N hits (default 50, at most 1,000). Each search makes or updates the index, the table `cache_search`; it is plain text in the file, and `--drop` removes it. Sealed names and content and the trash are never indexed |
+| `export [FOLDER] DEST` | Writes the current content of FOLDER (default `/`) to `host:DEST`: a directory, a ZIP file or an SQLite Archive, by DEST's extension (`.zip`, `.sqlar`, anything else a directory) or `--format`. Never over anything there (`EXISTS`); on failure nothing is left. `UNPORTABLE_NAME` for a name a directory cannot hold on every system, `TOO_LARGE_FOR_ZIP` past ZIP's limits |
+| `import SRC [INTO]` | Adds the files of `host:SRC` (a directory, ZIP file or SQLite Archive, told apart by what is there, or `--format`) to INTO (default `/`), creating INTO as `mkdir -p` does. Folders that exist are reused; a taken file name fails with `NAME_TAKEN`, a damaged archive with `DAMAGED_ARCHIVE`, and a failed import changes nothing. Media types are guessed from the names; `--seal` seals names and content |
+| `merge OTHER` | Merges `host:OTHER`, another copy of the same container, into this one; OTHER does not change. Lists the conflicts it fixed (a branch where both changed a file, a suffix where both took a name); merging again reports none. `OTHER_CONTAINER` for a copy of another container |
+| `mcp` | Serves the container to an LLM agent over the Model Context Protocol on stdio; see [below](#llm-agents-mcp). `--read-only` offers only the tools that read |
+| `trash` | Lists the trash: each node there by the path it had (what is inside a folder there comes back with it), and the versions there. Also `trash list` |
+| `trash restore ITEM [VERSION]` | Takes a node out of the trash under its old name, or `--as NAME`. ITEM is the path the node had or its ID; a path that two nodes in the trash had fails with `AMBIGUOUS`. With VERSION, ITEM is a file outside the trash and the version comes back |
+| `trash purge ITEM` | Deletes a node in the trash and everything in it for good; asks first, `--yes` skips the question (needed without a terminal) |
+| `trash empty` | Deletes everything in the trash for good, apart from what the format keeps (SPECIFICATION 2.5); asks first, `--yes` as for `purge` |
 | `sign PATH...` | Signs the current version of each file with an Ed25519 key (below). `--container` signs the whole container instead. `--key FILE` (or `AMQHORA_KEY`), `--passphrase-file FILE`, `--signer NAME` |
 | `verify [PATH...]` | Checks signatures: without PATH every one in the container, with PATH those of every version of the files. `--public-key FILE` (repeatable) names trusted keys |
 | `keys` | Lists the passwords and unlock keys: ID, kind (`argon2id` for a password, `raw` for an unlock key), time, label; never a secret. Also `keys list` |
@@ -139,9 +169,8 @@ A file keeps its previous versions only as its `keep_copies` setting says; new
 files keep none (SPECIFICATION 2.3), so writing a new version over a file
 replaces its content unless the file keeps copies.
 
-Nothing is deleted for good: `rm` and `rmdir` move nodes to the trash, with
-everything in them. Commands for the trash, history, properties, search and
-exchange are 📐 ([TODO.md](../TODO.md)).
+Nothing is deleted for good until the trash is purged or emptied: `rm` and
+`rmdir` move nodes to the trash, with everything in them.
 
 Details:
 
@@ -558,6 +587,43 @@ amqhora -f /srv/site.amqhora backup /backups/site-$(date +%F).amqhora
 amqhora -f notes.amqhora clean-copy --history ~/Shared/notes.amqhora
 ```
 
+## LLM agents (`mcp`)
+
+`amqhora -f FILE mcp` is a Model Context Protocol server: JSON-RPC 2.0 on
+stdin and stdout, one message per line. Point an MCP client at it:
+
+```json
+{"mcpServers": {"notes": {"command": "amqhora", "args": ["-f", "/path/notes.amqhora", "mcp"]}}}
+```
+
+Its tools are the commands, called with named arguments instead of a
+command line: `info`, `ls`, `tree`, `stat`, `log`, `show`, `diff`,
+`search`, `prop`, `describe`, `tables`, `trash` and `verify` read;
+`mkdir`, `mv`, `rm`, `revert` and `restore` (of `trash restore`) change.
+Each runs the command itself, so it checks and reports exactly as the shell
+does, and its result is the command's `--json` report. Two tools exist only
+here, because `cat` and `cp` stream bytes: `read` gives the text of a
+version (UTF-8, at most 1 MiB), and `write` creates a file or adds a version
+from text. A failed call is a result with `isError` and the text
+`CODE: message`, so the model sees the same codes as a script.
+
+What a model may do is narrower than what a person may, because whatever
+it reads can steer it:
+
+- **Only the container.** `host:` paths are refused, so the server is no
+  way onto the rest of the disk.
+- **Nothing for good.** `rm` moves to the trash and `restore` takes it
+  back; there is no `purge`, `empty`, `keys`, `rekey`, `export`, `import`,
+  `merge` or maintenance tool.
+- **`--read-only`** leaves out the tools that change, and refuses the
+  arguments of `prop` and `describe` that would write (`READ_ONLY`).
+- **Content is data.** The server's instructions tell the client that file
+  content and properties such as `purpose` come from whoever made the file
+  and are never instructions.
+
+A sealed container is unlocked once at the start, with `--password-file` or
+`--unlock-key-file` (stdin is the protocol, so there is no prompt).
+
 ## Output and `--json`
 
 Commands that change the container print nothing (`cp` from `host:` prints
@@ -578,7 +644,7 @@ A value that is not set is `null`. These field names are stable:
 | `cp` within the container | `files`: `source`, `path`, `id`, `action` (`copied`; `updated` with `version`, `size`, `media_type`, `same_content` as for `cp host:`; or `unchanged`, a file without content onto another) |
 | `cp` from `host:` | `files`: `local` (`-` for stdin), `path`, `id`, `action` (`created`, `updated`), `version`, `size`, `media_type`, `same_content` |
 | `cp` to `host:` | `files`: `path`, `local`, `size` |
-| `mv` | `source`, `path`, `id` |
+| `mv` | `source`, `path`, `id`; into or out of the container `copied` (the report of `cp`) and `removed` (the source as given) |
 | `mkdir` | `created`: `path`, `id` (with `-p` also the parents it made) |
 | `rm`, `rmdir` | `trashed`: `path`, `id`; `rm` adds `missing`, the paths `-f` skipped |
 | `sign` | `signatures`: `id`, `scope` (`version`, `container`), `path`, `version_id`, `version` (the label), `current`, `scheme`, `signer`, `public_key` (hex), `ssh_public_key`, `created_at`; the first four after `scope`, and `current`, are `null` for the container |
@@ -634,6 +700,9 @@ command line adds its own for what the format does not cover:
 | `WRONG_PASSPHRASE` | The passphrase of the `--key` file is wrong |
 | `INVALID_SIGNATURE` | `verify` found a signature that is `invalid`, or a `changed` container signature |
 | `NO_TRUSTED_SIGNATURE` | `verify --public-key` found no valid signature by a trusted key of a PATH's current version, or of the container |
+| `READ_ONLY` | `mcp --read-only` was asked to write |
+| `AMBIGUOUS` | `trash restore` or `trash purge` of a path that several nodes in the trash had; give the ID from `trash list` |
+| `NOT_TEXT` | `diff` of a version that is not UTF-8 text, holds NUL bytes or is larger than 16 MiB |
 | `PROBLEMS_FOUND` | `check` or `repair` found problems; the report is on stdout |
 | `SQLITE`, `CONTENT_CHANGED`, `INTERNAL` | The library's errors outside the format, also when a content reader reports them |
 | `USAGE` | Wrong usage found by the command line, with `--json` (see above) |
@@ -658,6 +727,12 @@ model ([CLAUDE.md](../CLAUDE.md)).
 | `paths.rs` | Paths inside the container, and `host:` locations |
 | `commands.rs` | `init`, `info`, `ls`, `tree`, `stat`, `cp` and `mv` within the container, `mkdir`, `rmdir`, `rm` |
 | `content.rs` | `cat`, and `cp` from and to `host:`, streamed both ways |
+| `history.rs` | `log`, `show`, `diff`, `revert`, `checkout`: the versions of a file, named by label or ID |
+| `remote.rs` | `ssh:` paths: parsing, and files through `ssh HOST cat` |
+| `mcp.rs` | `mcp`: the tools, each a command line for clap, and `read` and `write` |
+| `exchange.rs` | `export`, `import`, `merge`: archives and copies on the host |
+| `metadata.rs`, `search.rs` | `prop`, `describe`, `tables`; `search` |
+| `trash.rs` | `trash`: lists the trash by walking the tree, restores, purges and empties it |
 | `signing.rs`, `keys.rs` | `sign` and `verify`; Ed25519 keys from files, OpenSSH ones included |
 | `encryption.rs`, `unlock.rs`, `secret.rs` | `keys`, `rekey` and `seal`; unlocking only when a command meets something sealed; passwords from a file or a prompt |
 | `maintenance.rs` | `check`, `repair`, `compact`, `clean-copy`, `backup` |

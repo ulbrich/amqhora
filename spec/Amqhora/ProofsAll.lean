@@ -7,6 +7,7 @@ induction over `Reachable` gives them all for every container
 (`reachable_allInv`), and from them the Boolean checks of `State.wellFormed`.
 -/
 import Amqhora.ProofsVersionStrings
+import Amqhora.ProofsVersionForm
 import Amqhora.ProofsEncryption
 import Amqhora.ProofsDepth
 import Amqhora.ProofsMetadata
@@ -29,6 +30,7 @@ structure AllInv (s : State) : Prop where
   enc : EncInv s
   dataKey : DataKeyInv s
   vstr : VStrInv s
+  vform : VFormInv s
   props : PropInv s
   ext : ExtInv s
   buried : BuriedInv s
@@ -51,6 +53,7 @@ theorem AllInv.empty (now : Time) (chunkSize : Nat) (hc : validChunkSize chunkSi
   enc := empty_encInv now chunkSize
   dataKey := .inl rfl
   vstr := empty_vstrInv now chunkSize
+  vform := empty_vformInv now chunkSize
   props := empty_propInv now chunkSize
   ext := empty_extInv now chunkSize
   buried := empty_buriedInv now chunkSize
@@ -71,6 +74,7 @@ theorem AllInv.step {op : Op} {s s' : State} (i : AllInv s) (h : op.apply s = .o
   enc := op_encInv i.tree i.version i.preview i.enc h
   dataKey := op_dataKeyInv i.dataKey h
   vstr := op_vstrInv i.version i.vstr h
+  vform := op_vformInv i.version i.shape (op_versionInv i.tree i.version h) i.vform h
   props := op_propInv i.props h
   ext := op_extInv i.ext h
   buried := op_buriedInv i.buried (IdsApart.of i.version i.sig i.enc) h
@@ -163,6 +167,27 @@ theorem reachable_blobs_wellFormed {s : State} (h : Reachable s) :
     exact bi.found
   · simp only [List.all_eq_true, beq_iff_eq]
     exact bi.chunks
+
+/-- In every container every version string is valid (`validVersionString`),
+at most 255 bytes, has an odd number of parts and descends from its parent's
+(`descendsFrom`): those checks of `versionsValid`. -/
+theorem reachable_versionStrings_wellFormed {s : State} (h : Reachable s) :
+    s.versions.all (fun v => validVersionString v.version && v.version.utf8ByteSize ≤ maxVersionBytes &&
+      (v.version.splitOn ".").length % 2 == 1 &&
+      State.descendsFrom ((v.parent.bind s.findVersion?).map (·.version)) v.version) = true := by
+  have vi := (reachable_allInv h).vform
+  simp only [List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  intro v hv
+  obtain ⟨h1, h2, h3⟩ := vi.form v hv
+  refine ⟨⟨⟨h1, h2⟩, h3⟩, ?_⟩
+  cases hp : v.parent with
+  | none => rfl
+  | some p =>
+    cases hf : s.findVersion? p with
+    | none => simp [hf, State.descendsFrom]
+    | some w =>
+      have hid : w.id = p := by simpa using List.find?_some hf
+      simpa [hf] using vi.desc v hv w (List.mem_of_find?_eq_some hf) (by rw [hp, hid])
 
 /-- In every container no node is deeper than `maxDepth`: the depth check of
 `State.wellFormed`. -/

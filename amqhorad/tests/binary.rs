@@ -110,3 +110,35 @@ mod reqwest {
         out.split(' ').nth(1).unwrap().parse().unwrap()
     }
 }
+
+#[test]
+fn tls_needs_certificate_and_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = amqhorad()
+        .args(["--data", dir.path().to_str().unwrap(), "--anonymous", "--tls-cert", "cert.pem"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--tls-key"), "{err}");
+}
+
+#[test]
+fn serves_https_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let (c, k) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    std::fs::write(&c, cert.cert.pem()).unwrap();
+    std::fs::write(&k, cert.signing_key.serialize_pem()).unwrap();
+    let mut child = amqhorad()
+        .args(["--data", dir.path().to_str().unwrap(), "--listen", "127.0.0.1:0", "--anonymous"])
+        .args(["--tls-cert", c.to_str().unwrap(), "--tls-key", k.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    assert!(interrupt(child));
+    assert!(line.starts_with("amqhorad listening on https://"), "{line}");
+}

@@ -197,5 +197,4 @@ counted `fsync` calls.
 |---|---|---|
 | Staging without a temporary table for small content | library | `write_from` about 2× |
 | A queue that S3 writes share with SQL | amqhorad, library | fairer split of the one writer in mixed loads |
-| Group commit for SQL in explicit transactions (`txn`) | amqhorad | transactions beyond one sync each |
 | A run of the current build, `native` included, on a machine that stays awake | bench | tables for the current build, and rates on a real disk |

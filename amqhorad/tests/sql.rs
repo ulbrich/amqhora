@@ -327,12 +327,12 @@ async fn access() {
     let r = http
         .post(format!("{}/v2/pipeline", q.url))
         .bearer_auth(SECRET_KEY)
-        .json(&json!({"requests": [{"type": "describe", "sql": "SELECT 1"}]}))
+        .json(&json!({"requests": [{"type": "no_such_request"}]}))
         .send()
         .await
         .unwrap();
     let body: Value = r.json().await.unwrap();
-    assert_eq!(body["results"][0]["type"], "error", "describe is not supported");
+    assert_eq!(body["results"][0]["error"]["code"], "NOT_SUPPORTED", "{body}");
 }
 
 // Without --sql there is no SQL endpoint, and `sql` is no bucket name.
@@ -401,7 +401,7 @@ async fn names_renames_and_drops() {
     q.ok("DROP TABLE x_find").await;
     let ct = amqhora::Container::open(s.data().join("box.amqhora"), amqhora::OpenOptions::new()).unwrap();
     let names: Vec<String> = ct.extensions().all().unwrap().into_iter().map(|e| e.name).collect();
-    assert_eq!(names, ["x_amqhorad_objects", "x_new"]);
+    assert_eq!(names, ["x_amqhorad_headers", "x_amqhorad_objects", "x_new"]);
     assert!(ct.maintenance().check(amqhora::CheckOptions::new()).unwrap().is_empty());
 }
 
@@ -453,4 +453,234 @@ async fn writes_at_once_keep_their_own_results() {
     }
     let count = q.ok("SELECT count(*) FROM x_t").await;
     assert_eq!(count["rows"][0][0]["value"], (64 * 2 - 8).to_string());
+}
+
+// `describe` tells a statement's parameters and columns without running it,
+// and the guard still decides what it may name.
+#[tokio::test]
+async fn describe_runs_nothing() {
+    let (_s, _c, q) = setup().await;
+    q.ok("CREATE TABLE x_notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, at REAL)").await;
+    let (status, body) = q
+        .pipeline(
+            None,
+            json!([
+                {"type": "describe", "sql": "SELECT id, body AS text, 1 + 1 FROM x_notes WHERE id = ?1 AND body = :b"},
+                {"type": "store_sql", "sql_id": 7, "sql": "INSERT INTO x_notes (body) VALUES (?)"},
+                {"type": "describe", "sql_id": 7},
+                {"type": "describe", "sql": "EXPLAIN SELECT 1"},
+                {"type": "describe", "sql": "DELETE FROM nodes"},
+                {"type": "close"}
+            ]),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let r = &body["results"];
+    assert_eq!(r[0]["type"], "ok", "{body}");
+    let d = &r[0]["response"]["result"];
+    assert_eq!(d["params"], json!([{"name": "?1"}, {"name": ":b"}]));
+    assert_eq!(
+        d["cols"],
+        json!([
+            {"name": "id", "decltype": "INTEGER"},
+            {"name": "text", "decltype": "TEXT"},
+            {"name": "1 + 1", "decltype": null}
+        ])
+    );
+    assert_eq!(d["is_explain"], false);
+    assert_eq!(d["is_readonly"], true);
+    let d = &r[2]["response"]["result"];
+    assert_eq!(d["params"], json!([{"name": null}]));
+    assert_eq!(d["cols"], json!([]));
+    assert_eq!(d["is_readonly"], false);
+    assert_eq!(r[3]["response"]["result"]["is_explain"], true);
+    assert_eq!(r[4]["type"], "error", "the guard refuses the core tables: {body}");
+    // nothing ran
+    assert_eq!(q.ok("SELECT count(*) FROM x_notes").await["rows"][0][0]["value"], "0");
+}
+
+impl Sql {
+    /// Runs a batch through a cursor: the HTTP status and the lines of the
+    /// body, each a JSON value.
+    async fn cursor(&self, baton: Option<&str>, steps: Value) -> (u16, Vec<Value>) {
+        let r = self
+            .http
+            .post(format!("{}/v3/cursor", self.url))
+            .bearer_auth(SECRET_KEY)
+            .json(&json!({ "baton": baton, "batch": { "steps": steps } }))
+            .send()
+            .await
+            .unwrap();
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap();
+        let lines = text.lines().map(|l| serde_json::from_str(l).unwrap_or(Value::String(l.to_string()))).collect();
+        (status, lines)
+    }
+}
+
+// A cursor sends a batch's results as they come, one JSON value a line:
+// first the baton, then for each step that runs its columns, its rows and
+// its end, or its error. Skipped steps send nothing. The stream goes on
+// under the baton.
+#[tokio::test]
+async fn cursors() {
+    let (_s, _c, q) = setup().await;
+    q.ok("CREATE TABLE x_n (v INTEGER)").await;
+    q.ok("INSERT INTO x_n VALUES (1), (2), (3)").await;
+    let (status, lines) = q
+        .cursor(
+            None,
+            json!([
+                {"stmt": {"sql": "SELECT v FROM x_n ORDER BY v"}},
+                {"stmt": {"sql": "SELECT nothing FROM nowhere"}},
+                {"condition": {"type": "ok", "step": 1}, "stmt": {"sql": "DELETE FROM x_n"}},
+                {"stmt": {"sql": "INSERT INTO x_n VALUES (?)", "args": [{"type": "integer", "value": "4"}]}}
+            ]),
+        )
+        .await;
+    assert_eq!(status, 200, "{lines:?}");
+    let baton = lines[0]["baton"].as_str().expect("the first line holds the baton").to_string();
+    let kinds: Vec<&str> = lines[1..].iter().map(|l| l["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["step_begin", "row", "row", "row", "step_end", "step_error", "step_begin", "step_end"],
+        "{lines:?}"
+    );
+    assert_eq!(lines[1]["step"], 0);
+    assert_eq!(lines[1]["cols"], json!([{"name": "v", "decltype": "INTEGER"}]));
+    assert_eq!(lines[2]["row"], json!([{"type": "integer", "value": "1"}]));
+    assert_eq!(lines[6]["step"], 1);
+    assert_eq!(lines[7]["step"], 3);
+    assert_eq!(lines[8]["affected_row_count"], 1);
+
+    // the stream goes on under the baton
+    let (status, body) = q
+        .pipeline(
+            Some(&baton),
+            json!([{"type": "execute", "stmt": {"sql": "SELECT count(*) FROM x_n"}}, {"type": "close"}]),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["results"][0]["response"]["result"]["rows"][0][0]["value"], "4");
+
+    // an ended stream is refused before anything is sent
+    let (status, _) = q.cursor(Some(&baton), json!([{"stmt": {"sql": "SELECT 1"}}])).await;
+    assert_eq!(status, 400);
+}
+
+// Many rows stream through without the server holding them all.
+#[tokio::test]
+async fn cursors_stream_many_rows() {
+    let (_s, _c, q) = setup().await;
+    let (status, lines) = q
+        .cursor(
+            None,
+            json!([{"stmt": {"sql": "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50000) SELECT i FROM n"}}]),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(lines.iter().filter(|l| l["type"] == "row").count(), 50_000);
+    assert_eq!(lines.last().unwrap()["type"], "step_end");
+}
+
+/// A write transaction as libSQL clients send it in one batch.
+fn txn(stmts: &[String]) -> Value {
+    let mut steps = vec![json!({"stmt": {"sql": "BEGIN IMMEDIATE"}})];
+    for (i, s) in stmts.iter().enumerate() {
+        steps.push(json!({"stmt": {"sql": s}, "condition": {"type": "ok", "step": i}}));
+    }
+    steps.push(json!({"stmt": {"sql": "COMMIT"}, "condition": {"type": "ok", "step": stmts.len()}}));
+    steps.push(json!({"stmt": {"sql": "ROLLBACK"}, "condition": {"type": "not", "cond": {"type": "is_autocommit"}}}));
+    json!([{"type": "batch", "batch": {"steps": steps}}, {"type": "close"}])
+}
+
+// Transactions sent at once, each in a batch of its own, keep their own
+// outcome: one that fails in the middle or at its COMMIT (a deferred
+// foreign key) is rolled back whole, the others are kept whole.
+#[tokio::test]
+async fn transactions_at_once_keep_their_own_outcome() {
+    let (_s, _c, q) = setup().await;
+    q.ok("CREATE TABLE x_parent (id INTEGER PRIMARY KEY)").await;
+    q.ok("CREATE TABLE x_t (id INTEGER PRIMARY KEY, v TEXT NOT NULL, \
+          parent INTEGER REFERENCES x_parent(id) DEFERRABLE INITIALLY DEFERRED)")
+        .await;
+    let q = std::sync::Arc::new(q);
+    let tasks: Vec<_> = (0..48)
+        .map(|n: i64| {
+            let q = q.clone();
+            tokio::spawn(async move {
+                // every sixth breaks NOT NULL in its third statement, every
+                // sixth but three points at no parent, found only at COMMIT
+                let third = match n % 6 {
+                    0 => format!("INSERT INTO x_t (id, v) VALUES ({}, NULL)", n * 10 + 2),
+                    3 => format!("INSERT INTO x_t (id, v, parent) VALUES ({}, 'c', 999999)", n * 10 + 2),
+                    _ => format!("INSERT INTO x_t (id, v) VALUES ({}, 'c')", n * 10 + 2),
+                };
+                let stmts = [
+                    format!("INSERT INTO x_t (id, v) VALUES ({}, 'a')", n * 10),
+                    format!("INSERT INTO x_t (id, v) VALUES ({}, 'b')", n * 10 + 1),
+                    third,
+                ];
+                (n, q.pipeline(None, txn(&stmts)).await)
+            })
+        })
+        .collect();
+    for t in tasks {
+        let (n, (status, body)) = t.await.unwrap();
+        assert_eq!(status, 200, "{body}");
+        let r = &body["results"][0]["response"]["result"];
+        let errors = r["step_errors"].as_array().unwrap();
+        let results = r["step_results"].as_array().unwrap();
+        match n % 6 {
+            0 => {
+                assert!(!errors[3].is_null(), "{n}: the NULL fails: {r}");
+                assert!(results[4].is_null() && errors[4].is_null(), "{n}: COMMIT is skipped: {r}");
+                assert!(!results[5].is_null(), "{n}: ROLLBACK runs: {r}");
+            }
+            3 => {
+                assert!(errors[3].is_null(), "{n}: {r}");
+                let e = &errors[4];
+                assert!(e["message"].as_str().unwrap_or("").contains("FOREIGN KEY"), "{n}: COMMIT fails: {r}");
+                assert!(!results[5].is_null(), "{n}: ROLLBACK runs: {r}");
+            }
+            _ => {
+                assert!(errors.iter().all(Value::is_null), "{n}: {r}");
+                assert!(!results[4].is_null(), "{n}: COMMIT: {r}");
+                assert!(results[5].is_null(), "{n}: no ROLLBACK after a COMMIT: {r}");
+            }
+        }
+    }
+    let rows = q.ok("SELECT id / 10, count(*) FROM x_t GROUP BY 1 ORDER BY 1").await;
+    let kept: Vec<i64> =
+        rows["rows"].as_array().unwrap().iter().map(|r| r[0]["value"].as_str().unwrap().parse().unwrap()).collect();
+    let expected: Vec<i64> = (0..48).filter(|n| n % 6 != 0 && n % 6 != 3).collect();
+    assert_eq!(kept, expected);
+    assert!(rows["rows"].as_array().unwrap().iter().all(|r| r[1]["value"] == "3"), "{rows}");
+}
+
+// A statement in autocommit that breaks a deferred foreign key fails, as its
+// own commit would, also when it runs in a group with others.
+#[tokio::test]
+async fn deferred_keys_fail_their_own_statement() {
+    let (_s, _c, q) = setup().await;
+    q.ok("CREATE TABLE x_parent (id INTEGER PRIMARY KEY)").await;
+    q.ok("INSERT INTO x_parent VALUES (1)").await;
+    q.ok("CREATE TABLE x_t (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES x_parent(id) DEFERRABLE INITIALLY DEFERRED)")
+        .await;
+    let q = std::sync::Arc::new(q);
+    let tasks: Vec<_> = (0..32)
+        .map(|n: i64| {
+            let q = q.clone();
+            tokio::spawn(async move {
+                let parent = if n % 4 == 0 { 999 } else { 1 };
+                let r = q.run(&[json!({"sql": format!("INSERT INTO x_t VALUES ({n}, {parent})")})]).await;
+                (n, r)
+            })
+        })
+        .collect();
+    for t in tasks {
+        let (n, r) = t.await.unwrap();
+        assert_eq!(r[0]["type"], if n % 4 == 0 { "error" } else { "ok" }, "{n}: {r:?}");
+    }
+    assert_eq!(q.ok("SELECT count(*) FROM x_t").await["rows"][0][0]["value"], "24");
 }

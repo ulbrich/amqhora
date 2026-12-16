@@ -3,14 +3,26 @@
 //! media type and the time it began, one line each, and a file per part,
 //! `<number>.<md5>`. Completing joins the parts into one new version and
 //! removes the folder; parts on disk survive a restart.
+//!
+//! In an encrypted bucket the parts are sealed spool files
+//! ([`crate::sealed_spool`]) under a key derived from the bucket's password
+//! and a salt in `.amqhorad/keys/<bucket>.salt`, and a part's ETag is a
+//! keyed hash instead of its MD5, which would tell whether a guess of the
+//! content is right.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
 
 use crate::conditions::Conditions;
 use crate::objects::{self, Md5Reader, ObjectError, ObjectInfo};
+use crate::sealed_spool::{self, SealedFile, SpoolKey};
 use crate::store::Bucket;
 
 /// The smallest part but the last, as in S3.
@@ -57,6 +69,8 @@ pub struct Upload {
     pub media_type: String,
     /// Unix milliseconds.
     pub initiated: i64,
+    /// What the completed object keeps besides its content.
+    pub headers: objects::Headers,
 }
 
 /// A part that has arrived.
@@ -73,6 +87,53 @@ pub struct Part {
 /// The uploads of a data folder.
 pub struct Uploads {
     dir: PathBuf,
+    /// Where the salts of the spool keys are.
+    keys: PathBuf,
+    /// The passwords of encrypted buckets, by name.
+    passwords: HashMap<String, String>,
+    /// The Argon2id cost of a spool key: memory in KiB, passes.
+    argon2: (u32, u32),
+    /// The spool keys derived so far, by bucket.
+    derived: Mutex<HashMap<String, SpoolKey>>,
+}
+
+/// Reads a part: sealed or plain, as it begins.
+fn open_part(path: &Path, key: Option<&SpoolKey>) -> io::Result<Box<dyn Read + Send>> {
+    let mut f = File::open(path)?;
+    let mut magic = [0u8; 8];
+    let sealed = f.read_exact(&mut magic).is_ok() && &magic == b"amqspool";
+    f = File::open(path)?;
+    match (sealed, key) {
+        (true, Some(k)) => Ok(Box::new(SealedFile::open(f, k.clone())?)),
+        (true, None) => Err(io::Error::new(io::ErrorKind::InvalidData, "a sealed part without the bucket's password")),
+        (false, _) => Ok(Box::new(f)),
+    }
+}
+
+/// The plain size of a part.
+fn part_size(path: &Path, key: Option<&SpoolKey>) -> io::Result<u64> {
+    let mut f = File::open(path)?;
+    let mut magic = [0u8; 8];
+    if f.read_exact(&mut magic).is_ok() && &magic == b"amqspool" {
+        let key = key.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a sealed part without a key"))?;
+        return Ok(SealedFile::open(File::open(path)?, key.clone())?.len());
+    }
+    Ok(fs::metadata(path)?.len())
+}
+
+/// Reads `inner`, keeping a keyed hash of what passed: the ETag of a part in
+/// an encrypted bucket.
+struct KeyedReader<R> {
+    inner: R,
+    mac: Hmac<Sha256>,
+}
+
+impl<R: Read> Read for KeyedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.mac.update(&buf[..n]);
+        Ok(n)
+    }
 }
 
 fn now_ms() -> i64 {
@@ -89,10 +150,46 @@ fn modified_ms(path: &Path) -> i64 {
 }
 
 impl Uploads {
-    pub fn new(data: &Path) -> io::Result<Uploads> {
+    /// The uploads of the data folder `data`; `passwords` are those of the
+    /// encrypted buckets, whose parts are sealed.
+    pub fn new(data: &Path, passwords: HashMap<String, String>) -> io::Result<Uploads> {
         let dir = data.join(".amqhorad").join("uploads");
         fs::create_dir_all(&dir)?;
-        Ok(Uploads { dir })
+        Ok(Uploads {
+            dir,
+            keys: data.join(".amqhorad").join("keys"),
+            passwords,
+            argon2: (amqhora::DEFAULT_ARGON2_MEMORY_KIB, amqhora::DEFAULT_ARGON2_PASSES),
+            derived: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The spool key of `bucket`; `None` for a bucket without a password.
+    /// Derived once, from the password and the bucket's salt, made at first.
+    fn key(&self, bucket: &str) -> io::Result<Option<SpoolKey>> {
+        let Some(password) = self.passwords.get(bucket) else { return Ok(None) };
+        let mut derived = self.derived.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = derived.get(bucket) {
+            return Ok(Some(k.clone()));
+        }
+        fs::create_dir_all(&self.keys)?;
+        let path = self.keys.join(format!("{bucket}.salt"));
+        let salt = match fs::read(&path) {
+            Ok(s) if s.len() == 16 => s,
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is damaged", path.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut salt = [0u8; 16];
+                getrandom::fill(&mut salt).map_err(|e| io::Error::other(e.to_string()))?;
+                let mut f = File::create_new(&path)?;
+                f.write_all(&salt)?;
+                f.sync_all()?;
+                salt.to_vec()
+            }
+            Err(e) => return Err(e),
+        };
+        let key = sealed_spool::derive_key(password, &salt, self.argon2.0, self.argon2.1)?;
+        derived.insert(bucket.to_string(), key.clone());
+        Ok(Some(key))
     }
 
     /// The folder of upload `id`; IDs are 32 lowercase hex digits, so no
@@ -107,16 +204,30 @@ impl Uploads {
     }
 
     /// Begins an upload of `key` into `bucket`.
-    pub fn create(&self, bucket: &str, key: &str, media_type: &str) -> Result<Upload, UploadError> {
+    pub fn create(
+        &self,
+        bucket: &str,
+        key: &str,
+        media_type: &str,
+        headers: &objects::Headers,
+    ) -> Result<Upload, UploadError> {
         objects::parse_key(key)?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let folder = self.dir.join(&id);
         fs::create_dir(&folder)?;
         let initiated = now_ms();
         let mut f = File::create(folder.join("upload"))?;
-        writeln!(f, "{bucket}\n{key}\n{media_type}\n{initiated}")?;
+        let json = serde_json::to_string(headers).map_err(io::Error::other)?;
+        writeln!(f, "{bucket}\n{key}\n{media_type}\n{initiated}\n{json}")?;
         f.sync_all()?;
-        Ok(Upload { id, bucket: bucket.into(), key: key.into(), media_type: media_type.into(), initiated })
+        Ok(Upload {
+            id,
+            bucket: bucket.into(),
+            key: key.into(),
+            media_type: media_type.into(),
+            initiated,
+            headers: headers.clone(),
+        })
     }
 
     /// The upload `id` of `key` in `bucket`.
@@ -132,8 +243,10 @@ impl Uploads {
         let folder = self.folder(id)?;
         let f = File::open(folder.join("upload")).map_err(|_| UploadError::NoSuchUpload)?;
         let lines: Vec<String> = io::BufReader::new(f).lines().collect::<io::Result<_>>()?;
-        let [bucket, key, media_type, initiated] = lines.as_slice() else {
-            return Err(UploadError::NoSuchUpload);
+        let (bucket, key, media_type, initiated, headers) = match lines.as_slice() {
+            [b, k, m, i] => (b, k, m, i, objects::Headers::default()),
+            [b, k, m, i, h] => (b, k, m, i, serde_json::from_str(h).map_err(|_| UploadError::NoSuchUpload)?),
+            _ => return Err(UploadError::NoSuchUpload),
         };
         Ok(Upload {
             id: id.into(),
@@ -141,6 +254,7 @@ impl Uploads {
             key: key.clone(),
             media_type: media_type.clone(),
             initiated: initiated.parse().unwrap_or(0),
+            headers,
         })
     }
 
@@ -165,10 +279,22 @@ impl Uploads {
         }
         let folder = self.folder(&upload.id)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&folder)?;
-        let mut reader = Md5Reader::new(content);
-        let size = io::copy(&mut reader, &mut tmp).map_err(objects::read_error)?;
-        tmp.as_file().sync_all()?;
-        let etag = reader.hex();
+        let (size, etag) = match self.key(&upload.bucket)? {
+            Some(key) => {
+                let mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.bytes()).map_err(io::Error::other)?;
+                let mut reader = KeyedReader { inner: content, mac };
+                let mut sealed = SealedFile::create(tmp.as_file().try_clone()?, key)?;
+                let size = io::copy(&mut reader, &mut sealed).map_err(objects::read_error)?;
+                sealed.sync_all()?;
+                (size, hex::encode(&reader.mac.finalize().into_bytes()[..16]))
+            }
+            None => {
+                let mut reader = Md5Reader::new(content);
+                let size = io::copy(&mut reader, &mut tmp).map_err(objects::read_error)?;
+                tmp.as_file().sync_all()?;
+                (size, reader.hex())
+            }
+        };
         let path = folder.join(format!("{number}.{etag}"));
         for old in self.parts_in(&folder)?.into_iter().filter(|p| p.number == number) {
             let _ = fs::remove_file(old.path);
@@ -179,9 +305,15 @@ impl Uploads {
 
     /// The parts of `upload` by number.
     pub fn parts(&self, upload: &Upload) -> Result<Vec<Part>, UploadError> {
-        self.parts_in(&self.folder(&upload.id)?)
+        let key = self.key(&upload.bucket)?;
+        let mut parts = self.parts_in(&self.folder(&upload.id)?)?;
+        for p in &mut parts {
+            p.size = part_size(&p.path, key.as_ref())?;
+        }
+        Ok(parts)
     }
 
+    /// The parts in `folder` by number, with their sizes on disk.
     fn parts_in(&self, folder: &Path) -> Result<Vec<Part>, UploadError> {
         let mut parts = Vec::new();
         for e in fs::read_dir(folder)? {
@@ -228,11 +360,12 @@ impl Uploads {
             md5s.extend(hex::decode(&p.etag).map_err(|_| UploadError::InvalidPart(p.number))?);
         }
         let etag = format!("{}-{}", hex::encode(<md5::Md5 as md5::Digest>::digest(&md5s)), chosen.len());
+        let key = self.key(&upload.bucket)?;
         let mut content: Box<dyn Read + Send> = Box::new(io::empty());
         for p in &chosen {
-            content = Box::new(content.chain(File::open(&p.path)?));
+            content = Box::new(content.chain(open_part(&p.path, key.as_ref())?));
         }
-        let info = objects::put(b, &upload.key, content, &upload.media_type, Some(etag), conditions)?;
+        let info = objects::put(b, &upload.key, content, &upload.media_type, &upload.headers, Some(etag), conditions)?;
         let _ = fs::remove_dir_all(self.folder(&upload.id)?);
         Ok(info)
     }

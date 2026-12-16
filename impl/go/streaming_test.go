@@ -3,9 +3,12 @@ package amqhora_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/iotest"
 
@@ -467,4 +470,240 @@ func TestCreateFileFromDrawsWhatCreateFileWithContentDraws(t *testing.T) {
 	if a, b := drawn(false), drawn(true); a != b || a == 0 {
 		t.Fatalf("CreateFileWithContent draws %d bytes, CreateFileFrom %d", a, b)
 	}
+}
+
+// newStreamingContainerAt is newStreamingContainer with the path of its file.
+func newStreamingContainerAt(t *testing.T) (*amqhora.Container, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "s.amqhora")
+	c := must[*amqhora.Container](t)(amqhora.Create(context.Background(), path, amqhora.WithChunkSize(4),
+		amqhora.WithArgon2(8, 1)))
+	t.Cleanup(func() { c.Close() })
+	return c, path
+}
+
+// chunks returns what NextChunk gives until io.EOF.
+func chunks(t *testing.T, r *amqhora.ContentReader) ([][]byte, error) {
+	t.Helper()
+	var out [][]byte
+	for {
+		part, err := r.NextChunk()
+		if err == io.EOF {
+			return out, nil
+		}
+		if err != nil {
+			return out, err
+		}
+		if len(part) == 0 {
+			t.Fatal("an empty part")
+		}
+		out = append(out, part)
+	}
+}
+
+func TestNextChunkGivesTheChunksWithinTheRange(t *testing.T) {
+	ctx := context.Background()
+	c, path := newStreamingContainerAt(t)
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain"))
+	r := must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
+	parts := must[[][]byte](t)(chunks(t, r))
+	var sizes []int
+	for _, p := range parts {
+		sizes = append(sizes, len(p))
+	}
+	if fmt.Sprint(sizes) != "[4 4 4 4 4 1]" || !bytes.Equal(bytes.Join(parts, nil), streamText) {
+		t.Fatalf("parts %q", parts)
+	}
+	if part, err := r.NextChunk(); part != nil || err != io.EOF {
+		t.Fatalf("the end again: %q, %v", part, err)
+	}
+	r = must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f, amqhora.ByteRange(3, 9)))
+	if parts := must[[][]byte](t)(chunks(t, r)); fmt.Sprintf("%q", parts) != `["3" "4567" "8"]` {
+		t.Fatalf("parts %q", parts)
+	}
+	// mixed with Read: what is left of the chunk, then the next
+	r = must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
+	two := make([]byte, 2)
+	must[int](t)(io.ReadFull(r, two))
+	if string(two) != "01" {
+		t.Fatalf("read %q", two)
+	}
+	for _, want := range []string{"23", "4567"} {
+		if part := must[[]byte](t)(r.NextChunk()); string(part) != want {
+			t.Fatalf("part %q, want %q", part, want)
+		}
+	}
+	// the hash check at the end, and the same error after it
+	rawSQL(t, path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0")
+	r = must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
+	if _, err := chunks(t, r); !errors.Is(err, amqhora.ErrCorrupt) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := r.NextChunk(); !errors.Is(err, amqhora.ErrCorrupt) {
+		t.Fatalf("again: %v", err)
+	}
+}
+
+func TestTakeCheckMovesTheHashCheckToTheCaller(t *testing.T) {
+	ctx := context.Background()
+	c, path := newStreamingContainerAt(t)
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain"))
+	r := must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
+	sum := r.TakeCheck()
+	if sum == nil || r.TakeCheck() != nil {
+		t.Fatal("taken once")
+	}
+	for _, part := range must[[][]byte](t)(chunks(t, r)) {
+		must[int](t)(sum.Write(part))
+	}
+	check(t, sum.Finish())
+	// only before the first read, and only for the whole content
+	r = must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
+	must[[]byte](t)(r.NextChunk())
+	if r.TakeCheck() != nil {
+		t.Fatal("after a read")
+	}
+	if must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f, amqhora.ByteRange(0, 4))).TakeCheck() != nil {
+		t.Fatal("a range")
+	}
+	empty := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "empty"))
+	if must[*amqhora.ContentReader](t)(c.OpenReader(ctx, empty)).TakeCheck() != nil {
+		t.Fatal("no content")
+	}
+	// too little, or other bytes, is CORRUPT
+	r = must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
+	sum = r.TakeCheck()
+	must[int](t)(sum.Write(streamText[:20]))
+	if err := sum.Finish(); !errors.Is(err, amqhora.ErrCorrupt) {
+		t.Fatalf("too little: %v", err)
+	}
+	// damaged content: the reader no longer notices, the check does
+	rawSQL(t, path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0")
+	r = must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
+	sum = r.TakeCheck()
+	for _, part := range must[[][]byte](t)(chunks(t, r)) {
+		must[int](t)(sum.Write(part))
+	}
+	if err := sum.Finish(); !errors.Is(err, amqhora.ErrCorrupt) {
+		t.Fatalf("damaged: %v", err)
+	}
+}
+
+func TestTakeCheckOfSealedContent(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain", amqhora.Sealed()))
+	r := must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
+	sum := r.TakeCheck()
+	parts := must[[][]byte](t)(chunks(t, r))
+	if !bytes.Equal(bytes.Join(parts, nil), streamText) {
+		t.Fatalf("parts %q", parts)
+	}
+	for _, part := range parts {
+		must[int](t)(sum.Write(part))
+	}
+	check(t, sum.Finish())
+}
+
+func TestWriteFromWithCommitsAppRowsWithTheVersion(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	must[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_test_tags (version_id BLOB PRIMARY KEY "+
+		"REFERENCES versions(id) ON DELETE CASCADE, tag TEXT)"))
+	tags := func() string {
+		rows := must[*sql.Rows](t)(db.QueryContext(ctx, "SELECT tag FROM x_test_tags ORDER BY tag"))
+		defer rows.Close()
+		var all []string
+		for rows.Next() {
+			var tag string
+			check(t, rows.Scan(&tag))
+			all = append(all, tag)
+		}
+		check(t, rows.Err())
+		return strings.Join(all, " ")
+	}
+	var v amqhora.ID
+	f := must[amqhora.ID](t)(c.CreateFileFromWith(ctx, amqhora.RootID, "a", bytes.NewReader(streamText), "text/plain",
+		func(tx *amqhora.WriteTx, f, version amqhora.ID) error {
+			v = version
+			if err := tx.SetKeepCopies(ctx, f, amqhora.KeepAll); err != nil {
+				return err
+			}
+			_, err := tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'first')", version[:])
+			return err
+		}))
+	if n := must[amqhora.Node](t)(c.Node(ctx, f)); n.Head == nil || *n.Head != v || n.KeepCopies != amqhora.KeepAll {
+		t.Fatalf("node %+v", n)
+	}
+	var changed int64
+	v2 := must[amqhora.ID](t)(c.WriteFromWith(ctx, f, strings.NewReader("more"), "text/plain",
+		func(tx *amqhora.WriteTx, version amqhora.ID) error {
+			var err error
+			changed, err = tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'second')", version[:])
+			return err
+		}))
+	if n := must[amqhora.Node](t)(c.Node(ctx, f)); *n.Head != v2 || changed != 1 {
+		t.Fatalf("head %v, %d rows", n.Head, changed)
+	}
+	if got := tags(); got != "first second" {
+		t.Fatalf("tags %q", got)
+	}
+	// an error in the callback rolls the version back too
+	no := errors.New("no")
+	_, err := c.WriteFromWith(ctx, f, strings.NewReader("gone"), "text/plain",
+		func(tx *amqhora.WriteTx, version amqhora.ID) error {
+			if _, err := tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'third')", version[:]); err != nil {
+				return err
+			}
+			return no
+		})
+	if err != no {
+		t.Fatalf("got %v", err)
+	}
+	if n := must[amqhora.Node](t)(c.Node(ctx, f)); *n.Head != v2 || tags() != "first second" {
+		t.Fatalf("head %v, tags %q", n.Head, tags())
+	}
+	// the checks of SetKeepCopies, and only the app's tables
+	other := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "folder"))
+	_, err = c.WriteFromWith(ctx, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+		return tx.SetKeepCopies(ctx, other, 0)
+	})
+	if !errors.Is(err, amqhora.ErrNotAFile) {
+		t.Fatalf("got %v", err)
+	}
+	for _, query := range []string{
+		"UPDATE nodes SET name = 'b'",
+		"DELETE FROM versions",
+		"INSERT INTO container_properties VALUES ('k', 'v')",
+		"CREATE TABLE x_test_more (a)",
+		"DROP TABLE x_test_tags",
+		"PRAGMA foreign_keys = OFF",
+	} {
+		_, err := c.WriteFromWith(ctx, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+			_, err := tx.Exec(ctx, query)
+			return err
+		})
+		if !errors.Is(err, amqhora.ErrInvalidArgument) {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	if n := must[amqhora.Node](t)(c.Node(ctx, f)); *n.Head != v2 || n.Name != "a" {
+		t.Fatalf("node %+v", n)
+	}
+	// reading any table, and the package's own statements afterwards
+	must[amqhora.ID](t)(c.WriteFromWith(ctx, f, strings.NewReader("y"), "text/plain",
+		func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+			changed, err = tx.Exec(ctx, "UPDATE x_test_tags SET tag = tag || '!' WHERE version_id IN (SELECT id FROM versions)")
+			return err
+		}))
+	if changed != 2 {
+		t.Fatalf("%d rows", changed)
+	}
+	check(t, c.Rename(ctx, f, "b"))
 }

@@ -9,6 +9,7 @@ export 'container.dart'
         TestVersion,
         blobChecksForTesting,
         closeForTesting,
+        connectionForTesting,
         fixTreeForTesting,
         mergeLoadedForTesting,
         subtreeWalksForTesting,

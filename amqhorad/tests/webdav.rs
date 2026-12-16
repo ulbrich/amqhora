@@ -225,3 +225,197 @@ async fn reads_across_chunks() {
         assert!(r.bytes().await.unwrap() == body[start as usize..=end as usize], "{start}-{end}");
     }
 }
+
+/// The version IDs S3 lists for `key`, newest first, and whether the key's
+/// latest entry is a delete marker.
+async fn history(c: &aws_sdk_s3::Client, key: &str) -> (Vec<String>, bool) {
+    let out = c.list_object_versions().bucket("box").prefix(key).send().await.unwrap();
+    let versions =
+        out.versions().iter().filter(|v| v.key() == Some(key)).map(|v| v.version_id().unwrap().to_string()).collect();
+    // any marker: the file, or an earlier one at its key, went to the trash
+    let deleted = out.delete_markers().iter().any(|m| m.key() == Some(key));
+    (versions, deleted)
+}
+
+// A MOVE or COPY onto an existing file writes a new version of it, which
+// keeps its history, instead of moving it to the trash first. A MOVE then
+// moves its source to the trash.
+#[tokio::test]
+async fn move_and_copy_onto_a_file_add_a_version() {
+    let s = Server::start().await;
+    let c = s.client();
+    c.create_bucket().bucket("box").send().await.unwrap();
+    let d = Dav::new(&s);
+    assert_eq!(d.put("/box/target.txt", "first").await, StatusCode::CREATED);
+    let (before, _) = history(&c, "target.txt").await;
+    assert_eq!(before.len(), 1);
+
+    assert_eq!(d.put("/box/copy-me.txt", "copied").await, StatusCode::CREATED);
+    assert_eq!(d.moved("COPY", "/box/copy-me.txt", "/box/target.txt", true).await, StatusCode::NO_CONTENT);
+    assert_eq!(d.get("/box/target.txt").await.1, "copied");
+    let (after, deleted) = history(&c, "target.txt").await;
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[1], before[0], "the old version stays");
+    assert!(!deleted);
+    assert_eq!(d.get("/box/copy-me.txt").await.1, "copied");
+
+    assert_eq!(d.put("/box/temp.tmp", "saved").await, StatusCode::CREATED);
+    assert_eq!(d.moved("MOVE", "/box/temp.tmp", "/box/target.txt", true).await, StatusCode::NO_CONTENT);
+    assert_eq!(d.get("/box/target.txt").await.1, "saved");
+    let (after, deleted) = history(&c, "target.txt").await;
+    assert_eq!(after.len(), 3);
+    assert!(!deleted, "the target never went to the trash");
+    assert_eq!(d.get("/box/temp.tmp").await.0, StatusCode::NOT_FOUND);
+    assert!(history(&c, "temp.tmp").await.1, "the source is in the trash");
+
+    // Overwrite: F still refuses
+    assert_eq!(d.put("/box/other.txt", "o").await, StatusCode::CREATED);
+    assert_eq!(d.moved("MOVE", "/box/other.txt", "/box/target.txt", false).await, StatusCode::PRECONDITION_FAILED);
+}
+
+// A locked destination takes the new version only with its lock token, as
+// an editor saves: write a temporary file, then MOVE it onto the document.
+#[tokio::test]
+async fn move_onto_a_locked_file_needs_its_token() {
+    let s = Server::start().await;
+    let c = s.client();
+    c.create_bucket().bucket("box").send().await.unwrap();
+    let d = Dav::new(&s);
+    assert_eq!(d.put("/box/doc.txt", "v1").await, StatusCode::CREATED);
+    let body = r#"<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
+    let r = d.req("LOCK", "/box/doc.txt").body(body).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let token = r.headers()["lock-token"].to_str().unwrap().trim_matches(['<', '>']).to_string();
+    assert_eq!(d.put("/box/doc.tmp", "v2").await, StatusCode::CREATED);
+    assert_eq!(d.moved("MOVE", "/box/doc.tmp", "/box/doc.txt", true).await, StatusCode::LOCKED);
+    let r = d
+        .req("MOVE", "/box/doc.tmp")
+        .header("Destination", format!("{}/box/doc.txt", d.base))
+        .header("Overwrite", "T")
+        .header("If", format!("(<{token}>)"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(d.get("/box/doc.txt").await.1, "v2");
+    assert_eq!(history(&c, "doc.txt").await.0.len(), 2);
+    // the lock stays on the document
+    assert_eq!(d.put("/box/doc.txt", "v3").await, StatusCode::LOCKED);
+}
+
+const LOCK_BODY: &str = r#"<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner><D:href>mailto:editor@example.org</D:href></D:owner></D:lockinfo>"#;
+
+impl Dav {
+    /// Locks `path` (depth 0 for a file, infinity for a folder) and gives
+    /// its token without the angle brackets.
+    async fn lock(&self, path: &str, depth: &str, timeout: Option<&str>) -> String {
+        let mut r = self.req("LOCK", path).header("Depth", depth).body(LOCK_BODY);
+        if let Some(t) = timeout {
+            r = r.header("Timeout", t);
+        }
+        let r = r.send().await.unwrap();
+        assert!(r.status().is_success(), "LOCK {path}: {}", r.status());
+        r.headers()["lock-token"].to_str().unwrap().trim_matches(['<', '>']).to_string()
+    }
+}
+
+// A lock is kept in the data folder: after a restart it still refuses a
+// write without its token, takes one with it, and can be unlocked.
+#[tokio::test]
+async fn locks_survive_a_restart() {
+    let (s, _c, d) = setup().await;
+    assert_eq!(d.put("/box/doc.txt", "v1").await, StatusCode::CREATED);
+    let token = d.lock("/box/doc.txt", "0", None).await;
+
+    let s2 = s.another().await;
+    let d2 = Dav::new(&s2);
+    assert_eq!(d2.put("/box/doc.txt", "v2").await, StatusCode::LOCKED);
+    let r = d2.req("PROPFIND", "/box/doc.txt").header("Depth", "0").send().await.unwrap();
+    let xml = r.text().await.unwrap();
+    assert!(xml.contains(&token), "lockdiscovery lists the lock: {xml}");
+    assert!(xml.contains("mailto:editor@example.org"), "and its owner: {xml}");
+    let r = d2.req("PUT", "/box/doc.txt").header("If", format!("(<{token}>)")).body("v2").send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    let r = d2.req("UNLOCK", "/box/doc.txt").header("Lock-Token", format!("<{token}>")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+
+    let d3 = Dav::new(&s.another().await);
+    assert_eq!(d3.put("/box/doc.txt", "v3").await, StatusCode::NO_CONTENT);
+}
+
+// S3 has no lock tokens, so a WebDAV lock refuses every S3 write to what it
+// covers with 423 Locked: puts, deletes, copies onto it, multipart uploads
+// completing onto it, and each key of DeleteObjects. Reads still work.
+#[tokio::test]
+async fn s3_writes_respect_locks() {
+    let (_s, c, d) = setup().await;
+    assert_eq!(d.put("/box/doc.txt", "v1").await, StatusCode::CREATED);
+    assert_eq!(d.put("/box/free.txt", "f").await, StatusCode::CREATED);
+    assert_eq!(d.req("MKCOL", "/box/dir/").send().await.unwrap().status(), StatusCode::CREATED);
+    let token = d.lock("/box/doc.txt", "0", None).await;
+    d.lock("/box/dir/", "infinity", None).await;
+
+    let put = |key: &'static str| c.put_object().bucket("box").key(key).body(ByteStream::from_static(b"s3")).send();
+    assert_eq!(code(put("doc.txt").await), "Locked");
+    assert_eq!(code(put("dir/new.txt").await), "Locked", "a deep lock covers what is below");
+    assert_eq!(code(c.delete_object().bucket("box").key("doc.txt").send().await), "Locked");
+    let copy = c.copy_object().bucket("box").key("doc.txt").copy_source("box/free.txt").send().await;
+    assert_eq!(code(copy), "Locked");
+    let up = c.create_multipart_upload().bucket("box").key("doc.txt").send().await.unwrap();
+    let part = c
+        .upload_part()
+        .bucket("box")
+        .key("doc.txt")
+        .upload_id(up.upload_id().unwrap())
+        .part_number(1)
+        .body(ByteStream::from_static(b"m"))
+        .send()
+        .await
+        .unwrap();
+    let done = aws_sdk_s3::types::CompletedMultipartUpload::builder()
+        .parts(aws_sdk_s3::types::CompletedPart::builder().part_number(1).e_tag(part.e_tag().unwrap()).build())
+        .build();
+    let complete = || {
+        c.complete_multipart_upload()
+            .bucket("box")
+            .key("doc.txt")
+            .upload_id(up.upload_id().unwrap())
+            .multipart_upload(done.clone())
+            .send()
+    };
+    assert_eq!(code(complete().await), "Locked");
+    let ids = ["doc.txt", "free.txt"]
+        .map(|k| aws_sdk_s3::types::ObjectIdentifier::builder().key(k).build().unwrap())
+        .to_vec();
+    let out = c
+        .delete_objects()
+        .bucket("box")
+        .delete(aws_sdk_s3::types::Delete::builder().set_objects(Some(ids)).build().unwrap())
+        .send()
+        .await
+        .unwrap();
+    let errors: Vec<_> = out.errors().iter().map(|e| (e.key().unwrap(), e.code().unwrap())).collect();
+    assert_eq!(errors, [("doc.txt", "Locked")]);
+    assert_eq!(out.deleted().len(), 1, "the free key is deleted");
+
+    // reads are not writes
+    let got = c.get_object().bucket("box").key("doc.txt").send().await.unwrap();
+    assert_eq!(got.body.collect().await.unwrap().into_bytes().as_ref(), b"v1");
+
+    let r = d.req("UNLOCK", "/box/doc.txt").header("Lock-Token", format!("<{token}>")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    complete().await.unwrap();
+    put("doc.txt").await.unwrap();
+}
+
+// A lock with a timeout stops counting once it has run out.
+#[tokio::test]
+async fn locks_time_out() {
+    let (_s, c, d) = setup().await;
+    assert_eq!(d.put("/box/doc.txt", "v1").await, StatusCode::CREATED);
+    d.lock("/box/doc.txt", "0", Some("Second-1")).await;
+    assert_eq!(d.put("/box/doc.txt", "v2").await, StatusCode::LOCKED);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(d.put("/box/doc.txt", "v2").await, StatusCode::NO_CONTENT);
+    c.put_object().bucket("box").key("doc.txt").body(ByteStream::from_static(b"v3")).send().await.unwrap();
+}

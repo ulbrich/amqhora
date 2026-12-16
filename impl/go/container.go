@@ -58,7 +58,15 @@ type Container struct {
 	serial                   uint64   // the order in which Merge locks two containers
 
 	dbPath     string // the absolute path of the file; "" in memory
+	fullSync   bool   // WithFullSync, also for OpenAppDB
 	walOnClose bool   // set once Create or Open succeeded: Close switches back from WAL (rule R6)
+
+	groups groups     // group commit (commit.go)
+	group  *openGroup // the group of writes whose transaction is open; guarded by sem
+
+	// appOnly, while set, lets statements compiled on conn write only the
+	// app's tables (WriteTx.Exec)
+	appOnly *atomic.Bool
 
 	// cache_search was made or refreshed on this connection, and no other
 	// connection had committed then (PRAGMA data_version)
@@ -182,8 +190,13 @@ func fileURIWith(abs, query string) string {
 // the file at the same time in one process; a write waits for the other's.
 // A file operation and the app's SQL are two transactions: they cannot
 // commit together. A container in memory has no file to open
-// (ErrInvalidArgument). See the README, "Your own tables and SQL".
-func (c *Container) OpenAppDB(ctx context.Context) (*sql.DB, error) {
+// (ErrInvalidArgument). WithWAL puts the file in WAL mode. See the README,
+// "Your own tables and SQL".
+func (c *Container) OpenAppDB(ctx context.Context, opts ...AppDBOption) (*sql.DB, error) {
+	var o appDBOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	unlock, err := c.acquire(ctx)
 	if err != nil {
 		return nil, err
@@ -193,14 +206,38 @@ func (c *Container) OpenAppDB(ctx context.Context) (*sql.DB, error) {
 	if file == "" {
 		return nil, invalidArgument("a container in memory has no file to connect to")
 	}
-	db, err := sql.Open("sqlite", fileURIWith(file,
-		"mode=rw&_pragma=foreign_keys(1)&_pragma=trusted_schema(0)&_pragma=busy_timeout(5000)"))
+	query := "mode=rw&_pragma=foreign_keys(1)&_pragma=trusted_schema(0)&_pragma=busy_timeout(5000)"
+	if c.fullSync {
+		query += "&_pragma=fullfsync(1)&_pragma=checkpoint_fullfsync(1)"
+	}
+	if o.wal {
+		// every connection of the pool switches when it opens
+		query += "&_pragma=journal_mode(WAL)"
+	}
+	db, err := sql.Open("sqlite", fileURIWith(file, query))
 	if err != nil {
 		return nil, err
 	}
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if o.wal {
+		// only a read opens the WAL and takes the lock that tells a closing
+		// connection this one is here; the pool keeps the connection idle
+		var mode string
+		var n int64
+		err := db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode)
+		if err == nil && !strings.EqualFold(mode, "wal") {
+			err = fmt.Errorf("amqhora: the file stays in journal mode %s", mode)
+		}
+		if err == nil {
+			err = db.QueryRowContext(ctx, "SELECT count(*) FROM meta").Scan(&n)
+		}
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	return db, nil
 }
@@ -270,18 +307,56 @@ func connect(ctx context.Context, path string, o openOptions) (*Container, error
 			return nil, err
 		}
 	}
+	appOnly := new(atomic.Bool)
+	if err := conn.Raw(func(driverConn any) error {
+		a, ok := driverConn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return errors.New("amqhora: the SQLite driver has no authorizer")
+		}
+		return a.RegisterAuthorizer(appTablesOnly(appOnly))
+	}); err != nil {
+		conn.Close()
+		db.Close()
+		return nil, err
+	}
 	c := &Container{sem: make(chan struct{}, 1), db: db, conn: newDBConn(conn), clock: o.clock, ids: o.ids, random: o.random,
-		argonMemory: o.argonMemory, argonPasses: o.argonPasses, serial: containers.Add(1), dbPath: file}
+		argonMemory: o.argonMemory, argonPasses: o.argonPasses, serial: containers.Add(1), dbPath: file, fullSync: o.fullSync,
+		appOnly: appOnly}
 	// Settings every connection needs; SQLite does not store them in the file.
 	// busy_timeout: wait up to 5 s for another connection's write instead of
 	// failing at once.
-	for _, pragma := range []string{"foreign_keys = ON", "trusted_schema = OFF", "secure_delete = ON", "busy_timeout = 5000"} {
+	pragmas := []string{"foreign_keys = ON", "trusted_schema = OFF", "secure_delete = ON", "busy_timeout = 5000"}
+	if o.fullSync {
+		pragmas = append(pragmas, "fullfsync = ON", "checkpoint_fullfsync = ON")
+	}
+	for _, pragma := range pragmas {
 		if _, err := conn.ExecContext(ctx, "PRAGMA "+pragma); err != nil {
 			c.Close()
 			return nil, err
 		}
 	}
 	return c, nil
+}
+
+// appTablesOnly is SQLite's authorizer for the package's connection: while
+// on is set, a statement may read anything but write only the app's tables
+// (x_… and cache_…, rule R12), and not change the schema. SQLite asks it
+// when it compiles a statement, so a cached statement costs nothing more.
+func appTablesOnly(on *atomic.Bool) sqlite.AuthorizerFn {
+	return func(action sqlite.AuthorizerActionCode, table, _, _, _ string) sqlite.AuthorizerReturnCode {
+		if !on.Load() {
+			return sqlite.AuthorizerOK
+		}
+		switch action {
+		case sqlite.AuthInsert, sqlite.AuthUpdate, sqlite.AuthDelete:
+			if strings.HasPrefix(table, "x_") || strings.HasPrefix(table, "cache_") {
+				return sqlite.AuthorizerOK
+			}
+		case sqlite.AuthRead, sqlite.AuthSelect, sqlite.AuthFunction:
+			return sqlite.AuthorizerOK
+		}
+		return sqlite.AuthorizerDeny
+	}
 }
 
 func (c *Container) initialize(ctx context.Context, o createOptions) error {
@@ -473,6 +548,8 @@ func (c *Container) Close() error {
 	if c.closed {
 		return nil
 	}
+	// the writes of an open group learn whether it committed
+	_ = c.settle()
 	c.closed = true
 	if c.key != nil {
 		c.key.wipe()
@@ -656,10 +733,24 @@ func (c *Container) lock(ctx context.Context) (unlock func(), err error) {
 var afterStaleCheckHook func()
 
 // acquire is lock without the check for a stale data key: for Lock, which
-// must not depend on a query; for IsUnlocked, which runs the check itself and
-// ignores its error; and for the statements on a staging table, which need
-// no data key.
+// must not depend on a query, and for IsUnlocked, which runs the check itself
+// and ignores its error. Like every call that takes the lock, it commits an
+// open group of writes first (commit.go), so that whoever holds the lock sees
+// only committed state and may begin a transaction; a failed commit fails the
+// writes of the group, which learn it.
 func (c *Container) acquire(ctx context.Context) (unlock func(), err error) {
+	if unlock, err = c.acquireJoining(ctx); err != nil {
+		return nil, err
+	}
+	_ = c.settle()
+	return unlock, nil
+}
+
+// acquireJoining takes the lock without committing an open group of writes,
+// for work that may run inside it: the writes of the group, the checks a
+// write makes before it reads its content, and the statements on a staging
+// table, which need no data key.
+func (c *Container) acquireJoining(ctx context.Context) (unlock func(), err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -694,15 +785,10 @@ func runFirstPassHook() {
 
 func (c *Container) now() int64 { return c.clock.Now().UnixMilli() }
 
-// change runs body in a write transaction with the time of the call.
+// change runs body in a write transaction with the time of the call; writes
+// of other goroutines at the same time may share its commit (grouped).
 func (c *Container) change(ctx context.Context, body func(now int64) error) error {
-	unlock, err := c.lock(ctx)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	now := c.now()
-	return c.transaction(ctx, true, func() error { return body(now) })
+	return c.grouped(ctx, nil, func() error { return body(c.now()) })
 }
 
 // view runs body in a read transaction, so that it sees one state of the
@@ -727,16 +813,15 @@ func (c *Container) writeTx(ctx context.Context, body func() error) error {
 }
 
 // insertNew draws a new ID and the time and runs body with them in a write
-// transaction, and returns the ID. body checks the ID first (checkNewID).
+// transaction, as change does, and returns the ID. body checks the ID first
+// (checkNewID).
 func (c *Container) insertNew(ctx context.Context, body func(id ID, now int64) error) (ID, error) {
-	unlock, err := c.lock(ctx)
+	var id ID
+	err := c.grouped(ctx, nil, func() error {
+		id = c.ids.NextID()
+		return body(id, c.now())
+	})
 	if err != nil {
-		return ID{}, err
-	}
-	defer unlock()
-	id := c.ids.NextID()
-	now := c.now()
-	if err := c.transaction(ctx, true, func() error { return body(id, now) }); err != nil {
 		return ID{}, err
 	}
 	return id, nil

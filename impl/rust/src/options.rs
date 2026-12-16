@@ -196,6 +196,31 @@ impl NodeOptions {
     }
 }
 
+/// How [`Container::open_app_connection_with`](crate::Container::open_app_connection_with)
+/// opens the app's connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AppConnectionOptions {
+    pub(crate) wal: bool,
+}
+
+impl AppConnectionOptions {
+    /// The file's journal mode as it is.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Puts the file in WAL mode, so that readers and the one writer do not
+    /// wait for each other, and opens the WAL at once. A connection that only
+    /// switched holds no lock until its first read, so a container closing in
+    /// between would see no other connection and switch the file back to
+    /// `DELETE` (rule R6). Opened this way, the file stays in WAL mode until
+    /// the last connection closes.
+    pub fn wal(mut self, on: bool) -> Self {
+        self.wal = on;
+        self
+    }
+}
+
 /// The resolved sources of a container.
 pub(crate) struct Sources {
     pub(crate) clock: Arc<dyn Clock>,

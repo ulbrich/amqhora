@@ -30,6 +30,18 @@ public class Container internal constructor(
     private val mutex = ReentrantLock()
     private var closed = false
 
+    /** The group commit state, outside the lock ([Groups]). */
+    internal val groups = Groups()
+
+    /** The open group of writes, if any: its transaction is open on the connection. Guarded by [mutex]. */
+    private var group: OpenGroup? = null
+
+    /**
+     * Whether a write's body runs now ([grouped]), holding [mutex] inside the write's savepoint: with the caller's
+     * callback, clock and ID source. Guarded by [mutex].
+     */
+    private var inWrite = false
+
     /** Runs before an import reads entry k, without the lock; for tests. */
     @Volatile
     @JvmSynthetic
@@ -113,10 +125,13 @@ public class Container internal constructor(
      * between its passes, or a [ContentReader] between its reads.
      */
     override fun close() {
+        enter()
         mutex.withLock {
             if (closed) return
             closed = true
             try {
+                // the writes of an open group wait for its commit
+                settle()
                 translate { session.close() }
             } finally {
                 // rule R6: back from WAL, if no other connection has the file open
@@ -135,13 +150,20 @@ public class Container internal constructor(
      * the same time in one process; a write waits for the other's. A file operation and the app's SQL are two
      * transactions: they cannot commit together. A container in memory has no file to open
      * ([InvalidArgumentException]). See the README, "Your own tables and SQL".
+     *
+     * With [wal], the file goes into WAL mode, so that readers and the one writer do not wait for each other, and the
+     * connection opens the WAL at once. A connection that only switched holds no lock until its first read, so a
+     * container closing in between would see no other connection and switch the file back to `DELETE` (rule R6).
+     * Opened this way, the file stays in WAL mode until the last connection closes.
      */
-    public fun openAppConnection(): java.sql.Connection {
+    @JvmOverloads
+    public fun openAppConnection(wal: Boolean = false): java.sql.Connection {
+        enter()
         val path = mutex.withLock {
             if (closed) throw ContainerClosedException()
             file
         } ?: throw InvalidArgumentException("a container in memory has no file to connect to")
-        return translate { openAppSqlite(path) }
+        return translate { openAppSqlite(path, wal, session.fullSync) }
     }
 
     // -------------------------------------------------------------------------------------------------------------
@@ -178,25 +200,151 @@ public class Container internal constructor(
     // The lock and transactions
 
     /**
-     * Runs [body] with the container's lock, turning SQLite and I/O errors into [AmqhoraException]s;
+     * Runs [body] with the container's lock, after committing an open group of writes (`Commit.kt`): [body] then sees
+     * only committed state and may begin a transaction. SQLite and I/O errors become [AmqhoraException]s;
      * [ContainerClosedException] once closed.
      */
-    internal fun <T> locked(body: (Session) -> T): T = mutex.withLock {
-        if (closed) throw ContainerClosedException()
-        translate { body(session) }
+    internal fun <T> locked(body: (Session) -> T): T {
+        enter()
+        return mutex.withLock {
+            if (closed) throw ContainerClosedException()
+            // a failed commit fails the writes of the group, which learn it
+            settle()
+            translate { body(session) }
+        }
     }
 
-    /** Runs [body] in a write transaction with the time of the call. */
-    internal fun <T> change(body: (Session, Long) -> T): T = locked { s ->
-        val now = s.now()
-        s.write { body(it, now) }
+    /**
+     * [locked] without committing an open group, for work that may run inside it: the checks a write makes before it
+     * reads its content, and the temporary tables it stages content in.
+     */
+    internal fun <T> lockedJoining(body: (Session) -> T): T {
+        enter()
+        return mutex.withLock {
+            if (closed) throw ContainerClosedException()
+            translate { body(session) }
+        }
     }
+
+    /**
+     * Runs [body] in a read transaction, or inside the open group: for the checks a write makes before it reads its
+     * content, which it makes again when it commits.
+     */
+    internal fun <T> viewJoining(body: (Session) -> T): T =
+        lockedJoining { s -> if (group != null) body(s) else s.read(body) }
+
+    /**
+     * Fails if the thread runs a write's body ([grouped]), such as the callback of [writeFromWith], and so holds the
+     * lock inside the write's savepoint: an operation would commit or nest a transaction there. The lock is reentrant,
+     * so it would not wait.
+     */
+    private fun enter() {
+        check(!(inWrite && mutex.isHeldByCurrentThread)) {
+            "a write called its container from inside its transaction; a callback uses the WriteTx it gets"
+        }
+    }
+
+    /** Runs [body] in a write transaction with the time of the call; writes at the same time share commits. */
+    internal fun <T> change(body: (Session, Long) -> T): T = grouped { s -> body(s, s.now()) }
 
     /** Runs [body] in a read transaction, so that it sees one state of the container. */
     internal fun <T> view(body: (Session) -> T): T = locked { s -> s.read(body) }
 
     /** Runs [body] in a write transaction with a new ID, after checking that the ID is unused; returns the ID. */
-    internal fun insertNew(body: (Session, Id, Long) -> Unit): Id = locked { it.writeWithNewId(body) }
+    internal fun insertNew(body: (Session, Id, Long) -> Unit): Id = grouped { s -> s.withNewId(body) }
+
+    /**
+     * Runs [body] as one write: in a savepoint of the open group, or of a new one. Returns once the write is
+     * committed, with what [body] returned, or throws what [body] threw or the commit's error. A write that was
+     * [coming] until now passes it, which ends that once the write waits for the lock.
+     */
+    internal fun <T> grouped(coming: Coming? = null, body: (Session) -> T): T {
+        enter()
+        groups.waiting.incrementAndGet()
+        coming?.close()
+        var number = 0L
+        var outcome: Result<T>
+        var leaveOpen = false
+        var committed: Throwable? = null
+        mutex.lock()
+        try {
+            groups.waiting.decrementAndGet()
+            if (closed) throw ContainerClosedException()
+            val g =
+                group ?: run {
+                    translate { session.beginGroup() }
+                    OpenGroup(groups.begun.incrementAndGet())
+                }
+            group = g
+            number = g.number
+            inWrite = true
+            // catches everything, so that the write's end below always runs
+            outcome = runCatching { translate { session.inSavepoint(body) } }
+            inWrite = false
+            if (outcome.isSuccess) g.members++
+            // a group without a write in it has nobody to commit it later
+            if (g.members in 1 until MAX_GROUP && groups.others()) {
+                // a write that comes commits, or whoever takes the lock after it, or a write of the group that
+                // waited long enough
+                leaveOpen = true
+            } else {
+                committed = settle()
+            }
+        } finally {
+            mutex.unlock()
+        }
+        val value = outcome.getOrElse { throw (it as? CallbackException)?.cause ?: it }
+        if (leaveOpen) waitFor(number) else committed?.let { throw groupFailure(it) }
+        return value
+    }
+
+    /** Waits for the commit of group [number]; if it takes longer than a commit, commits it. */
+    private fun waitFor(number: Long) {
+        while (true) {
+            val settled = groups.await(number, groups.patienceNanos())
+            if (settled != null) {
+                settled.failure?.let { throw groupFailure(it) }
+                return
+            }
+            // closing commits the group first
+            mutex.withLock { if (group?.number == number) settle() }
+        }
+    }
+
+    /**
+     * Commits the open group, if there is one, and lets its writes return; returns the commit's error, which every
+     * write of the group gets. Runs holding the lock.
+     */
+    private fun settle(): Throwable? {
+        val g = group ?: return null
+        group = null
+        val started = System.nanoTime()
+        val failure = runCatching { session.conn.exec("COMMIT") }.exceptionOrNull()
+        groups.took(System.nanoTime() - started)
+        if (failure != null) session.rollback()
+        groups.commits.incrementAndGet()
+        groups.writes.addAndGet(g.members.toLong())
+        groups.publish(g.number, failure)
+        return failure
+    }
+
+    /** How many writes succeeded through [grouped] so far, and in how many commits; for the tests. */
+    internal fun groupCommits(): Pair<Long, Long> = groups.writes.get() to groups.commits.get()
+
+    /**
+     * Runs the caller's [callback] of a write with a [WriteTx] on [session] at [now], which ends with it. What the
+     * callback throws comes out of the write unchanged, not translated as the library's own errors are.
+     */
+    internal fun <T> callback(session: Session, now: Long, callback: (WriteTx) -> T): T {
+        val tx = WriteTx(session, now)
+        try {
+            return callback(tx)
+        } catch (e: Throwable) {
+            throw CallbackException(e)
+        } finally {
+            tx.end()
+        }
+    }
 
     // -------------------------------------------------------------------------------------------------------------
     // Reading the tree
@@ -414,7 +562,23 @@ public class Container internal constructor(
         input: java.io.InputStream,
         mediaType: String,
         options: VersionOptions = VersionOptions(),
-    ): Id = writeStaged(file, input, mediaType, options)
+    ): Id = writeStaged(file, input, mediaType, options) { _, _ -> }.first
+
+    /**
+     * [writeFrom] that also runs [then] in the transaction that makes the version, after it, with the version's ID,
+     * and returns that ID and what [then] returned: what [then] writes commits with the version, or neither does. An
+     * exception from [then] rolls the version back and comes out of the call unchanged. [then] runs holding the
+     * container's lock and must not call the container ([IllegalStateException]); the [WriteTx] it gets offers what
+     * it can do instead: the app's own rows and [WriteTx.setKeepCopies].
+     */
+    @JvmOverloads
+    public fun <T> writeFromWith(
+        file: Id,
+        input: java.io.InputStream,
+        mediaType: String,
+        options: VersionOptions = VersionOptions(),
+        then: (WriteTx, Id) -> T,
+    ): Pair<Id, T> = writeStaged(file, input, mediaType, options, then)
 
     /**
      * [createFileWithContent] with content read from [input] until its end, chunk by chunk, as [writeFrom] reads it;
@@ -431,7 +595,22 @@ public class Container internal constructor(
         mediaType: String,
         nodeOptions: NodeOptions = NodeOptions(),
         versionOptions: VersionOptions = VersionOptions(),
-    ): Id = createStaged(parent, name, input, mediaType, nodeOptions, versionOptions)
+    ): Id = createStaged(parent, name, input, mediaType, nodeOptions, versionOptions) { _, _, _ -> }.first
+
+    /**
+     * [createFileFrom] that also runs [then] in the transaction that makes the file, after it, with the IDs of the
+     * file and its version, as [writeFromWith] does; it returns the file's ID and what [then] returned.
+     */
+    @JvmOverloads
+    public fun <T> createFileFromWith(
+        parent: Id,
+        name: String,
+        input: java.io.InputStream,
+        mediaType: String,
+        nodeOptions: NodeOptions = NodeOptions(),
+        versionOptions: VersionOptions = VersionOptions(),
+        then: (WriteTx, Id, Id) -> T,
+    ): Pair<Id, T> = createStaged(parent, name, input, mediaType, nodeOptions, versionOptions, then)
 
     // -------------------------------------------------------------------------------------------------------------
     // Copies, export and import
@@ -508,11 +687,15 @@ public class Container internal constructor(
      */
     public fun merge(other: Container): List<Conflict> {
         if (other === this) return locked { emptyList() }
+        enter()
+        other.enter()
         // a fixed order, so that a.merge(b) and b.merge(a) at once cannot deadlock
         val (first, second) = if (other.serial < serial) other.mutex to mutex else mutex to other.mutex
         return first.withLock {
             second.withLock {
                 if (closed || other.closed) throw ContainerClosedException()
+                settle()
+                other.settle()
                 translate {
                     mergeSessions(session, other.session, info.containerId == other.info.containerId, beforeMergeApply)
                 }

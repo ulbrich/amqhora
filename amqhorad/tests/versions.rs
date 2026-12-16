@@ -164,3 +164,95 @@ async fn markers_under_a_new_object() {
     let r = c.delete_object().bucket("box").key("f").version_id(&marker).send().await;
     assert_eq!(code(r), "ObjectConflict");
 }
+
+/// (key, version ID) of every version and marker of one page, and its common
+/// prefixes.
+fn page_items(out: &aws_sdk_s3::operation::list_object_versions::ListObjectVersionsOutput) -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = out
+        .versions()
+        .iter()
+        .map(|v| (v.key().unwrap().into(), v.version_id().unwrap().into()))
+        .chain(out.delete_markers().iter().map(|m| (m.key().unwrap().into(), m.version_id().unwrap().into())))
+        .collect();
+    all.sort();
+    all
+}
+
+// ListObjectVersions pages by key and version ID markers: every entry comes
+// once, across pages of at most max-keys, and the last page says it is the
+// last; a page may end within one key's versions.
+#[tokio::test]
+async fn version_listings_page() {
+    let (_s, c) = setup().await;
+    for body in [b"1" as &'static [u8], b"2", b"3"] {
+        put(&c, "a", body).await;
+    }
+    put(&c, "b", b"1").await;
+    put(&c, "b", b"2").await;
+    c.delete_object().bucket("box").key("b").send().await.unwrap();
+    put(&c, "c", b"1").await;
+    let whole = c.list_object_versions().bucket("box").send().await.unwrap();
+    assert_eq!(whole.is_truncated(), Some(false));
+    let mut want = page_items(&whole);
+    assert_eq!(want.len(), 7);
+
+    let mut got = Vec::new();
+    let (mut key, mut version) = (None::<String>, None::<String>);
+    let mut pages = 0;
+    loop {
+        let out = c
+            .list_object_versions()
+            .bucket("box")
+            .max_keys(2)
+            .set_key_marker(key.clone())
+            .set_version_id_marker(version.clone())
+            .send()
+            .await
+            .unwrap();
+        pages += 1;
+        let items = page_items(&out);
+        assert!(items.len() <= 2, "page {pages}: {items:?}");
+        got.extend(items);
+        if out.is_truncated() != Some(true) {
+            break;
+        }
+        key = out.next_key_marker().map(String::from);
+        version = out.next_version_id_marker().map(String::from);
+        assert!(key.is_some(), "a truncated page names where the next starts");
+        assert!(pages < 10, "the listing does not end");
+    }
+    assert_eq!(pages, 4);
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+
+    // a key marker without a version ID marker starts after all of that key
+    let out = c.list_object_versions().bucket("box").key_marker("a").send().await.unwrap();
+    assert!(page_items(&out).iter().all(|(k, _)| k != "a"));
+}
+
+// A delimiter rolls the keys below it into common prefixes, each once and
+// counted once toward max-keys.
+#[tokio::test]
+async fn version_listings_group_by_delimiter() {
+    let (_s, c) = setup().await;
+    put(&c, "d/x", b"1").await;
+    put(&c, "d/x", b"2").await;
+    put(&c, "d/y", b"1").await;
+    put(&c, "e", b"1").await;
+    put(&c, "f/z", b"1").await;
+    let out = c.list_object_versions().bucket("box").delimiter("/").send().await.unwrap();
+    let prefixes: Vec<_> = out.common_prefixes().iter().map(|p| p.prefix().unwrap()).collect();
+    assert_eq!(prefixes, ["d/", "f/"]);
+    assert_eq!(page_items(&out).iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["e"]);
+    assert_eq!(out.delimiter(), Some("/"));
+
+    let first = c.list_object_versions().bucket("box").delimiter("/").max_keys(1).send().await.unwrap();
+    assert_eq!(first.common_prefixes().len(), 1);
+    assert_eq!(first.is_truncated(), Some(true));
+    assert_eq!(first.next_key_marker(), Some("d/"));
+    let rest = c.list_object_versions().bucket("box").delimiter("/").key_marker("d/").send().await.unwrap();
+    let prefixes: Vec<_> = rest.common_prefixes().iter().map(|p| p.prefix().unwrap()).collect();
+    assert_eq!(prefixes, ["f/"]);
+    assert_eq!(page_items(&rest).len(), 1);
+}

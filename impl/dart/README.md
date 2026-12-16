@@ -66,10 +66,12 @@ transaction, so a failed write leaves no empty file behind;
 ## API groups
 
 The tree and the content are methods of `AmqhoraContainer`: `createFolder`,
-`createFile`, `createFileWithContent`, `createFileFrom`, `rename`, `move`,
-`copy`, `node`, `role` (the app's role of a node, if any), `root`,
-`children`, `nodeAt`, `pathOf`, `setWritable`, `setDeletable`, `write`,
-`writeStream`, `read`, `openRead` (a byte range as a `Stream`), `version`,
+`createFile`, `createFileWithContent`, `createFileFrom`,
+`createFileFromWith`, `rename`, `move`, `copy`, `node`, `role` (the app's
+role of a node, if any), `root`, `children`, `nodeAt`, `pathOf`,
+`setWritable`, `setDeletable`, `write`, `writeStream`, `writeStreamWith`,
+`read`, `openRead` (a byte range as a `Stream`), `openReader` (the same,
+pulled chunk by chunk), `version`,
 `versions`, `setHead`, `revert`, `setKeepCopies`, `merge`,
 `readTransaction` (several reads in one transaction) and `info`. The rest
 is grouped in view classes, reached through a getter of the container; no
@@ -80,6 +82,42 @@ first; where a node goes is `into:` (the root if left out, for creating);
 a new name is `newName:` (`rename` takes it positionally, as it is its only
 argument); a version is positional (`setHead(file, version)`,
 `revert(file, version)`, `trash.deleteVersion(file, version)`).
+
+`openReader` reads what `openRead` streams, for a caller that pulls:
+`nextChunk()` hands over each chunk as it was read, without a copy, and
+`null` at the end; `readInto(buffer)` copies; the two mix. Reading the whole
+content checks its hash at the end (`CORRUPT`). `takeCheck()`, before the
+first read of the whole content, moves that check to the caller: feed every
+byte to the `AmqhoraContentCheck` it returns and call `finish()`. Hashing
+costs about as much as reading, so a server can hash on another isolate
+while it sends the chunks. It gives `null` for a range, for a file without
+content and once the reader has read.
+
+`writeStreamWith` and `createFileFromWith` are `writeStream` and
+`createFileFrom` with a callback that runs in the transaction that makes the
+version, after it, with its ID (and the file's): what it writes commits with
+the version, or neither does. An exception of the callback rolls everything
+back and comes through; the callback must be synchronous. Its
+`AmqhoraWriteTransaction` offers `execute(sql, parameters)`, which may read
+any table but write only tables named `x_…` or `cache_…` (rule R12), and
+`setKeepCopies(file, copies)` with its usual checks:
+
+```dart
+final (version, _) = await c.writeStreamWith(
+  file,
+  File('report.pdf').openRead(),
+  mediaType: 'application/pdf',
+  (tx, version) => tx.execute('INSERT INTO x_acme_reviews (version_id, state) VALUES (?, ?)', [version.bytes, 'open']),
+);
+```
+
+Anything else, a change of the schema, the transaction or the connection's
+settings, or a second statement, is an `ArgumentError` before it runs, as it
+would skip the library's checks. `package:sqlite3` offers no SQLite
+authorizer (the Rust library uses one), so the statement is checked by its
+first keyword (only `SELECT`, `VALUES`, `WITH`, `INSERT`, `REPLACE`,
+`UPDATE` and `DELETE` are compiled) and then by the tables its program
+(`EXPLAIN`) opens for writing.
 
 
 | Group | Methods |
@@ -107,6 +145,15 @@ write before it reads its stream. `requireLimits: true` makes the open throw
 `UnsupportedError` before reading the file when the SQLite library cannot
 set the length limits of R10; `info.limitsEnforced` tells whether they are
 set.
+
+`fullSync: true` (on all four ways to create or open, and on
+`AmqhoraIsolate.open` and `.create`) makes every commit reach the disk itself
+on macOS and iOS, not only the drive's cache (`PRAGMA fullfsync` and
+`checkpoint_fullfsync`): there a plain `fsync` leaves the data in the drive's
+cache, where a power failure loses it. A full sync takes milliseconds instead
+of microseconds; other systems flush with every `fsync` already and ignore
+it. It is off by default, as in SQLite, and `openAppDatabase` gives its
+connections the same setting.
 
 ## Errors
 
@@ -171,6 +218,15 @@ set.
   and results could be sent to another isolate, so code tested inline also
   works on one; that check copies a result once, except bytes, text,
   numbers and `null`.
+- Writes on one container are not grouped into one commit, as the Rust
+  library does for writes of several threads: there, writes that wait for
+  the container's lock at the same time share one sync of the disk. Here a
+  container is used from one isolate and its calls are synchronous, so two
+  writes are never waiting for it at once; a streamed write reads its
+  content between events but makes its version in one synchronous step.
+  Several isolates have several connections, which SQLite already lets
+  write only one at a time. Batch writes that belong together into one
+  operation (`createFileWithContent`, `importFrom`) instead.
 - A container belongs to one isolate. Each keeps its prepared statements
   and, while unlocked, the data key until `close`; call `close` also when
   the container does not own the database. `close` wipes the key, and every
@@ -224,14 +280,18 @@ container in memory has no file to connect to (`StateError`).
   connections, so they cannot commit together. Create the file first, then
   the row that refers to it: if the process stops in between, a file without
   a row is left, which a clean-up at start can find; the reverse cannot
-  happen.
+  happen. Rows that belong to a new version can commit with it instead:
+  `writeStreamWith` and `createFileFromWith` (see "API groups").
 - **One writer at a time.** Reads on both sides run in parallel; a write
   waits for the other side's write, up to the busy timeout. A streamed write
   stores its content in one transaction at the end, and your writes wait for
   it.
 - **Journal mode.** The library uses SQLite's rollback journal, where a
-  commit and readers block each other briefly. Under parallel load, set
-  `PRAGMA journal_mode = WAL` on your connection. WAL mode is stored in the
+  commit and readers block each other briefly. Under parallel load, open your
+  connection in WAL mode: `c.openAppDatabase(wal: true)`. It switches and opens
+  the WAL at once; a connection that only runs `PRAGMA journal_mode = WAL`
+  holds no lock until its first read, and a container closing before that
+  switches the file back. WAL mode is stored in the
   file; `close` (when the container owns its database) switches it back to `DELETE` (rule R6) when no other
   connection has the file open any more, so close your connections first.
   For a backup of an open file, `VACUUM INTO` a new file and check its

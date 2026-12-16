@@ -72,8 +72,13 @@ The tree and the content are methods of `Container`: `createFolder`,
 `createFile`, `createFileWithContent`, `createFileFrom`, `rename`, `move`
 (with a `name`, a move under a new name in one transaction), `copy`, `root`,
 `node`, `role` (the app's role of a node, if any), `children`, `allChildren`, `nodeAt`, `pathOf`, `setWritable`,
-`setDeletable`, `write`, `writeFrom`, `read`, `readVersion`, `openReader`
-(with `ReadOptions`), `version`, `versions`, `setHead`, `revert`,
+`setDeletable`, `write`, `writeFrom` (and `writeFromWith`,
+`createFileFromWith`, which write your own rows in the version's
+transaction), `read`, `readVersion`, `openReader` (with `ReadOptions`; a
+`ContentReader` is an `InputStream` and also hands out whole chunks with
+`nextChunk`, without copying them, and `takeCheck` moves the hash check of a
+whole read to the caller, to run on another thread), `version`, `versions`,
+`setHead`, `revert`,
 `setKeepCopies`, `export`, `import`, `merge` and `info`. The rest is grouped:
 
 | Group | Methods |
@@ -91,8 +96,9 @@ The tree and the content are methods of `Container`: `createFolder`,
 Options are classes with defaults, passed as the last argument:
 `createFile(parent, name)` uses the defaults, `createFile(parent, name,
 NodeOptions(sealedName = true))` does not. `CreateOptions(open = …)` takes the
-`OpenOptions` (clock, ID source, random source, Argon2id cost) of a new
-container. `Container.createInMemory` makes a container in memory. Java gets
+`OpenOptions` (clock, ID source, random source, Argon2id cost, and
+`fullSync`, which makes every commit reach the disk on macOS and iOS; app
+connections get it too) of a new container. `Container.createInMemory` makes a container in memory. Java gets
 an overload of each options constructor for every number of leading
 arguments. The top-level constants and functions (`MAX_CHUNK_SIZE`,
 `PACKAGE_VERSION`, `isValidName`, …) are static members of the class
@@ -201,7 +207,19 @@ containers keep the key they had.
   shared between threads; its operations run one at a time on one SQLite
   connection.
 - The clock and the ID and random sources are called while the container's
-  lock is held: they must not call that container.
+  lock is held: they must not call that container. Inside a write's
+  transaction (the callback of `writeFromWith`, or a source) a call fails with
+  `IllegalStateException`, since the lock is reentrant and would not wait.
+- Writes from several threads at the same time share commits (group
+  commit, in `Commit.kt`): a write that finishes while others are waiting
+  for the lock or reading their content leaves its transaction open for
+  them, each write in a savepoint of its own, and returns only once the
+  group is committed. A failed write, also one whose callback throws, rolls
+  back only itself; a failed commit fails every write of the group. A group
+  stays open at most about as long as one commit takes (10 ms at most), and
+  any other call that takes the lock commits it first, so reads see only
+  committed state. With syncs of milliseconds (`fullSync`, or a disk without
+  a write cache), this multiplies what concurrent writers get done.
 - A signer runs without the container's lock and outside any transaction of
   the file, so other calls and connections can work meanwhile; the checks of
   signing run before and again after it. An exception of the signer is passed
@@ -245,14 +263,34 @@ A container in memory has no file to connect to
   connections, so they cannot commit together. Create the file first, then
   the row that refers to it: if the process stops in between, a file without
   a row is left, which a clean-up at start can find; the reverse cannot
-  happen.
+  happen. For rows that belong to a new version, `writeFromWith` and
+  `createFileFromWith` run your statements in the version's own
+  transaction, so both commit or neither does:
+
+  ```kotlin
+  val (version, _) = c.writeFromWith(file, input, "application/pdf") { tx, v ->
+      tx.execute("INSERT INTO x_acme_scans VALUES (?, ?)", v, "jane")
+  }
+  ```
+
+  `WriteTx.execute` may read any table but write only `x_…` and `cache_…`
+  tables; anything else fails with `InvalidArgumentException` before it runs.
+  sqlite-jdbc offers no authorizer, so it is checked before: one statement
+  starting with `SELECT`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `WITH` or
+  `VALUES` (a `PRAGMA` would act while it is prepared), whose program, as
+  `EXPLAIN` lists it, opens no table for writing but the app's and changes no
+  schema, transaction or virtual table (so not an FTS5 `cache_…` table either),
+  and runs no trigger while one exists on an app table or a view.
 - **One writer at a time.** Reads on both sides run in parallel; a write
   waits for the other side's write, up to the busy timeout. A streamed write
   stores its content in one transaction at the end, and your writes wait for
   it.
 - **Journal mode.** The library uses SQLite's rollback journal, where a
-  commit and readers block each other briefly. Under parallel load, set
-  `PRAGMA journal_mode = WAL` on your connection. WAL mode is stored in the
+  commit and readers block each other briefly. Under parallel load, open your
+  connection in WAL mode: `c.openAppConnection(wal = true)`. It switches and opens
+  the WAL at once; a connection that only runs `PRAGMA journal_mode = WAL`
+  holds no lock until its first read, and a container closing before that
+  switches the file back. WAL mode is stored in the
   file; `close` switches it back to `DELETE` (rule R6) when no other
   connection has the file open any more, so close your connections first.
   For a backup of an open file, `VACUUM INTO` a new file and check its

@@ -17,7 +17,7 @@ use crate::error::{Code, Db, Error, Result, fail, sqlite, sqlite_code};
 use crate::groups::Properties;
 use crate::id::Id;
 use crate::node::Kind;
-use crate::options::{CreateOptions, MAX_CHUNK_SIZE, OpenOptions, Sources};
+use crate::options::{AppConnectionOptions, CreateOptions, MAX_CHUNK_SIZE, OpenOptions, Sources};
 use crate::rows::{RowExt, collect};
 use crate::schema::{SCHEMA_SQL, SCHEMA_VERSION};
 use crate::sources::{Clock, IdSource, RandomSource};
@@ -327,6 +327,12 @@ impl Container {
     /// no file to open ([`Error::InvalidArgument`]). See the README, "Your own
     /// tables and SQL".
     pub fn open_app_connection(&self) -> Result<Connection> {
+        self.open_app_connection_with(AppConnectionOptions::new())
+    }
+
+    /// [`open_app_connection`](Self::open_app_connection) with options, such
+    /// as WAL mode ([`AppConnectionOptions::wal`]).
+    pub fn open_app_connection_with(&self, options: AppConnectionOptions) -> Result<Connection> {
         let (path, full_sync) = {
             let inner = self.guard();
             let path = inner
@@ -340,6 +346,15 @@ impl Container {
             set_full_sync(&conn)?;
         }
         conn.busy_timeout(Duration::from_secs(5)).db()?;
+        if options.wal {
+            // the switch, then a read: only a read opens the WAL and takes
+            // the lock that tells a closing connection this one is here
+            let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).db()?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                return Err(Error::Internal(format!("the file stays in journal mode {mode}")));
+            }
+            conn.query_row("SELECT count(*) FROM meta", [], |r| r.get::<_, i64>(0)).db()?;
+        }
         Ok(conn)
     }
 

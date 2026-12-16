@@ -446,6 +446,122 @@ pub fn version_options(a: &CpArgs, sealed: bool) -> VersionOptions {
 /// `file` is the container's own file, which `cp … host:` never writes.
 pub fn cp(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>) -> Result<Report, Failure> {
     use paths::Location;
+    if !locations.iter().any(|l| matches!(l, Location::Ssh(_))) {
+        return cp_located(c, file, a, locations);
+    }
+    let Some((dest, sources)) = locations.split_last() else {
+        return Err(Failure::usage("cp needs SRC and DEST"));
+    };
+    let outside = || Failure::usage("use ssh, scp or your shell to copy between places outside the container");
+    // ssh: is host: with a staged copy (remote.rs); `shown` turns the
+    // staged paths in the report back into what was given
+    let stage = std::env::temp_dir();
+    let stage = tempdir_in(&stage)?;
+    let mut shown: Vec<(String, String)> = Vec::new();
+    let force = a.force;
+    let report = match dest {
+        Location::Ssh(r) => {
+            if sources.iter().any(|s| !matches!(s, Location::Container(_))) {
+                return Err(outside());
+            }
+            let mut located = sources.to_vec();
+            if r.name().is_some() && sources.len() == 1 {
+                let staged = stage.path.join(r.name().unwrap_or_default());
+                located.push(Location::Host(staged.display().to_string()));
+                let report = cp_located(c, file, a, located)?;
+                if staged.is_dir() {
+                    r.send_dir(&staged, force)?
+                } else {
+                    r.send(&staged, force)?
+                }
+                shown.push((staged.display().to_string(), r.shown()));
+                report
+            } else {
+                located.push(Location::Host(stage.path.display().to_string()));
+                let report = cp_located(c, file, a, located)?;
+                let mut names: Vec<_> = std::fs::read_dir(&stage.path)
+                    .and_then(|d| d.map(|e| e.map(|e| e.file_name())).collect::<Result<_, _>>())
+                    .map_err(Failure::from)?;
+                names.sort();
+                for name in names {
+                    let (there, here) = (r.join(&name.to_string_lossy()), stage.path.join(&name));
+                    if here.is_dir() { there.send_dir(&here, force)? } else { there.send(&here, force)? }
+                }
+                shown.push((stage.path.display().to_string(), r.shown().trim_end_matches('/').to_string()));
+                report
+            }
+        }
+        Location::Host(_) => return Err(outside()),
+        Location::Container(_) => {
+            let mut located = Vec::new();
+            for (i, s) in sources.iter().enumerate() {
+                let Location::Ssh(r) = s else {
+                    located.push(s.clone());
+                    continue;
+                };
+                let name = r.base().ok_or_else(|| Failure::usage(format!("{}: no name to copy", r.shown())))?;
+                let dir = stage.path.join(i.to_string());
+                std::fs::create_dir(&dir).map_err(Failure::from)?;
+                let staged = dir.join(name);
+                // a folder only with -r, as on the host; without, cat says what it is
+                if a.recursive && r.is_dir()? {
+                    r.fetch_dir(&staged)?
+                } else {
+                    r.fetch(&staged)?
+                }
+                shown.push((staged.display().to_string(), r.shown()));
+                located.push(Location::Host(staged.display().to_string()));
+            }
+            located.push(dest.clone());
+            cp_located(c, file, a, located)?
+        }
+    };
+    Ok(restaged(report, &shown))
+}
+
+/// A temporary directory, removed again when dropped.
+struct Staging {
+    path: std::path::PathBuf,
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// A new private directory in `dir` for staged copies.
+fn tempdir_in(dir: &Path) -> Result<Staging, Failure> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|e| Failure::new(ErrorCode::Io, e.to_string()))?;
+    let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let path = dir.join(format!("amqhora-ssh-{name}"));
+    let mut builder = std::fs::DirBuilder::new();
+    // only this user reads what is staged
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&path).map_err(Failure::from)?;
+    Ok(Staging { path })
+}
+
+/// The report with each staged path replaced by what it stands for.
+fn restaged(report: Report, shown: &[(String, String)]) -> Report {
+    let Report::Done { mut text, json } = report else { return report };
+    let mut doc = json.to_string();
+    let escaped = |s: &str| serde_json::to_string(s).map(|q| q[1..q.len() - 1].to_string()).unwrap_or_default();
+    for (staged, original) in shown {
+        for from in [format!("host:{staged}"), staged.clone()] {
+            text = text.replace(&from, original);
+            doc = doc.replace(&escaped(&from), &escaped(original));
+        }
+    }
+    let json = serde_json::from_str(&doc).unwrap_or(json);
+    Report::Done { text, json }
+}
+
+/// `cp` between the container and `host:`.
+fn cp_located(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>) -> Result<Report, Failure> {
+    use paths::Location;
     let Some((dest, sources)) = locations.split_last() else {
         return Err(Failure::usage("cp needs SRC and DEST"));
     };
@@ -453,7 +569,7 @@ pub fn cp(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>
         .iter()
         .filter_map(|s| match s {
             Location::Host(p) => Some(p.as_str()),
-            Location::Container(_) => None,
+            Location::Container(_) | Location::Ssh(_) => None,
         })
         .collect();
     if !hosts.is_empty() && hosts.len() != sources.len() {
@@ -461,7 +577,9 @@ pub fn cp(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>
     }
     let from_host = !hosts.is_empty();
     match (from_host, dest) {
-        (true, Location::Host(_)) => Err(Failure::usage("use your shell to copy between host paths")),
+        (true, Location::Host(_) | Location::Ssh(_)) => {
+            Err(Failure::usage("use your shell to copy between host paths"))
+        }
         (true, Location::Container(dest)) => {
             if a.force {
                 return Err(Failure::usage("-f/--force applies only when copying to host:"));
@@ -479,8 +597,9 @@ pub fn cp(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>
             }
             let sources: Vec<&str> = sources
                 .iter()
-                .map(|s| match s {
-                    Location::Container(p) | Location::Host(p) => p.as_str(),
+                .filter_map(|s| match s {
+                    Location::Container(p) | Location::Host(p) => Some(p.as_str()),
+                    Location::Ssh(_) => None,
                 })
                 .collect();
             match dest {
@@ -496,6 +615,7 @@ pub fn cp(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>
                     }
                     copy(c, &a, &sources, dest)
                 }
+                Location::Ssh(_) => Err(Failure::usage("cp over ssh: is staged in cp")),
             }
         }
     }
@@ -642,7 +762,14 @@ pub fn seal_version(
     Ok(sealed)
 }
 
-pub fn mv(c: &Container, a: MvArgs) -> Result<Report, Failure> {
+pub fn mv(c: &Container, file: &Path, a: MvArgs) -> Result<Report, Failure> {
+    use paths::Location;
+    let (from, to) = (paths::locate(&a.src)?, paths::locate(&a.dest)?);
+    match (&from, &to) {
+        (Location::Container(_), Location::Container(_)) => {}
+        (Location::Container(_), _) | (_, Location::Container(_)) => return mv_across(c, file, &a, from, to),
+        _ => return Err(Failure::usage("mv moves into or out of the container; use your shell between other places")),
+    }
     let src = paths::lookup(c, &a.src)?;
     let source = paths::path_of(c, src.id)?;
     let (folder, name) = destination(c, &a.dest)?;
@@ -653,6 +780,77 @@ pub fn mv(c: &Container, a: MvArgs) -> Result<Report, Failure> {
     })
     .map_err(|f| f.at(&a.dest))?;
     moved(c, source, src.id)
+}
+
+/// What `mv` between the container and elsewhere reports.
+#[derive(Serialize)]
+struct MovedAcross {
+    copied: serde_json::Value,
+    removed: String,
+}
+
+/// `mv` into or out of the container: `cp` (with `-r` for a folder), then,
+/// once the copy is complete, the source goes: from the container to the
+/// trash, as `rm` does; on the host or over ssh for good, as `mv` does.
+fn mv_across(
+    c: &Container,
+    file: &Path,
+    a: &MvArgs,
+    from: paths::Location,
+    to: paths::Location,
+) -> Result<Report, Failure> {
+    use paths::Location;
+    let node = match &from {
+        Location::Container(p) => Some(paths::lookup(c, p)?),
+        _ => None,
+    };
+    let recursive = match (&from, &node) {
+        (_, Some(n)) => !n.is_file(),
+        (Location::Host(p), _) => {
+            if p == "-" {
+                return Err(Failure::usage("mv cannot move stdin; use cp host:-"));
+            }
+            Path::new(p).is_dir()
+        }
+        (Location::Ssh(r), _) => r.is_dir()?,
+        (Location::Container(_), None) => false,
+    };
+    if matches!(to, Location::Host(ref p) if p == "-") {
+        return Err(Failure::usage("mv cannot move to stdout; use cp"));
+    }
+    let args = CpArgs {
+        args: vec![a.src.clone(), a.dest.clone()],
+        recursive,
+        force: false,
+        message: None,
+        author: None,
+        media_type: None,
+        parents: false,
+        seal: false,
+        seal_content: false,
+    };
+    let (text, copied) = match cp(c, file, args, vec![from.clone(), to])? {
+        Report::Done { text, json } => (text, json),
+        // a copy that did not go through whole leaves the source
+        other => return Ok(other),
+    };
+    let removed = match (&from, node) {
+        (_, Some(n)) => {
+            trashed(c, &n, &a.src)?;
+            format!("{}: moved to the trash\n", a.src)
+        }
+        (Location::Host(p), _) => {
+            let p = Path::new(p);
+            if recursive { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }.map_err(Failure::from)?;
+            format!("{}: removed\n", a.src)
+        }
+        (Location::Ssh(r), _) => {
+            r.remove(recursive)?;
+            format!("{}: removed\n", a.src)
+        }
+        (Location::Container(_), None) => unreachable!("a container source is looked up"),
+    };
+    Report::new(format!("{text}{removed}"), &MovedAcross { copied, removed: a.src.clone() })
 }
 
 /// What `rmdir` and `rm` report; `missing` only for `rm`.
@@ -684,7 +882,25 @@ pub fn rmdir(c: &Container, a: RmdirArgs) -> Result<Report, Failure> {
     Report::new("", &TrashedReport { trashed: done, missing: None })
 }
 
+#[derive(Serialize)]
+struct VersionTrashedReport {
+    path: String,
+    version: String,
+    id: String,
+}
+
 pub fn rm(c: &Container, a: RmArgs) -> Result<Report, Failure> {
+    if let Some(version) = &a.version {
+        let [path] = a.paths.as_slice() else {
+            return Err(Failure::usage("rm --version takes one file"));
+        };
+        let n = paths::lookup(c, path)?;
+        let v = crate::history::named(c, &n, path, version)?;
+        c.trash().delete_version(n.id, v.id).map_err(|e| Failure::from(e).at(path))?;
+        let shown = paths::path_of(c, n.id)?;
+        let text = format!("{shown}: version {} is in the trash\n", v.label);
+        return Report::new(text, &VersionTrashedReport { path: shown, version: v.label, id: v.id.to_string() });
+    }
     let (mut done, mut missing) = (Vec::new(), Vec::new());
     for path in &a.paths {
         let n = match paths::find(c, path)? {

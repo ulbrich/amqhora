@@ -26,6 +26,7 @@ import Amqhora.ProofsPreviews
 import Amqhora.ProofsSignatures
 import Amqhora.ProofsEncryption
 import Amqhora.ProofsVersionStrings
+import Amqhora.ProofsVersionForm
 import Amqhora.ProofsBuried
 import Amqhora.ProofsAll
 import Amqhora.ProofsChecks

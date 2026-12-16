@@ -25,6 +25,7 @@ AmqhoraContainer createContainer(
   RandomSource? random,
   int argon2MemoryKiB = defaultArgon2MemoryKiB,
   int argon2Passes = defaultArgon2Passes,
+  bool fullSync = false,
 }) {
   RangeError.checkValueInInterval(chunkSize, 1, maxChunkSize, 'chunkSize');
   final file = File(path);
@@ -48,6 +49,7 @@ AmqhoraContainer createContainer(
       random: random,
       argon2MemoryKiB: argon2MemoryKiB,
       argon2Passes: argon2Passes,
+      fullSync: fullSync,
     );
   } catch (_) {
     db?.close();
@@ -74,6 +76,7 @@ AmqhoraContainer openContainer(
   int argon2Passes = defaultArgon2Passes,
   bool readOnly = false,
   bool requireLimits = false,
+  bool fullSync = false,
 }) {
   final type = FileSystemEntity.typeSync(path);
   if (type == FileSystemEntityType.notFound) throw FileSystemException('No such file', path);
@@ -95,6 +98,7 @@ AmqhoraContainer openContainer(
       argon2MemoryKiB: argon2MemoryKiB,
       argon2Passes: argon2Passes,
       requireLimits: requireLimits,
+      fullSync: fullSync,
     );
   } catch (_) {
     db.close();

@@ -90,16 +90,22 @@ func (c *Container) SetKeepCopies(ctx context.Context, file ID, copies int) erro
 	if copies < 0 && copies != KeepAll {
 		return invalidArgument("keep copies %d is negative", copies)
 	}
-	return c.change(ctx, func(now int64) error {
-		p, err := c.checkSetKeepCopies(ctx, file, copies, now)
-		if err != nil || p.assignments == "" {
-			return err
-		}
-		if err := c.applyNodeChange(ctx, p); err != nil {
-			return err
-		}
-		return c.prune(ctx, file)
-	})
+	return c.change(ctx, func(now int64) error { return c.setKeepCopies(ctx, file, copies, now) })
+}
+
+// setKeepCopies is SetKeepCopies in the caller's write transaction.
+func (c *Container) setKeepCopies(ctx context.Context, file ID, copies int, now int64) error {
+	if copies < 0 && copies != KeepAll {
+		return invalidArgument("keep copies %d is negative", copies)
+	}
+	p, err := c.checkSetKeepCopies(ctx, file, copies, now)
+	if err != nil || p.assignments == "" {
+		return err
+	}
+	if err := c.applyNodeChange(ctx, p); err != nil {
+		return err
+	}
+	return c.prune(ctx, file)
 }
 
 // checkSetKeepCopies runs the checks of SetKeepCopies. Order:

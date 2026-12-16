@@ -364,9 +364,10 @@ fn location_prefixes() {
         assert_eq!(out.status.code(), Some(2), "{cmd}");
         assert!(String::from_utf8_lossy(&out.stderr).contains("cp"), "{cmd}: no hint");
     }
-    let out = e.run(&["mv", &l, "/b"]);
+    // mv between two places outside the container is the shell's
+    let out = e.run(&["mv", &l, &host(e.path("b"))]);
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not yet supported"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("use your shell"));
     let out = e.run(&["cp", &l, &host(e.path("b"))]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("use your shell"));

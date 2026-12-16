@@ -218,6 +218,19 @@ const OBJECTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS x_amqhorad_objects (
   etag       TEXT NOT NULL                                                -- without quotes, e.g. the MD5 in hex
 ) STRICT";
 
+const HEADERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS x_amqhorad_headers (
+  version_id          BLOB PRIMARY KEY REFERENCES versions(id) ON DELETE CASCADE, -- the version
+  cache_control       TEXT,  -- Cache-Control as the client gave it
+  content_disposition TEXT,  -- Content-Disposition, e.g. attachment; filename=\"a.pdf\"
+  content_encoding    TEXT,  -- Content-Encoding, e.g. gzip
+  content_language    TEXT,  -- Content-Language, e.g. de-CH
+  expires             TEXT,  -- Expires, an HTTP date
+  metadata            TEXT CHECK (metadata IS NULL OR json_valid(metadata))  -- x-amz-meta-*: a JSON object of text, keys without the prefix
+) STRICT";
+
+const HEADERS_PURPOSE: &str = "The HTTP headers and S3 user metadata (x-amz-meta-*) that a client gave with each \
+                               version amqhorad wrote; a GET returns them. A version without a row has none.";
+
 const OBJECTS_PURPOSE: &str = "The S3 ETag of each version that amqhorad wrote: the MD5 of the content in hex, or for \
                                a multipart upload the MD5 of the parts' MD5s, a dash and their number. A version \
                                without a row gets an ETag from its content hash.";
@@ -388,15 +401,15 @@ pub fn creator() -> String {
 fn prepare(name: &str, container: Container, path: &Path, store: &Store, sealed: bool) -> Result<Bucket, StoreError> {
     let (spool, wal, readers, options) = (store.dir.clone(), store.wal, store.readers, store.options());
     let password = store.passwords.get(name).filter(|_| sealed).cloned();
-    let mut db = container.open_app_connection()?;
+    let mut db = container.open_app_connection_with(amqhora::AppConnectionOptions::new().wal(wal))?;
     tune(&mut db).map_err(|e| StoreError::Library(amqhora::Error::Internal(e.to_string())))?;
-    if wal {
-        db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))
-            .map_err(|e| StoreError::Library(amqhora::Error::Internal(e.to_string())))?;
-    }
     db.execute_batch(OBJECTS_TABLE).map_err(|e| StoreError::Library(amqhora::Error::Internal(e.to_string())))?;
     if container.extensions().get("x_amqhorad_objects")?.is_none() {
         container.extensions().register("x_amqhorad_objects", OBJECTS_PURPOSE, &creator())?;
+    }
+    db.execute_batch(HEADERS_TABLE).map_err(|e| StoreError::Library(amqhora::Error::Internal(e.to_string())))?;
+    if container.extensions().get("x_amqhorad_headers")?.is_none() {
+        container.extensions().register("x_amqhorad_headers", HEADERS_PURPOSE, &creator())?;
     }
     let readers = Arc::new(Readers { slots: (0..readers).map(|_| OnceLock::new()).collect(), closed: false.into() });
     if !readers.slots.is_empty() {
