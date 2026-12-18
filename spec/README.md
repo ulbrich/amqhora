@@ -61,6 +61,7 @@ read the operations.
 | `Vectors/Crypto.lean` | Vectors of the primitives (`crypto.json`); checks `Hmac.lean` against RFC 4231 |
 | `Vectors/Tree.lean`, `Content`, `History`, `Previews`, `Signatures`, `Encryption`, `Copy`, `Ranges`, `Metadata`, `Merge` | One slice each: hand-written scenarios, random steps, the slice's error codes |
 | `ExchangeVectors.lean` | Writes `conformance/exchange.json` (called by `Vectors.lean`): ZIP files and SQLite Archives built byte by byte, with CRC-32, Adler-32 and hand-written deflate; imports run as `createFolder`, `createFile` and `write` |
+| `OpenVectors.lean` | Writes `conformance/open.json` (called by `Vectors.lean`): containers made by ordinary steps, damaged with SQL or in their bytes, and the result of opening them. The results of `open` are written by hand from SPECIFICATION 5 (R8–R10, R12), not computed; the model gives the steps around them and the final dump |
 
 ```sh
 make spec            # build and check all proofs
@@ -171,6 +172,7 @@ where to look one up.
 | D6 | Argon2id cost options | Library options, not file contents |
 | D8, F6, G3 | Parsing `kdf_params` | Bytes and JSON of a stored row |
 | D9 | No recursion that the file controls | How a walk is written; every walk here is bounded by the count of nodes or versions |
+| R8–R10, R12 | What `open` accepts: `application_id`, `user_version`, the schema, `PRAGMA quick_check`, `meta`, `min_reader_version`, and the order of these checks | The model has no file, schema or `meta`. `conformance/open.json` holds cases whose expected results `OpenVectors.lean` takes from SPECIFICATION.md's rules, not from the model; it checks only that every code of opening and every rule has a case and that no case repeats another |
 | D10, E2, E4, F1 | ZIP and SQLite Archive reading and writing, import check order | Archives are not modelled |
 | E3, F2 | Export of a tree deeper than 255 levels is `CORRUPT` | Export is not modelled; `depthValid` holds after every step |
 | F3 | `path_of` is `CORRUPT` after 255 names | Reads are not modelled; only a damaged file reaches it |
@@ -178,6 +180,9 @@ where to look one up.
 | Search ranking, snippets, FTS5 query syntax beyond plain words, content that is not UTF-8 or over 16 MiB | SQLite's FTS5 | The model's reference matcher covers plain ASCII words; Go's unit tests cover the rest |
 | G4 | A tombstone whose `node_id` is not 16 bytes | Bytes of a stored row |
 | G5, G6 | Archive paths in Dart, file times in Kotlin | Details of one implementation |
+| App rows in a version's transaction (SPECIFICATION 5, "Rows that belong to a new version") | The callback of `write_from_with` and `create_file_from_with`, and the line its statements are held to | It runs the app's own SQL, which the model has no tables for. Each library's unit tests run the same list of statements, allowed and refused |
+| Group commit | Concurrent writes sharing one commit, each in a savepoint; a failure, a rollback by SQLite or a cancelled call fails only what it must | Concurrency: the model runs operations one at a time on one connection, and each grouped write has the outcome it would have alone. Each library's unit tests cover it |
+| Sealing in the command line | `cp` and MCP `write` seal a new version when the old one was sealed and the key is at hand, else write it plain and say so | A policy of a tool: the library writes what `VersionOptions` says, as the model's `write` does |
 | Stale key after `unlock` (SPECIFICATION 2.11) | An unlocked connection whose key's `key_id` is no longer in `encryption_keys` forgets the key and fails with `LOCKED` | The model has one connection per container: `unlocked` is that connection's state, and only its own `rekey` changes `keyId`, which keeps it unlocked. No step can make a key stale: the `sql` steps only change the search index table, insert signatures of scheme `cms` (which the model cannot compute) and, in the exchange tests, overwrite blob sizes; none touches `encryption_keys`, and merge copies are separate containers. The implementations' own tests cover it |
 
 Damaged copies that operations cannot make, so that no conformance case can

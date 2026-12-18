@@ -13,6 +13,9 @@ import (
 	"fmt"
 	gohash "hash"
 	"io"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -269,6 +272,10 @@ func (r *ContentReader) NextChunk() ([]byte, error) {
 	return part, nil
 }
 
+// ContentSize is the size of the whole content in bytes, as the version
+// records it, whatever range the reader reads; 0 for a file without content.
+func (r *ContentReader) ContentSize() int64 { return r.size }
+
 // TakeCheck takes the hash check out of a reader that reads the whole
 // content and has not read yet: the reader then returns io.EOF at the end
 // without checking, and the caller writes every byte it read to the
@@ -336,24 +343,53 @@ var stagingTables atomic.Int64
 // since temporary tables can reach the disk; staging draws nothing from the
 // container's random source, so WriteFrom draws what Write draws for the
 // same content. If the data key changes meanwhile, sealed content fails with
-// ErrLocked. An error from r is returned as it is.
+// ErrLocked, at the key check of the second run. An error from r is returned
+// as it is, also one of this package (an *Error, ErrContentChanged), which
+// keeps its code: r may be a ContentReader.
 func (c *Container) WriteFrom(ctx context.Context, file ID, r io.Reader, mediaType string, opts ...VersionOption) (ID, error) {
-	return c.WriteFromWith(ctx, file, r, mediaType, nil, opts...)
+	return c.writeFrom(ctx, file, r, mediaType, nil, opts...)
 }
 
-// WriteFromWith is WriteFrom that also runs then in the transaction that
-// makes the version, after it, with the version's ID: what then writes
-// commits with the version, or neither does. An error from then rolls the
-// version back and is returned; so does a panic, which goes on. then must not
-// call the container, whose lock it runs under; tx offers what it can do
-// instead. A nil then is WriteFrom.
-func (c *Container) WriteFromWith(ctx context.Context, file ID, r io.Reader, mediaType string,
+// WriteFromWith is c.WriteFrom that also runs then in the transaction that
+// makes the version, after it, with the version's ID, and returns that ID
+// and what then returned: what then writes commits with the version, or
+// neither does. An error from then rolls the version back and is returned;
+// so does a panic, which goes on. then must not call the container, whose
+// lock it runs under; tx offers what it can do instead. A call on the
+// container from then's goroutine returns an error matching
+// ErrInvalidArgument, and the write fails with it even if then ignores it; a
+// call from another goroutine that then waits for cannot be told apart from
+// any other caller, and waits for the lock forever. A nil then is WriteFrom.
+//
+// It is a function rather than a method of Container because Go methods
+// cannot have type parameters.
+func WriteFromWith[T any](ctx context.Context, c *Container, file ID, r io.Reader, mediaType string,
+	then func(tx *WriteTx, version ID) (T, error), opts ...VersionOption) (ID, T, error) {
+	var value, zero T
+	var run func(*WriteTx, ID) error
+	if then != nil {
+		run = func(tx *WriteTx, version ID) (err error) {
+			value, err = then(tx, version)
+			return err
+		}
+	}
+	vid, err := c.writeFrom(ctx, file, r, mediaType, run, opts...)
+	if err != nil {
+		return ID{}, zero, err
+	}
+	return vid, value, nil
+}
+
+// writeFrom is WriteFrom with then, as WriteFromWith runs it.
+func (c *Container) writeFrom(ctx context.Context, file ID, r io.Reader, mediaType string,
 	then func(tx *WriteTx, version ID) error, opts ...VersionOption) (ID, error) {
 	note := buildNote(opts)
 	var vid ID
 	var now int64
+	drawn := false
 	err := c.stream(ctx, r, note, func(src *contentSource) (func() error, error) {
-		if src == nil {
+		if !drawn {
+			drawn = true
 			vid, now = c.ids.NextID(), c.now()
 		}
 		p, err := c.checkWrite(ctx, vid, file, nil, mediaType, note, src, now)
@@ -376,16 +412,35 @@ func (c *Container) WriteFromWith(ctx context.Context, file ID, r io.Reader, med
 // CreateFileWithContent run, in their order, before the first byte is read
 // and again when the file is made; none of them depends on the content. If
 // either run fails, or r does, or ctx ends, there is no new file. An error
-// from r is returned as it is.
+// from r is returned as it is, as by WriteFrom.
 func (c *Container) CreateFileFrom(ctx context.Context, parent ID, name string, r io.Reader, mediaType string,
 	opts ...FileOption) (ID, error) {
-	return c.CreateFileFromWith(ctx, parent, name, r, mediaType, nil, opts...)
+	return c.createFileFrom(ctx, parent, name, r, mediaType, nil, opts...)
 }
 
-// CreateFileFromWith is CreateFileFrom that also runs then in the
+// CreateFileFromWith is c.CreateFileFrom that also runs then in the
 // transaction that makes the file, after it, with the IDs of the file and
-// its version, as WriteFromWith does.
-func (c *Container) CreateFileFromWith(ctx context.Context, parent ID, name string, r io.Reader, mediaType string,
+// its version, as WriteFromWith does; it returns the file's ID and what then
+// returned.
+func CreateFileFromWith[T any](ctx context.Context, c *Container, parent ID, name string, r io.Reader,
+	mediaType string, then func(tx *WriteTx, file, version ID) (T, error), opts ...FileOption) (ID, T, error) {
+	var value, zero T
+	var run func(*WriteTx, ID, ID) error
+	if then != nil {
+		run = func(tx *WriteTx, file, version ID) (err error) {
+			value, err = then(tx, file, version)
+			return err
+		}
+	}
+	id, err := c.createFileFrom(ctx, parent, name, r, mediaType, run, opts...)
+	if err != nil {
+		return ID{}, zero, err
+	}
+	return id, value, nil
+}
+
+// createFileFrom is CreateFileFrom with then, as CreateFileFromWith runs it.
+func (c *Container) createFileFrom(ctx context.Context, parent ID, name string, r io.Reader, mediaType string,
 	then func(tx *WriteTx, file, version ID) error, opts ...FileOption) (ID, error) {
 	var o nodeOptions
 	var note versionNote
@@ -394,8 +449,10 @@ func (c *Container) CreateFileFromWith(ctx context.Context, parent ID, name stri
 	}
 	var id, vid ID
 	var now int64
+	drawn := false
 	err := c.stream(ctx, r, note, func(src *contentSource) (func() error, error) {
-		if src == nil {
+		if !drawn {
+			drawn = true
 			id, vid, now = c.ids.NextID(), c.ids.NextID(), c.now()
 		}
 		p, err := c.checkCreateWithContent(ctx, id, vid, parent, name, o.sealed, mediaType, note, src, now)
@@ -417,52 +474,273 @@ func (c *Container) CreateFileFromWith(ctx context.Context, parent ID, name stri
 // Everything commits with the version, or nothing does. It is valid only
 // while the function it is passed to runs.
 type WriteTx struct {
-	c   *Container // nil once the function returned
-	now int64
+	c         *Container // nil once the function returned
+	now       int64
+	goroutine uint64          // the goroutine the function runs on
+	tables    map[string]bool // the ordinary tables, once Exec has read them
+	refused   error           // the first statement or call refused; fails the write
+	rollbacks uint64          // appGuard.rollbacks when the function started
+	gone      error           // the error of the statement after which SQLite had rolled back everything
 }
 
 var errWriteTxDone = errors.New("amqhora: the write transaction is over")
 
 // runThen runs then with a WriteTx of the write transaction; the caller
-// holds the lock.
+// holds the lock. A statement refused, a call on the container from then,
+// or a transaction that SQLite rolled back fails the write even if then
+// returns nil.
 func (c *Container) runThen(ctx context.Context, now int64, then func(tx *WriteTx) error) error {
-	tx := &WriteTx{c: c, now: now}
-	defer func() { tx.c = nil }()
-	return then(tx)
+	tx := &WriteTx{c: c, now: now, goroutine: goroutineID(), rollbacks: c.guard.rollbacks.Load()}
+	c.then.Store(tx)
+	defer func() {
+		c.then.Store(nil)
+		tx.c = nil
+	}()
+	if err := then(tx); err != nil {
+		return err
+	}
+	switch {
+	case tx.refused != nil:
+		return tx.refused
+	case tx.gone != nil:
+		return tx.gone
+	case tx.rolledBack():
+		// by a statement of SetKeepCopies whose error then ignored
+		return errors.New("amqhora: SQLite rolled back the write transaction")
+	}
+	return nil
+}
+
+// rolledBack reports whether SQLite has rolled back the write transaction
+// since the function started: on SQLITE_FULL, IOERR, BUSY, NOMEM or
+// INTERRUPT it may ("Response To Errors Within A Transaction"), and OR
+// ROLLBACK or RAISE(ROLLBACK) in a statement or a trigger does. Another
+// statement would then run outside the transaction, and commit on its own.
+func (tx *WriteTx) rolledBack() bool {
+	return tx.c.guard.rollbacks.Load() != tx.rollbacks
+}
+
+// refuse records err as the reason the write fails, unless one is recorded,
+// and returns it.
+func (tx *WriteTx) refuse(err error) error {
+	if tx.refused == nil {
+		tx.refused = err
+	}
+	return err
+}
+
+// notFromThen returns an error if the caller is the callback of a
+// WriteFromWith or CreateFileFromWith on c: it runs under c's lock, so its
+// call would wait for itself.
+func (c *Container) notFromThen() error {
+	tx := c.then.Load()
+	if tx == nil || tx.goroutine != goroutineID() {
+		return nil
+	}
+	return tx.refuse(invalidArgument("the function of WriteFromWith or CreateFileFromWith called its container, " +
+		"whose lock it runs under"))
+}
+
+// goroutineID is the number of the calling goroutine, from the first line
+// of its stack trace ("goroutine 7 [running]:"); 0 if that cannot be read.
+// Go offers no other way to tell goroutines apart; it is called only while
+// the callback of a write runs.
+func goroutineID() uint64 {
+	var buf [40]byte
+	line := string(buf[:runtime.Stack(buf[:], false)])
+	line = strings.TrimPrefix(line, "goroutine ")
+	if i := strings.IndexByte(line, ' '); i > 0 {
+		if id, err := strconv.ParseUint(line[:i], 10, 64); err == nil {
+			return id
+		}
+	}
+	return 0
+}
+
+// oneStatement reports whether query holds at most one SQL statement: no
+// text but spaces, comments and semicolons after the first semicolon outside
+// a string, quoted name or comment. The driver would run the statements of a
+// longer string one by one, each compiled only after the one before ran.
+func oneStatement(query string) bool {
+	ended := false
+	for i := 0; i < len(query); i++ {
+		switch ch := query[i]; {
+		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v':
+		case ch == '-' && i+1 < len(query) && query[i+1] == '-':
+			for i < len(query) && query[i] != '\n' {
+				i++
+			}
+		case ch == '/' && i+1 < len(query) && query[i+1] == '*':
+			end := strings.Index(query[i+2:], "*/")
+			if end < 0 {
+				return true // a comment to the end
+			}
+			i += end + 3
+		case ch == ';':
+			ended = true
+		case ended:
+			return false
+		case ch == '\'' || ch == '"' || ch == '`' || ch == '[':
+			closing := ch
+			if ch == '[' {
+				closing = ']'
+			}
+			// a doubled quote inside reads as two quoted parts in a row
+			end := strings.IndexByte(query[i+1:], closing)
+			if end < 0 {
+				return true // SQLite refuses the open quote
+			}
+			i += end + 1
+		}
+	}
+	return true
+}
+
+// firstKeyword returns the first word of query in upper case (ASCII), after
+// spaces, comments and semicolons. Exec refuses EXPLAIN and VACUUM by it:
+// EXPLAIN shows a program instead of running it, and VACUUM cannot run in a
+// transaction; every library refuses both before they are compiled.
+func firstKeyword(query string) string {
+	for i := 0; i < len(query); i++ {
+		switch ch := query[i]; {
+		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v' || ch == ';':
+		case ch == '-' && i+1 < len(query) && query[i+1] == '-':
+			for i < len(query) && query[i] != '\n' {
+				i++
+			}
+		case ch == '/' && i+1 < len(query) && query[i+1] == '*':
+			end := strings.Index(query[i+2:], "*/")
+			if end < 0 {
+				return ""
+			}
+			i += end + 3
+		default:
+			j := i
+			for j < len(query) && (query[j] >= 'a' && query[j] <= 'z' || query[j] >= 'A' && query[j] <= 'Z') {
+				j++
+			}
+			return strings.ToUpper(query[i:j])
+		}
+	}
+	return ""
 }
 
 // Exec runs one SQL statement in the transaction and returns the number of
-// rows it changed. It may read any table, but write only the app's own
-// tables, named x_… or cache_… (rule R12): anything else, and any change to
-// the schema, returns an error matching ErrInvalidArgument before it runs,
-// since it would skip the package's checks. SQLite's authorizer enforces
-// this while the statement is compiled.
+// rows it changed. Every library draws the same line (rule R12): the
+// statement may read the ordinary tables of the main database (no view, no
+// temporary table) other than the search index (cache_search and its tables
+// cache_search_…), and write only the app's own tables, named x_… or cache_…
+// other than those; SQLite writes sqlite_sequence for an AUTOINCREMENT
+// column of such a table on its own. It must not use a virtual
+// table (FTS5, or a table-valued function such as pragma_table_info), WITH
+// RECURSIVE, PRAGMA, ATTACH or DETACH, BEGIN, COMMIT, SAVEPOINT or a change
+// to the schema, EXPLAIN or VACUUM, and query must be one statement.
+// Anything else returns an error matching ErrInvalidArgument before any of
+// it runs, and the write fails with it even if the function ignores it: it
+// would skip the package's checks, or let the package trust a search index
+// it did not write. SQLite's authorizer enforces this while the statement is
+// compiled. After a statement that made SQLite roll back the whole
+// transaction (a full disk, OR ROLLBACK, RAISE(ROLLBACK) in a trigger),
+// every statement is refused, since it would commit on its own; the write
+// fails with that statement's error.
 func (tx *WriteTx) Exec(ctx context.Context, query string, args ...any) (int64, error) {
 	c := tx.c
 	if c == nil {
 		return 0, errWriteTxDone
 	}
-	// checked when it is compiled, so not a cached statement; the flag stays
-	// set while it runs, in case SQLite compiles it again
-	c.appOnly.Store(true)
-	defer c.appOnly.Store(false)
+	if tx.rolledBack() {
+		return 0, tx.refuse(invalidArgument("%s: the transaction is gone", query))
+	}
+	if !oneStatement(query) {
+		return 0, tx.refuse(invalidArgument("%s: more than one statement", query))
+	}
+	if kw := firstKeyword(query); kw == "EXPLAIN" || kw == "VACUUM" {
+		return 0, tx.refuse(invalidArgument("%s: %s is not allowed", query, kw))
+	}
+	if tx.tables == nil {
+		tables, err := ordinaryTables(ctx, c)
+		if err != nil {
+			return 0, err
+		}
+		tx.tables = tables
+	}
+	ctx = c.conn.uninterrupted(ctx)
+	// the driver reports sqlite3_changes(), which a statement that writes
+	// nothing leaves at the count of an earlier one; total_changes() tells
+	totalBefore, err := rowsChangedSoFar(ctx, c)
+	if err != nil {
+		return 0, err
+	}
+	changed, err := tx.run(ctx, query, args)
+	if err != nil {
+		return 0, err
+	}
+	totalAfter, err := rowsChangedSoFar(ctx, c)
+	if err != nil || totalAfter == totalBefore {
+		return 0, err
+	}
+	return changed, nil
+}
+
+// run compiles and runs one statement of the callback under the guard.
+func (tx *WriteTx) run(ctx context.Context, query string, args []any) (int64, error) {
+	c := tx.c
+	// checked when it is compiled, so not a cached statement; the guard stays
+	// on while it runs, in case SQLite compiles it again
+	c.guard.tables = tx.tables
+	c.guard.on.Store(true)
+	defer c.guard.on.Store(false)
 	stmt, err := c.conn.Conn.PrepareContext(ctx, query)
 	if err != nil {
-		return 0, invalidArgument("%s: %v", query, err)
+		return 0, tx.refuse(invalidArgument("%s: %v", query, err))
 	}
 	defer stmt.Close()
 	res, err := stmt.ExecContext(ctx, args...)
 	if err != nil {
+		if tx.gone == nil && tx.rolledBack() {
+			tx.gone = err
+		}
 		return 0, err
 	}
 	return res.RowsAffected()
 }
 
+// rowsChangedSoFar is SQLite's count of the rows the connection has changed.
+func rowsChangedSoFar(ctx context.Context, c *Container) (int64, error) {
+	var n int64
+	err := c.conn.Conn.QueryRowContext(ctx, "SELECT total_changes()").Scan(&n)
+	return n, err
+}
+
+// ordinaryTables returns the names of the tables of the main database that
+// are not virtual, for appGuard.
+func ordinaryTables(ctx context.Context, c *Container) (map[string]bool, error) {
+	rows, done, err := c.conn.query(ctx, "SELECT name FROM main.sqlite_schema WHERE type = 'table' "+
+		"AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'")
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	tables := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		tables[name] = true
+	}
+	return tables, rows.Err()
+}
+
 // SetKeepCopies is Container.SetKeepCopies, with its checks, in this
-// transaction.
+// transaction. Like Exec, it is refused once SQLite has rolled the
+// transaction back.
 func (tx *WriteTx) SetKeepCopies(ctx context.Context, file ID, copies int) error {
 	if tx.c == nil {
 		return errWriteTxDone
+	}
+	if tx.rolledBack() {
+		return tx.refuse(invalidArgument("SetKeepCopies: the transaction is gone"))
 	}
 	return tx.c.setKeepCopies(ctx, file, copies, tx.now)
 }
@@ -678,7 +956,7 @@ func (st *staged) source(ctx context.Context) contentSource {
 	return contentSource{size: st.size, hash: st.hash, chunks: st.chunks(ctx)}
 }
 
-// hash is the hash of the staged content, the last check of a write:
+// hash is the hash of the staged content, checked right after the key:
 // ErrLocked if the data key changed since it was staged.
 func (st *staged) hash() ([]byte, error) {
 	if st.sealed && (st.t.c.key == nil || st.t.c.key.id != st.keyID) {

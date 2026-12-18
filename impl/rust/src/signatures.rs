@@ -181,7 +181,7 @@ impl Container {
     ) -> Result<Id> {
         let public = key.public_key();
         let (sid, now) = {
-            let inner = self.guard();
+            let inner = self.guard()?;
             (inner.ids.next_id(), inner.now())
         };
         let payload = self.view(|i| check(i, sid, now))?;
@@ -191,7 +191,7 @@ impl Container {
                 "the signer's signature does not verify against its own public key".into(),
             ));
         }
-        self.guard().transaction(true, |i| {
+        self.guard()?.transaction(true, |i| {
             if check(i, sid, now)? != payload {
                 return Err(Error::Signing("the container changed while signing; sign again".into()));
             }

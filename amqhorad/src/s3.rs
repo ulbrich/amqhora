@@ -9,10 +9,11 @@ use s3s::{S3, S3Error, S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 
 use crate::access::Who;
 use crate::conditions::{Conditions, Tag, Verdict};
+use crate::copies::{self, Replace};
 use crate::listing::{self, Entry};
-use crate::locks::Locks;
+use crate::locks::{self, Locks};
 use crate::multipart::{UploadError, Uploads};
-use crate::objects::{self, ObjectError, ObjectInfo};
+use crate::objects::{self, ObjectError, ObjectInfo, Parents};
 use crate::store::{Bucket as Box_, Store, StoreError};
 use crate::streams;
 use crate::versions::{self, Deleted, VersionEntry};
@@ -28,12 +29,41 @@ pub struct AmqhoraS3 {
 
 impl AmqhoraS3 {
     /// `Locked` (423) if a WebDAV lock covers `key`: S3 sends no lock token,
-    /// so it cannot hold one.
-    fn unlocked(&self, bucket: &str, key: &str) -> S3Result<()> {
-        if self.locks.locked(bucket, key) {
+    /// so it cannot hold one. The bucket's locks are cut to its maximum
+    /// first.
+    async fn unlocked(&self, bucket: &Arc<Box_>, key: &str) -> S3Result<()> {
+        self.cut_locks(bucket).await;
+        if self.locks.locked(&bucket.name, key) {
             return Err(locked(key));
         }
         Ok(())
+    }
+
+    /// Cuts the locks of `bucket` to its maximum, if it has any.
+    async fn cut_locks(&self, bucket: &Arc<Box_>) {
+        if self.locks.any_in(&bucket.name) {
+            let (b, l) = (bucket.clone(), self.locks.clone());
+            let _ = tokio::task::spawn_blocking(move || locks::enforce(&l, &b)).await;
+        }
+    }
+}
+
+/// `AccessDenied` for content that is sealed in a bucket the server cannot
+/// unlock: refused before the answer begins, not cut off half-way.
+fn sealed_content(key: &str) -> S3Error {
+    s3_error!(AccessDenied, "the content of {key} is sealed, and the server has not the bucket's password")
+}
+
+/// An I/O error as S3 reports it: the client's body that broke off is
+/// `IncompleteBody` (400); a full disk of the server `InsufficientStorage`
+/// (507); anything else of the server's `InternalError` (500).
+fn io_error(e: &std::io::Error) -> S3Error {
+    if streams::is_body_error(e) {
+        s3_error!(IncompleteBody, "{e}")
+    } else if e.kind() == std::io::ErrorKind::StorageFull {
+        custom("InsufficientStorage", format!("the server's disk is full: {e}"), http::StatusCode::INSUFFICIENT_STORAGE)
+    } else {
+        s3_error!(InternalError, "{e}")
     }
 }
 
@@ -59,7 +89,7 @@ impl From<StoreError> for S3Error {
             StoreError::Exists => s3_error!(BucketAlreadyOwnedByYou),
             StoreError::NotEmpty => s3_error!(BucketNotEmpty),
             StoreError::Library(e) => library_error(e),
-            StoreError::Io(e) => s3_error!(InternalError, "{e}"),
+            StoreError::Io(e) => io_error(&e),
         }
     }
 }
@@ -80,7 +110,7 @@ impl From<ObjectError> for S3Error {
                 "an encrypted bucket keeps no headers or user metadata: they would be stored in plain text"
             ),
             ObjectError::Library(e) => library_error(e),
-            ObjectError::Io(e) => s3_error!(IncompleteBody, "{e}"),
+            ObjectError::Io(e) => io_error(&e),
         }
     }
 }
@@ -126,6 +156,9 @@ fn etag(info: &ObjectInfo) -> ETag {
 /// An error of the library as S3 reports it.
 pub(crate) fn library_error(e: amqhora::Error) -> S3Error {
     use amqhora::Code;
+    if let amqhora::Error::Io(io) = &e {
+        return io_error(io);
+    }
     let code = e.code();
     let message = e.to_string();
     let s3 = match code {
@@ -314,22 +347,29 @@ impl S3 for AmqhoraS3 {
     }
 
     async fn delete_bucket(&self, req: S3Request<DeleteBucketInput>) -> S3Result<S3Response<DeleteBucketOutput>> {
-        let store = self.store.clone();
+        let (store, uploads, locks) = (self.store.clone(), self.uploads.clone(), self.locks.clone());
         let name = req.input.bucket;
-        blocking(move || store.delete(&name).map_err(S3Error::from)).await?;
+        blocking(move || {
+            store.delete(&name).map_err(S3Error::from)?;
+            // what waited beside the container for it goes with it
+            locks.drop_bucket(&name);
+            uploads.drop_bucket(&name);
+            Ok(())
+        })
+        .await?;
         Ok(S3Response::new(DeleteBucketOutput::default()))
     }
 
     async fn put_object(&self, req: S3Request<PutObjectInput>) -> S3Result<S3Response<PutObjectOutput>> {
         let input = req.input;
         let bucket = self.bucket(&input.bucket).await?;
-        self.unlocked(&input.bucket, &input.key)?;
+        self.unlocked(&bucket, &input.key).await?;
         let body: Box<dyn std::io::Read + Send> = match input.body {
             Some(body) => Box::new(streams::upload(body)),
             None => Box::new(std::io::empty()),
         };
         let key = input.key;
-        let media_type = objects::media_type(input.content_type.as_deref()).to_string();
+        let media_type = input.content_type;
         let headers = headers_from(
             input.cache_control,
             input.content_disposition,
@@ -344,7 +384,7 @@ impl S3 for AmqhoraS3 {
             ..Default::default()
         };
         let info = blocking(move || {
-            objects::put(&bucket, &key, body, &media_type, &headers, None, &conds).map_err(S3Error::from)
+            objects::put(&bucket, &key, body, media_type.as_deref(), &headers, None, &conds).map_err(S3Error::from)
         })
         .await?;
         Ok(S3Response::new(PutObjectOutput {
@@ -363,7 +403,10 @@ impl S3 for AmqhoraS3 {
             if_modified_since: secs(&i.if_modified_since),
             if_unmodified_since: secs(&i.if_unmodified_since),
         };
-        let info = self.read_info(&bucket, i.key, &i.version_id, &conds).await?;
+        let info = self.read_info(&bucket, i.key.clone(), &i.version_id, &conds).await?;
+        if info.sealed && !bucket.sealed {
+            return Err(sealed_content(&i.key));
+        }
         let range = match &i.range {
             Some(r) => Some(r.check(info.size).map_err(|_| s3_error!(InvalidRange))?),
             None => None,
@@ -428,7 +471,7 @@ impl S3 for AmqhoraS3 {
         };
         let source = self.bucket(src_bucket).await?;
         let target = self.bucket(&i.bucket).await?;
-        self.unlocked(&i.bucket, &i.key)?;
+        self.unlocked(&target, &i.key).await?;
         let replace = i.metadata_directive.as_ref().is_some_and(|d| d.as_str() == MetadataDirective::REPLACE);
         if src_bucket.as_ref() == i.bucket && src_key.as_ref() == i.key && version_id.is_none() && !replace {
             return Err(s3_error!(
@@ -448,29 +491,30 @@ impl S3 for AmqhoraS3 {
             Err(e) if *e.code() == S3ErrorCode::NotModified => return Err(s3_error!(PreconditionFailed)),
             r => r?,
         };
-        let media_type = match (replace, &i.content_type) {
-            (true, Some(t)) => objects::media_type(Some(t)).to_string(),
-            _ => info.media_type.clone(),
-        };
-        let headers = if replace {
-            headers_from(
+        if info.sealed && !source.sealed {
+            return Err(sealed_content(src_key));
+        }
+        let changes = if replace {
+            let headers = headers_from(
                 i.cache_control,
                 i.content_disposition,
                 i.content_encoding,
                 i.content_language,
                 i.expires,
                 i.metadata,
-            )?
+            )?;
+            let media_type = objects::media_type(i.content_type.as_deref()).map(String::from);
+            Replace { media_type, headers: Some(headers) }
         } else {
-            (*info.headers).clone()
+            Replace::default()
         };
         let conds =
             Conditions { if_match: tag(&i.if_match), if_none_match: tag(&i.if_none_match), ..Default::default() };
         let key = i.key;
         let written = blocking(move || {
             {
-                let content = objects::spool(&source, info.node, info.version)?;
-                objects::put(&target, &key, content, &media_type, &headers, None, &conds)
+                let node = source.reader().container.node(info.node).map_err(ObjectError::from)?;
+                copies::copy_file(&source, &node, info.version, &target, &key, &changes, &conds)
             }
             .map_err(S3Error::from)
         })
@@ -490,11 +534,16 @@ impl S3 for AmqhoraS3 {
     async fn delete_object(&self, req: S3Request<DeleteObjectInput>) -> S3Result<S3Response<DeleteObjectOutput>> {
         let i = req.input;
         let bucket = self.bucket(&i.bucket).await?;
-        self.unlocked(&i.bucket, &i.key)?;
+        self.unlocked(&bucket, &i.key).await?;
         let key = i.key;
+        let locks = self.locks.clone();
         let out = match version_id(&i.version_id)? {
             Some(v) => {
-                let deleted = blocking(move || versions::delete(&bucket, &key, v).map_err(S3Error::from)).await?;
+                let deleted = blocking(move || {
+                    let covered = |k: &str| locks.locked(&bucket.name, k);
+                    versions::delete(&bucket, &key, v, &Parents::Prune(&covered)).map_err(S3Error::from)
+                })
+                .await?;
                 DeleteObjectOutput {
                     delete_marker: (deleted == Deleted::Marker).then_some(true),
                     version_id: Some(v.to_string()),
@@ -503,8 +552,11 @@ impl S3 for AmqhoraS3 {
             }
             None => {
                 let conds = Conditions { if_match: tag(&i.if_match), ..Default::default() };
-                let trashed =
-                    blocking(move || objects::delete_if(&bucket, &key, &conds).map_err(S3Error::from)).await?;
+                let trashed = blocking(move || {
+                    let covered = |k: &str| locks.locked(&bucket.name, k);
+                    objects::delete_if(&bucket, &key, &conds, &Parents::Prune(&covered)).map_err(S3Error::from)
+                })
+                .await?;
                 DeleteObjectOutput {
                     delete_marker: trashed.map(|_| true),
                     version_id: trashed.map(|id| id.to_string()),
@@ -518,6 +570,7 @@ impl S3 for AmqhoraS3 {
     async fn delete_objects(&self, req: S3Request<DeleteObjectsInput>) -> S3Result<S3Response<DeleteObjectsOutput>> {
         let i = req.input;
         let bucket = self.bucket(&i.bucket).await?;
+        self.cut_locks(&bucket).await;
         let quiet = i.delete.quiet.unwrap_or(false);
         let objects = i.delete.objects;
         let locks = self.locks.clone();
@@ -525,14 +578,16 @@ impl S3 for AmqhoraS3 {
         let (deleted, errors) = blocking(move || {
             let mut deleted = Vec::new();
             let mut errors = Vec::new();
+            let covered = |k: &str| locks.locked(&name, k);
+            let parents = Parents::Prune(&covered);
             for o in objects {
                 let result = match version_id(&o.version_id) {
                     _ if locks.locked(&name, &o.key) => Err(locked(&o.key)),
                     Err(e) => Err(e),
-                    Ok(Some(v)) => versions::delete(&bucket, &o.key, v)
+                    Ok(Some(v)) => versions::delete(&bucket, &o.key, v, &parents)
                         .map(|d| (d == Deleted::Marker, Some(v.to_string())))
                         .map_err(S3Error::from),
-                    Ok(None) => objects::delete(&bucket, &o.key)
+                    Ok(None) => objects::delete(&bucket, &o.key, &parents)
                         .map(|t| (t.is_some(), t.map(|id| id.to_string())))
                         .map_err(S3Error::from),
                 };
@@ -602,6 +657,7 @@ impl S3 for AmqhoraS3 {
                 key_marker: i.key_marker.as_deref(),
                 id_marker: i.version_id_marker.as_deref(),
                 max: max as usize,
+                ..Default::default()
             },
         );
         let url = wants_url(&i.encoding_type);
@@ -620,7 +676,9 @@ impl S3 for AmqhoraS3 {
             match e {
                 VersionEntry::Version { key, info, latest } => list.push(ObjectVersion {
                     key: Some(enc(key)),
-                    version_id: info.version.map(|v| v.to_string()),
+                    // a folder's marker has one version, as an object
+                    // written before versioning has in S3
+                    version_id: Some(info.version.map_or_else(|| "null".to_string(), |v| v.to_string())),
                     is_latest: Some(latest),
                     size: Some(info.size as i64),
                     e_tag: Some(etag(&info)),
@@ -717,7 +775,8 @@ impl S3 for AmqhoraS3 {
         let i = req.input;
         let target = self.bucket(&i.bucket).await?;
         let uploads = self.uploads.clone();
-        let media_type = objects::media_type(i.content_type.as_deref()).to_string();
+        // chosen when the upload completes if the client gave none
+        let media_type = objects::media_type(i.content_type.as_deref()).unwrap_or_default().to_string();
         let headers = headers_from(
             i.cache_control,
             i.content_disposition,
@@ -780,6 +839,9 @@ impl S3 for AmqhoraS3 {
             Err(e) if *e.code() == S3ErrorCode::NotModified => return Err(s3_error!(PreconditionFailed)),
             r => r?,
         };
+        if info.sealed && !source.sealed {
+            return Err(sealed_content(src_key));
+        }
         let range = match &i.copy_source_range {
             Some(r) => Some(copy_range(r, info.size)?),
             None => None,
@@ -813,7 +875,7 @@ impl S3 for AmqhoraS3 {
     ) -> S3Result<S3Response<CompleteMultipartUploadOutput>> {
         let i = req.input;
         let bucket = self.bucket(&i.bucket).await?;
-        self.unlocked(&i.bucket, &i.key)?;
+        self.unlocked(&bucket, &i.key).await?;
         let named: Vec<(i32, String)> = i
             .multipart_upload
             .and_then(|m| m.parts)
@@ -920,6 +982,7 @@ impl S3 for AmqhoraS3 {
                 key_marker: i.key_marker.as_deref(),
                 id_marker: i.upload_id_marker.as_deref(),
                 max: max as usize,
+                ..Default::default()
             },
         );
         let url = wants_url(&i.encoding_type);

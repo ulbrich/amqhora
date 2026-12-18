@@ -1,5 +1,7 @@
 package org.amqhora
 
+import org.sqlite.SQLiteCommitListener
+import org.sqlite.SQLiteConnection
 import java.sql.Connection
 import java.sql.PreparedStatement
 import java.sql.SQLException
@@ -61,7 +63,12 @@ internal const val COUNT_CHANGE =
  * The state behind a container's lock: its connection, sources and the data key. Every function here runs while the
  * caller holds the lock.
  */
-internal class Session(val conn: Connection, sources: Sources) {
+internal class Session(
+    val conn: Connection,
+    sources: Sources,
+    /** Whether the connection was opened for reading only ([OpenOptions.readOnly]). */
+    val readOnly: Boolean = false,
+) {
     val clock: Clock = sources.clock
     val ids: IdSource = sources.ids
     val random: RandomSource = sources.random
@@ -81,11 +88,38 @@ internal class Session(val conn: Connection, sources: Sources) {
     /** `PRAGMA data_version` when cache_search was last made or refreshed: another connection's commit changes it. */
     var searchDataVersion: Long = 0
 
+    /**
+     * The version of the SQLite this connection runs, as `sqlite_version()` gives it; read on the first statement the
+     * guard of app SQL looks at ([checkAppSql]). Tests set it to see the guard refuse another release series.
+     */
+    var sqliteVersion: String? = null
+
     /** The prepared statements, by SQL; see [withStatement]. */
     val statements = HashMap<String, PreparedStatement>()
 
     /** The SQL of the cached statements in use now: a nested use of one of them prepares a statement of its own. */
     val inUse = HashSet<String>()
+
+    /**
+     * How many transactions were rolled back as a whole on this connection: by `ROLLBACK`, or by SQLite itself after
+     * an error (SQLITE_FULL, IOERR, NOMEM, BUSY, an interrupt, `OR ROLLBACK`), which takes a group's writes with it
+     * (`Commit.kt`). A `ROLLBACK TO` a savepoint does not count. SQLite's rollback hook counts them, on the thread that
+     * runs the statement, which holds the container's lock.
+     */
+    var rollbacks: Long = 0
+        private set
+
+    init {
+        (conn as? SQLiteConnection)?.database?.addCommitListener(
+            object : SQLiteCommitListener {
+                override fun onCommit() = Unit
+
+                override fun onRollback() {
+                    rollbacks++
+                }
+            },
+        )
+    }
 
     /**
      * Runs [body] with a statement of [sql] and [params] bound; stored text among them is bound as its bytes
@@ -262,13 +296,21 @@ internal class Session(val conn: Connection, sources: Sources) {
     }
 
     /**
+     * Whether the last [inSavepoint] could not roll back to its savepoint: the transaction around it is gone or in
+     * doubt.
+     */
+    var savepointLost: Boolean = false
+        private set
+
+    /**
      * Runs [body] in a savepoint of the open transaction, a group's: released if [body] returns, rolled back to and
-     * released if it throws, so that a failed write leaves the others of its group.
+     * released if it throws, so that a failed write leaves the others of its group. If that fails, [savepointLost].
      */
     fun <T> inSavepoint(body: (Session) -> T): T {
-        conn.exec("SAVEPOINT amqhora_write")
+        savepointLost = false
         var done = false
         try {
+            conn.exec("SAVEPOINT amqhora_write")
             val value = body(this)
             conn.exec("RELEASE amqhora_write")
             done = true
@@ -278,7 +320,7 @@ internal class Session(val conn: Connection, sources: Sources) {
                 runCatching {
                     conn.exec("ROLLBACK TO amqhora_write")
                     conn.exec("RELEASE amqhora_write")
-                }
+                }.onFailure { savepointLost = true }
             }
         }
     }
@@ -289,7 +331,7 @@ internal class Session(val conn: Connection, sources: Sources) {
      * operation that needs it fails with `LOCKED` where the check for the key sits (SPECIFICATION 2.11). Runs at the
      * start of every transaction, so that each operation sees the key that fits the state it reads.
      */
-    fun forgetStaleKey() {
+    private fun forgetStaleKey() {
         val k = key ?: return
         if (flag("SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE key_id = ?)", k.id)) return
         k.wipe()

@@ -56,6 +56,9 @@ pub struct Bucket {
     pub(crate) sql_gate: Arc<crate::sql::Gate>,
     /// Group commit of SQL writes.
     pub(crate) sql_group: crate::sql::SqlGroup,
+    /// The blocking tasks SQL may run on the bucket at once, so that SQL
+    /// never takes all the threads that S3 and WebDAV need too.
+    pub(crate) sql_tasks: Arc<tokio::sync::Semaphore>,
     /// More connections for reads, opened in the background after the
     /// bucket opens: each container has one connection behind one lock,
     /// so reads on one would wait for each other.
@@ -196,6 +199,19 @@ impl Bucket {
         KeyGuard { bucket: self, key }
     }
 
+    /// [`Bucket::lock_key`] for two keys at once, in byte order, so that two
+    /// writes that each need both cannot wait for each other; one guard if
+    /// they are the same key.
+    pub fn lock_keys(&self, a: &str, b: &str) -> (KeyGuard<'_>, Option<KeyGuard<'_>>) {
+        let (a, b) = (a.trim_end_matches('/'), b.trim_end_matches('/'));
+        if a == b {
+            return (self.lock_key(a), None);
+        }
+        let (first, second) = if a < b { (a, b) } else { (b, a) };
+        let held = self.lock_key(first);
+        (held, Some(self.lock_key(second)))
+    }
+
     /// The connections for a read: the next reader that is open, round
     /// robin, else the bucket's own. A read sees every write committed
     /// before it began, whichever connection made it.
@@ -246,7 +262,11 @@ pub struct Store {
     full_sync: bool,
     /// The passwords of encrypted buckets, by name.
     passwords: HashMap<String, String>,
+    /// How many blocking tasks SQL may run on a bucket at once.
+    sql_tasks: usize,
     open: Mutex<HashMap<String, Arc<Bucket>>>,
+    /// The buckets being deleted: they no longer open.
+    deleting: Mutex<HashSet<String>>,
 }
 
 impl Store {
@@ -262,7 +282,9 @@ impl Store {
             readers: 0,
             full_sync: false,
             passwords: HashMap::new(),
+            sql_tasks: 8,
             open: Mutex::new(HashMap::new()),
+            deleting: Mutex::new(HashSet::new()),
         })
     }
 
@@ -276,6 +298,12 @@ impl Store {
     /// ([`OpenOptions::full_sync`]).
     pub fn full_sync(mut self, on: bool) -> Store {
         self.full_sync = on;
+        self
+    }
+
+    /// SQL runs at most `n` blocking tasks on a bucket at once.
+    pub fn sql_tasks(mut self, n: usize) -> Store {
+        self.sql_tasks = n.max(1);
         self
     }
 
@@ -333,6 +361,11 @@ impl Store {
         names.into_iter().filter_map(|n| self.get(&n).ok()).collect()
     }
 
+    /// The bucket `name` if it is open; never waits for a file.
+    pub fn get_open(&self, name: &str) -> Option<Arc<Bucket>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner).get(name).cloned()
+    }
+
     /// The open bucket `name`, opened now if it is not yet.
     pub fn get(&self, name: &str) -> Result<Arc<Bucket>, StoreError> {
         if !valid_bucket_name(name) {
@@ -343,7 +376,7 @@ impl Store {
             return Ok(b.clone());
         }
         let path = self.path(name);
-        if !path.is_file() {
+        if !path.is_file() || self.deleting.lock().unwrap_or_else(PoisonError::into_inner).contains(name) {
             return Err(StoreError::NoSuchBucket);
         }
         let container = Container::open(&path, self.options()).map_err(|_| StoreError::NoSuchBucket)?;
@@ -360,7 +393,8 @@ impl Store {
         }
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let path = self.path(name);
-        if open.contains_key(name) || path.exists() {
+        let deleting = self.deleting.lock().unwrap_or_else(PoisonError::into_inner).contains(name);
+        if open.contains_key(name) || path.exists() || deleting {
             return Err(StoreError::Exists);
         }
         let container = Container::create(&path, CreateOptions::from(self.options()).created_by(creator()))?;
@@ -378,17 +412,60 @@ impl Store {
     }
 
     /// Deletes the bucket `name` and its file, the trash with it; only if
-    /// it holds nothing outside the trash.
+    /// it holds nothing outside the trash. Requests still at work on the
+    /// bucket get a few seconds to end, so that its connections close and
+    /// take the file out of WAL mode; then the file goes, and with it the
+    /// `-wal`, `-shm` and `-journal` files that any connection left.
     pub fn delete(&self, name: &str) -> Result<(), StoreError> {
         let bucket = self.get(name)?;
         if !bucket.container.children(amqhora::Id::ROOT)?.is_empty() {
             return Err(StoreError::NotEmpty);
         }
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        open.remove(name);
-        drop(bucket);
-        std::fs::remove_file(self.path(name))?;
-        Ok(())
+        {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            open.remove(name);
+            self.deleting.lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_string());
+        }
+        let closed = close(bucket, Duration::from_secs(5));
+        let path = self.path(name);
+        let removed = std::fs::remove_file(&path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut side = path.clone().into_os_string();
+            side.push(suffix);
+            let _ = std::fs::remove_file(side);
+        }
+        self.deleting.lock().unwrap_or_else(PoisonError::into_inner).remove(name);
+        if !closed {
+            tracing::warn!(bucket = name, "a request still had the deleted bucket open");
+        }
+        Ok(removed?)
+    }
+}
+
+/// Drops `bucket` once no request holds it any more, and the thread that
+/// opens its readers is done, waiting at most `wait`; whether it closed.
+fn close(bucket: Arc<Bucket>, wait: Duration) -> bool {
+    let started = Instant::now();
+    bucket.readers.closed.store(true, Ordering::Relaxed);
+    while Arc::strong_count(&bucket.readers) > 1 {
+        if started.elapsed() >= wait {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let mut bucket = bucket;
+    loop {
+        match Arc::try_unwrap(bucket) {
+            Ok(b) => {
+                drop(b);
+                return true;
+            }
+            Err(b) if started.elapsed() < wait => {
+                bucket = b;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return false,
+        }
     }
 }
 
@@ -427,6 +504,7 @@ fn prepare(name: &str, container: Container, path: &Path, store: &Store, sealed:
         sql_pool: Mutex::new(Vec::new()),
         sql_gate: Arc::default(),
         sql_group: Default::default(),
+        sql_tasks: Arc::new(tokio::sync::Semaphore::new(store.sql_tasks)),
         spool,
         sealed,
     })

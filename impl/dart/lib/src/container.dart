@@ -87,9 +87,61 @@ final class AmqhoraContainer {
   /// Set by [close]; every call afterwards fails.
   var _closed = false;
 
+  /// The transaction of the write whose callback runs ([_runThen]); `null`
+  /// otherwise. A refusal is recorded on it, and fails the write.
+  AmqhoraWriteTransaction? _callbackTx;
+
+  /// Set while the callback of a write runs inside its transaction
+  /// ([_runThen]), unless it calls its [AmqhoraWriteTransaction].
+  var _inCallback = false;
+
+  /// The version of the SQLite the connection runs (`sqlite_version()`),
+  /// read on the first statement the guard of app SQL looks at
+  /// ([_executeAppSql]); tests set it with [sqliteVersionForTesting].
+  String? _sqliteVersion;
+
   /// The connection; [ContainerClosedException] after [close]. Every
   /// operation reaches the database through it.
-  CommonDatabase get _db => _closed ? throw const ContainerClosedException() : _database;
+  CommonDatabase get _db {
+    _enter();
+    return _database;
+  }
+
+  /// Fails after [close], and while a write's callback runs: an operation
+  /// would nest in the write's transaction, and commit with it or not as the
+  /// callback decides, so the callback uses the [AmqhoraWriteTransaction] it
+  /// gets instead. The call is an [ArgumentError], which fails the write
+  /// even if the callback catches it ([_refuseInCallback]).
+  void _enter() {
+    if (_closed) throw const ContainerClosedException();
+    if (_inCallback) {
+      _refuseInCallback(
+        ArgumentError('A write\'s callback called its container; it uses the AmqhoraWriteTransaction it gets'),
+      );
+    }
+  }
+
+  /// Throws [error], a refusal of a write's callback: a statement the guard
+  /// refuses, or a call of the container. The write's transaction records
+  /// the first, and the write fails with it even if the callback catches it.
+  Never _refuseInCallback(ArgumentError error) {
+    final tx = _callbackTx;
+    if (tx != null && tx._refused == null) tx._refused = (error, StackTrace.current);
+    throw error;
+  }
+
+  /// Runs [body] of an [AmqhoraWriteTransaction] call inside a write's
+  /// callback, which may reach the database.
+  T _fromCallback<T>(T Function() body) {
+    final was = _inCallback;
+    _inCallback = false;
+    try {
+      return body();
+    } finally {
+      _inCallback = was;
+    }
+  }
+
   final Clock _clock;
   final IdSource _ids;
   final bool _ownsDatabase;
@@ -333,8 +385,11 @@ final class AmqhoraContainer {
       'FROM sqlite_schema',
     );
     for (final row in rows) {
-      final (type, name, table) = ('${row['type']}', '${row['name']}', '${row['tbl_name']}');
-      final sql = row['sql'] as String?;
+      // a BLOB or a number where SQLite keeps text is damage (rule R10)
+      final (type, name, table, sql) = switch ((row['type'], row['name'], row['tbl_name'], row['sql'])) {
+        (final String type, final String name, final String table, final String? sql) => (type, name, table, sql),
+        _ => _fail(AmqhoraErrorCode.notAContainer, 'The schema holds a value that is not text'),
+      };
       if (_canonical.containsKey(name)) {
         if (found.containsKey(name)) _fail(AmqhoraErrorCode.notAContainer, 'Schema object $name appears twice');
         found[name] = (type, normalizeSql(sql ?? ''));
@@ -451,6 +506,7 @@ final class AmqhoraContainer {
   /// one to close.
   void close() {
     if (_closed) return;
+    _enter();
     _closed = true;
     _keyHeld?.wipe();
     _keyHeld = null;
@@ -1278,7 +1334,10 @@ final class AmqhoraContainer {
   /// [setKeepCopies]) commits with the version, or neither does. An
   /// exception of [then] rolls everything back and comes through as it is.
   /// [then] must be synchronous (an [ArgumentError] otherwise, which rolls
-  /// back too). Returns the version's ID and what [then] returns.
+  /// back too), and must not call this container. Such a call, and a
+  /// statement [AmqhoraWriteTransaction.execute] refuses, is an
+  /// [ArgumentError] that fails the whole write even if [then] catches it.
+  /// Returns the version's ID and what [then] returns.
   ///
   /// Use it for what belongs to a version, such as an app's index row: an
   /// app database ([openAppDatabase]) commits on its own, so a failure
@@ -2165,7 +2224,7 @@ final class AmqhoraContainer {
   /// another connection has replaced; if that check cannot read the file, it
   /// answers from the key it holds.
   bool get _isUnlocked {
-    if (_closed) throw const ContainerClosedException();
+    _enter();
     if (_keyHeld == null) return false;
     try {
       return _transaction(write: false, () => _key != null);
@@ -2376,7 +2435,7 @@ final class AmqhoraContainer {
   }
 
   void _lock() {
-    if (_closed) throw const ContainerClosedException();
+    _enter();
     _keyHeld?.wipe();
     _keyHeld = null;
   }
@@ -2850,6 +2909,10 @@ final _hexPairs = RegExp(r'^(?:[0-9a-fA-F]{2})*$');
 /// with `x_` (app data) or `cache_` (derived data).
 bool isExtensionTable(String name) => name.startsWith('x_') || name.startsWith('cache_');
 
+/// Whether a table is `cache_search` or one of its shadow tables, which no
+/// statement of an app's callback may touch ([AmqhoraWriteTransaction]).
+bool _isSearchTable(String name) => name == 'cache_search' || name.startsWith('cache_search_');
+
 /// The full sync of [AmqhoraContainer.open] on [db].
 void _setFullSync(CommonDatabase db) => db
   ..execute('PRAGMA fullfsync = ON')
@@ -2858,6 +2921,11 @@ void _setFullSync(CommonDatabase db) => db
 /// The library's own connection of [c], for this package's tests.
 @visibleForTesting
 CommonDatabase connectionForTesting(AmqhoraContainer c) => c._db;
+
+/// Makes the guard of app SQL in [c] take [version] as the version of
+/// SQLite, for this package's tests of [guardSqliteSeries].
+@visibleForTesting
+void sqliteVersionForTesting(AmqhoraContainer c, String version) => c._sqliteVersion = version;
 
 /// What [AmqhoraContainer.openAppDatabase] opens: the container's file
 /// (`null` in memory), whether it is read-only, and whether the container's

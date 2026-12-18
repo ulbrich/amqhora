@@ -48,12 +48,30 @@ impl Headers {
     }
 }
 
-const STORE_HEADERS: &str = "INSERT OR REPLACE INTO x_amqhorad_headers (version_id, cache_control, \
+pub const STORE_HEADERS: &str = "INSERT OR REPLACE INTO x_amqhorad_headers (version_id, cache_control, \
                              content_disposition, content_encoding, content_language, expires, metadata) \
                              VALUES (?, ?, ?, ?, ?, ?, ?)";
 
+/// The values of a row of `x_amqhorad_headers` for [`STORE_HEADERS`].
+#[allow(clippy::type_complexity)]
+pub fn header_row(
+    version: Id,
+    h: &Headers,
+) -> (Vec<u8>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) {
+    let metadata = (!h.metadata.is_empty()).then(|| serde_json::to_string(&h.metadata).unwrap_or_default());
+    (
+        version.as_bytes().to_vec(),
+        h.cache_control.clone(),
+        h.content_disposition.clone(),
+        h.content_encoding.clone(),
+        h.content_language.clone(),
+        h.expires.clone(),
+        metadata,
+    )
+}
+
 /// The headers stored with `version`; none without a row.
-fn headers(b: &Bucket, version: Id) -> Headers {
+pub fn headers(b: &Bucket, version: Id) -> Headers {
     b.reader().sql(|db| {
         db.query_row(
             "SELECT cache_control, content_disposition, content_encoding, content_language, expires, metadata \
@@ -156,6 +174,9 @@ pub struct ObjectInfo {
     pub media_type: String,
     /// Unix milliseconds.
     pub modified: i64,
+    /// Whether the content is sealed: reading it needs the bucket's
+    /// password.
+    pub sealed: bool,
     /// Boxed: most objects have none, and listings hold many.
     pub headers: Box<Headers>,
 }
@@ -199,6 +220,7 @@ pub fn folder_info(node: &Node) -> ObjectInfo {
         etag: EMPTY_ETAG.into(),
         media_type: DEFAULT_MEDIA_TYPE.into(),
         modified: node.changed_at,
+        sealed: false,
         headers: Box::default(),
     }
 }
@@ -226,6 +248,7 @@ pub fn info(b: &Bucket, node: &Node) -> Result<ObjectInfo, ObjectError> {
             etag: EMPTY_ETAG.into(),
             media_type: DEFAULT_MEDIA_TYPE.into(),
             modified: node.updated_at,
+            sealed: false,
             headers: Box::default(),
         });
     };
@@ -245,6 +268,7 @@ pub fn version_info(b: &Bucket, node: Id, version: Id) -> Result<ObjectInfo, Obj
         etag: etag(b, &v),
         media_type: v.media_type.clone(),
         modified: v.created_at,
+        sealed: v.sealed,
         headers: Box::new(headers(b, v.id)),
     })
 }
@@ -306,7 +330,7 @@ pub fn ensure_folders(
 }
 
 /// Stores the ETag of a version.
-const STORE_ETAG: &str = "INSERT OR REPLACE INTO x_amqhorad_objects (version_id, etag) VALUES (?, ?)";
+pub const STORE_ETAG: &str = "INSERT OR REPLACE INTO x_amqhorad_objects (version_id, etag) VALUES (?, ?)";
 
 /// Hashes what passes through with MD5, for the ETag. [`Md5Reader::sum`]
 /// gives the MD5 so far while the reader is lent out.
@@ -348,21 +372,62 @@ impl<R: Read> Read for Md5Reader<R> {
     }
 }
 
-/// The media type to store: `given` if the format allows it.
-pub fn media_type(given: Option<&str>) -> &str {
-    given.filter(|t| amqhora::valid_media_type(t)).unwrap_or(DEFAULT_MEDIA_TYPE)
+/// The media type the client gave, if the format allows it; one it
+/// refuses counts as none.
+pub fn media_type(given: Option<&str>) -> Option<&str> {
+    given.filter(|t| amqhora::valid_media_type(t))
+}
+
+/// The media type of a new file named `name`, from its extension;
+/// `application/octet-stream` if none is known.
+pub fn guess_media_type(name: &str) -> String {
+    mime_guess::from_path(name)
+        .first()
+        .map(|m| m.essence_str().to_string())
+        .filter(|t| amqhora::valid_media_type(t))
+        .unwrap_or_else(|| DEFAULT_MEDIA_TYPE.to_string())
+}
+
+/// The media type of a new version, as the command line chooses it: the
+/// one the client gave, else the current version's, else one guessed from
+/// the name.
+///
+/// `application/octet-stream` and `binary/octet-stream` count as no type:
+/// S3 clients send one of them when they know no type (the AWS SDK for Rust
+/// sends the first unasked), and they say nothing about the content.
+fn choose_media_type(given: Option<&str>, current: Option<&amqhora::Version>, name: &str) -> String {
+    let generic =
+        |t: &&str| t.eq_ignore_ascii_case(DEFAULT_MEDIA_TYPE) || t.eq_ignore_ascii_case("binary/octet-stream");
+    match (media_type(given).filter(|t| !generic(t)), current) {
+        (Some(t), _) => t.to_string(),
+        (None, Some(v)) => v.media_type.clone(),
+        (None, None) => guess_media_type(name),
+    }
+}
+
+/// Logs that a new version of `key` is written plain after a sealed one:
+/// the bucket has no password, so the server cannot seal (as the command
+/// line writes without a key, with a warning).
+pub fn warn_unsealed(b: &Bucket, key: &str) {
+    tracing::warn!(
+        bucket = %b.name,
+        key,
+        "the version before is sealed, but the server has not the bucket's password: this version is not sealed"
+    );
 }
 
 /// Writes `content` at `key`: a new file, or a new version of the file
 /// there. A key ending in `/` makes the folder, and its content must be
-/// empty. `etag` gives the ETag to store; `None` stores the content's MD5.
-/// The key is held for the whole write, so the conditions are checked and
-/// the content written as one step.
+/// empty. The media type is `media_type` if the format allows it, else the
+/// current version's, else one guessed from the name. `etag` gives the ETag
+/// to store; `None` stores the content's MD5. The key is held for the whole
+/// write, so the conditions are checked and the content written as one
+/// step.
 pub fn put(
     b: &Bucket,
     key: &str,
     content: impl Read,
-    media_type: &str,
+    media_type: Option<&str>,
     headers: &Headers,
     etag: Option<String>,
     conditions: &Conditions,
@@ -372,28 +437,35 @@ pub fn put(
         return Err(ObjectError::HeadersInSealedBucket);
     }
     let _held = b.lock_key(key);
-    if conditions.any() {
-        let current = match lookup(b, key) {
-            Ok(i) => Some(i),
-            Err(ObjectError::NoSuchKey) => None,
-            Err(e) => return Err(e),
-        };
-        if current.is_none() && conditions.if_match.is_some() {
-            return Err(ObjectError::NoSuchKey);
-        }
-        if conditions.write(current.as_ref()) != Verdict::Proceed {
-            return Err(ObjectError::PreconditionFailed);
-        }
-    }
+    check(b, key, conditions)?;
     write(b, &parsed, content, media_type, headers, etag)
 }
 
-/// [`put`] without conditions.
-fn write(
+/// Checks `conditions` against the object at `key`, which the caller holds.
+pub fn check(b: &Bucket, key: &str, conditions: &Conditions) -> Result<(), ObjectError> {
+    if !conditions.any() {
+        return Ok(());
+    }
+    let current = match lookup(b, key) {
+        Ok(i) => Some(i),
+        Err(ObjectError::NoSuchKey) => None,
+        Err(e) => return Err(e),
+    };
+    if current.is_none() && conditions.if_match.is_some() {
+        return Err(ObjectError::NoSuchKey);
+    }
+    if conditions.write(current.as_ref()) != Verdict::Proceed {
+        return Err(ObjectError::PreconditionFailed);
+    }
+    Ok(())
+}
+
+/// [`put`] without conditions, with the key held.
+pub fn write(
     b: &Bucket,
     key: &Key<'_>,
     content: impl Read,
-    media_type: &str,
+    media_type: Option<&str>,
     headers: &Headers,
     etag: Option<String>,
 ) -> Result<ObjectInfo, ObjectError> {
@@ -427,20 +499,7 @@ fn write(
         let etag = etag.unwrap_or_else(|| sum.hex());
         tx.execute(STORE_ETAG, (&version.as_bytes()[..], etag))?;
         if !headers.is_empty() {
-            let h = headers;
-            let metadata = (!h.metadata.is_empty()).then(|| serde_json::to_string(&h.metadata).unwrap_or_default());
-            tx.execute(
-                STORE_HEADERS,
-                (
-                    &version.as_bytes()[..],
-                    &h.cache_control,
-                    &h.content_disposition,
-                    &h.content_encoding,
-                    &h.content_language,
-                    &h.expires,
-                    metadata,
-                ),
-            )?;
+            tx.execute(STORE_HEADERS, header_row(version, headers))?;
         }
         Ok(())
     };
@@ -448,15 +507,33 @@ fn write(
         Some(n) if n.kind != Kind::File => {
             return Err(ObjectError::Conflict(format!("{} is a folder", key.path())));
         }
-        Some(n) => c.write_from_with(n.id, reader, media_type, b.version_options(), etag_row)?.0,
+        Some(n) => {
+            let current = match n.head {
+                Some(h) => Some(view.container.version(h)?),
+                None => None,
+            };
+            let media_type = choose_media_type(media_type, current.as_ref(), name);
+            if !b.sealed && current.as_ref().is_some_and(|v| v.sealed) {
+                warn_unsealed(b, &key.path());
+            }
+            c.write_from_with(n.id, reader, &media_type, b.version_options(), etag_row)?.0
+        }
         None => {
+            let media_type = choose_media_type(media_type, None, name);
             let then = |tx: &WriteTx<'_>, file, version| {
                 // every version is kept, as S3 keeps them with versioning on
                 tx.set_keep_copies(file, None)?;
                 etag_row(tx, version)
             };
-            let (id, ()) =
-                c.create_file_from_with(parent, name, reader, media_type, b.node_options(), b.version_options(), then)?;
+            let (id, ()) = c.create_file_from_with(
+                parent,
+                name,
+                reader,
+                &media_type,
+                b.node_options(),
+                b.version_options(),
+                then,
+            )?;
             view.container
                 .node(id)?
                 .head
@@ -486,10 +563,15 @@ pub enum Spooled {
 impl Spooled {
     /// A new, empty spool file for bucket `b`.
     pub fn new(b: &Bucket) -> io::Result<Spooled> {
-        Ok(if b.sealed {
-            Spooled::Sealed(SealedFile::temp_in(&b.spool)?)
+        Spooled::temp(&b.spool, b.sealed)
+    }
+
+    /// A new, empty spool file in `dir`, sealed if `sealed`.
+    pub fn temp(dir: &std::path::Path, sealed: bool) -> io::Result<Spooled> {
+        Ok(if sealed {
+            Spooled::Sealed(SealedFile::temp_in(dir)?)
         } else {
-            Spooled::Plain(tempfile::tempfile_in(&b.spool)?)
+            Spooled::Plain(tempfile::tempfile_in(dir)?)
         })
     }
 
@@ -544,8 +626,9 @@ impl Seek for Spooled {
 
 /// The content of one version of a file (the current one if `None`) in a
 /// temporary file, for a copy: the read is over before the write begins.
-pub fn spool(b: &Bucket, file: Id, version: Option<Id>) -> Result<Spooled, ObjectError> {
-    let mut out = Spooled::new(b).map_err(ObjectError::Io)?;
+/// It is sealed if `sealed` or if `b` is encrypted.
+pub fn spool(b: &Bucket, file: Id, version: Option<Id>, sealed: bool) -> Result<Spooled, ObjectError> {
+    let mut out = Spooled::temp(&b.spool, sealed || b.sealed).map_err(ObjectError::Io)?;
     let view = b.reader();
     let mut reader = view.container.open_reader(file, read_options(version, None))?;
     io::copy(&mut reader, &mut out).map_err(read_error)?;
@@ -553,18 +636,30 @@ pub fn spool(b: &Bucket, file: Id, version: Option<Id>) -> Result<Spooled, Objec
     Ok(out)
 }
 
-/// Moves the object at `key` to the trash, then the folders above it that
-/// a write made and that are empty now. Nothing there is not an error. A
-/// folder marker (`dir/`) of a folder that holds something only stops the
-/// folder from staying when it is empty. Returns the node that went to the
-/// trash, if one did.
-pub fn delete(b: &Bucket, key: &str) -> Result<Option<Id>, ObjectError> {
+/// What a delete does with the folders above the node that went which a
+/// write made on the way ([`IMPLICIT`]) and which it leaves empty.
+pub enum Parents<'a> {
+    /// S3: they go, as S3 has no empty prefixes, unless a WebDAV lock covers
+    /// one (`locked` is given its key): that one stays, and so do those
+    /// above it.
+    Prune(&'a dyn Fn(&str) -> bool),
+    /// WebDAV: they stay, since a WebDAV client does not expect a folder to
+    /// go that it did not delete.
+    Keep,
+}
+
+/// Moves the object at `key` to the trash, then sees to the empty folders
+/// above it as `parents` says. Nothing there is not an error. A folder
+/// marker (`dir/`) of a folder that holds something only stops the folder
+/// from staying when it is empty. Returns the node that went to the trash,
+/// if one did.
+pub fn delete(b: &Bucket, key: &str, parents: &Parents<'_>) -> Result<Option<Id>, ObjectError> {
     let _held = b.lock_key(key);
-    delete_held(b, key)
+    delete_held(b, key, parents)
 }
 
 /// [`delete`] with the key held already.
-fn delete_held(b: &Bucket, key: &str) -> Result<Option<Id>, ObjectError> {
+fn delete_held(b: &Bucket, key: &str, parents: &Parents<'_>) -> Result<Option<Id>, ObjectError> {
     let key = parse_key(key)?;
     let c = &b.container;
     let Some(node) = find(c, &key)? else { return Ok(None) };
@@ -580,23 +675,55 @@ fn delete_held(b: &Bucket, key: &str) -> Result<Option<Id>, ObjectError> {
         }
         _ => return Ok(None),
     }
-    let mut parent = node.parent;
+    settle(c, node.parent, parents)?;
+    Ok(Some(node.id))
+}
+
+/// Sees to the folders from `parent` up that a write made on the way and
+/// that are empty now: with [`Parents::Prune`] they go to the trash, up to
+/// one that a lock covers or that is protected against deletion; with
+/// [`Parents::Keep`] they stay. A folder that stays empty becomes an
+/// ordinary folder, which S3 lists as its marker (`dir/`), so that S3 and
+/// WebDAV show the same: an empty folder made on the way would be one that
+/// S3 does not list but that keeps the key `dir` from being an object.
+pub fn settle(c: &Container, parent: Option<Id>, parents: &Parents<'_>) -> Result<(), ObjectError> {
+    let mut parent = parent;
     while let Some(id) = parent.filter(|p| *p != Id::ROOT) {
         let folder = c.node(id)?;
-        if c.node_properties().get(id, IMPLICIT)?.is_none() || !c.children(id)?.is_empty() {
+        if folder.deleted_at.is_some()
+            || c.node_properties().get(id, IMPLICIT)?.is_none()
+            || !c.children(id)?.is_empty()
+        {
             break;
         }
-        c.trash().delete(id)?;
+        let goes = match parents {
+            Parents::Prune(locked) => c.path_of(id).is_ok_and(|p| !locked(&p)),
+            Parents::Keep => false,
+        };
+        let gone = match goes.then(|| c.trash().delete(id)) {
+            Some(Ok(())) => true,
+            Some(Err(e)) if e.code() != Some(amqhora::Code::NotDeletable) => return Err(e.into()),
+            _ => false,
+        };
+        if !gone {
+            c.node_properties().remove(id, IMPLICIT)?;
+            break;
+        }
         parent = folder.parent;
     }
-    Ok(Some(node.id))
+    Ok(())
 }
 
 /// [`delete`] if the object matches `conditions` (`If-Match`), checked
 /// and deleted with the key held.
-pub fn delete_if(b: &Bucket, key: &str, conditions: &Conditions) -> Result<Option<Id>, ObjectError> {
+pub fn delete_if(
+    b: &Bucket,
+    key: &str,
+    conditions: &Conditions,
+    parents: &Parents<'_>,
+) -> Result<Option<Id>, ObjectError> {
     if !conditions.any() {
-        return delete(b, key);
+        return delete(b, key, parents);
     }
     let _held = b.lock_key(key);
     let current = match lookup(b, key) {
@@ -607,7 +734,7 @@ pub fn delete_if(b: &Bucket, key: &str, conditions: &Conditions) -> Result<Optio
     if conditions.write(current.as_ref()) != Verdict::Proceed {
         return Err(ObjectError::PreconditionFailed);
     }
-    delete_held(b, key)
+    delete_held(b, key, parents)
 }
 
 /// The read options for `version` of a file (the current one if `None`)
@@ -640,9 +767,15 @@ mod tests {
 
     #[test]
     fn media_types() {
-        assert_eq!(media_type(Some("text/plain")), "text/plain");
-        assert_eq!(media_type(Some("nonsense")), DEFAULT_MEDIA_TYPE);
-        assert_eq!(media_type(None), DEFAULT_MEDIA_TYPE);
+        assert_eq!(media_type(Some("text/plain")), Some("text/plain"));
+        assert_eq!(media_type(Some("nonsense")), None);
+        assert_eq!(media_type(None), None);
+        assert_eq!(guess_media_type("a/b.txt"), "text/plain");
+        assert_eq!(guess_media_type("x.pdf"), "application/pdf");
+        assert_eq!(guess_media_type("noext"), DEFAULT_MEDIA_TYPE);
+        assert_eq!(choose_media_type(Some("nonsense"), None, "a.md"), "text/markdown");
+        assert_eq!(choose_media_type(Some("application/octet-stream"), None, "a.md"), "text/markdown");
+        assert_eq!(choose_media_type(Some("text/csv"), None, "a.md"), "text/csv");
     }
 
     #[test]

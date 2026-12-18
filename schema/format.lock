@@ -1,0 +1,6 @@
+# The format version and the SHA-256 of the normalised schema/amqhora-1.sql
+# (comments dropped, white space collapsed). Written by 'make schema-lock',
+# checked by 'make schema-check': a schema change that is more than comments
+# and white space needs a new format version (rule R9).
+format_version 1.0
+schema_sha256 2eb3d1f11cd453d4dbff67561b82a26862b84348fadccf331f2c11b634eea28f

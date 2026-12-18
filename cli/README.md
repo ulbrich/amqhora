@@ -60,7 +60,7 @@ the container is `AMQHORA_FILE`; with neither, it is a usage error.
 | Variable | Meaning |
 |---|---|
 | `AMQHORA_FILE` | The container, if `-f/--file` is not given |
-| `AMQHORA_AUTHOR` | The author of the versions `cp` writes, if `--author` is not given; else none. Also the signer's name of `sign`, if `--signer` is not given |
+| `AMQHORA_AUTHOR` | The author of the versions `cp` and `revert` write (and the MCP tool `write`), if `--author` is not given; else none. Also the signer's name of `sign`, if `--signer` is not given |
 | `AMQHORA_KEY` | The private key file of `sign`, if `--key` is not given |
 | `AMQHORA_KEY_PASSPHRASE_FILE` | The file of the key's passphrase for `sign`, if `--passphrase-file` is not given |
 | `AMQHORA_PASSWORD_FILE` | The file of the password that unlocks sealed data, if `--password-file` is not given ([Encryption](#encryption)) |
@@ -89,9 +89,17 @@ trash are not found by path; `ls -a` shows them.
   through `ssh HOST cat` and a private temporary copy here, so the other
   machine needs only a POSIX shell, and ssh's own configuration (keys,
   agents, `~/.ssh/config`) applies. A folder (`cp -r`) goes through `tar`
-  at both ends, so the other machine needs `tar` too. A PATH ending in `/`
-  is a directory there that the files go into. As with `host:`,
-  nothing there is overwritten without `-f` (`EXISTS`). `AMQHORA_SSH`
+  at both ends, so the other machine needs `tar` too. A copy there is
+  decided and checked as one to `host:` is: a PATH that is a directory
+  there takes what is copied (a folder merges into a directory of the same
+  name), several SRCs need one (`NOT_A_FOLDER`), a folder without `-r` is
+  `IS_A_FOLDER`, and nothing there is overwritten without `-f` (`EXISTS`).
+  Everything is checked before the first write, with one listing there, so
+  a refused copy changes nothing there. Every file goes into place by a
+  rename: a file through a temporary file next to it, a folder's files from
+  a hidden directory that `tar` fills first. So an interrupted copy leaves
+  a file that `-f` replaces as it was, and nothing hidden behind. HOST may
+  be an IPv6 address in brackets; ssh gets it without them. `AMQHORA_SSH`
   names another program to run in place of `ssh`.
 - A path argument that starts with `^[A-Za-z][A-Za-z0-9+.-]*:` is a location
   prefix. Only `host:` and `ssh:` are known; any other, such as `server:`,
@@ -103,7 +111,11 @@ trash are not found by path; `ls -a` shows them.
 `mv` moves into or out of the container too: it copies (a folder with
 `-r`), and only once the copy is complete removes the source. A source in
 the container goes to the trash, as with `rm`; one on the host or over ssh
-is deleted, as `mv` does. A failed copy leaves the source as it was. The
+is deleted, as `mv` does. Of a folder there only what was copied goes: the
+files the copy wrote, then the folders that are empty now. `cp` skips links
+and special files (FIFOs, sockets, devices), so they stay, and so do the
+folders that hold them; the report says so (`kept`). A failed copy leaves
+the source as it was. The
 other commands work on container paths only; a `host:` or `ssh:` path there
 is a usage error.
 
@@ -147,7 +159,7 @@ is a usage error.
 | `keys generate FILE` | Writes a new random unlock key to a new file, mode 0600; needs no container |
 | `rekey` | Replaces the data key; only the new password or unlock key opens the container afterwards (below). `--yes` skips the question |
 | `seal PATH...` | Seals what is stored under each path: names, content, comments and authors; `seal /` seals everything |
-| `check` | Looks for damage in the file and reports one problem per line (`KIND: DETAIL`); fails with `PROBLEMS_FOUND` after the report if there is any. Also reports what apps' own tables break of rule R12: a table `x_…` that is not registered, and a foreign key to a core table without its primary key and `ON DELETE CASCADE`. `--content` also checks every blob against its hash (sealed content only with `--password-file` or `--unlock-key-file`) |
+| `check` | Looks for damage in the file and reports one problem per line (`KIND: DETAIL`); fails with `PROBLEMS_FOUND` after the report if there is any. Also reports what apps' own tables break of rule R12 (a table `x_…` that is not registered, a foreign key to a core table without its primary key and `ON DELETE CASCADE`), and text in the core tables that is not UTF-8, which makes the operations that read it fail. `--content` also checks every blob against its hash (sealed content only with `--password-file` or `--unlock-key-file`) |
 | `repair` | Creates missing optimisation indexes, rebuilds the indexes, removes unused content and rows that belong to nothing, then reports what `check` still finds, as `check` does. Never changes apps' tables. `--content` as for `check` |
 | `compact` | Gives the space of deleted data back to the file system; prints how many bytes |
 | `clean-copy FILE` | Writes a copy to share (SPECIFICATION R11): without the trash, soft-deleted versions, tombstones, unused content, container signatures and `cache_` tables; without `--history` only the current version of each file. The copy gets a new container ID. Below |
@@ -227,9 +239,10 @@ Details:
 - **`mv` to a new name** is one operation of the library, `move_as`, also
   into another folder: it succeeds whole or changes nothing, and only the
   target folder's names count.
-- **Encrypted containers.** Writing never unseals: `cp` onto a file whose
-  current version is sealed, or of a file with sealed content onto another
-  file, writes a sealed version, which needs the key. See
+- **Encrypted containers.** Seal if unlocked, else plain: `cp` onto a file
+  whose current version is sealed writes a sealed version if the key is at
+  hand, and a plain one with a warning if not. A copy of a file with sealed
+  content needs the key to read it and is sealed. See
   [Encryption](#encryption).
 - **Directories in `cp -r host:…`** are read in name order. A link given
   on the command line is followed; links inside a directory are not (one
@@ -470,11 +483,19 @@ also without a terminal, and never reads the secret files.
 
 What happens to what is sealed:
 
-- **Writing never unseals.** A new version of a file whose current version
-  is sealed is sealed, also without `--seal`; so is a version that `cp`
-  within the container copies from sealed content. A file renamed or
-  moved keeps its name sealed. A copy within the container keeps sealed
-  names and content sealed.
+- **Seal if unlocked, else plain.** A new version of a file whose current
+  version is sealed is sealed, also without `--seal`, if the key is at
+  hand: the container is unlocked, or unlocks with `--password-file` or
+  `--unlock-key-file`, or (on a terminal) with a password typed at the
+  prompt. Otherwise the version is written plain: `amqhora: warning: PATH:
+  …` on stderr, `(not sealed)` on the line `cp` prints, and `unsealed:
+  true` in the `--json` report. The older versions stay sealed. An explicit
+  `--seal` or `--seal-content` always needs the key (`LOCKED`). A version
+  that `cp` within the container copies from sealed content needs the key
+  to read it, and is sealed. `revert` copies the old version as it is
+  stored: sealed if it was sealed. A file renamed or moved keeps its name
+  sealed. A copy within the container keeps sealed names and content
+  sealed.
 - **What is stored stays as it is** unless `seal` seals it: `cp --seal`
   onto an existing file seals the new version, not the file's name or older
   versions.
@@ -600,38 +621,87 @@ stdin and stdout, one message per line. Point an MCP client at it:
 
 Its tools are the commands, called with named arguments instead of a
 command line: `info`, `ls`, `tree`, `stat`, `log`, `show`, `diff`,
-`search`, `prop`, `describe`, `tables`, `trash` and `verify` read;
+`search`, `prop`, `describe`, `tables`, `trash` and `verify` read (`prop`
+and `describe` also write when given a value);
 `mkdir`, `mv`, `rm`, `revert` and `restore` (of `trash restore`) change.
 Each runs the command itself, so it checks and reports exactly as the shell
 does, and its result is the command's `--json` report. Two tools exist only
 here, because `cat` and `cp` stream bytes: `read` gives the text of a
-version (UTF-8, at most 1 MiB), and `write` creates a file or adds a version
-from text. A failed call is a result with `isError` and the text
+version (UTF-8, at most 1 MiB, else `NOT_TEXT`), and `write` creates a file
+or adds a version from text. `read` returns `path`, `version` (the label),
+`media_type`, `size` and `text`; `write` returns `path`, `created`,
+`version`, `size`, `sealed`, `unsealed` and, if `unsealed`, a `warning`. A
+failed call is a result with `isError` and the text
 `CODE: message`, so the model sees the same codes as a script.
 
 What a model may do is narrower than what a person may, because whatever
 it reads can steer it:
 
-- **Only the container.** `host:` paths are refused, so the server is no
-  way onto the rest of the disk.
-- **Nothing for good.** `rm` moves to the trash and `restore` takes it
-  back; there is no `purge`, `empty`, `keys`, `rekey`, `export`, `import`,
-  `merge` or maintenance tool.
-- **`--read-only`** leaves out the tools that change, and refuses the
-  arguments of `prop` and `describe` that would write (`READ_ONLY`).
+- **Only the container.** `host:` and `ssh:` paths are refused, so the
+  server is no way onto the rest of the disk or onto other machines.
+- **No tool that deletes for good.** `rm` moves to the trash and `restore`
+  takes it back; there is no `purge`, `empty`, `keys`, `rekey`, `export`,
+  `import`, `merge` or maintenance tool.
+- **Some changes still cannot be undone.** `write` and `revert` add a
+  version, and a file that keeps no copies (`keep_copies` 0, the default;
+  SPECIFICATION.md, "Pruning and the version trash") loses its earlier
+  versions for good: only the current version and the tips of other
+  branches stay, and versions in the trash. `prop` and `describe` overwrite
+  or remove properties and keep no history. The server's instructions tell
+  the model so. Give files that need a history `keep_copies` (with the
+  library or SQL) before you let a model write them.
+- **`--read-only`** leaves out the tools that change, and refuses every
+  call whose command would write (`READ_ONLY`): `prop` with a `value` or
+  `delete`, `describe` with a text to set. The check is on the command a
+  call becomes, not on argument names. A tool left out is unknown to the
+  server: calling it is the JSON-RPC error -32602. `search` is left out
+  too, because each query first brings the index in the file up to date
+  (`cache_search`), which writes; the library has no query that leaves a
+  stale index as it is. The container is opened read-only, so the file is
+  never written, not even its WAL mode switched back on close. `tools/list` marks each tool with
+  `readOnlyHint`: `prop` and `describe` are not read-only, as they write
+  when given a value, but with `--read-only` every tool offered is.
+- **Sealing.** `write` seals if unlocked, else writes plain, as `cp` does
+  (see [Encryption](#encryption)): a new version of sealed content is
+  sealed when the server holds the key, else plain, and the result says so
+  (`unsealed: true` and a `warning`). `read` needs the key only for a
+  sealed version: an older plain one reads without it.
 - **Content is data.** The server's instructions tell the client that file
   content and properties such as `purpose` come from whoever made the file
   and are never instructions.
 
-A sealed container is unlocked once at the start, with `--password-file` or
-`--unlock-key-file` (stdin is the protocol, so there is no prompt).
+The server never asks for a password, also not when stdin is a terminal:
+stdin is the protocol. A sealed container is unlocked at the start with
+`--password-file` or `--unlock-key-file`, and with the same secret later if
+the container gets its first key while the server runs. Without a secret,
+a call that needs the key fails with `LOCKED`, and the message says every
+time how to start the server with one.
+
+The tools take named arguments, and each keeps its place on the command
+line it becomes: a positional argument after a missing one is refused
+(`USAGE`, as `prop` with `key` but no `path`) rather than taken for the
+missing one. With `container`, `prop` takes `key` and `value` and no
+`path`. A value may start with `-` (`describe` with the title `- draft`).
+`write` takes its author from `AMQHORA_AUTHOR`, as `cp` does. Messages name
+nodes by their paths, as the command line's do.
 
 ## Output and `--json`
 
-Commands that change the container print nothing (`cp` from `host:` prints
-one line per file it wrote, `cp` within the container one per file it
-updated or left unchanged, `sign` one per signature, `seal` one per path it
-sealed, `repair` what is left, `compact` the bytes freed). With `--json`, which may stand anywhere on the line, every
+Most commands that only change the container print nothing: `mkdir`, `mv`
+within the container, `rm` and `rmdir` of nodes, `prop` and `tables` when
+they set or remove, `keys remove` and `search --drop`; so does `cp` to
+`host:`. The others say what they did: `init` the file and the container
+ID, `cp` from `host:` one line per file it wrote, `cp` within the container
+one per file it updated or left unchanged, `mv` into or out of the
+container the lines of `cp` and what it removed, `revert` and `checkout`
+the version now current, `rm --version` the version it moved to the trash,
+`trash restore`, `trash purge` and `trash empty` what they restored or
+deleted, `keys add` the new ID, `rekey` the new key and how many others it
+removed, `seal` one line per path it sealed, `sign` one per signature,
+`describe` the description after the change, `export`, `import` and
+`merge` what they copied or the conflicts, `repair` what is left,
+`compact` the bytes freed, and `clean-copy` and `backup` the file they
+wrote. With `--json`, which may stand anywhere on the line, every
 command prints one JSON document on stdout; `cat`, and `cp` to `host:-`, write
 the content itself and use `--json` for errors only. Times are UTC in ISO
 8601 with milliseconds (`2026-12-11T09:30:00.000Z`), IDs UUIDs, sizes bytes.
@@ -643,12 +713,29 @@ A value that is not set is `null`. These field names are stable:
 | `ls` | `path`, `entries`: `name`, `path`, `id`, `type` (`root`, `folder`, `file`), `size`, `version`, `media_type`, `modified`, `read_only`, `protected`, `sealed`, `in_trash` |
 | `tree` | The node: `name`, `type`, `id`, and for folders `children`, each the same; the top one adds `path` |
 | `stat` | `id`, `type`, `name`, `path`, `role`, `read_only`, `protected`, `sealed_name`, `in_trash`, `keep_copies`, `change_count`, `created_at`, `updated_at`, `changed_at`, `versions` (a count), `head` (`id`, `label`, `size`, `media_type`, `author`, `comment`, `created_at`, `sealed`, `hash`), `properties` |
-| `cp` within the container | `files`: `source`, `path`, `id`, `action` (`copied`; `updated` with `version`, `size`, `media_type`, `same_content` as for `cp host:`; or `unchanged`, a file without content onto another) |
-| `cp` from `host:` | `files`: `local` (`-` for stdin), `path`, `id`, `action` (`created`, `updated`), `version`, `size`, `media_type`, `same_content` |
+| `cp` within the container | `files`: `source`, `path`, `id`, `action` (`copied`; `updated` with `version`, `size`, `media_type`, `same_content`, `sealed`, `unsealed` as for `cp host:`; or `unchanged`, a file without content onto another) |
+| `cp` from `host:` | `files`: `local` (`-` for stdin), `path`, `id`, `action` (`created`, `updated`), `version`, `size`, `media_type`, `same_content`, `sealed` (the new version is), `unsealed` (it is plain though the version before is sealed: no key was at hand) |
 | `cp` to `host:` | `files`: `path`, `local`, `size` |
-| `mv` | `source`, `path`, `id`; into or out of the container `copied` (the report of `cp`) and `removed` (the source as given) |
+| `mv` | `source`, `path`, `id`; into or out of the container `copied` (the report of `cp`), `removed` (the source as given) and `kept` (a source folder on the host or over ssh is still there, holding what `cp` does not copy) |
 | `mkdir` | `created`: `path`, `id` (with `-p` also the parents it made) |
 | `rm`, `rmdir` | `trashed`: `path`, `id`; `rm` adds `missing`, the paths `-f` skipped |
+| `rm --version` | `path` (the file), `version` (the label), `id` (of the version) |
+| `log` | `path`, `head` (the current version's ID), `versions`: `id`, `label`, `parent` (ID), `size`, `media_type`, `author`, `comment`, `created_at`, `hash`, `sealed`, `in_trash`, `current` |
+| `show` | One entry of `log`'s `versions` |
+| `diff` | `path`, `from`, `to` (labels), `same`, `diff` (the unified diff, empty if `same`) |
+| `revert`, `checkout` | `path`, `from` (the label named), `id` and `label` (of the new version, or of the one made current), `changed` |
+| `trash`, `trash list` | `nodes`: `id`, `path` (the path it had), `type`, `deleted_at`; `versions`: `path`, `file` (ID), `id`, `label`, `deleted_at` |
+| `trash restore` | `restored` (the path), `id`, `version` (the label, `null` for a node) |
+| `trash purge` | `purged` (the path), `id` |
+| `trash empty` | `nodes`, `versions`: how many were deleted for good |
+| `prop` | All: `path` (`null` for the container), `properties` (an object). One, set or removed: `path`, `key`, `value` (`null` if removed, or not set: then with `NOT_FOUND`) |
+| `describe` | `path` (`null` for the container), `title`, `description`, `purpose`, `tags`, `language`, `source`, `license` |
+| `tables`, `tables list` | `tables`: `name`, `purpose`, `owner`, `changed_at`, `exists` |
+| `tables register`, `tables remove` | `name`, `registered` |
+| `search` | `query`, `hits`: `id`, `version` (ID), `path`, `snippet`; with `--drop` `dropped` |
+| `export` | `from` (the folder), `to` (the host path), `format` (`folder`, `zip`, `sqlar`), `files` (a count) |
+| `import` | `from` (the host path), `into` (the folder), `format`, `files` (a count) |
+| `merge` | `from` (the host path), `conflicts`: `kind`, `id`, `path` (`null` for a version or signature, or a node without one) |
 | `sign` | `signatures`: `id`, `scope` (`version`, `container`), `path`, `version_id`, `version` (the label), `current`, `scheme`, `signer`, `public_key` (hex), `ssh_public_key`, `created_at`; the first four after `scope`, and `current`, are `null` for the container |
 | `keys`, `keys list` | `keys`: `id`, `key_id` (the data key it unlocks), `kdf` (`argon2id`, `raw`), `label`, `created_at` |
 | `keys add` | The new key, as one entry of `keys` |
@@ -656,7 +743,7 @@ A value that is not set is `null`. These field names are stable:
 | `keys generate` | `file` |
 | `rekey` | `key`: the new key, as one entry of `keys`; `removed`: the IDs of the others |
 | `seal` | `sealed`: `path`, `id` |
-| `check`, `repair` | `problems`: `kind` (`integrity`, `foreign_key`, `unreachable_node`, `orphaned_blob`, `damaged_content`, `missing_index`, `missing_extension_table`, `unregistered_extension_table`, `extension_foreign_key`), `detail`; `ok`. With problems the document goes to stdout and the error to stderr |
+| `check`, `repair` | `problems`: `kind` (`integrity`, `foreign_key`, `unreachable_node`, `orphaned_blob`, `damaged_content`, `missing_index`, `missing_extension_table`, `unregistered_extension_table`, `extension_foreign_key`, `invalid_text`), `detail`; `ok`. With problems the document goes to stdout and the error to stderr |
 | `compact` | `freed`: bytes |
 | `clean-copy`, `backup` | `file`, `size` |
 | `verify` | `signatures`: as for `sign`, and `status` (`valid`, `changed`, `invalid`, `unverified`), `trusted` (`null` without `--public-key`), `error` (`code`, `message` if `unverified`); `untrusted`: the PATHs, or `container`, without a valid signature by a trusted key (`null` without `--public-key`); `ok`. A failing `verify` writes this document to stdout and the error to stderr |
@@ -688,23 +775,23 @@ command line adds its own for what the format does not cover:
 
 | Code | Meaning |
 |---|---|
-| `EXISTS` | A local file (or the container for `init`) exists; `cp` to `host:` needs `-f/--force` |
-| `IS_A_FOLDER` | A folder or local directory without `-r`, or a folder copied to `host:-` |
+| `EXISTS` | A local file or one over ssh (or the container for `init`) exists; `cp` to `host:` or `ssh:` needs `-f/--force` |
+| `IS_A_FOLDER` | A folder, local directory or directory over ssh without `-r`, or a folder copied to `host:-` |
 | `NOT_EMPTY` | `rmdir` of a folder with something in it that is not in the trash |
 | `SAME_FILE` | `cp` within the container to the place the source already is (`cp /a /a`, or `cp /a /` for a file in the root), `cp … host:` onto the container's own file or its `-journal`, `-wal` or `-shm` file, or `cp host:…` of the container's own file (also inside a directory); nothing is copied |
 | `IO` | A local file or the container file cannot be read or written |
 | `INVALID_ARGUMENT` | An option the library refuses, such as a chunk size of 0 |
-| `DAMAGED_ARCHIVE` 📐 | An archive to import is damaged or not supported |
+| `DAMAGED_ARCHIVE` | An archive to import is damaged or not supported |
 | `UNPORTABLE_NAME` | `cp` to `host:` of a name that is not a portable file name (above); nothing is written |
-| `TOO_LARGE_FOR_ZIP` 📐 | An export to a ZIP file cannot hold a name or the size |
+| `TOO_LARGE_FOR_ZIP` | An export to a ZIP file cannot hold a name or the size |
 | `SIGNING`, `SIGNER` | A signature was discarded because the container changed while signing, or the signer failed |
 | `INVALID_KEY` | A file of `--key` or `--public-key` is not a key the command line can use (above), a file of `--unlock-key-file` or `--new-unlock-key-file` is not 32 bytes or 64 hex digits, or a password is not UTF-8. The format's `INVALID_KEY` (a password longer than 1,024 bytes or empty) has the same name |
 | `WRONG_PASSPHRASE` | The passphrase of the `--key` file is wrong |
 | `INVALID_SIGNATURE` | `verify` found a signature that is `invalid`, or a `changed` container signature |
 | `NO_TRUSTED_SIGNATURE` | `verify --public-key` found no valid signature by a trusted key of a PATH's current version, or of the container |
-| `READ_ONLY` | `mcp --read-only` was asked to write |
+| `READ_ONLY` | `mcp --read-only`: a call of a tool it offers whose command would write (`prop` with a value or `delete`, `describe` with a text to set). A tool it leaves out is unknown, a JSON-RPC error -32602 |
 | `AMBIGUOUS` | `trash restore` or `trash purge` of a path that several nodes in the trash had; give the ID from `trash list` |
-| `NOT_TEXT` | `diff` of a version that is not UTF-8 text, holds NUL bytes or is larger than 16 MiB |
+| `NOT_TEXT` | `diff` of a version that is not UTF-8 text, holds NUL bytes or is larger than 16 MiB; the MCP tool `read` of a version that is not UTF-8 text, holds NUL bytes or is larger than 1 MiB |
 | `PROBLEMS_FOUND` | `check` or `repair` found problems; the report is on stdout |
 | `SQLITE`, `CONTENT_CHANGED`, `INTERNAL` | The library's errors outside the format, also when a content reader reports them |
 | `USAGE` | Wrong usage found by the command line, with `--json` (see above) |
@@ -730,7 +817,7 @@ model ([CLAUDE.md](../CLAUDE.md)).
 | `commands.rs` | `init`, `info`, `ls`, `tree`, `stat`, `cp` and `mv` within the container, `mkdir`, `rmdir`, `rm` |
 | `content.rs` | `cat`, and `cp` from and to `host:`, streamed both ways |
 | `history.rs` | `log`, `show`, `diff`, `revert`, `checkout`: the versions of a file, named by label or ID |
-| `remote.rs` | `ssh:` paths: parsing, and files through `ssh HOST cat` |
+| `remote.rs` | `ssh:` paths: parsing, the listing there that a copy checks against, and files through `ssh HOST cat` and `tar` |
 | `mcp.rs` | `mcp`: the tools, each a command line for clap, and `read` and `write` |
 | `exchange.rs` | `export`, `import`, `merge`: archives and copies on the host |
 | `metadata.rs`, `search.rs` | `prop`, `describe`, `tables`; `search` |

@@ -499,3 +499,101 @@ fn close_leaves_wal_when_it_is_the_last() {
     wal.push("-wal");
     assert!(!std::path::Path::new(&wal).exists());
 }
+
+/// Whether `r` failed with SQLite's `SQLITE_READONLY` (8).
+fn refused_read_only<T: std::fmt::Debug>(r: amqhora::Result<T>) -> bool {
+    matches!(&r, Err(Error::Sqlite(e)) if e.code() == Some(8))
+}
+
+// A container opened read-only reads, unlocks and refuses every change with
+// SQLite's error; the file stays byte for byte as it was.
+#[test]
+fn read_only_container_reads_and_refuses_changes() {
+    let t = temp_path("r.amqhora");
+    let c = Container::create(&t.path, cheap(4)).unwrap();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.write(f, b"text", "text/plain", amqhora::VersionOptions::new()).unwrap();
+    c.encryption().add_password("pw", "").unwrap();
+    let s = c.create_file(Id::ROOT, "s").unwrap();
+    c.write(s, b"sealed text", "text/plain", amqhora::VersionOptions::new().sealed(true)).unwrap();
+    assert!(!c.is_read_only());
+    c.close().unwrap();
+    let before = std::fs::read(&t.path).unwrap();
+
+    let r = Container::open(&t.path, cheap_open().read_only(true)).unwrap();
+    assert!(r.is_read_only());
+    assert_eq!(r.read(f).unwrap().unwrap(), b"text");
+    assert_eq!(r.children(Id::ROOT).unwrap().len(), 2);
+    assert!(refused_read_only(r.rename(f, "b")));
+    assert!(refused_read_only(r.create_folder(Id::ROOT, "x")));
+    assert!(refused_read_only(r.properties().set("k", "v")));
+    assert!(refused_read_only(r.write(f, b"new", "text/plain", amqhora::VersionOptions::new())));
+    r.encryption().unlock("pw").unwrap();
+    assert_eq!(r.read(s).unwrap().unwrap(), b"sealed text");
+    assert_eq!(r.read(f).unwrap().unwrap(), b"text");
+    r.close().unwrap();
+    assert_eq!(std::fs::read(&t.path).unwrap(), before);
+}
+
+// Streamed writes on a read-only container fail before they read their
+// source.
+#[test]
+fn read_only_streamed_writes_fail_before_reading() {
+    struct Untouched;
+    impl std::io::Read for Untouched {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("the source was read")
+        }
+    }
+    let t = temp_path("r.amqhora");
+    let c = Container::create(&t.path, CreateOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.close().unwrap();
+    let r = Container::open(&t.path, OpenOptions::new().read_only(true)).unwrap();
+    let options = amqhora::VersionOptions::new();
+    assert!(refused_read_only(r.write_from(f, Untouched, "text/plain", options.clone())));
+    let node = amqhora::NodeOptions::new();
+    assert!(refused_read_only(r.create_file_from(Id::ROOT, "b", Untouched, "text/plain", node, options)));
+}
+
+// A file in WAL mode stays in WAL mode when a read-only container closes:
+// rule R6's switch back would write to it.
+#[test]
+fn read_only_container_leaves_wal_mode_as_it_is() {
+    let t = temp_path("r.amqhora");
+    create_closed(&t.path);
+    let db = rusqlite::Connection::open(&t.path).unwrap();
+    let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+    assert_eq!(mode, "wal");
+    drop(db);
+    let before = std::fs::read(&t.path).unwrap();
+    // bytes 18 and 19 of the header: 2 for WAL mode
+    assert_eq!(before[18..20], [2, 2]);
+    let r = Container::open(&t.path, OpenOptions::new().read_only(true)).unwrap();
+    assert_eq!(r.children(Id::ROOT).unwrap().len(), 0);
+    r.close().unwrap();
+    assert_eq!(std::fs::read(&t.path).unwrap(), before);
+}
+
+// The app connection of a read-only container is read-only, and cannot put
+// the file in WAL mode; a new container cannot be read-only.
+#[test]
+fn read_only_app_connection() {
+    let t = temp_path("r.amqhora");
+    create_closed(&t.path);
+    let r = Container::open(&t.path, OpenOptions::new().read_only(true)).unwrap();
+    let db = r.open_app_connection().unwrap();
+    let nodes: i64 = db.query_row("SELECT count(*) FROM nodes", [], |r| r.get(0)).unwrap();
+    assert_eq!(nodes, 1);
+    let e = db.execute_batch("CREATE TABLE x_acme_t (a INTEGER)").unwrap_err();
+    assert_eq!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::ReadOnly), "{e}");
+    let wal = r.open_app_connection_with(AppConnectionOptions::new().wal(true));
+    assert!(matches!(wal, Err(Error::InvalidArgument(_))), "{wal:?}");
+
+    let other = temp_path("new.amqhora");
+    let created = Container::create(&other.path, CreateOptions::from(OpenOptions::new().read_only(true)));
+    assert!(matches!(created, Err(Error::InvalidArgument(_))), "{created:?}");
+    assert!(!other.path.exists());
+    let in_memory = Container::create_in_memory(CreateOptions::from(OpenOptions::new().read_only(true)));
+    assert!(matches!(in_memory, Err(Error::InvalidArgument(_))), "{in_memory:?}");
+}

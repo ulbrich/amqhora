@@ -43,7 +43,9 @@ export 'src/container.dart'
         defaultChunkSize,
         formatVersion,
         maxChunkSize,
-        packageVersion;
+        packageVersion,
+        portableName,
+        portableNameKey;
 export 'src/container_info.dart';
 export 'src/encryption.dart'
     show

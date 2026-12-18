@@ -147,13 +147,32 @@ impl Check {
     }
 }
 
+/// The error of a request body the client sent: it broke off, or was
+/// shorter than it said. Told apart from the server's own I/O errors, which
+/// are not the client's fault.
+#[derive(Debug)]
+pub struct BodyError(pub String);
+
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the request body broke off: {}", self.0)
+    }
+}
+
+impl std::error::Error for BodyError {}
+
+/// Whether `e` is the error of a request body ([`BodyError`]).
+pub fn is_body_error(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<BodyError>())
+}
+
 /// An upload body as a blocking reader, for a blocking task: made in the
-/// async context, read in the blocking one.
+/// async context, read in the blocking one. Its errors are [`BodyError`]s.
 pub fn upload<S, E>(body: S) -> impl Read + Send + 'static
 where
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
     E: std::fmt::Display,
 {
-    let stream = body.map_err(|e| io::Error::other(e.to_string()));
+    let stream = body.map_err(|e| io::Error::other(BodyError(e.to_string())));
     tokio_util::io::SyncIoBridge::new(tokio_util::io::StreamReader::new(stream))
 }

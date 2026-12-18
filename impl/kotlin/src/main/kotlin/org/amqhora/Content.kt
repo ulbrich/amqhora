@@ -12,7 +12,10 @@ import javax.crypto.spec.SecretKeySpec
  * content is not stored yet. Streaming writes and resealing give their own.
  */
 internal interface ContentSource {
-    /** The last check of a write of this content with [key] (`null`: plain), after those of [Session.checkWrite]. */
+    /**
+     * The check of a write of this content with [key] (`null`: plain), part of the key check: right after the key is
+     * required and before `VERSION_TOO_LONG` (SPECIFICATION 3.3).
+     */
     fun check(key: DataKey?) {}
 
     /** The hash of the plain content: keyed with [key]'s content key if it is given (sealed content). */
@@ -73,8 +76,8 @@ internal class VersionPlan(
 }
 
 /**
- * The checks of `write`, in the order of SPECIFICATION 3.3, with [source]'s own last; [file] may be a file that
- * [created] is about to create (`create_file_with_content`), whose lookup and state need no checks.
+ * The checks of `write`, in the order of SPECIFICATION 3.3, [source]'s own with the key check; [file] may be a file
+ * that [created] is about to create (`create_file_with_content`), whose lookup and state need no checks.
  */
 internal fun Session.checkWrite(
     file: Id,
@@ -96,8 +99,8 @@ internal fun Session.checkWrite(
     val n = created?.let { newFile(it) } ?: file(file) // NOT_FOUND, NOT_A_FILE
     if (created == null) checkWritable(n) // IN_TRASH, NOT_WRITABLE
     val key = if (note.sealed) requireKey() else null // NOT_ENCRYPTED, LOCKED
+    source?.check(key) // LOCKED: the data key changed while the content was staged
     val label = checkedLabel(n) // VERSION_TOO_LONG
-    source?.check(key)
     return VersionPlan(n, vid, label, mediaType, note.comment, note.author, key, unsealedPreviews(n, key), pruneOf(n))
 }
 

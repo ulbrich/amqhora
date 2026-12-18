@@ -97,10 +97,11 @@ content and once the reader has read.
 `createFileFrom` with a callback that runs in the transaction that makes the
 version, after it, with its ID (and the file's): what it writes commits with
 the version, or neither does. An exception of the callback rolls everything
-back and comes through; the callback must be synchronous. Its
-`AmqhoraWriteTransaction` offers `execute(sql, parameters)`, which may read
-any table but write only tables named `x_…` or `cache_…` (rule R12), and
-`setKeepCopies(file, copies)` with its usual checks:
+back and comes through; the callback must be synchronous, and must not call
+the container (an `ArgumentError`, which fails the write even if the callback
+catches it). Its `AmqhoraWriteTransaction` offers
+`execute(sql, parameters)` and `setKeepCopies(file, copies)` with its usual
+checks:
 
 ```dart
 final (version, _) = await c.writeStreamWith(
@@ -111,14 +112,44 @@ final (version, _) = await c.writeStreamWith(
 );
 ```
 
-Anything else, a change of the schema, the transaction or the connection's
-settings, or a second statement, is an `ArgumentError` before it runs, as it
-would skip the library's checks. `package:sqlite3` offers no SQLite
-authorizer (the Rust library uses one), so the statement is checked by its
-first keyword (only `SELECT`, `VALUES`, `WITH`, `INSERT`, `REPLACE`,
-`UPDATE` and `DELETE` are compiled) and then by the tables its program
-(`EXPLAIN`) opens for writing.
+`execute` runs one statement, on the same line in all four libraries. It may
+read any ordinary table of the `main` database except `cache_search` and its
+shadow tables `cache_search_…`, and write only `x_…` tables and `cache_…`
+tables other than those (rule R12); `sqlite_sequence` changes only for the
+`AUTOINCREMENT` key of an app table it inserts into. It must not read a view
+or anything of `temp`, use a virtual table at all (your own FTS5 table, a
+pragma table function such as `pragma_table_info`, `cache_search`), a
+recursive common table expression (with or without the keyword
+`RECURSIVE`), a `PRAGMA`, `ATTACH`, `DETACH`, `EXPLAIN` or `VACUUM`, a
+change of the schema, or a transaction or savepoint statement; a second
+statement is refused before any runs. Anything else is an `ArgumentError`
+before it runs, and the whole write fails with it and changes nothing, even
+if the callback catches it. The search index is off limits because writes
+on the library's own connection do not change `PRAGMA data_version`, so its refresh
+would trust an index it did not write. `package:sqlite3` offers no SQLite
+authorizer (the Go and Rust libraries use one), so the statement is checked
+by its first keyword (only `SELECT`, `VALUES`, `WITH`, `INSERT`, `REPLACE`,
+`UPDATE` and `DELETE` are compiled) and then by its program as `EXPLAIN`
+lists it, with the subprograms of triggers and foreign key actions: the
+tables it opens, by their root pages, and its opcodes. A view leaves no trace
+there, so a name of a view in the statement, or in a trigger it runs, is
+refused (also as a column name or an alias, and as a string literal where
+SQLite takes one for a name: `FROM 'v'`). If SQLite rolls back
+the whole transaction after an error (`OR ROLLBACK`, a full disk), every
+later `execute` and `setKeepCopies` is refused (an `ArgumentError`), and the
+write fails.
 
+Opcode names, flag bits and the shape of a recursive query in `EXPLAIN` are
+SQLite internals that a release may change, so the guard runs only on the
+SQLite release series its tests passed on: 3.54 (`guardSqliteSeries` in
+`lib/src/streaming.dart`; any 3.54.x will do). On another version,
+`sqlite_version()` of the connection, every `execute` is an `ArgumentError`
+naming both versions, and the write changes nothing. So use the SQLite that
+`package:sqlite3` downloads, as this package does (see "Platform notes"),
+not the system's library, whose version is the system's.
+A test fails when the SQLite of the test run is of another series: after an
+upgrade, run the guard's tests (`test/write_guard_test.dart`) on it, check
+the opcodes against SQLite's release notes, then change the constant.
 
 | Group | Methods |
 |---|---|
@@ -140,11 +171,17 @@ for example one in memory. Both take a `Clock`, an `IdSource` and a
 `VersionId` (UUIDv7); times are UTC.
 
 `openContainer(path, readOnly: true)` opens the file read-only (and sets
-`PRAGMA query_only`): every write fails with `SqliteException`, a streamed
-write before it reads its stream. `requireLimits: true` makes the open throw
-`UnsupportedError` before reading the file when the SQLite library cannot
-set the length limits of R10; `info.limitsEnforced` tells whether they are
-set.
+`PRAGMA query_only`): every operation that writes fails with
+`SqliteException` as it begins, before its checks, a streamed write before
+it reads its stream. That includes `search.query`, which writes its index,
+and `repair`, `collectGarbage` and `compact`; reading, `check`, `unlock` and
+`lock` work. The file itself is never written, but in WAL mode SQLite
+creates its `-wal` and `-shm` files if they are missing, and closing leaves
+the file in WAL mode (rule R6 would need a write).
+
+`requireLimits: true` makes the open throw `UnsupportedError` before
+reading the file when the SQLite library cannot set the length limits of
+R10; `info.limitsEnforced` tells whether they are set.
 
 `fullSync: true` (on all four ways to create or open, and on
 `AmqhoraIsolate.open` and `.create`) makes every commit reach the disk itself
@@ -172,7 +209,9 @@ connections the same setting.
   signed (sign again), `DamagedArchiveException` for an archive to import
   that is damaged or not supported, or a file of a folder that changes while
   it is imported, `UnportableNameException` for a folder export with a name
-  not every file system holds, and `TooLargeForZipException` for a ZIP
+  not every file system holds (`portableName(name)` tells beforehand; two
+  names in one folder must also differ in `portableNameKey(name)`), and
+  `TooLargeForZipException` for a ZIP
   export that would need ZIP64. Each has a `message`; only
   `AmqhoraException` has a code. A wrong argument the library detects (an
   option or a range out of bounds) is an `ArgumentError` or `RangeError`,
@@ -316,19 +355,21 @@ connection"](../../SPECIFICATION.md#extensions).
 - **Hashing** uses the system's library where there is one (CommonCrypto on
   macOS and iOS, OpenSSL's `libcrypto` on Linux and Android), else libsodium,
   else `package:crypto`. The choice is made once, on first use.
+- **SQLite.** Use the library `package:sqlite3` downloads, the one this
+  package is built and tested with: SQLite 3.54 with `sqlite3` 3.9. Keep
+  the app's `sqlite3` on a release that downloads SQLite 3.54 (the
+  `CHANGELOG` of `package:sqlite3` names the SQLite of each release), since
+  the guard of `writeStreamWith` and `createFileFromWith` runs only on that
+  series. Do not switch to the system's library (`source: system` in the
+  app's hook options): its version differs between systems, so the guard
+  refuses callback SQL there, and its compile-time options differ too.
 - **SQLite limits.** Opening applies `SQLITE_DBCONFIG_DEFENSIVE` always, and
   the `sqlite3_limit()` values of rule R10 only with a SQLite library that
-  exports `sqlite3_limit`. The one `package:sqlite3` downloads by default does
-  not; the system's does. `ContainerInfo.limitsEnforced` is `false` without
-  them; open untrusted files with `requireLimits: true` to refuse them then.
-  To use the system's library, add to the app's `pubspec.yaml`:
-
-  ```yaml
-  hooks:
-    user_defines:
-      sqlite3:
-        source: system
-  ```
+  exports `sqlite3_limit`. The one `package:sqlite3` downloads does not, so
+  a value or statement may be as long as SQLite's own maximum (1 GB) and
+  `ContainerInfo.limitsEnforced` is `false`. Opening with `requireLimits:
+  true` refuses every file then; leave it off, and read files from elsewhere
+  in a process (or isolate) that can afford SQLite's maximum.
 
 ## Tests
 

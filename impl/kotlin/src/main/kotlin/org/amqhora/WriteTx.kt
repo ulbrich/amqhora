@@ -1,5 +1,6 @@
 package org.amqhora
 
+import org.sqlite.SQLiteConnection
 import java.sql.PreparedStatement
 import java.sql.SQLException
 import java.sql.Types
@@ -12,6 +13,26 @@ import java.sql.Types
 public class WriteTx internal constructor(private val session: Session, private val now: Long) {
     private var open = true
 
+    /** [Session.rollbacks] when the callback began: once it changes, SQLite rolled back the write's transaction. */
+    private val rollbacks = session.rollbacks
+
+    /**
+     * The first statement the guard refused, or call of the callback on its container: it fails the write even if
+     * the callback catches it.
+     */
+    internal var refused: InvalidArgumentException? = null
+        private set
+
+    /** The error of the statement after which SQLite had rolled back the whole transaction: it fails the write. */
+    internal var gone: AmqhoraException? = null
+        private set
+
+    /** Records [e] as the reason the write fails, unless one is recorded, and returns it. */
+    internal fun refuse(e: InvalidArgumentException): InvalidArgumentException {
+        if (refused == null) refused = e
+        return e
+    }
+
     /** Ends the transaction for this handle: the callback returned or threw. */
     internal fun end() {
         open = false
@@ -19,23 +40,53 @@ public class WriteTx internal constructor(private val session: Session, private 
 
     private fun session(): Session {
         check(open) { "the transaction of the write is over" }
+        // what runs now would commit on its own, outside the write
+        if (session.rollbacks != rollbacks) {
+            throw refuse(
+                InvalidArgumentException("the transaction of the write is gone: SQLite rolled it back after an error"),
+            )
+        }
         return session
     }
 
+    /** Runs [body] on the session; an error after which SQLite rolled back the whole transaction is [gone]. */
+    private inline fun <T> running(s: Session, body: () -> T): T = try {
+        translate(body)
+    } catch (e: AmqhoraException) {
+        if (gone == null && s.rollbacks != rollbacks) gone = e
+        throw e
+    }
+
     /**
-     * Runs one SQL statement in the transaction and returns the number of rows it changed. It may read any table, but
-     * write only the app's own tables, named `x_…` or `cache_…` (rule R12): anything else, and any change to the
-     * schema, a `PRAGMA` or a transaction statement, fails with [InvalidArgumentException] before it runs, since it
-     * would skip the library's checks. [params] fill its `?` placeholders in order: `null`, an [Id] (as its 16 bytes),
-     * a [ByteArray], a [String], a [Long], [Int], [Short], [Byte], [Double], [Float] or [Boolean].
+     * Runs one SQL statement in the transaction and returns the number of rows it changed (0 for a query; rows a query
+     * or `RETURNING` gives are read and dropped). The statement may read any ordinary table of the `main` database
+     * except `cache_search` and its shadow tables `cache_search_…`, and write only the app's own tables, `x_…` and
+     * `cache_…` other than those (rule R12). It must not read a view or anything of the `temp` database, use a virtual
+     * table at all (an FTS5 table of the app, a pragma table function such as `pragma_table_info`, `cache_search`), a
+     * recursive common table expression, a `PRAGMA`, `ATTACH` or `DETACH`, `EXPLAIN` (also `EXPLAIN QUERY PLAN`),
+     * `VACUUM`, a change of the schema, a transaction or savepoint statement, and must be one statement. Anything else
+     * fails with [InvalidArgumentException] before it runs, since it would skip the library's checks or let the
+     * search index trust what it did not write; the write then fails with it, also if the callback catches it. An
+     * error of SQLite while it runs (a broken constraint) is a [DatabaseException]. If SQLite rolled back the whole
+     * transaction for it (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), the write fails with that error, and every
+     * later statement is refused, since it would commit on its own. [params] fill its `?` placeholders in order:
+     * `null`, an [Id] (as its 16 bytes), a [ByteArray], a [String], a [Long], [Int], [Short], [Byte], [Double],
+     * [Float] or [Boolean].
      */
     public fun execute(sql: String, vararg params: Any?): Int {
         val s = session()
-        return translate {
-            s.checkAppSql(sql)
+        return running(s) {
+            val writes =
+                try {
+                    s.checkAppSql(sql)
+                } catch (e: InvalidArgumentException) {
+                    throw refuse(e)
+                }
             s.conn.prepareStatement(sql).use { st ->
                 st.bindApp(params)
-                st.executeUpdate()
+                // a query, or a change with RETURNING, gives rows: they are read to the end, which runs it all
+                if (st.execute()) st.resultSet.use { rs -> while (rs.next()) Unit }
+                if (writes) (s.conn as SQLiteConnection).database.changes().toInt() else 0
             }
         }
     }
@@ -44,7 +95,7 @@ public class WriteTx internal constructor(private val session: Session, private 
     public fun setKeepCopies(file: Id, copies: Long?) {
         val s = session()
         if (copies != null && copies < 0) throw InvalidArgumentException("keep copies $copies is negative")
-        translate { s.checkSetKeepCopies(file, copies)?.let { s.applySetKeepCopies(file, copies, now, it) } }
+        running(s) { s.checkSetKeepCopies(file, copies)?.let { s.applySetKeepCopies(file, copies, now, it) } }
     }
 
     override fun toString(): String = "WriteTx"
@@ -78,27 +129,64 @@ private fun PreparedStatement.bindApp(params: Array<out Any?>) {
     }
 }
 
-// The guard of the app's SQL in a write's transaction (rule R12). The Rust library denies everything else with
-// SQLite's authorizer while the statement is prepared. sqlite-jdbc has no authorizer API, and its native library
-// exports no sqlite3_* symbol that FFM or JNI of our own could call (see openSqlite), so the guard looks at the
-// statement before it runs, in two steps:
+// The guard of the app's SQL in a write's transaction (rule R12), the same line in all four libraries. A statement may
+// read any ordinary table of main except cache_search and its shadow tables cache_search_…, write only x_… tables and
+// cache_… tables other than those, read no view and nothing of temp (where the library stages content), use no
+// virtual table at all (an app's FTS5 table, a pragma table function such as pragma_table_info, cache_search), no
+// recursive CTE, and be one statement. Writes on the library's own connection do not change `PRAGMA data_version`,
+// so a search refresh would trust a cache_search changed here (R12).
+//
+// The Go and Rust libraries draw the line with SQLite's authorizer while the statement is prepared. sqlite-jdbc has no
+// authorizer API, and its native library exports no sqlite3_* symbol that FFM or JNI of our own could call (see
+// openSqlite), so the guard looks at the statement before it runs, in three steps:
 //
 // 1. By its text: only one statement, starting with SELECT, INSERT, REPLACE, UPDATE, DELETE, WITH or VALUES. A
-//    PRAGMA takes effect while it is prepared, before its program could be looked at; it, ATTACH, schema and
-//    transaction statements start with other words.
-// 2. By its program: what SQLite would run, as `EXPLAIN` shows it without running it. Writes to a table or index open
-//    its b-tree with OpenWrite (or empty it with Clear) by its root page, which `sqlite_master` names; each must be an
-//    app table's. Opcodes that change the schema, the transaction or a virtual table are refused (an FTS5 `cache_…`
-//    table cannot be told apart from the library's search index there). A trigger runs as a subprogram that EXPLAIN
-//    does not show: the format allows no triggers on the app's tables or on views (R9, R12), so a statement that
-//    would run one is refused while such a trigger exists.
+//    PRAGMA takes effect while it is prepared, before its program could be looked at; it, ATTACH, DETACH, EXPLAIN,
+//    VACUUM, schema and transaction statements start with other words. White space is SQLite's: a run of space, tab,
+//    line feed, form feed or carriage return, then also vertical tabs; any other character after the statement is
+//    another one.
+// 2. By its program: what SQLite would run, as `EXPLAIN` lists it without running it, with the subprograms of the
+//    triggers and foreign key actions it would run after the main program. Each table or index it opens (OpenRead,
+//    ReopenIdx, OpenWrite) or empties (Clear) must be one of main, found by its root page in main.sqlite_schema (root
+//    page 1, sqlite_schema itself, only to read); it must not be one of cache_search's, and one it writes must be an
+//    app table's. sqlite_sequence is written only by the main program, for the AUTOINCREMENT key of an app table it
+//    inserts into (SQLite keeps that count there also for the inserts of triggers); a trigger's own write of
+//    sqlite_sequence is one of a subprogram, and refused. Every opcode of a virtual table (VOpen, VFilter, VColumn,
+//    VUpdate, …) is refused, as are opcodes that change the schema or the transaction. A recursive CTE shows as its
+//    queue: an ephemeral table whose rows are moved, one at a time, into a pseudo-table (RowData or Column into the
+//    pseudo-table's register) and deleted; the RECURSIVE keyword is optional in SQLite, so the text cannot tell.
+// 3. By its names: a view leaves no trace in the program, as SQLite opens the tables it reads. So no name in the
+//    statement, or in the text of a trigger its program runs (named in the Init of the trigger's subprogram), may be a
+//    view's: a column or alias with a view's name is refused too. SQLite also takes a string literal as a table name
+//    where a name is expected (`FROM 'trash'`); a literal of the statement that holds a view's name is replaced by
+//    one that names nothing, and the statement is refused if it then no longer compiles. In a trigger's text such a
+//    literal is refused as it is.
 //
 // The transaction is the library's own write transaction, so the schema cannot change between the check and the run.
+//
+// Opcode names, the OPFLAG_P2ISREG bit and the shape of a recursive CTE's queue are SQLite internals, which a release
+// may change. The guard therefore runs only on the release series its tests passed on (GUARD_SQLITE_SERIES) and
+// refuses every statement on another; an app can override the sqlite-jdbc dependency, so this is checked at run time.
+
+/**
+ * The SQLite release series (major.minor) the guard was verified on: [WriteGuardTest] passed on it. Patch releases of
+ * the series pass; any other version refuses every statement of a callback. After upgrading sqlite-jdbc to another
+ * series, run the guard's tests on it, check the opcodes above against SQLite's release notes, then change this.
+ */
+internal const val GUARD_SQLITE_SERIES = "3.50"
+
+/** Why the guard refuses to run on SQLite [version], or `null` if [version] is of [GUARD_SQLITE_SERIES]. */
+internal fun guardSqliteRefusal(version: String): String? =
+    if (version == GUARD_SQLITE_SERIES || version.startsWith("$GUARD_SQLITE_SERIES.")) {
+        null
+    } else {
+        "the guard of app SQL was verified on SQLite $GUARD_SQLITE_SERIES.x only, this connection runs SQLite $version"
+    }
 
 /** The first words of the statements [WriteTx.execute] runs. */
 private val APP_STATEMENTS = setOf("SELECT", "INSERT", "REPLACE", "UPDATE", "DELETE", "WITH", "VALUES")
 
-/** Opcodes that change the schema, the transaction, a virtual table or the file, which an app statement never runs. */
+/** Opcodes that change the schema, the transaction or the file, or use a virtual table: an app statement runs none. */
 private val REFUSED_OPCODES =
     setOf(
         "AutoCommit",
@@ -116,90 +204,257 @@ private val REFUSED_OPCODES =
         "JournalMode",
         "Expire",
         "LoadAnalysis",
+        "VBegin",
+        "VCheck",
+        "VColumn",
         "VCreate",
         "VDestroy",
+        "VFilter",
+        "VInitIn",
+        "VNext",
+        "VOpen",
         "VRename",
         "VUpdate",
     )
 
 /** One step of a statement's program, as `EXPLAIN` lists it. */
-private class Step(val name: String, val p1: Int, val p2: Int, val p3: Int, val p5: Int)
+private class Step(val addr: Int, val name: String, val p1: Int, val p2: Int, val p3: Int, val p4: String?, val p5: Int)
 
-/** OpenWrite's flag for a root page held in a register rather than given. */
+/** OpenRead's and OpenWrite's flag for a root page held in a register rather than given. */
 private const val OPFLAG_P2ISREG = 0x10
 
-/** Fails with [InvalidArgumentException] unless [sql] is one statement that writes only the app's tables. */
-internal fun Session.checkAppSql(sql: String) {
+/** How `EXPLAIN` shows the start of a trigger's subprogram: the Init's P4, then the trigger's name. */
+private const val TRIGGER_PREFIX = "-- TRIGGER "
+
+/** Whether [name] is cache_search or one of its shadow tables, which no app statement may touch. */
+internal fun isSearchTable(name: String): Boolean = name == "cache_search" || name.startsWith("cache_search_")
+
+/**
+ * Fails with [InvalidArgumentException] unless [sql] is one statement on the guard's line (above); returns whether it
+ * writes rows.
+ */
+internal fun Session.checkAppSql(sql: String): Boolean {
     fun refuse(why: String): Nothing = throw InvalidArgumentException("$sql: $why")
+    val version =
+        sqliteVersion ?: conn.createStatement().use { st ->
+            st.executeQuery("SELECT sqlite_version()").use { rs ->
+                rs.next()
+                rs.getString(1)
+            }
+        }
+    sqliteVersion = version
+    guardSqliteRefusal(version)?.let(::refuse)
     val first = firstWord(sql)?.uppercase()
     if (first == null || first !in APP_STATEMENTS) refuse("not a statement that reads or writes rows")
     if (moreThanOneStatement(sql)) refuse("more than one statement")
     val program =
         try {
-            conn.prepareStatement("EXPLAIN $sql").use { st ->
-                for (i in 1..st.parameterMetaData.parameterCount) st.setNull(i, Types.NULL)
-                st.executeQuery().use { rs ->
-                    val steps = ArrayList<Step>()
-                    while (rs.next()) {
-                        steps.add(
-                            Step(
-                                rs.getString("opcode"),
-                                rs.getInt("p1"),
-                                rs.getInt("p2"),
-                                rs.getInt("p3"),
-                                rs.getInt("p5"),
-                            ),
-                        )
-                    }
-                    steps
-                }
-            }
+            explain(sql)
         } catch (e: SQLException) {
             refuse(e.message ?: "does not compile")
         }
-    // (database: 0 main, 1 temp; root page)
-    val writes = ArrayList<Pair<Int, Int>>()
+    // the tables and indexes of main by root page, each named by its table
+    val tables = HashMap<Int, String>()
+    conn.prepareStatement("SELECT rootpage, tbl_name FROM main.sqlite_schema WHERE type IN ('table', 'index')").use {
+        it.executeQuery().use { rs -> while (rs.next()) tables[rs.getInt(1)] = rs.getString(2) }
+    }
+    val reads = HashSet<String>()
+    // what the main program writes, and what the subprograms write
+    val writtenByMain = HashSet<String>()
+    val writtenBySub = HashSet<String>()
+    val triggers = HashSet<String>()
+    var part = -1
     for (op in program) {
+        if (op.addr == 0) part++
+        val written = if (part == 0) writtenByMain else writtenBySub
         when (op.name) {
             in REFUSED_OPCODES -> refuse("runs ${op.name}")
-            "OpenWrite" -> {
-                if ((op.p5 and OPFLAG_P2ISREG) != 0) refuse("writes a table it does not name")
-                writes.add(op.p3 to op.p2)
+            "Init" -> op.p4?.takeIf {
+                it.startsWith(TRIGGER_PREFIX)
+            }?.let { triggers.add(it.substring(TRIGGER_PREFIX.length)) }
+            "OpenRead", "ReopenIdx" -> {
+                if ((op.p5 and OPFLAG_P2ISREG) != 0) refuse("opens a table it does not name")
+                if (op.p3 != 0) refuse("reads a table of another database than main")
+                // root page 1 is sqlite_schema, which has no row of its own
+                if (op.p2 != 1) reads.add(tables[op.p2] ?: refuse("reads a table that is not in the schema"))
             }
-            "Clear" -> writes.add(op.p2 to op.p1)
-            "Program" -> if (appTriggers()) refuse("would run a trigger, which the app's tables may not have")
+            "OpenWrite" -> {
+                if ((op.p5 and OPFLAG_P2ISREG) != 0) refuse("opens a table it does not name")
+                if (op.p3 != 0) refuse("writes a table of another database than main")
+                written.add(tables[op.p2] ?: refuse("writes a table that is not the app's"))
+            }
+            "Clear" -> {
+                if (op.p2 != 0) refuse("empties a table of another database than main")
+                written.add(tables[op.p1] ?: refuse("empties a table that is not the app's"))
+            }
         }
     }
-    if (writes.isEmpty()) return
-    val tables = HashMap<Pair<Int, Int>, String>()
-    for ((db, schema) in listOf(0 to "main.sqlite_master", 1 to "temp.sqlite_master")) {
-        conn.prepareStatement("SELECT rootpage, tbl_name FROM $schema WHERE type IN ('table', 'index')").use { st ->
-            st.executeQuery().use { rs -> while (rs.next()) tables[db to rs.getInt(1)] = rs.getString(2) }
-        }
+    if (recursive(program)) refuse("has a recursive common table expression")
+    for (name in reads) if (isSearchTable(name)) refuse("reads $name, the library's search index")
+    for (name in writtenByMain) {
+        // the AUTOINCREMENT key of an app table the statement or its triggers insert into
+        if (name == "sqlite_sequence" && writtenByMain.any(::isExtensionTable)) continue
+        if (isSearchTable(name) || !isExtensionTable(name)) refuse("writes $name, not an app table")
     }
-    val names = writes.map { tables[it] ?: refuse("writes a table that is not the app's") }
-    val app = names.any(::isExtensionTable)
-    for (name in names) {
-        // AUTOINCREMENT counts in sqlite_sequence, which only the app's tables use (the core schema has none)
-        if (!isExtensionTable(name) && !(name == "sqlite_sequence" && app)) refuse("writes $name, not an app table")
+    for (name in writtenBySub) {
+        if (isSearchTable(name) || !isExtensionTable(name)) refuse("a trigger writes $name, not an app table")
+    }
+    checkNoView(sql, triggers, ::refuse)
+    return writtenByMain.isNotEmpty() || writtenBySub.isNotEmpty()
+}
+
+/** The program of [sql] as `EXPLAIN` lists it, its parameters bound as `NULL`. */
+private fun Session.explain(sql: String): List<Step> = conn.prepareStatement("EXPLAIN $sql").use { st ->
+    for (i in 1..st.parameterMetaData.parameterCount) st.setNull(i, Types.NULL)
+    st.executeQuery().use { rs ->
+        val steps = ArrayList<Step>()
+        while (rs.next()) {
+            steps.add(
+                Step(
+                    rs.getInt("addr"),
+                    rs.getString("opcode"),
+                    rs.getInt("p1"),
+                    rs.getInt("p2"),
+                    rs.getInt("p3"),
+                    rs.getString("p4"),
+                    rs.getInt("p5"),
+                ),
+            )
+        }
+        steps
     }
 }
 
-/** Whether a trigger exists that an app statement could run: one on an app table or a view, or a temporary one. */
-private fun Session.appTriggers(): Boolean = conn.prepareStatement(
-    "SELECT EXISTS (SELECT 1 FROM main.sqlite_master t WHERE t.type = 'trigger' AND " +
-        "(substr(t.tbl_name, 1, 2) = 'x_' OR substr(t.tbl_name, 1, 6) = 'cache_' OR " +
-        "t.tbl_name IN (SELECT name FROM main.sqlite_master WHERE type = 'view'))) " +
-        "OR EXISTS (SELECT 1 FROM temp.sqlite_master WHERE type = 'trigger')",
-).use { st -> st.executeQuery().use { it.next() && it.getInt(1) != 0 } }
+/**
+ * Calls [refuse] if [sql], or the text of one of the [triggers] its program runs, reads a view of main or temp: step
+ * 3 of the guard (above).
+ */
+private fun Session.checkNoView(sql: String, triggers: Set<String>, refuse: (String) -> Nothing) {
+    val views = HashSet<String>()
+    for (schema in listOf("main", "temp")) {
+        conn.prepareStatement("SELECT name FROM $schema.sqlite_schema WHERE type = 'view'").use {
+            it.executeQuery().use { rs -> while (rs.next()) views.add(foldAscii(rs.getString(1))) }
+        }
+    }
+    if (views.isEmpty()) return
+    for (token in sqlNames(sql)) {
+        if (foldAscii(token.text) !in views) continue
+        if (!token.literal) refuse("reads the view ${token.text}")
+        // a value, unless it is a name: then the statement does not compile without it
+        val other = sql.substring(0, token.start) + "'amqhora guard: no such table'" + sql.substring(token.end)
+        val compiles = runCatching { conn.prepareStatement(other).close() }.isSuccess
+        if (!compiles) refuse("reads the view ${token.text}")
+    }
+    for (trigger in triggers) {
+        for (schema in listOf("main", "temp")) {
+            conn.prepareStatement("SELECT sql FROM $schema.sqlite_schema WHERE type = 'trigger' AND name = ?").use {
+                it.setString(1, trigger)
+                it.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        for (token in sqlNames(rs.getString(1) ?: "")) {
+                            if (foldAscii(token.text) in views) refuse("runs the trigger $trigger, which reads a view")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
-/** Where the next token of [sql] starts at or after [from]: whitespace and comments skipped. */
+/** [name] with ASCII letters in lower case, as SQLite compares names. */
+private fun foldAscii(name: String): String =
+    buildString(name.length) { for (c in name) append(if (c in 'A'..'Z') c + 32 else c) }
+
+/**
+ * A name in SQL text: a word, a quoted name (`"…"`, `[…]`, `` `…` ``) or a string literal (`'…'`, [literal]), unquoted;
+ * [start] and [end] are where its text, quotes included, starts and ends.
+ */
+private class SqlName(val text: String, val literal: Boolean, val start: Int, val end: Int)
+
+/** The names in the SQL text [sql], outside comments; keywords count as words. */
+private fun sqlNames(sql: String): List<SqlName> {
+    fun wordChar(c: Char) = c == '_' || c == '$' || c.code >= 0x80 || c in '0'..'9' || c in 'a'..'z' || c in 'A'..'Z'
+    val names = ArrayList<SqlName>()
+    var i = 0
+    while (i < sql.length) {
+        val c = sql[i]
+        when {
+            sql.startsWith("--", i) -> i = sql.indexOf('\n', i).let { if (it < 0) sql.length else it + 1 }
+            sql.startsWith("/*", i) -> i = sql.indexOf("*/", i + 2).let { if (it < 0) sql.length else it + 2 }
+            c == '\'' || c == '"' || c == '`' || c == '[' -> {
+                // '…', "…" and `…` double their quote inside; […] cannot hold ]
+                val closing = if (c == '[') ']' else c
+                val text = StringBuilder()
+                var j = i + 1
+                while (j < sql.length) {
+                    if (sql[j] == closing) {
+                        if (c != '[' && j + 1 < sql.length && sql[j + 1] == closing) {
+                            text.append(closing)
+                            j += 2
+                            continue
+                        }
+                        break
+                    }
+                    text.append(sql[j])
+                    j++
+                }
+                val end = minOf(j + 1, sql.length)
+                names.add(SqlName(text.toString(), c == '\'', i, end))
+                i = end
+            }
+            wordChar(c) -> {
+                var j = i + 1
+                while (j < sql.length && wordChar(sql[j])) j++
+                names.add(SqlName(sql.substring(i, j), false, i, j))
+                i = j
+            }
+            else -> i++
+        }
+    }
+    return names
+}
+
+/**
+ * Whether [program] (the main program and the subprograms after it, each from address 0) runs a recursive CTE: its
+ * queue, an ephemeral table from which a row is copied into a pseudo-table's register (RowData, or Column with an
+ * ORDER BY) and then deleted. A sorter fills its pseudo-table with SorterData; window functions delete from
+ * duplicates of their ephemeral table (OpenDup), not from the table itself.
+ */
+private fun recursive(program: List<Step>): Boolean {
+    var start = 0
+    while (start < program.size) {
+        var end = start + 1
+        while (end < program.size && program[end].addr != 0) end++
+        val part = program.subList(start, end)
+        val ephemeral = part.filter { it.name == "OpenEphemeral" }.map { it.p1 }.toSet()
+        val pseudo = part.filter { it.name == "OpenPseudo" }.map { it.p2 }.toSet()
+        val deleted = part.filter { it.name == "Delete" && it.p1 in ephemeral }.map { it.p1 }.toSet()
+        if (part.any {
+                (it.name == "RowData" && it.p2 in pseudo || it.name == "Column" && it.p3 in pseudo) && it.p1 in deleted
+            }
+        ) {
+            return true
+        }
+        start = end
+    }
+    return false
+}
+
+/**
+ * Where the next token of [sql] starts at or after [from]: white space and comments skipped. White space is what
+ * SQLite's tokenizer takes as such: a run that starts with a space, tab, line feed, form feed or carriage return and
+ * may go on with those and vertical tabs; any other character, also other Unicode white space, starts a token.
+ */
 private fun skipSpace(sql: String, from: Int): Int {
     var i = from
     while (i < sql.length) {
         i =
             when {
-                sql[i].isWhitespace() -> i + 1
+                sql[i] in SQL_SPACE_START -> {
+                    var j = i + 1
+                    while (j < sql.length && sql[j] in SQL_SPACE) j++
+                    j
+                }
                 sql.startsWith("--", i) -> sql.indexOf('\n', i).let { if (it < 0) sql.length else it + 1 }
                 sql.startsWith("/*", i) -> sql.indexOf("*/", i + 2).let { if (it < 0) sql.length else it + 2 }
                 else -> return i
@@ -207,6 +462,12 @@ private fun skipSpace(sql: String, from: Int): Int {
     }
     return i
 }
+
+/** The characters that start a run of SQLite's white space. */
+private const val SQL_SPACE_START = " \t\n\u000c\r"
+
+/** The characters of a run of SQLite's white space after its first. */
+private const val SQL_SPACE = " \t\n\u000b\u000c\r"
 
 /** The first word of [sql], after whitespace and comments; `null` if it does not start with a letter. */
 private fun firstWord(sql: String): String? {

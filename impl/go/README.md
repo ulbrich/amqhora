@@ -64,14 +64,19 @@ transaction, so a failed write leaves no empty file behind.
 The tree and the content are methods of `*Container`: `CreateFolder`,
 `CreateFile`, `CreateFileWithContent`, `CreateFileFrom`, `Rename`, `Move`,
 `MoveAs`, `Copy`, `CopyAs`, `Node`, `Role`, `Children`, `AllChildren`,
-`NodeAt`, `PathOf`, `SetWritable`, `SetDeletable`, `Write`, `WriteFrom` (and
-`WriteFromWith`, `CreateFileFromWith`, which write your own rows in the
-version's transaction), `Read`, `ReadVersion`, `OpenReader` (with
+`NodeAt`, `PathOf`, `SetWritable`, `SetDeletable`, `Write`, `WriteFrom`,
+`Read`, `ReadVersion`, `OpenReader` (with
 `ByteRange`, `StartAt`, `OfVersion`; a `*ContentReader` is an
-`io.ReadCloser` and also hands out whole chunks with `NextChunk`, and
+`io.ReadCloser`, tells the size of the whole content with `ContentSize`,
+hands out whole chunks with `NextChunk`, and
 `TakeCheck` moves the hash check of a whole read to the caller, to run in
 another goroutine), `Version`, `Versions`, `SetHead`,
-`Revert`, `SetKeepCopies`, `Export`, `Import`, `Merge` and `Info`. The rest is
+`Revert`, `SetKeepCopies`, `Export`, `Import`, `Merge` and `Info`. The
+package functions `WriteFromWith` and `CreateFileFromWith` write your own
+rows in a new version's transaction and return what your callback returns
+(functions, as Go methods cannot have type parameters; see "Your own tables
+and SQL"). `PortableName` and `PortableNameKey` tell whether a name can be
+exported to a folder (the same rule in every library). The rest is
 grouped:
 
 | Group | Methods |
@@ -91,7 +96,18 @@ versions, `SealedName()` for nodes, `ImportSealed()` for imports, and
 `WithChunkSize`, `WithDocumentType`, `WithCreatedBy`, `WithClock`,
 `WithIDSource`, `WithRandom`, `WithArgon2` and `WithFullSync` (which makes
 every commit reach the disk on macOS and iOS, for the package's connection
-and those of `OpenAppDB`) for `Create` and `Open`.
+and those of `OpenAppDB`) for `Create` and `Open`. `ReadOnly()` opens a
+file for reading only: SQLite's read-only mode and `PRAGMA query_only`, so
+every write fails with the driver's error (`SQLITE_READONLY`), a streamed
+write before it reads its source, and the file is never written, not even
+by `Close` switching it back from WAL. `Search` fails too, as it brings its
+index up to date first. `OpenAppDB` then opens read-only connections and
+refuses `WithWAL()`.
+
+A streamed write (`WriteFrom`, `CreateFileFrom`) returns an error of its
+reader as it is. An error of this package that the reader returns, such as
+`ErrContentChanged` or an `*Error` from a `*ContentReader` of another
+container, keeps its identity and code, as in every library.
 
 ## Errors
 
@@ -165,7 +181,14 @@ back.
   for the lock or reading their content leaves its transaction open for
   them, each write in a savepoint of its own, and returns only once the
   group is committed. A failed write, or one that panics, rolls back only
-  itself; a failed commit fails every write of the group. A group stays open
+  itself; a failed commit fails every write of the group. A write that
+  fails while others are in its group commits them first, since its checks
+  saw their changes: its error holds only if they commit, and it returns
+  the commit's error if they do not (a streamed write's first checks run
+  again instead). A statement of a write in a group runs to its end even
+  if the write's context ends meanwhile, since SQLite may answer the
+  interrupt by rolling back the whole transaction, the others' writes with
+  it; the write then fails at its next statement, alone. A group stays open
   at most about as long as one commit takes, and any other call that takes
   the lock commits it first, so reads see only committed state. With syncs
   of milliseconds (`WithFullSync`, or a disk without a write cache), this
@@ -218,8 +241,39 @@ does. A container in memory has no file to connect to
   a row is left, which a clean-up at start can find; the reverse cannot
   happen. For rows that belong to a new version, `WriteFromWith` and
   `CreateFileFromWith` run your statements in the version's own transaction
-  (`WriteTx.Exec`, which may write only `x_…` and `cache_…` tables, as
-  SQLite's authorizer enforces), so both commit or neither does.
+  (`WriteTx.Exec`), so both commit or neither does, and return what the
+  callback returned with the ID:
+
+  ```go
+  v, rows, err := amqhora.WriteFromWith(ctx, c, file, r, "application/pdf",
+  	func(tx *amqhora.WriteTx, version amqhora.ID) (int64, error) {
+  		return tx.Exec(ctx, "INSERT INTO x_acme_reviews VALUES (?, 'pending')", version[:])
+  	})
+  ```
+
+  Every library draws the same line for these statements, which SQLite's
+  authorizer enforces as each is compiled: one statement per call; reads
+  of ordinary tables of the main database (no view, no temporary table)
+  other than the search index (`cache_search` and `cache_search_…`);
+  writes only to `x_…` and other `cache_…` tables (SQLite updates
+  `sqlite_sequence` for their `AUTOINCREMENT` columns itself); no virtual
+  table at all (FTS5 tables of your own, or `pragma_table_info` and other
+  table-valued functions), no `WITH RECURSIVE`, `PRAGMA`, `ATTACH`,
+  transaction, savepoint or schema change, and no `EXPLAIN` or `VACUUM`,
+  which are refused by their first word. A refused statement returns an
+  error matching `ErrInvalidArgument`, and the whole write fails with it
+  even if the callback ignores it. Once SQLite has rolled back the whole
+  transaction on its own (`SQLITE_FULL`, `IOERR`, an interrupt, `OR
+  ROLLBACK`, `RAISE(ROLLBACK)` in a trigger), which the package learns
+  from SQLite's rollback hook, every later statement is refused, since it
+  would commit alone; the write fails with the error of the statement that
+  rolled back, or with the refusal if the callback went on.
+  The callback must not call the container, whose lock it holds: a call
+  from the callback's goroutine fails with `ErrInvalidArgument` (and so does
+  the write), but a call from another goroutine that the callback waits
+  for cannot be told apart from any other caller, and deadlocks. Go has no
+  goroutine-local state; the package reads the goroutine's number from
+  its stack trace while a callback runs.
 - **One writer at a time.** Reads on both sides run in parallel; a write
   waits for the other side's write, up to the busy timeout. A streamed write
   stores its content in one transaction at the end, and your writes wait for

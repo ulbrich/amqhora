@@ -86,9 +86,20 @@ grouped:
 
 Options are builders passed by value as the last argument: `VersionOptions`,
 `NodeOptions`, `ImportOptions`, `CleanCopyOptions`, `CreateOptions` and
-`OpenOptions` (clock, ID source, random source, Argon2id cost, and
-`full_sync`, which makes every commit reach the disk on macOS and iOS).
-`CreateOptions::from` takes the `OpenOptions` of a new container.
+`OpenOptions` (clock, ID source, random source, Argon2id cost,
+`full_sync`, which makes every commit reach the disk on macOS and iOS, and
+`read_only`). `CreateOptions::from` takes the `OpenOptions` of a new
+container.
+
+`OpenOptions::new().read_only(true)` opens a container for reading only, as
+for a file from elsewhere or a server that must not change it: SQLite opens
+the file read-only and with `PRAGMA query_only`, so every change fails with
+`Error::Sqlite` (code 8, `SQLITE_READONLY`), a streamed write before it
+reads its source. The file is never written, not even on closing: a file in
+WAL mode stays so (rule R6 would switch it back). Unlocking works, so
+sealed content can be read. `Container::is_read_only` tells which. App
+connections of such a container are read-only too and refuse WAL mode
+(`Error::InvalidArgument`); `create` refuses the option.
 `Container::create_in_memory` makes a container in memory.
 
 The public API uses no types or traits of its dependencies: `SigningKey`,
@@ -120,7 +131,10 @@ breaking change. The `testing` feature adds `maintenance().dump()` and
   whose content another call replaced or removed while it read (sealing, a
   new data key, `gc_blobs`) fails with `Error::ContentChanged`; open a new
   reader. A reader's errors arrive inside an `io::Error`; `Error::from`
-  takes the library's error out again.
+  takes the library's error out again. A streamed write
+  (`write_from`, `create_file_from`) does so with its source's error: a
+  `ContentReader` of another file as the source fails the write with the
+  reader's error, such as `CORRUPT` or `ContentChanged`.
 - `portable_name` and `portable_name_key` are the rules an export to a
   folder applies to each name, on every platform: a name it accepts, and
   the key two names in one folder must not share. A caller that makes
@@ -178,7 +192,13 @@ breaking change. The `testing` feature adds `maintenance().dump()` and
   waiting for the lock or reading their content leaves its transaction open
   for them, each write in a savepoint of its own, and returns only once the
   group is committed. A failed write rolls back only itself; a failed commit
-  fails every write of the group. A group stays open at most about as long
+  fails every write of the group. A write that fails while others are in
+  its group commits them first, since its checks saw their changes: its
+  error holds only if they commit, and it returns the commit's error if
+  they do not (a streamed write's first checks run again instead). If
+  SQLite rolls back the whole transaction after a failed statement
+  (`SQLITE_FULL`, `IOERR`, `BUSY`, `NOMEM`, `INTERRUPT`), the group fails at
+  once. A group stays open at most about as long
   as one commit takes, and any other call that takes the lock commits it
   first, so reads see only committed state. With syncs of milliseconds
   (`full_sync`, or a disk without a write cache), this multiplies what
@@ -195,7 +215,8 @@ breaking change. The `testing` feature adds `maintenance().dump()` and
 
 The library runs no SQL on your app's tables. `open_app_connection` opens a
 connection of your own on the container's file, with foreign keys on,
-`trusted_schema` off and a busy timeout of 5 s. It is a
+`trusted_schema` off and a busy timeout of 5 s; it is read-only if the
+container is. It is a
 `rusqlite::Connection` of the `rusqlite` this crate re-exports
 (`amqhora::rusqlite`): use that one, not a `rusqlite` of your own. Cargo
 builds only one crate that links SQLite (`libsqlite3-sys`), so both share
@@ -226,8 +247,22 @@ connect to (`Error::InvalidArgument`).
   a row is left, which a clean-up at start can find; the reverse cannot
   happen. For rows that belong to a new version, `write_from_with` and
   `create_file_from_with` run your statements in the version's own
-  transaction (`WriteTx::execute`, which may write only `x_…` and `cache_…`
-  tables), so both commit or neither does.
+  transaction (`WriteTx::execute`), so both commit or neither does. Every
+  library draws the same line for these statements, which SQLite's
+  authorizer enforces as each is compiled: one statement per call; reads of
+  ordinary tables other than the search index (`cache_search` and
+  `cache_search_…`); writes only to `x_…` and other `cache_…` tables; no
+  virtual table at all (FTS5 tables of your own, or `pragma_table_info` and
+  other table-valued functions), no `WITH RECURSIVE`, `PRAGMA`, `ATTACH`,
+  transaction, savepoint, schema change, `EXPLAIN` or `VACUUM`. A refused statement fails with
+  `Error::InvalidArgument`, and the whole write fails with it even if the
+  callback ignores it. So does a statement after one that made SQLite roll
+  back the whole transaction, which would otherwise commit alone. The
+  callback must not call the container, whose lock it holds: a call from
+  the callback's thread fails with `Error::InvalidArgument` (and so does
+  the write; `Encryption::lock` does nothing and `is_unlocked` returns
+  false there), but a call from another thread that the callback waits for
+  cannot be told apart from any other caller, and deadlocks.
 - **One writer at a time.** Reads on both sides run in parallel; a write
   waits for the other side's write, up to the busy timeout. A streamed write
   stores its content in one transaction at the end, and your writes wait for

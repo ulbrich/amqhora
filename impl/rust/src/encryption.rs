@@ -847,13 +847,13 @@ impl Container {
     /// the salt, so it is derived once, never under the lock.
     fn add_secret(&self, secret: Option<Secret<'_>>, label: &str) -> Result<Id> {
         let (wid, now, wrapper) = {
-            let inner = self.guard();
+            let inner = self.guard()?;
             (inner.ids.next_id(), inner.now(), inner.wrapper())
         };
         let (checked, create) = self.view(|i| i.check_add_key(wid, secret, label))?;
         let fresh = if create { Some(wrapper.new_data_key()?) } else { None };
         let kek = wrapper.kek(checked)?;
-        let mut inner = self.guard();
+        let mut inner = self.guard()?;
         let install = inner.transaction(true, |i| {
             let (_, create) = i.check_add_key(wid, secret, label)?;
             // the container's key, else the new one; either may differ from
@@ -885,14 +885,14 @@ impl Container {
             let (found, matched) = find_key(&all, secret)?;
             #[cfg(test)]
             AFTER_DERIVE.with(|h| h.borrow().as_ref().map(|h| h()));
-            let mut inner = self.guard();
+            let mut inner = self.guard()?;
             let now = inner.transaction(false, |i| i.wrapping(matched.id))?;
             if now.is_some_and(|w| w.key_id == matched.key_id && w.wrapped == matched.wrapped) {
                 inner.key = Some(found);
                 return Ok(());
             }
         }
-        let mut inner = self.guard();
+        let mut inner = self.guard()?;
         let found = inner.transaction(false, |i| find_key(&i.wrappings()?, secret).map(|(key, _)| key))?;
         inner.key = Some(found);
         Ok(())
@@ -987,16 +987,22 @@ impl Encryption<'_> {
     /// Forgets the data key, which is wiped. Sealed names, comments and
     /// authors read as empty until the next unlock; reading sealed content
     /// fails with `LOCKED`.
+    /// Called from the callback of a `write_from_with`, it does nothing,
+    /// and the write fails.
     pub fn lock(&self) {
-        self.c.guard().key = None;
+        if let Ok(mut inner) = self.c.guard() {
+            inner.key = None;
+        }
     }
 
     /// Whether this connection holds the data key, and its ID is still the
     /// container's: a key another connection replaced (`rekey_*`) is wiped
     /// and forgotten here, and the container reads as locked. If the file
-    /// cannot be read, it answers from the key held.
+    /// cannot be read, it answers from the key held. Called from the
+    /// callback of a `write_from_with`, it returns false, and the write
+    /// fails.
     pub fn is_unlocked(&self) -> bool {
-        let mut inner = self.c.guard();
+        let Ok(mut inner) = self.c.guard() else { return false };
         let _ = inner.transaction(false, |_| Ok(())); // forgets a stale key
         inner.key.is_some()
     }

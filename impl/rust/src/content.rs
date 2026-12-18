@@ -177,7 +177,7 @@ impl Container {
         // outside the lock: hashing takes time (sealed content is hashed with its key under the lock)
         let sum: [u8; 32] = Sha256::digest(content).into();
         let mut source = Bytes { content, sum };
-        let mut inner = self.guard();
+        let mut inner = self.guard()?;
         let (id, vid, now) = (inner.ids.next_id(), inner.ids.next_id(), inner.now());
         inner.transaction(true, |i| {
             let (create, write) =
@@ -259,12 +259,28 @@ impl Inner {
         media_type: &'a str,
         note: &'a VersionOptions,
     ) -> Result<WritePlan<'a>> {
+        self.check_write_keyed(vid, file, media_type, note, |_| Ok(()))
+    }
+
+    /// [`Inner::check_write`] with `check_key`, a further check of the data
+    /// key the content is to be sealed with (`LOCKED`), where SPECIFICATION
+    /// 3.3 puts it: right after the key is required, before
+    /// `VERSION_TOO_LONG`.
+    pub(crate) fn check_write_keyed<'a>(
+        &'a self,
+        vid: Id,
+        file: Id,
+        media_type: &'a str,
+        note: &'a VersionOptions,
+        check_key: impl FnOnce(Option<&DataKey>) -> Result<()>,
+    ) -> Result<WritePlan<'a>> {
         self.check_new_id(vid)?; // ID_TAKEN, HARD_DELETED
         ensure!(valid_media_type(media_type), Code::InvalidMediaType, "invalid media type");
         ensure!(note.valid_text(), Code::InvalidText, "comment or author too long");
         let n = self.file(file)?; // NOT_FOUND, NOT_A_FILE
         self.check_file_writable(&n)?; // IN_TRASH, NOT_WRITABLE
         let key = if note.sealed { Some(self.require_key()?) } else { None }; // NOT_ENCRYPTED, LOCKED
+        check_key(key)?; // LOCKED
         let label = self.check_next_label(&n)?; // VERSION_TOO_LONG
         Ok(WritePlan {
             file,

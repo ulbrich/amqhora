@@ -2,13 +2,18 @@ package amqhora
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 // Group commit: writes of goroutines at the same time share a commit.
@@ -39,7 +44,7 @@ func crowd(t *testing.T, c *Container, others int, hold time.Duration, name func
 			_, errs[n] = c.CreateFolder(ctx, RootID, name(n))
 		}()
 	}
-	_, err := c.WriteFromWith(ctx, f, strings.NewReader("x"), "text/plain", func(*WriteTx, ID) error {
+	_, err := c.writeFrom(ctx, f, strings.NewReader("x"), "text/plain", func(*WriteTx, ID) error {
 		start.Done()
 		start.Wait()
 		// the others now wait for the lock
@@ -122,7 +127,7 @@ func TestAPanicInAWriteLeavesTheOthersOfItsGroup(t *testing.T) {
 	panicked := make(chan any, 1)
 	go func() {
 		defer func() { panicked <- recover() }()
-		_, _ = c.WriteFromWith(ctx, f, strings.NewReader("x"), "text/plain", func(*WriteTx, ID) error {
+		_, _ = c.writeFrom(ctx, f, strings.NewReader("x"), "text/plain", func(*WriteTx, ID) error {
 			start.Done()
 			start.Wait()
 			time.Sleep(50 * time.Millisecond)
@@ -153,5 +158,170 @@ func TestAPanicInAWriteLeavesTheOthersOfItsGroup(t *testing.T) {
 		t.Fatal("the panicking write left a version")
 	}
 	// and the container works on
+	get[ID](t)(c.Write(ctx, f, []byte("after"), "text/plain"))
+}
+
+// cancelInStatement, if set, is called by the SQL function
+// x_test_cancel, which then waits long enough for the driver to interrupt
+// the statement it runs in, if it does that.
+var cancelInStatement atomic.Pointer[context.CancelFunc]
+
+var registerCancelFunction = sync.OnceFunc(func() {
+	sqlite.MustRegisterScalarFunction("x_test_cancel", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if cancel := cancelInStatement.Load(); cancel != nil {
+			(*cancel)()
+			time.Sleep(100 * time.Millisecond)
+		}
+		return args[0], nil
+	})
+})
+
+// queued runs the functions one after the other in goroutines, each once
+// the one before waits for the lock that the caller holds; it returns at
+// once, and wait waits for all of them.
+func queued(fns ...func()) (wait func()) {
+	var wg sync.WaitGroup
+	for _, fn := range fns {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+		time.Sleep(30 * time.Millisecond)
+	}
+	return wg.Wait
+}
+
+func TestACancelledWriteFailsAloneInItsGroup(t *testing.T) {
+	registerCancelFunction()
+	ctx := context.Background()
+	c := get[*Container](t)(Create(ctx, filepath.Join(t.TempDir(), "c.amqhora"), WithChunkSize(4)))
+	defer c.Close()
+	db := get[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	get[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_t (v TEXT)"))
+	get[sql.Result](t)(db.ExecContext(ctx, "INSERT INTO x_t VALUES ('a')"))
+	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
+	g := get[ID](t)(c.CreateFile(ctx, RootID, "g"))
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cancelInStatement.Store(&cancel)
+	defer cancelInStatement.Store(nil)
+	var folderErr, cancelledErr error
+	var wait func()
+	_, err := c.writeFrom(ctx, f, strings.NewReader("x"), "text/plain", func(*WriteTx, ID) error {
+		wait = queued(func() {
+			_, folderErr = c.CreateFolder(ctx, RootID, "d")
+		}, func() {
+			_, cancelledErr = c.writeFrom(cctx, g, strings.NewReader("y"), "text/plain", func(tx *WriteTx, _ ID) error {
+				_, err := tx.Exec(cctx, "UPDATE x_t SET v = x_test_cancel(v)")
+				return err
+			})
+		})
+		return nil
+	})
+	wait()
+	if err != nil || folderErr != nil {
+		t.Fatalf("the others of the group failed: %v, %v", err, folderErr)
+	}
+	if !errors.Is(cancelledErr, context.Canceled) {
+		t.Fatalf("the cancelled write returned %v", cancelledErr)
+	}
+	if n := get[Node](t)(c.Node(ctx, f)); n.Head == nil {
+		t.Fatal("the first write is gone")
+	}
+	if n := get[Node](t)(c.Node(ctx, g)); n.Head != nil {
+		t.Fatal("the cancelled write left a version")
+	}
+	get[Node](t)(c.NodeAt(ctx, "/d"))
+}
+
+// A write whose checks fail on the uncommitted changes of its group reports
+// that only if they commit.
+func TestAFailedCheckHoldsOnlyIfTheGroupCommits(t *testing.T) {
+	for _, streamed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streamed=%v", streamed), func(t *testing.T) {
+			ctx := context.Background()
+			c := get[*Container](t)(Create(ctx, filepath.Join(t.TempDir(), "n.amqhora"), WithChunkSize(4)))
+			defer c.Close()
+			db := get[*sql.DB](t)(c.OpenAppDB(ctx))
+			defer db.Close()
+			// a row that breaks a deferred foreign key makes the commit fail
+			get[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_p (id INTEGER PRIMARY KEY)"))
+			get[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_c (p INTEGER REFERENCES x_p(id) DEFERRABLE INITIALLY DEFERRED)"))
+			var second ID
+			var secondErr error
+			var wait func()
+			_, err := c.createFileFrom(ctx, RootID, "foo", strings.NewReader("x"), "text/plain",
+				func(tx *WriteTx, _, _ ID) error {
+					if _, err := tx.Exec(ctx, "INSERT INTO x_c VALUES (1)"); err != nil {
+						return err
+					}
+					wait = queued(func() {
+						if streamed {
+							second, secondErr = c.CreateFileFrom(ctx, RootID, "foo", strings.NewReader("y"), "text/plain")
+						} else {
+							second, secondErr = c.CreateFolder(ctx, RootID, "foo")
+						}
+					})
+					return nil
+				})
+			wait()
+			if err == nil {
+				t.Fatal("the group committed")
+			}
+			if errors.Is(secondErr, ErrNameTaken) {
+				t.Fatal("NAME_TAKEN for a name that was never committed")
+			}
+			foo, fooErr := c.NodeAt(ctx, "/foo")
+			if streamed {
+				// checked again once the group failed, so it went on
+				ok(t, secondErr)
+				if ok(t, fooErr); foo.ID != second {
+					t.Fatalf("/foo is %v, not %v", foo.ID, second)
+				}
+			} else if secondErr == nil || !errors.Is(fooErr, ErrNotFound) {
+				t.Fatalf("got %v, and /foo: %v", secondErr, fooErr)
+			}
+		})
+	}
+}
+
+// After SQLite rolled back the whole transaction (here on an interrupt), a
+// statement of the callback would commit on its own: it is refused.
+func TestNoStatementAfterTheTransactionIsGone(t *testing.T) {
+	registerCancelFunction()
+	ctx := context.Background()
+	c := get[*Container](t)(Create(ctx, filepath.Join(t.TempDir(), "r.amqhora"), WithChunkSize(4)))
+	defer c.Close()
+	db := get[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	get[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_t (v TEXT)"))
+	get[sql.Result](t)(db.ExecContext(ctx, "INSERT INTO x_t VALUES ('a')"))
+	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
+	cctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cancelInStatement.Store(&cancel)
+	defer cancelInStatement.Store(nil)
+	var interrupted, after error
+	_, err := c.writeFrom(ctx, f, strings.NewReader("x"), "text/plain", func(tx *WriteTx, _ ID) error {
+		_, interrupted = tx.Exec(cctx, "UPDATE x_t SET v = x_test_cancel(v)")
+		_, after = tx.Exec(ctx, "INSERT INTO x_t VALUES ('z')")
+		return nil
+	})
+	if interrupted == nil {
+		t.Skip("the statement was not interrupted")
+	}
+	if !errors.Is(after, ErrInvalidArgument) || err == nil {
+		t.Fatalf("the statement after: %v; the write: %v", after, err)
+	}
+	var n int
+	ok(t, db.QueryRowContext(ctx, "SELECT count(*) FROM x_t WHERE v = 'z'").Scan(&n))
+	if n != 0 {
+		t.Fatal("the statement after the rollback committed alone")
+	}
+	if node := get[Node](t)(c.Node(ctx, f)); node.Head != nil {
+		t.Fatal("the write left a version")
+	}
 	get[ID](t)(c.Write(ctx, f, []byte("after"), "text/plain"))
 }

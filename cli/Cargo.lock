@@ -72,6 +72,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "getrandom",
+ "libc",
  "rpassword",
  "rusqlite",
  "serde",

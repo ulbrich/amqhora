@@ -25,6 +25,23 @@ type dbConn struct {
 	*sql.Conn
 	stmts map[string]*sql.Stmt
 	busy  map[string]bool
+	// shielded, if set, reports that a statement must not be interrupted:
+	// see uninterrupted
+	shielded func() bool
+}
+
+// uninterrupted is ctx for a statement, but one that its end does not
+// interrupt while shielded reports true. The driver interrupts a statement
+// when its context ends (sqlite3_interrupt), and SQLite then may roll back
+// the whole transaction, which in a group of writes (commit.go) holds the
+// writes of others. A statement shielded so runs to its end; one whose
+// context has already ended fails before it starts, as before, so a write
+// whose context ends fails at its next statement, alone.
+func (d *dbConn) uninterrupted(ctx context.Context) context.Context {
+	if d.shielded != nil && ctx.Err() == nil && d.shielded() {
+		return context.WithoutCancel(ctx)
+	}
+	return ctx
 }
 
 func newDBConn(conn *sql.Conn) *dbConn {
@@ -67,6 +84,7 @@ func (d *dbConn) stmt(ctx context.Context, query string) *sql.Stmt {
 }
 
 func (d *dbConn) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	ctx = d.uninterrupted(ctx)
 	if s := d.stmt(ctx, query); s != nil {
 		return s.ExecContext(ctx, args...)
 	}
@@ -76,6 +94,7 @@ func (d *dbConn) ExecContext(ctx context.Context, query string, args ...any) (sq
 // QueryRowContext is safe with the cache: Scan reads the row and resets the
 // statement before anything else runs.
 func (d *dbConn) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	ctx = d.uninterrupted(ctx)
 	if s := d.stmt(ctx, query); s != nil {
 		return s.QueryRowContext(ctx, args...)
 	}
@@ -85,6 +104,7 @@ func (d *dbConn) QueryRowContext(ctx context.Context, query string, args ...any)
 // query is QueryContext through the cache. The caller must call done, which
 // closes the rows, before it runs the same SQL again.
 func (d *dbConn) query(ctx context.Context, query string, args ...any) (rows *sql.Rows, done func(), err error) {
+	ctx = d.uninterrupted(ctx)
 	s := d.stmt(ctx, query)
 	if s == nil {
 		rows, err = d.Conn.QueryContext(ctx, query, args...)
@@ -102,6 +122,11 @@ func (d *dbConn) query(ctx context.Context, query string, args ...any) (rows *sq
 		rows.Close()
 		delete(d.busy, query)
 	}, nil
+}
+
+// QueryContext is sql.Conn's, with uninterrupted.
+func (d *dbConn) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return d.Conn.QueryContext(d.uninterrupted(ctx), query, args...)
 }
 
 // forget closes every cached statement.

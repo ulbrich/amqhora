@@ -203,14 +203,29 @@ impl Failure {
         self
     }
 
-    /// The same failure with the ID of the node the library named as its
-    /// subject replaced by the node's path (`/` for the root), which says
-    /// more to a person. An ID whose node cannot be found stays as it is.
+    /// The same failure with every node ID in its message replaced by the
+    /// node's path (`/` for the root), which says more to a person: the
+    /// subject the library named, and any other ID of a node the message
+    /// holds (`no node of that name in <ID>` names the folder looked in).
+    /// An ID that names no node (a version's, a key's) stays as it is, and
+    /// so does the ID of a sealed name shown as `?<ID>`.
     pub fn with_paths(mut self, c: &amqhora::Container) -> Failure {
-        if let Some(id) = self.subject
-            && let Ok(path) = c.path_of(id)
-        {
-            self.message = self.message.replace(&id.to_string(), &shown(&path));
+        let mut ids: Vec<amqhora::Id> = self.subject.into_iter().collect();
+        ids.extend(ids_in(&self.message));
+        ids.dedup();
+        for id in ids {
+            let Ok(path) = crate::paths::path_of(c, id) else { continue };
+            let id = id.to_string();
+            let mut out = String::with_capacity(self.message.len());
+            let mut rest = self.message.as_str();
+            while let Some(at) = rest.find(&id) {
+                out.push_str(&rest[..at]);
+                // `?<ID>` is how a sealed name shows while locked
+                out.push_str(if rest[..at].ends_with('?') { &id } else { &path });
+                rest = &rest[at + id.len()..];
+            }
+            out.push_str(rest);
+            self.message = out;
         }
         self
     }
@@ -280,6 +295,33 @@ impl Failure {
     }
 }
 
+/// The IDs in `text`: words of 36 characters in the form of a UUID
+/// (`8-4-4-4-12` hex digits), in the order they appear.
+fn ids_in(text: &str) -> Vec<amqhora::Id> {
+    let b = text.as_bytes();
+    let mut ids = Vec::new();
+    let mut i = 0;
+    while i + 36 <= b.len() {
+        let word = &b[i..i + 36];
+        let shaped = word.iter().enumerate().all(|(k, c)| match k {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        });
+        let alone = |j: Option<&u8>| !j.is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'-');
+        if shaped
+            && alone(i.checked_sub(1).and_then(|j| b.get(j)))
+            && alone(b.get(i + 36))
+            && let Ok(id) = std::str::from_utf8(word).unwrap_or_default().parse()
+        {
+            ids.push(id);
+            i += 36;
+        } else {
+            i += 1;
+        }
+    }
+    ids
+}
+
 /// A container path as messages show it: with a leading `/`.
 pub fn shown(path: &str) -> String {
     if path.starts_with('/') { path.to_string() } else { format!("/{path}") }
@@ -334,6 +376,16 @@ mod tests {
         assert_eq!(code(E::Signing("x".into())), "SIGNING");
         assert_eq!(code(E::Signer("x".into())), "SIGNER");
         assert_eq!(code(E::Internal("x".into())), "INTERNAL");
+    }
+
+    // Words shaped like UUIDs, alone: not inside a longer word.
+    #[test]
+    fn ids_in_messages() {
+        let id = "01a2866c-9d09-7ab6-b790-736fc330ca74";
+        assert_eq!(super::ids_in(&format!("in {id}, and ?{id}")).len(), 2);
+        assert!(super::ids_in(&format!("x{id}")).is_empty());
+        assert!(super::ids_in(&format!("{id}-1")).is_empty());
+        assert!(super::ids_in("no node of that name in /Docs").is_empty());
     }
 
     #[test]

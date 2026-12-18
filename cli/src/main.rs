@@ -73,10 +73,26 @@ fn execute(
     let locations = check_locations(&command)?;
     match command {
         Cmd::Init(a) => commands::init(&file, a),
-        command => match amqhora::Container::open(&file, amqhora::OpenOptions::new()) {
+        command => match amqhora::Container::open(&file, open_options(&command)) {
             Err(e) => Err(Failure::from(e).at(&file.display().to_string())),
-            Ok(c) => run(&c, &file, command, locations).map_err(|f| f.with_paths(&c)),
+            Ok(c) => match run(&c, &file, command, locations) {
+                Ok(Report::Failed { text, json, failure }) => {
+                    Ok(Report::Failed { text, json, failure: failure.with_paths(&c) })
+                }
+                result => result.map_err(|f| f.with_paths(&c)),
+            },
         },
+    }
+}
+
+/// How `command` opens the container: `mcp --read-only` opens it read-only,
+/// so that the file is never written, not even by a tool that slipped
+/// through the check of the command it runs.
+fn open_options(command: &Cmd) -> amqhora::OpenOptions {
+    let options = amqhora::OpenOptions::new();
+    match command {
+        Cmd::Mcp(a) if a.read_only => options.read_only(true),
+        _ => options,
     }
 }
 

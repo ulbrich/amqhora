@@ -10,6 +10,7 @@ import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
@@ -447,6 +448,91 @@ class StreamingTest {
         }
     }
 
+    // The data key's check of a streamed write is part of the key check, right before VERSION_TOO_LONG (SPECIFICATION
+    // 3.3): a new data key while staging is LOCKED, also if the version string became too long meanwhile.
+    @Test
+    fun aChangedKeyComesBeforeVersionTooLong() {
+        val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+        c.use {
+            c.encryption.addPassword("pw")
+            val f = c.createFile(Id.ROOT, "a")
+            c.setKeepCopies(f, null)
+            // a head whose string has 253 bytes: the next one, …1.2, fits; a branch from it, …1.1.1, does not
+            var head = c.write(f, "v".toByteArray(), "text/plain")
+            while (c.version(head).label.length < 253) {
+                c.write(f, "w".toByteArray(), "text/plain")
+                c.setHead(f, head)
+                head = c.write(f, "b".toByteArray(), "text/plain")
+            }
+            assertEquals(253, c.version(head).label.length)
+            val source =
+                Meddler(text.inputStream()) {
+                    c.write(f, "x".toByteArray(), "text/plain")
+                    c.setHead(f, head)
+                    c.encryption.rekeyWithPassword("pw2")
+                }
+            assertCode(Code.LOCKED) { c.writeFrom(f, source, "text/plain", VersionOptions(sealed = true)) }
+            // the string alone is too long now
+            assertCode(Code.VERSION_TOO_LONG) {
+                c.writeFrom(f, text.inputStream(), "text/plain", VersionOptions(sealed = true))
+            }
+        }
+    }
+
+    // An error of this library that the source of a streamed write throws inside a ContentReadException, as a
+    // ContentReader does, comes out of the write as it is, with its code.
+    @Test
+    fun aStreamedWriteKeepsTheSourcesOwnError() {
+        val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+        c.use {
+            val f = c.createFile(Id.ROOT, "a")
+            val notFound = assertFailsWith<FormatException> { c.node(Id.parse("00000000-0000-7000-8000-000000000001")) }
+            assertEquals(Code.NOT_FOUND, notFound.formatCode)
+            for (error in listOf(notFound, ContentChangedException())) {
+                fun failing() = java.io.SequenceInputStream(
+                    "abcdefgh".byteInputStream(),
+                    object : InputStream() {
+                        override fun read(): Int = throw ContentReadException(error)
+                    },
+                )
+                assertEquals(error, assertFails { c.writeFrom(f, failing(), "text/plain") }, "writeFrom")
+                assertEquals(error, assertFails { c.createFileFrom(Id.ROOT, "b", failing(), "text/plain") }, "create")
+            }
+            // a reader of this library whose content went
+            val g = c.createFile(Id.ROOT, "c")
+            c.write(g, text, "text/plain")
+            c.openReader(g).use { r ->
+                c.encryption.addPassword("pw")
+                c.encryption.seal(g)
+                assertFailsWith<ContentChangedException> { c.writeFrom(f, r, "text/plain") }
+            }
+            assertTrue(c.versions(f).isEmpty())
+            assertEquals(listOf("a", "c"), c.children(Id.ROOT).map { it.name })
+        }
+    }
+
+    // A container opened read-only refuses a streamed write before it reads the input: its first checks run in a
+    // write transaction, which SQLite refuses.
+    @Test
+    fun streamedWritesOfAReadOnlyContainerFailBeforeTheyRead() {
+        val (c, path) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
+        val f = c.use { it.createFile(Id.ROOT, "a") }
+        Container.open(path, OpenOptions(readOnly = true)).use { r ->
+            var reads = 0
+
+            fun input() = object : InputStream() {
+                override fun read(): Int {
+                    reads++
+                    return -1
+                }
+            }
+            assertFailsWith<DatabaseException> { r.writeFrom(f, input(), "text/plain") }
+            assertFailsWith<DatabaseException> { r.createFileFrom(Id.ROOT, "b", input(), "text/plain") }
+            assertFailsWith<DatabaseException> { r.writeFromWith(f, input(), "text/plain") { _, _ -> } }
+            assertEquals(0, reads)
+        }
+    }
+
     // Content that goes while a reader reads it (here: seal replaces it) ends the reader with ContentChanged, not
     // CORRUPT.
     @Test
@@ -707,7 +793,7 @@ class StreamingTest {
                 var kept: WriteTx? = null
                 c.writeFromWith(f, ByteArrayInputStream("z".toByteArray()), "text/plain") { tx, _ -> kept = tx }
                 assertFailsWith<IllegalStateException> { kept!!.execute("DELETE FROM x_test_tags") }
-                assertFailsWith<IllegalStateException> {
+                assertFailsWith<InvalidArgumentException> {
                     c.writeFromWith(f, ByteArrayInputStream("z".toByteArray()), "text/plain") { _, _ -> c.node(f) }
                 }
                 assertEquals(listOf("first;", "second;"), app.tags())

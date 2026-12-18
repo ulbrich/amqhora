@@ -210,6 +210,7 @@ final class DamagedArchiveException extends AmqhoraFailure {
 /// hold: one with `\ : * ? " < > |`, ending in a dot or space, a name
 /// Windows reserves (`CON`, `nul.txt`), two that differ only in case, or one
 /// that clashes with another in this file system. Nothing was written.
+/// `portableName` and `portableNameKey` tell beforehand.
 final class UnportableNameException extends AmqhoraFailure {
   const UnportableNameException(this.message, this.path);
 

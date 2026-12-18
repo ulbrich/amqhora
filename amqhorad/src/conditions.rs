@@ -3,11 +3,13 @@
 
 use crate::objects::ObjectInfo;
 
-/// An entity tag in a condition: one value, or `*` for any.
+/// An entity tag in a condition: one value, several, or `*` for any.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tag {
     Any,
     Value(String),
+    /// A list, as HTTP headers give it; quotes taken off.
+    Values(Vec<String>),
 }
 
 impl Tag {
@@ -16,7 +18,29 @@ impl Tag {
             (_, None) => false,
             (Tag::Any, Some(_)) => true,
             (Tag::Value(v), Some(i)) => v.trim_matches('"') == i.etag,
+            (Tag::Values(vs), Some(i)) => vs.contains(&i.etag),
         }
+    }
+
+    /// The tags of an `If-Match` (`strong`) or `If-None-Match` header: `*`,
+    /// or a list of entity tags. The server's tags are strong, so a weak tag
+    /// (`W/"…"`) never matches in `If-Match`, and matches as the same tag
+    /// in `If-None-Match` (RFC 9110, section 8.8.3.2).
+    pub fn parse(header: &str, strong: bool) -> Tag {
+        if header.trim() == "*" {
+            return Tag::Any;
+        }
+        let values = header
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| match t.strip_prefix("W/") {
+                Some(_) if strong => None,
+                Some(weak) => Some(weak.trim_matches('"').to_string()),
+                None => Some(t.trim_matches('"').to_string()),
+            })
+            .collect();
+        Tag::Values(values)
     }
 }
 
@@ -88,6 +112,7 @@ mod tests {
             etag: etag.into(),
             media_type: "a/b".into(),
             modified: modified_s * 1000 + 999,
+            sealed: false,
             headers: Default::default(),
         }
     }
@@ -125,5 +150,19 @@ mod tests {
         assert_eq!(m.write(Some(&i)), Verdict::Proceed);
         assert_eq!(m.write(None), Verdict::Failed);
         assert!(m.any() && !Conditions::default().any());
+    }
+
+    #[test]
+    fn header_lists() {
+        let i = info("abc", 100);
+        let m = |h: &str| Conditions { if_match: Some(Tag::parse(h, true)), ..Default::default() };
+        let n = |h: &str| Conditions { if_none_match: Some(Tag::parse(h, false)), ..Default::default() };
+        assert_eq!(m("*").write(Some(&i)), Verdict::Proceed);
+        assert_eq!(m("\"x\", \"abc\"").write(Some(&i)), Verdict::Proceed);
+        assert_eq!(m("W/\"abc\"").write(Some(&i)), Verdict::Failed, "weak tags never match strongly");
+        assert_eq!(m("\"x\"").write(Some(&i)), Verdict::Failed);
+        assert_eq!(n("W/\"abc\"").write(Some(&i)), Verdict::Failed);
+        assert_eq!(n("\"x\"").write(Some(&i)), Verdict::Proceed);
+        assert_eq!(n("*").write(None), Verdict::Proceed);
     }
 }

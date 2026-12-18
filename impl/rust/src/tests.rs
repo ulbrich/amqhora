@@ -40,7 +40,7 @@ fn error_inside_a_transaction_rolls_back() {
         .unwrap_err();
     assert!(err.is(Code::Corrupt));
     assert_eq!(c.maintenance().dump().unwrap(), before);
-    assert!(c.guard().conn.is_autocommit(), "a transaction is still open");
+    assert!(c.guard().unwrap().conn.is_autocommit(), "a transaction is still open");
 }
 
 #[test]
@@ -48,7 +48,7 @@ fn damaged_size_does_not_exhaust_memory() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();
     let f = c.create_file(Id::ROOT, "f").unwrap();
     c.write(f, b"x", "text/plain", VersionOptions::new()).unwrap();
-    c.guard().conn.execute("UPDATE blobs SET size = 1 << 50", []).unwrap();
+    c.guard().unwrap().conn.execute("UPDATE blobs SET size = 1 << 50", []).unwrap();
     assert!(c.read(f).unwrap_err().is(Code::Corrupt));
 }
 
@@ -57,7 +57,7 @@ fn a_missing_blob_is_corrupt() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();
     let f = c.create_file(Id::ROOT, "f").unwrap();
     c.write(f, b"x", "text/plain", VersionOptions::new()).unwrap();
-    let inner = c.guard();
+    let inner = c.guard().unwrap();
     inner.conn.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM blobs; PRAGMA foreign_keys = ON").unwrap();
     drop(inner);
     assert!(c.versions(f).unwrap_err().is(Code::Corrupt));
@@ -98,7 +98,7 @@ fn subtree_walks_use_the_optimisation_indexes() {
 #[test]
 fn connection_settings() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-    let inner = c.guard();
+    let inner = c.guard().unwrap();
     let on = |pragma: &str| -> i64 { inner.conn.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0)).unwrap() };
     assert_eq!((on("foreign_keys"), on("trusted_schema"), on("secure_delete")), (1, 0, 1));
     // defensive: the schema cannot be written directly
@@ -123,7 +123,7 @@ fn cached_statements_stay_compiled() {
         versions.push(c.write(f, format!("content {k}").as_bytes(), "text/plain", VersionOptions::new()).unwrap());
     }
     let sql = format!("{} WHERE v.id = ?", crate::rows::VERSION_SELECT);
-    let inner = c.guard();
+    let inner = c.guard().unwrap();
     inner.conn.execute_batch("CREATE TABLE temp.t (x); DROP TABLE temp.t").unwrap();
     for v in &versions {
         let mut stmt = inner.conn.prepare_cached(&sql).unwrap();
@@ -298,9 +298,9 @@ fn failed_key_change_keeps_the_old_key() {
         } else {
             "DROP TRIGGER IF EXISTS temp.refuse"
         };
-        c.guard().conn.execute_batch(sql).unwrap();
+        c.guard().unwrap().conn.execute_batch(sql).unwrap();
     };
-    let key_id = || c.guard().key.as_ref().map(|k| k.id);
+    let key_id = || c.guard().unwrap().key.as_ref().map(|k| k.id);
 
     refuse(true);
     assert!(c.encryption().add_password("pw", "").is_err());
@@ -329,7 +329,7 @@ fn rekey_rejects_a_sealed_name_that_is_not_utf8() {
     c.encryption().add_password("pw", "").unwrap();
     let f = c.create_file_with(Id::ROOT, "f", crate::NodeOptions::new().sealed_name(true)).unwrap();
     let bad = {
-        let inner = c.guard();
+        let inner = c.guard().unwrap();
         let bad = inner
             .seal_for(inner.key().unwrap(), &crate::encryption::seal_context("nodes.name", &[&f.0]), b"\xff\xfename")
             .unwrap();
@@ -338,7 +338,7 @@ fn rekey_rejects_a_sealed_name_that_is_not_utf8() {
     };
     assert!(c.encryption().rekey_with_password("pw2", "").unwrap_err().is(Code::Corrupt));
     let stored: Vec<u8> =
-        c.guard().conn.query_row("SELECT name FROM nodes WHERE id = ?", [f.sql()], |r| r.get(0)).unwrap();
+        c.guard().unwrap().conn.query_row("SELECT name FROM nodes WHERE id = ?", [f.sql()], |r| r.get(0)).unwrap();
     assert_eq!(stored, bad, "the failed rekey changed the name");
     c.encryption().lock();
     c.encryption().unlock("pw").unwrap();
@@ -356,7 +356,7 @@ fn rekey_rejects_sealed_text_that_is_not_utf8() {
         let options = VersionOptions::new().sealed(true).comment("note").author("me");
         let v = c.write(f, b"x", "text/plain", options).unwrap();
         let bad = {
-            let inner = c.guard();
+            let inner = c.guard().unwrap();
             let bad =
                 inner.seal_for(inner.key().unwrap(), &crate::rows::version_context(column, v), b"\xff\xfe").unwrap();
             inner.conn.execute(&format!("UPDATE versions SET {column} = ? WHERE id = ?"), params![bad, v]).unwrap();
@@ -373,6 +373,7 @@ fn rekey_rejects_sealed_text_that_is_not_utf8() {
         c.encryption().unlock("pw").unwrap();
         let stored: Vec<u8> = c
             .guard()
+            .unwrap()
             .conn
             .query_row(&format!("SELECT {column} FROM versions WHERE id = ?"), [v.sql()], |r| r.get(0))
             .unwrap();
@@ -395,7 +396,7 @@ fn sealed_name_that_is_not_a_valid_name() {
         let f = c.create_file_with(Id::ROOT, "x", crate::NodeOptions::new().sealed_name(true)).unwrap();
         c.write(f, b"owned", "text/plain", VersionOptions::new()).unwrap();
         {
-            let inner = c.guard();
+            let inner = c.guard().unwrap();
             let sealed =
                 inner.seal_for(inner.key().unwrap(), &crate::encryption::name_context(f), bad.as_bytes()).unwrap();
             inner.conn.execute("UPDATE nodes SET name = ? WHERE id = ?", params![sealed, f]).unwrap();
@@ -430,12 +431,16 @@ fn dump_keeps_a_payload_that_is_not_utf8() {
         c.maintenance().dump().unwrap().to_json()["signatures"][0]["payload"],
         String::from_utf8(good).unwrap().as_str()
     );
-    c.guard().conn.execute("UPDATE signatures SET payload = x'7bff7d' WHERE id = ?", [sig.sql()]).unwrap();
+    c.guard().unwrap().conn.execute("UPDATE signatures SET payload = x'7bff7d' WHERE id = ?", [sig.sql()]).unwrap();
     let dump = c.maintenance().dump().unwrap();
     assert_eq!(dump.signatures[0].payload, b"{\xff}");
     assert_eq!(dump.to_json()["signatures"][0]["payload"], "{\u{fffd}}");
     // a truncated sequence is one U+FFFD, a surrogate three
-    c.guard().conn.execute("UPDATE signatures SET payload = x'e28241eda080' WHERE id = ?", [sig.sql()]).unwrap();
+    c.guard()
+        .unwrap()
+        .conn
+        .execute("UPDATE signatures SET payload = x'e28241eda080' WHERE id = ?", [sig.sql()])
+        .unwrap();
     let dump = c.maintenance().dump().unwrap();
     assert_eq!(dump.signatures[0].payload, b"\xe2\x82A\xed\xa0\x80");
     assert_eq!(dump.to_json()["signatures"][0]["payload"], "\u{fffd}A\u{fffd}\u{fffd}\u{fffd}");
@@ -461,12 +466,13 @@ fn failed_create_file_with_content_leaves_nothing() {
     assert!(create("bad").unwrap_err().is(Code::InvalidMediaType));
     assert_eq!(c.maintenance().dump().unwrap(), before, "the failed write checks left changes");
     c.guard()
+        .unwrap()
         .conn
         .execute_batch("CREATE TEMP TRIGGER fail BEFORE INSERT ON main.versions BEGIN SELECT RAISE(ABORT, 'boom'); END")
         .unwrap();
     assert!(create("text/plain").is_err());
     assert_eq!(c.maintenance().dump().unwrap(), before, "the injected failure left changes");
-    c.guard().conn.execute_batch("DROP TRIGGER temp.fail").unwrap();
+    c.guard().unwrap().conn.execute_batch("DROP TRIGGER temp.fail").unwrap();
     let f = create("text/plain").unwrap();
     let v = c.version(c.node(f).unwrap().head.unwrap()).unwrap();
     assert_eq!((v.label.as_str(), v.comment.as_deref()), ("1", Some("first")));
@@ -476,7 +482,7 @@ fn failed_create_file_with_content_leaves_nothing() {
 /// The nonces of every value sealed with the data key: names, comments,
 /// authors, content chunks and previews.
 fn sealed_nonces(c: &Container) -> Vec<Vec<u8>> {
-    let inner = c.guard();
+    let inner = c.guard().unwrap();
     let mut out = Vec::new();
     for sql in [
         "SELECT name FROM nodes WHERE typeof(name) = 'blob'",
@@ -723,10 +729,10 @@ fn adding_a_secret_wraps_the_current_data_key() {
     assert_eq!(random.rekeys.load(SeqCst), 0, "draws without the lock for a key");
     c.encryption().add_password("pw", "").unwrap();
     assert_eq!(random.rekeys.load(SeqCst), 1, "draws without the lock for a password: the salt");
-    let key = c.guard().key.as_ref().unwrap().id;
+    let key = c.guard().unwrap().key.as_ref().unwrap().id;
     c.encryption().lock();
     c.encryption().unlock("pw").unwrap();
-    assert_eq!(c.guard().key.as_ref().unwrap().id, key, "the new password unwraps the current data key");
+    assert_eq!(c.guard().unwrap().key.as_ref().unwrap().id, key, "the new password unwraps the current data key");
 }
 
 // Unlocking installs a key only if the wrapping that unwrapped it is still
@@ -759,8 +765,12 @@ fn unlock_derives_again_when_the_wrapping_changes() {
         crate::encryption::AFTER_DERIVE.with(|h| h.borrow_mut().take());
         result.unwrap();
         assert_eq!(derived.get(), (rekeys + 1).min(2), "{rekeys} rekeys: derivations without the lock");
-        let key = c.guard().key.as_ref().unwrap().id;
-        assert_eq!(Some(key), other.guard().key.as_ref().map(|k| k.id), "{rekeys} rekeys: not the current key");
+        let key = c.guard().unwrap().key.as_ref().unwrap().id;
+        assert_eq!(
+            Some(key),
+            other.guard().unwrap().key.as_ref().map(|k| k.id),
+            "{rekeys} rekeys: not the current key"
+        );
     }
 }
 
@@ -795,4 +805,91 @@ fn a_sealed_import_while_locked_reads_only_the_first_file() {
     assert_eq!(r.unwrap_err().code(), Some(Code::Locked));
     assert_eq!(source.opened.get(), 1, "files read");
     assert!(c.children(Id::ROOT).unwrap().is_empty());
+}
+
+/// A container in a temporary file with an app table `x_t` holding one row,
+/// and a flag that interrupts every statement of its connection while set.
+fn interruptible() -> (Container, tempfile::TempDir, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Container::create(dir.path().join("i.amqhora"), CreateOptions::new()).unwrap();
+    c.guard().unwrap().conn.execute_batch("CREATE TABLE x_t (v TEXT); INSERT INTO x_t VALUES ('a');").unwrap();
+    let interrupt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = interrupt.clone();
+    c.guard().unwrap().conn.progress_handler(1, Some(move || flag.load(std::sync::atomic::Ordering::SeqCst))).unwrap();
+    (c, dir, interrupt)
+}
+
+/// A statement of a callback that SQLite interrupts, and an UPDATE answers
+/// that by rolling back the whole transaction.
+fn interrupted_update(tx: &crate::WriteTx<'_>, interrupt: &std::sync::atomic::AtomicBool) -> crate::Result<usize> {
+    // the first statement reads the names of the tables
+    tx.execute("SELECT count(*) FROM x_t", []).unwrap();
+    interrupt.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = tx.execute("UPDATE x_t SET v = v || 'y'", []);
+    interrupt.store(false, std::sync::atomic::Ordering::SeqCst);
+    r
+}
+
+// When SQLite rolls back the transaction of a group, the group fails at
+// once: a later write neither commits on its own nor fails although
+// committed.
+#[test]
+fn a_group_whose_transaction_sqlite_rolled_back_fails_at_once() {
+    use std::thread;
+    use std::time::Duration;
+    let (c, _dir, interrupt) = interruptible();
+    let f = c.create_file(Id::ROOT, "f").unwrap();
+    let g = c.create_file(Id::ROOT, "g").unwrap();
+    // the first write waits as long as it can for its group's commit, so
+    // that the third takes the lock after the second, before the first
+    c.assume_commits_take(Duration::from_secs(1));
+    let (first, interrupted, after) = thread::scope(|s| {
+        let (c, interrupt) = (&c, &interrupt);
+        let mut second = None;
+        let first = c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |_, _| {
+            second = Some(s.spawn(move || {
+                let mut third = None;
+                let interrupted = c.write_from_with(g, &b"y"[..], "text/plain", VersionOptions::new(), |tx, _| {
+                    third = Some(s.spawn(move || c.create_folder(Id::ROOT, "d")));
+                    // the third now waits for the lock, and the first does
+                    // not yet: it waits up to 10 ms for its group's commit
+                    thread::sleep(Duration::from_millis(2));
+                    interrupted_update(tx, interrupt)
+                });
+                (interrupted, third.unwrap())
+            }));
+            // the second now waits for the lock
+            thread::sleep(Duration::from_millis(30));
+            Ok(())
+        });
+        let (interrupted, third) = second.unwrap().join().unwrap();
+        (first, interrupted, third.join().unwrap())
+    });
+    assert!(interrupted.is_err(), "{interrupted:?}");
+    // every write that returned is there, and only those
+    assert_eq!(first.is_ok(), c.node(f).unwrap().head.is_some(), "the first write: {first:?}");
+    assert_eq!(after.is_ok(), c.node_at("/d").is_ok(), "the write after: {after:?}");
+    assert!(after.is_ok(), "{after:?}");
+    assert_eq!(c.node(g).unwrap().head, None);
+    assert!(c.guard().unwrap().conn.is_autocommit());
+}
+
+// After SQLite rolled back the whole transaction, a statement of the
+// callback would commit on its own: it is refused.
+#[test]
+fn no_statement_after_the_transaction_is_gone() {
+    let (c, _dir, interrupt) = interruptible();
+    let f = c.create_file(Id::ROOT, "f").unwrap();
+    let mut after = None;
+    let written = c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |tx, _| {
+        assert!(interrupted_update(tx, &interrupt).is_err());
+        after = Some(tx.execute("INSERT INTO x_t VALUES ('z')", []));
+        Ok(())
+    });
+    assert!(matches!(after, Some(Err(crate::Error::InvalidArgument(_)))), "{after:?}");
+    assert!(written.is_err());
+    let z: i64 = c.guard().unwrap().conn.query_row("SELECT count(*) FROM x_t WHERE v = 'z'", [], |r| r.get(0)).unwrap();
+    assert_eq!(z, 0, "the statement after the rollback committed alone");
+    assert_eq!(c.node(f).unwrap().head, None);
+    c.write(f, b"after", "text/plain", VersionOptions::new()).unwrap();
 }

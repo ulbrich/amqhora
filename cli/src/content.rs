@@ -140,6 +140,11 @@ struct PutFile {
     size: u64,
     media_type: String,
     same_content: bool,
+    /// Whether the new version is sealed.
+    sealed: bool,
+    /// Whether it is plain though the version before is sealed: no key was
+    /// at hand.
+    unsealed: bool,
 }
 
 /// What `cp` to the host reports.
@@ -326,12 +331,12 @@ impl Put<'_> {
             (None, Some(v)) => v.media_type.clone(),
             (None, None) => guess_media_type(name).to_string(),
         };
-        let sealed = seal_version(c, self.a, previous.as_ref(), None, path)?;
+        let sealing = seal_version(c, self.a, previous.as_ref(), None, path)?;
         let seal_name = existing.is_none() && self.a.seal;
         if seal_name {
             crate::unlock::need(c, "sealing a name needs the key").map_err(|f| f.at(path))?;
         }
-        let options = version_options(self.a, sealed);
+        let options = version_options(self.a, sealing.sealed);
         let reader: Box<dyn Read> = match source {
             Source::Stdin => Box::new(io::stdin().lock()),
             Source::Local(p) | Source::Dir(p, _) => Box::new(fs::File::open(p).map_err(|e| Failure::from(e).local(p))?),
@@ -374,6 +379,10 @@ impl Put<'_> {
             }
             (Some(_), None) => format!("updated {path}: version {}, {} bytes\n", v.label, v.size),
         });
+        if sealing.unsealed {
+            // the line above ends in a newline: the note goes before it
+            self.text.insert_str(self.text.len() - 1, " (not sealed)");
+        }
         self.files.push(PutFile {
             local: source.shown(),
             path: path.to_string(),
@@ -383,6 +392,8 @@ impl Put<'_> {
             size: v.size,
             media_type: v.media_type.clone(),
             same_content: same.is_some(),
+            sealed: v.sealed,
+            unsealed: sealing.unsealed,
         });
         Ok(())
     }
@@ -478,6 +489,17 @@ pub fn get(c: &Container, file: &Path, a: &CpArgs, sources: &[&str], local: &str
         files.push(GotFile { path, local: target.display().to_string(), size });
     }
     Report::new("", &GetReport { files })
+}
+
+/// The name the node at `path` gets in a directory it is copied into, as
+/// [`get`] names it: `None` for the root, whose content goes into the
+/// directory itself.
+pub fn local_name(c: &Container, path: &str) -> Result<Option<String>, Failure> {
+    let n = paths::lookup(c, path)?;
+    if n.is_root() {
+        return Ok(None);
+    }
+    portable(&n, &mut HashSet::new()).map(Some).map_err(|f| f.at(path))
 }
 
 /// The local name of `n`: its name if it is a portable file name by the

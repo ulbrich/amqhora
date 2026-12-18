@@ -5,7 +5,9 @@
 mod access;
 mod conditions;
 pub mod config;
+mod copies;
 mod dav;
+mod deadprops;
 mod listing;
 mod locks;
 mod multipart;
@@ -17,14 +19,14 @@ mod store;
 mod streams;
 mod versions;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::error_handling::HandleError;
 use s3s::service::S3ServiceBuilder;
 
 pub use access::Account;
+pub use sql::SqlLimits;
 pub use store::valid_bucket_name;
 
 use access::Accounts;
@@ -50,8 +52,9 @@ pub struct Config {
     pub wal: bool,
     /// How many more connections each bucket opens for reads.
     pub readers: usize,
-    /// How long an SQL stream may stay idle before it ends.
-    pub sql_stream_timeout: Duration,
+    /// The limits of SQL: idle and write transactions, sockets, cursors,
+    /// blocking tasks.
+    pub sql_limits: SqlLimits,
     /// Whether commits reach the disk itself on macOS, not only the
     /// drive's cache (`amqhora::OpenOptions::full_sync`); other systems
     /// ignore it.
@@ -70,7 +73,7 @@ impl Config {
             sql: false,
             wal: true,
             readers: 4,
-            sql_stream_timeout: Duration::from_secs(10),
+            sql_limits: SqlLimits::default(),
             full_sync: cfg!(target_vendor = "apple"),
         }
     }
@@ -97,120 +100,13 @@ pub async fn serve(
     axum::serve(listener, app).with_graceful_shutdown(shutdown).await
 }
 
-/// The TLS configuration of a certificate chain and its private key, PEM
-/// files both (as a certificate authority such as Let's Encrypt issues
-/// them). HTTP/1.1 only: S3 and WebDAV clients speak it, and the server
-/// answers nothing over HTTP/2 that HTTP/1.1 would not.
-pub fn tls_config(cert: &Path, key: &Path) -> std::io::Result<Arc<rustls::ServerConfig>> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    let named = |file: &Path, what: &str, e: &dyn std::fmt::Display| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {what}: {e}", file.display()))
-    };
-    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
-        .map_err(|e| named(cert, "no certificate", &e))?
-        .collect::<Result<_, _>>()
-        .map_err(|e| named(cert, "no certificate", &e))?;
-    if chain.is_empty() {
-        return Err(named(cert, "no certificate", &"the file holds none"));
-    }
-    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| named(key, "no private key", &e))?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(std::io::Error::other)?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
-}
-
-/// Serves `app` over TLS on `listener` until `shutdown` completes. Each
-/// handshake runs in a task of its own with a time limit, so that a client
-/// that stalls in it keeps no one else waiting.
-pub async fn serve_tls(
-    listener: tokio::net::TcpListener,
-    app: axum::Router,
-    tls: Arc<rustls::ServerConfig>,
-    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-) -> std::io::Result<()> {
-    let listener = TlsListener::new(listener, tls)?;
-    axum::serve(listener, app).with_graceful_shutdown(shutdown).await
-}
-
-/// TCP connections after their TLS handshake.
-struct TlsListener {
-    addr: std::net::SocketAddr,
-    ready: tokio::sync::mpsc::Receiver<(tokio_rustls::server::TlsStream<tokio::net::TcpStream>, std::net::SocketAddr)>,
-    accepting: tokio::task::JoinHandle<()>,
-}
-
-/// How long a client has to finish its handshake.
-const HANDSHAKE_TIME: Duration = Duration::from_secs(10);
-
-impl TlsListener {
-    fn new(listener: tokio::net::TcpListener, tls: Arc<rustls::ServerConfig>) -> std::io::Result<TlsListener> {
-        let addr = listener.local_addr()?;
-        let (tx, ready) = tokio::sync::mpsc::channel(64);
-        let acceptor = tokio_rustls::TlsAcceptor::from(tls);
-        let accepting = tokio::spawn(async move {
-            loop {
-                let (tcp, peer) = match listener.accept().await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        // too many open files and the like: wait, as axum does
-                        tracing::warn!(error = %e, "cannot accept a connection");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                };
-                let _ = tcp.set_nodelay(true);
-                let (acceptor, tx) = (acceptor.clone(), tx.clone());
-                tokio::spawn(async move {
-                    match tokio::time::timeout(HANDSHAKE_TIME, acceptor.accept(tcp)).await {
-                        Ok(Ok(tls)) => {
-                            let _ = tx.send((tls, peer)).await;
-                        }
-                        Ok(Err(e)) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),
-                        Err(_) => tracing::debug!(%peer, "TLS handshake took too long"),
-                    }
-                });
-            }
-        });
-        Ok(TlsListener { addr, ready, accepting })
-    }
-}
-
-impl Drop for TlsListener {
-    fn drop(&mut self) {
-        self.accepting.abort();
-    }
-}
-
-impl axum::serve::Listener for TlsListener {
-    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
-    type Addr = std::net::SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.ready.recv().await {
-            Some(c) => c,
-            // the accepting task holds the sender until it is aborted
-            None => std::future::pending().await,
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(self.addr)
-    }
-}
-
 /// The HTTP application: WebDAV under `/dav`, S3 everywhere else.
 pub fn app(config: Config) -> std::io::Result<axum::Router> {
     let store = Arc::new(
         store::Store::new(&config.data, config.wal)?
             .readers(config.readers)
             .full_sync(config.full_sync)
+            .sql_tasks(config.sql_limits.bucket_tasks)
             .passwords(config.passwords.clone()),
     );
     let mut accounts: Vec<Account> = config.credentials.iter().map(|(a, s)| Account::full(a, s)).collect();
@@ -238,7 +134,7 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
         tracing::error!(?e, "S3 service error");
         (http::StatusCode::INTERNAL_SERVER_ERROR, "internal error")
     });
-    let sql = config.sql.then(|| sql::SqlService::new(store.clone(), config.sql_stream_timeout));
+    let sql = config.sql.then(|| sql::SqlService::new(store.clone(), config.sql_limits.clone()));
     let dav = Arc::new(
         dav_server::DavHandler::builder()
             .locksystem(Box::new(locks.clone()))
@@ -265,15 +161,28 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
                     .body(axum::body::Body::empty())
                     .unwrap_or_default();
             }
-            let fs = dav::AmqhoraFs { store, who };
-            // read before the wait: the request's body is not Sync
-            let overwrite = dav::overwrite_request(&req, DAV_PREFIX);
-            if let Some(o) = overwrite
-                && let Some(res) = dav::overwrite(&fs, &locks, o).await
-            {
-                return res;
+            let request = Arc::new(dav::request(&req, DAV_PREFIX));
+            let fs = dav::AmqhoraFs { store, who, request: request.clone() };
+            for bucket in dav::buckets(&req, DAV_PREFIX) {
+                fs.cut_locks(&locks, &bucket).await;
             }
-            let res = dav.handle_with(dav_server::DavConfig::new().filesystem(Box::new(fs)), req).await;
+            let mut config = dav_server::DavConfig::new();
+            if req.method().as_str() == "LOCK" {
+                // read before the wait: the request's body is not Sync
+                let path = dav::request_path(&req, DAV_PREFIX);
+                let max = match path {
+                    Some(path) => fs.lock_max(&path).await.map_err(dav::fs_status),
+                    None => Err(http::StatusCode::BAD_REQUEST),
+                };
+                match max {
+                    Ok(max) => config = config.locksystem(Box::new(locks.with_max(max))),
+                    Err(code) => return dav::status(code),
+                }
+            }
+            let res = dav.handle_with(config.filesystem(Box::new(fs)), req).await;
+            if request.precondition_failed.load(std::sync::atomic::Ordering::Relaxed) {
+                return dav::status(http::StatusCode::PRECONDITION_FAILED);
+            }
             res.map(axum::body::Body::new)
         }
     };
@@ -299,7 +208,8 @@ fn sql_routes(router: axum::Router, sql: Arc<sql::SqlService>, accounts: Account
             loop {
                 tokio::time::sleep(every).await;
                 let Some(sql) = weak.upgrade() else { return };
-                sql.sweep();
+                // closing connections and rolling back block
+                let _ = tokio::task::spawn_blocking(move || sql.sweep()).await;
             }
         });
     }
@@ -308,26 +218,22 @@ fn sql_routes(router: axum::Router, sql: Arc<sql::SqlService>, accounts: Account
         move |Path(bucket): Path<String>, req: axum::extract::Request| {
             let (sql, accounts) = (sql.clone(), accounts.clone());
             async move {
-                let Some(who) = accounts.who(header(&req)) else {
-                    return (http::StatusCode::UNAUTHORIZED, "the secret key is needed as a bearer token")
-                        .into_response();
+                let (who, body) = match sql_request(&accounts, &bucket, req).await {
+                    Ok(r) => r,
+                    Err(res) => return res,
                 };
-                if !who.may_use(&bucket) {
-                    return (http::StatusCode::FORBIDDEN, "this key may not use the bucket").into_response();
-                }
-                let body = match axum::body::to_bytes(req.into_body(), 64 << 20).await {
-                    Ok(b) => b,
-                    Err(_) => {
-                        return (http::StatusCode::PAYLOAD_TOO_LARGE, "the pipeline is too large").into_response();
-                    }
+                let permit = match sql.permit(&bucket).await {
+                    Ok(p) => p,
+                    Err((status, message)) => return sql_failed(status, message),
                 };
-                let outcome = tokio::task::spawn_blocking(move || sql.pipeline(&bucket, &body, &who)).await;
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    sql.pipeline(&bucket, &body, &who)
+                })
+                .await;
                 match outcome {
                     Ok(sql::Outcome::Ok(v)) => axum::Json(v).into_response(),
-                    Ok(sql::Outcome::Failed(status, message)) => {
-                        let status = http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_REQUEST);
-                        (status, axum::Json(serde_json::json!({ "message": message }))).into_response()
-                    }
+                    Ok(sql::Outcome::Failed(status, message)) => sql_failed(status, message),
                     Err(_) => http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 }
             }
@@ -338,48 +244,59 @@ fn sql_routes(router: axum::Router, sql: Arc<sql::SqlService>, accounts: Account
         move |Path(bucket): Path<String>, req: axum::extract::Request| {
             let (sql, accounts) = (sql.clone(), accounts.clone());
             async move {
-                let Some(who) = accounts.who(header(&req)) else {
-                    return (http::StatusCode::UNAUTHORIZED, "the secret key is needed as a bearer token")
-                        .into_response();
+                let (who, body) = match sql_request(&accounts, &bucket, req).await {
+                    Ok(r) => r,
+                    Err(res) => return res,
                 };
-                if !who.may_use(&bucket) {
-                    return (http::StatusCode::FORBIDDEN, "this key may not use the bucket").into_response();
-                }
-                let body = match axum::body::to_bytes(req.into_body(), 64 << 20).await {
-                    Ok(b) => b,
-                    Err(_) => return (http::StatusCode::PAYLOAD_TOO_LARGE, "the batch is too large").into_response(),
+                let Some(ticket) = sql.cursor_ticket(&who) else {
+                    let most = sql.limits().account_cursors;
+                    return sql_failed(429, format!("this key has {most} open cursors, the most it may have"));
+                };
+                let permit = match sql.permit(&bucket).await {
+                    Ok(p) => p,
+                    Err((status, message)) => return sql_failed(status, message),
                 };
                 // the status is known once the stream is found; the lines
                 // follow as the batch runs, a few ahead of the client
                 let (started, start) = tokio::sync::oneshot::channel();
                 let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(64);
-                tokio::task::spawn_blocking(move || match sql.cursor(&bucket, &body, &who) {
-                    Err(failed) => {
-                        let _ = started.send(Err(failed));
-                    }
-                    Ok(c) => {
-                        let _ = started.send(Ok(()));
-                        c.run(&sql, &mut |line| {
-                            let mut bytes = serde_json::to_vec(&line).unwrap_or_default();
-                            bytes.push(b'\n');
-                            tx.blocking_send(bytes.into()).is_ok()
-                        });
+                tokio::task::spawn_blocking(move || {
+                    let (_permit, _ticket) = (permit, ticket);
+                    match sql.cursor(&bucket, &body, &who) {
+                        Err(failed) => {
+                            let _ = started.send(Err(failed));
+                        }
+                        Ok(c) => {
+                            let out = sql::Outbox::new(tx, line, sql.limits().cursor_wait);
+                            let _ = started.send(Ok(out.failed()));
+                            c.run(&sql, &out);
+                        }
                     }
                 });
                 match start.await {
-                    Ok(Ok(())) => {
-                        let lines = futures::stream::unfold(rx, |mut rx| async move {
-                            rx.recv().await.map(|b| (Ok::<_, std::convert::Infallible>(b), rx))
+                    Ok(Ok(failed)) => {
+                        // the lines, then the error that ended the cursor
+                        // early, if one did
+                        let lines = futures::stream::unfold(Some(rx), move |rx| {
+                            let failed = failed.clone();
+                            async move {
+                                let mut rx = rx?;
+                                match rx.recv().await {
+                                    Some(b) => Some((Ok::<_, std::convert::Infallible>(b), Some(rx))),
+                                    None => {
+                                        let e =
+                                            failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()?;
+                                        Some((Ok(line(sql::failed_entry(e))), None))
+                                    }
+                                }
+                            }
                         });
                         axum::response::Response::builder()
                             .header(http::header::CONTENT_TYPE, "text/plain")
                             .body(axum::body::Body::from_stream(lines))
                             .unwrap_or_default()
                     }
-                    Ok(Err((status, message))) => {
-                        let status = http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_REQUEST);
-                        (status, axum::Json(serde_json::json!({ "message": message }))).into_response()
-                    }
+                    Ok(Err((status, message))) => sql_failed(status, message),
                     Err(_) => http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
                 }
             }
@@ -387,11 +304,27 @@ fn sql_routes(router: axum::Router, sql: Arc<sql::SqlService>, accounts: Account
     };
     let socket = {
         let (sql, accounts) = (sql.clone(), accounts.clone());
-        move |Path(bucket): Path<String>, upgrade: axum::extract::ws::WebSocketUpgrade| {
+        move |Path(bucket): Path<String>, headers: http::HeaderMap, upgrade: axum::extract::ws::WebSocketUpgrade| {
             let (sql, accounts) = (sql.clone(), accounts.clone());
             async move {
-                // the token comes in the hello, not in the upgrade
-                upgrade.protocols(sql::ws::PROTOCOLS).on_upgrade(move |ws| sql::ws::serve(ws, sql, accounts, bucket))
+                // the token comes in the hello; a key in the upgrade already
+                // lets the account's limit refuse the socket here
+                let key = headers.get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+                let ticket = match accounts.who(key) {
+                    Some(who) => match sql.socket_ticket(&who) {
+                        Some(t) => Some(t),
+                        None => {
+                            let most = sql.limits().account_sockets;
+                            let message = format!("this key has {most} WebSockets open, the most it may have");
+                            return (http::StatusCode::TOO_MANY_REQUESTS, message).into_response();
+                        }
+                    },
+                    None => None,
+                };
+                upgrade
+                    .protocols(sql::ws::PROTOCOLS)
+                    .on_upgrade(move |ws| sql::ws::serve(ws, sql, accounts, bucket, ticket))
+                    .into_response()
             }
         }
     };
@@ -403,6 +336,43 @@ fn sql_routes(router: axum::Router, sql: Arc<sql::SqlService>, accounts: Account
         .route(&format!("{SQL_PREFIX}/{{bucket}}/v2/pipeline"), axum::routing::post(pipeline.clone()))
         .route(&format!("{SQL_PREFIX}/{{bucket}}/v3/pipeline"), axum::routing::post(pipeline))
         .route(&format!("{SQL_PREFIX}/{{bucket}}/v3/cursor"), axum::routing::post(cursor))
+}
+
+/// A cursor's entry as a line of the body.
+fn line(entry: serde_json::Value) -> bytes::Bytes {
+    let mut bytes = serde_json::to_vec(&entry).unwrap_or_default();
+    bytes.push(b'\n');
+    bytes.into()
+}
+
+/// The largest body an SQL request over HTTP may have.
+const SQL_BODY_LIMIT: usize = 64 << 20;
+
+/// What both SQL routes over HTTP check first: who calls, whether it may use
+/// `bucket`, and the request's body. A refusal is the answer to send.
+async fn sql_request(
+    accounts: &Accounts,
+    bucket: &str,
+    req: axum::extract::Request,
+) -> Result<(access::Who, bytes::Bytes), axum::response::Response> {
+    use axum::response::IntoResponse;
+    let Some(who) = accounts.who(header(&req)) else {
+        return Err((http::StatusCode::UNAUTHORIZED, "the secret key is needed as a bearer token").into_response());
+    };
+    if !who.may_use(bucket) {
+        return Err((http::StatusCode::FORBIDDEN, "this key may not use the bucket").into_response());
+    }
+    let body = axum::body::to_bytes(req.into_body(), SQL_BODY_LIMIT)
+        .await
+        .map_err(|_| (http::StatusCode::PAYLOAD_TOO_LARGE, "the request is too large").into_response())?;
+    Ok((who, body))
+}
+
+/// The answer to an SQL request that failed with `status` and `message`.
+fn sql_failed(status: u16, message: String) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let status = http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_REQUEST);
+    (status, axum::Json(serde_json::json!({ "message": message }))).into_response()
 }
 
 /// The `Authorization` header of a request, if it is text.

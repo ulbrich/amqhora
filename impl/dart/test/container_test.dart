@@ -93,6 +93,16 @@ void main() {
         'CREATE INDEX cache_nodes_created ON nodes(created_at)',
         'DROP TRIGGER nodes_tombstone; '
             "CREATE TRIGGER nodes_tombstone AFTER DELETE ON nodes BEGIN SELECT 1; END",
+        // a BLOB where SQLite keeps text, of a canonical object or of an app's
+        "CREATE TABLE x_t (a); PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = CAST(sql AS BLOB) "
+            "WHERE name = 'x_t'",
+        "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = CAST(sql AS BLOB) WHERE name = 'nodes'",
+        "CREATE TABLE x_t (a); PRAGMA writable_schema = ON; UPDATE sqlite_schema SET name = CAST(name AS BLOB) "
+            "WHERE name = 'x_t'",
+        "CREATE TABLE x_t (a); PRAGMA writable_schema = ON; UPDATE sqlite_schema SET tbl_name = CAST(tbl_name AS BLOB) "
+            "WHERE name = 'x_t'",
+        "CREATE TABLE x_t (a); PRAGMA writable_schema = ON; UPDATE sqlite_schema SET type = CAST(type AS BLOB) "
+            "WHERE name = 'x_t'",
         // U+00A0 instead of a space: one unknown column name to SQLite, so blob_hash is no longer guarded
         "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = replace(sql, 'node_id, blob_hash', "
             "'node_id,' || char(160) || 'blob_hash') WHERE name = 'versions_immutable'",
@@ -923,6 +933,25 @@ final class _FixedClock implements Clock {
 
 Uint8List _bytes(String s) => utf8.encode(s);
 
+final class _CountingIds implements IdSource {
+  final _ids = UuidV7Source();
+  var count = 0;
+  @override
+  NodeId next() {
+    count++;
+    return _ids.next();
+  }
+}
+
+final class _CountingClock implements Clock {
+  var count = 0;
+  @override
+  DateTime now() {
+    count++;
+    return DateTime.now();
+  }
+}
+
 Matcher throwsAmqhora(AmqhoraErrorCode code) => throwsA(isA<AmqhoraException>().having((e) => e.code, 'code', code));
 
 final class _MaxRandom implements Random {
@@ -1087,6 +1116,18 @@ void _maintenanceTests(Directory Function() dir) {
       expect(c.maintenance.check(), isEmpty);
     });
 
+    test('text that is not UTF-8 is found and stays', () {
+      // valid UTF-8, a leading U+FEFF included, is fine; an encoded surrogate is not
+      final f = c.createFile('\uFEFFé ✓ 😀.txt');
+      c.nodeProperties.set(f, 'title', 'naïve');
+      expect(c.maintenance.check(content: false), isEmpty);
+      raw("UPDATE node_properties SET value = CAST(x'eda080' AS TEXT)");
+      final problems = c.maintenance.check(content: false);
+      expect(kinds(problems), ['invalid_text']);
+      expect(problems.single.detail, 'node_properties.value of ${f.hex} 7469746c65 is not UTF-8');
+      expect(kinds(c.maintenance.repair(content: false)), ['invalid_text']);
+    });
+
     test('damaged content is found and stays', () {
       final f = c.createFile('a.txt');
       c.write(f, Uint8List.fromList(utf8.encode('hello world')), mediaType: 'text/plain');
@@ -1107,6 +1148,60 @@ void _maintenanceTests(Directory Function() dir) {
         ..execute(trigger as String)
         ..close();
       expect(kinds(c.maintenance.check()), ['unreachable_node']);
+    });
+
+    test('a node outside the tree whose ID is not 16 bytes is found', () {
+      final a = c.createFolder('a');
+      final db = sqlite3.open(path)
+        ..execute('PRAGMA foreign_keys = OFF')
+        ..execute('PRAGMA ignore_check_constraints = ON');
+      final triggers = [
+        for (final row in db.select(
+          "SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'nodes'",
+        ))
+          (row['name'] as String, row['sql'] as String),
+      ];
+      for (final (name, _) in triggers) {
+        db.execute('DROP TRIGGER $name');
+      }
+      db.execute(
+        "UPDATE nodes SET id = x'0102030405060708090a0b0c0d0e0f', parent_id = x'0102030405060708090a0b0c0d0e0f' "
+        'WHERE id = ?',
+        [a.bytes],
+      );
+      for (final (_, sql) in triggers) {
+        db.execute(sql);
+      }
+      db.close();
+      // the CHECK of the ID is broken too: the file was damaged after it opened
+      expect(
+        [for (final p in c.maintenance.check()) '$p'],
+        ['integrity: CHECK constraint failed in nodes', 'unreachable_node: node 0102030405060708090a0b0c0d0e0f'],
+      );
+    });
+
+    test('foreign_key and damaged_content are worded as in every library', () {
+      raw("INSERT INTO node_properties (node_id, key, value) VALUES (x'0102030405060708090a0b0c0d0e0f10', 'k', 1)");
+      raw("PRAGMA ignore_check_constraints = ON; INSERT INTO blobs (hash, size) VALUES (x'0102', 0)");
+      final problems = c.maintenance.check();
+      expect(
+        [for (final p in problems) p.toString()],
+        [
+          'integrity: CHECK constraint failed in blobs',
+          'foreign_key: node_properties row null refers to a missing nodes',
+          'orphaned_blob: blob 0102',
+          'damaged_content: blob 0102: the hash is not 32 bytes long',
+        ],
+      );
+    });
+
+    test('repair reads the clock once', () {
+      final clock = _CountingClock();
+      final d = createContainer(p.join(dir().path, 'clock.amqhora'), clock: clock);
+      addTearDown(d.close);
+      final before = clock.count;
+      d.maintenance.repair();
+      expect(clock.count, before + 1);
     });
 
     test('compact gives space back', () {
@@ -1279,6 +1374,55 @@ void _streamingTests(Directory Function() dir) {
       expect(dump['blobs'], isEmpty);
       // the name is still free
       await c.createFileFrom('a', Stream.value(text), mediaType: 'text/plain');
+    });
+
+    test("an error of this library from the stream comes through as it is", () async {
+      final f = c.createFile('f');
+      for (final error in <Object>[
+        AmqhoraException(AmqhoraErrorCode.corrupt, 'the source is damaged'),
+        AmqhoraException(AmqhoraErrorCode.locked, 'the source is locked'),
+        const ContentChangedException(),
+      ]) {
+        final same = throwsA(predicate((e) => identical(e, error)));
+        await expectLater(c.writeStream(f, Stream.error(error), mediaType: 'text/plain'), same);
+        await expectLater(c.createFileFrom('a', Stream.error(error), mediaType: 'text/plain'), same);
+      }
+      // also from another container's reader: its content changed under it
+      final d = createContainer(p.join(dir().path, 'other.amqhora'), chunkSize: 2);
+      addTearDown(d.close);
+      final g = d.createFileWithContent('g', _bytes('0123456789'), mediaType: 'text/plain');
+      final source = StreamController<List<int>>();
+      final writing = c.writeStream(f, source.stream, mediaType: 'text/plain');
+      final reader = d.openReader(g);
+      source.add(reader.nextChunk()!);
+      d.trash.purge(g);
+      d.maintenance.collectGarbage();
+      Object? changed;
+      try {
+        reader.nextChunk();
+      } catch (e) {
+        changed = e;
+      }
+      expect(changed, isA<ContentChangedException>());
+      source.addError(changed!);
+      await expectLater(writing, throwsA(predicate((e) => identical(e, changed))));
+      await source.close();
+      expect(c.node(f)!.head, isNull);
+    });
+
+    test('a streamed write on a closed container draws neither IDs nor the time', () async {
+      final ids = _CountingIds();
+      final clock = _CountingClock();
+      final d = createContainer(p.join(dir().path, 'closed.amqhora'), ids: ids, clock: clock);
+      final f = d.createFile('f');
+      d.close();
+      final (drawnIds, readTimes) = (ids.count, clock.count);
+      final closed = throwsA(isA<ContainerClosedException>());
+      await expectLater(d.writeStream(f, Stream.value([1]), mediaType: 'text/plain'), closed);
+      await expectLater(d.writeStreamWith(f, Stream.value([1]), mediaType: 'text/plain', (_, _) {}), closed);
+      await expectLater(d.createFileFrom('a', Stream.value([1]), mediaType: 'text/plain'), closed);
+      await expectLater(d.createFileFromWith('a', Stream.value([1]), mediaType: 'text/plain', (_, _, _) {}), closed);
+      expect((ids.count, clock.count), (drawnIds, readTimes));
     });
 
     test('creating a file from a stream checks again at the end', () async {

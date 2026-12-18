@@ -1145,12 +1145,36 @@ class ExchangeTest {
     // Folder export compares names by the simple lowercase mapping of each character (decision D4).
     @Test
     fun simpleLowercaseMapping() {
-        assertEquals("abc", simpleLowercase("ABC"))
-        assertEquals("i", simpleLowercase("\u0130")) // İ: one character, not two
-        assertEquals("οδοσ", simpleLowercase("ΟΔΟΣ")) // no final sigma
-        assertEquals("ς", simpleLowercase("ς"))
-        assertEquals("ß", simpleLowercase("ẞ"))
-        assertNotEquals(simpleLowercase("ss"), simpleLowercase("ß"))
+        assertEquals("abc", portableNameKey("ABC"))
+        assertEquals("i", portableNameKey("\u0130")) // İ: one character, not two
+        assertEquals("οδοσ", portableNameKey("ΟΔΟΣ")) // no final sigma
+        assertEquals("ς", portableNameKey("ς"))
+        assertEquals("ß", portableNameKey("ẞ"))
+        assertNotEquals(portableNameKey("ss"), portableNameKey("ß"))
+    }
+
+    // The names an export to a folder accepts, as the Rust library's portable_name gives them.
+    @Test
+    fun portableNames() {
+        for (name in listOf(
+            "a:b",
+            "a\\b",
+            "what?",
+            "star*",
+            "q\"",
+            "<",
+            ">",
+            "pipe|",
+            "dot.",
+            "space ",
+            "CON",
+            "nul.txt",
+        )) {
+            assertFalse(isPortableName(name), name)
+        }
+        for (name in listOf("a", "a.b", ".hidden", " lead", "COM", "console", "x.con", "Readme.md", "ü")) {
+            assertTrue(isPortableName(name), name)
+        }
     }
 
     // An import reads the archive with no lock held: other calls run between its entries.

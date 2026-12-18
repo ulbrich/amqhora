@@ -66,7 +66,7 @@ impl Search<'_> {
         // the refresh and the query in one write transaction: no other
         // connection can write the index between them, and a refused query
         // rolls the refresh back too
-        self.c.guard().refresh_search(|i| {
+        self.c.guard()?.refresh_search(|i| {
             let mut stmt = i.conn.prepare_cached(
                 "WITH hits AS (SELECT node_id, version_id, snippet(cache_search, -1, '[', ']', '…', 10) AS snip, rank \
                  FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?) \
@@ -91,12 +91,12 @@ impl Search<'_> {
     /// [`Search::query`] does this by itself; this lets an app do it at a
     /// time of its choosing.
     pub fn refresh(&self) -> Result<()> {
-        self.c.guard().refresh_search(|_| Ok(()))
+        self.c.guard()?.refresh_search(|_| Ok(()))
     }
 
     /// Removes the index from the file; the next search builds it again.
     pub fn drop(&self) -> Result<()> {
-        let mut inner = self.c.guard();
+        let mut inner = self.c.guard()?;
         inner.search_trusted = false;
         let result = inner.transaction(true, Inner::drop_search);
         inner.conn.flush_prepared_statement_cache();
@@ -357,12 +357,12 @@ mod tests {
         let c = Container::create_in_memory(CreateOptions::new()).unwrap();
         let f = c.create_file(Id::ROOT, "a.txt").unwrap();
         c.write(f, b"hello world", "text/plain", VersionOptions::new()).unwrap();
-        let trusted: i64 = c.guard().conn.query_row("PRAGMA trusted_schema", [], |r| r.get(0)).unwrap();
+        let trusted: i64 = c.guard().unwrap().conn.query_row("PRAGMA trusted_schema", [], |r| r.get(0)).unwrap();
         assert_eq!(trusted, 0);
         let hits = c.search().query("world", super::DEFAULT_SEARCH_LIMIT).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].node, f);
-        let err = c.guard().conn.execute_batch("UPDATE cache_search_data SET block = x'00'").unwrap_err();
+        let err = c.guard().unwrap().conn.execute_batch("UPDATE cache_search_data SET block = x'00'").unwrap_err();
         assert!(err.to_string().contains("may not be modified"), "a shadow table could be written: {err}");
     }
 

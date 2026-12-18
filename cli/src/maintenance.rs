@@ -109,8 +109,8 @@ fn new_file(target: &Path, file: &Path) -> Result<(), Failure> {
 pub fn clean_copy(c: &Container, file: &Path, a: CleanCopyArgs) -> Result<Report, Failure> {
     new_file(&a.file, file)?;
     let options = CleanCopyOptions::new().history(a.history);
-    unlock::retry(c, "a clean copy needs the key", || c.maintenance().clean_copy(&a.file, options))
-        .map_err(|f| f.local(&a.file))?;
+    // sealed values are copied as they are: no key is needed
+    c.maintenance().clean_copy(&a.file, options).map_err(|e| Failure::from(e).local(&a.file))?;
     CopyReport::of(&a.file)
 }
 

@@ -486,7 +486,7 @@ private fun <T> Container.staged(
             var chunks = 0L
             var size = 0L
             while (true) {
-                val n = translate { input.readNBytes(buf, 0, chunkSize) }
+                val n = translate { readSource(input, buf, chunkSize) }
                 if (n == 0) break
                 hashing.update(buf, 0, n)
                 table.insert(0, chunks, buf, n)
@@ -499,4 +499,15 @@ private fun <T> Container.staged(
     } finally {
         buf.fill(0)
     }
+}
+
+/**
+ * Reads up to [n] bytes of [input] into [buf]. An error of this library that the source throws, as a [ContentReader]
+ * of another file does in a [ContentReadException], comes out as it is, with its code; other [IOException]s become
+ * [StorageException]s in [translate].
+ */
+private fun readSource(input: InputStream, buf: ByteArray, n: Int): Int = try {
+    input.readNBytes(buf, 0, n)
+} catch (e: ContentReadException) {
+    throw e.error
 }

@@ -32,6 +32,7 @@ pub struct OpenOptions {
     pub(crate) random: Option<Arc<dyn RandomSource>>,
     pub(crate) argon2: Option<(u32, u32)>,
     pub(crate) full_sync: bool,
+    pub(crate) read_only: bool,
 }
 
 impl fmt::Debug for OpenOptions {
@@ -42,6 +43,7 @@ impl fmt::Debug for OpenOptions {
             .field("random", &self.random.is_some())
             .field("argon2", &self.argon2)
             .field("full_sync", &self.full_sync)
+            .field("read_only", &self.read_only)
             .finish()
     }
 }
@@ -96,6 +98,21 @@ impl OpenOptions {
         self
     }
 
+    /// Opens the file for reading only (default: off). Everything that
+    /// would change it fails with SQLite's error ([`Error::Sqlite`], code 8,
+    /// `SQLITE_READONLY`), and the file is never written: SQLite opens it
+    /// read-only, with `PRAGMA query_only`, and closing does not switch a
+    /// file in WAL mode back to `DELETE` (rule R6). Streamed writes fail
+    /// before they read their source. Unlocking works, so sealed content
+    /// can be read. Connections from
+    /// [`Container::open_app_connection`](crate::Container::open_app_connection)
+    /// are read-only too. [`Container::create`](crate::Container::create)
+    /// refuses the option with [`Error::InvalidArgument`].
+    pub fn read_only(mut self, on: bool) -> Self {
+        self.read_only = on;
+        self
+    }
+
     pub(crate) fn resolve(&self) -> Result<Sources> {
         let (argon2_memory_kib, argon2_passes) =
             self.argon2.unwrap_or((DEFAULT_ARGON2_MEMORY_KIB, DEFAULT_ARGON2_PASSES));
@@ -113,7 +130,15 @@ impl OpenOptions {
         let clock = self.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
         let ids = self.ids.clone().unwrap_or_else(|| Arc::new(UuidV7Source::new(clock.clone())));
         let random = self.random.clone().unwrap_or_else(|| Arc::new(OsRandom));
-        Ok(Sources { clock, ids, random, argon2_memory_kib, argon2_passes, full_sync: self.full_sync })
+        Ok(Sources {
+            clock,
+            ids,
+            random,
+            argon2_memory_kib,
+            argon2_passes,
+            full_sync: self.full_sync,
+            read_only: self.read_only,
+        })
     }
 }
 
@@ -229,4 +254,6 @@ pub(crate) struct Sources {
     pub(crate) argon2_memory_kib: u32,
     pub(crate) argon2_passes: u32,
     pub(crate) full_sync: bool,
+    /// [`OpenOptions::read_only`].
+    pub(crate) read_only: bool,
 }

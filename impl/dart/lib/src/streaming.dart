@@ -61,25 +61,42 @@ extension _Streaming on AmqhoraContainer {
   /// Runs [then] of [AmqhoraContainer.writeStreamWith] in the transaction
   /// that made a version at [now]. Its handle works only while [then] runs.
   /// A `Future` as result would run on after the commit, outside the
-  /// transaction, so it is refused, which rolls everything back.
+  /// transaction, so it is refused, which rolls everything back. While it
+  /// runs, a call of the container is an [ArgumentError] ([_enter]). That
+  /// call, or a statement the guard refused ([_executeAppSql]), fails the
+  /// write with its error even if [then] caught it and returned.
   T _runThen<T>(int now, T Function(AmqhoraWriteTransaction tx) then) {
     final tx = AmqhoraWriteTransaction._(this, now);
+    _callbackTx = tx;
+    _inCallback = true;
     try {
       final result = then(tx);
       if (result is Future) {
         result.ignore();
         throw ArgumentError.value(then, 'then', 'Must not be asynchronous: it runs inside the transaction');
       }
+      if (tx._refused case (final e, final s)) Error.throwWithStackTrace(e, s);
       return result;
     } finally {
+      _inCallback = false;
+      _callbackTx = null;
       tx._open = false;
     }
   }
 
-  /// [AmqhoraWriteTransaction.execute]: [sql] may read any table but write
-  /// only the app's tables, named `x_…` or `cache_…` (rule R12), and never
-  /// change the schema or the connection; anything else is an
-  /// [ArgumentError] before it runs.
+  /// [AmqhoraWriteTransaction.execute] on the guard's line, the same in all
+  /// four libraries: [sql] may read any ordinary table except `cache_search`
+  /// and its shadow tables `cache_search_…`, write only `x_…` tables and
+  /// `cache_…` tables other than those (rule R12), use no virtual table at
+  /// all (an app's FTS5 table, a pragma table function such as
+  /// `pragma_table_info`, `cache_search`) and no recursive common table
+  /// expression, read no view and nothing of another database than `main`
+  /// (not `temp`, where the library stages content), and be one statement;
+  /// anything else is an [ArgumentError] before it runs, which fails the
+  /// whole write even if the callback catches it ([_refuseInCallback]).
+  /// Writes on the library's own connection do not change `PRAGMA
+  /// data_version`, so the search refresh would trust a `cache_search`
+  /// changed here.
   ///
   /// SQLite's authorizer would say this while compiling, but
   /// `package:sqlite3` binds no `sqlite3_set_authorizer`, and its default
@@ -87,32 +104,61 @@ extension _Streaming on AmqhoraContainer {
   /// checked in two steps instead. First its leading keyword: only a query
   /// or a change of rows (`SELECT`, `VALUES`, `WITH`, `INSERT`, `REPLACE`,
   /// `UPDATE`, `DELETE`) is compiled at all, since some statements act when
-  /// compiled (`PRAGMA ignore_check_constraints`, for one). Then its
-  /// program, as `EXPLAIN` lists it: every table it opens to write
-  /// (`OpenWrite`) or empties (`Clear`), found by its root page in
-  /// `sqlite_schema`, must belong to an app table; SQLite's
-  /// `sqlite_sequence` only next to one (an `AUTOINCREMENT` key); no
-  /// opcode may change the schema or the transaction. Triggers and foreign
-  /// key actions run as subprograms that `EXPLAIN` does not list: the
-  /// canonical tables' triggers fire only on writes to them, which the
-  /// check refuses, and an app table references only app tables or
-  /// canonical ones, so its actions reach app tables only; a statement with
-  /// subprograms is refused if any trigger is on an app table (which rule
-  /// R12 does not allow anyway). Virtual tables are app tables, as the
-  /// canonical schema has none.
+  /// compiled (`PRAGMA ignore_check_constraints`, for one); `PRAGMA`,
+  /// `ATTACH`, `DETACH`, schema and transaction statements start with other
+  /// words (`EXPLAIN` and `VACUUM` too). Then its program, as `EXPLAIN`
+  /// lists it: the main program and after it the subprograms of the
+  /// triggers and foreign key actions it would run. Every table it opens
+  /// (`OpenRead`, `ReopenIdx`, `OpenWrite`) or empties (`Clear`) must be one
+  /// of `main`, found by its root page in `main.sqlite_schema` (root page 1,
+  /// `sqlite_schema` itself, only to read), and must not be one of
+  /// `cache_search`'s; one it writes must be an app table. `sqlite_sequence`
+  /// is written only by the main program, for the `AUTOINCREMENT` key of an
+  /// app table it inserts into (SQLite updates it there also for inserts of
+  /// triggers); a trigger's own `UPDATE sqlite_sequence` is a write of a
+  /// subprogram, and refused. No opcode may use a virtual table or change
+  /// the schema or the transaction. A recursive CTE shows as its queue: an
+  /// ephemeral table whose rows are moved one at a time into a pseudo-table
+  /// and deleted ([_recursive]); the keyword `RECURSIVE` is optional in
+  /// SQLite, so the text cannot tell.
+  ///
+  /// A view leaves no trace in the program: SQLite opens the tables it
+  /// reads. So a view is found by its name instead: no name in the
+  /// statement, or in the text of a trigger its program runs (named in the
+  /// `Init` of the trigger's subprogram), may be a view's of `main` or
+  /// `temp`. A column or alias that has a view's name is refused too. A
+  /// string literal of a view's name is refused where SQLite takes it for a
+  /// name (`FROM 'v'`), and in the text of a trigger.
+  ///
+  /// Opcode names, the `OPFLAG_P2ISREG` bit and the shape of a recursive
+  /// CTE's queue are SQLite internals, which a release may change, and an
+  /// app may run this on another SQLite than the tests did (another
+  /// `package:sqlite3`, or `source: system`). So the guard runs only on the
+  /// release series of [guardSqliteSeries] and refuses every statement on
+  /// another.
+  ///
+  /// If SQLite rolled back the whole transaction after an error (`OR
+  /// ROLLBACK`, a full disk), the statement is refused, as it would commit on
+  /// its own: an [ArgumentError], as in Go and Rust.
   int _executeAppSql(String sql, List<Object?> parameters) {
     final db = _db;
-    if (!_appStatementKeywords.contains(_firstKeyword(sql))) {
-      throw ArgumentError.value(sql, 'sql', 'Only a query or a change of rows may run here');
-    }
+    Never refuse(String why) => _refuseInCallback(ArgumentError.value(sql, 'sql', why));
+    if (db.autocommit) refuse('SQLite rolled back the transaction of the write after an error');
+    final version = _sqliteVersion ??= db.select('SELECT sqlite_version() AS v').first['v'] as String;
+    final wrongSqlite = guardSqliteRefusal(version);
+    if (wrongSqlite != null) refuse(wrongSqlite);
+    if (!_appStatementKeywords.contains(_firstKeyword(sql))) refuse('Only a query or a change of rows may run here');
     final CommonPreparedStatement statement;
     try {
       statement = db.prepare(sql, persistent: false, checkNoTail: true);
     } on SqliteException catch (e) {
-      throw ArgumentError.value(sql, 'sql', e.message);
+      refuse(e.message);
+    } on ArgumentError catch (e) {
+      // a second statement (checkNoTail)
+      refuse('${e.message}');
     }
     try {
-      _checkAppProgram(db, sql, parameters);
+      _checkAppProgram(db, sql, parameters, refuse);
       statement.execute(parameters);
       // sqlite3_changes keeps the count of the last change, also for a query
       return statement.isReadOnly ? 0 : db.updatedRows;
@@ -123,7 +169,8 @@ extension _Streaming on AmqhoraContainer {
 
   static const _appStatementKeywords = {'select', 'values', 'with', 'insert', 'replace', 'update', 'delete'};
 
-  /// Opcodes that change the schema, the transaction or the file as a whole.
+  /// Opcodes that change the schema, the transaction or the file as a whole,
+  /// or use a virtual table.
   static const _refusedOpcodes = {
     'AutoCommit',
     'Savepoint',
@@ -133,56 +180,213 @@ extension _Streaming on AmqhoraContainer {
     'DropIndex',
     'DropTrigger',
     'ParseSchema',
+    'SetCookie',
     'SqlExec',
     'Vacuum',
     'IncrVacuum',
     'JournalMode',
+    'Expire',
+    'LoadAnalysis',
+    'VBegin',
+    'VCheck',
+    'VColumn',
     'VCreate',
     'VDestroy',
+    'VFilter',
+    'VInitIn',
+    'VNext',
+    'VOpen',
     'VRename',
+    'VUpdate',
   };
 
-  /// The second step of [_executeAppSql].
-  void _checkAppProgram(CommonDatabase db, String sql, List<Object?> parameters) {
-    Never refuse(String why) => throw ArgumentError.value(sql, 'sql', why);
-    String? tableAt(int database, int root) {
-      final schema = switch (database) {
-        0 => 'main',
-        1 => 'temp',
-        _ => refuse('Writes to an attached database'),
-      };
-      return db.select('SELECT tbl_name FROM $schema.sqlite_schema WHERE rootpage = ?', [root]).firstOrNull?['tbl_name']
-          as String?;
-    }
+  /// `OpenRead`'s and `OpenWrite`'s flag for a root page held in a register
+  /// rather than given (OPFLAG_P2ISREG).
+  static const _p2IsReg = 0x10;
 
-    final written = <String>{};
-    var subprograms = false;
-    for (final op in db.select('EXPLAIN $sql', parameters)) {
-      final opcode = op['opcode'] as String;
-      final (p1, p2, p3, p5) = (op['p1'] as int, op['p2'] as int, op['p3'] as int, op['p5'] as int);
-      if (_refusedOpcodes.contains(opcode)) refuse('Changes the schema or the transaction ($opcode)');
+  /// The second step of [_executeAppSql]: [refuse] unless the program of
+  /// [sql] stays on the guard's line.
+  void _checkAppProgram(CommonDatabase db, String sql, List<Object?> parameters, Never Function(String why) refuse) {
+    final program = [
+      for (final op in db.select('EXPLAIN $sql', parameters))
+        (
+          addr: op['addr'] as int,
+          opcode: op['opcode'] as String,
+          p1: op['p1'] as int,
+          p2: op['p2'] as int,
+          p3: op['p3'] as int,
+          p4: op['p4'],
+          p5: op['p5'] as int,
+        ),
+    ];
+    // the tables and indexes of main by root page, each named by its table
+    final tables = <int, String>{
+      for (final row in db.select("SELECT rootpage, tbl_name FROM main.sqlite_schema WHERE type IN ('table', 'index')"))
+        if (row['rootpage'] case final int root when root > 0) root: '${row['tbl_name']}',
+    };
+    final read = <String>{};
+    // what the main program writes, and what the subprograms write
+    final writtenByMain = <String>{}, writtenBySub = <String>{};
+    final triggers = <String>{};
+    var part = -1;
+    for (final (:addr, :opcode, :p1, :p2, :p3, :p4, :p5) in program) {
+      if (addr == 0) part++;
+      if (_refusedOpcodes.contains(opcode)) {
+        refuse('Uses a virtual table or changes the schema or the transaction ($opcode)');
+      }
+      final written = part == 0 ? writtenByMain : writtenBySub;
       switch (opcode) {
+        case 'Init' when p4 is String && p4.startsWith('-- TRIGGER '):
+          triggers.add(p4.substring('-- TRIGGER '.length));
+        case 'OpenRead' || 'ReopenIdx':
+          if (p5 & _p2IsReg != 0) refuse('Reads a table it does not name');
+          if (p3 != 0) refuse('Reads a table of another database than main');
+          // root page 1 is sqlite_schema, which has no row of its own
+          if (p2 != 1) read.add(tables[p2] ?? refuse('Reads a table that is not in the schema'));
         case 'OpenWrite':
-          // OPFLAG_P2ISREG: the root page comes from a register
-          if (p5 & 0x02 != 0) refuse('Writes a table it does not name');
-          written.add(tableAt(p3, p2) ?? refuse('Writes a table that is not in the schema'));
+          if (p5 & _p2IsReg != 0) refuse('Writes a table it does not name');
+          if (p3 != 0) refuse('Writes a table of another database than main');
+          written.add(tables[p2] ?? refuse('Writes a table that is not in the schema'));
         case 'Clear':
-          written.add(tableAt(p2, p1) ?? refuse('Empties a table that is not in the schema'));
-        case 'Program':
-          subprograms = true;
+          if (p2 != 0) refuse('Empties a table of another database than main');
+          written.add(tables[p1] ?? refuse('Empties a table that is not in the schema'));
       }
     }
-    for (final table in written) {
-      if (table == 'sqlite_sequence' && written.any(isExtensionTable)) continue;
-      if (!isExtensionTable(table)) refuse('Writes $table, which is not an app table');
+    if (_recursive(program)) refuse('Has a recursive common table expression');
+    for (final table in read) {
+      if (_isSearchTable(table)) refuse('Reads $table, the library\'s search index');
     }
-    if (subprograms) {
-      for (final schema in ['main', 'temp']) {
-        for (final row in db.select("SELECT tbl_name FROM $schema.sqlite_schema WHERE type = 'trigger'")) {
-          if (isExtensionTable(row['tbl_name'] as String)) refuse('An app table has a trigger');
+    for (final table in writtenByMain) {
+      // the AUTOINCREMENT key of an app table the statement or its triggers insert into
+      if (table == 'sqlite_sequence' && writtenByMain.any(isExtensionTable)) continue;
+      if (_isSearchTable(table) || !isExtensionTable(table)) refuse('Writes $table, which is not an app table');
+    }
+    for (final table in writtenBySub) {
+      if (_isSearchTable(table) || !isExtensionTable(table)) refuse('A subprogram writes $table, not an app table');
+    }
+    final views = {
+      for (final schema in ['main', 'temp'])
+        for (final row in db.select("SELECT name FROM $schema.sqlite_schema WHERE type = 'view'"))
+          _foldAscii('${row['name']}'),
+    };
+    if (views.isEmpty) return;
+    final texts = [
+      sql,
+      for (final trigger in triggers)
+        for (final schema in ['main', 'temp'])
+          for (final row in db.select("SELECT sql FROM $schema.sqlite_schema WHERE type = 'trigger' AND name = ?", [
+            trigger,
+          ]))
+            '${row['sql']}',
+    ];
+    for (final (index, text) in texts.indexed) {
+      for (final word in _identifiers(text)) {
+        if (!views.contains(_foldAscii(word.name))) continue;
+        // SQLite takes a string literal for a name where a name must be
+        // (`FROM 'v'`): a literal of a view's name is refused if the
+        // statement no longer compiles with another text in its place
+        if (word.literal && index == 0 && _compilesWith(db, sql, word.start, word.end)) continue;
+        refuse('Reads the view ${word.name}');
+      }
+    }
+  }
+
+  /// Whether [sql] still compiles with the string literal between [start]
+  /// and [end] replaced by one that names nothing.
+  static bool _compilesWith(CommonDatabase db, String sql, int start, int end) {
+    try {
+      db.prepare("${sql.substring(0, start)}'amqhora not a view'${sql.substring(end)}", persistent: false).close();
+      return true;
+    } on SqliteException {
+      return false;
+    }
+  }
+
+  /// The names in the SQL text [sql]: its words outside string literals and
+  /// comments, its quoted names (`"…"`, `[…]`, `` `…` ``) and its string
+  /// literals (`'…'`, [literal]), unquoted, with where they stand in [sql].
+  /// Keywords count as words; no view of a container is named as one.
+  static Iterable<({String name, bool literal, int start, int end})> _identifiers(String sql) sync* {
+    var i = 0;
+    bool wordChar(int c) =>
+        c == 0x5F || c == 0x24 || c >= 0x80 || (c >= 0x30 && c <= 0x39) || ((c | 0x20) >= 0x61 && (c | 0x20) <= 0x7A);
+    while (i < sql.length) {
+      final c = sql.codeUnitAt(i);
+      if (sql.startsWith('--', i)) {
+        final eol = sql.indexOf('\n', i);
+        i = eol < 0 ? sql.length : eol + 1;
+      } else if (sql.startsWith('/*', i)) {
+        final close = sql.indexOf('*/', i + 2);
+        i = close < 0 ? sql.length : close + 2;
+      } else if (c == 0x27 || c == 0x22 || c == 0x60 || c == 0x5B) {
+        // '…', "…" and `…` double their quote inside; […] cannot hold ]
+        final closing = c == 0x5B ? ']' : sql[i];
+        final name = StringBuffer();
+        var j = i + 1;
+        while (j < sql.length) {
+          if (sql[j] == closing) {
+            if (c != 0x5B && j + 1 < sql.length && sql[j + 1] == closing) {
+              name.write(closing);
+              j += 2;
+              continue;
+            }
+            break;
+          }
+          name.write(sql[j]);
+          j++;
         }
+        yield (name: name.toString(), literal: c == 0x27, start: i, end: j + 1);
+        i = j + 1;
+      } else if (wordChar(c)) {
+        var j = i + 1;
+        while (j < sql.length && wordChar(sql.codeUnitAt(j))) {
+          j++;
+        }
+        yield (name: sql.substring(i, j), literal: false, start: i, end: j);
+        i = j;
+      } else {
+        i++;
       }
     }
+  }
+
+  /// Whether [program] (the main program and the subprograms after it, each
+  /// from address 0) runs a recursive CTE: its queue, an ephemeral table from
+  /// which a row is copied into a pseudo-table's register (`RowData`, or
+  /// `Column` with an `ORDER BY`) and then deleted. A sorter fills its
+  /// pseudo-table with `SorterData`; window functions delete from duplicates
+  /// of their ephemeral table (`OpenDup`), not from the table itself.
+  static bool _recursive(List<({int addr, String opcode, int p1, int p2, int p3, Object? p4, int p5})> program) {
+    var start = 0;
+    while (start < program.length) {
+      var end = start + 1;
+      while (end < program.length && program[end].addr != 0) {
+        end++;
+      }
+      final part = program.sublist(start, end);
+      final ephemeral = {
+        for (final op in part)
+          if (op.opcode == 'OpenEphemeral') op.p1,
+      };
+      final pseudo = {
+        for (final op in part)
+          if (op.opcode == 'OpenPseudo') op.p2,
+      };
+      final deleted = {
+        for (final op in part)
+          if (op.opcode == 'Delete' && ephemeral.contains(op.p1)) op.p1,
+      };
+      for (final op in part) {
+        final intoPseudo = switch (op.opcode) {
+          'RowData' => pseudo.contains(op.p2),
+          'Column' => pseudo.contains(op.p3),
+          _ => false,
+        };
+        if (intoPseudo && deleted.contains(op.p1)) return true;
+      }
+      start = end;
+    }
+    return false;
   }
 
   /// The first keyword of [sql] in lower case, after white space and
@@ -235,6 +439,8 @@ extension _Streaming on AmqhoraContainer {
     String? createdBy,
     bool sealed = false,
   }) async {
+    // closed (or called from a callback) before anything is drawn
+    _enter();
     final vid = _ids.next();
     final now = _now();
     final key = _transaction(write: _queryOnly, () {
@@ -300,6 +506,8 @@ extension _Streaming on AmqhoraContainer {
     String? createdBy,
     bool sealed = false,
   }) async {
+    // closed (or called from a callback) before anything is drawn
+    _enter();
     final id = _ids.next();
     final vid = _ids.next();
     final now = _now();
@@ -407,6 +615,10 @@ extension _Streaming on AmqhoraContainer {
     }
   }
 }
+
+/// [name] with ASCII letters in lower case, as SQLite compares names.
+String _foldAscii(String name) =>
+    name.replaceAllMapped(RegExp('[A-Z]'), (m) => String.fromCharCode(m[0]!.codeUnitAt(0) + 32));
 
 /// Content read into a temporary table of the container's connection,
 /// waiting to become a version.
@@ -633,6 +845,23 @@ final class AmqhoraContentCheck {
   }
 }
 
+/// The SQLite release series (major.minor) the guard of app SQL
+/// ([AmqhoraWriteTransaction.execute]) was verified on: its tests passed on
+/// it. Patch releases of the series pass; on any other version every
+/// statement of a callback is refused. After moving to another series (a new
+/// `package:sqlite3`, or the system's library), run the guard's tests on it,
+/// check the opcodes it reads against SQLite's release notes, then change
+/// this.
+@visibleForTesting
+const guardSqliteSeries = '3.54';
+
+/// Why the guard of app SQL refuses to run on SQLite [version], or `null` if
+/// [version] is of [guardSqliteSeries].
+@visibleForTesting
+String? guardSqliteRefusal(String version) => version == guardSqliteSeries || version.startsWith('$guardSqliteSeries.')
+    ? null
+    : 'The guard of app SQL was verified on SQLite $guardSqliteSeries.x only; this connection runs SQLite $version';
+
 /// The transaction of [AmqhoraContainer.writeStreamWith] and
 /// [AmqhoraContainer.createFileFromWith], for what an app writes with a
 /// version: its own rows, and settings of the file. Everything commits with
@@ -643,6 +872,10 @@ final class AmqhoraWriteTransaction {
 
   final AmqhoraContainer _c;
 
+  /// The first refused statement or call of the container, with where it
+  /// was refused; the write fails with it ([AmqhoraContainer._runThen]).
+  (ArgumentError, StackTrace)? _refused;
+
   /// The time of the version, which [setKeepCopies] records too.
   final int _now;
   var _open = true;
@@ -652,22 +885,41 @@ final class AmqhoraWriteTransaction {
   }
 
   /// Runs one SQL statement in the transaction and returns the number of
-  /// rows it changed. It may read any table, but write only the app's own
-  /// tables, named `x_…` or `cache_…` (rule R12): anything else, any change
-  /// to the schema, the transaction or the connection's settings, and more
-  /// than one statement, is an [ArgumentError] before it runs, since it
-  /// would skip the library's checks. An error of SQLite (a broken
-  /// constraint) comes through as a `SqliteException`; let it end the
-  /// callback, and nothing is written.
+  /// rows it changed (0 for a query). It may read any ordinary table of the
+  /// `main` database except `cache_search` and its shadow tables
+  /// `cache_search_…`, and write only the app's own tables, `x_…` and
+  /// `cache_…` other than those (rule R12). It must not read a view or a
+  /// table of `temp`, use a virtual table (an FTS5 table of the app, a
+  /// pragma table function such as `pragma_table_info`, `cache_search`), a
+  /// recursive common table expression, a `PRAGMA`, `ATTACH` or `DETACH`,
+  /// `EXPLAIN`, `VACUUM`, a change of the schema, a transaction or savepoint
+  /// statement, and must be one statement. Anything else is an
+  /// [ArgumentError] before it runs, since it would skip the library's
+  /// checks or let the search index trust what it did not write; the whole
+  /// write then fails with it, even if the callback catches it and returns.
+  /// An error of SQLite (a broken constraint) comes
+  /// through as a `SqliteException`; let it end the callback, and nothing is
+  /// written. If SQLite rolled back the whole transaction for it, every
+  /// later call (this and [setKeepCopies]) is refused, an [ArgumentError],
+  /// and the write fails.
   int execute(String sql, [List<Object?> parameters = const []]) {
     _checkOpen();
-    return _c._executeAppSql(sql, parameters);
+    return _c._fromCallback(() => _c._executeAppSql(sql, parameters));
   }
 
   /// [AmqhoraContainer.setKeepCopies], with its checks, in this transaction
   /// and at the version's time.
+  /// After SQLite rolled back the whole transaction it is refused, as
+  /// [execute] is: an [ArgumentError].
   void setKeepCopies(NodeId file, int? copies) {
     _checkOpen();
-    _c._setKeepCopies(file, copies, _now);
+    _c._fromCallback(() {
+      if (_c._db.autocommit) {
+        _c._refuseInCallback(
+          ArgumentError.value(file, 'file', 'SQLite rolled back the transaction of the write after an error'),
+        );
+      }
+      _c._setKeepCopies(file, copies, _now);
+    });
   }
 }

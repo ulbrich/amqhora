@@ -430,16 +430,24 @@ fn moved(c: &Container, source: String, id: Id) -> Result<Report, Failure> {
 }
 
 /// The options of a new version: the comment and author from `-m` and
-/// `--author`, sealed if `sealed`.
+/// `--author` (else `AMQHORA_AUTHOR`), sealed if `sealed`.
 pub fn version_options(a: &CpArgs, sealed: bool) -> VersionOptions {
     let mut options = VersionOptions::new().sealed(sealed);
     if let Some(m) = &a.message {
         options = options.comment(m.clone());
     }
-    if let Some(author) = &a.author {
-        options = options.author(author.clone());
+    if let Some(author) = author(a.author.as_deref()) {
+        options = options.author(author);
     }
     options
+}
+
+/// The author of a new version: `given` (`--author`), else the variable
+/// `AMQHORA_AUTHOR` if it is set and not empty. `cp` reads the variable
+/// itself, so that it does not count as `--author` where that is refused
+/// (`cp … host:`).
+pub fn author(given: Option<&str>) -> Option<String> {
+    given.map(str::to_string).or_else(|| std::env::var("AMQHORA_AUTHOR").ok().filter(|a| !a.is_empty()))
 }
 
 /// `cp SRC... DEST`, with the locations of its arguments, the last DEST;
@@ -464,32 +472,31 @@ pub fn cp(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>
             if sources.iter().any(|s| !matches!(s, Location::Container(_))) {
                 return Err(outside());
             }
-            let mut located = sources.to_vec();
-            if r.name().is_some() && sources.len() == 1 {
-                let staged = stage.path.join(r.name().unwrap_or_default());
-                located.push(Location::Host(staged.display().to_string()));
-                let report = cp_located(c, file, a, located)?;
-                if staged.is_dir() {
-                    r.send_dir(&staged, force)?
-                } else {
-                    r.send(&staged, force)?
-                }
-                shown.push((staged.display().to_string(), r.shown()));
-                report
-            } else {
-                located.push(Location::Host(stage.path.display().to_string()));
-                let report = cp_located(c, file, a, located)?;
-                let mut names: Vec<_> = std::fs::read_dir(&stage.path)
-                    .and_then(|d| d.map(|e| e.map(|e| e.file_name())).collect::<Result<_, _>>())
-                    .map_err(Failure::from)?;
-                names.sort();
-                for name in names {
-                    let (there, here) = (r.join(&name.to_string_lossy()), stage.path.join(&name));
-                    if here.is_dir() { there.send_dir(&here, force)? } else { there.send(&here, force)? }
-                }
-                shown.push((stage.path.display().to_string(), r.shown().trim_end_matches('/').to_string()));
-                report
+            // staged here as `cp` to host: writes it, every name checked;
+            // one source under a name of its own, so that it can go onto
+            // DEST or into it, several into a directory
+            let staged = stage.path.join(if sources.len() == 1 { "one" } else { "all" });
+            if sources.len() > 1 {
+                std::fs::create_dir(&staged).map_err(Failure::from)?;
             }
+            let mut located = sources.to_vec();
+            located.push(Location::Host(staged.display().to_string()));
+            let report = cp_located(c, file, a, located)?;
+            let units = match sources {
+                [Location::Container(p)] => vec![(staged.clone(), content::local_name(c, p)?)],
+                _ => {
+                    let mut names: Vec<_> = std::fs::read_dir(&staged)
+                        .and_then(|d| d.map(|e| e.map(|e| e.file_name())).collect::<Result<_, _>>())
+                        .map_err(Failure::from)?;
+                    names.sort();
+                    names.into_iter().map(|n| (staged.join(&n), Some(n.to_string_lossy().into_owned()))).collect()
+                }
+            };
+            let targets = send_to_ssh(r, &units, sources.len() > 1, force)?;
+            for ((here, _), there) in units.iter().zip(targets) {
+                shown.push((here.display().to_string(), there.shown()));
+            }
+            report
         }
         Location::Host(_) => return Err(outside()),
         Location::Container(_) => {
@@ -503,7 +510,7 @@ pub fn cp(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>
                 let dir = stage.path.join(i.to_string());
                 std::fs::create_dir(&dir).map_err(Failure::from)?;
                 let staged = dir.join(name);
-                // a folder only with -r, as on the host; without, cat says what it is
+                // a folder only with -r, as on the host: without, it is IS_A_FOLDER
                 if a.recursive && r.is_dir()? {
                     r.fetch_dir(&staged)?
                 } else {
@@ -517,6 +524,82 @@ pub fn cp(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>
         }
     };
     Ok(restaged(report, &shown))
+}
+
+/// What `cp … ssh:DEST` writes there, staged here in `units`: each a file
+/// or directory here, and its name in DEST if DEST is a directory (`None`
+/// for the root's content, which goes into DEST itself). As `cp` to `host:`
+/// decides it: into DEST if it is a directory there, else onto DEST, which
+/// takes only one source (`several`). Everything is checked before the
+/// first write, with one listing there: nothing is overwritten without
+/// `force` (`EXISTS`), a directory never by a file, and a file or link
+/// never by a directory. Returns where each unit went.
+fn send_to_ssh(
+    r: &crate::remote::Remote,
+    units: &[(std::path::PathBuf, Option<String>)],
+    several: bool,
+    force: bool,
+) -> Result<Vec<crate::remote::Remote>, Failure> {
+    use crate::remote::Kind;
+    // the paths each unit writes there, directories first, from `top`
+    let plan = |top: &crate::remote::Remote, here: &Path| -> Result<Vec<(String, bool)>, Failure> {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        let mut walk = vec![(here.to_path_buf(), top.path.clone())];
+        while let Some((local, there)) = walk.pop() {
+            if !local.is_dir() {
+                files.push((there, false));
+                continue;
+            }
+            dirs.push((there.clone(), true));
+            let mut names: Vec<_> = std::fs::read_dir(&local)
+                .and_then(|d| d.map(|e| e.map(|e| e.file_name())).collect::<Result<_, _>>())
+                .map_err(Failure::from)?;
+            names.sort();
+            for name in names.into_iter().rev() {
+                let child = top.at(there.clone()).join(&name.to_string_lossy());
+                walk.push((local.join(&name), child.path));
+            }
+        }
+        dirs.extend(files);
+        Ok(dirs)
+    };
+    let into: Vec<crate::remote::Remote> =
+        units.iter().map(|(_, name)| name.as_ref().map_or_else(|| r.clone(), |n| r.join(n))).collect();
+    let mut into_paths = Vec::new();
+    for ((here, _), top) in units.iter().zip(&into) {
+        into_paths.extend(plan(top, here)?);
+    }
+    let onto_paths = match units {
+        [(here, _)] => plan(r, here)?,
+        _ => Vec::new(),
+    };
+    let names = |paths: &[(String, bool)]| paths.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>();
+    let (is_dir, kinds) = r.probe(&names(&into_paths), &names(&onto_paths))?;
+    if !is_dir && several {
+        return Err(Failure::new(
+            Code::NotAFolder,
+            format!("{}: is not a directory; several SRCs need one", r.shown()),
+        ));
+    }
+    let (targets, planned) = if is_dir { (into, into_paths) } else { (vec![r.clone()], onto_paths) };
+    if !is_dir && r.path.ends_with('/') && !units[0].0.is_dir() {
+        return Err(Failure::new(ErrorCode::Io, format!("{}: is not a directory", r.shown())));
+    }
+    for ((path, dir), kind) in planned.iter().zip(&kinds) {
+        let exists = match kind {
+            Kind::Nothing => false,
+            Kind::Dir => !dir,
+            Kind::Link | Kind::Other => !(force && !dir),
+        };
+        if exists {
+            return Err(Failure::new(ErrorCode::Exists, format!("{}: exists", r.at(path.clone()).shown())));
+        }
+    }
+    for ((here, _), there) in units.iter().zip(&targets) {
+        if here.is_dir() { there.send_dir(here, force)? } else { there.send(here, force)? }
+    }
+    Ok(targets)
 }
 
 /// A temporary directory, removed again when dropped.
@@ -544,18 +627,39 @@ fn tempdir_in(dir: &Path) -> Result<Staging, Failure> {
     Ok(Staging { path })
 }
 
-/// The report with each staged path replaced by what it stands for.
+/// The report with each staged path replaced by what it stands for: a
+/// string of the JSON document that is a staged path, or starts with one
+/// and `/`; in the text, every occurrence.
 fn restaged(report: Report, shown: &[(String, String)]) -> Report {
-    let Report::Done { mut text, json } = report else { return report };
-    let mut doc = json.to_string();
-    let escaped = |s: &str| serde_json::to_string(s).map(|q| q[1..q.len() - 1].to_string()).unwrap_or_default();
-    for (staged, original) in shown {
-        for from in [format!("host:{staged}"), staged.clone()] {
-            text = text.replace(&from, original);
-            doc = doc.replace(&escaped(&from), &escaped(original));
+    let Report::Done { mut text, mut json } = report else { return report };
+    fn swap(v: &mut serde_json::Value, shown: &[(String, String)]) {
+        match v {
+            serde_json::Value::String(s) => {
+                for (staged, original) in shown {
+                    for from in [format!("host:{staged}"), staged.clone()] {
+                        if let Some(rest) = s.strip_prefix(from.as_str())
+                            && (rest.is_empty() || rest.starts_with('/'))
+                        {
+                            *s = format!("{original}{rest}");
+                            return;
+                        }
+                    }
+                }
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|v| swap(v, shown)),
+            serde_json::Value::Object(o) => o.values_mut().for_each(|v| swap(v, shown)),
+            _ => {}
         }
     }
-    let json = serde_json::from_str(&doc).unwrap_or(json);
+    swap(&mut json, shown);
+    // the longest first: one staged path may start another
+    let mut by_length: Vec<&(String, String)> = shown.iter().collect();
+    by_length.sort_by_key(|(staged, _)| std::cmp::Reverse(staged.len()));
+    for (staged, original) in by_length {
+        for from in [format!("host:{staged}"), staged.clone()] {
+            text = text.replace(&from, original);
+        }
+    }
     Report::Done { text, json }
 }
 
@@ -643,7 +747,7 @@ struct Copied {
 #[serde(tag = "action", rename_all = "lowercase")]
 enum CopyAction {
     Copied,
-    Updated { version: String, size: u64, media_type: String, same_content: bool },
+    Updated { version: String, size: u64, media_type: String, same_content: bool, sealed: bool, unsealed: bool },
     Unchanged,
 }
 
@@ -652,9 +756,10 @@ impl Copied {
     fn text(&self) -> Option<String> {
         match &self.action {
             CopyAction::Copied => None,
-            CopyAction::Updated { version, size, same_content, .. } => {
+            CopyAction::Updated { version, size, same_content, unsealed, .. } => {
                 let same = if *same_content { " (same content as before)" } else { "" };
-                Some(format!("updated {}: version {version}, {size} bytes{same}\n", self.path))
+                let plain = if *unsealed { " (not sealed)" } else { "" };
+                Some(format!("updated {}: version {version}, {size} bytes{same}{plain}\n", self.path))
             }
             CopyAction::Unchanged => Some(format!("unchanged {}: neither file has content\n", self.path)),
         }
@@ -728,38 +833,71 @@ fn replace(c: &Container, a: &CpArgs, src: &Node, source: &str, target: &Node, p
         (None, Some(p)) => p.media_type.clone(),
         (None, None) => return Ok(copied(CopyAction::Unchanged)),
     };
-    let sealed = seal_version(c, a, previous.as_ref(), from.as_ref(), path)?;
-    let options = version_options(a, sealed);
+    let sealing = seal_version(c, a, previous.as_ref(), from.as_ref(), path)?;
+    let options = version_options(a, sealing.sealed);
     // without a head the reader is empty
     let reader = c.open_reader(src.id, amqhora::ReadOptions::new()).map_err(|e| Failure::from(e).at(source))?;
     let version = c.write_from(target.id, reader, &media_type, options).map_err(|e| Failure::from(e).at(path))?;
     let v = c.version(version)?;
     let same_content = previous.as_ref().is_some_and(|p| p.hash == v.hash);
-    Ok(copied(CopyAction::Updated { version: v.label, size: v.size, media_type: v.media_type, same_content }))
+    Ok(copied(CopyAction::Updated {
+        version: v.label,
+        size: v.size,
+        media_type: v.media_type,
+        same_content,
+        sealed: v.sealed,
+        unsealed: sealing.unsealed,
+    }))
 }
 
-/// Whether a new version is sealed: with `--seal` or `--seal-content`, or
-/// if the version it follows, or the content it copies (`from`), is
-/// sealed, so that writing never unseals. Unlocks the container if it is
-/// (`path` names the file in messages).
+/// How a new version is written.
+#[derive(Clone, Copy)]
+pub struct Sealing {
+    /// Whether it is sealed.
+    pub sealed: bool,
+    /// Whether it is plain though the version it follows is sealed: no key
+    /// was at hand.
+    pub unsealed: bool,
+}
+
+/// Whether a new version is sealed ("seal if unlocked, else plain"): with
+/// `--seal` or `--seal-content` always, which needs the key; if the content
+/// it copies (`from`) is sealed, which needs the key to be read at all; and
+/// if the version it follows is sealed and the key is at hand (the
+/// container is unlocked, or unlocks with the secret given or at a prompt).
+/// Without the key it is plain, and a warning on stderr says so. `path`
+/// names the file in messages.
 pub fn seal_version(
     c: &Container,
     a: &CpArgs,
     previous: Option<&Version>,
     from: Option<&Version>,
     path: &str,
-) -> Result<bool, Failure> {
-    let follows = previous.is_some_and(|v| v.sealed) || from.is_some_and(|v| v.sealed);
-    let sealed = a.seal || a.seal_content || follows;
-    if sealed {
-        let reason = if follows {
-            "the content is sealed; a new version must be sealed too, which needs the key"
-        } else {
-            "sealing needs the key"
-        };
-        crate::unlock::need(c, reason).map_err(|f| f.at(path))?;
+) -> Result<Sealing, Failure> {
+    let need = |reason| crate::unlock::need(c, reason).map_err(|f| f.at(path));
+    if a.seal || a.seal_content {
+        need("sealing needs the key")?;
+    } else if from.is_some_and(|v| v.sealed) {
+        need("the content to copy is sealed, which needs the key")?;
+    } else if previous.is_some_and(|v| v.sealed) {
+        let reason = "the content is sealed; a new version is sealed too if the key is at hand";
+        if !crate::unlock::at_hand(c, reason).map_err(|f| f.at(path))? {
+            warn_unsealed(path);
+            return Ok(Sealing { sealed: false, unsealed: true });
+        }
+    } else {
+        return Ok(Sealing { sealed: false, unsealed: false });
     }
-    Ok(sealed)
+    Ok(Sealing { sealed: true, unsealed: false })
+}
+
+/// The warning of a version written plain after a sealed one.
+pub const UNSEALED: &str = "the version before is sealed, but no key is at hand: this version is not sealed; \
+                            give --password-file or --unlock-key-file to seal it";
+
+/// Says on stderr that the new version of `path` is not sealed.
+pub fn warn_unsealed(path: &str) {
+    eprintln!("amqhora: warning: {}: {UNSEALED}", crate::output::shown(path));
 }
 
 pub fn mv(c: &Container, file: &Path, a: MvArgs) -> Result<Report, Failure> {
@@ -787,11 +925,17 @@ pub fn mv(c: &Container, file: &Path, a: MvArgs) -> Result<Report, Failure> {
 struct MovedAcross {
     copied: serde_json::Value,
     removed: String,
+    /// Whether the source folder is still there: it holds what `cp` does
+    /// not copy (links, special files).
+    kept: bool,
 }
 
 /// `mv` into or out of the container: `cp` (with `-r` for a folder), then,
 /// once the copy is complete, the source goes: from the container to the
 /// trash, as `rm` does; on the host or over ssh for good, as `mv` does.
+/// Of a folder on the host or over ssh only what was copied goes: the files
+/// the copy reports, then the folders that are empty now. Links and special
+/// files, which `cp` skips, stay, and so do the folders that hold them.
 fn mv_across(
     c: &Container,
     file: &Path,
@@ -834,23 +978,75 @@ fn mv_across(
         // a copy that did not go through whole leaves the source
         other => return Ok(other),
     };
-    let removed = match (&from, node) {
+    let kept = match (&from, node) {
         (_, Some(n)) => {
             trashed(c, &n, &a.src)?;
-            format!("{}: moved to the trash\n", a.src)
+            false
         }
+        (Location::Host(p), _) if recursive => remove_copied(Path::new(p), &copied_files(&copied, p))?,
         (Location::Host(p), _) => {
-            let p = Path::new(p);
-            if recursive { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) }.map_err(Failure::from)?;
-            format!("{}: removed\n", a.src)
+            std::fs::remove_file(p).map_err(Failure::from)?;
+            false
         }
+        (Location::Ssh(r), _) if recursive => r.remove_copied(&copied_files(&copied, &r.shown()))?,
         (Location::Ssh(r), _) => {
-            r.remove(recursive)?;
-            format!("{}: removed\n", a.src)
+            r.remove()?;
+            false
         }
         (Location::Container(_), None) => unreachable!("a container source is looked up"),
     };
-    Report::new(format!("{text}{removed}"), &MovedAcross { copied, removed: a.src.clone() })
+    let removed = match (&from, kept) {
+        (Location::Container(_), _) => format!("{}: moved to the trash\n", a.src),
+        (_, false) => format!("{}: removed\n", a.src),
+        (_, true) => format!(
+            "{}: removed what was copied; kept the folder, which still holds what cp does not copy (links, special \
+             files)\n",
+            a.src
+        ),
+    };
+    Report::new(format!("{text}{removed}"), &MovedAcross { copied, removed: a.src.clone(), kept })
+}
+
+/// The files a copy from the folder `top` (as given) reports, relative to
+/// it.
+fn copied_files(report: &serde_json::Value, top: &str) -> Vec<String> {
+    let top = top.trim_end_matches('/');
+    let files = report["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+    files
+        .iter()
+        .filter_map(|f| f["local"].as_str()?.strip_prefix(top)?.strip_prefix('/'))
+        .map(|rel| rel.trim_start_matches('/').to_string())
+        .filter(|rel| !rel.is_empty())
+        .collect()
+}
+
+/// Deletes what a copy took from the local directory `dir`: the `files`
+/// (relative to it), then every directory in it that is empty now, and
+/// `dir` itself if it is empty too. Returns whether `dir` is kept.
+fn remove_copied(dir: &Path, files: &[String]) -> Result<bool, Failure> {
+    for f in files {
+        match std::fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Failure::from(e).local(&dir.join(f))),
+            _ => {}
+        }
+    }
+    remove_empty_dirs(dir);
+    Ok(std::fs::symlink_metadata(dir).is_ok())
+}
+
+/// Removes the directories under `dir` that are empty, deepest first, then
+/// `dir` if it is empty. Links are not followed; a directory that still
+/// holds something stays.
+fn remove_empty_dirs(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                remove_empty_dirs(&entry.path());
+            }
+        }
+    }
+    // fails for a directory that is not empty: it stays
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// What `rmdir` and `rm` report; `missing` only for `rm`.

@@ -11,7 +11,10 @@ export 'container.dart'
         closeForTesting,
         connectionForTesting,
         fixTreeForTesting,
+        guardSqliteRefusal,
+        guardSqliteSeries,
         mergeLoadedForTesting,
+        sqliteVersionForTesting,
         subtreeWalksForTesting,
         unlockDerivedForTesting,
         versionStepsForTesting;

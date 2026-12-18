@@ -419,6 +419,32 @@ fn rekey_during_write_from() {
     assert_eq!(code(c.write_from(f, source, "text/plain", VersionOptions::new().sealed(true))), Code::Locked);
 }
 
+// The data key changed while staging is a LOCKED check right after the key
+// is required, so it comes before VERSION_TOO_LONG (SPECIFICATION 3.3).
+#[test]
+fn rekey_during_write_from_comes_before_version_too_long() {
+    let (c, t) = streaming_container();
+    c.encryption().add_password("pw", "").unwrap();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    // while staging: a new data key, and the next version string would be
+    // 256 bytes long
+    let long = format!("UPDATE versions SET version = '{}'", "9".repeat(255));
+    let source = Meddler {
+        r: TEXT,
+        change: Some(|| {
+            c.encryption().rekey_with_password("pw2", "").unwrap();
+            raw_sql(&t.path, &long);
+        }),
+    };
+    assert_eq!(code(c.write_from(f, source, "text/plain", VersionOptions::new().sealed(true))), Code::Locked);
+    assert_eq!(
+        code(c.write_from(f, TEXT, "text/plain", VersionOptions::new().sealed(true))),
+        Code::VersionTooLong,
+        "without a new data key"
+    );
+}
+
 // Content that goes while a reader reads it (here: seal replaces it) ends
 // the reader with ContentChanged, not CORRUPT.
 #[test]
@@ -433,6 +459,36 @@ fn reader_of_content_that_goes() {
     c.encryption().seal(Id::ROOT).unwrap();
     let err = r.read_to_end(&mut Vec::new()).unwrap_err();
     assert!(matches!(Error::from_io(&err), Some(Error::ContentChanged)), "{err}");
+}
+
+// A source that fails with an error of the library, as a ContentReader does,
+// fails write_from and create_file_from with that error, not with an I/O
+// error without a code.
+#[test]
+fn write_from_returns_the_library_error_of_its_source() {
+    let (a, ta) = streaming_container();
+    let (b, _tb) = streaming_container();
+    let damaged = a.create_file(Id::ROOT, "damaged").unwrap();
+    a.write(damaged, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    raw_sql(&ta.path, "UPDATE blob_chunks SET data = X'00' WHERE seq = 1");
+    let g = b.create_file(Id::ROOT, "g").unwrap();
+    let r = a.open_reader(damaged, ReadOptions::new()).unwrap();
+    assert_eq!(code(b.write_from(g, r, "text/plain", VersionOptions::new())), Code::Corrupt);
+    let r = a.open_reader(damaged, ReadOptions::new()).unwrap();
+    let created = b.create_file_from(Id::ROOT, "h", r, "text/plain", NodeOptions::new(), VersionOptions::new());
+    assert_eq!(code(created), Code::Corrupt);
+
+    // the content goes while it is read: sealing replaces it
+    let going = a.create_file(Id::ROOT, "going").unwrap();
+    a.write(going, b"other content of a few chunks", "text/plain", VersionOptions::new()).unwrap();
+    a.encryption().add_password("pw", "").unwrap();
+    let source = Meddler {
+        r: a.open_reader(going, ReadOptions::new()).unwrap(),
+        change: Some(|| a.encryption().seal(going).unwrap()),
+    };
+    let r = b.write_from(g, source, "text/plain", VersionOptions::new());
+    assert!(matches!(r, Err(Error::ContentChanged)), "{r:?}");
+    assert!(b.versions(g).unwrap().is_empty());
 }
 
 // Other threads can work while a reader is open.
@@ -583,4 +639,127 @@ fn write_from_with_commits_app_rows_with_the_version() {
         .unwrap();
     assert_eq!(n, 2);
     c.rename(f, "b").unwrap();
+}
+
+/// The statements of a `write_from_with` callback, as all four libraries
+/// draw the line: reads of ordinary tables other than `cache_search*`,
+/// writes of `x_…` and `cache_…` tables other than `cache_search*`, no
+/// virtual table, one statement. A refused statement fails the whole write,
+/// even if the callback ignores the error.
+#[test]
+fn write_tx_guards_the_statements_of_the_callback() {
+    let (c, _t) = streaming_container();
+    let app = c.open_app_connection().unwrap();
+    app.execute_batch(
+        "CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT UNIQUE); CREATE VIRTUAL TABLE x_f USING fts5(a);",
+    )
+    .unwrap();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    c.search().query("a", 10).unwrap();
+    let state = || -> String {
+        let (rows, values): (i64, Option<String>) = app
+            .query_row("SELECT count(*), group_concat(v, ',') FROM (SELECT v FROM x_t ORDER BY k)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let versions: i64 = app.query_row("SELECT count(*) FROM versions", [], |r| r.get(0)).unwrap();
+        let nodes: i64 = app.query_row("SELECT count(*) FROM nodes", [], |r| r.get(0)).unwrap();
+        format!("{rows} rows {:?}, {versions} versions, {nodes} nodes", values.unwrap_or_default())
+    };
+    let run = |sql: &str, params: &[&str], ignore: bool| {
+        c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |tx, _| {
+            let r = tx.execute(sql, rusqlite::params_from_iter(params));
+            if ignore { Ok(()) } else { r.map(|_| ()) }
+        })
+    };
+    for (sql, params) in [
+        ("INSERT INTO x_t(v) VALUES (?)", &["p"][..]),
+        ("UPDATE x_t SET v=? WHERE v=?", &["q", "p"]),
+        ("DELETE FROM x_t WHERE v=?", &["q"]),
+        ("INSERT INTO x_t(v) SELECT name FROM nodes WHERE name IS NOT NULL LIMIT 1", &[]),
+        ("SELECT count(*) FROM versions", &[]),
+        ("WITH a(n) AS (SELECT 'w') INSERT INTO x_t(v) SELECT n FROM a", &[]),
+        ("INSERT INTO x_t(v) VALUES ('r') RETURNING k", &[]),
+    ] {
+        run(sql, params, false).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    assert_eq!(state(), r#"3 rows ",w,r", 1 versions, 2 nodes"#);
+    let before = state();
+    for sql in [
+        "DELETE FROM nodes",
+        "WITH a(n) AS (SELECT 1) DELETE FROM nodes",
+        "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) INSERT INTO x_t(v) SELECT n FROM c",
+        "WITH c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) INSERT INTO x_t(v) SELECT n FROM c",
+        "SELECT * FROM cache_search_data",
+        "DELETE FROM cache_search_docsize",
+        "SELECT rowid FROM cache_search WHERE cache_search MATCH 'a'",
+        "INSERT INTO x_f(x_f) VALUES ('rebuild')",
+        "INSERT INTO x_f VALUES ('a')",
+        "SELECT * FROM x_f",
+        "SELECT * FROM pragma_table_info('nodes')",
+        "PRAGMA user_version",
+        "INSERT INTO x_t(v) VALUES ('a'); INSERT INTO x_t(v) VALUES ('b')",
+        "ATTACH ':memory:' AS m",
+        "BEGIN",
+        "SAVEPOINT s",
+        "CREATE TABLE x_new(a)",
+        "EXPLAIN INSERT INTO x_t(v) VALUES ('e')",
+        "EXPLAIN SELECT * FROM x_t",
+        "explain query plan SELECT * FROM x_t",
+        "VACUUM",
+        " -- a comment\n/* another */ ;vacuum main",
+    ] {
+        for ignore in [false, true] {
+            let r = run(sql, &[], ignore);
+            assert!(matches!(r, Err(Error::InvalidArgument(_))), "{sql} (error ignored: {ignore}): {r:?}");
+            assert_eq!(state(), before, "{sql} (error ignored: {ignore})");
+        }
+    }
+    // the container goes on as before
+    c.write(f, b"after", "text/plain", VersionOptions::new()).unwrap();
+}
+
+/// A callback that calls its own container fails instead of waiting for
+/// the lock it runs under.
+#[test]
+fn write_tx_callback_must_not_call_the_container() {
+    let (c, _t) = streaming_container();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let calls: [(&str, &dyn Fn() -> amqhora::Result<()>); 3] = [
+        ("node", &|| c.node(f).map(|_| ())),
+        ("create_folder", &|| c.create_folder(Id::ROOT, "b").map(|_| ())),
+        ("write", &|| c.write(f, b"y", "text/plain", VersionOptions::new()).map(|_| ())),
+    ];
+    for (name, call) in calls {
+        let r = c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |_, _| {
+            let inside = call();
+            assert!(matches!(inside, Err(Error::InvalidArgument(_))), "{name} inside the callback: {inside:?}");
+            Ok(())
+        });
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{name}: the write returned {r:?}");
+    }
+    assert!(c.versions(f).unwrap().is_empty());
+    c.create_folder(Id::ROOT, "b").unwrap();
+}
+
+#[test]
+fn write_tx_refuses_everything_after_sqlite_rolled_back() {
+    let (c, _t) = streaming_container();
+    let app = c.open_app_connection().unwrap();
+    app.execute_batch("CREATE TABLE x_t (v TEXT UNIQUE); INSERT INTO x_t VALUES ('a')").unwrap();
+    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let versions = || -> i64 { app.query_row("SELECT count(*) FROM versions", [], |r| r.get(0)).unwrap() };
+    let before = versions();
+    let keep = c.node(f).unwrap().keep_copies;
+    let r = c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |tx, _| {
+        assert!(tx.execute("INSERT OR ROLLBACK INTO x_t VALUES ('a')", []).is_err());
+        assert!(matches!(tx.set_keep_copies(f, Some(3)), Err(Error::InvalidArgument(_))));
+        assert!(matches!(tx.execute("INSERT INTO x_t VALUES ('after')", []), Err(Error::InvalidArgument(_))));
+        Ok(())
+    });
+    assert!(r.is_err());
+    assert_eq!(versions(), before);
+    let rows: i64 = app.query_row("SELECT count(*) FROM x_t", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 1);
+    assert_eq!(c.node(f).unwrap().keep_copies, keep);
 }

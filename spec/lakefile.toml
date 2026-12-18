@@ -22,6 +22,10 @@ globs = ["Vectors.+"]
 [[lean_lib]]
 name = "ExchangeVectors"
 
+# The generator of conformance/open.json (SPECIFICATION 5, R8–R10, R12), which `vectors` calls.
+[[lean_lib]]
+name = "OpenVectors"
+
 # Generates the conformance tests from the model: `lake exe vectors <output directory>`.
 [[lean_exe]]
 name = "vectors"

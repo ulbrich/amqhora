@@ -108,6 +108,26 @@ public fun isValidName(name: String): Boolean {
     return b.none { it == '/'.code.toByte() || (it in 0..0x1f) || it == 0x7f.toByte() }
 }
 
+/**
+ * Whether [name] can be a file name everywhere, as [Container.export] to a folder requires: none of `\ : * ? " < > |`,
+ * no dot or space at the end, not a name Windows reserves such as `CON` or `nul.txt`. The rule is the same on every
+ * platform. Two names in one folder must also differ in [portableNameKey]. An app that makes local file names from
+ * container names itself can apply the same rules.
+ */
+public fun isPortableName(name: String): Boolean =
+    name.none { it in "\\:*?\"<>|" } && !name.endsWith('.') && !name.endsWith(' ') && !reservedName(name)
+
+/**
+ * [name] with every character replaced by its simple lowercase mapping (`UnicodeData.txt`, field 13), as
+ * [Character.toLowerCase] of a code point gives it: one for one, without the rule for a final sigma, so `İ` (U+0130)
+ * becomes `i`. Two names in one folder that map to the same key clash in [Container.export] to a folder.
+ */
+public fun portableNameKey(name: String): String {
+    val out = StringBuilder(name.length)
+    name.codePoints().forEach { out.appendCodePoint(Character.toLowerCase(it)) }
+    return out.toString()
+}
+
 /** Whether [s] is `type/subtype`, optionally followed by `;` and parameters in printable ASCII, at most 255 bytes. */
 public fun isValidMediaType(s: String): Boolean {
     if (s.length > MAX_MEDIA_TYPE_BYTES || s.any { it.code > 0x7f }) return false

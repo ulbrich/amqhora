@@ -162,6 +162,71 @@ fn read_only() {
     assert_eq!(report(&r[4])["title"], Value::Null);
 }
 
+// The check is on the command a call becomes, not on argument names: prop
+// and describe write when given a value, delete or a text to set.
+#[test]
+fn read_only_refuses_every_write() {
+    let e = Env::init();
+    e.ok(&["mkdir", "/Docs"]);
+    e.ok(&["prop", "/Docs", "kept", "yes"]);
+    e.ok(&["prop", "--container", "kept", "yes"]);
+    let before = std::fs::read(&e.file).unwrap();
+    let r = session(
+        &e,
+        &["--read-only"],
+        &[
+            init(),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            call(2, "prop", json!({"container": true, "key": "title", "value": "x"})),
+            call(3, "prop", json!({"path": "/Docs", "key": "kept", "value": "no"})),
+            call(4, "prop", json!({"path": "/Docs", "key": "kept", "delete": true})),
+            call(5, "prop", json!({"container": true, "key": "kept", "delete": true})),
+            call(6, "describe", json!({"title": ""})),
+            call(7, "search", json!({"query": "Docs"})),
+            // what reads still works
+            call(8, "prop", json!({"container": true, "key": "kept"})),
+            call(9, "prop", json!({"path": "/Docs", "key": "kept"})),
+            call(10, "prop", json!({"path": "/Docs"})),
+            call(11, "prop", json!({"path": "/Docs", "delete": false})),
+        ],
+    );
+    for refused in &r[2..=6] {
+        assert!(error_text(refused).starts_with("READ_ONLY"), "{refused}");
+    }
+    // search updates its index in the file: not offered
+    let tools: Vec<&str> =
+        r[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(!tools.contains(&"search"), "{tools:?}");
+    assert_eq!(r[7]["error"]["code"], -32602, "{}", r[7]);
+    assert_eq!(report(&r[8])["value"], "yes");
+    assert_eq!(report(&r[9])["value"], "yes");
+    assert_eq!(report(&r[10])["properties"]["kept"], "yes");
+    assert_eq!(report(&r[11])["properties"]["kept"], "yes");
+    // opened read-only: the file is not written at all
+    assert_eq!(std::fs::read(&e.file).unwrap(), before);
+    assert_eq!(e.json(&["prop", "--container"])["properties"], json!({"kept": "yes"}));
+    assert_eq!(e.json(&["prop", "/Docs"])["properties"], json!({"kept": "yes"}));
+}
+
+// Seal if unlocked, else plain: write follows sealed content only with the
+// key at hand, and says so when it cannot.
+#[test]
+fn write_seals_only_with_the_key_at_hand() {
+    let e = Env::init();
+    let pw = e.local("pw", b"correct horse battery staple\n").display().to_string();
+    e.ok(&["keys", "add", "--new-password-file", &pw]);
+    e.ok(&["--password-file", &pw, "cp", "--seal-content", &host(e.local("in", b"one")), "/s.txt"]);
+    let r =
+        session(&e, &["--password-file", &pw], &[init(), call(1, "write", json!({"path": "/s.txt", "text": "two"}))]);
+    let w = report(&r[1]);
+    assert_eq!((w["sealed"].clone(), w["unsealed"].clone()), (json!(true), json!(false)), "{w}");
+    let r = session(&e, &[], &[init(), call(1, "write", json!({"path": "/s.txt", "text": "three"}))]);
+    let w = report(&r[1]);
+    assert_eq!((w["sealed"].clone(), w["unsealed"].clone()), (json!(false), json!(true)), "{w}");
+    assert!(w["warning"].as_str().is_some_and(|t| t.contains("not sealed")), "{w}");
+    assert_eq!(e.ok(&["cat", "/s.txt"]), "three");
+}
+
 #[test]
 fn bad_json_and_binary_content() {
     let e = Env::init();
@@ -173,4 +238,232 @@ fn bad_json_and_binary_content() {
     assert_eq!(lines[0]["error"]["code"], -32700);
     assert_eq!(lines[0]["id"], Value::Null);
     assert!(error_text(&lines[2]).starts_with("NOT_TEXT"), "{}", lines[2]);
+}
+
+// Values that start with '-' stay values: options go as --name=value and
+// positional arguments after --.
+#[test]
+fn values_may_start_with_a_dash() {
+    let e = Env::init();
+    let r = session(
+        &e,
+        &[],
+        &[
+            init(),
+            call(1, "write", json!({"path": "/a.txt", "text": "one"})),
+            call(2, "describe", json!({"path": "/a.txt", "title": "- a dash list"})),
+            call(3, "revert", json!({"path": "/a.txt", "version": "1", "message": "--yes"})),
+            call(4, "rm", json!({"path": "/a.txt", "version": "-1"})),
+            call(5, "write", json!({"path": "/b.txt", "text": "b", "message": "-m"})),
+            call(6, "rm", json!({"path": "/b.txt"})),
+            call(7, "restore", json!({"item": "/b.txt", "as": "-b.txt"})),
+            call(8, "prop", json!({"path": "/a.txt", "key": "-k", "value": "-v"})),
+        ],
+    );
+    assert_eq!(report(&r[2])["title"], "- a dash list");
+    assert_eq!(report(&r[3])["changed"], true);
+    assert!(error_text(&r[4]).starts_with("NOT_FOUND"), "{}", r[4]);
+    assert_eq!(report(&r[5])["created"], true);
+    assert_eq!(report(&r[7])["restored"], "/-b.txt");
+    assert_eq!(report(&r[8])["value"], "-v");
+    let log = e.json(&["log", "/a.txt"]);
+    assert_eq!(log["versions"].as_array().unwrap().last().unwrap()["comment"], "--yes", "{log}");
+    assert_eq!(e.json(&["log", "/-b.txt"])["versions"][0]["comment"], "-m");
+    assert_eq!(e.ok(&["prop", "--", "/a.txt", "-k"]), "-v\n");
+}
+
+// Each named argument keeps its place on the command line: one after a
+// missing one is refused, never taken for the missing one.
+#[test]
+fn named_arguments_keep_their_places() {
+    let e = Env::init();
+    e.ok(&["cp", &host(e.local("a", b"a")), "/a.txt"]);
+    e.ok(&["prop", "/a.txt", "v", "not this"]);
+    let r = session(
+        &e,
+        &[],
+        &[
+            init(),
+            call(1, "prop", json!({"key": "title"})),
+            call(2, "prop", json!({"path": "/a.txt", "value": "v"})),
+            call(3, "prop", json!({"container": true, "key": "a:b", "value": "x"})),
+            call(4, "prop", json!({"container": true, "key": "a:b"})),
+            call(5, "prop", json!({"container": true, "path": "title"})),
+            call(6, "describe", json!({"title": "The container"})),
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+        ],
+    );
+    let usage = |i: usize, needs: &str| {
+        let text = error_text(&r[i]);
+        assert!(text.starts_with("USAGE") && text.contains(needs), "{text}");
+    };
+    usage(1, "path");
+    usage(2, "key");
+    assert_eq!(report(&r[3])["value"], "x");
+    assert_eq!(report(&r[4])["value"], "x");
+    usage(5, "no path with container");
+    assert_eq!(report(&r[6])["title"], "The container");
+    assert_eq!(e.json(&["prop", "--container", "a:b"])["value"], "x");
+    // prop and describe may write; with --read-only no tool does
+    let hint = |list: &Value, tool: &str| {
+        list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["annotations"]
+            ["readOnlyHint"]
+            .clone()
+    };
+    assert_eq!(hint(&r[7], "prop"), false);
+    assert_eq!(hint(&r[7], "ls"), true);
+    let r = session(&e, &["--read-only"], &[init(), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})]);
+    for t in r[1]["result"]["tools"].as_array().unwrap() {
+        assert_eq!(t["annotations"]["readOnlyHint"], true, "{t}");
+    }
+}
+
+// Messages name nodes by path, never by ID, also from read and write.
+#[test]
+fn messages_name_paths() {
+    let e = Env::init();
+    e.ok(&["mkdir", "/Docs"]);
+    let r = session(
+        &e,
+        &[],
+        &[
+            init(),
+            call(1, "read", json!({"path": "/Docs/nope"})),
+            call(2, "write", json!({"path": "/Nope/x.txt", "text": "x"})),
+            call(3, "stat", json!({"path": "/Docs/nope"})),
+        ],
+    );
+    let id = e.json(&["stat", "/Docs"])["id"].as_str().unwrap().to_string();
+    for (i, folder) in [(1, "/Docs"), (2, "/"), (3, "/Docs")] {
+        let text = error_text(&r[i]);
+        assert!(text.starts_with("NOT_FOUND") && text.ends_with(&format!("in {folder}")), "{text}");
+        assert!(!text.contains(&id) && !text.contains("0000"), "{text}");
+    }
+}
+
+// read decides on the version asked for: an older plain one needs no key
+// while the current one is sealed. Without a secret, LOCKED says the same
+// every time, and what the server needs.
+#[test]
+fn read_unlocks_for_the_version_asked_for() {
+    let e = Env::init();
+    let pw = e.local("pw", b"correct horse battery staple\n").display().to_string();
+    e.ok(&["cp", &host(e.local("one", b"plain")), "/s.txt"]);
+    let c = e.container();
+    c.set_keep_copies(c.node_at("s.txt").unwrap().id, Some(5)).unwrap();
+    drop(c);
+    e.ok(&["keys", "add", "--new-password-file", &pw]);
+    e.ok(&["--password-file", &pw, "cp", "--seal-content", &host(e.local("two", b"sealed")), "/s.txt"]);
+    let r = session(
+        &e,
+        &[],
+        &[
+            init(),
+            call(1, "read", json!({"path": "/s.txt", "version": "1"})),
+            call(2, "read", json!({"path": "/s.txt"})),
+            call(3, "read", json!({"path": "/s.txt"})),
+        ],
+    );
+    assert_eq!(report(&r[1])["text"], "plain");
+    let (first, second) = (error_text(&r[2]), error_text(&r[3]));
+    assert!(first.starts_with("LOCKED") && first.contains("--password-file"), "{first}");
+    assert!(!first.contains("terminal"), "{first}");
+    assert_eq!(first, second);
+    let r = session(&e, &["--password-file", &pw], &[init(), call(1, "read", json!({"path": "/s.txt"}))]);
+    assert_eq!(report(&r[1])["text"], "sealed");
+}
+
+// write takes the author from AMQHORA_AUTHOR, as cp does.
+#[test]
+fn write_takes_the_author_from_the_environment() {
+    let e = Env::init();
+    let mut input = format!("{}\n{}\n", init(), call(1, "write", json!({"path": "/a.txt", "text": "a"})));
+    input.push_str(&format!("{}\n", call(2, "write", json!({"path": "/a.txt", "text": "b"}))));
+    let mut cmd = e.cmd(&["mcp"]);
+    cmd.env("AMQHORA_AUTHOR", "a model");
+    let out = run_with_stdin(cmd, input.as_bytes());
+    assert_ok(&out, &["mcp"]);
+    let log = e.json(&["log", "/a.txt"]);
+    for v in log["versions"].as_array().unwrap() {
+        assert_eq!(v["author"], "a model", "{log}");
+    }
+}
+
+// write seals as cp does: a container that got its first key while the
+// server ran is unlocked with the secret the server was given.
+#[test]
+fn write_unlocks_with_the_secret_given_when_a_key_comes_later() {
+    use std::io::{BufRead, BufReader, Write};
+    let e = Env::init();
+    let pw = e.local("pw", b"correct horse battery staple\n").display().to_string();
+    let mut child = e
+        .cmd(&["--password-file", &pw, "mcp"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut ask = |request: Value| {
+        writeln!(input, "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    ask(init());
+    ask(call(1, "info", json!({})));
+    // meanwhile, someone adds a password and seals the file
+    e.ok(&["keys", "add", "--new-password-file", &pw]);
+    e.ok(&["--password-file", &pw, "cp", "--seal-content", &host(e.local("in", b"one")), "/s.txt"]);
+    let w = report(&ask(call(2, "write", json!({"path": "/s.txt", "text": "two"}))));
+    assert_eq!((w["sealed"].clone(), w["unsealed"].clone()), (json!(true), json!(false)), "{w}");
+    drop(ask);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+// With a terminal as stdin the server still never asks for the password:
+// stdin is the protocol.
+#[cfg(unix)]
+#[test]
+fn never_asks_on_a_terminal() {
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    let e = Env::init();
+    let pw = e.local("pw", b"correct horse battery staple\n").display().to_string();
+    e.ok(&["keys", "add", "--new-password-file", &pw]);
+    e.ok(&["--password-file", &pw, "cp", "--seal-content", &host(e.local("in", b"one")), "/s.txt"]);
+    // a new terminal: its controlling side here, the other as the server's stdin
+    let (master, terminal) = unsafe {
+        let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(m >= 0 && libc::grantpt(m) == 0 && libc::unlockpt(m) == 0);
+        let name = std::ffi::CStr::from_ptr(libc::ptsname(m)).to_owned();
+        let s = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY);
+        assert!(s >= 0);
+        (std::fs::File::from_raw_fd(m), OwnedFd::from_raw_fd(s))
+    };
+    let mut cmd = e.cmd(&["mcp"]);
+    cmd.stdin(std::process::Stdio::from(terminal))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // no controlling terminal: a prompt would fail rather than wait on ours
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    drop(cmd);
+    let mut m = &master;
+    // a line each, then end of input (^D at the start of a line)
+    write!(m, "{}\n{}\n\x04", init(), call(1, "read", json!({"path": "/s.txt"}))).unwrap();
+    let out = child.wait_with_output().unwrap();
+    drop(master);
+    let lines: Vec<Value> =
+        String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 2, "{lines:?} {}", String::from_utf8_lossy(&out.stderr));
+    let text = error_text(&lines[1]);
+    assert!(text.starts_with("LOCKED") && text.contains("server"), "{text}");
 }

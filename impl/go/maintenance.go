@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	gohash "hash"
+	"slices"
+	"unicode/utf8"
 )
 
 // Maintenance checks, repairs and compacts the container, writes clean
@@ -53,7 +55,42 @@ const (
 	// core table that does not refer to that table's primary key or lacks
 	// ON DELETE CASCADE (R12): it could block a delete or a merge.
 	ProblemExtensionForeignKey ProblemKind = "extension_foreign_key"
+	// ProblemInvalidText: text in a core table that is not UTF-8, where the
+	// operations that read it fail with CodeCorrupt (R10): a node's name, a
+	// property, a version's media type, and so on; one problem per value.
+	// Repair leaves it alone.
+	ProblemInvalidText ProblemKind = "invalid_text"
 )
+
+// textSQL lists every text value of the core tables that operations read as
+// text, but those of meta (which Open checks) and those that CHECK
+// constraints confine to ASCII (which quick_check checks): the column, the
+// row (its ID or key in hex, or the name of an extension table) and the
+// bytes. SQLite has no test for UTF-8, so the library does it.
+const textSQL = `SELECT 'container_properties.key', lower(hex(key)), CAST(key AS BLOB) FROM container_properties
+UNION ALL SELECT 'container_properties.value', lower(hex(key)), CAST(value AS BLOB) FROM container_properties
+UNION ALL SELECT 'nodes.name', lower(hex(id)), CAST(name AS BLOB) FROM nodes WHERE typeof(name) = 'text'
+UNION ALL SELECT 'nodes.role', lower(hex(id)), CAST(role AS BLOB) FROM nodes WHERE typeof(role) = 'text'
+UNION ALL SELECT 'versions.media_type', lower(hex(id)), CAST(media_type AS BLOB) FROM versions
+UNION ALL SELECT 'versions.comment', lower(hex(id)), CAST(comment AS BLOB) FROM versions
+  WHERE typeof(comment) = 'text'
+UNION ALL SELECT 'versions.created_by', lower(hex(id)), CAST(created_by AS BLOB) FROM versions
+  WHERE typeof(created_by) = 'text'
+UNION ALL SELECT 'node_properties.key', lower(hex(node_id)) || ' ' || lower(hex(key)), CAST(key AS BLOB)
+  FROM node_properties
+UNION ALL SELECT 'node_properties.value', lower(hex(node_id)) || ' ' || lower(hex(key)), CAST(value AS BLOB)
+  FROM node_properties WHERE typeof(value) = 'text'
+UNION ALL SELECT 'extension_tables.purpose', lower(hex(name)), CAST(purpose AS BLOB) FROM extension_tables
+UNION ALL SELECT 'extension_tables.owner', lower(hex(name)), CAST(owner AS BLOB) FROM extension_tables
+  WHERE typeof(owner) = 'text'
+UNION ALL SELECT 'encryption_keys.kdf_params', lower(hex(id)), CAST(kdf_params AS BLOB) FROM encryption_keys
+  WHERE typeof(kdf_params) = 'text'
+UNION ALL SELECT 'encryption_keys.label', lower(hex(id)), CAST(label AS BLOB) FROM encryption_keys
+  WHERE typeof(label) = 'text'
+UNION ALL SELECT 'signatures.signer', lower(hex(id)), CAST(signer AS BLOB) FROM signatures
+  WHERE typeof(signer) = 'text'
+UNION ALL SELECT 'tombstones.version', lower(hex(id)), CAST(version AS BLOB) FROM tombstones
+  WHERE typeof(version) = 'text'`
 
 // unregisteredSQL lists the tables x_… the register does not name, but the
 // shadow tables of an FTS5 table (which R9 allows next to it), as
@@ -232,6 +269,25 @@ func (c *Container) problems(ctx context.Context, content bool) ([]Problem, erro
 		}); err != nil {
 			return nil, err
 		}
+	}
+	// sorted here, not by SQLite: the order of a compound query is not defined
+	var invalid []string
+	if err := c.eachRow(ctx, textSQL, nil, func(rows *sql.Rows) error {
+		var column, row string
+		var text []byte
+		if err := rows.Scan(&column, &row, &text); err != nil {
+			return err
+		}
+		if !utf8.Valid(text) {
+			invalid = append(invalid, column+" of "+row+" is not UTF-8")
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	slices.Sort(invalid)
+	for _, d := range invalid {
+		add(ProblemInvalidText, "%s", d)
 	}
 	if !content {
 		return problems, nil

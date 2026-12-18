@@ -906,3 +906,40 @@ func TestImportZIPLayout(t *testing.T) {
 		t.Fatalf("good: %d, %v", n, err)
 	}
 }
+
+// PortableName and PortableNameKey give what Rust's portable_name and
+// portable_name_key give.
+func TestPortableName(t *testing.T) {
+	for name, want := range map[string]bool{
+		"a.txt": true, "Read me": true, "über": true, ".hidden": true,
+		"a:b": false, "a\\b": false, "what?": false, "star*": false, "q\"": false, "<": false, ">": false,
+		"pipe|": false, "dot.": false, "space ": false,
+		// names Windows reserves, also with an extension
+		"CON": false, "nul.txt": false, "Com1": false, "lpt¹.x": false, "aux.": false, "con.a\nb": false,
+		"COM": true, "com10": true, "console": true, "x.con": true, "com": true, "lpt0": false, "lpt¹²": true,
+	} {
+		if got := amqhora.PortableName(name); got != want {
+			t.Errorf("PortableName(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// Folder export compares names by the simple lowercase mapping of each
+// character (decision D4).
+func TestPortableNameKey(t *testing.T) {
+	for name, want := range map[string]string{
+		"ABC":     "abc",
+		"İ":       "i",    // İ: one character, not two
+		"ΟΔΟΣ":    "οδοσ", // no final sigma
+		"ς":       "ς",
+		"ẞ":       "ß",
+		"Read.ME": "read.me",
+	} {
+		if got := amqhora.PortableNameKey(name); got != want {
+			t.Errorf("PortableNameKey(%q) = %q, want %q", name, got, want)
+		}
+	}
+	if amqhora.PortableNameKey("ß") == amqhora.PortableNameKey("ss") {
+		t.Error("ß and ss have one key")
+	}
+}

@@ -24,6 +24,22 @@ class MaintenanceTest {
         }
     }
 
+    /** Valid UTF-8, a leading U+FEFF included, is fine; an encoded surrogate is not UTF-8 and is reported once. */
+    @Test
+    fun textNotUtf8IsFound() {
+        val (c, path) = testContainer(tempPath("m.amqhora"), chunkSize = 4)
+        c.use {
+            val f = c.createFile(Id.ROOT, "\uFEFFé ✓ 😀.txt")
+            c.nodeProperties.set(f, "title", "naïve")
+            expectProblems(c.maintenance.check(CheckOptions()))
+            rawSql(path, "UPDATE node_properties SET value = CAST(x'eda080' AS TEXT)")
+            val problems = c.maintenance.check(CheckOptions())
+            expectProblems(problems, "invalid_text")
+            assertEquals("node_properties.value of ${f.hex()} 7469746c65 is not UTF-8", problems[0].detail)
+            expectProblems(c.maintenance.repair(CheckOptions()), "invalid_text")
+        }
+    }
+
     @Test
     fun orphansAreFoundAndRepaired() {
         val (c, path) = testContainer(tempPath("m.amqhora"), chunkSize = 4)

@@ -9,15 +9,17 @@ Paths inside the container are /-separated from the root; a leading / is
 optional, and / or an empty path is the root. Names are bytes: they are never
 normalised. A name cannot contain /, so paths need no escaping.
 
-host:PATH is a path on the local file system, for cp; host:- is stdin or
-stdout. A path that starts with letters and a colon (name:) is such a location
-prefix; only host: is known. Write a container path whose first name contains
-':' with a leading / (/host:notes).
+host:PATH is a path on the local file system, for cp and mv; host:- is stdin
+or stdout. ssh:[USER@]HOST:PATH is a path on another machine, through ssh. A
+path that starts with letters and a colon (name:) is such a location prefix;
+only host: and ssh: are known. Write a container path whose first name
+contains ':' with a leading / (/host:notes).
 
 Environment:
   AMQHORA_FILE     The container, if -f/--file is not given
-  AMQHORA_AUTHOR   The author of new versions cp writes, if --author is not given,
-                   and the signer's name of sign, if --signer is not given
+  AMQHORA_AUTHOR   The author of new versions cp and revert write (and the MCP
+                   tool write), if --author is not given, and the signer's name
+                   of sign, if --signer is not given
   AMQHORA_KEY      The private key file of sign, if --key is not given
   AMQHORA_KEY_PASSPHRASE_FILE
                    The file of the key's passphrase, if --passphrase-file is not given
@@ -234,27 +236,32 @@ Example, in an MCP client's configuration:
     #[command(after_help = "Example:\n  amqhora cat /Docs/readme.md | less")]
     Cat(CatArgs),
 
-    /// Copy files and folders within the container, in from the host, or out to it
+    /// Copy files and folders within the container, in from the host or ssh, or out to them
     #[command(after_help = "\
 Locations: a plain path is in the container; host:PATH is on the local file
-system (relative to the current directory; host:- is stdin or stdout). A
-container path whose first name contains ':' must start with '/' (/host:notes).
+system (relative to the current directory; host:- is stdin or stdout);
+ssh:[USER@]HOST:PATH is on another machine, through ssh, and works as host:
+does. A container path whose first name contains ':' must start with '/'
+(/host:notes).
 
 Within the container: the library's copy (new IDs, one version, no history);
 onto an existing file, the source's content becomes a new version of it.
 From host: DEST an existing file gets a new version; into an existing folder DEST
 (or one written with a trailing /) files are created or updated by name;
 otherwise a new file is made at DEST.
-To host: never overwrites a local file without -f/--force; -f replaces a
-symbolic link at the target with the file. Never onto the container itself
+To host: or ssh: into an existing directory DEST, else to DEST; everything is
+checked before the first write, and never overwrites a file without
+-f/--force; -f replaces a file (or a symbolic link) at the target by a rename. Never onto the container itself
 or its -journal, -wal or -shm file, nor from it (SAME_FILE).
 DEST must be a folder or directory if there are several SRCs. Folders and
 directories need -r.
 
 --seal (from host: only) seals the content, comment and author of every version
 written and the names of new files and folders; --seal-content seals only the
-content, comment and author. A new version of a file whose content is sealed
-is always sealed. Sealing needs the container unlocked.
+content, comment and author. Both need the container unlocked. A new version
+of a file whose content is sealed is sealed if the key is at hand (the
+container unlocks with --password-file, --unlock-key-file or at a prompt);
+otherwise it is written plain, with a warning on stderr.
 
 Example:
   amqhora cp -m \"Second draft\" host:draft.md /Docs/readme.md
@@ -878,7 +885,7 @@ pub enum ArchiveFormat {
 
 #[derive(Args, Debug)]
 pub struct McpArgs {
-    /// Offer only the tools that read
+    /// Offer only the tools that read, and refuse any call that would write
     #[arg(long)]
     pub read_only: bool,
 }
@@ -898,14 +905,14 @@ pub struct CpArgs {
     /// Copy folders and directories with everything in them
     #[arg(short = 'r')]
     pub recursive: bool,
-    /// To host: overwrite existing local files
+    /// To host: or ssh: overwrite existing files
     #[arg(short = 'f', long)]
     pub force: bool,
     /// The comment of new versions (copies into the container)
     #[arg(short = 'm', long = "message", value_name = "TEXT")]
     pub message: Option<String>,
-    /// The author of new versions (copies into the container)
-    #[arg(long, value_name = "TEXT", env = "AMQHORA_AUTHOR")]
+    /// The author of new versions (copies into the container) [default: AMQHORA_AUTHOR]
+    #[arg(long, value_name = "TEXT")]
     pub author: Option<String>,
     /// From host: the media type [default: the file's current one, else guessed from the extension]
     #[arg(long = "type", value_name = "MEDIA_TYPE")]

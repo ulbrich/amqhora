@@ -1,7 +1,10 @@
 //! Reading and writing content chunk by chunk, so that a large file never
 //! has to fit in memory.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io::{self, Read};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chacha20poly1305::{AeadInOut, KeyInit, XChaCha20Poly1305, XNonce};
@@ -131,7 +134,9 @@ impl Container {
     /// and what it seals are never stored, so staging draws nothing from
     /// the container's random source. If the data key changes
     /// meanwhile, sealed content fails with `LOCKED`. An error of `reader` is
-    /// returned as [`Error::Io`]. The ID of the version and the time are
+    /// returned as [`Error::Io`], unless it holds an [`Error`] of this
+    /// library, as the errors of a [`ContentReader`] do: then that error is
+    /// returned, with its code. The ID of the version and the time are
     /// drawn once, before the first check.
     pub fn write_from(&self, file: Id, reader: impl Read, media_type: &str, options: VersionOptions) -> Result<Id> {
         self.write_from_with(file, reader, media_type, options, |_, _| Ok(())).map(|(vid, ())| vid)
@@ -142,7 +147,11 @@ impl Container {
     /// writes commits with the version, or neither does. An error from
     /// `then` rolls the version back and is returned. `then` must not call
     /// the container, whose lock it runs under; [`WriteTx`] offers what it
-    /// can do instead.
+    /// can do instead. A call on the container from `then`'s thread fails
+    /// with [`Error::InvalidArgument`], and so does the write, even if
+    /// `then` ignores the error; a call from another thread that `then`
+    /// waits for cannot be told apart from any other caller, and waits for
+    /// the lock forever.
     pub fn write_from_with<T>(
         &self,
         file: Id,
@@ -153,7 +162,7 @@ impl Container {
     ) -> Result<(Id, T)> {
         let coming = self.groups.coming();
         let (vid, now) = {
-            let inner = self.guard_joining();
+            let inner = self.guard_joining()?;
             (inner.ids.next_id(), inner.now())
         };
         // the chunk size the container checked when it was opened
@@ -162,13 +171,12 @@ impl Container {
             Ok((staging_key(plan.key), i.chunk_size))
         })?;
         let staging = Staging::create(self, key, chunk_size)?;
-        let mut source = staging.stage(reader, None).map_err(|e| e.into_error(Error::Io))?;
+        let mut source = staging.stage(reader, None).map_err(|e| e.into_error(Error::from))?;
         let size = source.size;
         let written = self.grouped_after(Some(coming), |i| {
-            let plan = i.check_write(vid, file, media_type, &options)?;
-            staging.check_key(plan.key)?;
+            let plan = i.check_write_keyed(vid, file, media_type, &options, |key| staging.check_key(key))?;
             i.apply_write(&plan, size, &mut source, now)?;
-            then(&WriteTx { i, now }, vid)
+            self.run_then(i, now, |tx| then(tx, vid))
         });
         // dropping the table takes the lock, which the transaction released
         drop(staging);
@@ -211,7 +219,7 @@ impl Container {
     ) -> Result<(Id, T)> {
         let coming = self.groups.coming();
         let (id, vid, now) = {
-            let inner = self.guard_joining();
+            let inner = self.guard_joining()?;
             (inner.ids.next_id(), inner.ids.next_id(), inner.now())
         };
         let check = |i: &Inner| {
@@ -220,7 +228,7 @@ impl Container {
         };
         let (key, chunk_size) = self.view_joining(check)?;
         let staging = Staging::create(self, key, chunk_size)?;
-        let mut source = staging.stage(reader, None).map_err(|e| e.into_error(Error::Io))?;
+        let mut source = staging.stage(reader, None).map_err(|e| e.into_error(Error::from))?;
         let size = source.size;
         let created = self.grouped_after(Some(coming), |i| {
             let (create, write) =
@@ -228,7 +236,7 @@ impl Container {
             staging.check_key(write.key)?;
             i.apply_create(&create, now)?;
             i.apply_write(&write, size, &mut source, now)?;
-            then(&WriteTx { i, now }, id, vid)
+            self.run_then(i, now, |tx| then(tx, id, vid))
         });
         // dropping the table takes the lock, which the transaction released
         drop(staging);
@@ -243,6 +251,13 @@ impl Container {
 pub struct WriteTx<'a> {
     i: &'a Inner,
     now: i64,
+    /// The ordinary tables, once `execute` has read them.
+    tables: RefCell<Option<Arc<HashSet<String>>>>,
+    /// Why the first statement refused was refused; fails the write.
+    refused: RefCell<Option<String>>,
+    /// The error of a statement after which SQLite had rolled back the
+    /// whole transaction; fails the write.
+    gone: RefCell<Option<Error>>,
 }
 
 impl std::fmt::Debug for WriteTx<'_> {
@@ -251,23 +266,125 @@ impl std::fmt::Debug for WriteTx<'_> {
     }
 }
 
+/// Clears [`crate::commit::Groups`]'s record of a running callback, also
+/// when it panics.
+struct ThenRuns<'a>(&'a Container);
+
+impl Drop for ThenRuns<'_> {
+    fn drop(&mut self) {
+        self.0.groups.then_thread.store(0, Ordering::SeqCst);
+        self.0.groups.then_called.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Container {
+    /// Runs `then` with a [`WriteTx`] of the write transaction, which `i`
+    /// holds. A statement refused, a call on the container from `then`, or
+    /// a transaction that SQLite rolled back fails the write even if `then`
+    /// returns `Ok`.
+    fn run_then<T>(&self, i: &Inner, now: i64, then: impl FnOnce(&WriteTx<'_>) -> Result<T>) -> Result<T> {
+        let tx = WriteTx { i, now, tables: RefCell::new(None), refused: RefCell::new(None), gone: RefCell::new(None) };
+        self.groups.then_thread.store(crate::commit::thread_number(), Ordering::SeqCst);
+        let runs = ThenRuns(self);
+        let value = then(&tx)?;
+        let called = self.groups.then_called.load(Ordering::SeqCst);
+        drop(runs);
+        if let Some(why) = tx.refused.take() {
+            return Err(Error::InvalidArgument(why));
+        }
+        if called {
+            return Err(Error::InvalidArgument(
+                "the function of write_from_with or create_file_from_with called its container".into(),
+            ));
+        }
+        if let Some(e) = tx.gone.take() {
+            return Err(e);
+        }
+        Ok(value)
+    }
+}
+
+/// Turns the guard of [`app_tables_only`](crate::container) off when dropped.
+struct GuardOn<'a>(&'a Inner);
+
+impl Drop for GuardOn<'_> {
+    fn drop(&mut self) {
+        self.0.guard.on.store(false, Ordering::Relaxed);
+    }
+}
+
 impl WriteTx<'_> {
     /// Runs one SQL statement in the transaction and returns the number of
-    /// rows it changed. It may read any table, but write only the app's
-    /// own tables, named `x_…` or `cache_…` (rule R12): anything else, and
-    /// any change to the schema, fails with [`Error::InvalidArgument`]
-    /// before it runs, since it would skip the library's checks.
+    /// rows it changed. Every library draws the same line (rule R12): the
+    /// statement may read the ordinary tables other than the search index
+    /// (`cache_search` and its tables `cache_search_…`), and write only the
+    /// app's own tables, named `x_…` or `cache_…` other than those. It must
+    /// not use a virtual table (FTS5, or a table-valued function such as
+    /// `pragma_table_info`), `WITH RECURSIVE`, `PRAGMA`, `ATTACH` or
+    /// `DETACH`, `BEGIN`, `COMMIT`, `SAVEPOINT`, a change to the schema,
+    /// `EXPLAIN` (also `EXPLAIN QUERY PLAN`) or `VACUUM`, and `sql` must be
+    /// one statement. Anything else fails with
+    /// [`Error::InvalidArgument`] before any of it runs, and the write fails
+    /// with it even if `then` ignores it: it would skip the library's
+    /// checks, or let the library trust a search index it did not write.
+    /// SQLite's authorizer enforces most of this while the statement is
+    /// compiled. After a statement that made SQLite roll back the whole transaction,
+    /// every statement is refused, since it would commit on its own.
     pub fn execute(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
-        // checked when it is compiled, so not a cached statement
-        self.i.app_only.store(true, std::sync::atomic::Ordering::Relaxed);
-        let prepared = self.i.conn.prepare(sql);
-        self.i.app_only.store(false, std::sync::atomic::Ordering::Relaxed);
-        let mut stmt = prepared.map_err(|e| Error::InvalidArgument(format!("{sql}: {e}")))?;
-        stmt.execute(params).db()
+        if self.i.conn.is_autocommit() {
+            return Err(self.refuse(format!("{sql}: the transaction is gone")));
+        }
+        let read = self.tables.borrow().clone();
+        let tables = match read {
+            Some(t) => t,
+            None => {
+                let t = Arc::new(ordinary_tables(self.i)?);
+                *self.tables.borrow_mut() = Some(t.clone());
+                t
+            }
+        };
+        *self.i.guard.tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = tables;
+        // checked when it is compiled, so not a cached statement; the guard
+        // stays on while it runs, in case SQLite compiles it again
+        self.i.guard.on.store(true, Ordering::Relaxed);
+        let _on = GuardOn(self.i);
+        let mut stmt = self.i.conn.prepare(sql).map_err(|e| self.refuse(format!("{sql}: {e}")))?;
+        // refused by every library: EXPLAIN lists a program instead of
+        // running it, and VACUUM, which SQLite's authorizer is not asked
+        // about, cannot run in a transaction
+        if stmt.is_explain() != 0 || starts_with_vacuum(sql) {
+            return Err(self.refuse(format!("{sql}: EXPLAIN and VACUUM are not allowed")));
+        }
+        // stepped to its end, so that a SELECT or RETURNING runs too
+        let changed = (|| {
+            let mut rows = stmt.query(params)?;
+            while rows.next()?.is_some() {}
+            drop(rows);
+            Ok(if stmt.readonly() { 0 } else { usize::try_from(self.i.conn.changes()).unwrap_or(usize::MAX) })
+        })()
+        .db();
+        if let Err(e) = &changed
+            && self.i.conn.is_autocommit()
+        {
+            self.gone.borrow_mut().get_or_insert_with(|| e.duplicate());
+        }
+        changed
+    }
+
+    /// Records `why` as the reason the write fails, unless one is recorded,
+    /// and returns the error.
+    fn refuse(&self, why: String) -> Error {
+        self.refused.borrow_mut().get_or_insert_with(|| why.clone());
+        Error::InvalidArgument(why)
     }
 
     /// [`Container::set_keep_copies`], with its checks, in this transaction.
+    /// After SQLite rolled back the whole transaction it is refused, as
+    /// [`WriteTx::execute`] is, since it would commit on its own.
     pub fn set_keep_copies(&self, file: Id, copies: Option<u64>) -> Result<()> {
+        if self.i.conn.is_autocommit() {
+            return Err(self.refuse("set_keep_copies: the transaction is gone".to_string()));
+        }
         let value = match copies {
             None => None,
             Some(c) => {
@@ -276,6 +393,40 @@ impl WriteTx<'_> {
         };
         self.i.set_keep_copies(file, copies, value, self.now)
     }
+}
+
+/// Whether the first word of `sql`, after white space, comments and empty
+/// statements, is `VACUUM` in any case: a `VACUUM` statement, which SQLite's
+/// authorizer is not asked about.
+fn starts_with_vacuum(sql: &str) -> bool {
+    let mut rest = sql.as_bytes();
+    loop {
+        match rest {
+            [c, tail @ ..] if c.is_ascii_whitespace() || *c == b';' => rest = tail,
+            [b'-', b'-', tail @ ..] => {
+                rest = tail.iter().position(|&c| c == b'\n').map_or(&[][..], |n| &tail[n + 1..]);
+            }
+            [b'/', b'*', tail @ ..] => {
+                rest = tail.windows(2).position(|w| w == b"*/").map_or(&[][..], |n| &tail[n + 2..]);
+            }
+            _ => break,
+        }
+    }
+    let word = rest.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+    rest[..word].eq_ignore_ascii_case(b"vacuum")
+}
+
+/// The names of the tables of the main database that are not virtual, for
+/// the guard of [`WriteTx::execute`].
+fn ordinary_tables(i: &Inner) -> Result<HashSet<String>> {
+    let mut stmt = i
+        .conn
+        .prepare_cached(
+            "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'",
+        )
+        .db()?;
+    let names = stmt.query_map([], |r| r.get::<_, String>(0)).db()?;
+    names.map(|n| n.db()).collect()
 }
 
 /// The ID and content key of the data key that staged content is hashed
@@ -359,7 +510,7 @@ impl<'a> Staging<'a> {
             }
         };
         let name = format!("temp.amqhora_staging_{}", STAGING_TABLES.fetch_add(1, Ordering::Relaxed) + 1);
-        c.guard_joining()
+        c.guard_joining()?
             .conn
             .execute_batch(&format!("CREATE TABLE {name} (seq INTEGER PRIMARY KEY, data BLOB NOT NULL)"))
             .db()?;
@@ -414,15 +565,15 @@ impl<'a> Staging<'a> {
                 .map_err(|_| Error::Internal("a chunk is too long to stage".into()))?;
         }
         // temporary, so it may run inside a group of writes
-        let inner = self.c.guard_joining();
+        let inner = self.c.guard_joining()?;
         inner.conn.execute(&format!("INSERT INTO {} (seq, data) VALUES (?, ?)", self.name), params![seq, data]).db()?;
         self.next.set(seq + 1);
         Ok(())
     }
 
-    /// The check of a staged write in its write transaction, after those of
-    /// the write: the content is to be sealed with the data key it was
-    /// hashed with, else `LOCKED`.
+    /// The check of a staged write in its write transaction, right after
+    /// the data key is required (before `VERSION_TOO_LONG`): the content is
+    /// to be sealed with the data key it was hashed with, else `LOCKED`.
     pub(crate) fn check_key(&self, key: Option<&DataKey>) -> Result<()> {
         ensure!(self.key.as_ref().map(|(id, _)| *id) == key.map(|k| k.id), Code::Locked, "the data key changed");
         Ok(())
@@ -431,7 +582,9 @@ impl<'a> Staging<'a> {
 
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
-        let _ = self.c.guard_joining().conn.execute_batch(&format!("DROP TABLE {}", self.name));
+        if let Ok(inner) = self.c.guard_joining() {
+            let _ = inner.conn.execute_batch(&format!("DROP TABLE {}", self.name));
+        }
     }
 }
 
@@ -569,7 +722,7 @@ impl ContentReader<'_> {
     /// stale data key first): [`Error::ContentChanged`] if the content is
     /// gone, `CORRUPT` if only the chunk is.
     fn chunk(&self, seq: usize, size: u64) -> Result<Vec<u8>> {
-        let mut inner = self.c.ok_or_else(|| Error::Internal("an empty reader reads no chunks".into()))?.guard();
+        let mut inner = self.c.ok_or_else(|| Error::Internal("an empty reader reads no chunks".into()))?.guard()?;
         let seq = i64::try_from(seq).map_err(|_| Error::Internal("too many chunks".into()))?;
         inner.transaction(false, |i| {
             let Some(data) = i.chunk_data(&self.hash, seq)? else {

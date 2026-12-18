@@ -109,7 +109,7 @@ impl Container {
                 break;
             }
         }
-        let imported = self.guard().transaction(true, |i| {
+        let imported = self.guard()?.transaction(true, |i| {
             let top = check_import_target(i, into)?;
             let mut folders: BTreeMap<Vec<u8>, Id> = BTreeMap::from([(Vec::new(), top)]);
             let mut files = 0;

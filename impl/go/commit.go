@@ -15,6 +15,12 @@ package amqhora
 // the lock, or a write of the group that has waited as long as a commit
 // takes; the writes of the group return only then: a write that returns is
 // committed, as before. If the commit fails, every write of the group fails.
+// A write that fails while others are in its group commits them first: its
+// checks saw their changes, so its error holds only if they commit, and it
+// returns the commit's error if they do not. The statements of a write in a
+// group run to their end even if its context ends meanwhile, since SQLite
+// may answer an interrupt by rolling back the whole transaction; the write
+// then fails at its next statement, alone.
 // A read through the package's own connection sees only committed state,
 // since it commits an open group first.
 
@@ -108,6 +114,13 @@ func (c *Container) grouped(ctx context.Context, coming *comingWrite, body func(
 	broken, outcome := c.write(ctx, body)
 	if outcome == nil {
 		g.members++
+	} else if !broken && g.members > 0 {
+		// its checks saw the writes of the others, not yet committed: its
+		// error holds only if they commit; if not, it fails with them
+		if err := c.settle(); err != nil {
+			return err
+		}
+		return outcome
 	}
 	others := c.groups.waiting.Load() + c.groups.coming.Load()
 	// a group without a write in it has nobody to commit it later
@@ -169,6 +182,10 @@ func (c *Container) write(ctx context.Context, body func() error) (broken bool, 
 		}
 	}()
 	if err := body(); err != nil {
+		return false, err
+	}
+	// a statement in a group runs to its end (dbConn.uninterrupted)
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	if _, err := c.conn.ExecContext(context.WithoutCancel(ctx), "RELEASE amqhora_write"); err != nil {
@@ -241,7 +258,9 @@ func (c *Container) settleAfter(err error) {
 
 // viewJoining runs body in a read transaction, or inside the open group: for
 // the checks a write makes before it reads its content, which it makes again
-// when it commits.
+// when it commits. If body fails inside the group, the group is committed
+// first, so that body's error holds against committed state: if the commit
+// fails, body runs again, in a read transaction.
 func (c *Container) viewJoining(ctx context.Context, body func() error) error {
 	unlock, err := c.acquireJoining(ctx)
 	if err != nil {
@@ -252,6 +271,15 @@ func (c *Container) viewJoining(ctx context.Context, body func() error) error {
 		return c.transaction(ctx, false, body)
 	}
 	err = body()
-	c.settleAfter(err)
+	if err != nil && c.settle() != nil {
+		// the checks saw writes of the group that are gone: check again
+		return c.transaction(ctx, false, body)
+	}
 	return err
+}
+
+// shielded reports that a group holds writes of others, so that a statement
+// must not be interrupted (dbConn.uninterrupted); the caller holds the lock.
+func (c *Container) shielded() bool {
+	return c.group != nil && c.group.members > 0
 }

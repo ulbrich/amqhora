@@ -369,6 +369,22 @@ last connection). For a backup of a file in use, `amqhora backup FILE` writes
 a consistent snapshot at rest. Each library's README, under "Your own tables
 and SQL", shows the setup.
 
+Rows that belong to a new version can commit with it instead:
+`write_from_with` and `create_file_from_with` (`WriteFromWith` in Go,
+`writeFromWith` in Kotlin, `writeStreamWith` in Dart) run your callback in
+the version's transaction, and what the callback returns comes back with
+the version. Its statements may read the ordinary tables of the file and
+write only `x_…` and `cache_…` tables; views, temporary tables, virtual
+tables, the search index, recursive queries, `PRAGMA`, `EXPLAIN` and
+`VACUUM` are refused, and the callback must not call the container. A
+refused statement fails the whole write, even if the callback catches the
+error (SPECIFICATION.md section 5, "Rows that belong to a new version").
+
+To only read a container, open it read-only (`OpenOptions::read_only` in
+Rust, `ReadOnly()` in Go, `openContainer(readOnly: true)` in Dart,
+`OpenOptions(readOnly = true)` in Kotlin): the file is never written, and anything
+that would write, a search included, fails with SQLite's error.
+
 ### Full-text search
 
 `Search` finds files and folders by the words in their name, their `title`,

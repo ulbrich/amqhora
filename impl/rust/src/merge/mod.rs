@@ -118,11 +118,11 @@ impl Container {
         }
         // a fixed order, so that a.merge(b) and b.merge(a) at once cannot deadlock
         let (mut mine, mut theirs) = if other.serial < self.serial {
-            let theirs = other.guard();
-            (self.guard(), theirs)
+            let theirs = other.guard()?;
+            (self.guard()?, theirs)
         } else {
-            let mine = self.guard();
-            (mine, other.guard())
+            let mine = self.guard()?;
+            (mine, other.guard()?)
         };
         // a key another connection replaced is forgotten (and the checks
         // find a key that goes stale from here on)
@@ -247,16 +247,16 @@ mod tests {
 
     /// Writes a copy of `c` to `path` and opens it.
     fn copy_of(c: &Container, path: &Path, options: OpenOptions) -> Container {
-        c.guard().conn.execute("VACUUM INTO ?", [path.to_str().unwrap()]).unwrap();
+        c.guard().unwrap().conn.execute("VACUUM INTO ?", [path.to_str().unwrap()]).unwrap();
         Container::open(path, options).unwrap()
     }
 
     fn total_changes(c: &Container) -> u64 {
-        c.guard().conn.total_changes()
+        c.guard().unwrap().conn.total_changes()
     }
 
     fn sql(c: &Container, query: &str, args: impl rusqlite::Params) {
-        c.guard().conn.execute(query, args).unwrap();
+        c.guard().unwrap().conn.execute(query, args).unwrap();
     }
 
     fn cheap() -> OpenOptions {
@@ -413,7 +413,10 @@ mod tests {
             let merged = a.merge(&b);
             BEFORE_CHECK.with(|h| h.borrow_mut().take());
             assert_eq!(code(merged), Code::Locked, "{holds:?}");
-            assert!(a.guard().key.is_none() && b.guard().key.is_none(), "{holds:?}: a stale key is held");
+            assert!(
+                a.guard().unwrap().key.is_none() && b.guard().unwrap().key.is_none(),
+                "{holds:?}: a stale key is held"
+            );
         }
     }
 
@@ -441,7 +444,7 @@ mod tests {
 
     /// Runs `stmts` on `c` without the checks that would stop them.
     fn damage(c: &Container, stmts: &str) {
-        let g = c.guard();
+        let g = c.guard().unwrap();
         let trigger: String = g
             .conn
             .query_row("SELECT sql FROM sqlite_schema WHERE name = 'nodes_parent_update'", [], |r| r.get(0))
@@ -529,7 +532,7 @@ mod tests {
         x.merge(&b).unwrap();
         y.merge(&a).unwrap();
         let props = |c: &Container| -> Vec<String> {
-            let inner = c.guard();
+            let inner = c.guard().unwrap();
             let mut stmt = inner
                 .conn
                 .prepare("SELECT lower(hex(node_id)), key, quote(value) FROM node_properties ORDER BY 1, 2")
@@ -563,7 +566,8 @@ mod tests {
         b.write(f, b"abc", "text/plain", VersionOptions::new()).unwrap();
         sql(&b, "UPDATE blobs SET compression = 'deflate'", []);
         a.merge(&b).unwrap();
-        let compression: String = a.guard().conn.query_row("SELECT compression FROM blobs", [], |r| r.get(0)).unwrap();
+        let compression: String =
+            a.guard().unwrap().conn.query_row("SELECT compression FROM blobs", [], |r| r.get(0)).unwrap();
         assert_eq!(compression, "deflate");
         assert_eq!(code(a.read(f)), Code::UnsupportedVersion, "reading compressed content");
     }
@@ -574,6 +578,7 @@ mod tests {
     fn merge_keeps_the_larger_key_label_in_both_directions() {
         let label = |c: &Container| -> SqlValue {
             c.guard()
+                .unwrap()
                 .conn
                 .query_row("SELECT label FROM encryption_keys", [], |r| Ok(SqlValue::from(r.get_ref(0)?)))
                 .unwrap()
@@ -653,7 +658,7 @@ mod tests {
         let c = Container::create_in_memory(CreateOptions::new()).unwrap();
         let id = |n: usize| format!("{n:016}").into_bytes();
         let mut ids = Vec::new();
-        c.guard()
+        c.guard().unwrap()
             .transaction(true, |i| {
                 for k in 0..FILES {
                     let f = Id(id(k + 1).try_into().unwrap());
@@ -728,7 +733,11 @@ mod tests {
         x.create_file(Id::ROOT, "a.txt").unwrap();
         let y = copy_of(&x, &at("y.amqhora"), OpenOptions::new());
         x.create_file(Id::ROOT, "b.txt").unwrap();
-        y.guard().conn.execute_batch(&format!("DROP TRIGGER {}", MERGE_GUARDS[MERGE_GUARDS.len() - 1])).unwrap();
+        y.guard()
+            .unwrap()
+            .conn
+            .execute_batch(&format!("DROP TRIGGER {}", MERGE_GUARDS[MERGE_GUARDS.len() - 1]))
+            .unwrap();
         assert_eq!(code(y.merge(&x)), Code::Corrupt);
     }
 

@@ -20,8 +20,6 @@ export AMQHORAD_ACCESS_KEY=mykey AMQHORAD_SECRET_KEY=mysecret
 amqhorad --data ./buckets                     # http://127.0.0.1:9000
 amqhorad --data ./buckets --listen 0.0.0.0:9000
 amqhorad --data ./buckets --anonymous         # no keys: anyone who reaches it may write
-amqhorad --data ./buckets --listen 0.0.0.0:443 \
-  --tls-cert fullchain.pem --tls-key privkey.pem    # https://
 ```
 
 | Option | Environment | Meaning |
@@ -35,23 +33,25 @@ amqhorad --data ./buckets --listen 0.0.0.0:443 \
 | `--sql` | `AMQHORAD_SQL` | Serve SQL at `/sql/BUCKET` (off by default) |
 | `--no-wal` | `AMQHORAD_NO_WAL` | Keep the containers in the rollback journal while the server runs. By default they are in WAL mode, so that readers and the one writer do not wait for each other, and each is switched back when the server stops (R6). Without WAL, uploads next to SQL writes wait for seconds |
 | `--full-sync BOOL` | `AMQHORAD_FULL_SYNC` | Whether each commit waits until it is on the disk itself (default `true` on macOS). A plain `fsync` on macOS stops at the drive's cache, so a power failure can lose commits the server confirmed; a full sync takes milliseconds instead. Other systems ignore it |
-| `--tls-cert FILE`, `--tls-key FILE` | `AMQHORAD_TLS_CERT`, `AMQHORAD_TLS_KEY` | Serve HTTPS with this certificate chain and its private key, PEM files both (as Let's Encrypt issues them); both or neither. They are read once at start, so a renewed certificate needs a restart |
 | `--readers N` | `AMQHORAD_READERS` | How many more connections each bucket opens for reads (default 4): a container has one connection behind one lock, so reads on it would wait for each other. They open in the background after the bucket opens |
+| `--sql-idle SECONDS` | `AMQHORAD_SQL_IDLE` | How long a stream's open transaction may wait for the next request before it is rolled back (default 10); an HTTP stream ends then. A bucket may lower it ("Limits" under "SQL") |
+| `--sql-tx-max SECONDS` | `AMQHORAD_SQL_TX_MAX` | How long a transaction may hold the bucket's writer before it is rolled back (default 60) |
+| `--sql-tasks N` | `AMQHORAD_SQL_TASKS` | How many blocking SQL tasks a bucket runs at once (default 8) |
+| `--sql-cursors N` | `AMQHORAD_SQL_CURSORS` | Open cursors per account, over WebSocket and HTTP together (default 64) |
+| `--ws-sockets N` | `AMQHORAD_WS_SOCKETS` | WebSockets per account (default 64) |
+| `--ws-idle SECONDS` | `AMQHORAD_WS_IDLE` | How long a WebSocket may send nothing before it is closed (default 300) |
+| `--ws-streams N` | `AMQHORAD_WS_STREAMS` | Streams per WebSocket (default 16) |
+| `--ws-cursors N` | `AMQHORAD_WS_CURSORS` | Open cursors per WebSocket (default 4) |
 
-On start it prints `amqhorad listening on http://ADDRESS` (or `https://`);
-Ctrl-C stops it after the requests in progress. `RUST_LOG=amqhorad=debug`
+On start it prints `amqhorad listening on http://ADDRESS`; Ctrl-C stops it after the requests in progress. `RUST_LOG=amqhorad=debug`
 logs more.
 
-### TLS
+### HTTPS
 
-Keys, passwords and content cross the network, so serve anything beyond
-`127.0.0.1` over HTTPS: with `--tls-cert` and `--tls-key`, or behind a
-reverse proxy that holds the certificate and renews it by itself. With its
-own TLS the server speaks TLS 1.2 and 1.3 and HTTP/1.1, and gives each
-handshake 10 seconds in a task of its own, so a client that stalls in one
-keeps no one else waiting.
-
-Behind a proxy, three things matter:
+The server speaks plain HTTP only. Keys, passwords and content cross the
+network, so serve anything beyond `127.0.0.1` behind a reverse proxy that
+speaks HTTPS, holds the certificate and renews it by itself. Three things
+matter:
 
 - **Pass the `Host` header unchanged.** S3 clients sign it, and the server
   checks the signature against the `Host` it receives.
@@ -113,15 +113,35 @@ account by the secret alone).
 | Otherwise | Everything in its buckets, creating buckets that match its patterns included. CopyObject needs the right to use the source's bucket as well |
 
 A Hrana stream belongs to the account that began it: another account's
-request with its baton fails.
+request with its baton fails. Over WebSocket, a later `hello` renews the
+token of the socket's account, as Hrana has it for a token that runs out;
+one with another account's key gets a `hello_error` and the socket closes,
+so that streams opened as one account never run as another.
 
 A bucket with a password is encrypted (SPECIFICATION.md, section 2): the
-server unlocks it when it opens it, and seals the names and the content of
-everything written from then on. A new bucket, or a plain container that is
+server unlocks it when it opens it, and in the container seals the names
+and the content of everything written from then on. Some of the names wait
+beside the container in plain text (see below). A new bucket, or a plain container that is
 given a password, gets it as its first key, labelled `amqhorad`. A container
 with keys must be unlocked by the password; if it is not, the bucket's
-requests fail and the log says why. Without the password, the server serves
-only what is plain in it.
+requests fail and the log says why.
+
+The server writes as the [command line](../cli/README.md) does, "seal if
+unlocked, else plain":
+
+- **A bucket with a password** writes as `amqhora cp --seal` with the key
+  at hand: new names and every new version are sealed, also a new version
+  of a file that was plain.
+- **A bucket without a password on a container with keys** stays locked,
+  and the server works as the command line without a key. What is plain it
+  serves. Sealed content it cannot read: a GET of it (S3 and WebDAV), and
+  a copy from it, is refused with 403 (`AccessDenied` over S3) before the
+  answer begins. Listings leave sealed names out, and a key in or below a
+  folder with sealed names needs the key, since only the key can compare
+  names: 403, for reads and writes. A new version of a file whose current
+  version is sealed is written plain, and the log warns ("the version
+  before is sealed, but the server has not the bucket's password: this
+  version is not sealed"), as `cp` onto such a file does without a key.
 
 What stays readable in an encrypted bucket's file:
 
@@ -130,9 +150,15 @@ What stays readable in an encrypted bucket's file:
 - No MD5 is stored, since it would tell whether a guess of the content is
   right: the ETag is the keyed hash of the content instead, and so not the
   MD5 that some clients compare with the content they sent.
-- Headers and user metadata would be stored in plain text, so a write that
+- Headers and user metadata would be stored in plain text, so a PUT, a
+  multipart upload or a CopyObject with `MetadataDirective: REPLACE` that
   gives any (`x-amz-meta-*`, `Cache-Control`, …) fails with
-  `NotImplemented`; the same write without them works.
+  `NotImplemented`; the same write without them works. A copy into an
+  encrypted bucket (CopyObject, WebDAV COPY and MOVE) drops the source's
+  headers.
+- WebDAV dead properties would be node properties in plain text, and a
+  client may put anything in one, so an encrypted bucket keeps none:
+  PROPPATCH refuses each property with 403, and PROPFIND shows none.
 - Nothing of the content waits in plain text. Multipart parts in
   `<data>/.amqhorad/uploads/` are sealed in chunks of 64 KiB with
   XChaCha20-Poly1305, under a key derived from the bucket's password with
@@ -140,6 +166,11 @@ What stays readable in an encrypted bucket's file:
   restart with the same password; a part's ETag is a keyed hash, not its
   MD5. The spool files of WebDAV uploads and of copies are sealed under a
   random key that only the server's memory holds.
+- Names outside the container are plain: `<data>/.amqhorad/locks.json`
+  holds the path of every WebDAV lock (bucket and key), and
+  `<data>/.amqhorad/uploads/<id>/upload` holds the bucket, the key, the
+  media type and the start time of each multipart upload until it is
+  complete or aborted.
 
 ## S3
 
@@ -156,23 +187,40 @@ aws --endpoint-url http://127.0.0.1:9000 s3api list-object-versions --bucket doc
 |---|---|
 | Bucket `docs` | The file `docs.amqhora` in the data folder. A container already there is a bucket if its name is a valid bucket name (`dav` is reserved) |
 | Key `a/b/c.txt` | The file `c.txt` in the folders `a` and `b`. Each part of a key must be a name the format allows: no empty part, no `.` or `..`, no control characters, at most 255 bytes |
-| Folders on the way | Made by the write, and removed again when a delete leaves them empty |
-| Key `a/b/` with no content | The folder `a/b` itself, which stays when it is empty |
-| PUT, CopyObject, CompleteMultipartUpload | A new version of the file; every version is kept |
-| `Content-Type` | The version's media type; one the format refuses becomes `application/octet-stream` |
-| `x-amz-meta-*`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires` | Kept with the version in the server's table `x_amqhorad_headers` and returned by GET and HEAD as given. User metadata is limited to 2 KiB (`MetadataTooLarge`). CopyObject copies them, or with `MetadataDirective: REPLACE` takes the request's; a multipart upload takes them when it begins. WebDAV writes none |
+| Folders on the way | Made by the write and marked so (the node property `amqhorad.implicit`). An S3 delete that leaves one empty moves it to the trash, and so the empty ones above it, unless a WebDAV lock covers it or it is protected against deletion. One that stays empty otherwise (after a WebDAV DELETE or MOVE, which keep the folder they leave; under a lock) becomes an ordinary folder, which S3 lists as `a/b/` |
+| Key `a/b/` with no content | The folder `a/b` itself, which stays when it is empty. ListObjects and ListObjectVersions list it, the latter with one version whose ID is `null` |
+| PUT, CopyObject, CompleteMultipartUpload | A new version of the file |
+| Versions kept | As many before the current one as the file's `keep_copies` says (SPECIFICATION.md, section 2). A file the server makes keeps every version. The server does not change the setting of a file made elsewhere: one with the format's default, `0`, keeps only its current version, and a write by S3 or WebDAV removes the one before. ListObjectVersions shows only the versions that are there; a version ID that went is `NoSuchVersion` |
+| `Content-Type` | The version's media type, chosen as the command line chooses it: the one the request gives, else the current version's, else one guessed from the key's last part, else `application/octet-stream`. `application/octet-stream` and `binary/octet-stream` (which S3 clients send when they know no type; the AWS SDK for Rust always does), and a type the format refuses, count as none given |
+| `x-amz-meta-*`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires` | Kept with the version in the server's table `x_amqhorad_headers` and returned by GET and HEAD as given. User metadata is limited to 2 KiB (`MetadataTooLarge`). CopyObject copies them, or with `MetadataDirective: REPLACE` takes the request's; a multipart upload takes them when it begins. WebDAV writes none; its COPY and MOVE carry them |
+| CopyObject | What the command line's `cp` carries within a container (the library's copy): the content and media type of the source's version, its flags, `keep_copies`, node properties (WebDAV dead properties included) and previews, with no history; and the version's ETag and headers. Onto an existing file, the content becomes a new version of it, which keeps its own properties and history, as `cp` onto a file does. Between buckets the server carries the same. A copy into an encrypted bucket is sealed and drops the headers; one of sealed content needs the source bucket's password (`AccessDenied`), and is plain in a bucket without one |
 | ETag | The MD5 of the content, or for a multipart upload the MD5 of the parts' MD5s with `-N`. The server keeps it in its own table `x_amqhorad_objects`. A version that another program wrote gets the first half of its SHA-256 instead |
 | Version ID | The version's ID |
 | DELETE | Moves the file to the trash. The answer is a delete marker whose version ID is the file's ID |
 | DELETE with a version ID | Moves that version to the trash. If it was the current one, the one before becomes current; if it was the only one, the file goes to the trash |
 | DELETE of a delete marker | Takes the file out of the trash. If its folder is in the trash too, the file goes into folders made again at its old key |
-| DeleteBucket | Only if nothing is outside the trash; the container file and its trash go |
+| DeleteBucket | Only if nothing is outside the trash. The container file goes with its trash and its `-wal` and `-shm` files, and so do the bucket's multipart uploads, its WebDAV locks and the salt of its multipart key |
 | A key under a WebDAV lock | Every write to it is refused with `Locked` (423): PUT, DELETE, a copy onto it, CompleteMultipartUpload, its entry in DeleteObjects. S3 sends no lock token, so it cannot hold the lock; reads go on |
 
 A GET of a whole object checks the content against its hash while it is
 sent, and holds back the last byte until the check passes: damaged content
 ends the response short of its length, so the client sees a failed
 download, not wrong bytes. A range is not checked, as in the library.
+
+Errors map onto each protocol's conventions:
+
+| Case | S3 | WebDAV |
+|---|---|---|
+| Nothing there; a path through a file, when reading | `NoSuchKey`, `NoSuchBucket` (404) | 404 |
+| A file where a folder must be, or a folder where a file must be, when writing | `ObjectConflict` (409) | 409 (PUT, MKCOL, the destination of COPY and MOVE) |
+| A name the format refuses | `InvalidObjectName` (400) | 403 |
+| A read-only or protected node; a sealed name or sealed content without the password | `AccessDenied` (403) | 403 |
+| A WebDAV lock without its token | `Locked` (423) | 423 |
+| A condition fails | `PreconditionFailed` (412); 304 for `If-None-Match` and `If-Modified-Since` on reads | 412; 304 on reads |
+| Headers in an encrypted bucket | `NotImplemented` (501) | (WebDAV writes none) |
+| A body shorter than its `Content-Length` | `IncompleteBody` (400) | as dav-server answers |
+| The server's disk is full | `InsufficientStorage` (507) | 507 |
+| Any other I/O error of the server | `InternalError` (500) | 500 |
 
 Writes that arrive at the same time share commits (group commit): a PUT
 returns only once its version, and its ETag with it, is on the disk, but
@@ -216,30 +264,141 @@ network drive) and tools such as `rclone` and `cadaver` work.
 |---|---|
 | MKCOL `/dav/name` | Creates the bucket `name` |
 | MKCOL in a bucket | Creates a folder; it stays when it is empty |
-| PUT | A new file, or a new version of the file. The media type comes from the existing version or from the name's extension. The folder must exist (409 otherwise) |
-| DELETE | Moves the file or folder to the trash. A bucket cannot be deleted over WebDAV |
-| MOVE in a bucket | Moves or renames the node; its history comes along |
-| MOVE to another bucket | A copy of the current version, then a delete |
-| COPY | A new file with the current version's content |
+| GET | The content; a GET of a whole file checks it against its hash, as S3's GET does |
+| PUT | A new file, or a new version of the file. The media type as for S3: the request's `Content-Type`, else the current version's, else from the name's extension. The folder must exist (409 otherwise). `If-Match` and `If-None-Match` hold for the write itself: dav-server checks them before the upload, and the write checks them again with the key held, so a write in between gets 412 |
+| DELETE | Moves the file or folder to the trash. The folder it was in stays, also one that an S3 write made on the way (which becomes an ordinary folder). A bucket cannot be deleted over WebDAV |
+| MOVE in a bucket | Moves or renames the node; its history comes along. The folder it leaves stays, as after DELETE |
+| MOVE to another bucket | A copy as COPY makes it, of a file or of a folder with all inside, then the source to the trash, where its history stays. If the source cannot go (protected, say), the copy goes again and the MOVE fails |
+| COPY | What S3's CopyObject carries (see the S3 table): content, media type, flags, `keep_copies`, node properties (dead properties included), previews, the S3 headers, within a bucket and between buckets. A folder is copied whole; with `Depth: 0`, only the folder and its properties |
+| PROPPATCH | Sets and removes dead properties: node properties of the file or folder (below) |
 | LOCK, UNLOCK | Locks kept in `<data>/.amqhorad/locks.json`, so that they survive a restart; one whose timeout has run out no longer counts |
 
-A MOVE or COPY of a file onto an existing file (`Overwrite: T`) writes the
-source's content as a new version of that file, which keeps its history
-and its locks; a MOVE then moves the source to the trash. So an editor
-that saves by writing a temporary file and moving it onto the document
-adds a version, as a PUT does. A lock on the destination needs its token
-in the `If` header. Onto a folder, or from one, the destination goes to the
-trash first, as WebDAV has it.
+A MOVE or COPY onto an existing file or folder (`Overwrite: T`) moves the
+destination to the trash first, as WebDAV has it, and its locks go with
+it; a lock on the destination needs its token in the `If` header. So a
+COPY onto a file replaces it, where S3's CopyObject adds a version.
 
-A lock covers its path, and with `Depth: infinity` everything below it. S3
-writes respect it (see the S3 table); SQL writes do not, since SQL sees rows,
-not paths.
+Without the bucket's password, a GET of sealed content is refused with 403
+(see "Accounts and encrypted buckets").
+
+A lock covers its path, and with `Depth: infinity` everything below it;
+PROPPATCH without its token answers 423 like any other write. S3 writes
+respect it (see the S3 table); SQL writes do not, since SQL sees rows, not
+paths.
+
+Every lock runs out after at most two hours, so that a client that forgets
+its lock, or crashes, keeps others from writing for a limited time only.
+A lock asked for without a timeout, with `Infinite`, or with a longer one
+gets the maximum, and so does a refresh. Locks kept from an earlier run
+are cut to two hours when the server starts, and to a bucket's own
+maximum when a request to the bucket comes, as are locks taken before the
+bucket lowered it; each counts from when it was taken. A bucket may lower the maximum,
+never raise it, with the container property `amqhorad.max_lock_seconds`
+(a positive whole number of seconds), for example with the
+[command line](../cli/README.md):
+
+```sh
+amqhora -f buckets/docs.amqhora prop --container amqhorad.max_lock_seconds 600
+```
+
+A value that is not a positive whole number, such as `0`, `-5` or
+`10 min`, is ignored, and the two hours apply. The root `/dav/`, which
+lists the buckets, cannot be locked (403), since its lock would cover every
+bucket; nor can anything outside a bucket the account may use (404).
+
+### Dead properties
+
+The properties a client sets with PROPPATCH ("dead" properties, which the
+server stores but does not interpret) are node properties of the file or
+folder (SPECIFICATION.md, section 2.8), so other programs read them, and
+they live and die with the node:
+
+- **Key:** `amqhorad.dav.` and the property's name in Clark notation,
+  `{namespace}name`: `<x:author xmlns:x="urn:example">` is
+  `amqhorad.dav.{urn:example}author`, a property without a namespace
+  `amqhorad.dav.{}name`. Like the server's other keys
+  (`amqhorad.implicit`, `amqhorad.max_lock_seconds`), they start with
+  `amqhorad.`. WebDAV sees only these: other node properties (`title`,
+  `purpose`, …) are neither listed nor writable over WebDAV.
+- **Value:** the property's content as XML text: `Ada &amp; Bob` for
+  `<x:author>Ada &amp; Bob</x:author>`, and child elements with the
+  namespace declarations they use, e.g. `<y:leaf xmlns:y="urn:y">1</y:leaf>`.
+  Not kept: comments, attributes of the property element itself (such as
+  `xml:lang`), and the namespace of an attribute (dav-server's parser
+  drops it). A value that is not well-formed XML content,
+  which another program may have written, reads as text.
+- **Limits:** those of node properties, keys of at most 255 bytes and
+  values of at most 64 KiB (of the value as stored, so a `>` counts 4
+  bytes as `&gt;`). A property beyond them answers 507 (Insufficient
+  Storage, as RFC 4918 has it for a property the server cannot record).
+  dav-server reads at most 64 KiB of a PROPPATCH body.
+- **All or nothing:** when one property of a PROPPATCH cannot be set or
+  removed, nothing changes, and the others answer 424 (Failed Dependency).
+  Set and remove apply in the order of the request. Removing a property
+  that is not set succeeds.
+- **Who may:** as for every write, an account with `read_only` gets 403,
+  and a lock needs its token. An encrypted bucket refuses each property
+  with 403 (see above). `DAV:displayname` and `DAV:getcontentlanguage` are
+  dead properties too; other live properties (`getetag`, …) answer 403.
+- **Copy, move, delete:** a MOVE keeps the node and so its properties,
+  across buckets too (there a copy and a delete). A COPY gives each file
+  and folder it makes the properties of its source, and a COPY onto a
+  file replaces the file's properties with the source's. A copy into an
+  encrypted bucket takes none of them. A new version
+  (PUT) keeps them. A DELETE moves the node with its properties to the
+  trash: a new file or folder at the same path starts without any.
+
+### WebDAV conformance
+
+[litmus](https://notroj.github.io/litmus/), the WebDAV test suite of the
+neon library, runs against the server outside `make check`:
+
+```sh
+make amqhorad-litmus                         # litmus on PATH
+LITMUS=/path/to/litmus make amqhorad-litmus  # or anywhere else
+```
+
+The target builds the server (debug), starts it on a free port of
+`127.0.0.1` with a new temporary data folder and one account, makes the
+bucket `litmus` with MKCOL, runs litmus's default groups (`basic`,
+`copymove`, `props`, `locks`, `http`) against `/dav/litmus/`, and stops
+the server. It writes what litmus prints to
+[litmus/results.txt](litmus/results.txt), without the redrawn progress and
+with the address replaced, so that a run with the same litmus gives the
+same bytes. A failing test does not fail the target: `git diff
+amqhorad/litmus/results.txt` shows what changed. litmus's trace of every
+request is in `target/litmus/debug.log`.
+
+Run it after a change to `dav.rs`, `locks.rs` or the dav-server version,
+and commit the new `results.txt` with the change. The recorded file comes
+from litmus 0.18; another version runs other tests, so compare like with
+like.
+
+To get litmus: Debian and Ubuntu have `apt install litmus` (0.13 in the
+current stable releases); Homebrew has no formula. Otherwise build it from
+the tarball on its page, which bundles neon: `./configure
+--with-included-neon --without-ssl && make && make install`. It needs
+expat or libxml2 (macOS has expat).
+
+With litmus 0.18, all 106 tests pass and none is skipped. One warning
+remains:
+
+| Tests | What litmus sees | Why |
+|---|---|---|
+| `basic`: warning in `delete_fragment` | DELETE of `frag/#ment` deletes `frag/` | The HTTP layer (the `http` crate under hyper) drops a fragment from the request target before dav-server sees it, so the server cannot refuse it. HTTP clients must not send one (RFC 9112) |
+
+MOVE, COPY (with and without `Overwrite`, of files and folders), dead
+properties (PROPPATCH and PROPFIND, with namespaces, values in XML and
+high Unicode), locks, PROPPATCH on locked resources, conditional PUTs with
+`If` headers, and lock refreshes pass.
 
 ## SQL
 
 With `--sql`, each bucket is also a database for the app's own tables, over
-Hrana, the protocol of libSQL and Turso (versions 1 to 3, JSON), over HTTP
-and over WebSocket. So libSQL clients connect unchanged:
+Hrana, the protocol of libSQL and Turso, in its JSON encoding: over HTTP
+versions 2 and 3 (`/v2/pipeline`, `/v3/pipeline`, `/v3/cursor`), over
+WebSocket versions 1 to 3 (the subprotocols `hrana1`, `hrana2` and
+`hrana3`). So libSQL clients connect unchanged:
 
 ```text
 http://127.0.0.1:9000/sql/docs     the tables in docs.amqhora, over HTTP
@@ -259,8 +418,8 @@ await db.execute("CREATE TABLE x_notes (id INTEGER PRIMARY KEY, body TEXT)");
 |---|---|
 | `execute`, `batch` (with conditions), `sequence`, `describe` | Yes |
 | `store_sql`, `close_sql`, `get_autocommit`, `close` | Yes |
-| Streams (the baton): interactive transactions over several requests | Yes; a stream idle for 10 s ends and its transaction rolls back |
-| Cursors (`/v3/cursor`; `open_cursor`, `fetch_cursor` over WebSocket) | Yes; rows are sent as they are read, so a large result never waits whole in memory |
+| Streams (the baton): interactive transactions over several requests | Yes; a stream idle for 10 s ends and its transaction rolls back ("Limits" below) |
+| Cursors (`/v3/cursor`; `open_cursor`, `fetch_cursor` over WebSocket) | Yes; rows are sent as they are read, so a large result never waits whole in memory. A client that reads nothing for 30 s ends its cursor |
 | WebSocket | Yes; its streams and stored SQL end with the socket, and a transaction left open rolls back |
 | Protobuf encodings (`hrana3-protobuf`) | No |
 
@@ -275,13 +434,22 @@ transaction is a savepoint of the group's, a statement that fails is undone
 alone, a broken deferred foreign key fails the `COMMIT` (or the statement
 in autocommit) as SQLite's own commit would, and a pipeline answers only
 after the group's commit. Everything else (a transaction left open for
-later pipelines, a change to the schema, reads) runs alone.
+later pipelines, a change to the schema, reads) runs alone. A statement that
+rolls back SQLite's whole transaction (`INSERT OR ROLLBACK`, a conflict in
+a column declared `ON CONFLICT ROLLBACK`) rolls back the group's: every
+pipeline of the group then fails with status 500, and nothing of any of
+them is written. Send such statements in a transaction left open, which
+runs alone, to get their result as SQLite gives it.
 
 The core tables belong to the library, so a guard (SQLite's authorizer)
 stands between SQL and them:
 
 - Writes go only to the app's tables, named `x_…` or `cache_…` (R12). The
   core tables can be read, apart from `encryption_keys`.
+- The server's own tables, `x_amqhorad_objects` (ETags) and
+  `x_amqhorad_headers` (S3 headers), and any other table named
+  `x_amqhorad_…`, may be read, not written, dropped, altered or indexed:
+  S3 answers with what they hold, and writes need them.
 - No triggers, views, temporary objects, attached databases, extensions,
   or pragmas that change settings. Virtual tables only with `fts5`.
 - A table whose foreign key to a core table breaks R12 (not to its primary
@@ -294,8 +462,48 @@ rows that point at it with it, through the foreign key. The tables are not
 encrypted, also in an encrypted container (SPECIFICATION 2.14).
 
 All requests to a bucket share its one writer (SQLite's lock): an upload's
-commit, a WebDAV save and an SQL write wait for each other. Long
-transactions held in a stream block the others, until the stream ends.
+commit, a WebDAV save and an SQL write wait for each other. A transaction
+held in a stream blocks the others until it ends, so the limits below end
+it.
+
+### Limits
+
+Two things are scarce, and SQL must not take them from S3 and WebDAV. A
+bucket has one writer: a transaction that writes holds it until it ends.
+And SQLite's calls block, so each runs on a thread of the server's blocking
+pool, which S3 and WebDAV use too; a cursor holds its thread while it runs.
+So no client may hold either for long, and no client may open without end
+what costs a connection or a thread.
+
+| Limit | Default (option) | What the client sees |
+|---|---|---|
+| A transaction waits for the next request | 10 s (`--sql-idle`) | It is rolled back. Over HTTP the stream ends: its baton gets status 400. Over WebSocket every request on the stream but `close_stream` fails with `TRANSACTION_TIMEOUT`, until the client closes it. An HTTP stream also ends after this time without a transaction |
+| A transaction holds the writer | 60 s (`--sql-tx-max`) | It is rolled back, whatever the client does; a statement still running is interrupted. The statement fails, and every request on the stream after it (`close` and `close_stream` aside) fails, with `TRANSACTION_TIMEOUT` |
+| A WebSocket sends nothing | 5 min (`--ws-idle`) | The server closes it (close code 1000) |
+| Streams per WebSocket | 16 (`--ws-streams`) | `open_stream` fails with `STREAM_LIMIT` |
+| Open cursors per WebSocket | 4 (`--ws-cursors`) | `open_cursor` fails with `CURSOR_LIMIT` until one is closed |
+| WebSockets per account | 64 (`--ws-sockets`) | An upgrade that sends the key (`Authorization` header) gets status 429; else the `hello` gets a `hello_error` with `TOO_MANY_SOCKETS`, and the socket closes |
+| Open cursors per account, WebSocket and HTTP | 64 (`--sql-cursors`) | `open_cursor` fails with `CURSOR_LIMIT`; `/v3/cursor` gets status 429 |
+| A cursor's client reads nothing | 30 s | The cursor ends: its entries end with an `error` entry, code `CURSOR_TIMEOUT` (a last line over HTTP, the last entry of `fetch_cursor` over WebSocket). If its transaction holds the writer, it ends at that deadline instead, with `TRANSACTION_TIMEOUT` |
+| Blocking SQL tasks per bucket | 8 (`--sql-tasks`) | Nothing but a wait: a request waits until a task is free. A cursor counts until it ends |
+
+A cursor is an open statement that a blocking thread steps through; it
+cannot stop between rows without losing its place, so its thread waits
+while the client reads, but at most 30 s for each wait. That bounds what a
+client that stops reading takes; the limit on tasks per bucket bounds how
+many threads SQL takes at all, so S3 and WebDAV always find threads.
+
+A bucket may lower the idle time of its transactions, never raise it, with
+the container property `amqhorad.sql_idle_seconds` (a positive whole number
+of seconds), for example:
+
+```sh
+amqhora -f buckets/docs.amqhora prop --container amqhorad.sql_idle_seconds 3
+```
+
+As with `amqhorad.max_lock_seconds`, a value that is not a positive whole
+number, or one above the server's, is ignored. The server reads it when a
+stream begins; streams already open keep theirs.
 
 ## Working with other programs
 
@@ -328,18 +536,20 @@ flowchart TD
 | File | What it does |
 |---|---|
 | `main.rs` | Options and start-up of the binary |
-| `lib.rs` | The configuration, the HTTP router and TLS, as a library, so that the tests start a server in their own process |
+| `lib.rs` | The configuration and the HTTP router, as a library, so that the tests start a server in their own process |
 | `config.rs`, `access.rs` | The configuration file; accounts, and what each may do over S3, WebDAV and SQL |
 | `store.rs` | The data folder: one container file per bucket, opened once and kept open, with its read connections and its write queue |
 | `objects.rs` | Objects independent of the protocol: a key is a path, an object a file, a write a new version; folders made and removed on the way |
+| `copies.rs` | Copies of files and folders within a bucket and between buckets, for CopyObject, COPY and MOVE |
 | `versions.rs` | Versions as S3 sees them, delete markers included |
 | `listing.rs` | Listings in byte order, common prefixes, pages |
 | `conditions.rs` | `If-Match` and its siblings (RFC 9110, section 13) |
 | `multipart.rs` | Multipart uploads, kept in `<data>/.amqhorad/uploads/` |
 | `sealed_spool.rs` | Temporary files of encrypted buckets, sealed in chunks |
-| `locks.rs` | WebDAV locks, kept in `<data>/.amqhorad/locks.json`; S3 writes check them |
+| `locks.rs` | WebDAV locks, kept in `<data>/.amqhorad/locks.json`, and their maximum time; S3 writes check them |
 | `s3.rs`, `dav.rs` | The S3 and WebDAV personalities: map each request onto the layer above |
-| `sql.rs`, `sql/ws.rs` | Hrana over HTTP and over WebSocket, streams with their own connections, cursors, the guard |
+| `deadprops.rs` | WebDAV dead properties as node properties: keys, values in XML, copies |
+| `sql.rs`, `sql/ws.rs` | Hrana over HTTP and over WebSocket, streams with their own connections, cursors, the guard, the limits |
 | `streams.rs` | Bridges between the library's blocking reads and writes and async bodies |
 
 A change of behaviour that the format defines (what a write or a delete
@@ -355,6 +565,10 @@ make amqhorad-lint   # cargo fmt --check and clippy
 ```
 
 Each test starts a server on a free port with a temporary data folder.
+
+`make amqhorad-litmus` runs the WebDAV test suite litmus and records its
+result ("WebDAV conformance" above); like the load test, it is not part
+of `make check`.
 
 `bench/` holds a load test against sqld (the Turso server) and MinIO, with
 the last results: [bench/README.md](bench/README.md). It is not part of

@@ -94,6 +94,10 @@ fn cp_from_host_sets_the_author_from_option_or_environment() {
     assert_eq!(author("/a"), "Ann");
     assert_eq!(author("/b"), "Bob");
     assert!(author("/c").is_null());
+    // the variable is no --author where that is refused: out to host:
+    let out = e.cmd(&["cp", "/a", &host(e.path("out.txt"))]).env("AMQHORA_AUTHOR", "Bob").output().unwrap();
+    assert_ok(&out, &["cp", "/a", "host:out.txt"]);
+    assert_eq!(e.run(&["cp", "--author", "Ann", "/a", &host(e.path("again.txt"))]).status.code(), Some(2));
 }
 
 #[test]
@@ -237,8 +241,11 @@ fn sealed_content_is_locked() {
 // A file whose head is sealed stays sealed: every write onto it asks the
 // library to seal, which refuses while the container is locked, and the
 // file keeps its versions.
+// Seal if unlocked, else plain: without a way to unlock, each write onto
+// sealed content succeeds with a plain version and a warning that names
+// the file. With the key it is sealed (tests/encryption.rs).
 #[test]
-fn writes_onto_sealed_content_stay_sealed() {
+fn writes_onto_sealed_content_without_the_key_are_plain() {
     let e = Env::init();
     let c = e.container();
     c.encryption().add_key(&[7; 32], "test").unwrap();
@@ -256,22 +263,35 @@ fn writes_onto_sealed_content_stay_sealed() {
         .unwrap();
     c.create_file(Id::ROOT, "empty").unwrap();
     drop(c);
-    let before = e.json(&["stat", "/secret"]);
-    let local = e.local("x", b"new");
-    let message = e.fails(&["cp", &host(&local), "/secret"], "LOCKED");
-    assert!(message.contains("/secret") && message.contains("sealed"), "{message}");
-    e.fails(&["cp", "/plain", "/secret"], "LOCKED");
-    // no content is content too: the empty version would be sealed
-    let message = e.fails(&["cp", "/empty", "/secret"], "LOCKED");
-    assert!(message.contains("/secret") && message.contains("sealed"), "{message}");
-    e.fails(&["cp", &host(e.local("zero", b"")), "/secret"], "LOCKED");
-    e.fails(&["cp", "host:-", "/secret"], "LOCKED");
-    // into the folder under the local file's name
-    e.fails(&["cp", &host(e.local("dir/secret", b"new")), "/"], "LOCKED");
-    assert_eq!(e.json(&["stat", "/secret"]), before);
-    let c = e.container();
-    assert_eq!(c.versions(f).unwrap().len(), 1);
-    assert!(c.version(c.node(f).unwrap().head.unwrap()).unwrap().sealed);
+    // makes the current version of /secret sealed again
+    let reseal = || {
+        let c = e.container();
+        c.encryption().unlock_with_key(&[7; 32]).unwrap();
+        c.write(f, b"hidden", "text/plain", VersionOptions::new().sealed(true)).unwrap();
+    };
+    let zero = host(e.local("zero", b""));
+    let x = host(e.local("x", b"new"));
+    let into = host(e.local("dir/secret", b"new"));
+    // no content is content too: the empty version would have been sealed
+    let writes: [(&[&str], &[u8]); 6] = [
+        (&["cp", &x, "/secret"], b""),
+        (&["cp", "/plain", "/secret"], b""),
+        (&["cp", "/empty", "/secret"], b""),
+        (&["cp", &zero, "/secret"], b""),
+        (&["cp", "host:-", "/secret"], b"stdin"),
+        // into the folder under the local file's name
+        (&["cp", &into, "/"], b""),
+    ];
+    for (args, stdin) in writes {
+        reseal();
+        let out = e.run_in(args, stdin);
+        assert_ok(&out, args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.starts_with("amqhora: warning: /secret: ") && err.contains("not sealed"), "{args:?}: {err}");
+        let stat = e.json(&["stat", "/secret"]);
+        assert_eq!(stat["head"]["sealed"], false, "{args:?}");
+        e.ok(&["cat", "/secret"]);
+    }
 }
 
 #[test]

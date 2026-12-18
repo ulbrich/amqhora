@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 type schemaObject struct{ typ, sql string }
@@ -79,18 +80,33 @@ func (c *Container) checkSchema(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rows, err := c.conn.QueryContext(ctx, "SELECT type, name, tbl_name, sql FROM sqlite_schema")
+	// type, name and tbl_name are text, sql is text or NULL: anything else
+	// (a BLOB, a number) the other libraries cannot read as text
+	rows, err := c.conn.QueryContext(ctx, "SELECT type, name, tbl_name, sql, typeof(type) = 'text' AND "+
+		"typeof(name) = 'text' AND typeof(tbl_name) = 'text' AND typeof(sql) IN ('text', 'null') FROM sqlite_schema")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	found := map[string]schemaObject{}
 	for rows.Next() {
-		var typ, name, table string
-		var text sql.NullString
-		if err := rows.Scan(&typ, &name, &table, &text); err != nil {
+		var rawType, rawName, rawTable, rawText []byte
+		var isText bool
+		if err := rows.Scan(&rawType, &rawName, &rawTable, &rawText, &isText); err != nil {
 			return err
 		}
+		if !isText {
+			return fail(CodeNotAContainer, "the schema has an entry that is not text")
+		}
+		// R10: text in the schema that is not UTF-8 is damage, also in an
+		// extension table's statement
+		for _, b := range [][]byte{rawType, rawName, rawTable, rawText} {
+			if !utf8.Valid(b) {
+				return fail(CodeNotAContainer, "the schema has text that is not valid UTF-8")
+			}
+		}
+		typ, name, table := string(rawType), string(rawName), string(rawTable)
+		text := sql.NullString{String: string(rawText), Valid: rawText != nil}
 		_, known := canonical[name]
 		_, knownTable := canonical[table]
 		switch {

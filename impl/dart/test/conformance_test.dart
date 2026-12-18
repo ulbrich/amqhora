@@ -635,6 +635,15 @@ List<Map<String, Object?>> _sqlarEntries(String path) {
   }
 }
 
+/// [_run] for the other runners (conformance_open_test.dart).
+String runStep(
+  AmqhoraContainer container,
+  ScriptedIds ids,
+  ScriptedRandom random,
+  Map<String, dynamic> step,
+  Database db,
+) => _run(container, ids, random, step, db);
+
 /// Runs one step and returns `ok` or the error code.
 String _run(
   AmqhoraContainer container,

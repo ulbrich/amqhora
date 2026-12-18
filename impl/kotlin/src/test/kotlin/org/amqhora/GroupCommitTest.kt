@@ -106,4 +106,177 @@ class GroupCommitTest {
             c.write(f, "after".toByteArray(), "text/plain")
         }
     }
+
+    /**
+     * A statement that makes SQLite roll back the whole transaction of a group (here `INSERT OR ROLLBACK`; also
+     * SQLITE_FULL, IOERR, NOMEM, BUSY or an interrupt) fails every write of the group, and the next write starts a
+     * new group: it neither runs outside a transaction nor reports an error though committed.
+     */
+    @Test
+    fun aRolledBackGroupFailsItsWritesAndTheNextStartsAnew() {
+        val (c, path) = testContainer(tempPath("r.amqhora"), chunkSize = 4)
+        c.use {
+            c.openAppConnection().use { app ->
+                app.createStatement().use {
+                    it.execute("CREATE TABLE x_t(v TEXT UNIQUE)")
+                    it.execute("INSERT INTO x_t VALUES ('dup')")
+                }
+            }
+            val slowFile = c.createFile(Id.ROOT, "slow")
+            val breakingFile = c.createFile(Id.ROOT, "breaking")
+            // writes leave their group open while one is coming; patience as long as it gets
+            val coming = Coming(c.groups)
+            c.groups.commitNanos.set(Long.MAX_VALUE / 2)
+            val start = CyclicBarrier(3)
+            var slow: Result<Id>? = null
+            var joining: Result<Id>? = null
+            var breaking: Result<Id>? = null
+            var swallowed: Throwable? = null
+            val threads =
+                listOf(
+                    thread {
+                        slow =
+                            runCatching {
+                                c.writeFromWith(slowFile, ByteArrayInputStream("x".toByteArray()), "text/plain") {
+                                    _,
+                                    _,
+                                    ->
+                                    start.await()
+                                    // the others now wait for the lock
+                                    Thread.sleep(100)
+                                }.first
+                            }
+                    },
+                    thread {
+                        start.await()
+                        joining = runCatching { c.createFolder(Id.ROOT, "joining") }
+                    },
+                    thread {
+                        start.await()
+                        Thread.sleep(30)
+                        breaking =
+                            runCatching {
+                                c.writeFromWith(breakingFile, ByteArrayInputStream("y".toByteArray()), "text/plain") {
+                                    tx,
+                                    _,
+                                    ->
+                                    runCatching { tx.execute("INSERT OR ROLLBACK INTO x_t VALUES ('dup')") }
+                                    // the transaction is gone: what the callback runs next must not commit alone
+                                    swallowed =
+                                        runCatching { tx.execute("INSERT INTO x_t VALUES ('alone')") }.exceptionOrNull()
+                                }.first
+                            }
+                    },
+                )
+            threads[2].join()
+            // a write after the broken group, while the group would still be left open for one coming
+            val after = runCatching { c.createFolder(Id.ROOT, "after") }
+            coming.close()
+            threads.forEach { it.join() }
+            assertTrue(breaking!!.isFailure, "$breaking")
+            assertTrue(swallowed is InvalidArgumentException, "$swallowed")
+            assertTrue(slow!!.isFailure, "the slow write was in the rolled back group: $slow")
+            assertTrue(after.isSuccess, "$after")
+            Container.open(path).use { other ->
+                assertEquals(null, other.node(slowFile).head)
+                assertEquals(null, other.node(breakingFile).head)
+                val names = other.children(Id.ROOT).mapNotNull { it.name }.toSet()
+                assertTrue("after" in names, "$names")
+                assertEquals(joining!!.isSuccess, "joining" in names, "$joining, $names")
+                other.locked { s ->
+                    assertEquals(1, s.long("SELECT count(*) FROM x_t"), "only the row that was there")
+                }
+            }
+        }
+    }
+
+    /** Runs [body] on a new thread and returns at once, once the thread has had 30 ms to start: it waits for the lock. */
+    private fun queued(body: () -> Unit): Thread = thread { body() }.also { Thread.sleep(30) }
+
+    /**
+     * A write that fails inside a group saw the writes of the others, which are not committed yet: its error holds
+     * only if they commit. Here the group's commit fails (a deferred foreign key), so a second write that found the
+     * name taken by the first fails with the commit's error, not NAME_TAKEN; a streamed one checks again, outside the
+     * group, and goes on.
+     */
+    @Test
+    fun aFailedCheckHoldsOnlyIfTheGroupCommits() {
+        for (streamed in listOf(false, true)) {
+            val (c, _) = testContainer(tempPath("n.amqhora"), chunkSize = 4)
+            c.use {
+                c.openAppConnection().use { app ->
+                    app.createStatement().use {
+                        it.execute("CREATE TABLE x_p (id INTEGER PRIMARY KEY)")
+                        it.execute("CREATE TABLE x_c (p INTEGER REFERENCES x_p(id) DEFERRABLE INITIALLY DEFERRED)")
+                    }
+                }
+                var second: Result<Id>? = null
+                var waiting: Thread? = null
+                val first =
+                    runCatching {
+                        c.createFileFromWith(Id.ROOT, "foo", ByteArrayInputStream("x".toByteArray()), "text/plain") {
+                            tx,
+                            _,
+                            _,
+                            ->
+                            tx.execute("INSERT INTO x_c VALUES (1)")
+                            waiting =
+                                queued {
+                                    second =
+                                        runCatching {
+                                            if (streamed) {
+                                                c.createFileFrom(
+                                                    Id.ROOT,
+                                                    "foo",
+                                                    ByteArrayInputStream("y".toByteArray()),
+                                                    "text/plain",
+                                                )
+                                            } else {
+                                                c.createFolder(Id.ROOT, "foo")
+                                            }
+                                        }
+                                }
+                        }
+                    }
+                waiting!!.join()
+                assertTrue(first.isFailure, "streamed=$streamed: the group committed")
+                val secondCode = (second!!.exceptionOrNull() as? FormatException)?.formatCode
+                assertTrue(secondCode != Code.NAME_TAKEN, "streamed=$streamed: NAME_TAKEN for a name never committed")
+                val foo = runCatching { c.nodeAt("foo") }
+                if (streamed) {
+                    // checked again once the group failed, so it went on
+                    assertEquals(second!!.getOrThrow(), foo.getOrThrow().id)
+                } else {
+                    assertTrue(second!!.isFailure, "$second")
+                    assertEquals(Code.NOT_FOUND, (foo.exceptionOrNull() as? FormatException)?.formatCode, "$foo")
+                }
+            }
+        }
+    }
+
+    /**
+     * Waiting for the group's commit cannot be interrupted: an interrupted thread's write returns once the group is
+     * committed, as any other, and the thread is still interrupted afterwards.
+     */
+    @Test
+    fun anInterruptDoesNotEndTheWaitForTheCommit() {
+        val (c, path) = testContainer(tempPath("i.amqhora"), chunkSize = 4)
+        c.use {
+            // another write is coming, so a write leaves its group open and waits for its commit
+            val coming = Coming(c.groups)
+            var made: Result<Id>? = null
+            var stillInterrupted = false
+            val writer =
+                thread {
+                    Thread.currentThread().interrupt()
+                    made = runCatching { c.createFolder(Id.ROOT, "interrupted") }
+                    stillInterrupted = Thread.interrupted()
+                }
+            writer.join()
+            coming.close()
+            assertTrue(made!!.isSuccess, "$made")
+            assertTrue(stillInterrupted, "the interrupt was lost")
+            Container.open(path).use { other -> assertEquals("interrupted", other.node(made!!.getOrThrow()).name) }
+        }
+    }
 }

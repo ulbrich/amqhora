@@ -9,8 +9,15 @@
 //! makes or alters a table runs in a savepoint and is undone if a foreign
 //! key of the table breaks R12; tables made this way are registered in
 //! `extension_tables`.
+//!
+//! Limits ([`SqlLimits`]) keep any one client from holding the bucket's
+//! one writer, or the blocking threads that S3 and WebDAV share with SQL:
+//! an idle transaction rolls back, a write transaction has a longest time,
+//! a cursor whose client stops reading ends, and each bucket runs only so
+//! many SQL tasks at once.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -27,6 +34,176 @@ pub mod ws;
 
 /// How many idle connections a bucket keeps for requests without a stream.
 const POOL: usize = 64;
+
+/// The container property by which a bucket lowers [`SqlLimits::idle`], in
+/// seconds.
+pub const IDLE_PROPERTY: &str = "amqhorad.sql_idle_seconds";
+
+/// The limits of SQL over Hrana. A bucket has one writer, which S3, WebDAV
+/// and SQL share, and the blocking threads that run SQLite serve S3 and
+/// WebDAV too: so no client may hold either for long.
+#[derive(Clone, Debug)]
+pub struct SqlLimits {
+    /// How long a stream's transaction may wait for the next request
+    /// before it is rolled back; an HTTP stream ends then, open
+    /// transaction or not. A bucket may lower it ([`IDLE_PROPERTY`]).
+    pub idle: Duration,
+    /// How long a transaction may hold the bucket's writer before it is
+    /// rolled back, whatever its client does.
+    pub tx_max: Duration,
+    /// How long a WebSocket may send nothing before it is closed.
+    pub socket_idle: Duration,
+    /// Streams per WebSocket; each is a connection on the file.
+    pub socket_streams: usize,
+    /// Open cursors per WebSocket.
+    pub socket_cursors: usize,
+    /// WebSockets per account.
+    pub account_sockets: usize,
+    /// Open cursors per account, over WebSocket and HTTP together.
+    pub account_cursors: usize,
+    /// Blocking SQL tasks per bucket at once.
+    pub bucket_tasks: usize,
+    /// How long a cursor waits for its client to read before it ends.
+    pub cursor_wait: Duration,
+}
+
+impl Default for SqlLimits {
+    fn default() -> SqlLimits {
+        SqlLimits {
+            idle: Duration::from_secs(10),
+            tx_max: Duration::from_secs(60),
+            socket_idle: Duration::from_secs(5 * 60),
+            socket_streams: 16,
+            socket_cursors: 4,
+            account_sockets: 64,
+            account_cursors: 64,
+            bucket_tasks: 8,
+            cursor_wait: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Counts of something per account (by access key; anonymous is ""),
+/// each at most a limit.
+#[derive(Default)]
+pub struct Tally(Mutex<HashMap<String, usize>>);
+
+/// One of a [`Tally`]'s counts; dropping it gives it back.
+pub struct Ticket {
+    tally: Arc<Tally>,
+    key: String,
+}
+
+impl Tally {
+    /// One more for `key`, unless it has `max` already.
+    fn take(self: &Arc<Self>, key: &str, max: usize) -> Option<Ticket> {
+        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = counts.entry(key.to_string()).or_default();
+        if *n >= max {
+            if *n == 0 {
+                counts.remove(key);
+            }
+            return None;
+        }
+        *n += 1;
+        Some(Ticket { tally: self.clone(), key: key.to_string() })
+    }
+}
+
+impl Ticket {
+    /// The account it counts for.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut counts = self.tally.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = counts.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The account a [`Tally`] counts `who` under.
+pub fn account(who: &Who) -> &str {
+    match who {
+        Who::Anyone => "",
+        Who::Account(a) => &a.access_key,
+    }
+}
+
+/// An error that ends a transaction because of a limit.
+fn timed_out(message: String) -> Value {
+    error(message, "TRANSACTION_TIMEOUT")
+}
+
+/// Watches a connection's transaction while a request runs on it: a
+/// progress handler interrupts a statement that runs past the deadline
+/// while the connection holds the bucket's writer.
+struct Watch {
+    armed: Mutex<Armed>,
+    /// Set when the deadline passed: the transaction is to be rolled back,
+    /// and no statement runs until it is.
+    expired: AtomicBool,
+    /// The connection's handle, for `sqlite3_txn_state`.
+    db: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Armed {
+    deadline: Option<Instant>,
+    tx_max: Duration,
+}
+
+impl Watch {
+    fn armed(&self) -> Armed {
+        *self.armed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the connection holds the bucket's writer: its transaction
+    /// writes.
+    fn writes(&self) -> bool {
+        // SAFETY: the handle is the open connection's (the watch lives no
+        // longer than it), and the call only reads its state; it is called
+        // on the thread that uses the connection.
+        unsafe {
+            rusqlite::ffi::sqlite3_txn_state(self.db as *mut rusqlite::ffi::sqlite3, std::ptr::null())
+                == rusqlite::ffi::SQLITE_TXN_WRITE
+        }
+    }
+
+    /// The deadline, while the connection holds the writer.
+    fn writer_deadline(&self) -> Option<Instant> {
+        self.armed().deadline.filter(|_| self.writes())
+    }
+
+    /// The progress handler: whether to interrupt the statement.
+    fn overdue(&self) -> bool {
+        let Some(deadline) = self.armed().deadline else { return false };
+        if Instant::now() < deadline || !self.writes() {
+            return false;
+        }
+        self.expired.store(true, Ordering::Relaxed);
+        true
+    }
+
+    fn expired(&self) -> bool {
+        self.expired.load(Ordering::Relaxed)
+    }
+
+    /// Why the transaction ended.
+    fn error(&self) -> Value {
+        timed_out(format!(
+            "the transaction held the bucket's writer for longer than {:?} and was rolled back; close the stream",
+            self.armed().tx_max
+        ))
+    }
+}
 
 /// Pragmas a statement may read.
 const SAFE_PRAGMAS: &[&str] = &[
@@ -84,6 +261,17 @@ pub struct Guarded {
     /// Whether that savepoint is open: the pipeline's transaction, as far
     /// as the pipeline can tell.
     job_tx: bool,
+    /// Whether the group's transaction is gone: a statement rolled it back
+    /// whole (`OR ROLLBACK`, a column's `ON CONFLICT ROLLBACK`, a full
+    /// disk). No statement runs after that, since it would run in
+    /// autocommit and commit on its own; the group fails.
+    group_lost: bool,
+    /// The deadline of its transaction ([`SqlLimits::tx_max`]).
+    watch: Arc<Watch>,
+    /// Since when its transaction holds the bucket's writer, as far as the
+    /// end of a request has shown; and when the last request began.
+    write_since: Option<Instant>,
+    armed_at: Instant,
 }
 
 impl Guarded {
@@ -96,6 +284,22 @@ impl Guarded {
 /// Whether a table is the app's.
 fn extension(name: &str) -> bool {
     name.starts_with("x_") || name.starts_with("cache_")
+}
+
+/// Whether a table is the server's own (`x_amqhorad_objects`,
+/// `x_amqhorad_headers`, and any other `x_amqhorad_…`): SQL may read it but
+/// not change it, since S3 trusts what it holds (ETags, headers) and needs
+/// the tables to write.
+fn servers(name: &str) -> bool {
+    name.len() >= SERVER_TABLES.len() && name[..SERVER_TABLES.len()].eq_ignore_ascii_case(SERVER_TABLES)
+}
+
+/// The prefix of the server's own tables.
+const SERVER_TABLES: &str = "x_amqhorad_";
+
+/// The refusal of a change to the server's own table `name`.
+fn server_table(name: &str) -> String {
+    format!("{name} is the server's own table: it may be read, not changed")
 }
 
 /// The guard's decision.
@@ -123,6 +327,22 @@ fn authorize(ctx: AuthContext<'_>, seen: &Mutex<Seen>) -> Authorization {
     );
     if read_only && !reads {
         return refuse("this key may only read".into());
+    }
+    let changes = match ctx.action {
+        AuthAction::Insert { table_name }
+        | AuthAction::Delete { table_name }
+        | AuthAction::Update { table_name, .. }
+        | AuthAction::CreateTable { table_name }
+        | AuthAction::AlterTable { table_name, .. }
+        | AuthAction::CreateVtable { table_name, .. }
+        | AuthAction::DropTable { table_name }
+        | AuthAction::DropVtable { table_name, .. }
+        | AuthAction::CreateIndex { table_name, .. }
+        | AuthAction::DropIndex { table_name, .. } => Some(table_name),
+        _ => None,
+    };
+    if let Some(table) = changes.filter(|t| servers(t)) {
+        return refuse(server_table(table));
     }
     match ctx.action {
         AuthAction::Read { table_name: "encryption_keys", .. } => refuse("encryption_keys cannot be read".into()),
@@ -211,6 +431,16 @@ impl Guarded {
         let s = seen.clone();
         conn.authorizer(Some(move |ctx: AuthContext<'_>| authorize(ctx, &s))).map_err(|e| e.to_string())?;
         conn.set_prepared_statement_cache_capacity(64);
+        // SAFETY: the handle is only read by the watch, which the
+        // connection's own progress handler and its Guarded hold.
+        let db = unsafe { conn.handle() } as usize;
+        let watch = Arc::new(Watch {
+            armed: Mutex::new(Armed { deadline: None, tx_max: Duration::MAX }),
+            expired: AtomicBool::new(false),
+            db,
+        });
+        let w = watch.clone();
+        conn.progress_handler(1000, Some(move || w.overdue())).map_err(|e| e.to_string())?;
         Ok(Guarded {
             conn,
             gate: b.sql_gate.clone(),
@@ -220,7 +450,46 @@ impl Guarded {
             gone: HashSet::new(),
             in_group: false,
             job_tx: false,
+            group_lost: false,
+            watch,
+            write_since: None,
+            armed_at: Instant::now(),
         })
+    }
+
+    /// Sets the deadline for a request: `tx_max` after its transaction
+    /// took the writer, or after now.
+    fn arm(&mut self, tx_max: Duration) {
+        let now = Instant::now();
+        self.armed_at = now;
+        let deadline = self.write_since.unwrap_or(now).checked_add(tx_max);
+        *self.watch.armed.lock().unwrap_or_else(PoisonError::into_inner) = Armed { deadline, tx_max };
+    }
+
+    fn disarm(&self) {
+        self.watch.armed.lock().unwrap_or_else(PoisonError::into_inner).deadline = None;
+    }
+
+    /// Ends a request: notes whether the transaction holds the writer, or
+    /// rolls it back if it ran past its deadline. Whether it did.
+    fn settle(&mut self) -> bool {
+        self.disarm();
+        if self.watch.expired.swap(false, Ordering::Relaxed) {
+            self.roll_back();
+            return true;
+        }
+        self.write_since = self.watch.writes().then(|| self.write_since.unwrap_or(self.armed_at));
+        false
+    }
+
+    /// Rolls back the transaction, if one is open.
+    fn roll_back(&mut self) {
+        self.disarm();
+        if !self.conn.is_autocommit() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        self.write_since = None;
+        self.job_tx = false;
     }
 
     /// Lets the next writer go, if this connection was first.
@@ -237,6 +506,8 @@ impl Guarded {
 
 impl Drop for Guarded {
     fn drop(&mut self) {
+        // closing rolls back; nothing may interrupt that
+        self.disarm();
         self.leave();
     }
 }
@@ -410,6 +681,9 @@ fn sql_error(g: &Guarded, e: rusqlite::Error) -> Value {
     if let Some(why) = g.seen().refused.take() {
         return error(format!("not authorized: {why}"), "SQLITE_AUTH");
     }
+    if g.watch.expired() {
+        return g.watch.error();
+    }
     let code = match &e {
         rusqlite::Error::SqliteFailure(f, _) => format!("SQLITE_{:?}", f.code).to_uppercase(),
         _ => "SQLITE_ERROR".to_string(),
@@ -531,10 +805,27 @@ fn schema_change(
 fn execute(g: &mut Guarded, stmt: &Value, sqls: &HashMap<i64, String>) -> Result<Value, Value> {
     let sql = statement_sql(stmt, sqls)?;
     if g.in_group {
-        return execute_in_group(g, &sql, stmt);
+        if g.group_lost {
+            return Err(group_lost());
+        }
+        let r = execute_in_group(g, &sql, stmt);
+        if g.conn.is_autocommit() {
+            g.group_lost = true;
+            return Err(group_lost());
+        }
+        return r;
     }
     run(g, &sql, &stmt["args"], &stmt["named_args"], stmt["want_rows"].as_bool().unwrap_or(true))
 }
+
+/// Why a statement of a group failed whose transaction a statement rolled
+/// back whole.
+fn group_lost() -> Value {
+    error(GROUP_LOST, "SQLITE_ABORT")
+}
+
+/// Why every pipeline of a group failed whose transaction was rolled back.
+const GROUP_LOST: &str = "the transaction of a group of writes was rolled back";
 
 /// How many deferred foreign key violations the connection's transaction
 /// holds: SQLite fails a COMMIT while there are any.
@@ -632,6 +923,9 @@ fn statement_sql(stmt: &Value, sqls: &HashMap<i64, String>) -> Result<String, Va
 /// only reads. The guard decides at preparing, so it refuses here what it
 /// would refuse to run.
 fn describe(g: &mut Guarded, sql: &str) -> Result<Value, Value> {
+    if g.watch.expired() {
+        return Err(g.watch.error());
+    }
     let read_only = g.seen().read_only;
     *g.seen() = Seen { read_only, ..Seen::default() };
     let st = match g.conn.prepare(sql) {
@@ -685,6 +979,11 @@ fn run_into(
     want_rows: bool,
     emit: &mut dyn FnMut(Emit<'_>) -> bool,
 ) -> Result<Value, Value> {
+    if g.watch.expired() {
+        // its transaction is rolled back at the end of the request; until
+        // then nothing runs, since it would run in autocommit
+        return Err(g.watch.error());
+    }
     let read_only = g.seen().read_only;
     *g.seen() = Seen { read_only, ..Seen::default() };
     let prepared = g.conn.prepare_cached(sql);
@@ -838,28 +1137,97 @@ pub struct Cursor {
 }
 
 impl Cursor {
-    /// Runs the batch and hands each line of the answer to `send`: the
+    /// Runs the batch and hands each line of the answer to `out`: the
     /// baton first, then for each step that runs its columns, its rows and
-    /// its end or its error. `send` returns `false` when the client has gone;
-    /// the cursor then stops, and its stream ends as an idle one does.
-    pub fn run(self, sql: &SqlService, send: &mut dyn FnMut(Value) -> bool) {
+    /// its end or its error. When the client has gone, or reads too slowly,
+    /// the cursor stops, and its stream ends as an idle one does.
+    pub fn run<T>(self, sql: &SqlService, out: &Outbox<T>) {
         let Cursor { bucket, mut stream, steps } = self;
+        sql.begin(&mut stream);
         let baton = uuid::Uuid::new_v4().simple().to_string();
-        if send(json!({"baton": baton, "base_url": null})) {
-            run_steps(&mut stream, &steps, send);
+        if out.send(&stream.conn.watch, json!({"baton": baton, "base_url": null})) {
+            run_steps(&mut stream, &steps, out);
         }
         sql.keep(&bucket, stream, Some(baton));
     }
 }
 
+/// Where a cursor's entries go: a bounded channel to the task that sends
+/// them to the client. The cursor runs on a blocking thread, which waits
+/// while the channel is full, but only so long: then the cursor ends with
+/// an error in `failed`, sent after the entries in the channel, and its
+/// thread is free.
+pub struct Outbox<T> {
+    tx: tokio::sync::mpsc::Sender<T>,
+    wrap: fn(Value) -> T,
+    rt: tokio::runtime::Handle,
+    /// How long to wait for room ([`SqlLimits::cursor_wait`]).
+    wait: Duration,
+    failed: Arc<Mutex<Option<Value>>>,
+}
+
+impl<T> Outbox<T> {
+    /// An outbox that sends each entry as `wrap` makes it; call it on a
+    /// thread of the runtime's blocking pool.
+    pub fn new(tx: tokio::sync::mpsc::Sender<T>, wrap: fn(Value) -> T, wait: Duration) -> Outbox<T> {
+        let rt = tokio::runtime::Handle::current();
+        Outbox { tx, wrap, rt, wait, failed: Arc::default() }
+    }
+
+    /// Where the error goes that ended the cursor early, if one did.
+    pub fn failed(&self) -> Arc<Mutex<Option<Value>>> {
+        self.failed.clone()
+    }
+
+    /// Sends an entry; whether the cursor goes on. While the channel is
+    /// full it waits at most [`SqlLimits::cursor_wait`], and no longer than
+    /// the deadline of a transaction that holds the writer.
+    fn send(&self, watch: &Watch, entry: Value) -> bool {
+        use tokio::sync::mpsc::error::TrySendError;
+        let item = match self.tx.try_send((self.wrap)(entry)) {
+            Ok(()) => return true,
+            Err(TrySendError::Closed(_)) => return false,
+            Err(TrySendError::Full(item)) => item,
+        };
+        let slow = Instant::now() + self.wait;
+        let writer = watch.writer_deadline().filter(|d| *d < slow);
+        let until = writer.unwrap_or(slow);
+        match self.rt.block_on(tokio::time::timeout_at(until.into(), self.tx.send(item))) {
+            Ok(sent) => sent.is_ok(),
+            Err(_) => {
+                let why = if writer.is_some() {
+                    watch.expired.store(true, Ordering::Relaxed);
+                    watch.error()
+                } else {
+                    error(format!("the client read nothing for {:?}: the cursor ended", self.wait), "CURSOR_TIMEOUT")
+                };
+                *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+                false
+            }
+        }
+    }
+}
+
+/// The entry that ends a cursor that failed as a whole.
+pub fn failed_entry(e: Value) -> Value {
+    json!({"type": "error", "error": e})
+}
+
 /// Runs the steps of a batch on `stream` and hands each entry of a cursor to
-/// `send`: for each step that runs its columns, its rows and its end, or its
-/// error; skipped steps send nothing. Stops when `send` returns `false`.
-fn run_steps(stream: &mut Stream, steps: &[Value], send: &mut dyn FnMut(Value) -> bool) {
+/// `out`: for each step that runs its columns, its rows and its end, or its
+/// error; skipped steps send nothing. Stops when the client has gone or
+/// reads too slowly. A stream ended by a limit runs nothing.
+fn run_steps<T>(stream: &mut Stream, steps: &[Value], out: &Outbox<T>) {
+    if let Some(e) = &stream.ended {
+        *out.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.clone());
+        return;
+    }
+    let watch = stream.conn.watch.clone();
+    let send = |v: Value| out.send(&watch, v);
     let mut open = true;
     let mut done: Vec<Option<bool>> = Vec::new();
     for (i, step) in steps.iter().enumerate() {
-        if !open {
+        if !open || watch.expired() {
             break;
         }
         let cond = &step["condition"];
@@ -898,7 +1266,7 @@ fn run_steps(stream: &mut Stream, steps: &[Value], send: &mut dyn FnMut(Value) -
 }
 
 /// One stream: a connection, its stored SQL, and when it was last used.
-struct Stream {
+pub struct Stream {
     // before the bucket: the connection that closes last switches the file
     // back from WAL (R6)
     conn: Guarded,
@@ -907,13 +1275,63 @@ struct Stream {
     bucket: Arc<Bucket>,
     sqls: HashMap<i64, String>,
     used: Instant,
+    /// Its idle time, once read from its bucket ([`SqlService::idle_of`]).
+    idle: Option<Duration>,
+    /// Why a limit ended its transaction: every request but closing it
+    /// fails with this.
+    ended: Option<Value>,
+}
+
+impl Stream {
+    /// Why its transaction must end now, if it must: it held the writer
+    /// too long, or waited for a request too long.
+    fn due(&self, now: Instant, limits: &SqlLimits) -> Option<Value> {
+        if self.ended.is_some() {
+            return None;
+        }
+        if self.conn.write_since.is_some_and(|t| t.checked_add(limits.tx_max).is_some_and(|d| d <= now)) {
+            return Some(timed_out(format!(
+                "the transaction held the bucket's writer for longer than {:?} and was rolled back; close the stream",
+                limits.tx_max
+            )));
+        }
+        let idle = self.idle.unwrap_or(limits.idle);
+        if !self.conn.conn.is_autocommit() && self.used.checked_add(idle).is_some_and(|d| d <= now) {
+            return Some(timed_out(format!(
+                "the transaction waited for a request for longer than {idle:?} and was rolled back; close the stream"
+            )));
+        }
+        None
+    }
+
+    /// Rolls back its transaction for `why`.
+    fn end_transaction(&mut self, why: Value) {
+        self.conn.roll_back();
+        self.ended = Some(why);
+    }
+
+    /// Notes that a request ended now.
+    pub fn touch(&mut self) {
+        self.used = Instant::now();
+    }
 }
 
 /// The SQL endpoint.
 pub struct SqlService {
     store: Arc<Store>,
     streams: Mutex<HashMap<String, Stream>>,
-    timeout: Duration,
+    limits: SqlLimits,
+    /// WebSockets and open cursors per account.
+    sockets: Arc<Tally>,
+    cursors: Arc<Tally>,
+}
+
+/// The status and message of a bucket that cannot be used.
+fn bucket_error(name: &str, e: StoreError) -> (u16, String) {
+    match e {
+        StoreError::NoSuchBucket => (404, format!("no bucket {name}")),
+        e => (500, format!("{e:?}")),
+    }
 }
 
 /// How a pipeline ended.
@@ -925,20 +1343,116 @@ pub enum Outcome {
 }
 
 impl SqlService {
-    pub fn new(store: Arc<Store>, timeout: Duration) -> Arc<SqlService> {
-        Arc::new(SqlService { store, streams: Mutex::new(HashMap::new()), timeout })
+    pub fn new(store: Arc<Store>, limits: SqlLimits) -> Arc<SqlService> {
+        Arc::new(SqlService {
+            store,
+            streams: Mutex::new(HashMap::new()),
+            limits,
+            sockets: Arc::default(),
+            cursors: Arc::default(),
+        })
     }
 
-    /// Ends the streams idle for longer than the timeout: their open
-    /// transactions roll back when their connections close.
+    pub fn limits(&self) -> &SqlLimits {
+        &self.limits
+    }
+
+    /// Ends the HTTP streams idle for longer than their idle time: their
+    /// open transactions roll back when their connections close. Rolls back
+    /// the transactions that held the writer too long (blocking).
     pub fn sweep(&self) {
-        let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
-        streams.retain(|_, s| s.used.elapsed() < self.timeout);
+        let now = Instant::now();
+        let gone: Vec<Stream> = {
+            let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+            let idle: Vec<String> = streams
+                .iter()
+                .filter(|(_, s)| s.used.checked_add(s.idle.unwrap_or(self.limits.idle)).is_some_and(|d| d <= now))
+                .map(|(baton, _)| baton.clone())
+                .collect();
+            let gone = idle.iter().filter_map(|baton| streams.remove(baton)).collect();
+            for s in streams.values_mut() {
+                if let Some(why) = s.due(now, &self.limits) {
+                    s.end_transaction(why);
+                }
+            }
+            gone
+        };
+        drop(gone);
     }
 
-    /// How often to sweep.
+    /// How often to sweep, and to look at the streams of a WebSocket.
     pub fn sweep_every(&self) -> Duration {
-        (self.timeout / 3).max(Duration::from_millis(50))
+        (self.limits.idle.min(self.limits.tx_max) / 3).clamp(Duration::from_millis(10), Duration::from_millis(250))
+    }
+
+    /// The idle time of streams on `bucket`: the limit, or less if the
+    /// container's property [`IDLE_PROPERTY`] says so (blocking).
+    pub fn idle_of(&self, bucket: &Bucket) -> Duration {
+        let value = bucket.reader().container.properties().get(IDLE_PROPERTY).ok().flatten();
+        crate::locks::lowered(value.as_deref(), self.limits.idle)
+    }
+
+    /// Notes the idle time of `stream`'s bucket in it (blocking).
+    pub fn learn_idle(&self, stream: &mut Stream) {
+        if stream.idle.is_none() {
+            stream.idle = Some(self.idle_of(&stream.bucket));
+        }
+    }
+
+    /// A place for one more WebSocket of `who`, unless it has the most.
+    pub fn socket_ticket(&self, who: &Who) -> Option<Ticket> {
+        self.sockets.take(account(who), self.limits.account_sockets)
+    }
+
+    /// A place for one more open cursor of `who`, unless it has the most.
+    pub fn cursor_ticket(&self, who: &Who) -> Option<Ticket> {
+        self.cursors.take(account(who), self.limits.account_cursors)
+    }
+
+    /// Waits for one of the blocking tasks that SQL may run on the bucket
+    /// `name` at once ([`SqlLimits::bucket_tasks`]).
+    pub async fn permit(&self, name: &str) -> Result<tokio::sync::OwnedSemaphorePermit, (u16, String)> {
+        let bucket = match self.store.get_open(name) {
+            Some(b) => b,
+            None => {
+                let (store, n) = (self.store.clone(), name.to_string());
+                let got = tokio::task::spawn_blocking(move || store.get(&n)).await;
+                got.map_err(|_| (500, "opening the bucket failed".to_string()))?.map_err(|e| bucket_error(name, e))?
+            }
+        };
+        bucket.sql_tasks.clone().acquire_owned().await.map_err(|_| (500, "the bucket is closed".to_string()))
+    }
+
+    /// Begins a request on `stream`: rolls back a transaction that is due,
+    /// and sets the deadline of its transaction.
+    pub fn begin(&self, stream: &mut Stream) {
+        if let Some(why) = stream.due(Instant::now(), &self.limits) {
+            stream.end_transaction(why);
+        }
+        stream.conn.arm(self.limits.tx_max);
+    }
+
+    /// Ends a request on `stream`: rolls back a transaction that ran past
+    /// its deadline, registers the tables it made, and lets the next writer
+    /// go.
+    pub fn done(&self, stream: &mut Stream) {
+        if stream.conn.settle() {
+            stream.ended = Some(stream.conn.watch.error());
+        }
+        self.register(stream);
+        stream.conn.leave();
+    }
+
+    /// Rolls back `stream`'s transaction if a limit says so (blocking).
+    pub fn expire_if_due(&self, stream: &mut Stream) {
+        if let Some(why) = stream.due(Instant::now(), &self.limits) {
+            stream.end_transaction(why);
+        }
+    }
+
+    /// Whether `stream`'s transaction is due to end (not blocking).
+    pub fn is_due(&self, stream: &Stream) -> bool {
+        stream.due(Instant::now(), &self.limits).is_some()
     }
 
     /// The stream a request goes on: the one its baton names, or a new one
@@ -948,17 +1462,15 @@ impl SqlService {
             Who::Anyone => None,
             Who::Account(a) => Some(a.access_key.clone()),
         };
-        let bucket = match self.store.get(name) {
-            Ok(b) => b,
-            Err(StoreError::NoSuchBucket) => return Err((404, format!("no bucket {name}"))),
-            Err(e) => return Err((500, format!("{e:?}"))),
-        };
+        let bucket = self.store.get(name).map_err(|e| bucket_error(name, e))?;
         let stream = match baton.as_str() {
             Some(baton) => {
                 let found = self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(baton);
                 match found {
                     Some(s)
-                        if s.used.elapsed() < self.timeout && Arc::ptr_eq(&s.bucket, &bucket) && s.owner == owner =>
+                        if s.used.elapsed() < s.idle.unwrap_or(self.limits.idle)
+                            && Arc::ptr_eq(&s.bucket, &bucket)
+                            && s.owner == owner =>
                     {
                         s
                     }
@@ -971,11 +1483,27 @@ impl SqlService {
                     Some(c) => c,
                     None => Guarded::open(&bucket).map_err(|e| (500, e))?,
                 };
-                Stream { bucket: bucket.clone(), conn, owner, sqls: HashMap::new(), used: Instant::now() }
+                Stream {
+                    bucket: bucket.clone(),
+                    conn,
+                    owner,
+                    sqls: HashMap::new(),
+                    used: Instant::now(),
+                    idle: None,
+                    ended: None,
+                }
             }
         };
         stream.conn.seen().read_only = who.read_only();
         Ok((bucket, stream))
+    }
+
+    /// A new stream on the bucket `name` for a WebSocket, with its idle time
+    /// (blocking).
+    pub fn open_stream(&self, name: &str, who: &Who) -> Result<Stream, (u16, String)> {
+        let (_, mut stream) = self.stream(name, &Value::Null, who)?;
+        self.learn_idle(&mut stream);
+        Ok(stream)
     }
 
     /// Begins a cursor (Hrana 3) on the bucket `name` (blocking): the batch
@@ -999,7 +1527,12 @@ impl SqlService {
             Err((status, message)) => return Outcome::Failed(status, message),
         };
         let requests = body["requests"].as_array().map(Vec::as_slice).unwrap_or_default();
-        if !who.read_only() && stream.conn.conn.is_autocommit() && groupable(requests, &stream.sqls) {
+        self.begin(&mut stream);
+        if !who.read_only()
+            && stream.ended.is_none()
+            && stream.conn.conn.is_autocommit()
+            && groupable(requests, &stream.sqls)
+        {
             let sqls = std::mem::take(&mut stream.sqls);
             let (results, sqls) = match self.grouped(&bucket, requests.to_vec(), sqls) {
                 Ok(r) => r,
@@ -1035,20 +1568,18 @@ impl SqlService {
 
     /// Registers the tables the stream made and lets the next writer go;
     /// then keeps the stream under `baton`, or with none ends it.
-    fn keep(&self, bucket: &Arc<Bucket>, mut stream: Stream, baton: Option<String>) -> Value {
-        self.register(&mut stream);
-        stream.conn.leave();
+    pub fn keep(&self, bucket: &Arc<Bucket>, mut stream: Stream, baton: Option<String>) -> Value {
+        self.done(&mut stream);
         let Some(baton) = baton else {
-            let Stream { conn, .. } = stream;
-            if !conn.conn.is_autocommit() {
-                let _ = conn.conn.execute_batch("ROLLBACK");
-            }
+            let Stream { mut conn, .. } = stream;
+            conn.roll_back();
             let mut pool = bucket.sql_pool.lock().unwrap_or_else(PoisonError::into_inner);
             if pool.len() < POOL && conn.conn.is_autocommit() {
                 pool.push(conn);
             }
             return Value::Null;
         };
+        self.learn_idle(&mut stream);
         stream.used = Instant::now();
         self.streams.lock().unwrap_or_else(PoisonError::into_inner).insert(baton.clone(), stream);
         Value::String(baton)
@@ -1098,12 +1629,20 @@ impl SqlService {
         conn.holding = conn.gate.enter();
         conn.seen().read_only = false;
         conn.in_group = true;
-        let mut stream =
-            Stream { conn, bucket: bucket.clone(), owner: None, sqls: HashMap::new(), used: Instant::now() };
+        conn.arm(self.limits.tx_max);
+        let mut stream = Stream {
+            conn,
+            bucket: bucket.clone(),
+            owner: None,
+            sqls: HashMap::new(),
+            used: Instant::now(),
+            idle: None,
+            ended: None,
+        };
         // the jobs since the transaction began, and their results
         let mut pending: Vec<(&Arc<Job>, Vec<Value>)> = Vec::new();
         let mut begun = false;
-        for job in jobs {
+        for (i, job) in jobs.iter().enumerate() {
             if !begun {
                 if let Err(e) = stream.conn.conn.execute_batch("BEGIN IMMEDIATE") {
                     fail_all(std::slice::from_ref(job), &e.to_string());
@@ -1115,6 +1654,9 @@ impl SqlService {
             let mut results = Vec::new();
             let mut closed = false;
             for req in &job.requests {
+                if stream.conn.group_lost {
+                    break;
+                }
                 let r = if closed {
                     Err(error("the stream is closed", "STREAM_CLOSED"))
                 } else {
@@ -1126,19 +1668,22 @@ impl SqlService {
                 });
             }
             *job.sqls.lock().unwrap_or_else(PoisonError::into_inner) = std::mem::take(&mut stream.sqls);
-            if stream.conn.job_tx {
+            if stream.conn.job_tx && !stream.conn.conn.is_autocommit() {
                 // the shape groupable lets in always ends its transaction; a
                 // savepoint left open would take the next job's writes
                 let _ = stream.conn.conn.execute_batch("ROLLBACK TO amqhorad_job; RELEASE amqhorad_job");
-                stream.conn.job_tx = false;
             }
+            stream.conn.job_tx = false;
             pending.push((job, results));
-            if stream.conn.conn.is_autocommit() {
-                // an error that rolls back the whole transaction (a full
-                // disk, an I/O error) took the others' writes with it
+            if stream.conn.group_lost || stream.conn.conn.is_autocommit() {
+                // a statement rolled back the whole transaction, and the
+                // others' writes with it: the group fails, and the jobs not
+                // run yet with it, so that none of it commits in part
                 let gone: Vec<Arc<Job>> = pending.drain(..).map(|(j, _)| j.clone()).collect();
-                fail_all(&gone, "the transaction of a group of writes was rolled back");
+                fail_all(&gone, GROUP_LOST);
+                fail_all(&jobs[i + 1..], GROUP_LOST);
                 begun = false;
+                break;
             }
         }
         if begun {
@@ -1157,8 +1702,10 @@ impl SqlService {
                 }
             }
         }
+        stream.conn.settle();
         stream.conn.leave();
         stream.conn.in_group = false;
+        stream.conn.group_lost = false;
         let mut pool = bucket.sql_pool.lock().unwrap_or_else(PoisonError::into_inner);
         if pool.len() < POOL && stream.conn.conn.is_autocommit() {
             pool.push(stream.conn);
@@ -1166,7 +1713,12 @@ impl SqlService {
     }
 
     /// One request of a pipeline.
-    fn request(&self, s: &mut Stream, req: &Value, closed: &mut bool) -> Result<Value, Value> {
+    pub fn request(&self, s: &mut Stream, req: &Value, closed: &mut bool) -> Result<Value, Value> {
+        if let Some(e) = &s.ended
+            && req["type"] != "close"
+        {
+            return Err(e.clone());
+        }
         match req["type"].as_str() {
             Some("execute") => {
                 let result = execute(&mut s.conn, &req["stmt"], &s.sqls)?;
@@ -1343,6 +1895,24 @@ mod tests {
             .unwrap()
             .insert(0, json!({"stmt": {"sql": "INSERT INTO x_t VALUES (0)"}}));
         assert!(!groupable(&[late], &none));
+    }
+
+    // Each account has its own count, up to the limit; a ticket gives its
+    // place back when it is dropped.
+    #[test]
+    fn tallies_count_per_account() {
+        let tally = Arc::new(Tally::default());
+        let a1 = tally.take("a", 2).unwrap();
+        let a2 = tally.take("a", 2).unwrap();
+        assert!(tally.take("a", 2).is_none());
+        let b = tally.take("b", 2).unwrap();
+        assert_eq!(b.key(), "b");
+        drop(a1);
+        let a3 = tally.take("a", 2).unwrap();
+        drop((a2, a3, b));
+        assert!(tally.0.lock().unwrap().is_empty(), "no counts are kept for nothing");
+        assert!(tally.take("c", 0).is_none());
+        assert!(tally.0.lock().unwrap().is_empty());
     }
 
     // One turn at a time; the next waits until it is freed, and gives up

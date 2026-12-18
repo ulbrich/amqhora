@@ -60,9 +60,22 @@ AmqhoraContainer createContainer(
 
 /// Opens an existing container file. A directory is `NOT_A_CONTAINER`.
 ///
-/// With [readOnly], the file is opened for reading only: whatever would
-/// change it throws a `SqliteException`, and the file is never written,
-/// not even by SQLite's housekeeping. [requireLimits] refuses to open the
+/// With [readOnly], the file is opened for reading only (SQLite's
+/// `SQLITE_OPEN_READONLY`, and `PRAGMA query_only` on). Every operation
+/// that writes throws a `SqliteException` (`SQLITE_READONLY`) as it begins
+/// its write transaction, so before any of its checks: a mistake in the
+/// call is no [AmqhoraException] here. Besides the changes of nodes,
+/// versions and metadata, that covers `search.query` (it builds and
+/// refreshes its index, `cache_search`), `maintenance.repair`,
+/// `collectGarbage` and `compact`; a streamed write fails before it reads
+/// its stream. Reading, `maintenance.check` and `dump`, and
+/// `encryption.unlock` and `lock` work: the data key is held in memory
+/// only. [AmqhoraContainer.openAppDatabase] gives a read-only database too,
+/// and a [StateError] with `wal: true`. The database file itself is never
+/// written. If it is in WAL mode, SQLite still creates its `-wal` and
+/// `-shm` files next to it if they are missing, and leaves them; closing
+/// does not switch the file back to `journal_mode = DELETE` (rule R6),
+/// which would be a write. [requireLimits] refuses to open the
 /// file where SQLite cannot bound the length of values
 /// ([ContainerInfo.limitsEnforced]); use it for files from elsewhere. See
 /// [AmqhoraContainer.open] for the other parameters.

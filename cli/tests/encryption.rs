@@ -279,6 +279,20 @@ fn plain_commands_need_no_secret() {
     e.ok(&["rm", "/Plain/q.txt"]);
     // a wrong secret given but never needed is never read
     assert_eq!(e.ok(&["--password-file", &arg(&e.path("missing")), "cat", "/Plain/Sub/p.txt"]), "plain");
+    // properties are never sealed: prop and describe of a plain path read no secret
+    let missing = arg(&e.path("missing"));
+    e.ok(&["--password-file", &missing, "prop", "/Plain", "kind", "plain"]);
+    assert_eq!(e.ok(&["--password-file", &missing, "prop", "/Plain", "kind"]), "plain\n");
+    e.ok(&["--password-file", &missing, "prop", "--container"]);
+    e.ok(&["--password-file", &missing, "describe", "/Plain", "--title", "Plain"]);
+    e.ok(&["--password-file", &missing, "describe"]);
+    // copies of the file need no key: what is sealed stays sealed
+    for command in ["clean-copy", "backup"] {
+        let copy = e.path(&format!("{command}.amqhora"));
+        e.ok(&["--password-file", &missing, command, &arg(&copy)]);
+        let other = Env { dir: tempfile::tempdir().unwrap(), file: copy };
+        assert_eq!(other.ok(&with(&pw(&e), &["cat", "/Sealed"])), "hidden");
+    }
 }
 
 // Unlocked, the signature of a sealed version with a comment covers the
@@ -331,4 +345,39 @@ fn seal_of_a_signed_plain_version_says_why_and_what_to_do() {
     e.ok(&with(&pw, &["cp", "--seal-content", &host(e.local("r2", b"readme 2")), "/README.md"]));
     e.fails(&["cat", "/README.md"], "LOCKED");
     assert_eq!(e.ok(&with(&pw, &["cat", "/README.md"])), "readme 2");
+}
+
+// Seal if unlocked, else plain: a new version of sealed content is sealed
+// when the key is at hand, and plain with a warning when it is not. An
+// explicit --seal-content still needs the key.
+#[test]
+fn a_new_version_of_sealed_content_is_sealed_only_with_the_key_at_hand() {
+    let e = with_password();
+    let pw = pw(&e);
+    e.ok(&with(&pw, &["cp", "--seal-content", &host(e.local("v1", b"one")), "/s.txt"]));
+    let v = e.json(&with(&pw, &["cp", &host(e.local("v2", b"two")), "/s.txt"]));
+    assert_eq!((v["files"][0]["sealed"].clone(), v["files"][0]["unsealed"].clone()), (true.into(), false.into()));
+    // locked and no way to unlock: plain, said on stderr and in the report
+    let out = e.run(&["--json", "cp", &host(e.local("v3", b"three")), "/s.txt"]);
+    common::assert_ok(&out, &["cp"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("amqhora: warning: /s.txt: "), "{err}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((v["files"][0]["sealed"].clone(), v["files"][0]["unsealed"].clone()), (false.into(), true.into()));
+    assert_eq!(e.ok(&["cat", "/s.txt"]), "three");
+    // an explicit --seal-content still needs the key
+    e.fails(&["cp", "--seal-content", &host(e.local("v4", b"four")), "/s.txt"], "LOCKED");
+    // the same within the container, onto a file whose content is sealed
+    e.ok(&with(&pw, &["cp", "--seal-content", &host(e.local("v5", b"five")), "/s.txt"]));
+    e.ok(&["cp", &host(e.local("p", b"plain")), "/p.txt"]);
+    let v = e.json(&with(&pw, &["cp", "/p.txt", "/s.txt"]));
+    assert_eq!((v["files"][0]["sealed"].clone(), v["files"][0]["unsealed"].clone()), (true.into(), false.into()));
+    let out = e.run(&["--json", "cp", "/p.txt", "/s.txt"]);
+    common::assert_ok(&out, &["cp"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("warning"));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((v["files"][0]["sealed"].clone(), v["files"][0]["unsealed"].clone()), (false.into(), true.into()));
+    // sealed content as the source needs the key to be read at all
+    e.ok(&with(&pw, &["cp", "--seal-content", &host(e.local("q", b"secret")), "/q.txt"]));
+    e.fails(&["cp", "/q.txt", "/p.txt"], "LOCKED");
 }

@@ -111,6 +111,7 @@ Run from the repository root. `make help` lists every target.
 | `make conformance` | Regenerate `conformance/` after changing the model or the generator; prints case and error-code counts |
 | `make conformance-cross` | Run the four runners and compare the bytes they store (salts, nonces, ciphertexts), which the model cannot compute; part of `make check` |
 | `make schema-sync` | Copy the schema into the SPECIFICATION.md appendix and the implementations |
+| `make schema-lock` | Record the format version and the hash of the normalised schema in `schema/format.lock`; refuses while the schema changed and the version did not |
 | `make dart-test`, `make go-test`, `make rust-test`, `make kotlin-test` | One implementation's tests, conformance included |
 | `make dart-analyze`, `make go-vet`, `make rust-lint`, `make kotlin-lint` | Formatting and static checks (`rust-lint`: `cargo fmt --check` and clippy; `kotlin-lint`: ktlint) |
 | `make cli-test`, `make cli-lint` | The command line's tests, and its `cargo fmt --check` and clippy |
@@ -157,7 +158,7 @@ operation reports an error, `grep` for the code in each language's form
 | Change | Path |
 |---|---|
 | What an operation does, accepts or reports; a new operation, error code or limit | "Changing behaviour: spec first", below, all of it |
-| The schema | `schema/amqhora-1.sql`, then `make schema-sync`; if it changes what is valid, also the model's `wellFormed` and the libraries' checks |
+| The schema | `schema/amqhora-1.sql`, then `make schema-sync`; if it changes what is valid, also the model's `wellFormed` and the libraries' checks. Anything beyond comments and white space makes older files unreadable (R9), so it needs a new format version in all four libraries, then `make schema-lock`; `make schema-check` fails until then |
 | A bug in one implementation | Add a conformance scenario that exposes it if the model can express it (then all four run it), otherwise a unit test in that implementation; fix it; check whether the other three have the same bug |
 | Speed, internals, a platform detail | The implementation and its unit tests; `make check` shows that behaviour stayed the same. Before and after numbers from `make bench` for speed |
 | The command line or the server | `cli/` or `amqhorad/` and their tests, their README; nothing upstream unless they need a library change |
@@ -263,6 +264,12 @@ miss):
 
 ## Easy mistakes
 
+- Changing the schema without bumping the format version. Opening compares
+  a file's schema with the canonical one, comments and white space aside, so
+  even an added CHECK constraint makes every existing file NOT_A_CONTAINER.
+  `schema/format.lock` records the version and the hash of the normalised
+  schema; `make schema-check` fails when the hash changes and the version
+  does not.
 - Editing a generated file (`conformance/*.json`, a schema copy, the
   check-order table, the bundled example container): the next `make check`
   overwrites or rejects it. Change the source and regenerate.

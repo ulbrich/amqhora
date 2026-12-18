@@ -6,7 +6,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use amqhora::{Code, Container, Id, VersionOptions};
+use amqhora::{Code, Container, Id, NodeOptions, VersionOptions};
 use common::*;
 
 /// A container whose first write holds the lock for `hold`, inside its
@@ -115,4 +115,67 @@ fn a_panic_in_a_write_leaves_the_others_of_its_group() {
     assert_eq!(c.node(f).unwrap().head, None, "the panicking write left nothing");
     // and the container works on
     c.write(f, b"after", "text/plain", VersionOptions::new()).unwrap();
+}
+
+/// A write whose checks fail on the uncommitted changes of its group
+/// reports that only if they commit.
+#[test]
+fn a_failed_check_holds_only_if_the_group_commits() {
+    for streamed in [false, true] {
+        let t = temp_path("n.amqhora");
+        let c = Container::create(&t.path, cheap(4)).unwrap();
+        let app = c.open_app_connection().unwrap();
+        // a row that breaks a deferred foreign key makes the commit fail
+        app.execute_batch(
+            "CREATE TABLE x_p (id INTEGER PRIMARY KEY); \
+             CREATE TABLE x_c (p INTEGER REFERENCES x_p(id) DEFERRABLE INITIALLY DEFERRED);",
+        )
+        .unwrap();
+        let (first, second) = thread::scope(|s| {
+            let mut second = None;
+            let first = c.create_file_from_with(
+                Id::ROOT,
+                "foo",
+                &b"x"[..],
+                "text/plain",
+                NodeOptions::new(),
+                VersionOptions::new(),
+                |tx, _, _| {
+                    tx.execute("INSERT INTO x_c VALUES (1)", [])?;
+                    let c = &c;
+                    second = Some(s.spawn(move || {
+                        if streamed {
+                            c.create_file_from(
+                                Id::ROOT,
+                                "foo",
+                                &b"y"[..],
+                                "text/plain",
+                                NodeOptions::new(),
+                                VersionOptions::new(),
+                            )
+                        } else {
+                            c.create_folder(Id::ROOT, "foo")
+                        }
+                    }));
+                    // the second now waits for the lock
+                    thread::sleep(Duration::from_millis(30));
+                    Ok(())
+                },
+            );
+            (first, second.unwrap().join().unwrap())
+        });
+        assert!(first.is_err(), "the group committed");
+        assert!(
+            !matches!(&second, Err(e) if e.code() == Some(Code::NameTaken)),
+            "NAME_TAKEN for a name that was never committed"
+        );
+        let foo = c.node_at("/foo");
+        if streamed {
+            // checked again once the group failed, so it went on
+            assert_eq!(foo.unwrap().id, second.unwrap());
+        } else {
+            assert!(second.is_err(), "{second:?}");
+            assert_eq!(code(foo), Code::NotFound);
+        }
+    }
 }

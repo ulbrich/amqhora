@@ -105,7 +105,7 @@ impl Container {
     /// depends only on the secret and the salt, so it is derived once.
     fn rekey(&self, secret: Option<Secret<'_>>, label: &str) -> Result<Id> {
         let (wid, now, wrapper) = {
-            let inner = self.guard();
+            let inner = self.guard()?;
             (inner.ids.next_id(), inner.now(), inner.wrapper())
         };
         let checked = self.view(|i| i.check_rekey(wid, secret, label).map(|(s, _)| s))?;
@@ -113,7 +113,7 @@ impl Container {
         let kek = wrapper.kek(checked)?;
         // the lock is held across the transaction and the key swap: no other
         // call sees the new key before the commit, or the old one after it
-        let mut inner = self.guard();
+        let mut inner = self.guard()?;
         inner.transaction(true, |i| {
             let (_, old) = i.check_rekey(wid, secret, label)?;
             let plan = i.check_reseal(old, &new)?;

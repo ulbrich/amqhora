@@ -63,35 +63,24 @@ pub fn list(b: &Bucket, q: &Query<'_>) -> Result<Page, ObjectError> {
         walk(c, &start, &base, q.prefix, prune, &mut found)?;
     }
     found.sort_by(|a, b| a.key.cmp(&b.key));
-    // group at the delimiter, then skip what came before
-    let mut items: Vec<(String, Option<Node>)> = Vec::new();
-    for f in found {
-        let rest = &f.key[q.prefix.len()..];
-        let group = q.delimiter.filter(|d| !d.is_empty()).and_then(|d| rest.find(d).map(|i| i + d.len()));
-        match group {
-            Some(end) => {
-                let p = format!("{}{}", q.prefix, &rest[..end]);
-                if items.last().map(|(k, n)| n.is_some() || *k != p).unwrap_or(true) {
-                    items.push((p, None));
-                }
-            }
-            None => items.push((f.key, Some(f.node))),
-        }
-    }
-    let mut entries = Vec::new();
-    let mut truncated = false;
-    for (key, node) in items.into_iter().filter(|(k, _)| q.after.is_none_or(|a| k.as_str() > a)) {
-        if entries.len() == q.max {
-            truncated = true;
-            break;
-        }
-        entries.push(match node {
-            Some(n) if n.kind == Kind::File => Entry::Object(key, info(b, &n)?),
-            Some(n) => Entry::Object(key, folder_info(&n)),
-            None => Entry::Prefix(key),
+    let markers = Markers {
+        prefix: q.prefix,
+        delimiter: q.delimiter,
+        key_marker: q.after,
+        id_marker: None,
+        max: q.max,
+        skip_prefix_of_marker: true,
+    };
+    let page = page_by_key(found, |f| f.key.as_str(), |_| String::new(), &markers);
+    let mut entries = Vec::with_capacity(page.items.len());
+    for item in page.items {
+        entries.push(match item {
+            Item::Entry(Found { key, node }) if node.kind == Kind::File => Entry::Object(key, info(b, &node)?),
+            Item::Entry(Found { key, node }) => Entry::Object(key, folder_info(&node)),
+            Item::Prefix(p) => Entry::Prefix(p),
         });
     }
-    Ok(Page { entries, truncated })
+    Ok(Page { entries, truncated: page.truncated })
 }
 
 /// Collects the keys under `folder`, whose path ends in `base` (empty or
@@ -178,10 +167,15 @@ pub struct Markers<'a> {
     pub key_marker: Option<&'a str>,
     pub id_marker: Option<&'a str>,
     pub max: usize,
+    /// Whether a common prefix that sorts before the key marker is left out
+    /// even when keys after the marker roll into it: ListObjects compares
+    /// the prefix itself with its marker, while versions and uploads list
+    /// it again.
+    pub skip_prefix_of_marker: bool,
 }
 
 /// Pages `entries`, in key order with each key's entries in listing order,
-/// as S3 pages versions and uploads: after the markers, keys outside the
+/// as S3 pages objects, versions and uploads: after the markers, keys outside the
 /// prefix left out, keys with the delimiter after the prefix rolled into
 /// one common prefix each, which counts once toward `max`.
 pub fn page_by_key<T>(
@@ -223,6 +217,7 @@ pub fn page_by_key<T>(
         }
         let item = match rolled(k) {
             Some(p) if last_prefix.as_deref() == Some(p.as_str()) => continue,
+            Some(p) if m.skip_prefix_of_marker && m.key_marker.is_some_and(|marker| p.as_str() < marker) => continue,
             Some(p) => Item::Prefix(p),
             None => Item::Entry(e),
         };
@@ -306,5 +301,17 @@ mod tests {
         assert_eq!(keys(&p), ["e@1"]);
         let p = page(Markers { max: 9, delimiter: Some("/"), prefix: "d/", ..Default::default() });
         assert_eq!(keys(&p), ["d/x@1", "d/y@1"]);
+        // a marker inside a common prefix: versions and uploads list the
+        // prefix again, objects leave it out
+        let p = page(Markers { max: 9, delimiter: Some("/"), key_marker: Some("d/x"), ..Default::default() });
+        assert_eq!(keys(&p), ["d/*", "e@1"]);
+        let p = page(Markers {
+            max: 9,
+            delimiter: Some("/"),
+            key_marker: Some("d/x"),
+            skip_prefix_of_marker: true,
+            ..Default::default()
+        });
+        assert_eq!(keys(&p), ["e@1"]);
     }
 }

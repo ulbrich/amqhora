@@ -42,6 +42,9 @@ public class Container internal constructor(
      */
     private var inWrite = false
 
+    /** The [WriteTx] of the callback that runs now, inside [inWrite]; `null` if none. Guarded by [mutex]. */
+    private var runningTx: WriteTx? = null
+
     /** Runs before an import reads entry k, without the lock; for tests. */
     @Volatile
     @JvmSynthetic
@@ -77,6 +80,7 @@ public class Container internal constructor(
          * Opens an existing container at [path]. It fails with `NOT_A_CONTAINER` if the file is not one (also a
          * directory, or if its schema has unknown triggers or views or lacks a part), `CORRUPT` if it is damaged, and
          * `UNSUPPORTED_VERSION` if it needs a newer version of this library; a missing file is a [StorageException].
+         * With [OpenOptions.readOnly], the file is opened for reading only ([isReadOnly]).
          */
         @JvmStatic
         @JvmOverloads
@@ -87,7 +91,7 @@ public class Container internal constructor(
                     // SQLite cannot open it; like any other file that is not a container
                     throw fail(Code.NOT_A_CONTAINER, "$path is a directory")
                 }
-                val session = connect(path, sources)
+                val session = connect(path, sources, options.readOnly)
                 return cleanUpOnFailure({ session.close() }) {
                     Container(session, session.verifyOnOpen(), path.toAbsolutePath())
                 }
@@ -96,6 +100,7 @@ public class Container internal constructor(
 
         private fun createAt(path: Path?, o: CreateOptions): Container {
             val sources = o.open.resolve()
+            if (o.open.readOnly) throw InvalidArgumentException("a new container cannot be read-only")
             if (o.chunkSize !in 1..MAX_CHUNK_SIZE) {
                 throw InvalidArgumentException("chunk size ${o.chunkSize} is not between 1 and $MAX_CHUNK_SIZE")
             }
@@ -134,11 +139,18 @@ public class Container internal constructor(
                 settle()
                 translate { session.close() }
             } finally {
-                // rule R6: back from WAL, if no other connection has the file open
-                file?.let { switchFromWal(it) }
+                // rule R6: back from WAL, if no other connection has the file open; a read-only container never
+                // writes the file
+                if (!session.readOnly) file?.let { switchFromWal(it) }
             }
         }
     }
+
+    /**
+     * Whether the container was opened for reading only ([OpenOptions.readOnly]): every operation that would change it
+     * fails with a [DatabaseException].
+     */
+    public val isReadOnly: Boolean get() = session.readOnly
 
     /**
      * Opens a new JDBC connection on this container's file, for the app's own tables (rule R12):
@@ -155,6 +167,9 @@ public class Container internal constructor(
      * connection opens the WAL at once. A connection that only switched holds no lock until its first read, so a
      * container closing in between would see no other connection and switch the file back to `DELETE` (rule R6).
      * Opened this way, the file stays in WAL mode until the last connection closes.
+     *
+     * The connection of a read-only container ([isReadOnly]) is read-only as well, with `query_only` on; [wal] is
+     * then an [InvalidArgumentException], since switching the journal mode writes the file.
      */
     @JvmOverloads
     public fun openAppConnection(wal: Boolean = false): java.sql.Connection {
@@ -163,7 +178,12 @@ public class Container internal constructor(
             if (closed) throw ContainerClosedException()
             file
         } ?: throw InvalidArgumentException("a container in memory has no file to connect to")
-        return translate { openAppSqlite(path, wal, session.fullSync) }
+        if (wal &&
+            session.readOnly
+        ) {
+            throw InvalidArgumentException("a read-only container cannot put its file in WAL mode")
+        }
+        return translate { openAppSqlite(path, wal, session.fullSync, session.readOnly) }
     }
 
     // -------------------------------------------------------------------------------------------------------------
@@ -222,25 +242,49 @@ public class Container internal constructor(
         enter()
         return mutex.withLock {
             if (closed) throw ContainerClosedException()
-            translate { body(session) }
+            val before = session.rollbacks
+            try {
+                translate { body(session) }
+            } finally {
+                // SQLite rolled back the open group's transaction: its writes failed, and later ones start anew
+                if (session.rollbacks != before) abandon()
+            }
         }
     }
 
     /**
      * Runs [body] in a read transaction, or inside the open group: for the checks a write makes before it reads its
-     * content, which it makes again when it commits.
+     * content, which it makes again when it commits. Inside the group, [body] sees the group's writes before they are
+     * committed. A write that passes loses nothing by that: it checks again when it commits. If [body] fails inside
+     * the group, the group is committed first, so that the error holds against committed state: if the commit fails,
+     * [body] runs again, in a read transaction, as the checks saw writes that are gone. On a read-only container it
+     * runs in a write transaction, which SQLite refuses.
      */
-    internal fun <T> viewJoining(body: (Session) -> T): T =
-        lockedJoining { s -> if (group != null) body(s) else s.read(body) }
+    internal fun <T> viewJoining(body: (Session) -> T): T = lockedJoining { s ->
+        // a read-only connection refuses a write transaction: the write fails before it reads its content
+        if (s.readOnly) return@lockedJoining s.write(body)
+        if (group == null) return@lockedJoining s.read(body)
+        try {
+            body(s)
+        } catch (e: Throwable) {
+            if (group == null || settle() == null) throw e
+            s.read(body)
+        }
+    }
 
     /**
-     * Fails if the thread runs a write's body ([grouped]), such as the callback of [writeFromWith], and so holds the
-     * lock inside the write's savepoint: an operation would commit or nest a transaction there. The lock is reentrant,
-     * so it would not wait.
+     * Fails with [InvalidArgumentException] if the thread runs a write's body ([grouped]), such as the callback of
+     * [writeFromWith], and so holds the lock inside the write's savepoint: an operation would commit or nest a
+     * transaction there. The lock is reentrant, so it would not wait. A callback's call fails its write, also if the
+     * callback catches the error.
      */
     private fun enter() {
-        check(!(inWrite && mutex.isHeldByCurrentThread)) {
-            "a write called its container from inside its transaction; a callback uses the WriteTx it gets"
+        if (inWrite && mutex.isHeldByCurrentThread) {
+            val e =
+                InvalidArgumentException(
+                    "a write called its container from inside its transaction; a callback uses the WriteTx it gets",
+                )
+            throw runningTx?.refuse(e) ?: e
         }
     }
 
@@ -278,17 +322,28 @@ public class Container internal constructor(
             group = g
             number = g.number
             inWrite = true
+            val before = session.rollbacks
             // catches everything, so that the write's end below always runs
             outcome = runCatching { translate { session.inSavepoint(body) } }
             inWrite = false
-            if (outcome.isSuccess) g.members++
-            // a group without a write in it has nobody to commit it later
-            if (g.members in 1 until MAX_GROUP && groups.others()) {
-                // a write that comes commits, or whoever takes the lock after it, or a write of the group that
-                // waited long enough
-                leaveOpen = true
+            if (session.rollbacks != before || session.savepointLost) {
+                // the group's transaction is gone or in doubt: a write that joined would run without one and
+                // commit alone, and the commit would fail although it committed
+                committed = abandon()
+            } else if (outcome.isFailure && g.members > 0) {
+                // its checks saw the writes of the others, not yet committed: its error holds only if they commit;
+                // if not, it fails with them
+                settle()?.let { outcome = Result.failure(groupFailure(it)) }
             } else {
-                committed = settle()
+                if (outcome.isSuccess) g.members++
+                // a group without a write in it has nobody to commit it later
+                if (g.members in 1 until MAX_GROUP && groups.others()) {
+                    // a write that comes commits, or whoever takes the lock after it, or a write of the group that
+                    // waited long enough
+                    leaveOpen = true
+                } else {
+                    committed = settle()
+                }
             }
         } finally {
             mutex.unlock()
@@ -298,16 +353,24 @@ public class Container internal constructor(
         return value
     }
 
-    /** Waits for the commit of group [number]; if it takes longer than a commit, commits it. */
+    /**
+     * Waits for the commit of group [number]; if it takes longer than a commit, commits it. An interrupt does not end
+     * the wait; the thread's interrupt flag is set again at the end.
+     */
     private fun waitFor(number: Long) {
-        while (true) {
-            val settled = groups.await(number, groups.patienceNanos())
-            if (settled != null) {
-                settled.failure?.let { throw groupFailure(it) }
-                return
+        var interrupted = false
+        try {
+            while (true) {
+                val settled = groups.await(number, groups.patienceNanos()) { interrupted = true }
+                if (settled != null) {
+                    settled.failure?.let { throw groupFailure(it) }
+                    return
+                }
+                // closing commits the group first
+                mutex.withLock { if (group?.number == number) settle() }
             }
-            // closing commits the group first
-            mutex.withLock { if (group?.number == number) settle() }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt()
         }
     }
 
@@ -328,22 +391,46 @@ public class Container internal constructor(
         return failure
     }
 
+    /**
+     * Ends the open group, if there is one, whose transaction SQLite rolled back (or that a write left in doubt): rolls
+     * back what may be left of it and fails its writes. Returns the error they get. Runs holding the lock.
+     */
+    private fun abandon(): Throwable? {
+        val g = group ?: return null
+        group = null
+        session.rollback()
+        val failure = SQLException("SQLite rolled back the transaction of a group of writes after an error")
+        groups.commits.incrementAndGet()
+        groups.publish(g.number, failure)
+        return failure
+    }
+
     /** How many writes succeeded through [grouped] so far, and in how many commits; for the tests. */
     internal fun groupCommits(): Pair<Long, Long> = groups.writes.get() to groups.commits.get()
 
     /**
      * Runs the caller's [callback] of a write with a [WriteTx] on [session] at [now], which ends with it. What the
-     * callback throws comes out of the write unchanged, not translated as the library's own errors are.
+     * callback throws comes out of the write unchanged, not translated as the library's own errors are. If it returns,
+     * the write still fails with the first statement the guard refused or call of the callback on its container
+     * ([InvalidArgumentException]), or with the error after which SQLite rolled back the whole transaction.
      */
     internal fun <T> callback(session: Session, now: Long, callback: (WriteTx) -> T): T {
         val tx = WriteTx(session, now)
-        try {
-            return callback(tx)
-        } catch (e: Throwable) {
-            throw CallbackException(e)
-        } finally {
-            tx.end()
-        }
+        runningTx = tx
+        val value =
+            try {
+                callback(tx)
+            } catch (e: Throwable) {
+                throw CallbackException(e)
+            } finally {
+                tx.end()
+                runningTx = null
+            }
+        // a refusal, a call of the container, or a transaction SQLite rolled back fails the write even if the
+        // callback caught the error
+        tx.refused?.let { throw it }
+        tx.gone?.let { throw it }
+        return value
     }
 
     // -------------------------------------------------------------------------------------------------------------
@@ -554,7 +641,9 @@ public class Container internal constructor(
      * until then the content waits in a temporary table of this container's connection, and other operations can
      * run. Sealed content waits there sealed with a throw-away key of this call, since temporary tables can reach the
      * disk; staging draws nothing from the container's random source. If the data key changes meanwhile, sealed
-     * content fails with `LOCKED`. An [IOException] of [input] is a [StorageException].
+     * content fails with `LOCKED`. An [IOException] of [input] is a [StorageException]; a [ContentReadException], as
+     * a [ContentReader] of another file throws it, fails the write with the [AmqhoraException] inside, such as
+     * `CORRUPT` or a [ContentChangedException].
      */
     @JvmOverloads
     public fun writeFrom(
@@ -568,8 +657,9 @@ public class Container internal constructor(
      * [writeFrom] that also runs [then] in the transaction that makes the version, after it, with the version's ID,
      * and returns that ID and what [then] returned: what [then] writes commits with the version, or neither does. An
      * exception from [then] rolls the version back and comes out of the call unchanged. [then] runs holding the
-     * container's lock and must not call the container ([IllegalStateException]); the [WriteTx] it gets offers what
-     * it can do instead: the app's own rows and [WriteTx.setKeepCopies].
+     * container's lock and must not call the container: such a call fails with [InvalidArgumentException], and so
+     * does the write, also if [then] catches it. The [WriteTx] it gets offers what it can do instead: the app's own
+     * rows and [WriteTx.setKeepCopies]; a statement it refuses fails the write in the same way.
      */
     @JvmOverloads
     public fun <T> writeFromWith(
@@ -585,7 +675,8 @@ public class Container internal constructor(
      * [input] is not closed. The IDs of the file and its version and the time are drawn once, before the first check.
      * The checks of [createFileWithContent] run, in their order, before the first byte is read and again when the file
      * is made; none of them depends on the content, and the first run draws nothing from the random source. If either
-     * run fails, or [input] does, there is no new file. An [IOException] of [input] is a [StorageException].
+     * run fails, or [input] does, there is no new file. An [IOException] of [input] is a [StorageException], a
+     * [ContentReadException] the [AmqhoraException] inside, as for [writeFrom].
      */
     @JvmOverloads
     public fun createFileFrom(

@@ -94,7 +94,9 @@ async fn files_and_folders() {
     let head = c.head_object().bucket("box").key("docs/a.txt").send().await.unwrap();
     assert_eq!(head.content_type(), Some("text/plain"));
     let versions = c.list_object_versions().bucket("box").send().await.unwrap();
-    assert_eq!(versions.versions().len(), 2);
+    let keys: Vec<_> = versions.versions().iter().map(|v| (v.key().unwrap(), v.version_id().unwrap())).collect();
+    assert_eq!(keys.len(), 3, "{keys:?}");
+    assert_eq!(keys[0], ("docs/", "null"), "the folder's marker, as ListObjects lists it");
     // a folder made by WebDAV stays when it is empty
     assert_eq!(d.status("DELETE", "/box/docs/a.txt").await, StatusCode::NO_CONTENT);
     assert_eq!(d.list("/box/docs/").await, ["/dav/box/docs/"]);
@@ -148,7 +150,10 @@ async fn move_and_copy() {
     assert_eq!(d.moved("MOVE", "/box/c.txt", "/other/c.txt", false).await, StatusCode::CREATED);
     assert_eq!(d.get("/other/c.txt").await.1, "A");
     assert_eq!(d.get("/box/c.txt").await.0, StatusCode::NOT_FOUND);
-    assert_eq!(d.moved("MOVE", "/box/renamed", "/other/renamed", false).await, StatusCode::FORBIDDEN);
+    // a folder across buckets: copied whole, then the source to the trash
+    assert_eq!(d.moved("MOVE", "/box/renamed", "/other/renamed", false).await, StatusCode::CREATED);
+    assert_eq!(d.get("/other/renamed/b.txt").await.1, "A");
+    assert_eq!(d.status("PROPFIND", "/box/renamed").await, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -237,57 +242,42 @@ async fn history(c: &aws_sdk_s3::Client, key: &str) -> (Vec<String>, bool) {
     (versions, deleted)
 }
 
-// A MOVE or COPY onto an existing file writes a new version of it, which
-// keeps its history, instead of moving it to the trash first. A MOVE then
-// moves its source to the trash.
+// A MOVE or COPY onto an existing file replaces it as WebDAV has it: the
+// destination goes to the trash first, and the source's node takes its
+// place. Overwrite: F refuses.
 #[tokio::test]
-async fn move_and_copy_onto_a_file_add_a_version() {
-    let s = Server::start().await;
-    let c = s.client();
-    c.create_bucket().bucket("box").send().await.unwrap();
-    let d = Dav::new(&s);
+async fn move_and_copy_onto_a_file_replace_it() {
+    let (_s, c, d) = setup().await;
     assert_eq!(d.put("/box/target.txt", "first").await, StatusCode::CREATED);
-    let (before, _) = history(&c, "target.txt").await;
-    assert_eq!(before.len(), 1);
-
     assert_eq!(d.put("/box/copy-me.txt", "copied").await, StatusCode::CREATED);
     assert_eq!(d.moved("COPY", "/box/copy-me.txt", "/box/target.txt", true).await, StatusCode::NO_CONTENT);
     assert_eq!(d.get("/box/target.txt").await.1, "copied");
-    let (after, deleted) = history(&c, "target.txt").await;
-    assert_eq!(after.len(), 2, "{after:?}");
-    assert_eq!(after[1], before[0], "the old version stays");
-    assert!(!deleted);
     assert_eq!(d.get("/box/copy-me.txt").await.1, "copied");
+    let (versions, deleted) = history(&c, "target.txt").await;
+    assert_eq!(versions.len(), 2, "the old file in the trash and the copy: {versions:?}");
+    assert!(deleted, "the old target went to the trash");
 
     assert_eq!(d.put("/box/temp.tmp", "saved").await, StatusCode::CREATED);
     assert_eq!(d.moved("MOVE", "/box/temp.tmp", "/box/target.txt", true).await, StatusCode::NO_CONTENT);
     assert_eq!(d.get("/box/target.txt").await.1, "saved");
-    let (after, deleted) = history(&c, "target.txt").await;
-    assert_eq!(after.len(), 3);
-    assert!(!deleted, "the target never went to the trash");
     assert_eq!(d.get("/box/temp.tmp").await.0, StatusCode::NOT_FOUND);
-    assert!(history(&c, "temp.tmp").await.1, "the source is in the trash");
 
-    // Overwrite: F still refuses
     assert_eq!(d.put("/box/other.txt", "o").await, StatusCode::CREATED);
     assert_eq!(d.moved("MOVE", "/box/other.txt", "/box/target.txt", false).await, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(d.moved("COPY", "/box/other.txt", "/box/target.txt", false).await, StatusCode::PRECONDITION_FAILED);
 }
 
-// A locked destination takes the new version only with its lock token, as
-// an editor saves: write a temporary file, then MOVE it onto the document.
+// A locked destination is replaced only with its lock token, as an editor
+// saves: write a temporary file, then MOVE it onto the document.
 #[tokio::test]
 async fn move_onto_a_locked_file_needs_its_token() {
-    let s = Server::start().await;
-    let c = s.client();
-    c.create_bucket().bucket("box").send().await.unwrap();
-    let d = Dav::new(&s);
+    let (_s, _c, d) = setup().await;
     assert_eq!(d.put("/box/doc.txt", "v1").await, StatusCode::CREATED);
-    let body = r#"<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
-    let r = d.req("LOCK", "/box/doc.txt").body(body).send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let token = r.headers()["lock-token"].to_str().unwrap().trim_matches(['<', '>']).to_string();
+    let token = d.lock("/box/doc.txt", "0", None).await;
     assert_eq!(d.put("/box/doc.tmp", "v2").await, StatusCode::CREATED);
     assert_eq!(d.moved("MOVE", "/box/doc.tmp", "/box/doc.txt", true).await, StatusCode::LOCKED);
+    assert_eq!(d.moved("COPY", "/box/doc.tmp", "/box/doc.txt", true).await, StatusCode::LOCKED);
+    assert_eq!(d.get("/box/doc.txt").await.1, "v1");
     let r = d
         .req("MOVE", "/box/doc.tmp")
         .header("Destination", format!("{}/box/doc.txt", d.base))
@@ -298,9 +288,7 @@ async fn move_onto_a_locked_file_needs_its_token() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
     assert_eq!(d.get("/box/doc.txt").await.1, "v2");
-    assert_eq!(history(&c, "doc.txt").await.0.len(), 2);
-    // the lock stays on the document
-    assert_eq!(d.put("/box/doc.txt", "v3").await, StatusCode::LOCKED);
+    assert_eq!(d.get("/box/doc.tmp").await.0, StatusCode::NOT_FOUND);
 }
 
 const LOCK_BODY: &str = r#"<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner><D:href>mailto:editor@example.org</D:href></D:owner></D:lockinfo>"#;
@@ -418,4 +406,530 @@ async fn locks_time_out() {
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     assert_eq!(d.put("/box/doc.txt", "v2").await, StatusCode::NO_CONTENT);
     c.put_object().bucket("box").key("doc.txt").body(ByteStream::from_static(b"v3")).send().await.unwrap();
+}
+
+const SHARED_BODY: &str = r#"<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>"#;
+
+impl Dav {
+    /// The status of a LOCK of `path`, shared or not, and the timeout it
+    /// answers with (`Second-…`).
+    async fn lock_timeout(&self, path: &str, shared: bool, timeout: Option<&str>) -> (StatusCode, String) {
+        let mut r = self.req("LOCK", path).header("Depth", "0").body(if shared { SHARED_BODY } else { LOCK_BODY });
+        if let Some(t) = timeout {
+            r = r.header("Timeout", t);
+        }
+        let r = r.send().await.unwrap();
+        let status = r.status();
+        (status, timeout_of(&r.text().await.unwrap()))
+    }
+
+    /// The timeout a refresh of the lock `token` on `path` answers with.
+    async fn refresh(&self, path: &str, token: &str, timeout: &str) -> String {
+        let r = self
+            .req("LOCK", path)
+            .header("If", format!("(<{token}>)"))
+            .header("Timeout", timeout)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "refresh of {path}");
+        timeout_of(&r.text().await.unwrap())
+    }
+}
+
+fn timeout_of(xml: &str) -> String {
+    xml.split("<D:timeout>").nth(1).and_then(|s| s.split("</D:timeout>").next()).unwrap_or_default().to_string()
+}
+
+// Every lock runs out after at most two hours, whatever the client asks
+// for: none, infinite, or longer. A refresh is capped the same way.
+#[tokio::test]
+async fn locks_last_at_most_two_hours() {
+    let (_s, _c, d) = setup().await;
+    for f in ["a", "b", "c", "d", "e"] {
+        assert_eq!(d.put(&format!("/box/{f}"), "x").await, StatusCode::CREATED);
+    }
+    assert_eq!(d.lock_timeout("/box/a", false, None).await, (StatusCode::OK, "Second-7200".into()));
+    assert_eq!(d.lock_timeout("/box/b", true, Some("Infinite")).await, (StatusCode::OK, "Second-7200".into()));
+    assert_eq!(d.lock_timeout("/box/c", true, Some("Second-99999")).await, (StatusCode::OK, "Second-7200".into()));
+    assert_eq!(d.lock_timeout("/box/d", false, Some("Second-30")).await, (StatusCode::OK, "Second-30".into()));
+    let token = d.lock("/box/e", "0", Some("Second-30")).await;
+    assert_eq!(d.refresh("/box/e", &token, "Infinite").await, "Second-7200");
+}
+
+// A bucket's container may lower the maximum through its property
+// `amqhorad.max_lock_seconds`, never raise it. A value that is not a
+// positive integer is ignored.
+#[tokio::test]
+async fn a_container_lowers_the_lock_maximum() {
+    let dir = tempfile::tempdir().unwrap();
+    for (bucket, value) in [("short", "60"), ("long", "99999"), ("zero", "0"), ("text", "an hour"), ("minus", "-5")] {
+        let c = amqhora::Container::create(dir.path().join(format!("{bucket}.amqhora")), amqhora::CreateOptions::new())
+            .unwrap();
+        c.properties().set("amqhorad.max_lock_seconds", value).unwrap();
+        c.close().unwrap();
+    }
+    let s = Server::start_in(dir).await;
+    let d = Dav::new(&s);
+    assert_eq!(d.put("/short/f", "x").await, StatusCode::CREATED);
+    assert_eq!(d.lock_timeout("/short/f", false, None).await, (StatusCode::OK, "Second-60".into()));
+    assert_eq!(d.put("/short/g", "x").await, StatusCode::CREATED);
+    assert_eq!(d.lock_timeout("/short/g", true, Some("Second-600")).await, (StatusCode::OK, "Second-60".into()));
+    assert_eq!(d.put("/short/h", "x").await, StatusCode::CREATED);
+    let token = d.lock("/short/h", "0", Some("Second-10")).await;
+    assert_eq!(d.refresh("/short/h", &token, "Infinite").await, "Second-60");
+    for bucket in ["long", "zero", "text", "minus"] {
+        assert_eq!(d.put(&format!("/{bucket}/f"), "x").await, StatusCode::CREATED);
+        let got = d.lock_timeout(&format!("/{bucket}/f"), false, None).await;
+        assert_eq!(got, (StatusCode::OK, "Second-7200".into()), "{bucket}");
+    }
+}
+
+// The root lists the buckets and is no bucket's: a lock on it would cover
+// every bucket. Nor is a lock taken outside a bucket the account may use.
+#[tokio::test]
+async fn no_locks_on_the_root_or_outside_usable_buckets() {
+    let s = Server::start_with(|c| {
+        c.accounts = vec![amqhorad::Account {
+            access_key: "team".into(),
+            secret_key: "team-secret".into(),
+            buckets: vec!["team-*".into()],
+            read_only: false,
+        }];
+    })
+    .await;
+    let c = s.client();
+    c.create_bucket().bucket("box").send().await.unwrap();
+    let d = Dav::new(&s);
+    assert_eq!(d.put("/box/doc.txt", "v1").await, StatusCode::CREATED);
+    for path in ["/", ""] {
+        let (status, _) = d.lock_timeout(path, false, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "LOCK /dav{path}");
+    }
+    assert_eq!(d.lock_timeout("/nothing/x", false, None).await.0, StatusCode::NOT_FOUND);
+    let team = reqwest::Client::new()
+        .request(Method::from_bytes(b"LOCK").unwrap(), format!("{}/box/doc.txt", d.base))
+        .basic_auth("team", Some("team-secret"))
+        .header("Depth", "0")
+        .body(LOCK_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(team.status(), StatusCode::NOT_FOUND, "the team may not use box");
+    // nothing was locked, not even for a moment
+    let kept = std::fs::read_to_string(s.data().join(".amqhorad/locks.json")).unwrap_or_default();
+    assert!(!kept.contains("\"token\""), "{kept}");
+    assert_eq!(d.put("/box/doc.txt", "v2").await, StatusCode::NO_CONTENT);
+    c.put_object().bucket("box").key("doc.txt").body(ByteStream::from_static(b"v3")).send().await.unwrap();
+}
+
+// Dead properties: what a client sets with PROPPATCH, kept as node
+// properties under `amqhorad.dav.{namespace}name`.
+
+const NS: &str = "urn:example:props";
+
+impl Dav {
+    /// A PROPPATCH with the given `set` and `remove` children of `prop`.
+    async fn proppatch(&self, path: &str, set: &str, remove: &str) -> (StatusCode, String) {
+        let mut body = format!(r#"<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:" xmlns:x="{NS}">"#);
+        if !set.is_empty() {
+            body += &format!("<D:set><D:prop>{set}</D:prop></D:set>");
+        }
+        if !remove.is_empty() {
+            body += &format!("<D:remove><D:prop>{remove}</D:prop></D:remove>");
+        }
+        body += "</D:propertyupdate>";
+        let r = self.req("PROPPATCH", path).body(body).send().await.unwrap();
+        (r.status(), r.text().await.unwrap())
+    }
+
+    /// The answer of a PROPFIND of depth 0 with `body` (allprop if empty).
+    async fn propfind(&self, path: &str, body: &str) -> String {
+        let body = if body.is_empty() {
+            r#"<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>"#.to_string()
+        } else {
+            format!(r#"<?xml version="1.0"?><D:propfind xmlns:D="DAV:" xmlns:x="{NS}">{body}</D:propfind>"#)
+        };
+        let r = self.req("PROPFIND", path).header("Depth", "0").body(body).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::MULTI_STATUS, "PROPFIND {path}");
+        r.text().await.unwrap()
+    }
+
+    /// The value of the property `name` in [`NS`], if it is set.
+    async fn prop(&self, path: &str, name: &str) -> Option<String> {
+        let xml = self.propfind(path, &format!("<D:prop><x:{name}/></D:prop>")).await;
+        let doc = xmltree::Element::parse(xml.as_bytes()).unwrap();
+        let propstat = doc.get_child("response").unwrap().children.iter().filter_map(|n| n.as_element());
+        for ps in propstat.filter(|e| e.name == "propstat") {
+            let status = ps.get_child("status").unwrap().get_text().unwrap().to_string();
+            let Some(p) = ps.get_child("prop").and_then(|p| p.get_child(name)) else { continue };
+            assert_eq!(p.namespace.as_deref(), Some(NS));
+            if status.contains(" 200") {
+                let mut out = Vec::new();
+                for child in &p.children {
+                    match child {
+                        xmltree::XMLNode::Text(t) => out.extend(t.as_bytes()),
+                        xmltree::XMLNode::Element(e) => {
+                            let config = xmltree::EmitterConfig::new().write_document_declaration(false);
+                            e.write_with_config(&mut out, config).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                return Some(String::from_utf8(out).unwrap());
+            }
+            assert!(status.contains(" 404"), "{xml}");
+        }
+        None
+    }
+}
+
+/// The status of each property in a PROPPATCH answer, as `name status`.
+fn statuses(xml: &str) -> Vec<String> {
+    let doc = xmltree::Element::parse(xml.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    for ps in doc.get_child("response").unwrap().children.iter().filter_map(|n| n.as_element()) {
+        if ps.name != "propstat" {
+            continue;
+        }
+        let status = ps.get_child("status").unwrap().get_text().unwrap();
+        let code = status.split(' ').nth(1).unwrap().to_string();
+        for p in ps.get_child("prop").unwrap().children.iter().filter_map(|n| n.as_element()) {
+            out.push(format!("{} {code}", p.name));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The node properties of the node at `path` (`/`-separated, from the
+/// root) in a bucket's file.
+fn node_properties(s: &Server, bucket: &str, path: &str) -> Vec<(String, String)> {
+    let conn = rusqlite::Connection::open(s.data().join(format!("{bucket}.amqhora"))).unwrap();
+    let mut node: Vec<u8> = conn.query_row("SELECT id FROM nodes WHERE parent_id IS NULL", [], |r| r.get(0)).unwrap();
+    for name in path.split('/').filter(|n| !n.is_empty()) {
+        node = conn
+            .query_row(
+                "SELECT id FROM nodes WHERE parent_id = ? AND name = ? AND deleted_at IS NULL",
+                (&node, name),
+                |r| r.get(0),
+            )
+            .unwrap();
+    }
+    let mut stmt = conn.prepare("SELECT key, value FROM node_properties WHERE node_id = ? ORDER BY key").unwrap();
+    stmt.query_map([&node], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(Result::unwrap).collect()
+}
+
+#[tokio::test]
+async fn dead_properties_are_node_properties() {
+    let (s, c, d) = setup().await;
+    d.put("/box/a.txt", "A").await;
+    let (status, xml) =
+        d.proppatch("/box/a.txt", r#"<x:author>Ada &amp; Bob</x:author><x:tree><y:leaf xmlns:y="urn:y">1</y:leaf></x:tree><plain xmlns="">p</plain>"#, "").await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(statuses(&xml), ["author 200", "plain 200", "tree 200"]);
+    assert_eq!(d.prop("/box/a.txt", "author").await.as_deref(), Some("Ada & Bob"));
+    let tree = d.prop("/box/a.txt", "tree").await.unwrap();
+    assert!(
+        tree.starts_with("<y:leaf") && tree.contains(r#"xmlns:y="urn:y""#) && tree.ends_with(">1</y:leaf>"),
+        "{tree}"
+    );
+    // in the file: one node property each, the value the XML content
+    let stored = node_properties(&s, "box", "a.txt");
+    let keys: Vec<&str> = stored.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        keys,
+        ["amqhorad.dav.{urn:example:props}author", "amqhorad.dav.{urn:example:props}tree", "amqhorad.dav.{}plain"]
+    );
+    assert_eq!(stored[0].1, "Ada &amp; Bob");
+    // allprop lists them with the live properties
+    let all = d.propfind("/box/a.txt", "").await;
+    assert!(all.contains("Ada &amp; Bob") && all.contains("getcontentlength") && all.contains(">p</plain>"), "{all}");
+    // a new version keeps them; setting again replaces; removing removes
+    d.put("/box/a.txt", "A2").await;
+    assert_eq!(d.proppatch("/box/a.txt", "<x:author>Cy</x:author>", "<x:tree/>").await.0, StatusCode::MULTI_STATUS);
+    assert_eq!(d.prop("/box/a.txt", "author").await.as_deref(), Some("Cy"));
+    assert_eq!(d.prop("/box/a.txt", "tree").await, None);
+    // DAV:displayname is a dead property too
+    let (_, xml) = d.proppatch("/box/a.txt", "<D:displayname>Shown</D:displayname>", "").await;
+    assert_eq!(statuses(&xml), ["displayname 200"]);
+    assert!(d.propfind("/box/a.txt", "<D:prop><D:displayname/></D:prop>").await.contains(">Shown</"));
+    assert!(
+        node_properties(&s, "box", "a.txt").iter().any(|(k, v)| k == "amqhorad.dav.{DAV:}displayname" && v == "Shown")
+    );
+    // removing a property that is not set is no error
+    assert_eq!(statuses(&d.proppatch("/box/a.txt", "", "<x:never/>").await.1), ["never 200"]);
+    // other node properties stay out of WebDAV: the mark of a folder that
+    // S3 made on the way is not shown
+    c.put_object().bucket("box").key("dir/f").body(ByteStream::from_static(b"f")).send().await.unwrap();
+    assert!(node_properties(&s, "box", "dir").iter().any(|(k, _)| k == "amqhorad.implicit"));
+    assert!(!d.propfind("/box/dir/", "").await.contains("implicit"));
+    // folders and the bucket's root take them too
+    for path in ["/box/dir/", "/box/"] {
+        assert_eq!(statuses(&d.proppatch(path, "<x:author>F</x:author>", "").await.1), ["author 200"]);
+        assert_eq!(d.prop(path, "author").await.as_deref(), Some("F"));
+    }
+    // a missing resource
+    assert_eq!(d.proppatch("/box/missing", "<x:author>F</x:author>", "").await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn proppatch_is_all_or_nothing() {
+    let (s, _c, d) = setup().await;
+    d.put("/box/a.txt", "A").await;
+    // the largest value and the longest key fit; the value is the content
+    // as XML, so each `>` of the text takes 4 bytes (`&gt;`), and a value
+    // can outgrow the 64 KiB that dav-server reads of a request
+    let key_room = 255 - "amqhorad.dav.{urn:example:props}".len();
+    let (long, longest) = (">".repeat(16 << 10), "n".repeat(key_room));
+    let set = format!("<x:big>{long}</x:big><x:{longest}>k</x:{longest}>");
+    assert_eq!(
+        statuses(&d.proppatch("/box/a.txt", &set, "").await.1),
+        ["big 200".to_string(), format!("{longest} 200")]
+    );
+    // one byte more refuses that property and keeps the others back
+    let set = format!("<x:ok>1</x:ok><x:big>{long}v</x:big>");
+    assert_eq!(statuses(&d.proppatch("/box/a.txt", &set, "<x:big/>").await.1), ["big 424", "big 507", "ok 424"]);
+    let set = format!("<x:ok>1</x:ok><x:{longest}n>k</x:{longest}n>");
+    assert_eq!(statuses(&d.proppatch("/box/a.txt", &set, "").await.1), [format!("{longest}n 507"), "ok 424".into()]);
+    assert_eq!(d.prop("/box/a.txt", "ok").await, None);
+    assert_eq!(d.prop("/box/a.txt", "big").await, Some(long.clone()));
+    // a live property that cannot be set keeps the dead ones back too
+    let (_, xml) = d.proppatch("/box/a.txt", "<x:ok>1</x:ok><D:getetag>x</D:getetag>", "").await;
+    assert_eq!(statuses(&xml), ["getetag 403", "ok 424"]);
+    assert_eq!(node_properties(&s, "box", "a.txt").len(), 2);
+    // set, then remove in one request: the order counts
+    assert_eq!(d.proppatch("/box/a.txt", "<x:gone>1</x:gone>", "<x:gone/>").await.0, StatusCode::MULTI_STATUS);
+    assert_eq!(d.prop("/box/a.txt", "gone").await, None);
+}
+
+#[tokio::test]
+async fn encrypted_buckets_keep_no_dead_properties() {
+    let s = Server::start_with(|c| {
+        c.passwords.insert("vault".into(), "correct horse".into());
+    })
+    .await;
+    s.client().create_bucket().bucket("vault").send().await.unwrap();
+    let d = Dav::new(&s);
+    d.put("/vault/a.txt", "secret").await;
+    let (status, xml) = d.proppatch("/vault/a.txt", "<x:author>Ada</x:author><x:more>1</x:more>", "").await;
+    assert_eq!(status, StatusCode::MULTI_STATUS);
+    assert_eq!(statuses(&xml), ["author 403", "more 403"]);
+    assert_eq!(statuses(&d.proppatch("/vault/a.txt", "", "<x:author/>").await.1), ["author 403"]);
+    // DAV:displayname, a dead property elsewhere, too
+    let (_, xml) = d.proppatch("/vault/a.txt", "<D:displayname>A</D:displayname>", "").await;
+    assert_eq!(statuses(&xml), ["displayname 403"]);
+    assert_eq!(d.prop("/vault/a.txt", "author").await, None);
+    assert!(!d.propfind("/vault/a.txt", "").await.contains(NS));
+    assert!(node_properties(&s, "vault", "").iter().all(|(k, _)| !k.starts_with("amqhorad.dav.")));
+}
+
+#[tokio::test]
+async fn proppatch_respects_locks_and_accounts() {
+    let s = Server::start_with(|c| {
+        c.accounts = vec![amqhorad::Account {
+            access_key: "viewer".into(),
+            secret_key: "viewer-secret".into(),
+            buckets: vec!["box".into()],
+            read_only: true,
+        }];
+    })
+    .await;
+    s.client().create_bucket().bucket("box").send().await.unwrap();
+    let d = Dav::new(&s);
+    d.put("/box/f", "x").await;
+    let r = d.req("LOCK", "/box/f").body(LOCK_BODY).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let token = r.headers()["lock-token"].to_str().unwrap().to_string();
+    assert_eq!(d.proppatch("/box/f", "<x:author>Ada</x:author>", "").await.0, StatusCode::LOCKED);
+    let body = format!(
+        r#"<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:" xmlns:x="{NS}"><D:set><D:prop><x:author>Ada</x:author></D:prop></D:set></D:propertyupdate>"#
+    );
+    let r = d.req("PROPPATCH", "/box/f").header("If", format!("({token})")).body(body.clone()).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::MULTI_STATUS);
+    assert_eq!(d.prop("/box/f", "author").await.as_deref(), Some("Ada"));
+    // an account that may only read may read them, not change them
+    let viewer = |method: &str| {
+        reqwest::Client::new()
+            .request(Method::from_bytes(method.as_bytes()).unwrap(), format!("{}/box/f", d.base))
+            .basic_auth("viewer", Some("viewer-secret"))
+    };
+    assert_eq!(viewer("PROPPATCH").body(body).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    let r = viewer("PROPFIND").header("Depth", "0").send().await.unwrap();
+    assert!(r.text().await.unwrap().contains(">Ada<"));
+}
+
+#[tokio::test]
+async fn dead_properties_travel_with_copy_and_move() {
+    let (_s, c, d) = setup().await;
+    c.create_bucket().bucket("other").send().await.unwrap();
+    d.status("MKCOL", "/box/dir").await;
+    d.status("MKCOL", "/box/dir/sub").await;
+    d.put("/box/dir/sub/a.txt", "A").await;
+    for (path, value) in [("/box/dir/", "dir"), ("/box/dir/sub/", "sub"), ("/box/dir/sub/a.txt", "a")] {
+        assert_eq!(statuses(&d.proppatch(path, &format!("<x:p>{value}</x:p>"), "").await.1), ["p 200"]);
+    }
+    // a COPY copies them, folders included, also into another bucket
+    for to in ["/box/copy", "/other/copy"] {
+        assert_eq!(d.moved("COPY", "/box/dir/", to, false).await, StatusCode::CREATED);
+        assert_eq!(d.prop(&format!("{to}/"), "p").await.as_deref(), Some("dir"));
+        assert_eq!(d.prop(&format!("{to}/sub/"), "p").await.as_deref(), Some("sub"));
+        assert_eq!(d.prop(&format!("{to}/sub/a.txt"), "p").await.as_deref(), Some("a"));
+    }
+    // a copy onto a file replaces its properties with the source's
+    d.put("/box/b.txt", "B").await;
+    d.proppatch("/box/b.txt", "<x:q>b</x:q>", "").await;
+    assert_eq!(d.moved("COPY", "/box/dir/sub/a.txt", "/box/b.txt", true).await, StatusCode::NO_CONTENT);
+    assert_eq!(d.prop("/box/b.txt", "p").await.as_deref(), Some("a"));
+    assert_eq!(d.prop("/box/b.txt", "q").await, None);
+    // the copy is its own: changing it leaves the source alone
+    d.proppatch("/box/copy/sub/a.txt", "<x:p>changed</x:p>", "").await;
+    assert_eq!(d.prop("/box/dir/sub/a.txt", "p").await.as_deref(), Some("a"));
+    // a MOVE takes them along, in the bucket and across buckets
+    assert_eq!(d.moved("MOVE", "/box/dir/sub/a.txt", "/box/moved.txt", false).await, StatusCode::CREATED);
+    assert_eq!(d.prop("/box/moved.txt", "p").await.as_deref(), Some("a"));
+    assert_eq!(d.moved("MOVE", "/box/moved.txt", "/other/moved.txt", false).await, StatusCode::CREATED);
+    assert_eq!(d.prop("/other/moved.txt", "p").await.as_deref(), Some("a"));
+    assert_eq!(d.moved("MOVE", "/box/dir/", "/box/renamed", false).await, StatusCode::CREATED);
+    assert_eq!(d.prop("/box/renamed/sub/", "p").await.as_deref(), Some("sub"));
+    // a DELETE takes them: a new file at the same place has none
+    assert_eq!(d.status("DELETE", "/box/b.txt").await, StatusCode::NO_CONTENT);
+    d.put("/box/b.txt", "new").await;
+    assert_eq!(d.prop("/box/b.txt", "p").await, None);
+    assert_eq!(d.status("DELETE", "/box/renamed/").await, StatusCode::NO_CONTENT);
+    d.status("MKCOL", "/box/renamed").await;
+    assert_eq!(d.prop("/box/renamed/", "p").await, None);
+}
+
+/// The keys of an S3 listing of `box`.
+async fn s3_keys(c: &aws_sdk_s3::Client) -> Vec<String> {
+    let out = c.list_objects_v2().bucket("box").send().await.unwrap();
+    out.contents().iter().map(|o| o.key().unwrap().to_string()).collect()
+}
+
+// A folder that an S3 write made on the way goes when an S3 delete leaves
+// it empty, unless a lock covers it. A WebDAV DELETE or MOVE that leaves it
+// empty keeps it, as WebDAV clients expect; a folder that stays becomes an
+// ordinary one, which S3 lists as `dir/`, so both show the same.
+#[tokio::test]
+async fn folders_made_on_the_way() {
+    let (_s, c, d) = setup().await;
+    let put = |key: &'static str| c.put_object().bucket("box").key(key).body(ByteStream::from_static(b"x")).send();
+    put("gone/a.txt").await.unwrap();
+    c.delete_object().bucket("box").key("gone/a.txt").send().await.unwrap();
+    assert_eq!(d.status("PROPFIND", "/box/gone/").await, StatusCode::NOT_FOUND, "S3 leaves no empty prefix");
+
+    put("deleted/a.txt").await.unwrap();
+    assert_eq!(d.status("DELETE", "/box/deleted/a.txt").await, StatusCode::NO_CONTENT);
+    assert_eq!(d.status("PROPFIND", "/box/deleted/").await, StatusCode::MULTI_STATUS);
+
+    put("moved/b.txt").await.unwrap();
+    assert_eq!(d.moved("MOVE", "/box/moved/b.txt", "/box/b.txt", false).await, StatusCode::CREATED);
+    assert_eq!(d.status("PROPFIND", "/box/moved/").await, StatusCode::MULTI_STATUS);
+
+    put("locked/c.txt").await.unwrap();
+    let token = d.lock("/box/locked/", "0", None).await;
+    c.delete_object().bucket("box").key("locked/c.txt").send().await.unwrap();
+    assert_eq!(d.status("PROPFIND", "/box/locked/").await, StatusCode::MULTI_STATUS, "a locked folder stays");
+
+    assert_eq!(s3_keys(&c).await, ["b.txt", "deleted/", "locked/", "moved/"]);
+    // ordinary folders now: an S3 write and delete in them leaves them
+    put("deleted/d.txt").await.unwrap();
+    c.delete_object().bucket("box").key("deleted/d.txt").send().await.unwrap();
+    assert_eq!(d.status("PROPFIND", "/box/deleted/").await, StatusCode::MULTI_STATUS);
+    let _ = token;
+}
+
+// The media type of a version, by S3 and by WebDAV, as the command line
+// chooses it: the client's Content-Type, else the current version's, else
+// one guessed from the name.
+#[tokio::test]
+async fn media_types_as_the_command_line_chooses() {
+    let (_s, c, d) = setup().await;
+    let head = |key: &'static str| c.head_object().bucket("box").key(key).send();
+    let r = d.req("PUT", "/box/a.txt").header("Content-Type", "text/markdown").body("#").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(head("a.txt").await.unwrap().content_type(), Some("text/markdown"));
+    assert_eq!(d.put("/box/a.txt", "# again").await, StatusCode::NO_CONTENT);
+    assert_eq!(head("a.txt").await.unwrap().content_type(), Some("text/markdown"), "the current version's");
+    assert_eq!(d.put("/box/b.pdf", "%PDF").await, StatusCode::CREATED);
+    assert_eq!(head("b.pdf").await.unwrap().content_type(), Some("application/pdf"), "from the name");
+    // S3 the same way
+    c.put_object().bucket("box").key("a.txt").body(ByteStream::from_static(b"s3")).send().await.unwrap();
+    assert_eq!(head("a.txt").await.unwrap().content_type(), Some("text/markdown"));
+    c.put_object().bucket("box").key("c.json").body(ByteStream::from_static(b"{}")).send().await.unwrap();
+    assert_eq!(head("c.json").await.unwrap().content_type(), Some("application/json"));
+    c.put_object()
+        .bucket("box")
+        .key("a.txt")
+        .content_type("text/plain")
+        .body(ByteStream::from_static(b"plain"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head("a.txt").await.unwrap().content_type(), Some("text/plain"));
+}
+
+// If-Match and If-None-Match of a PUT hold for the write itself: of many
+// PUTs with `If-None-Match: *` to one new path at once, one makes the file
+// and the others get 412.
+#[tokio::test]
+async fn conditional_puts_hold_for_the_write() {
+    let (_s, _c, d) = setup().await;
+    let body = vec![b'x'; 2 << 20];
+    let tries = (0..12).map(|_| d.req("PUT", "/box/once.txt").header("If-None-Match", "*").body(body.clone()).send());
+    let statuses: Vec<StatusCode> =
+        futures::future::join_all(tries).await.into_iter().map(|r| r.unwrap().status()).collect();
+    let made = statuses.iter().filter(|s| **s == StatusCode::CREATED).count();
+    assert_eq!(made, 1, "{statuses:?}");
+    assert!(statuses.iter().all(|s| *s == StatusCode::CREATED || *s == StatusCode::PRECONDITION_FAILED));
+    // If-Match with another ETag
+    let r = d.req("PUT", "/box/once.txt").header("If-Match", "\"other\"").body("y").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::PRECONDITION_FAILED);
+}
+
+// A WebDAV GET of a whole file checks the content against its hash, as an
+// S3 GET does, over every chunk: damaged content ends the download short.
+#[tokio::test]
+async fn damaged_content_fails_a_webdav_download() {
+    let (s, c, d) = setup().await;
+    let large = vec![9u8; 9 << 20]; // three chunks
+    c.put_object().bucket("box").key("large").body(ByteStream::from(large.clone())).send().await.unwrap();
+    let r = d.req("GET", "/box/large").send().await.unwrap();
+    assert_eq!(r.bytes().await.unwrap().len(), large.len());
+    let conn = amqhora::rusqlite::Connection::open(s.data().join("box.amqhora")).unwrap();
+    conn.execute("UPDATE blob_chunks SET data = zeroblob(length(data)) WHERE seq = 1", []).unwrap();
+    let r = d.req("GET", "/box/large").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = r.bytes().await;
+    assert!(body.as_ref().map_or(true, |b| b.len() < large.len()), "a damaged file downloads in full");
+}
+
+// A file where a folder must be, and a folder where a file must be: 409, as
+// S3 answers ObjectConflict.
+#[tokio::test]
+async fn files_and_folders_in_each_others_way() {
+    let (_s, _c, d) = setup().await;
+    assert_eq!(d.put("/box/f", "x").await, StatusCode::CREATED);
+    assert_eq!(d.status("MKCOL", "/box/f/sub").await, StatusCode::CONFLICT);
+    assert_eq!(d.put("/box/f/g", "x").await, StatusCode::CONFLICT);
+    assert_eq!(d.status("MKCOL", "/box/dir").await, StatusCode::CREATED);
+    assert_eq!(d.put("/box/dir", "x").await, StatusCode::CONFLICT);
+}
+
+// A bucket that lowers its lock maximum cuts the locks taken before, counted
+// from when each was taken.
+#[tokio::test]
+async fn a_lowered_maximum_cuts_locks_taken_before() {
+    let (s, c, d) = setup().await;
+    assert_eq!(d.put("/box/f", "x").await, StatusCode::CREATED);
+    d.lock("/box/f", "0", Some("Second-3600")).await;
+    let put = || c.put_object().bucket("box").key("f").body(ByteStream::from_static(b"y")).send();
+    assert_eq!(code(put().await), "Locked");
+    let ct = amqhora::Container::open(s.data().join("box.amqhora"), amqhora::OpenOptions::new()).unwrap();
+    ct.properties().set("amqhorad.max_lock_seconds", "1").unwrap();
+    drop(ct);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    put().await.unwrap();
+    assert_eq!(d.put("/box/f", "z").await, StatusCode::NO_CONTENT);
 }

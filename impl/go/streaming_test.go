@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
 )
@@ -96,6 +97,35 @@ func TestReadAllOrPartAcrossChunks(t *testing.T) {
 	}
 	if _, err := c.OpenReader(ctx, f, amqhora.OfVersion(amqhora.RootID)); !errors.Is(err, amqhora.ErrNotFound) {
 		t.Fatalf("version: %v", err)
+	}
+}
+
+// ContentSize is the size of the whole content, also for a range, and
+// that of the version read.
+func TestReaderGivesTheContentSize(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	if r := must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f)); r.ContentSize() != 0 {
+		t.Fatalf("without content: %d", r.ContentSize())
+	}
+	check(t, c.SetKeepCopies(ctx, f, amqhora.KeepAll))
+	v := must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, []byte("short"), "text/plain"))
+	for _, tc := range []struct {
+		opts []amqhora.ReadOption
+		want int64
+	}{
+		{nil, 5},
+		{[]amqhora.ReadOption{amqhora.ByteRange(1, 2)}, 5},
+		{[]amqhora.ReadOption{amqhora.OfVersion(v)}, int64(len(streamText))},
+		{[]amqhora.ReadOption{amqhora.OfVersion(v), amqhora.StartAt(20)}, int64(len(streamText))},
+	} {
+		r := must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f, tc.opts...))
+		if r.ContentSize() != tc.want {
+			t.Fatalf("size %d, want %d", r.ContentSize(), tc.want)
+		}
+		check(t, r.Close())
 	}
 }
 
@@ -628,35 +658,49 @@ func TestWriteFromWithCommitsAppRowsWithTheVersion(t *testing.T) {
 		check(t, rows.Err())
 		return strings.Join(all, " ")
 	}
-	var v amqhora.ID
-	f := must[amqhora.ID](t)(c.CreateFileFromWith(ctx, amqhora.RootID, "a", bytes.NewReader(streamText), "text/plain",
-		func(tx *amqhora.WriteTx, f, version amqhora.ID) error {
-			v = version
+	// the function's value comes back with the ID
+	f, v, err := amqhora.CreateFileFromWith(ctx, c, amqhora.RootID, "a", bytes.NewReader(streamText), "text/plain",
+		func(tx *amqhora.WriteTx, f, version amqhora.ID) (amqhora.ID, error) {
 			if err := tx.SetKeepCopies(ctx, f, amqhora.KeepAll); err != nil {
-				return err
+				return amqhora.ID{}, err
 			}
 			_, err := tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'first')", version[:])
-			return err
-		}))
+			return version, err
+		})
+	check(t, err)
 	if n := must[amqhora.Node](t)(c.Node(ctx, f)); n.Head == nil || *n.Head != v || n.KeepCopies != amqhora.KeepAll {
 		t.Fatalf("node %+v", n)
 	}
-	var changed int64
-	v2 := must[amqhora.ID](t)(c.WriteFromWith(ctx, f, strings.NewReader("more"), "text/plain",
-		func(tx *amqhora.WriteTx, version amqhora.ID) error {
-			var err error
-			changed, err = tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'second')", version[:])
-			return err
-		}))
+	v2, changed, err := amqhora.WriteFromWith(ctx, c, f, strings.NewReader("more"), "text/plain",
+		func(tx *amqhora.WriteTx, version amqhora.ID) (int64, error) {
+			return tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'second')", version[:])
+		})
+	check(t, err)
 	if n := must[amqhora.Node](t)(c.Node(ctx, f)); *n.Head != v2 || changed != 1 {
 		t.Fatalf("head %v, %d rows", n.Head, changed)
 	}
+	// a failed write returns the zero value, also if the function returned another
+	_, got, err := amqhora.WriteFromWith(ctx, c, f, strings.NewReader("x"), "text/plain",
+		func(tx *amqhora.WriteTx, _ amqhora.ID) (string, error) {
+			_, _ = tx.Exec(ctx, "DELETE FROM nodes")
+			return "kept", nil
+		})
+	if !errors.Is(err, amqhora.ErrInvalidArgument) || got != "" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+	// without a function, it is WriteFrom
+	v3, none, err := amqhora.WriteFromWith[int](ctx, c, f, strings.NewReader("plain"), "text/plain", nil)
+	check(t, err)
+	if n := must[amqhora.Node](t)(c.Node(ctx, f)); *n.Head != v3 || none != 0 {
+		t.Fatalf("head %v, value %d", n.Head, none)
+	}
+	check(t, c.SetHead(ctx, f, v2))
 	if got := tags(); got != "first second" {
 		t.Fatalf("tags %q", got)
 	}
 	// an error in the callback rolls the version back too
 	no := errors.New("no")
-	_, err := c.WriteFromWith(ctx, f, strings.NewReader("gone"), "text/plain",
+	_, err = writeWith(ctx, c, f, strings.NewReader("gone"), "text/plain",
 		func(tx *amqhora.WriteTx, version amqhora.ID) error {
 			if _, err := tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'third')", version[:]); err != nil {
 				return err
@@ -671,7 +715,7 @@ func TestWriteFromWithCommitsAppRowsWithTheVersion(t *testing.T) {
 	}
 	// the checks of SetKeepCopies, and only the app's tables
 	other := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "folder"))
-	_, err = c.WriteFromWith(ctx, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+	_, err = writeWith(ctx, c, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
 		return tx.SetKeepCopies(ctx, other, 0)
 	})
 	if !errors.Is(err, amqhora.ErrNotAFile) {
@@ -685,7 +729,7 @@ func TestWriteFromWithCommitsAppRowsWithTheVersion(t *testing.T) {
 		"DROP TABLE x_test_tags",
 		"PRAGMA foreign_keys = OFF",
 	} {
-		_, err := c.WriteFromWith(ctx, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+		_, err := writeWith(ctx, c, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
 			_, err := tx.Exec(ctx, query)
 			return err
 		})
@@ -697,7 +741,7 @@ func TestWriteFromWithCommitsAppRowsWithTheVersion(t *testing.T) {
 		t.Fatalf("node %+v", n)
 	}
 	// reading any table, and the package's own statements afterwards
-	must[amqhora.ID](t)(c.WriteFromWith(ctx, f, strings.NewReader("y"), "text/plain",
+	must[amqhora.ID](t)(writeWith(ctx, c, f, strings.NewReader("y"), "text/plain",
 		func(tx *amqhora.WriteTx, _ amqhora.ID) error {
 			changed, err = tx.Exec(ctx, "UPDATE x_test_tags SET tag = tag || '!' WHERE version_id IN (SELECT id FROM versions)")
 			return err
@@ -706,4 +750,346 @@ func TestWriteFromWithCommitsAppRowsWithTheVersion(t *testing.T) {
 		t.Fatalf("%d rows", changed)
 	}
 	check(t, c.Rename(ctx, f, "b"))
+}
+
+// The statements of a WriteFromWith callback, as all four libraries draw the
+// line: reads of ordinary tables other than cache_search*, writes of x_… and
+// cache_… tables other than cache_search*, no virtual table, one statement.
+// A refused statement fails the whole write, even if the callback ignores
+// the error.
+func TestWriteTxCountsOnlyTheRowsAStatementChanged(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	must[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT)"))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	var inserted, read int64
+	must[amqhora.ID](t)(writeWith(ctx, c, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+		var err error
+		if inserted, err = tx.Exec(ctx, "INSERT INTO x_t(v) VALUES ('a'), ('b')"); err != nil {
+			return err
+		}
+		read, err = tx.Exec(ctx, "SELECT count(*) FROM x_t")
+		return err
+	}))
+	if inserted != 2 || read != 0 {
+		t.Fatalf("counted %d for the insert and %d for the select, want 2 and 0", inserted, read)
+	}
+}
+
+func TestWriteTxGuardsTheStatementsOfTheCallback(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	must[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT UNIQUE)"))
+	must[sql.Result](t)(db.ExecContext(ctx, "CREATE VIRTUAL TABLE x_f USING fts5(a)"))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	must[[]amqhora.SearchHit](t)(c.Search().Query(ctx, "a", 10))
+	state := func() string {
+		var rows, versions int
+		var values sql.NullString
+		check(t, db.QueryRowContext(ctx, "SELECT count(*), group_concat(v, ',') FROM (SELECT v FROM x_t ORDER BY k)").
+			Scan(&rows, &values))
+		check(t, db.QueryRowContext(ctx, "SELECT count(*) FROM versions").Scan(&versions))
+		var nodes int
+		check(t, db.QueryRowContext(ctx, "SELECT count(*) FROM nodes").Scan(&nodes))
+		return fmt.Sprintf("%d rows %q, %d versions, %d nodes", rows, values.String, versions, nodes)
+	}
+	run := func(query string, ignore bool, args ...any) error {
+		_, err := writeWith(ctx, c, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+			_, err := tx.Exec(ctx, query, args...)
+			if ignore {
+				return nil
+			}
+			return err
+		})
+		return err
+	}
+	for _, s := range []struct {
+		query string
+		args  []any
+	}{
+		{"INSERT INTO x_t(v) VALUES (?)", []any{"p"}},
+		{"UPDATE x_t SET v=? WHERE v=?", []any{"q", "p"}},
+		{"DELETE FROM x_t WHERE v=?", []any{"q"}},
+		{"INSERT INTO x_t(v) SELECT name FROM nodes WHERE name IS NOT NULL LIMIT 1", nil},
+		{"SELECT count(*) FROM versions", nil},
+		{"WITH a(n) AS (SELECT 'w') INSERT INTO x_t(v) SELECT n FROM a", nil},
+		{"INSERT INTO x_t(v) VALUES ('r') RETURNING k", nil},
+	} {
+		if err := run(s.query, false, s.args...); err != nil {
+			t.Fatalf("%s: %v", s.query, err)
+		}
+	}
+	if got, want := state(), `3 rows ",w,r", 1 versions, 2 nodes`; got != want {
+		t.Fatalf("after the allowed statements: %s, want %s", got, want)
+	}
+	before := state()
+	for _, query := range []string{
+		"DELETE FROM nodes",
+		"WITH a(n) AS (SELECT 1) DELETE FROM nodes",
+		"WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) INSERT INTO x_t(v) SELECT n FROM c",
+		"WITH c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) INSERT INTO x_t(v) SELECT n FROM c",
+		"SELECT * FROM cache_search_data",
+		"DELETE FROM cache_search_docsize",
+		"SELECT rowid FROM cache_search WHERE cache_search MATCH 'a'",
+		"INSERT INTO x_f(x_f) VALUES ('rebuild')",
+		"INSERT INTO x_f VALUES ('a')",
+		"SELECT * FROM x_f",
+		"SELECT * FROM pragma_table_info('nodes')",
+		"PRAGMA user_version",
+		"INSERT INTO x_t(v) VALUES ('a'); INSERT INTO x_t(v) VALUES ('b')",
+		"ATTACH ':memory:' AS m",
+		"BEGIN",
+		"SAVEPOINT s",
+		"CREATE TABLE x_new(a)",
+	} {
+		for _, ignore := range []bool{false, true} {
+			if err := run(query, ignore); !errors.Is(err, amqhora.ErrInvalidArgument) {
+				t.Fatalf("%s (error ignored: %v): %v", query, ignore, err)
+			}
+			if after := state(); after != before {
+				t.Fatalf("%s (error ignored: %v) changed %s to %s", query, ignore, before, after)
+			}
+		}
+	}
+	// the container goes on as before
+	must[amqhora.ID](t)(c.Write(ctx, f, []byte("after"), "text/plain"))
+}
+
+// A callback that calls its own container fails instead of waiting for the
+// lock it runs under.
+func TestWriteTxCallbackMustNotCallTheContainer(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	calls := map[string]func() error{
+		"Node":         func() error { _, err := c.Node(ctx, f); return err },
+		"CreateFolder": func() error { _, err := c.CreateFolder(ctx, amqhora.RootID, "b"); return err },
+		"Write":        func() error { _, err := c.Write(ctx, f, []byte("y"), "text/plain"); return err },
+		"Close":        c.Close,
+	}
+	for name, call := range calls {
+		done := make(chan error, 1)
+		go func() {
+			_, err := writeWith(ctx, c, f, strings.NewReader("x"), "text/plain", func(*amqhora.WriteTx, amqhora.ID) error {
+				err := call()
+				if !errors.Is(err, amqhora.ErrInvalidArgument) {
+					t.Errorf("%s inside the callback: %v", name, err)
+				}
+				return nil
+			})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, amqhora.ErrInvalidArgument) {
+				t.Fatalf("%s: the write returned %v", name, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s inside the callback waits for the lock", name)
+		}
+	}
+	if vs := must[[]amqhora.Version](t)(c.Versions(ctx, f)); len(vs) != 0 {
+		t.Fatalf("%d versions", len(vs))
+	}
+	must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "b"))
+}
+
+// writeWith is amqhora.WriteFromWith with a function that returns no value.
+func writeWith(ctx context.Context, c *amqhora.Container, f amqhora.ID, r io.Reader, mediaType string,
+	then func(tx *amqhora.WriteTx, version amqhora.ID) error) (amqhora.ID, error) {
+	v, _, err := amqhora.WriteFromWith(ctx, c, f, r, mediaType,
+		func(tx *amqhora.WriteTx, version amqhora.ID) (struct{}, error) { return struct{}{}, then(tx, version) })
+	return v, err
+}
+
+// After SQLite rolled back the whole transaction on its own (OR ROLLBACK,
+// RAISE(ROLLBACK) in a trigger), every later statement is refused: it would
+// commit outside the write. The write fails with the statement's error, or
+// with the refusal if the function went on.
+func TestWriteTxRefusesStatementsAfterSQLiteRolledBack(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	must[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT UNIQUE)"))
+	must[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_r (v TEXT)"))
+	must[sql.Result](t)(db.ExecContext(ctx, "INSERT INTO x_t(v) VALUES ('taken')"))
+	// the trigger only an app's own connection could add; open refuses it (R9)
+	must[sql.Result](t)(db.ExecContext(ctx,
+		"CREATE TRIGGER x_r_rollback BEFORE INSERT ON x_r BEGIN SELECT RAISE(ROLLBACK, 'no'); END"))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	count := func(query string) int {
+		var n int
+		check(t, db.QueryRowContext(ctx, query).Scan(&n))
+		return n
+	}
+	for _, rollback := range []string{"INSERT OR ROLLBACK INTO x_t(v) VALUES ('taken')", "INSERT INTO x_r VALUES ('a')"} {
+		for _, goOn := range []bool{false, true} {
+			var first, later, keep error
+			_, err := writeWith(ctx, c, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+				_, first = tx.Exec(ctx, rollback)
+				if goOn {
+					_, later = tx.Exec(ctx, "INSERT INTO x_t(v) VALUES ('after')")
+					keep = tx.SetKeepCopies(ctx, f, amqhora.KeepAll)
+				}
+				return nil
+			})
+			if first == nil || errors.Is(first, amqhora.ErrInvalidArgument) {
+				t.Fatalf("%s: %v", rollback, first)
+			}
+			if goOn {
+				if !errors.Is(later, amqhora.ErrInvalidArgument) || !errors.Is(keep, amqhora.ErrInvalidArgument) ||
+					!errors.Is(err, amqhora.ErrInvalidArgument) {
+					t.Fatalf("%s, then a statement: %v, SetKeepCopies: %v, the write %v", rollback, later, keep, err)
+				}
+				if n := must[amqhora.Node](t)(c.Node(ctx, f)); n.KeepCopies == amqhora.KeepAll {
+					t.Fatalf("%s: SetKeepCopies committed on its own", rollback)
+				}
+			} else if err == nil || err.Error() != first.Error() {
+				t.Fatalf("%s: the write returned %v, want %v", rollback, err, first)
+			}
+			if n := count("SELECT count(*) FROM x_t"); n != 1 {
+				t.Fatalf("%s: %d rows in x_t", rollback, n)
+			}
+			if n := count("SELECT count(*) FROM versions"); n != 0 {
+				t.Fatalf("%s: %d versions", rollback, n)
+			}
+		}
+	}
+	must[amqhora.ID](t)(c.Write(ctx, f, []byte("after"), "text/plain"))
+}
+
+// EXPLAIN and VACUUM are refused before they are compiled, views and
+// temporary tables are not readable, and sqlite_sequence changes only as
+// SQLite's own bookkeeping of an app table's AUTOINCREMENT column.
+func TestWriteTxRefusesExplainVacuumViewsAndTemp(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	must[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_a (k INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)"))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	run := func(query string, ignore bool) error {
+		_, err := writeWith(ctx, c, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+			_, err := tx.Exec(ctx, query)
+			if ignore {
+				return nil
+			}
+			return err
+		})
+		return err
+	}
+	check(t, run("INSERT INTO x_a(v) VALUES ('a')", false))
+	check(t, run("SELECT seq FROM sqlite_sequence", false))
+	for _, query := range []string{
+		"EXPLAIN SELECT 1",
+		"explain query plan SELECT * FROM x_a",
+		" /* first */ -- line\n Explain SELECT 1",
+		"VACUUM",
+		"vacuum main",
+		"SELECT * FROM trash",
+		"SELECT * FROM temp.sqlite_schema",
+		"UPDATE sqlite_sequence SET seq = 100",
+		"DELETE FROM sqlite_sequence",
+	} {
+		for _, ignore := range []bool{false, true} {
+			if err := run(query, ignore); !errors.Is(err, amqhora.ErrInvalidArgument) {
+				t.Fatalf("%q (error ignored: %v): %v", query, ignore, err)
+			}
+		}
+	}
+	var seq, rows int
+	check(t, db.QueryRowContext(ctx, "SELECT seq FROM sqlite_sequence WHERE name = 'x_a'").Scan(&seq))
+	check(t, db.QueryRowContext(ctx, "SELECT count(*) FROM x_a").Scan(&rows))
+	if seq != 1 || rows != 1 {
+		t.Fatalf("sequence %d, %d rows", seq, rows)
+	}
+}
+
+// An error of this package that the source of a streamed write returns
+// comes out of the write as it is, with its code.
+func TestStreamedWriteKeepsTheSourcesOwnError(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	_, notFound := c.Node(ctx, amqhora.ID{1})
+	if !errors.Is(notFound, amqhora.ErrNotFound) {
+		t.Fatalf("got %v", notFound)
+	}
+	for _, want := range []error{notFound, amqhora.ErrContentChanged} {
+		r := io.MultiReader(strings.NewReader("abcdefgh"), iotest.ErrReader(want))
+		if _, err := c.WriteFrom(ctx, f, r, "text/plain"); err != want {
+			t.Fatalf("WriteFrom: %v, want %v", err, want)
+		}
+		r = io.MultiReader(strings.NewReader("abcdefgh"), iotest.ErrReader(want))
+		if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "b", r, "text/plain"); err != want {
+			t.Fatalf("CreateFileFrom: %v, want %v", err, want)
+		}
+	}
+	// a reader of this package whose content went
+	g := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "c"))
+	must[amqhora.ID](t)(c.Write(ctx, g, streamText, "text/plain"))
+	r := must[*amqhora.ContentReader](t)(c.OpenReader(ctx, g))
+	defer r.Close()
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
+	check(t, c.Encryption().Seal(ctx, g))
+	if _, err := c.WriteFrom(ctx, f, r, "text/plain"); !errors.Is(err, amqhora.ErrContentChanged) {
+		t.Fatalf("from a reader whose content went: %v", err)
+	}
+	if vs := must[[]amqhora.Version](t)(c.Versions(ctx, f)); len(vs) != 0 {
+		t.Fatalf("%d versions", len(vs))
+	}
+}
+
+// rekeyingReader changes the data key while a streamed write reads it, and
+// then runs change.
+type rekeyingReader struct {
+	r      io.Reader
+	c      *amqhora.Container
+	change func() error
+	done   bool
+}
+
+func (k *rekeyingReader) Read(p []byte) (int, error) {
+	if !k.done {
+		k.done = true
+		if _, err := k.c.Encryption().RekeyWithPassword(context.Background(), "pw2", ""); err != nil {
+			return 0, err
+		}
+		if err := k.change(); err != nil {
+			return 0, err
+		}
+	}
+	return k.r.Read(p)
+}
+
+// A data key that changed while sealed content was staged is part of the
+// key check, so it wins over VERSION_TOO_LONG (SPECIFICATION 3.3, write).
+func TestKeyChangedWhileStagingComesBeforeVersionTooLong(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	v := must[amqhora.ID](t)(c.Write(ctx, f, []byte("x"), "text/plain", amqhora.Sealed()))
+	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	// while the content is staged, the head's string becomes 255 bytes long
+	// and ends in 9: the next one would be 256 bytes long
+	long := func() error {
+		_, err := db.ExecContext(ctx, "UPDATE versions SET version = ? WHERE id = ?", strings.Repeat("1.", 127)+"9", v[:])
+		return err
+	}
+	_, err := c.WriteFrom(ctx, f, &rekeyingReader{r: strings.NewReader("y"), c: c, change: long}, "text/plain",
+		amqhora.Sealed())
+	if !errors.Is(err, amqhora.ErrLocked) {
+		t.Fatalf("rekeyed while staging: %v", err)
+	}
+	if _, err := c.WriteFrom(ctx, f, strings.NewReader("y"), "text/plain", amqhora.Sealed()); !errors.Is(err,
+		amqhora.ErrVersionTooLong) {
+		t.Fatalf("a write after it: %v", err)
+	}
 }

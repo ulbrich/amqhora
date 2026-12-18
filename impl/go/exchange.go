@@ -406,22 +406,34 @@ func (c *Container) exportItems(ctx context.Context, folder ID) ([]exportItem, e
 	return items, nil
 }
 
-// simpleLower maps every code point of s to its simple lowercase mapping
-// (UnicodeData.txt field 13): no final sigma, no mapping to several code
-// points, U+0130 to U+0069. Folder export compares names with it; Go's
-// Unicode tables may be older than the newest standard.
-func simpleLower(s string) string {
+// PortableName reports whether name can be a file name everywhere, as Export
+// to a folder requires: none of \ : * ? " < > |, no dot or space at the end,
+// not a name Windows reserves such as CON or nul.txt. The rule is the same
+// on every platform. Two names in one folder must also differ in
+// PortableNameKey.
+func PortableName(name string) bool {
+	return !unportable.MatchString(name) && !strings.HasSuffix(name, ".") && !strings.HasSuffix(name, " ") &&
+		!reservedName.MatchString(name)
+}
+
+// PortableNameKey maps every character of name to its simple lowercase
+// mapping (UnicodeData.txt, field 13): one character for one, without the
+// rule for a final sigma, so U+0130 (İ) becomes i. Two names in one folder
+// that map to the same key clash in an export to a folder. Go's Unicode
+// tables may be older than the newest standard.
+func PortableNameKey(name string) string {
 	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
+	b.Grow(len(name))
+	for _, r := range name {
 		b.WriteRune(unicode.ToLower(r))
 	}
 	return b.String()
 }
 
 var (
-	// names Windows reserves, also with an extension: "CON", "nul.txt"
-	reservedName = regexp.MustCompile(`(?i)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$`)
+	// names Windows reserves, also with an extension: "CON", "nul.txt"; s:
+	// the extension may hold any character, a line feed too
+	reservedName = regexp.MustCompile(`(?is)^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$`)
 	unportable   = regexp.MustCompile(`[\\:*?"<>|]`)
 )
 
@@ -432,13 +444,12 @@ func exportFolder(path string, items []exportItem) (err error) {
 	seen := map[string]bool{}
 	for _, item := range items {
 		name := item.path[strings.LastIndex(item.path, "/")+1:]
-		if unportable.MatchString(name) || strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") ||
-			reservedName.MatchString(name) {
+		if !PortableName(name) {
 			return &fs.PathError{Op: "export", Path: path,
 				Err: fmt.Errorf("%w: the name of node %s", ErrUnportableName, item.id)}
 		}
 		// the parent's path is checked already, so a clash is between siblings
-		lower := simpleLower(item.path)
+		lower := PortableNameKey(item.path)
 		if seen[lower] {
 			return &fs.PathError{Op: "export", Path: path,
 				Err: fmt.Errorf("%w: the name of node %s differs from another only in case", ErrUnportableName, item.id)}

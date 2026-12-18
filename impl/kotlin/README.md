@@ -98,7 +98,14 @@ Options are classes with defaults, passed as the last argument:
 NodeOptions(sealedName = true))` does not. `CreateOptions(open = …)` takes the
 `OpenOptions` (clock, ID source, random source, Argon2id cost, and
 `fullSync`, which makes every commit reach the disk on macOS and iOS; app
-connections get it too) of a new container. `Container.createInMemory` makes a container in memory. Java gets
+connections get it too) of a new container. `Container.createInMemory` makes a container in memory.
+`Container.open(path, OpenOptions(readOnly = true))` opens the file read-only
+(and sets `PRAGMA query_only`), as `isReadOnly` tells: every change fails with
+a `DatabaseException` holding SQLite's error, a streamed write before it reads
+its input, and the file is never written, not even its journal mode on
+close (rule R6). Its app connections are read-only too, and
+`openAppConnection(wal = true)` is an `InvalidArgumentException`; creating a
+container with `readOnly` is one as well. Java gets
 an overload of each options constructor for every number of leading
 arguments. The top-level constants and functions (`MAX_CHUNK_SIZE`,
 `PACKAGE_VERSION`, `isValidName`, …) are static members of the class
@@ -130,6 +137,15 @@ An `Id` is a UUID: `Id.of(uuid)` and `id.toUuid()` convert between the two.
   streamed write, an import, an unlock, signing), and `merge` when either
   container is closed, also `c.merge(c)`. A `ContentReader` whose
   container was closed fails with a `ContentReadException` holding one.
+  A streamed write (`writeFrom`, `createFileFrom`) whose input throws a
+  `ContentReadException`, as a `ContentReader` of another file does, fails
+  with the `AmqhoraException` inside, such as `CORRUPT` or
+  `ContentChangedException`; any other `IOException` of the input is a
+  `StorageException`.
+- `isPortableName` and `portableNameKey` are the rules an export to a folder
+  applies to each name, on every platform: a name it accepts, and the key two
+  names in one folder must not share. An app that makes local file names
+  from container names itself can apply the same rules.
 - Calls that run Argon2id (`unlock`, `addPassword`, `rekeyWithPassword` and
   their variants with a key) throw `InterruptedOperationException` if the
   thread is interrupted: `unlock` checks before each password it tries, the
@@ -209,13 +225,25 @@ containers keep the key they had.
 - The clock and the ID and random sources are called while the container's
   lock is held: they must not call that container. Inside a write's
   transaction (the callback of `writeFromWith`, or a source) a call fails with
-  `IllegalStateException`, since the lock is reentrant and would not wait.
+  `InvalidArgumentException`, since the lock is reentrant and would not wait;
+  a callback's call fails its write as well, also if the callback catches
+  the error.
 - Writes from several threads at the same time share commits (group
   commit, in `Commit.kt`): a write that finishes while others are waiting
   for the lock or reading their content leaves its transaction open for
   them, each write in a savepoint of its own, and returns only once the
   group is committed. A failed write, also one whose callback throws, rolls
-  back only itself; a failed commit fails every write of the group. A group
+  back only itself; a failed commit fails every write of the group, and so
+  does an error after which SQLite rolls back the whole transaction (a full
+  disk, an I/O error, `OR ROLLBACK`): the next write starts a new group. A
+  write that streams its content makes its first checks inside an open
+  group, so they see its writes before the commit. A write that fails while
+  others are in its group commits them first, since its checks saw their
+  changes: its error holds only if they commit, and it fails with the
+  commit's error if they do not; a streamed write whose first checks fail
+  that way checks again, outside the group. Waiting for the group's commit
+  cannot be interrupted: an interrupted thread's write returns once the
+  group is committed, and the interrupt status stays set. A group
   stays open at most about as long as one commit takes (10 ms at most), and
   any other call that takes the lock commits it first, so reads see only
   committed state. With syncs of milliseconds (`fullSync`, or a disk without
@@ -273,14 +301,47 @@ A container in memory has no file to connect to
   }
   ```
 
-  `WriteTx.execute` may read any table but write only `x_…` and `cache_…`
-  tables; anything else fails with `InvalidArgumentException` before it runs.
-  sqlite-jdbc offers no authorizer, so it is checked before: one statement
-  starting with `SELECT`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `WITH` or
-  `VALUES` (a `PRAGMA` would act while it is prepared), whose program, as
-  `EXPLAIN` lists it, opens no table for writing but the app's and changes no
-  schema, transaction or virtual table (so not an FTS5 `cache_…` table either),
-  and runs no trigger while one exists on an app table or a view.
+  `WriteTx.execute` runs one statement, on the same line in all four
+  libraries. It may read any ordinary table of `main` except `cache_search`
+  and its shadow tables `cache_search_…`, and write only `x_…` tables and
+  `cache_…` tables other than those (`sqlite_sequence` only as SQLite's own
+  count of an `AUTOINCREMENT` key). It must not read a view or anything of
+  `temp`, use a virtual table at all (your own FTS5 table, a pragma table
+  function such as `pragma_table_info`, `cache_search`), a recursive common
+  table expression (with or without the keyword `RECURSIVE`), a `PRAGMA`,
+  `ATTACH` or `DETACH`, `EXPLAIN`, `VACUUM`, a change of the schema, or a
+  transaction or savepoint statement; a second statement is refused before
+  any runs, and so is anything after the statement that SQLite does not take
+  as white space. Anything else fails with `InvalidArgumentException` before
+  it runs, and the write fails with it and changes nothing, also if the
+  callback catches the exception. The search index is off
+  limits because writes on the library's own connection do not change
+  `PRAGMA data_version`, so its refresh would trust an index it did not
+  write. sqlite-jdbc offers no authorizer, so the statement is checked
+  before it runs: its first word (`SELECT`, `INSERT`, `REPLACE`, `UPDATE`,
+  `DELETE`, `WITH` or `VALUES`; a `PRAGMA` would act while it is prepared),
+  then its program as `EXPLAIN` lists it, with the subprograms of triggers
+  and foreign key actions: the tables it opens, by their root pages, and its
+  opcodes. A view leaves no trace there, so a name of a view in the
+  statement, or in a trigger it runs, is refused (also as a column or alias);
+  a string literal with a view's name counts only where SQLite would take it
+  as a table's name (`FROM 'trash'`). A callback must not call the container
+  (`InvalidArgumentException`, which fails the write in the same way). If
+  SQLite rolls back the whole transaction after an error (`OR ROLLBACK`,
+  `RAISE(ROLLBACK)`, a full disk), the write fails with that error, and every
+  later call of the `WriteTx` (`execute`, `setKeepCopies`) is refused, since
+  it would commit on its own.
+
+  Opcode names, flag bits and the shape of a recursive query in `EXPLAIN`
+  are SQLite internals that a release may change, so the guard runs only on
+  the SQLite release series its tests passed on: 3.50, which sqlite-jdbc
+  3.50.3.0 bundles (`GUARD_SQLITE_SERIES` in `WriteTx.kt`; any 3.50.x will
+  do). If an app pins another sqlite-jdbc whose SQLite is of another series,
+  every `execute` fails with `InvalidArgumentException` naming both versions,
+  and the write changes nothing. A test fails when the build's SQLite is of
+  another series: after an upgrade, run the guard's tests
+  (`WriteGuardTest`) on it, check the opcodes against SQLite's release notes,
+  then change the constant.
 - **One writer at a time.** Reads on both sides run in parallel; a write
   waits for the other side's write, up to the busy timeout. A streamed write
   stores its content in one transaction at the end, and your writes wait for

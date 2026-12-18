@@ -7,8 +7,12 @@
 //! XChaCha20-Poly1305 under a random nonce, so that a write at any position
 //! rewrites only the chunks it touches. A slot holds the nonce, the chunk's
 //! length and the ciphertext with its tag; the chunk's number, the length
-//! and the file's random ID are its associated data, so chunks cannot be
-//! moved, cut or taken from another file. Slots follow a header:
+//! and the file's random ID are its associated data. So a chunk changed,
+//! moved within its file, or taken from another file does not open. What
+//! is not found: a file cut after a whole chunk (no chunk says it is the
+//! last), and a whole file put in another's place, such as two part files
+//! of one bucket swapped, since a file is bound neither to its upload nor
+//! to its part number. Slots follow a header:
 //!
 //! ```text
 //! "amqspool" (8 bytes) | file ID (16) | slot 0 | slot 1 | …
@@ -17,6 +21,10 @@
 //!
 //! Every slot but the last is full. The last chunk stays in memory while it
 //! grows, so a sequential write seals each chunk once.
+//!
+//! The key is wiped from memory when it is dropped. The plaintext passing
+//! through is not: it also sits in the callers' buffers, so wiping some of
+//! its copies here would promise what it cannot keep.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -24,7 +32,7 @@ use std::path::Path;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const MAGIC: &[u8; 8] = b"amqspool";
 const HEADER: u64 = 8 + 16;
@@ -70,6 +78,12 @@ pub fn derive_key(password: &str, salt: &[u8], memory_kib: u32, passes: u32) -> 
     let mut out = Zeroizing::new([0u8; 32]);
     argon.hash_password_into(password.as_bytes(), salt, &mut out[..]).map_err(|e| io::Error::other(e.to_string()))?;
     Ok(SpoolKey(out))
+}
+
+/// Whether `file` begins, from where it is, as a sealed spool file does.
+pub fn is_sealed(file: &mut impl Read) -> bool {
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).is_ok() && &magic == MAGIC
 }
 
 fn bad(what: &str) -> io::Error {
@@ -168,7 +182,7 @@ impl SealedFile {
     }
 
     /// Seals `bytes` as chunk `index` and writes its slot.
-    fn write_chunk(&mut self, index: u64, mut bytes: Vec<u8>) -> io::Result<()> {
+    fn write_chunk(&mut self, index: u64, bytes: Vec<u8>) -> io::Result<()> {
         let mut nonce = [0u8; NONCE];
         getrandom::fill(&mut nonce).map_err(|e| io::Error::other(e.to_string()))?;
         let len = bytes.len() as u32;
@@ -178,7 +192,6 @@ impl SealedFile {
             .cipher()
             .encrypt(&XNonce::from(nonce), Payload { msg: &bytes, aad: &aad })
             .map_err(|_| io::Error::other("sealing a chunk failed"))?;
-        bytes.zeroize();
         let mut slot = Vec::with_capacity(NONCE + 4 + sealed.len());
         slot.extend_from_slice(&nonce);
         slot.extend_from_slice(&len.to_le_bytes());
@@ -242,7 +255,7 @@ impl SealedFile {
         }
         let index = pos / CHUNK as u64;
         let offset = (pos % CHUNK as u64) as usize;
-        let chunk = Zeroizing::new(self.read_chunk(index)?);
+        let chunk = self.read_chunk(index)?;
         let n = buf.len().min(chunk.len().saturating_sub(offset));
         buf[..n].copy_from_slice(&chunk[offset..offset + n]);
         Ok(n)

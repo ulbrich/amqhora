@@ -31,7 +31,7 @@ import kotlin.test.assertTrue
  */
 class ConformanceTest {
     /** The scripted sources of one container, and the archives of an exchange case. */
-    private class Scripted(val clock: ScriptedClock, val ids: ScriptedIds, val random: ScriptedRandom) {
+    internal class Scripted(val clock: ScriptedClock, val ids: ScriptedIds, val random: ScriptedRandom) {
         val exchange = ExchangeFiles()
 
         /** The container's file, for `sql` steps. */
@@ -39,7 +39,7 @@ class ConformanceTest {
     }
 
     /** Where the archives of an exchange case go, and what its last export wrote. */
-    private class ExchangeFiles {
+    internal class ExchangeFiles {
         private var dir: Path? = null
         private var count = 0
         var lastExport: Path? = null
@@ -410,7 +410,7 @@ class ConformanceTest {
     }
 
     /** Runs one step and returns `ok` or the error code. */
-    private fun runStep(c: Container, s: Scripted, step: JsonObject): String {
+    internal fun runStep(c: Container, s: Scripted, step: JsonObject): String {
         val op = step.str("op")
         val run = steps[op] ?: error("unknown operation $op")
         val result =
@@ -435,7 +435,7 @@ class ConformanceTest {
         return result
     }
 
-    private fun scripted(now: Long) = Scripted(ScriptedClock(now), ScriptedIds(), ScriptedRandom())
+    internal fun scripted(now: Long) = Scripted(ScriptedClock(now), ScriptedIds(), ScriptedRandom())
 
     /** A new container of a case, in memory or in a file at [path]. */
     private fun newContainer(case: JsonObject, containerId: Id, path: Path? = null): Pair<Container, Scripted> {
@@ -451,7 +451,7 @@ class ConformanceTest {
         return c to s
     }
 
-    private fun conformanceFile(name: String): JsonObject {
+    internal fun conformanceFile(name: String): JsonObject {
         val doc = conformanceJson(name).jsonObject
         assertEquals("amqhora-conformance/1", doc.str("format"), name)
         assertTrue(doc.getValue("cases").jsonArray.isNotEmpty(), "$name has no cases")

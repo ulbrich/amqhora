@@ -334,9 +334,49 @@ typedef _ImportSource = ({List<_ImportItem> items, void Function() check, void F
 /// The Unix modes `sqlite3 -A` writes for directories and files.
 const _sqlarDirectory = 0x41ed, _sqlarFile = 0x81a4;
 
-/// Names Windows reserves, also with an extension: `CON`, `nul.txt`.
-final _reservedName = RegExp(r'^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$', caseSensitive: false);
+/// Whether [name] is one Windows reserves, also with an extension: `CON`,
+/// `nul.txt`, `Com1`, `lpt¹.x`. The part before the first dot counts, its
+/// ASCII letters in either case.
+bool _reservedName(String name) {
+  final dot = name.indexOf('.');
+  final stem = (dot < 0 ? name : name.substring(0, dot)).runes.toList();
+  if (stem.length < 3) return false;
+  final prefix = _foldAscii(String.fromCharCodes(stem.take(3)));
+  final rest = stem.sublist(3);
+  return switch (prefix) {
+    'con' || 'prn' || 'aux' || 'nul' => rest.isEmpty,
+    'com' || 'lpt' => rest.length == 1 && ((rest[0] >= 0x30 && rest[0] <= 0x39) || '¹²³'.runes.contains(rest[0])),
+    _ => false,
+  };
+}
+
 final _unportable = RegExp(r'[\\:*?"<>|]');
+
+/// Whether [name] can be a file name everywhere, as an export to a folder
+/// ([AmqhoraArchive.folder]) requires: none of `\ : * ? " < > |`, no dot or
+/// space at the end, not a name Windows reserves such as `CON` or
+/// `nul.txt`. The rule is the same on every platform and in every library.
+/// Two names in one folder must also differ in [portableNameKey].
+bool portableName(String name) =>
+    !(_unportable.hasMatch(name) || name.endsWith('.') || name.endsWith(' ') || _reservedName(name));
+
+/// [name] with every character replaced by its simple lowercase mapping
+/// (`UnicodeData.txt`, field 13): one character for one, without the rule
+/// for a final sigma, so `İ` (U+0130) becomes `i`. Two names in one folder
+/// with the same key clash in an export to a folder. Dart's Unicode tables
+/// may be of another Unicode version than another library's.
+String portableNameKey(String name) => String.fromCharCodes([
+  for (final r in name.runes)
+    if (r == 0x130)
+      0x69
+    else
+      ...() {
+        final lower = String.fromCharCode(r).toLowerCase().runes;
+        // a mapping to several code points is not a simple one; U+0130 is
+        // the only character that has one
+        return lower.length == 1 ? lower : [r];
+      }(),
+]);
 
 /// Writes [items] to a new folder at [path]: under a temporary name next to
 /// it first, then renamed. Only the temporary folder is ever deleted.
@@ -344,11 +384,11 @@ void _exportFolder(String path, List<_ExportItem> items) {
   final seen = <String>{};
   for (final item in items) {
     final name = item.path.substring(item.path.lastIndexOf('/') + 1);
-    if (_unportable.hasMatch(name) || name.endsWith('.') || name.endsWith(' ') || _reservedName.hasMatch(name)) {
+    if (!portableName(name)) {
       throw UnportableNameException('The name of node ${item.id} is not a portable file name', path);
     }
     // the parent's path is checked already, so a clash is between siblings
-    if (!seen.add(_simpleLower(item.path))) {
+    if (!seen.add(portableNameKey(item.path))) {
       throw UnportableNameException('The name of node ${item.id} differs from another only in case', path);
     }
   }
@@ -690,19 +730,3 @@ _ImportItem? _sqlarItem(
           },
   );
 }
-
-/// Every code point of [s] by its simple lowercase mapping (UnicodeData.txt
-/// field 13): no final sigma, no mapping to several code points, U+0130 to
-/// U+0069. Folder export compares names with it; Dart's Unicode tables may be
-/// older than the newest standard.
-String _simpleLower(String s) => String.fromCharCodes([
-  for (final r in s.runes)
-    if (r == 0x130)
-      0x69
-    else
-      ...() {
-        final lower = String.fromCharCode(r).toLowerCase().runes;
-        // a mapping to several code points is not a simple one
-        return lower.length == 1 ? lower : [r];
-      }(),
-]);

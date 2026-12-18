@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::args::{DescribeArgs, PropArgs, TablesArgs, TablesCmd};
 use crate::output::{Failure, Report, iso};
-use crate::{paths, unlock};
+use crate::paths;
 
 /// The recommended keys `describe` shows, in this order (README, "Describing
 /// your data for people and LLMs").
@@ -68,9 +68,8 @@ impl Target {
 }
 
 /// The node at `path`, or with `container` (or no path) the container.
+/// Properties are never sealed: only a sealed name on the path unlocks.
 fn target(c: &Container, path: Option<&str>) -> Result<Target, Failure> {
-    // a sealed value reads as not set while locked: unlock if a secret is given
-    unlock::want(c)?;
     match path {
         None => Ok(Target::Container),
         Some(p) => {

@@ -15,10 +15,14 @@ The parts live in `Vectors/`: `Json` (UUIDs, `opJson`, `stateJson`),
 `Harness` (running steps, coverage of the check order), `Random` (the
 generator and `weighted`), `Crypto` (vectors of the primitives), and one file
 of scenarios per slice, each importing the one before.
+`ExchangeVectors.lean` and `OpenVectors.lean` write `exchange.json` and
+`open.json` (opening damaged files, whose expected results come from
+SPECIFICATION 5, not from the model).
 -/
 import Vectors.Merge
 import Vectors.Crypto
 import ExchangeVectors
+import OpenVectors
 
 open Lean (Json ToJson toJson)
 open Amqhora
@@ -97,5 +101,6 @@ def main (args : List String) : IO UInt32 := do
   if let [_, "--spec", path] := args then
     unless ← spliceSection path coverage.table do return 1
   unless ← ExchangeVectors.generate dir do return 1
+  unless ← OpenVectors.generate dir do return 1
   writeCrypto dir
   return 0

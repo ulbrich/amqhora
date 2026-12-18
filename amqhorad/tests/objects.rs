@@ -222,3 +222,41 @@ async fn damaged_content_fails_the_download() {
     let out = c.get_object().bucket("box").key("small").range("bytes=0-3").send().await.unwrap();
     assert_eq!(out.body.collect().await.unwrap().into_bytes().as_ref(), [0, 0, 0, 0]);
 }
+
+// A body shorter than its Content-Length is the client's fault, 400
+// IncompleteBody, and writes nothing; the server's own I/O errors are 500
+// (or 507 for a full disk).
+#[tokio::test]
+async fn a_short_body_is_the_clients_fault() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let s = Server::start_with(|c| c.credentials = None).await;
+    let http = reqwest::Client::new();
+    assert!(http.put(format!("{}/box", s.url())).send().await.unwrap().status().is_success());
+    let mut tcp = tokio::net::TcpStream::connect(s.url().trim_start_matches("http://")).await.unwrap();
+    let head = format!("PUT /box/short HTTP/1.1\r\nHost: {}\r\nContent-Length: 100\r\n\r\n", s.url());
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    tcp.write_all(b"only ten b").await.unwrap();
+    tcp.shutdown().await.unwrap();
+    let mut answer = String::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), tcp.read_to_string(&mut answer)).await;
+    assert!(answer.starts_with("HTTP/1.1 400"), "{answer}");
+    assert!(answer.contains("IncompleteBody"), "{answer}");
+    let r = http.head(format!("{}/box/short", s.url())).send().await.unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::NOT_FOUND);
+}
+
+// An I/O error of the server's own is no fault of the client's: a spool
+// file that cannot be made is 500 InternalError.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_servers_io_errors_are_500() {
+    use std::os::unix::fs::PermissionsExt;
+    let (s, c) = setup().await;
+    c.create_bucket().bucket("other").send().await.unwrap();
+    put(&c, "a", b"hello").await;
+    let mode = |m| std::fs::set_permissions(s.data(), std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    let r = c.copy_object().bucket("other").key("a").copy_source("box/a").send().await;
+    mode(0o755);
+    assert_eq!(code(r), "InternalError");
+}

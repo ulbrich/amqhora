@@ -20,9 +20,11 @@ public final class org/amqhora/Amqhora {
 	public static final field PROPERTY_TAGS Ljava/lang/String;
 	public static final field PROPERTY_TITLE Ljava/lang/String;
 	public static final field SCHEMA_VERSION J
+	public static final fun isPortableName (Ljava/lang/String;)Z
 	public static final fun isValidExtensionName (Ljava/lang/String;)Z
 	public static final fun isValidMediaType (Ljava/lang/String;)Z
 	public static final fun isValidName (Ljava/lang/String;)Z
+	public static final fun portableNameKey (Ljava/lang/String;)Ljava/lang/String;
 	public static final fun previewMediaType ([B)Ljava/lang/String;
 }
 
@@ -182,6 +184,7 @@ public final class org/amqhora/Container : java/io/Closeable {
 	public final fun importFrom (Ljava/nio/file/Path;Lorg/amqhora/Archive;Lorg/amqhora/Id;)J
 	public final fun importFrom (Ljava/nio/file/Path;Lorg/amqhora/Archive;Lorg/amqhora/Id;Lorg/amqhora/ImportOptions;)J
 	public static synthetic fun importFrom$default (Lorg/amqhora/Container;Ljava/nio/file/Path;Lorg/amqhora/Archive;Lorg/amqhora/Id;Lorg/amqhora/ImportOptions;ILjava/lang/Object;)J
+	public final fun isReadOnly ()Z
 	public final fun merge (Lorg/amqhora/Container;)Ljava/util/List;
 	public final fun move (Lorg/amqhora/Id;Lorg/amqhora/Id;)V
 	public final fun move (Lorg/amqhora/Id;Lorg/amqhora/Id;Ljava/lang/String;)V
@@ -525,7 +528,8 @@ public final class org/amqhora/OpenOptions {
 	public fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;I)V
 	public fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;II)V
 	public fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;IIZ)V
-	public synthetic fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;IIZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;IIZZ)V
+	public synthetic fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;IIZZILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getArgon2MemoryKib ()I
 	public final fun getArgon2Passes ()I
@@ -533,6 +537,7 @@ public final class org/amqhora/OpenOptions {
 	public final fun getFullSync ()Z
 	public final fun getIdSource ()Lorg/amqhora/IdSource;
 	public final fun getRandom ()Lorg/amqhora/RandomSource;
+	public final fun getReadOnly ()Z
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }
@@ -577,6 +582,7 @@ public final class org/amqhora/ProblemKind : java/lang/Enum {
 	public static final field EXTENSION_FOREIGN_KEY Lorg/amqhora/ProblemKind;
 	public static final field FOREIGN_KEY Lorg/amqhora/ProblemKind;
 	public static final field INTEGRITY Lorg/amqhora/ProblemKind;
+	public static final field INVALID_TEXT Lorg/amqhora/ProblemKind;
 	public static final field MISSING_EXTENSION_TABLE Lorg/amqhora/ProblemKind;
 	public static final field MISSING_INDEX Lorg/amqhora/ProblemKind;
 	public static final field ORPHANED_BLOB Lorg/amqhora/ProblemKind;

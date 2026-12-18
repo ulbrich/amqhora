@@ -60,13 +60,17 @@ type Container struct {
 	dbPath     string // the absolute path of the file; "" in memory
 	fullSync   bool   // WithFullSync, also for OpenAppDB
 	walOnClose bool   // set once Create or Open succeeded: Close switches back from WAL (rule R6)
+	readOnly   bool   // opened with ReadOnly
 
 	groups groups     // group commit (commit.go)
 	group  *openGroup // the group of writes whose transaction is open; guarded by sem
 
-	// appOnly, while set, lets statements compiled on conn write only the
-	// app's tables (WriteTx.Exec)
-	appOnly *atomic.Bool
+	// guard, while on, holds the statements compiled on conn to what a
+	// callback of WriteFromWith may do (WriteTx.Exec)
+	guard *appGuard
+	// then is the WriteTx whose callback runs, if one does; a call on the
+	// container from its goroutine fails instead of waiting for the lock
+	then atomic.Pointer[WriteTx]
 
 	// cache_search was made or refreshed on this connection, and no other
 	// connection had committed then (PRAGMA data_version)
@@ -159,7 +163,8 @@ func Open(ctx context.Context, path string, opts ...OpenOption) (*Container, err
 		}
 		return nil, err
 	}
-	c.walOnClose = true
+	// a read-only container never writes the file, not even to leave WAL
+	c.walOnClose = !o.readOnly
 	return c, nil
 }
 
@@ -190,7 +195,9 @@ func fileURIWith(abs, query string) string {
 // the file at the same time in one process; a write waits for the other's.
 // A file operation and the app's SQL are two transactions: they cannot
 // commit together. A container in memory has no file to open
-// (ErrInvalidArgument). WithWAL puts the file in WAL mode. See the README,
+// (ErrInvalidArgument). WithWAL puts the file in WAL mode. The handle of a
+// container opened with ReadOnly is read-only too (SQLite's read-only mode
+// and query_only), and WithWAL is then ErrInvalidArgument. See the README,
 // "Your own tables and SQL".
 func (c *Container) OpenAppDB(ctx context.Context, opts ...AppDBOption) (*sql.DB, error) {
 	var o appDBOptions
@@ -201,12 +208,18 @@ func (c *Container) OpenAppDB(ctx context.Context, opts ...AppDBOption) (*sql.DB
 	if err != nil {
 		return nil, err
 	}
-	file := c.dbPath
+	file, readOnly := c.dbPath, c.readOnly
 	unlock()
 	if file == "" {
 		return nil, invalidArgument("a container in memory has no file to connect to")
 	}
+	if readOnly && o.wal {
+		return nil, invalidArgument("a read-only container cannot put its file in WAL mode")
+	}
 	query := "mode=rw&_pragma=foreign_keys(1)&_pragma=trusted_schema(0)&_pragma=busy_timeout(5000)"
+	if readOnly {
+		query = "mode=ro&_pragma=query_only(1)&_pragma=foreign_keys(1)&_pragma=trusted_schema(0)&_pragma=busy_timeout(5000)"
+	}
 	if c.fullSync {
 		query += "&_pragma=fullfsync(1)&_pragma=checkpoint_fullfsync(1)"
 	}
@@ -282,6 +295,9 @@ func connect(ctx context.Context, path string, o openOptions) (*Container, error
 			return nil, err
 		}
 		dsn = fileURI(abs)
+		if o.readOnly {
+			dsn = fileURIWith(abs, "mode=ro&"+defensiveParam)
+		}
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -307,27 +323,38 @@ func connect(ctx context.Context, path string, o openOptions) (*Container, error
 			return nil, err
 		}
 	}
-	appOnly := new(atomic.Bool)
+	guard := new(appGuard)
 	if err := conn.Raw(func(driverConn any) error {
 		a, ok := driverConn.(sqlite.AuthorizerRegisterer)
 		if !ok {
 			return errors.New("amqhora: the SQLite driver has no authorizer")
 		}
-		return a.RegisterAuthorizer(appTablesOnly(appOnly))
+		h, ok := driverConn.(sqlite.HookRegisterer)
+		if !ok {
+			return errors.New("amqhora: the SQLite driver has no rollback hook")
+		}
+		h.RegisterRollbackHook(func() { guard.rollbacks.Add(1) })
+		return a.RegisterAuthorizer(appTablesOnly(guard))
 	}); err != nil {
 		conn.Close()
 		db.Close()
 		return nil, err
 	}
-	c := &Container{sem: make(chan struct{}, 1), db: db, conn: newDBConn(conn), clock: o.clock, ids: o.ids, random: o.random,
+	dbc := newDBConn(conn)
+	c := &Container{sem: make(chan struct{}, 1), db: db, conn: dbc, clock: o.clock, ids: o.ids, random: o.random,
 		argonMemory: o.argonMemory, argonPasses: o.argonPasses, serial: containers.Add(1), dbPath: file, fullSync: o.fullSync,
-		appOnly: appOnly}
+		readOnly: o.readOnly, guard: guard}
+	dbc.shielded = c.shielded
 	// Settings every connection needs; SQLite does not store them in the file.
 	// busy_timeout: wait up to 5 s for another connection's write instead of
 	// failing at once.
 	pragmas := []string{"foreign_keys = ON", "trusted_schema = OFF", "secure_delete = ON", "busy_timeout = 5000"}
 	if o.fullSync {
 		pragmas = append(pragmas, "fullfsync = ON", "checkpoint_fullfsync = ON")
+	}
+	if o.readOnly {
+		// also temporary tables: a streamed write fails before it reads
+		pragmas = append(pragmas, "query_only = ON")
 	}
 	for _, pragma := range pragmas {
 		if _, err := conn.ExecContext(ctx, "PRAGMA "+pragma); err != nil {
@@ -338,22 +365,61 @@ func connect(ctx context.Context, path string, o openOptions) (*Container, error
 	return c, nil
 }
 
+// appGuard is what appTablesOnly needs: whether it is on, and the ordinary
+// tables of the main database, which WriteTx.Exec reads from sqlite_schema
+// before it turns it on.
+type appGuard struct {
+	on     atomic.Bool
+	tables map[string]bool
+	// rollbacks counts the transactions SQLite rolled back on the
+	// connection, also on its own after an error: WriteTx tells by it that
+	// its transaction is gone
+	rollbacks atomic.Uint64
+}
+
+// readable reports whether a callback may read table of database db: an
+// ordinary table of main other than the search index (rule R12: the package
+// reads cache_search only if it wrote it, and a write through its own
+// connection would not show in PRAGMA data_version), or the schema.
+func (g *appGuard) readable(db, table string) bool {
+	// SQLite names no database for a table whose columns a statement does
+	// not read, as in SELECT count(*) FROM t
+	if (db != "main" && db != "") || table == "cache_search" || strings.HasPrefix(table, "cache_search_") {
+		return false
+	}
+	return g.tables[table] || table == "sqlite_master" || table == "sqlite_schema"
+}
+
+// writable reports whether a callback may write table of database db: a
+// readable table of the app (x_… or cache_…, rule R12).
+func (g *appGuard) writable(db, table string) bool {
+	return g.readable(db, table) && g.tables[table] &&
+		(strings.HasPrefix(table, "x_") || strings.HasPrefix(table, "cache_"))
+}
+
 // appTablesOnly is SQLite's authorizer for the package's connection: while
-// on is set, a statement may read anything but write only the app's tables
-// (x_… and cache_…, rule R12), and not change the schema. SQLite asks it
-// when it compiles a statement, so a cached statement costs nothing more.
-func appTablesOnly(on *atomic.Bool) sqlite.AuthorizerFn {
-	return func(action sqlite.AuthorizerActionCode, table, _, _, _ string) sqlite.AuthorizerReturnCode {
-		if !on.Load() {
+// the guard is on, a statement may read the ordinary tables (appGuard.readable)
+// and write only the app's (appGuard.writable); no virtual table, not even
+// an eponymous one such as pragma_table_info, no recursive query, no PRAGMA,
+// ATTACH, transaction, savepoint or change to the schema. Every library
+// draws this line. SQLite asks it when it compiles a statement, so a cached
+// statement costs nothing more.
+func appTablesOnly(g *appGuard) sqlite.AuthorizerFn {
+	return func(action sqlite.AuthorizerActionCode, table, _, db, _ string) sqlite.AuthorizerReturnCode {
+		if !g.on.Load() {
 			return sqlite.AuthorizerOK
 		}
 		switch action {
-		case sqlite.AuthInsert, sqlite.AuthUpdate, sqlite.AuthDelete:
-			if strings.HasPrefix(table, "x_") || strings.HasPrefix(table, "cache_") {
+		case sqlite.AuthSelect, sqlite.AuthFunction:
+			return sqlite.AuthorizerOK
+		case sqlite.AuthRead:
+			if g.readable(db, table) {
 				return sqlite.AuthorizerOK
 			}
-		case sqlite.AuthRead, sqlite.AuthSelect, sqlite.AuthFunction:
-			return sqlite.AuthorizerOK
+		case sqlite.AuthInsert, sqlite.AuthUpdate, sqlite.AuthDelete:
+			if g.writable(db, table) {
+				return sqlite.AuthorizerOK
+			}
 		}
 		return sqlite.AuthorizerDeny
 	}
@@ -543,6 +609,9 @@ func compareVersions(a, b string) int {
 // it again does nothing. Every other method that returns an error then
 // returns ErrClosed (see ErrClosed for the few without one).
 func (c *Container) Close() error {
+	if err := c.notFromThen(); err != nil {
+		return err
+	}
 	c.sem <- struct{}{}
 	defer func() { <-c.sem }()
 	if c.closed {
@@ -751,6 +820,9 @@ func (c *Container) acquire(ctx context.Context) (unlock func(), err error) {
 // write makes before it reads its content, and the statements on a staging
 // table, which need no data key.
 func (c *Container) acquireJoining(ctx context.Context) (unlock func(), err error) {
+	if err := c.notFromThen(); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

@@ -240,7 +240,15 @@ flowchart LR
   in the order of `create_file_with_content` before the first piece is read,
   and again when the file is made. None of them depends on the content, so it
   fails as `create_file_with_content` would. A failure, also of the source of
-  the pieces, leaves no file.
+  the pieces, leaves no file. Both run their checks before the first piece
+  is read and again at the end. Sealed content is read while the data key
+  may change (a new data key, or a lock and an unlock); if the key at the
+  end is not the one the content was read with, the second run fails with
+  `LOCKED` at the key check, right before `VERSION_TOO_LONG`. An error of
+  the library itself that the source of the pieces returns, such as that of
+  a reader of the library's own whose content went or is damaged, comes out
+  of the streamed write as it is, with its code, not as a failure of the
+  source.
 
 ### 2.5 Trash and hard delete
 
@@ -347,7 +355,8 @@ as a typed object (`ContainerInfo` in Dart, `Info` in Go, Rust and Kotlin):
 | `document_type` | `application/vnd.example.project` | Optional: which kind of app document this is |
 | `chunk_size` | `4194304` | Chunk size for new content (2.4) |
 
-Numbers in `meta` are plain decimal digits (no sign for `chunk_size`, no
+A file without `min_reader_version` is read as if it held its
+`format_version`. Numbers in `meta` are plain decimal digits (no sign for `chunk_size`, no
 spaces, no hex), and `created_at` lies within ±8.64 × 10^15 ms; anything else
 means the file is not a container (`NOT_A_CONTAINER`).
 
@@ -583,8 +592,10 @@ Operations:
   the first whose `kdf_params` are damaged (R10) gives `CORRUPT`, even if a
   later wrapping would open with the password. `kdf_params` is JSON (RFC
   8259): members other than the four above are ignored, whatever they hold
-  (also escapes of lone surrogates such as `\uD800` or bytes that are not
-  UTF-8), while the four must have exactly the types and ranges R10 gives.
+  (also escapes of lone surrogates such as `\uD800`), while the four must
+  have exactly the types and ranges R10 gives. The text as a whole must be
+  UTF-8, as all text in the file (R10): bytes that are not are `CORRUPT`,
+  wherever they are.
   An unlocked connection checks, in the transaction of every operation that
   uses the data key, that the key's `key_id` is still in `encryption_keys`.
   If another connection has rekeyed, it forgets the key and the operation
@@ -893,8 +904,10 @@ the row says so, by unit tests); 📐 designed in this document, not implemented
 | Area | Operation | Status |
 |---|---|---|
 | Container | `create`, `open` (with the checks of rules R8–R10), `close`, `info` | ✅ |
+| Container | `open` read-only: the file opens in SQLite's read-only mode with `query_only` on, so every write fails with the driver's error before it changes anything (a streamed write before it reads its source), and the file is never written, also not by `close` switching it back from WAL; `open_app_connection` then opens read-only connections and refuses its WAL option; unit-tested | ✅ |
 | Container | `check` (integrity, foreign keys, unreachable nodes, orphaned blobs, damaged content, missing optimisation indexes), `repair` (also creates those indexes), `compact` (incremental vacuum); unit-tested, not in the conformance tests | ✅ |
 | Container | `check` reports a registered extension table that does not exist (`missing_extension_table`), a table `x_…` that is not registered (`unregistered_extension_table`) and a foreign key that breaks R12 (`extension_foreign_key`); it checks foreign keys table by table, so that a table SQLite refuses to check ("foreign key mismatch") is reported as `foreign_key` rather than failing the check; unit-tested | ✅ |
+| Container | `check` reports text in the core tables that is not UTF-8 and that operations read strictly (`invalid_text`, R10), one finding per value; `open.json` damages each such column | ✅ |
 | App properties | `set_property`, `remove_property`, `property`, `properties` | ✅ |
 | Node properties | `set_node_property`, `remove_node_property`, `node_property`, `node_properties` (2.8) | ✅ |
 | Extension tables | `register_extension`, `remove_extension`, `extension`, `extensions` (2.14) | ✅ |
@@ -1000,7 +1013,9 @@ check it right after the lookup; so do `soft_delete_version` and
 it (`spec/Amqhora/Trash.lean`, `Previews.lean`, `Signatures.lean`,
 `Encryption.lean`, `Copy.lean` and `Metadata.lean` for the other slices). The key check (`NOT_ENCRYPTED`, then
 `LOCKED`) comes right before `NAME_TAKEN` in the tree operations and right
-before `VERSION_TOO_LONG` in `write` and `revert`.
+before `VERSION_TOO_LONG` in `write` and `revert`. In a streamed write the
+key check includes, last, that the data key is the one the content was read
+with (2.4).
 
 `move_as` is `move` with `rename`'s name checks. The name is an argument, so
 `INVALID_NAME` comes right after the lookups of the node and the target, where
@@ -1225,8 +1240,11 @@ numbers (R1–R13) that code and other documents refer to.
 A container from someone else can contain malicious triggers or views, which
 would run inside the reading app. Readers MUST therefore:
 
-- **R8.** Check `application_id`, `user_version` and `meta.format` before
-  anything else.
+- **R8.** Check `application_id` and `user_version` before anything else.
+  Read `meta` (`format`, the versions and the other values) only after the
+  schema (R9) and `PRAGMA quick_check` (R10) have passed, in the order of the
+  flowchart below: reading a table of a file whose schema is not yet known
+  to be the canonical one could run what the file put there.
 - **R9.** Compare the schema (`sqlite_schema`) with the canonical DDL of that
   version and refuse unknown triggers and views. Extension tables `x_…` and
   derived tables `cache_…`, with their indexes, are allowed (R12), and so are
@@ -1236,6 +1254,16 @@ would run inside the reading app. Readers MUST therefore:
   `nodes_head` and `tombstones_version`. A schema that differs from the canonical one only in that some of
   exactly these three are missing is accepted. Any other difference is refused. `check`
   reports a missing one (`missing_index`), and `repair` creates it.
+  The comparison ignores `--` comments and runs of white space in the
+  stored statements, so that a file written with other line endings or
+  alignment still opens. SQLite's own tables `sqlite_sequence` (for
+  `AUTOINCREMENT` in an app's table) and `sqlite_stat1` and `sqlite_stat4`
+  (from `ANALYZE`) are allowed. Every entry's `type`, `name` and `tbl_name`
+  must be text and its `sql` text or NULL. SQLite reads a BLOB or a number
+  there as text, but a library that reads the schema gets a value of
+  another type, which drivers turn into text in different ways. So that all
+  readers agree, such an entry makes `open` fail with `NOT_A_CONTAINER`,
+  also in an extension table's entry.
 - **R10.** Open with `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF` and
   sensible `sqlite3_limit()` values, and run `PRAGMA quick_check`. A file
   with a virtual table (`cache_search`, or an app's `x_` table) is checked
@@ -1248,13 +1276,28 @@ would run inside the reading app. Readers MUST therefore:
   deriving a key from a password, check its `kdf_params`: 8 KiB to 1 GiB of
   memory, 1 to 16 passes, one lane and a 16-byte salt; anything else is
   `CORRUPT`, so a file cannot make a reader spend unbounded memory or time.
-  Text in the file that is not valid UTF-8 is damage: in the schema or in
-  `meta` it makes `open` fail with `NOT_A_CONTAINER`; anywhere else the
-  operation that reads it fails with `CORRUPT`, and the dump shows it with
-  U+FFFD; search leaves such a node property out of the index. The exceptions
+  Text in the file that is not valid UTF-8 is damage: in the schema (as is
+  an entry that is not text at all, R9) or in `meta` it makes `open` fail
+  with `NOT_A_CONTAINER`; anywhere else the
+  operation that reads it fails with `CORRUPT`, and so does the dump of the
+  conformance tests, except in node properties and the register of
+  extension tables, where it shows such text with U+FFFD; search leaves such
+  a node property out of the index. The exceptions
   are values the format does not interpret, such as `role`, which is copied
   byte for byte, as a merge or copy also copies node property values. A
-  leading U+FEFF is kept. No reader may recurse to a depth that the file
+  leading U+FEFF is kept. `check` reports each value that is not UTF-8
+  (`invalid_text`), one finding per value, so that such a file does not look
+  healthy while operations fail on it: the text of `container_properties`
+  (key and value), `nodes` (`name` unless sealed, `role`), `versions`
+  (`media_type`, and `comment` and `created_by` unless sealed),
+  `node_properties` (key and value), `extension_tables` (`purpose`,
+  `owner`), `encryption_keys` (`kdf_params`, `label`), `signatures`
+  (`signer`) and `tombstones` (`version`). The other text columns of the
+  core tables have CHECK constraints that only ASCII values meet, so
+  `quick_check` already refuses such bytes there (`CORRUPT`); `meta` and the
+  schema fail `open`; the app's own tables are the app's. `repair` leaves
+  such text alone: only the person or app that wrote it knows what it should
+  say. No reader may recurse to a depth that the file
   controls: walks up the tree or along version parents are bounded (by 255
   levels and by the number of versions of the file).
 
@@ -1325,8 +1368,9 @@ flowchart TD
   - a foreign key to `nodes(id) ON DELETE CASCADE` when rows belong to a
     node, so that they go with it.
 
-**Writing app tables through your own connection.** The libraries offer no
-SQL on the app's tables. An app writes them through its own SQLite
+**Writing app tables through your own connection.** The libraries offer
+SQL on the app's tables only inside a new version's transaction (below). An
+app otherwise writes them through its own SQLite
 connection (a driver, an ORM, `sqlite3`), also while a library has the same
 file open, for example a server that keeps documents in the container and
 its own data in `x_…` tables. Each library opens such a connection on an
@@ -1376,6 +1420,50 @@ others), so the app keeps the rules itself:
   connection changed: search brings its index up to date (2.14), and a
   connection that holds the data key forgets it when another one rekeys
   (2.11).
+
+**Rows that belong to a new version.** `write_from_with` and
+`create_file_from_with` (`writeStreamWith` in Dart) run a callback of the
+app in the transaction that makes a version, after it, so that the app's
+rows and the version commit together or not at all. The callback's
+statements bypass the library's checks, so each library holds them to one
+line, the same in all four:
+
+- one statement per call; a string with several is refused before any of
+  it runs;
+- reads only of ordinary tables of the `main` database (no view, no
+  temporary table, no attached database), and of these any except the
+  search index: `cache_search` and every table whose name starts with
+  `cache_search_`. The library's own connection does not change `PRAGMA
+  data_version`, so a forged index would look like one the library wrote
+  itself (2.14);
+- writes only to `x_…` tables and to `cache_…` tables other than the
+  search index. SQLite's own bookkeeping goes with them: an insert into
+  such a table with an `AUTOINCREMENT` column updates `sqlite_sequence`; a
+  statement that writes `sqlite_sequence` itself is refused;
+- no virtual table at all, read or write (an app's own FTS5 table and the
+  pragma functions such as `pragma_table_info` included), no recursive
+  common table expression (with or without the keyword `RECURSIVE`), no
+  `PRAGMA`, `ATTACH`, `DETACH`, schema change, transaction or savepoint;
+- no `EXPLAIN` (`EXPLAIN QUERY PLAN` included) and no `VACUUM`. The
+  libraries refuse both by their first word, before SQLite compiles them:
+  `EXPLAIN` shows a program instead of running it, and `VACUUM` cannot run
+  in a transaction.
+
+Each of these holds for the statements of triggers too. A refused
+statement is the language's invalid-argument error, and it fails the whole
+write, even if the callback catches the error. Once SQLite has rolled back
+the transaction on its own (a full disk, an I/O error, an interrupt, `OR
+ROLLBACK`, `RAISE(ROLLBACK)` in a trigger), every further statement is
+refused, since it would commit outside the write; the write fails with the
+error of the statement that rolled it back, or with the refusal if the
+callback went on. The callback MUST NOT call its container. A call that the
+library can tell is from the callback (Go and Rust only on the callback's
+own goroutine or thread, where it would otherwise wait forever) is the
+language's invalid-argument error, and so is the whole write, even if the
+callback catches the error. What the callback returns, the write returns
+with the new version's or file's ID. Go and Rust enforce the line with
+SQLite's authorizer; Kotlin and Dart, whose drivers have none, check the
+program `EXPLAIN` gives, trigger programs included.
 
 ### Limits
 
@@ -1665,7 +1753,7 @@ vectors) and byte layouts (defined here).
 | Part | Status |
 |---|---|
 | Operation sequences: steps, expected codes, final dump, content read-back | ✅ `tree.json`, `content.json`, `history.json`, `previews.json`, `signatures.json`, `encryption.json`, `copy.json`, `metadata.json` |
-| Sample files every implementation must accept or reject | 📐 (open checks are unit-tested in each implementation) |
+| Damaged and foreign files every implementation must accept or reject (R8–R10, R12): a container damaged with SQL or in its bytes, reopened; expected codes, `check` findings, steps after opening | ✅ `open.json` (expectations from the rules, not from the model) |
 | Import of ZIP files and SQLite Archives (damaged ones too) and export to ZIP, SQLite Archive and a folder: expected codes, entries, round trips | ✅ `exchange.json` |
 | Merge cases, with up to three copies and merges between them, checked in both directions and merged twice | ✅ `merge.json` |
 | Crypto vectors: Ed25519 (RFC 8032) | ✅ `crypto.json` |
@@ -1707,6 +1795,7 @@ implementation before the next.
 | Signatures (Ed25519) | ✅ | Partly | 108 cases, 4,118 steps | ✅ | ✅ | ✅ | ✅ |
 | Metadata: node properties, extension tables, search (2.8, 2.14) | ✅ | Partly | 115 cases, 4,270 steps | ✅ | ✅ | ✅ | ✅ |
 | Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 214 cases, 611 steps (127 ZIP imports, 49 SQLite Archive imports, 9 folder imports, 29 exports) | ✅ | ✅ | ✅ | ✅ |
+| Opening damaged and foreign files (R8–R10, R12) | Setup as model operations | | 104 cases, 356 steps (51 `NOT_A_CONTAINER`, 8 `CORRUPT`, 5 `UNSUPPORTED_VERSION`, 40 that open) | ✅ | ✅ | ✅ | ✅ |
 | Cryptographic vectors (`crypto.json`) | | | 3 Ed25519, 27 Ed25519 verification, 2 HMAC, 1 HKDF, 1 XChaCha20-Poly1305, 2 Argon2id | ✅ | ✅ | ✅ | ✅ |
 
 The web is not supported: a browser cannot edit a user's file in place, and

@@ -145,9 +145,12 @@ internal fun openSqlite(path: Path?, mode: OpenMode): SQLiteConnection {
     return conn
 }
 
-/** Opens a container's database at [path] (in memory for `null`) as a session: [openSqlite], foreign keys on. */
-internal fun connect(path: Path?, sources: Sources): Session {
-    val conn = openSqlite(path, OpenMode.READ_WRITE)
+/**
+ * Opens a container's database at [path] (in memory for `null`) as a session: [openSqlite], foreign keys on; for
+ * reading only with [readOnly].
+ */
+internal fun connect(path: Path?, sources: Sources, readOnly: Boolean = false): Session {
+    val conn = openSqlite(path, if (readOnly) OpenMode.READ_ONLY else OpenMode.READ_WRITE)
     try {
         conn.exec("PRAGMA foreign_keys = ON")
         conn.exec("PRAGMA secure_delete = ON")
@@ -158,7 +161,7 @@ internal fun connect(path: Path?, sources: Sources): Session {
         runCatching { conn.close() }
         throw e
     }
-    return Session(conn, sources)
+    return Session(conn, sources, readOnly)
 }
 
 /** Writes the schema, `meta` and the root into a new, empty database. */
@@ -341,14 +344,14 @@ internal fun setFullSync(conn: java.sql.Connection) {
 }
 
 /**
- * Opens a connection of the app on the container at [path] ([Container.openAppConnection]): read and write, never
- * creating the file, foreign keys on, `trusted_schema` off, a busy timeout of 5 s, and [OpenOptions.fullSync] as the
- * container has it.
+ * Opens a connection of the app on the container at [path] ([Container.openAppConnection]): read and write, or read
+ * only with [readOnly] (and `query_only` on), never creating the file, foreign keys on, `trusted_schema` off, a busy
+ * timeout of 5 s, and [OpenOptions.fullSync] as the container has it.
  */
-internal fun openAppSqlite(path: Path, wal: Boolean = false, fullSync: Boolean = false): java.sql.Connection {
+internal fun openAppSqlite(path: Path, wal: Boolean, fullSync: Boolean, readOnly: Boolean): java.sql.Connection {
     val config = SQLiteConfig()
     config.resetOpenMode(SQLiteOpenMode.CREATE)
-    config.setOpenMode(SQLiteOpenMode.READWRITE)
+    if (readOnly) config.setReadOnly(true) else config.setOpenMode(SQLiteOpenMode.READWRITE)
     config.setOpenMode(SQLiteOpenMode.OPEN_URI)
     config.enforceForeignKeys(true)
     config.setBusyTimeout(5000)
@@ -356,6 +359,7 @@ internal fun openAppSqlite(path: Path, wal: Boolean = false, fullSync: Boolean =
     try {
         conn.createStatement().use { it.execute("PRAGMA trusted_schema = OFF") }
         if (fullSync) setFullSync(conn)
+        if (readOnly) conn.createStatement().use { it.execute("PRAGMA query_only = ON") }
         if (wal) {
             // the switch, then a read: only a read opens the WAL and takes the lock that tells a closing
             // connection this one is here

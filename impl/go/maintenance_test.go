@@ -48,6 +48,25 @@ func TestHealthyContainerHasNoProblems(t *testing.T) {
 	expectProblems(t, problems, err)
 }
 
+// Valid UTF-8, a leading U+FEFF included, is fine; an encoded surrogate is
+// not UTF-8 and is reported once, and Repair leaves it.
+func TestTextNotUTF8IsFound(t *testing.T) {
+	ctx := context.Background()
+	c, path := newMaintenanceContainer(t)
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "\uFEFFé ✓ 😀.txt"))
+	check(t, c.NodeProperties().Set(ctx, f, "title", "naïve"))
+	problems, err := c.Maintenance().Check(ctx, false)
+	expectProblems(t, problems, err)
+	rawSQL(t, path, "UPDATE node_properties SET value = CAST(x'eda080' AS TEXT)")
+	problems, err = c.Maintenance().Check(ctx, false)
+	expectProblems(t, problems, err, "invalid_text")
+	if d, want := problems[0].Detail, "node_properties.value of "+f.Hex()+" 7469746c65 is not UTF-8"; d != want {
+		t.Fatalf("detail %q, want %q", d, want)
+	}
+	problems, err = c.Maintenance().Repair(ctx, false)
+	expectProblems(t, problems, err, "invalid_text")
+}
+
 func TestOrphansAreFoundAndRepaired(t *testing.T) {
 	ctx := context.Background()
 	c, path := newMaintenanceContainer(t)

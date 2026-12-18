@@ -26,7 +26,7 @@ impl Maintenance<'_> {
     /// into place at the end. On failure nothing is left behind.
     pub fn clean_copy(&self, path: impl AsRef<Path>, options: CleanCopyOptions) -> Result<()> {
         let path = path.as_ref();
-        let inner = self.c.guard();
+        let inner = self.c.guard()?;
         // the name is ours from now on
         fs::OpenOptions::new().write(true).create_new(true).open(path)?;
         let mut left = Leftovers { placeholder: Some(path), temporary: None };

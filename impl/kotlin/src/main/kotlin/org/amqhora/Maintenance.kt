@@ -8,7 +8,7 @@ import java.nio.file.Path
 public enum class ProblemKind(
     /**
      * `integrity`, `foreign_key`, `unreachable_node`, `orphaned_blob`, `damaged_content`, `missing_index`,
-     * `missing_extension_table`, `unregistered_extension_table` or `extension_foreign_key`.
+     * `missing_extension_table`, `unregistered_extension_table`, `extension_foreign_key` or `invalid_text`.
      */
     public val text: String,
 ) {
@@ -47,6 +47,12 @@ public enum class ProblemKind(
      * `ON DELETE CASCADE` (R12): it could block a delete or a merge.
      */
     EXTENSION_FOREIGN_KEY("extension_foreign_key"),
+
+    /**
+     * Text in a core table that is not UTF-8, where the operations that read it fail with `CORRUPT` (R10): a node's
+     * name, a property, a version's media type, and so on; one problem per value. [Maintenance.repair] leaves it alone.
+     */
+    INVALID_TEXT("invalid_text"),
     ;
 
     override fun toString(): String = text
@@ -118,6 +124,38 @@ private const val EXTENSION_FK_SQL =
         "(SELECT lower(name) FROM pragma_table_info(parent) WHERE pk = seq + 1))) " +
         "OR count(*) <> (SELECT count(*) FROM pragma_table_info(parent) WHERE pk > 0) " +
         "ORDER BY tbl, id DESC"
+
+/**
+ * Every text value of the core tables that operations read as text, but those of `meta` (which opening checks) and
+ * those that CHECK constraints confine to ASCII (which `quick_check` checks): the column, the row (its ID or key in hex,
+ * or the name of an extension table) and the bytes. SQLite has no test for UTF-8, so the library does it.
+ */
+private const val TEXT_SQL =
+    "SELECT 'container_properties.key', lower(hex(key)), CAST(key AS BLOB) FROM container_properties " +
+        "UNION ALL SELECT 'container_properties.value', lower(hex(key)), CAST(value AS BLOB) " +
+        "FROM container_properties " +
+        "UNION ALL SELECT 'nodes.name', lower(hex(id)), CAST(name AS BLOB) FROM nodes WHERE typeof(name) = 'text' " +
+        "UNION ALL SELECT 'nodes.role', lower(hex(id)), CAST(role AS BLOB) FROM nodes WHERE typeof(role) = 'text' " +
+        "UNION ALL SELECT 'versions.media_type', lower(hex(id)), CAST(media_type AS BLOB) FROM versions " +
+        "UNION ALL SELECT 'versions.comment', lower(hex(id)), CAST(comment AS BLOB) FROM versions " +
+        "WHERE typeof(comment) = 'text' " +
+        "UNION ALL SELECT 'versions.created_by', lower(hex(id)), CAST(created_by AS BLOB) FROM versions " +
+        "WHERE typeof(created_by) = 'text' " +
+        "UNION ALL SELECT 'node_properties.key', lower(hex(node_id)) || ' ' || lower(hex(key)), " +
+        "CAST(key AS BLOB) FROM node_properties " +
+        "UNION ALL SELECT 'node_properties.value', lower(hex(node_id)) || ' ' || lower(hex(key)), " +
+        "CAST(value AS BLOB) FROM node_properties WHERE typeof(value) = 'text' " +
+        "UNION ALL SELECT 'extension_tables.purpose', lower(hex(name)), CAST(purpose AS BLOB) FROM extension_tables " +
+        "UNION ALL SELECT 'extension_tables.owner', lower(hex(name)), CAST(owner AS BLOB) FROM extension_tables " +
+        "WHERE typeof(owner) = 'text' " +
+        "UNION ALL SELECT 'encryption_keys.kdf_params', lower(hex(id)), CAST(kdf_params AS BLOB) " +
+        "FROM encryption_keys WHERE typeof(kdf_params) = 'text' " +
+        "UNION ALL SELECT 'encryption_keys.label', lower(hex(id)), CAST(label AS BLOB) FROM encryption_keys " +
+        "WHERE typeof(label) = 'text' " +
+        "UNION ALL SELECT 'signatures.signer', lower(hex(id)), CAST(signer AS BLOB) FROM signatures " +
+        "WHERE typeof(signer) = 'text' " +
+        "UNION ALL SELECT 'tombstones.version', lower(hex(id)), CAST(version AS BLOB) FROM tombstones " +
+        "WHERE typeof(version) = 'text'"
 
 /** Every problem of the container's file; the content of blobs only with [content]. */
 internal fun Session.problems(content: Boolean): List<Problem> {
@@ -195,6 +233,18 @@ internal fun Session.problems(content: Boolean): List<Problem> {
             st.executeQuery().use { rs -> while (rs.next()) problems.add(Problem(kind, lossy(rs.getBytes(1)))) }
         }
     }
+    // sorted here, not by SQLite: the order of a compound query is not defined
+    val invalid = ArrayList<String>()
+    conn.prepareStatement(TEXT_SQL).use { st ->
+        st.executeQuery().use { rs ->
+            while (rs.next()) {
+                if (decodeUtf8OrNull(rs.getBytes(3) ?: ByteArray(0)) == null) {
+                    invalid.add("${rs.getString(1)} of ${rs.getString(2)} is not UTF-8")
+                }
+            }
+        }
+    }
+    for (detail in invalid.sorted()) problems.add(Problem(ProblemKind.INVALID_TEXT, detail))
     if (!content) return problems
     val cols = listOf("hash", "size", "encryption IS NOT NULL", "compression IS NOT NULL")
     val blobs =

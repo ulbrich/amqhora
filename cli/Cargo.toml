@@ -30,6 +30,10 @@ zeroize = "1"
 rusqlite = { version = "0.43", features = ["bundled", "limits"] }
 tempfile = "3"
 
+# a terminal for the MCP server's stdin (tests/mcp.rs)
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 # Argon2id of passwords is slow without optimisation; the tests derive real keys
 [profile.dev.package.argon2]
 opt-level = 3

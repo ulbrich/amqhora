@@ -695,6 +695,27 @@ void main() {
       expect(() => r.rename(f, 'b'), throwsA(isA<SqliteException>()));
       expect(() => r.createFolder('x'), throwsA(isA<SqliteException>()));
       expect(r.read(f), bytes('text'));
+      // before the checks: an invalid name is no INVALID_NAME here
+      expect(() => r.rename(f, ''), throwsA(isA<SqliteException>()));
+      // the search writes its index; repairing and compacting write too
+      expect(() => r.search.query('text'), throwsA(isA<SqliteException>()));
+      expect(() => r.maintenance.repair(), throwsA(isA<SqliteException>()));
+      expect(() => r.maintenance.compact(), throwsA(isA<SqliteException>()));
+      expect(r.maintenance.check(), isEmpty);
+      expect(File(at('r.amqhora')).readAsBytesSync(), before);
+    });
+
+    test('a read-only container unlocks and locks: the key is held in memory only', () {
+      final c = create('r.amqhora')..encryption.addPassword('pw');
+      final f = c.createFileWithContent('a', bytes('text'), mediaType: 'text/plain', sealed: true);
+      c.close();
+      final before = File(at('r.amqhora')).readAsBytesSync();
+      final r = openContainer(at('r.amqhora'), readOnly: true, argon2MemoryKiB: 8, argon2Passes: 1);
+      addTearDown(r.close);
+      r.encryption.unlock('pw');
+      expect(r.read(f), bytes('text'));
+      r.encryption.lock();
+      expect(() => r.read(f), throwsA(isA<AmqhoraException>()));
       expect(File(at('r.amqhora')).readAsBytesSync(), before);
     });
 
@@ -1024,6 +1045,60 @@ void main() {
       }
     });
 
+    test('portableName: the same rule as every library', () {
+      for (final name in [
+        'a:b',
+        'a\\b',
+        'what?',
+        'star*',
+        'q"',
+        '<',
+        '>',
+        'pipe|',
+        'dot.',
+        'space ',
+        'CON',
+        'nul.txt',
+        // a line separator is no end of the extension
+        'con.\u2028',
+        'aux.',
+      ]) {
+        expect(portableName(name), isFalse, reason: name);
+      }
+      for (final name in ['a', 'a.b', '.hidden', 'Read me.txt', 'Ünïcödé ✓', '😀']) {
+        expect(portableName(name), isTrue, reason: name);
+      }
+      // names Windows reserves: the part before the first dot, ASCII letters in any case
+      for (final (name, reserved) in [
+        ('CON', true),
+        ('nul.txt', true),
+        ('Com1', true),
+        ('lpt¹.x', true),
+        ('COM', false),
+        ('com10', false),
+        ('console', false),
+        ('x.con', false),
+        ('prn.a.b', true),
+        ('lpt0', true),
+        ('com⁴', false),
+        ('\u212Aon', false), // KELVIN SIGN is no K
+      ]) {
+        expect(portableName(name), !reserved, reason: name);
+      }
+    });
+
+    // Folder export compares names by the simple lowercase mapping of each
+    // character (decision D4).
+    test('portableNameKey: the simple lowercase mapping', () {
+      expect(portableNameKey('ABC'), 'abc');
+      expect(portableNameKey('\u0130'), 'i'); // İ: one character, not two
+      expect(portableNameKey('ΟΔΟΣ'), 'οδοσ'); // no final sigma
+      expect(portableNameKey('ς'), 'ς');
+      expect(portableNameKey('ẞ'), 'ß');
+      expect(portableNameKey('ß'), isNot(portableNameKey('ss')));
+      expect(portableNameKey('Read.me'), portableNameKey('read.ME'));
+    });
+
     test('names that differ only in case are refused for a folder', () {
       final c = create('c.amqhora');
       addTearDown(c.close);
@@ -1320,7 +1395,7 @@ void main() {
       }
     });
 
-    test('a broken reference of a table without row IDs names the table and what is missing', () {
+    test('a broken reference of a table without row IDs is worded as in every library', () {
       final c = create('c.amqhora');
       c.close();
       final db = sqlite3.open(at('c.amqhora'));
@@ -1332,7 +1407,7 @@ void main() {
       final d = openContainer(at('c.amqhora'));
       addTearDown(d.close);
       final detail = d.maintenance.check().single.detail;
-      expect(detail, allOf(contains('node_properties'), contains('nodes'), isNot(contains('null'))));
+      expect(detail, 'node_properties row null refers to a missing nodes');
     });
   });
 

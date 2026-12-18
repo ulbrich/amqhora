@@ -21,6 +21,11 @@ internal const val MAX_ARGON2_PASSES: Int = 16
  *   failure loses it. A full sync takes milliseconds instead of microseconds. Other systems flush with every `fsync`
  *   already and ignore it. Default: off, as in SQLite. Connections from [Container.openAppConnection] get the same
  *   setting.
+ * @property readOnly Opens the file for reading only ([Container.open]; creating fails with
+ *   [InvalidArgumentException]): SQLite opens it read-only, with `PRAGMA query_only` on as well. Every operation that
+ *   would change it fails with a [DatabaseException] holding SQLite's error, a streamed write before it reads its
+ *   input. The file is never written, not even by housekeeping: closing leaves its journal mode as it is (rule R6).
+ *   Connections from [Container.openAppConnection] are read-only too. Default: off.
  */
 public class OpenOptions
     @JvmOverloads
@@ -31,6 +36,7 @@ public class OpenOptions
         public val argon2MemoryKib: Int = DEFAULT_ARGON2_MEMORY_KIB,
         public val argon2Passes: Int = DEFAULT_ARGON2_PASSES,
         public val fullSync: Boolean = false,
+        public val readOnly: Boolean = false,
     ) {
         internal fun resolve(): Sources {
             if (argon2MemoryKib !in MIN_ARGON2_MEMORY_KIB..MAX_ARGON2_MEMORY_KIB) {
@@ -53,7 +59,8 @@ public class OpenOptions
             )
         }
 
-        private fun parts(): List<Any?> = listOf(clock, idSource, random, argon2MemoryKib, argon2Passes, fullSync)
+        private fun parts(): List<Any?> =
+            listOf(clock, idSource, random, argon2MemoryKib, argon2Passes, fullSync, readOnly)
 
         override fun equals(other: Any?): Boolean = this === other || other is OpenOptions && parts() == other.parts()
 
@@ -67,6 +74,7 @@ public class OpenOptions
             "argon2MemoryKib" to argon2MemoryKib,
             "argon2Passes" to argon2Passes,
             "fullSync" to fullSync,
+            "readOnly" to readOnly,
         )
     }
 

@@ -210,3 +210,74 @@ async fn webdav_uploads_and_copies_arrive() {
     c.copy_object().bucket("vault").key("copy.txt").copy_source("vault/big.txt").send().await.unwrap();
     assert_eq!(get(&c, "vault", "copy.txt").await.0, body);
 }
+
+// Versions in an encrypted bucket list under their names, read through the
+// library, and a delete marker undoes like in any other bucket.
+#[tokio::test]
+async fn versions_of_sealed_names() {
+    let s = Server::start_with(|c| with_password(c, "vault", "correct horse")).await;
+    let c = s.client();
+    c.create_bucket().bucket("vault").send().await.unwrap();
+    for body in [&b"one"[..], b"two"] {
+        c.put_object().bucket("vault").key("dir/a.txt").body(ByteStream::from_static(body)).send().await.unwrap();
+    }
+    let listed = c.list_object_versions().bucket("vault").send().await.unwrap();
+    let keys: Vec<_> = listed.versions().iter().map(|v| v.key().unwrap()).collect();
+    assert_eq!(keys, ["dir/a.txt", "dir/a.txt"]);
+    let marker = c.delete_object().bucket("vault").key("dir/a.txt").send().await.unwrap();
+    let marker = marker.version_id().unwrap().to_string();
+    let listed = c.list_object_versions().bucket("vault").send().await.unwrap();
+    assert_eq!(listed.delete_markers().len(), 1);
+    assert_eq!(listed.delete_markers()[0].key(), Some("dir/a.txt"));
+    assert_eq!(listed.delete_markers()[0].version_id(), Some(marker.as_str()));
+    c.delete_object().bucket("vault").key("dir/a.txt").version_id(&marker).send().await.unwrap();
+    assert_eq!(get(&c, "vault", "dir/a.txt").await.0, b"two");
+    assert!(!contains(&on_disk(&s, "vault"), b"a.txt"));
+}
+
+// Without the bucket's password the server cannot read sealed content: a
+// GET of it is refused with 403 before the answer begins, over S3 and
+// WebDAV. A write is plain, as the command line writes without a key, and
+// can be read at once.
+#[tokio::test]
+async fn sealed_content_without_the_password() {
+    let s = Server::start_with(|c| with_password(c, "box", "correct horse")).await;
+    s.client().create_bucket().bucket("box").send().await.unwrap();
+    let sealed = s.client().put_object().bucket("box").key("doc.txt").body(ByteStream::from_static(SECRET_TEXT));
+    let first = sealed.send().await.unwrap().version_id().unwrap().to_string();
+    drop(s.client());
+
+    let none = s.another_with(|c| c.passwords.clear()).await;
+    let c = none.client();
+    // sealed names stay out of listings; a key among them needs the key
+    let r = c.get_object().bucket("box").key("doc.txt").send().await;
+    assert_eq!(code(r), "AccessDenied");
+    let listed = c.list_objects_v2().bucket("box").send().await.unwrap();
+    assert!(listed.contents().is_empty());
+    // a new name beside sealed ones: only the key can compare them
+    let r = c.put_object().bucket("box").key("new.txt").body(ByteStream::from_static(b"x")).send().await;
+    assert_eq!(code(r), "AccessDenied");
+
+    // a container whose names are plain but content sealed: written with
+    // the library and a key, as the command line's `cp --seal` does
+    let path = none.data().join("plain.amqhora");
+    {
+        let ct = amqhora::Container::create(&path, amqhora::CreateOptions::new()).unwrap();
+        ct.encryption().add_password("pw", "").unwrap();
+        let f = ct.create_file(amqhora::Id::ROOT, "doc.txt").unwrap();
+        ct.write(f, SECRET_TEXT, "text/plain", amqhora::VersionOptions::new().sealed(true)).unwrap();
+        ct.close().unwrap();
+    }
+    let r = c.get_object().bucket("plain").key("doc.txt").send().await;
+    assert_eq!(code(r), "AccessDenied");
+    let r = reqwest::Client::new()
+        .get(format!("{}/dav/plain/doc.txt", none.url()))
+        .basic_auth(ACCESS_KEY, Some(SECRET_KEY))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+    c.put_object().bucket("plain").key("doc.txt").body(ByteStream::from_static(b"new and plain")).send().await.unwrap();
+    assert_eq!(get(&c, "plain", "doc.txt").await.0, b"new and plain");
+    let _ = first;
+}

@@ -16,15 +16,33 @@
 //! returns is committed, as before. If the commit fails, every write of the
 //! group fails. A read through the library's own connection sees only
 //! committed state, since it commits an open group first.
+//!
+//! A write that fails while others are in its group commits them first: its
+//! checks saw their changes, so its error holds only if they commit, and it
+//! returns the commit's error if they do not. If SQLite rolls back the whole
+//! transaction after a failed statement (it may on `SQLITE_FULL`, `IOERR`,
+//! `BUSY`, `NOMEM` or `INTERRUPT`), the group fails at once.
 
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::container::{Container, Inner};
 use crate::error::{Db, Error, Result};
+
+/// Numbers the threads that take a container's lock, from 1.
+static THREADS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static THREAD: u64 = THREADS.fetch_add(1, Ordering::Relaxed) + 1;
+}
+
+/// The number of the calling thread.
+pub(crate) fn thread_number() -> u64 {
+    THREAD.with(|t| *t)
+}
 
 /// The most writes one commit takes.
 const MAX_GROUP: usize = 64;
@@ -47,6 +65,11 @@ pub(crate) struct Groups {
     commit_ns: AtomicU64,
     /// The number of the last group begun.
     begun: AtomicU64,
+    /// The thread (`thread_number`) that runs the callback of a
+    /// `write_from_with` or `create_file_from_with`, 0 if none does.
+    pub(crate) then_thread: AtomicU64,
+    /// Whether that callback called the container.
+    pub(crate) then_called: AtomicBool,
     /// Writes and commits so far, for the tests.
     writes: AtomicU64,
     commits: AtomicU64,
@@ -131,18 +154,38 @@ impl Container {
     /// whoever takes the lock then sees only committed state and may begin
     /// a transaction. A panic inside an operation rolled its transaction
     /// back, so a poisoned lock is safe to take.
-    pub(crate) fn guard(&self) -> MutexGuard<'_, Inner> {
-        let mut inner = self.guard_joining();
+    pub(crate) fn guard(&self) -> Result<MutexGuard<'_, Inner>> {
+        let mut inner = self.guard_joining()?;
         // a failed commit fails the writes of the group, which learn it
         let _ = self.settle(&mut inner);
-        inner
+        Ok(inner)
     }
 
     /// Takes the container's lock without committing an open group, for
     /// work that may run inside it: the checks a write makes before it
     /// reads its content, and the temporary tables it stages content in.
-    pub(crate) fn guard_joining(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    ///
+    /// Fails with [`Error::InvalidArgument`] on the thread that runs the
+    /// callback of a `write_from_with`: the callback runs under the lock,
+    /// so it would wait for itself. A group whose transaction SQLite rolled
+    /// back (on `SQLITE_FULL`, `IOERR`, `BUSY`, `NOMEM` or `INTERRUPT` it may)
+    /// fails at once: the next write would otherwise run outside a
+    /// transaction and commit on its own.
+    pub(crate) fn guard_joining(&self) -> Result<MutexGuard<'_, Inner>> {
+        let then = self.groups.then_thread.load(Ordering::SeqCst);
+        if then != 0 && then == thread_number() {
+            self.groups.then_called.store(true, Ordering::SeqCst);
+            return Err(Error::InvalidArgument(
+                "the function of write_from_with or create_file_from_with called its container, whose lock it runs \
+                 under"
+                    .into(),
+            ));
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if inner.group.is_some() && inner.conn.is_autocommit() {
+            let _ = self.settle(&mut inner);
+        }
+        Ok(inner)
     }
 
     /// Runs `body` as one write: in a savepoint of the open group, or of a
@@ -160,8 +203,9 @@ impl Container {
     ) -> Result<T> {
         self.groups.waiting.fetch_add(1, Ordering::SeqCst);
         drop(coming);
-        let mut inner = self.guard_joining();
+        let inner = self.guard_joining();
         self.groups.waiting.fetch_sub(1, Ordering::SeqCst);
+        let mut inner = inner?;
         let number = match &inner.group {
             Some(g) => g.number,
             None => {
@@ -197,6 +241,9 @@ impl Container {
             }
             Err(e) => Err(e),
         };
+        // SQLite rolled back the whole transaction, the others' writes with
+        // it: the group fails at once
+        let broken = inner.group.is_some() && inner.conn.is_autocommit();
         let members = match &mut inner.group {
             Some(g) => {
                 g.members += usize::from(outcome.is_ok());
@@ -204,9 +251,17 @@ impl Container {
             }
             None => 0,
         };
+        if outcome.is_err() && !broken && members > 0 {
+            // its checks saw the writes of the others, not yet committed:
+            // its error holds only if they commit; if not, it fails with them
+            let committed = self.settle(&mut inner);
+            drop(inner);
+            committed?;
+            return outcome;
+        }
         let others = self.groups.waiting.load(Ordering::SeqCst) + self.groups.coming.load(Ordering::SeqCst);
         // a group without a write in it has nobody to commit it later
-        if members > 0 && members < MAX_GROUP && others > 0 {
+        if !broken && members > 0 && members < MAX_GROUP && others > 0 {
             // a write that comes commits, or whoever takes the lock after it,
             // or a write of the group that waited long enough
             drop(inner);
@@ -227,7 +282,7 @@ impl Container {
             if let Some(r) = self.groups.wait(number, self.groups.patience()) {
                 return r;
             }
-            let mut inner = self.guard_joining();
+            let mut inner = self.guard_joining()?;
             if inner.group.as_ref().is_some_and(|g| g.number == number) {
                 let _ = self.settle(&mut inner);
             }
@@ -252,6 +307,13 @@ impl Container {
         committed
     }
 
+    /// Makes writes wait `d` for their group's commit before they commit it
+    /// themselves (at most `MAX_WAIT`), as if commits took that long.
+    #[cfg(test)]
+    pub(crate) fn assume_commits_take(&self, d: Duration) {
+        self.groups.commit_ns.store(u64::try_from(d.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
     /// How many writes succeeded through [`Container::grouped`] so far, and in
     /// how many commits.
     #[cfg(any(test, feature = "testing"))]
@@ -262,9 +324,19 @@ impl Container {
 
     /// Runs `body` in a read transaction, or inside the open group: for the
     /// checks a write makes before it reads its content, which it makes
-    /// again when it commits.
-    pub(crate) fn view_joining<T>(&self, body: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
-        let mut inner = self.guard_joining();
-        if inner.group.is_some() { body(&inner) } else { inner.transaction(false, body) }
+    /// again when it commits. If `body` fails inside the group, the group is
+    /// committed first, so that the error holds against committed state: if
+    /// the commit fails, `body` runs again, in a read transaction.
+    pub(crate) fn view_joining<T>(&self, body: impl Fn(&Inner) -> Result<T>) -> Result<T> {
+        let mut inner = self.guard_joining()?;
+        if inner.group.is_none() {
+            return inner.transaction(false, body);
+        }
+        match body(&inner) {
+            Err(e) if self.settle(&mut inner).is_ok() => Err(e),
+            // the checks saw writes of the group that are gone: check again
+            Err(_) => inner.transaction(false, body),
+            ok => ok,
+        }
     }
 }

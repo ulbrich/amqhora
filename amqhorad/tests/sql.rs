@@ -262,7 +262,7 @@ async fn writers_queue() {
 // file's write lock for ever.
 #[tokio::test]
 async fn idle_streams_end() {
-    let s = Server::start_with(|c| c.sql_stream_timeout = std::time::Duration::from_millis(300)).await;
+    let s = Server::start_with(|c| c.sql_limits.idle = std::time::Duration::from_millis(300)).await;
     s.client().create_bucket().bucket("box").send().await.unwrap();
     let q = Sql::new(&s, "box");
     q.ok("CREATE TABLE x_s (v INTEGER)").await;
@@ -683,4 +683,228 @@ async fn deferred_keys_fail_their_own_statement() {
         assert_eq!(r[0]["type"], if n % 4 == 0 { "error" } else { "ok" }, "{n}: {r:?}");
     }
     assert_eq!(q.ok("SELECT count(*) FROM x_t").await["rows"][0][0]["value"], "24");
+}
+
+// A conflict under `OR ROLLBACK`, or in a column declared `ON CONFLICT
+// ROLLBACK`, rolls back SQLite's whole transaction, which in a group holds
+// the others' writes too. Nothing may then commit in part: a pipeline that
+// is told it failed left no row behind, and one that is told it succeeded
+// left all of its rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn rollback_on_conflict_commits_nothing_in_part() {
+    let (_s, _c, q) = setup().await;
+    q.ok("CREATE TABLE x_t (id INTEGER PRIMARY KEY, v TEXT)").await;
+    q.ok("CREATE TABLE x_r (id INTEGER PRIMARY KEY ON CONFLICT ROLLBACK, v TEXT)").await;
+    q.ok("INSERT INTO x_t VALUES (0, 'taken')").await;
+    q.ok("INSERT INTO x_r VALUES (0, 'taken')").await;
+
+    // alone, in autocommit and in a transaction: the statement after the
+    // conflict must not commit by itself
+    let alone = [
+        json!([{"type": "execute", "stmt": {"sql": "INSERT INTO x_t VALUES (1, 'a')"}},
+               {"type": "execute", "stmt": {"sql": "INSERT OR ROLLBACK INTO x_t VALUES (0, 'dup')"}},
+               {"type": "execute", "stmt": {"sql": "INSERT INTO x_t VALUES (2, 'b')"}},
+               {"type": "close"}]),
+        json!([{"type": "execute", "stmt": {"sql": "INSERT INTO x_t VALUES (3, 'a')"}},
+               {"type": "execute", "stmt": {"sql": "INSERT INTO x_r VALUES (0, 'dup')"}},
+               {"type": "execute", "stmt": {"sql": "INSERT INTO x_t VALUES (4, 'b')"}},
+               {"type": "close"}]),
+        txn(&["INSERT INTO x_t VALUES (5, 'a')".into(), "INSERT INTO x_r VALUES (0, 'dup')".into()]),
+    ];
+    for p in alone {
+        let (status, body) = q.pipeline(None, p.clone()).await;
+        assert_ne!(status, 200, "{p}: {body}");
+    }
+    let rows = q.ok("SELECT count(*) FROM x_t WHERE id > 0").await;
+    assert_eq!(rows["rows"][0][0]["value"], "0", "nothing committed in part");
+
+    // at once with others: each pipeline's answer matches what is stored
+    let q = std::sync::Arc::new(q);
+    let tasks: Vec<_> = (1..=48)
+        .map(|n: i64| {
+            let q = q.clone();
+            tokio::spawn(async move {
+                let mut stmts = vec![json!({"sql": format!("INSERT INTO x_t VALUES ({}, 'a')", n * 10)})];
+                if n % 8 == 0 {
+                    stmts.push(json!({"sql": "INSERT OR ROLLBACK INTO x_t VALUES (0, 'dup')"}));
+                }
+                stmts.push(json!({"sql": format!("INSERT INTO x_t VALUES ({}, 'b')", n * 10 + 1)}));
+                let mut requests: Vec<Value> = stmts.iter().map(|s| json!({"type": "execute", "stmt": s})).collect();
+                requests.push(json!({"type": "close"}));
+                (n, q.pipeline(None, Value::Array(requests)).await)
+            })
+        })
+        .collect();
+    for t in tasks {
+        let (n, (status, body)) = t.await.unwrap();
+        let rows = q.ok(&format!("SELECT count(*) FROM x_t WHERE id / 10 = {n}")).await;
+        let stored = rows["rows"][0][0]["value"].as_str().unwrap().to_string();
+        if status == 200 {
+            let results = body["results"].as_array().unwrap();
+            assert!(results.iter().all(|r| r["type"] == "ok"), "{n}: {body}");
+            assert_eq!(stored, "2", "{n}: told it succeeded");
+        } else {
+            assert_eq!(stored, "0", "{n}: told it failed ({status}: {body})");
+        }
+        if n % 8 == 0 {
+            assert_ne!(status, 200, "{n}: its own conflict rolled it back: {body}");
+        }
+    }
+}
+
+fn ms(n: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(n)
+}
+
+/// Begins a write transaction in a new stream; its baton.
+async fn begin_write(q: &Sql, table: &str) -> String {
+    let exec = |sql: &str| json!({"type": "execute", "stmt": {"sql": sql}});
+    let insert = format!("INSERT INTO {table} VALUES (1)");
+    let (_, body) = q.pipeline(None, json!([exec("BEGIN IMMEDIATE"), exec(&insert)])).await;
+    assert_eq!(body["results"][1]["type"], "ok", "{body}");
+    body["baton"].as_str().unwrap().to_string()
+}
+
+// A bucket's container may lower the idle time of a stream through its
+// property `amqhorad.sql_idle_seconds`, never raise it; a value that is not
+// a positive integer is ignored.
+#[tokio::test]
+async fn a_container_lowers_the_idle_time() {
+    let dir = tempfile::tempdir().unwrap();
+    for (bucket, value) in [("short", "1"), ("long", "99999"), ("text", "soon")] {
+        let c = amqhora::Container::create(dir.path().join(format!("{bucket}.amqhora")), amqhora::CreateOptions::new())
+            .unwrap();
+        c.properties().set("amqhorad.sql_idle_seconds", value).unwrap();
+        c.close().unwrap();
+    }
+    let s = Server::start_with(|c| {
+        c.data = dir.path().to_path_buf();
+        c.sql_limits.idle = ms(30_000);
+    })
+    .await;
+    let exec = |sql: &str| json!({"type": "execute", "stmt": {"sql": sql}});
+    let mut batons = Vec::new();
+    for bucket in ["short", "long", "text"] {
+        let q = Sql::new(&s, bucket);
+        q.ok("CREATE TABLE x_t (v INTEGER)").await;
+        batons.push((q, begin_write(&Sql::new(&s, bucket), "x_t").await));
+    }
+    tokio::time::sleep(ms(1500)).await;
+    let (short, baton) = &batons[0];
+    assert_eq!(short.pipeline(Some(baton), json!([exec("COMMIT")])).await.0, 400, "the stream has ended");
+    short.ok("INSERT INTO x_t VALUES (2)").await;
+    for (q, baton) in &batons[1..] {
+        let (status, body) = q.pipeline(Some(baton), json!([exec("COMMIT"), {"type": "close"}])).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["results"][0]["type"], "ok", "{body}");
+    }
+}
+
+// A transaction that holds the writer ends after the longest time, even if
+// its client keeps sending pipelines; one statement that runs longer is
+// interrupted, and nothing else of its pipeline runs.
+#[tokio::test]
+async fn write_transactions_end_after_their_time() {
+    let s = Server::start_with(|c| c.sql_limits.tx_max = ms(400)).await;
+    s.client().create_bucket().bucket("box").send().await.unwrap();
+    let q = Sql::new(&s, "box");
+    q.ok("CREATE TABLE x_t (v INTEGER)").await;
+    let exec = |sql: &str| json!({"type": "execute", "stmt": {"sql": sql}});
+    let mut baton = begin_write(&q, "x_t").await;
+    let started = std::time::Instant::now();
+    let error = loop {
+        let (status, body) = q.pipeline(Some(&baton), json!([exec("SELECT 1")])).await;
+        assert_eq!(status, 200, "{body}");
+        if body["results"][0]["type"] == "error" {
+            break body["results"][0]["error"].clone();
+        }
+        assert!(started.elapsed() < ms(2000), "the transaction should have ended");
+        baton = body["baton"].as_str().unwrap().to_string();
+        tokio::time::sleep(ms(50)).await;
+    };
+    assert_eq!(error["code"], "TRANSACTION_TIMEOUT", "{error}");
+    q.ok("INSERT INTO x_t VALUES (2)").await;
+
+    let long = "INSERT INTO x_t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT i FROM n";
+    let started = std::time::Instant::now();
+    let (_, body) =
+        q.pipeline(None, json!([exec("BEGIN"), exec(long), exec("INSERT INTO x_t VALUES (3)"), exec("COMMIT")])).await;
+    assert!(started.elapsed() < ms(2000));
+    for i in 1..4 {
+        assert_eq!(body["results"][i]["error"]["code"], "TRANSACTION_TIMEOUT", "{i}: {body}");
+    }
+    assert_eq!(q.ok("SELECT group_concat(v) FROM x_t").await["rows"][0][0]["value"], "2");
+}
+
+// A cursor whose client reads nothing for a while ends with an error line
+// and frees its thread. Meanwhile it holds one of the bucket's SQL tasks,
+// but S3 does not wait for it.
+#[tokio::test]
+async fn unread_cursors_end() {
+    let s = Server::start_with(|c| {
+        c.sql_limits.cursor_wait = ms(1000);
+        c.sql_limits.bucket_tasks = 1;
+    })
+    .await;
+    let c = s.client();
+    c.create_bucket().bucket("box").send().await.unwrap();
+    let q = Sql::new(&s, "box");
+    q.ok("CREATE TABLE x_t (v INTEGER)").await;
+    let many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000000) SELECT i FROM n";
+    let r = q
+        .http
+        .post(format!("{}/v3/cursor", q.url))
+        .bearer_auth(SECRET_KEY)
+        .json(&json!({"baton": null, "batch": {"steps": [{"stmt": {"sql": many}}]}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let started = std::time::Instant::now();
+    let q = std::sync::Arc::new(q);
+    let waiting = {
+        let q = q.clone();
+        tokio::spawn(async move { q.ok("SELECT 1").await })
+    };
+    for i in 0..5 {
+        c.put_object().bucket("box").key(format!("k{i}")).body(ByteStream::from_static(b"x")).send().await.unwrap();
+    }
+    assert!(!waiting.is_finished(), "S3 waits for no SQL, but the pipeline waits for the cursor");
+    waiting.await.unwrap();
+    assert!(started.elapsed() >= ms(500), "the pipeline waited for the cursor: {:?}", started.elapsed());
+    let text = r.text().await.unwrap();
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(last["type"], "error", "{last}");
+    assert_eq!(last["error"]["code"], "CURSOR_TIMEOUT", "{last}");
+    assert!(text.lines().count() < 3_000_000);
+}
+
+// The server's own tables (ETags, headers) may be read, not changed: S3
+// trusts what they hold and needs them to write.
+#[tokio::test]
+async fn the_servers_tables_are_read_only() {
+    let (_s, c, q) = setup().await;
+    let put = c.put_object().bucket("box").key("a.txt").body(ByteStream::from_static(b"x")).send().await.unwrap();
+    let etag = put.e_tag().unwrap().to_string();
+    for sql in [
+        "UPDATE x_amqhorad_objects SET etag = 'forged'",
+        "DELETE FROM x_amqhorad_objects",
+        "INSERT INTO x_amqhorad_headers (version_id, cache_control) SELECT version_id, 'x' FROM x_amqhorad_objects",
+        "UPDATE X_AMQHORAD_HEADERS SET metadata = NULL",
+        "DROP TABLE x_amqhorad_objects",
+        "DROP TABLE x_amqhorad_headers",
+        "ALTER TABLE x_amqhorad_objects ADD COLUMN x INTEGER",
+        "CREATE INDEX x_i ON x_amqhorad_objects (etag)",
+        "CREATE TABLE x_amqhorad_mine (id INTEGER)",
+    ] {
+        let m = q.err(sql).await;
+        assert!(!m.is_empty(), "{sql}");
+    }
+    let r = q.ok("SELECT etag FROM x_amqhorad_objects").await;
+    assert_eq!(format!("\"{}\"", r["rows"][0][0]["value"].as_str().unwrap()), etag);
+    let head = c.head_object().bucket("box").key("a.txt").send().await.unwrap();
+    assert_eq!(head.e_tag(), Some(etag.as_str()));
+    c.put_object().bucket("box").key("b.txt").body(ByteStream::from_static(b"y")).send().await.unwrap();
+    // other tables x_… stay the app's
+    q.ok("CREATE TABLE x_amqhoradish (id INTEGER)").await;
 }

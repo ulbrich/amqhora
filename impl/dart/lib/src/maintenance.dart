@@ -36,6 +36,38 @@ const _extensionForeignKeySql =
     'OR count(*) <> (SELECT count(*) FROM pragma_table_info(parent) WHERE pk > 0) '
     'ORDER BY tbl, id DESC';
 
+/// Every text value of the core tables that operations read as text, but
+/// those of `meta` (which opening checks) and those that CHECK constraints
+/// confine to ASCII (which `quick_check` checks): the column, the row (its ID
+/// or key in hex, or the name of an extension table) and the bytes. SQLite
+/// has no test for UTF-8, so the library does it.
+const _textSql =
+    "SELECT 'container_properties.key' AS col, lower(hex(key)) AS row, CAST(key AS BLOB) AS text "
+    'FROM container_properties '
+    "UNION ALL SELECT 'container_properties.value', lower(hex(key)), CAST(value AS BLOB) FROM container_properties "
+    "UNION ALL SELECT 'nodes.name', lower(hex(id)), CAST(name AS BLOB) FROM nodes WHERE typeof(name) = 'text' "
+    "UNION ALL SELECT 'nodes.role', lower(hex(id)), CAST(role AS BLOB) FROM nodes WHERE typeof(role) = 'text' "
+    "UNION ALL SELECT 'versions.media_type', lower(hex(id)), CAST(media_type AS BLOB) FROM versions "
+    "UNION ALL SELECT 'versions.comment', lower(hex(id)), CAST(comment AS BLOB) FROM versions "
+    "WHERE typeof(comment) = 'text' "
+    "UNION ALL SELECT 'versions.created_by', lower(hex(id)), CAST(created_by AS BLOB) FROM versions "
+    "WHERE typeof(created_by) = 'text' "
+    "UNION ALL SELECT 'node_properties.key', lower(hex(node_id)) || ' ' || lower(hex(key)), CAST(key AS BLOB) "
+    'FROM node_properties '
+    "UNION ALL SELECT 'node_properties.value', lower(hex(node_id)) || ' ' || lower(hex(key)), CAST(value AS BLOB) "
+    "FROM node_properties WHERE typeof(value) = 'text' "
+    "UNION ALL SELECT 'extension_tables.purpose', lower(hex(name)), CAST(purpose AS BLOB) FROM extension_tables "
+    "UNION ALL SELECT 'extension_tables.owner', lower(hex(name)), CAST(owner AS BLOB) FROM extension_tables "
+    "WHERE typeof(owner) = 'text' "
+    "UNION ALL SELECT 'encryption_keys.kdf_params', lower(hex(id)), CAST(kdf_params AS BLOB) FROM encryption_keys "
+    "WHERE typeof(kdf_params) = 'text' "
+    "UNION ALL SELECT 'encryption_keys.label', lower(hex(id)), CAST(label AS BLOB) FROM encryption_keys "
+    "WHERE typeof(label) = 'text' "
+    "UNION ALL SELECT 'signatures.signer', lower(hex(id)), CAST(signer AS BLOB) FROM signatures "
+    "WHERE typeof(signer) = 'text' "
+    "UNION ALL SELECT 'tombstones.version', lower(hex(id)), CAST(version AS BLOB) FROM tombstones "
+    "WHERE typeof(version) = 'text'";
+
 /// What [AmqhoraMaintenance.check] finds wrong with a container file.
 enum AmqhoraProblemKind {
   /// `PRAGMA integrity_check` reports damage of the SQLite file itself.
@@ -72,7 +104,13 @@ enum AmqhoraProblemKind {
   /// A foreign key from an extension table to a core table that does not
   /// refer to that table's primary key or lacks `ON DELETE CASCADE` (R12):
   /// it could block a delete or a merge.
-  extensionForeignKey('extension_foreign_key');
+  extensionForeignKey('extension_foreign_key'),
+
+  /// Text in a core table that is not UTF-8, where the operations that read
+  /// it fail with `CORRUPT` (R10): a node's name, a property, a version's
+  /// media type, and so on; one problem per value.
+  /// [AmqhoraMaintenance.repair] leaves it alone.
+  invalidText('invalid_text');
 
   const AmqhoraProblemKind(this.value);
 
@@ -117,7 +155,7 @@ extension _Maintenance on AmqhoraContainer {
         for (final detail in _brokenReferences(row['name'] as Uint8List))
           AmqhoraProblem(AmqhoraProblemKind.foreignKey, detail),
       for (final row in _select(_unreachableSql))
-        AmqhoraProblem(AmqhoraProblemKind.unreachableNode, 'node ${_id(row['id'])}'),
+        AmqhoraProblem(AmqhoraProblemKind.unreachableNode, 'node ${_storedId(row['id'])}'),
       for (final row in _select(
         'SELECT hash FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash) ORDER BY hash',
       ))
@@ -137,6 +175,12 @@ extension _Maintenance on AmqhoraContainer {
       ])
         for (final row in _select(sql))
           AmqhoraProblem(kind, decodeUtf8(row['detail'] as Uint8List, allowMalformed: true)),
+      // sorted here, not by SQLite: the order of a compound query is not defined
+      for (final detail in [
+        for (final row in _select(_textSql))
+          if (!_isUtf8(row['text'] as Uint8List? ?? Uint8List(0))) '${row['col']} of ${row['row']} is not UTF-8',
+      ]..sort())
+        AmqhoraProblem(AmqhoraProblemKind.invalidText, detail),
     ];
     if (content) {
       for (final row in _select('SELECT hash, size, compression, encryption FROM blobs ORDER BY hash')) {
@@ -154,8 +198,29 @@ extension _Maintenance on AmqhoraContainer {
     return problems;
   });
 
+  /// A stored ID for people: as an ID if it is 16 bytes, else its bytes in
+  /// hex (those of text, none of a number).
+  static String _storedId(Object? value) => switch (value) {
+    Uint8List(length: 16) => '${NodeId.fromBytes(value)}',
+    Uint8List() => _hex(value),
+    String() => _hex(utf8.encode(value)),
+    _ => '',
+  };
+
+  static bool _isUtf8(Uint8List bytes) {
+    try {
+      utf8.decode(bytes);
+      return true;
+    } on FormatException {
+      return false;
+    }
+  }
+
   List<AmqhoraProblem> _repair({bool content = true}) {
     _transaction(() {
+      // the time of the change, as every write reads it once, though repair
+      // records none: a clock sees the same reads in all four libraries
+      _now();
       final missing = _missingIndexes();
       if (missing.isNotEmpty) {
         _clearStatements(); // compiled without the indexes
@@ -206,23 +271,18 @@ extension _Maintenance on AmqhoraContainer {
     }
   }
 
-  /// A row of `PRAGMA foreign_key_check` for people. Tables without row IDs
-  /// (`node_properties`) have none, so the row is named by its key.
+  /// A row of `PRAGMA foreign_key_check` for people, worded as in every
+  /// library. Tables without row IDs (`node_properties`) have none: `null`.
   String _brokenReference(Row row) {
-    final table = row['table'] as String, parent = row['parent'] as String;
-    if (row['rowid'] != null) return '$table row ${row['rowid']} refers to a missing $parent';
-    final fk = [
-      for (final r in _select('SELECT "from", "to" FROM pragma_foreign_key_list(?) WHERE id = ?', [table, row['fkid']]))
-        (r['from'] as String, r['to'] as String),
-    ];
-    final columns = fk.map((c) => c.$1).join(', ');
-    return 'a row of $table refers to a missing $parent ($columns → ${fk.map((c) => c.$2).join(', ')})';
+    final rowid = row['rowid'];
+    return '${row['table']} row ${rowid is int ? rowid : 'null'} refers to a missing ${row['parent']}';
   }
 
   /// Why a blob's chunks do not make up its content, or `null` if they do.
   /// One chunk at a time is in memory.
   String? _blobDamage(Uint8List hash, int size, {required bool sealed, required bool compressed}) {
     if (compressed) return null; // a newer format version; reading reports it
+    if (hash.length != 32) return 'the hash is not 32 bytes long';
     final key = sealed ? _key : null;
     final hashing = key == null ? Sha256Hasher() : Sha256Hasher.hmac(key.content);
     var total = 0;

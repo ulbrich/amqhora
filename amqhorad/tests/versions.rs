@@ -256,3 +256,63 @@ async fn version_listings_group_by_delimiter() {
     assert_eq!(prefixes, ["f/"]);
     assert_eq!(page_items(&rest).len(), 1);
 }
+
+// A folder's marker (`dir/`) is listed by ListObjectVersions as by
+// ListObjects: one version with the ID `null`. Folders a write made on the
+// way have none.
+#[tokio::test]
+async fn folder_markers_have_one_version() {
+    let (_s, c) = setup().await;
+    c.put_object().bucket("box").key("dir/").send().await.unwrap();
+    put(&c, "made/on/the-way.txt", b"x").await;
+    let objects: Vec<String> = c
+        .list_objects_v2()
+        .bucket("box")
+        .send()
+        .await
+        .unwrap()
+        .contents()
+        .iter()
+        .map(|o| o.key().unwrap().to_string())
+        .collect();
+    assert_eq!(objects, ["dir/", "made/on/the-way.txt"]);
+    let listed = versions(&c, "").await;
+    let keys: Vec<(&str, &str)> = listed.iter().map(|(k, v, _, _)| (k.as_str(), v.as_str())).collect();
+    assert_eq!(keys[0], ("dir/", "null"));
+    assert_eq!(keys.iter().map(|k| k.0).collect::<Vec<_>>(), objects);
+    assert!(listed[0].2, "the marker is its latest version");
+    // with a delimiter, a common prefix as in ListObjects
+    let out = c.list_object_versions().bucket("box").delimiter("/").send().await.unwrap();
+    let prefixes: Vec<_> = out.common_prefixes().iter().map(|p| p.prefix().unwrap()).collect();
+    assert_eq!(prefixes, ["dir/", "made/"]);
+}
+
+// The server keeps a file's keep_copies as it is: a file it makes keeps
+// every version, one made elsewhere keeps what its setting says (the
+// format's default: none before the current one). A version gone that way
+// is gone from the listing and from reads.
+#[tokio::test]
+async fn versions_kept_as_the_file_says() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let ct = amqhora::Container::create(dir.path().join("box.amqhora"), amqhora::CreateOptions::new()).unwrap();
+        let f = ct.create_file(amqhora::Id::ROOT, "theirs.txt").unwrap();
+        ct.write(f, b"one", "text/plain", amqhora::VersionOptions::new()).unwrap();
+    }
+    let s = Server::start_in(dir).await;
+    let c = s.client();
+    let first =
+        c.list_object_versions().bucket("box").send().await.unwrap().versions()[0].version_id().unwrap().to_string();
+    put(&c, "theirs.txt", b"two").await;
+    put(&c, "theirs.txt", b"three").await;
+    put(&c, "ours.txt", b"one").await;
+    put(&c, "ours.txt", b"two").await;
+    let listed = versions(&c, "").await;
+    let count = |k: &str| listed.iter().filter(|e| e.0 == k).count();
+    assert_eq!(count("ours.txt"), 2);
+    assert_eq!(count("theirs.txt"), 1, "{listed:?}");
+    assert_eq!(body(&c, "theirs.txt", Some(&first)).await, Err("NoSuchVersion".into()));
+    let ct = amqhora::Container::open(s.data().join("box.amqhora"), amqhora::OpenOptions::new()).unwrap();
+    assert_eq!(ct.node_at("theirs.txt").unwrap().keep_copies, Some(0), "the server leaves the setting alone");
+    assert_eq!(ct.node_at("ours.txt").unwrap().keep_copies, None);
+}

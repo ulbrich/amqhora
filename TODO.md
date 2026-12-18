@@ -13,7 +13,13 @@ for history `log`, `show`, `diff`, `revert` and `checkout`, `trash` with
 `tables`, `search`, for exchange `export`, `import` and `merge`, for
 maintenance `check`, `repair`, `compact`, `clean-copy` and `backup`, and
 `mcp` for LLM agents), with `host:` and `ssh:` locations and `mv` between
-them and the container, is in `cli/`.
+them and the container, is in `cli/`. Next:
+
+- **A search on a read-only container:** every library brings
+  `cache_search` up to date before a query, which writes, so a read-only
+  container cannot search and `amqhora mcp --read-only` offers no `search`
+  tool. A query that uses the index as it is (and says when it is stale)
+  would allow both.
 
 ## Server (amqhorad)
 
@@ -31,6 +37,19 @@ are in `amqhorad/`. Next:
   after it commits, which amqhorad points at the queue. It is new library
   API, so all four libraries; decide after a run of the mixed load on a
   machine that stays awake shows the split.
+- **Cursors that read slowly:** SQL has limits (`amqhorad/README.md`,
+  "Limits"), but a cursor whose client fetches at least every 30 s keeps
+  its blocking thread and one of the bucket's SQL tasks without end; read
+  cursors have no total lifetime. A cursor that reads one batch per fetch
+  would end that, but rusqlite's rows borrow the statement and the
+  connection, so it needs another design. Also run `make bench` again: the
+  8 SQL tasks per bucket may cap group commit.
+- **`locks.json`** (decide): shared locks are unlimited, and every LOCK
+  rewrites and fsyncs the whole file while holding a mutex in async code.
+  Suggested: at most 16 shared locks per path, 1,000 per account, 10,000 in
+  all (507 beyond); a snapshot under the mutex, written by one task outside
+  it, so that many LOCKs share one fsync; temporary file, rename, fsync of
+  the folder.
 
 ## Search index
 
@@ -41,6 +60,15 @@ are in `amqhorad/`. Next:
   test in all four implementations.
 
 ## Other
+
+- **Group commit in Kotlin:** a streamed write's first checks can see a
+  grouped write that is not committed yet, so it can fail with, say,
+  `NAME_TAKEN` for a name whose write then fails to commit. Go and Rust
+  check again after a failed commit; Kotlin does not yet.
+- **The callback guard of Kotlin and Dart** finds a recursive common table
+  expression by the shape of its program (`EXPLAIN`), since SQLite treats a
+  self-reference as recursive without the keyword. Check it again with each
+  new SQLite version.
 
 - **Statements recompiled on every call in Go and Kotlin:** SQLite
   recompiles cached statements for every new value bound once they were

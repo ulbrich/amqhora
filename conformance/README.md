@@ -21,10 +21,11 @@ results.
 | `copy.json` | Copies of files and folders (with content, tree and version operations in between) |
 | `metadata.json` | Node properties, the register of extension tables and full-text search (with content and tree operations in between) |
 | `exchange.json` | Import of ZIP files and SQLite Archives, export to ZIP, SQLite Archive and a folder (below) |
+| `open.json` | Opening damaged and foreign files: rules R8–R10 and R12 (below) |
 | `merge.json` | Merging two copies of a container (below) |
 | `crypto.json` | Test vectors of the cryptography (below) |
 
-All files but `merge.json` and `crypto.json` have the same format.
+All files but `open.json`, `merge.json` and `crypto.json` have the same format.
 
 ## Format
 
@@ -300,6 +301,75 @@ damaged or unsupported archive (Go `ErrDamagedArchive`, Rust
 `TOO_LARGE_FOR_ZIP`, an export a ZIP file without ZIP64 cannot hold (Go
 `ErrTooLargeForZIP`, Rust `Error::TooLargeForZip`, Kotlin
 `TooLargeForZipException`, Dart a `FileSystemException`).
+
+## `open.json`
+
+Opening a file that another program damaged or wrote (SPECIFICATION 5, rules
+R8–R10 and R12). Unlike every other file, the expected outcomes here do not
+come from the model, which has no bytes, schema or `meta`: they are written by
+hand from SPECIFICATION.md's rules in `spec/OpenVectors.lean`, like the
+archives of `exchange.json`. The model gives only the results of the steps
+around them and the final dump.
+
+```json
+{ "name": "nodes_parent missing", "rule": "R9", "created_at": 1700000000000, "chunk_size": 4194304,
+  "setup": [ { "op": "create_folder", … , "expect": "ok" } ],
+  "damage": [ { "sql": "DROP INDEX nodes_parent" } ],
+  "expect": "ok",
+  "check": ["missing_index"], "after": [ … ], "final": { … } }
+```
+
+To run a case:
+
+1. Create a container in a new file, with the clock, ID source and random
+   source of the other files (above), and run the steps of `setup` as there,
+   numbered from 1. All of them succeed. Close the container.
+2. Do what `damage` lists, in order. Each item has one key:
+   - `sql`: an SQL statement. All `sql` items of a case run in order on one
+     plain SQLite connection to the file, opened before the first and closed
+     after the last, so that a `PRAGMA` holds for the statements after it.
+     Open it with the driver's defaults and set nothing on it: no
+     `foreign_keys`, no `SQLITE_DBCONFIG_DEFENSIVE` (it would refuse `PRAGMA
+     writable_schema = ON`), not the library's own connection. The statements
+     set what they need (`PRAGMA writable_schema = ON`, `PRAGMA
+     ignore_check_constraints = ON`, `PRAGMA application_id = …`); none may
+     fail.
+   - `file`: hex; the file's whole content becomes these bytes (none for an
+     empty file).
+   - `truncate`: a number; the file is cut to that many bytes.
+
+   `sql` items always come before the others.
+3. Open the file with the library, with the same clock, ID and random sources
+   and Argon2id cost as in step 1, and compare with `expect`: `"ok"` or one of
+   `NOT_A_CONTAINER`, `UNSUPPORTED_VERSION`, `CORRUPT`. A case that does not
+   open ends here; it has no `check`, `after` or `final`.
+4. Run `check` with content (Go `Maintenance().Check(ctx, true)`; Rust,
+   Kotlin and Dart with `CheckOptions` or the argument `content` set to
+   true), take the kind of
+   each problem it reports, sort them by their bytes, and compare the list
+   with `check` (empty for a healthy file). The details are not compared.
+5. Run the steps of `after` on the opened container as in the other files,
+   numbered on from the last step of `setup` (the random stream of step
+   *n*), each with its `expect`; a failed one must change nothing. A
+   container opened anew is locked.
+6. Compare the canonical dump with `final`, as in the other files. Damage of
+   an `ok` case never changes what the dump shows, except text that is not
+   UTF-8 in a node property (key or value) or in the register of extension
+   tables, which the dump shows with U+FFFD. A case has `dump` instead of
+   `final` when the damage is text that is not UTF-8 where the dump reads it
+   strictly (a node's name, a version, a container property, a password's
+   label, a signer, a tombstone; SPECIFICATION R10): the dump must then fail
+   with that code (`CORRUPT`). Such a case has no steps in `after`.
+
+`rule` names the rule of SPECIFICATION 5 a case is about (`R8`, `R9`, `R10`
+or `R12`), for people. Some cases damage the same thing twice to pin the order
+of `open`'s checks (SPECIFICATION 5, the flowchart): `application_id`, then
+`user_version`, the schema, `PRAGMA quick_check`, `meta`, and last
+`min_reader_version`. Damaged `kdf_params` do not stop `open`: `unlock` with a
+password reports them (`CORRUPT`, SPECIFICATION 2.11), which `after` steps
+check. A damaged virtual table (an app's FTS5 table `x_…`, or `cache_search`)
+is not an error either: `open` checks such files table by table, skipping
+virtual tables (R10), and search rebuilds its index.
 
 ## `merge.json`
 

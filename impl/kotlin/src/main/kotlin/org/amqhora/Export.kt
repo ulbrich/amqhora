@@ -116,21 +116,6 @@ internal fun reservedName(name: String): Boolean {
     }
 }
 
-/** Whether a name can be a file name everywhere. */
-private fun portable(name: String): Boolean =
-    name.none { it in "\\:*?\"<>|" } && !name.endsWith('.') && !name.endsWith(' ') && !reservedName(name)
-
-/**
- * [name] with every code point replaced by its simple lowercase mapping (`UnicodeData.txt`, field 13), as
- * [Character.toLowerCase] of a code point gives it: one for one, without the rule for a final sigma, so `İ` (U+0130)
- * becomes `i`.
- */
-internal fun simpleLowercase(name: String): String {
-    val out = StringBuilder(name.length)
-    name.codePoints().forEach { out.appendCodePoint(Character.toLowerCase(it)) }
-    return out.toString()
-}
-
 /** Makes a new private folder (0700 where the file system has permissions) next to [path]. */
 private fun tempFolder(path: Path): Path {
     val dir = path.toAbsolutePath().parent ?: path.toAbsolutePath()
@@ -190,11 +175,11 @@ private fun writeNew(path: Path, content: ((ByteArray) -> Unit) -> Unit) {
 private fun Session.exportFolder(path: Path, items: List<ExportItem>) {
     val seen = HashSet<String>()
     for (item in items) {
-        if (!portable(item.path.substringAfterLast('/'))) {
+        if (!isPortableName(item.path.substringAfterLast('/'))) {
             throw UnportableNameException("the name of node ${item.id}")
         }
         // the parent's path is checked already, so a clash is between siblings
-        if (!seen.add(simpleLowercase(item.path))) {
+        if (!seen.add(portableNameKey(item.path))) {
             throw UnportableNameException("the name of node ${item.id} differs from another only in case")
         }
     }

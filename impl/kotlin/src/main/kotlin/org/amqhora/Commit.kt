@@ -17,8 +17,14 @@ import kotlin.concurrent.withLock
 // its transaction open for them. Each write runs in a savepoint of it, so a write that fails rolls back only itself.
 // The last write of a group commits, or any other call that takes the lock, or a write of the group that has waited
 // as long as a commit takes; the writes of the group return only then: a write that returns is committed. If the
-// commit fails, every write of the group fails. A read through the library's own connection sees only committed
-// state, since it commits an open group first. Container.grouped, Container.settle and Container.waitFor run it.
+// commit fails, every write of the group fails; so do they once SQLite rolls back the group's transaction by itself
+// (SQLITE_FULL, IOERR, NOMEM, BUSY, an interrupt, `OR ROLLBACK`), which its rollback hook tells (Session.rollbacks):
+// the group ends at once, and the next write begins a new one instead of running outside a transaction. A write that
+// fails while others are in its group commits them first: its checks saw their changes, so its error holds only if
+// they commit, and it fails with the commit's error if they do not. Waiting for the group's commit cannot be
+// interrupted: a write that returned early would not know whether it committed; an interrupt is kept for afterwards.
+// A read through the library's own connection sees only committed state, since it commits an open group first.
+// Container.grouped, Container.settle and Container.waitFor run it.
 
 /** The most writes one commit takes. */
 internal const val MAX_GROUP: Int = 64
@@ -115,12 +121,21 @@ internal class Groups {
      */
     fun patienceNanos(): Long = commitNanos.get().coerceIn(MIN_WAIT_NANOS, MAX_WAIT_NANOS)
 
-    /** Waits up to [limitNanos] for group [number] to be settled: `null` if it is not yet. */
-    fun await(number: Long, limitNanos: Long): Settled? = settledLock.withLock {
-        var left = limitNanos
+    /**
+     * Waits up to [limitNanos] for group [number] to be settled: `null` if it is not yet. An interrupt does not end
+     * the wait, as a write that returned early would leave its group's commit undecided: it calls [interrupted], and
+     * the thread's flag stays cleared until the caller sets it again once it is done waiting.
+     */
+    fun await(number: Long, limitNanos: Long, interrupted: () -> Unit): Settled? = settledLock.withLock {
+        val deadline = System.nanoTime() + limitNanos
         while (through < number) {
+            val left = deadline - System.nanoTime()
             if (left <= 0) return null
-            left = done.awaitNanos(left)
+            try {
+                done.awaitNanos(left)
+            } catch (_: InterruptedException) {
+                interrupted()
+            }
         }
         Settled(failed.firstOrNull { it.first == number }?.second)
     }

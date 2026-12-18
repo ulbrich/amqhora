@@ -6,6 +6,8 @@
 //! copy and with a copy of itself. `crypto.json` checks the primitives.
 
 mod common;
+#[path = "conformance/open.rs"]
+mod open;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};

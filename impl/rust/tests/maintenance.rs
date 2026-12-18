@@ -27,6 +27,21 @@ fn healthy_container_has_no_problems() {
     expect_problems(&c.maintenance().check(CheckOptions::new().content(true)).unwrap(), &[]);
 }
 
+// Valid UTF-8, a leading U+FEFF included, is fine; an encoded surrogate is
+// not UTF-8 and is reported once, and repair leaves it.
+#[test]
+fn text_not_utf8_is_found() {
+    let (c, t) = new_maintenance_container(CreateOptions::new());
+    let f = c.create_file(Id::ROOT, "\u{FEFF}é ✓ 😀.txt").unwrap();
+    c.node_properties().set(f, "title", "naïve").unwrap();
+    expect_problems(&c.maintenance().check(CheckOptions::new()).unwrap(), &[]);
+    raw_sql(&t.path, "UPDATE node_properties SET value = CAST(x'eda080' AS TEXT)");
+    let problems = c.maintenance().check(CheckOptions::new()).unwrap();
+    expect_problems(&problems, &["invalid_text"]);
+    assert_eq!(problems[0].detail, format!("node_properties.value of {} 7469746c65 is not UTF-8", f.hex()));
+    expect_problems(&c.maintenance().repair(CheckOptions::new()).unwrap(), &["invalid_text"]);
+}
+
 #[test]
 fn orphans_are_found_and_repaired() {
     let (c, t) = new_maintenance_container(CreateOptions::new());

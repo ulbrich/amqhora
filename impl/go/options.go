@@ -24,6 +24,7 @@ type openOptions struct {
 	argonMemory, argonPasses uint32
 	argonSet                 bool // by WithArgon2, checked by check
 	fullSync                 bool
+	readOnly                 bool // ReadOnly; Open only
 }
 
 type createOptions struct {
@@ -41,6 +42,20 @@ func (f sharedOption) applyCreate(o *createOptions) { f(&o.openOptions) }
 type createOnly func(*createOptions)
 
 func (f createOnly) applyCreate(o *createOptions) { f(o) }
+
+type openOnly func(*openOptions)
+
+func (f openOnly) applyOpen(o *openOptions) { f(o) }
+
+// ReadOnly opens the file for reading only (SQLite's read-only mode and
+// PRAGMA query_only): whatever would change it fails with the driver's
+// error (a *sqlite.Error, SQLITE_READONLY), and the file is never written,
+// not even by housekeeping such as Close's switch back from WAL (rule R6).
+// A streamed write fails before it reads its source. Search fails too: it
+// brings its index up to date first, as it cannot tell that another
+// connection left it current. The connections of OpenAppDB are read-only
+// too, and WithWAL is refused.
+func ReadOnly() OpenOption { return openOnly(func(o *openOptions) { o.readOnly = true }) }
 
 // WithClock sets the clock (default: SystemClock).
 func WithClock(c Clock) Option {

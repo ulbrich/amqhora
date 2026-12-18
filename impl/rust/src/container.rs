@@ -1,7 +1,7 @@
 //! Creating and opening containers, their metadata, app properties and
 //! transactions.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -70,6 +70,8 @@ pub struct Container {
     info: Info,
     /// The order in which an operation on two containers locks them.
     pub(crate) serial: u64,
+    /// [`OpenOptions::read_only`].
+    read_only: bool,
 }
 
 /// The state behind the container's lock.
@@ -81,9 +83,11 @@ pub(crate) struct Inner {
     pub(crate) argon2: (u32, u32),
     /// [`OpenOptions::full_sync`].
     pub(crate) full_sync: bool,
-    /// While set, statements compiled on `conn` may write only the app's
-    /// tables ([`crate::WriteTx::execute`]).
-    pub(crate) app_only: Arc<AtomicBool>,
+    /// [`OpenOptions::read_only`].
+    read_only: bool,
+    /// While on, holds the statements compiled on `conn` to what a callback
+    /// of `write_from_with` may do ([`crate::WriteTx::execute`]).
+    pub(crate) guard: Arc<AppGuard>,
     pub(crate) chunk_size: usize,
     /// The data key; `None` while locked.
     pub(crate) key: Option<DataKey>,
@@ -98,30 +102,68 @@ pub(crate) struct Inner {
     wal: LeaveWal,
 }
 
-/// SQLite's authorizer for the library's connection: while `on` is set, a
-/// statement may read anything but write only the app's tables (`x_…` and
-/// `cache_…`, rule R12), and not change the schema. SQLite asks it when it
-/// compiles a statement, so it costs nothing per call.
+/// What [`app_tables_only`] needs: whether it is on, and the ordinary tables
+/// of the main database, which [`crate::WriteTx::execute`] reads from
+/// `sqlite_schema` before it turns it on.
+#[derive(Default)]
+pub(crate) struct AppGuard {
+    pub(crate) on: AtomicBool,
+    pub(crate) tables: Mutex<Arc<HashSet<String>>>,
+}
+
+/// Whether `table` is the search index or one of its tables.
+fn search_table(table: &str) -> bool {
+    table == "cache_search" || table.starts_with("cache_search_")
+}
+
+impl AppGuard {
+    /// Whether a callback may read `table` of database `db`: an ordinary
+    /// table of main other than the search index (rule R12: the library
+    /// reads `cache_search` only if it wrote it, and a write through its own
+    /// connection would not show in `PRAGMA data_version`), or the schema.
+    /// SQLite names no database for a table whose columns a statement does
+    /// not read, as in `SELECT count(*) FROM t`.
+    fn readable(&self, tables: &HashSet<String>, db: Option<&str>, table: &str) -> bool {
+        matches!(db, None | Some("main"))
+            && !search_table(table)
+            && (tables.contains(table) || table == "sqlite_master" || table == "sqlite_schema")
+    }
+
+    /// Whether a callback may write `table` of database `db`: a readable
+    /// table of the app (`x_…` or `cache_…`, rule R12).
+    fn writable(&self, tables: &HashSet<String>, db: Option<&str>, table: &str) -> bool {
+        self.readable(tables, db, table)
+            && tables.contains(table)
+            && (table.starts_with("x_") || table.starts_with("cache_"))
+    }
+}
+
+/// SQLite's authorizer for the library's connection: while the guard is on,
+/// a statement may read the ordinary tables ([`AppGuard::readable`]) and
+/// write only the app's ([`AppGuard::writable`]); no virtual table, not even
+/// an eponymous one such as `pragma_table_info`, no recursive query, no
+/// `PRAGMA`, `ATTACH`, transaction, savepoint or change to the schema. Every
+/// library draws this line. SQLite asks it when it compiles a statement, so
+/// it costs nothing per call.
 fn app_tables_only(
-    on: Arc<AtomicBool>,
+    guard: Arc<AppGuard>,
 ) -> impl FnMut(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization + Send + 'static {
     use rusqlite::hooks::{AuthAction, Authorization};
     move |ctx| {
-        if !on.load(Ordering::Relaxed) {
+        if !guard.on.load(Ordering::Relaxed) {
             return Authorization::Allow;
         }
-        let app = |t: &str| t.starts_with("x_") || t.starts_with("cache_");
-        match ctx.action {
+        let tables = guard.tables.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let db = ctx.database_name;
+        let allowed = match ctx.action {
+            AuthAction::Select | AuthAction::Function { .. } => true,
+            AuthAction::Read { table_name, .. } => guard.readable(&tables, db, table_name),
             AuthAction::Insert { table_name }
             | AuthAction::Update { table_name, .. }
-            | AuthAction::Delete { table_name }
-                if app(table_name) =>
-            {
-                Authorization::Allow
-            }
-            AuthAction::Read { .. } | AuthAction::Select | AuthAction::Function { .. } => Authorization::Allow,
-            _ => Authorization::Deny,
-        }
+            | AuthAction::Delete { table_name } => guard.writable(&tables, db, table_name),
+            _ => false,
+        };
+        if allowed { Authorization::Allow } else { Authorization::Deny }
     }
 }
 
@@ -256,6 +298,9 @@ impl Container {
 
     fn create_at(path: Option<&Path>, o: CreateOptions) -> Result<Container> {
         let sources = o.open.resolve()?;
+        if sources.read_only {
+            return Err(Error::InvalidArgument("a new container cannot be read-only".into()));
+        }
         if o.chunk_size < 1 || o.chunk_size > MAX_CHUNK_SIZE {
             return Err(Error::InvalidArgument(format!(
                 "chunk size {} is not between 1 and {MAX_CHUNK_SIZE}",
@@ -305,13 +350,21 @@ impl Container {
     }
 
     fn new(mut inner: Inner, info: Info) -> Container {
-        inner.wal = LeaveWal(inner.database_file());
+        // a read-only container never writes to its file, not even on closing
+        let read_only = inner.read_only;
+        inner.wal = LeaveWal(inner.database_file().filter(|_| !read_only));
         Container {
             inner: Mutex::new(inner),
             groups: Groups::default(),
             info,
             serial: CONTAINERS.fetch_add(1, Ordering::Relaxed) + 1,
+            read_only,
         }
+    }
+
+    /// Whether the container was opened read-only ([`OpenOptions::read_only`]).
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Opens a new SQLite connection on this container's file, for the app's
@@ -324,8 +377,10 @@ impl Container {
     /// may work on the file at the same time in one process; a write waits
     /// for the other's. A file operation and the app's SQL are two
     /// transactions: they cannot commit together. A container in memory has
-    /// no file to open ([`Error::InvalidArgument`]). See the README, "Your own
-    /// tables and SQL".
+    /// no file to open ([`Error::InvalidArgument`]). The connection is
+    /// read-only, with `PRAGMA query_only`, if the container is
+    /// ([`OpenOptions::read_only`]). See the README, "Your own tables and
+    /// SQL".
     pub fn open_app_connection(&self) -> Result<Connection> {
         self.open_app_connection_with(AppConnectionOptions::new())
     }
@@ -333,17 +388,24 @@ impl Container {
     /// [`open_app_connection`](Self::open_app_connection) with options, such
     /// as WAL mode ([`AppConnectionOptions::wal`]).
     pub fn open_app_connection_with(&self, options: AppConnectionOptions) -> Result<Connection> {
+        if options.wal && self.read_only {
+            return Err(Error::InvalidArgument("a read-only container cannot put its file in WAL mode".into()));
+        }
         let (path, full_sync) = {
-            let inner = self.guard();
+            let inner = self.guard()?;
             let path = inner
                 .database_file()
                 .ok_or_else(|| Error::InvalidArgument("a container in memory has no file to connect to".into()))?;
             (path, inner.full_sync)
         };
-        let conn = open_database(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        let mode = if self.read_only { OpenFlags::SQLITE_OPEN_READ_ONLY } else { OpenFlags::SQLITE_OPEN_READ_WRITE };
+        let conn = open_database(&path, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;").db()?;
         if full_sync {
             set_full_sync(&conn)?;
+        }
+        if self.read_only {
+            conn.execute_batch("PRAGMA query_only = ON").db()?;
         }
         conn.busy_timeout(Duration::from_secs(5)).db()?;
         if options.wal {
@@ -384,7 +446,7 @@ impl Container {
     /// Runs `body` in a read transaction, so that it sees one state of the
     /// container.
     pub(crate) fn view<T>(&self, body: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
-        self.guard().transaction(false, body)
+        self.guard()?.transaction(false, body)
     }
 
     /// Runs `body` in a write transaction with a new ID and the time of the
@@ -404,7 +466,7 @@ impl Container {
 impl Properties<'_> {
     /// The value of one app property; `None` if it is not set.
     pub fn get(&self, key: &str) -> Result<Option<String>> {
-        self.c.guard().row("SELECT value FROM container_properties WHERE key = ?", [key], |r| r.col(0))
+        self.c.guard()?.row("SELECT value FROM container_properties WHERE key = ?", [key], |r| r.col(0))
     }
 
     /// The app's own container metadata, sorted by key.
@@ -474,9 +536,10 @@ impl Drop for Rollback<'_> {
 
 impl Inner {
     pub(crate) fn connect(path: Option<&Path>, s: Sources) -> Result<Inner> {
+        let mode = if s.read_only { OpenFlags::SQLITE_OPEN_READ_ONLY } else { OpenFlags::SQLITE_OPEN_READ_WRITE };
         let mut conn = match path {
             None => Connection::open_in_memory().db()?,
-            Some(p) => open_database(p, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?,
+            Some(p) => open_database(p, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)?,
         };
         // Rule R10: defensive, bounded. Settings every connection needs;
         // SQLite does not store them in the file.
@@ -497,8 +560,13 @@ impl Inner {
         if s.full_sync {
             set_full_sync(&conn)?;
         }
-        let app_only = Arc::new(AtomicBool::new(false));
-        conn.authorizer(Some(app_tables_only(app_only.clone()))).db()?;
+        if s.read_only {
+            // also the temporary tables: streamed writes then fail before
+            // they read their source
+            conn.execute_batch("PRAGMA query_only = ON").db()?;
+        }
+        let guard = Arc::new(AppGuard::default());
+        conn.authorizer(Some(app_tables_only(guard.clone()))).db()?;
         Ok(Inner {
             conn,
             clock: s.clock,
@@ -506,7 +574,8 @@ impl Inner {
             random: s.random,
             argon2: (s.argon2_memory_kib, s.argon2_passes),
             full_sync: s.full_sync,
-            app_only,
+            read_only: s.read_only,
+            guard,
             chunk_size: 0,
             key: None,
             search_trusted: false,
@@ -752,6 +821,7 @@ impl Inner {
             argon2_memory_kib: self.argon2.0,
             argon2_passes: self.argon2.1,
             full_sync: self.full_sync,
+            read_only: false,
         }
     }
 }

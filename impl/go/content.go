@@ -165,9 +165,9 @@ func (c *Container) applyCreateWithContent(ctx context.Context, p createWithCont
 // (keyed with the data key if sealed) and its chunks.
 type contentSource struct {
 	size int64
-	// hash returns the hash of the plain content, keyed if sealed; the last
-	// check of a write, after requireKey. It may fail with ErrLocked
-	// (staged content whose data key changed).
+	// hash returns the hash of the plain content, keyed if sealed; a check
+	// of a write right after requireKey. It may fail with ErrLocked (staged
+	// content whose data key changed).
 	hash func() ([]byte, error)
 	// chunks emits the content in chunks of the container's chunk size;
 	// called only if the content is not stored yet.
@@ -256,13 +256,15 @@ func (c *Container) checkWriteContent(ctx context.Context, p writePlan, file ID,
 		}
 	}
 	var err error
-	if p.label, err = c.nextLabel(ctx, p.file); err != nil { // VERSION_TOO_LONG
-		return p, err
-	}
 	if src != nil {
-		if p.hash, err = src.hash(); err != nil { // LOCKED: the data key changed while staging
+		// LOCKED if the data key changed while staging: part of the key
+		// check, so before VERSION_TOO_LONG (SPECIFICATION 3.3)
+		if p.hash, err = src.hash(); err != nil {
 			return p, err
 		}
+	}
+	if p.label, err = c.nextLabel(ctx, p.file); err != nil { // VERSION_TOO_LONG
+		return p, err
 	}
 	if note.sealed && newFile == nil {
 		if p.previews, err = c.previewRows(ctx, file); err != nil {

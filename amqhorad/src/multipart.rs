@@ -91,34 +91,35 @@ pub struct Uploads {
     keys: PathBuf,
     /// The passwords of encrypted buckets, by name.
     passwords: HashMap<String, String>,
-    /// The Argon2id cost of a spool key: memory in KiB, passes.
-    argon2: (u32, u32),
     /// The spool keys derived so far, by bucket.
     derived: Mutex<HashMap<String, SpoolKey>>,
 }
 
-/// Reads a part: sealed or plain, as it begins.
-fn open_part(path: &Path, key: Option<&SpoolKey>) -> io::Result<Box<dyn Read + Send>> {
+/// Part `path` as a sealed file, or `None` if it is plain: as it begins.
+fn sealed_part(path: &Path, key: Option<&SpoolKey>) -> io::Result<Option<SealedFile>> {
     let mut f = File::open(path)?;
-    let mut magic = [0u8; 8];
-    let sealed = f.read_exact(&mut magic).is_ok() && &magic == b"amqspool";
-    f = File::open(path)?;
-    match (sealed, key) {
-        (true, Some(k)) => Ok(Box::new(SealedFile::open(f, k.clone())?)),
-        (true, None) => Err(io::Error::new(io::ErrorKind::InvalidData, "a sealed part without the bucket's password")),
-        (false, _) => Ok(Box::new(f)),
+    if !sealed_spool::is_sealed(&mut f) {
+        return Ok(None);
     }
+    let key =
+        key.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a sealed part without the bucket's password"))?;
+    Ok(Some(SealedFile::open(f, key.clone())?))
+}
+
+/// Reads a part, sealed or plain.
+fn open_part(path: &Path, key: Option<&SpoolKey>) -> io::Result<Box<dyn Read + Send>> {
+    Ok(match sealed_part(path, key)? {
+        Some(sealed) => Box::new(sealed),
+        None => Box::new(File::open(path)?),
+    })
 }
 
 /// The plain size of a part.
 fn part_size(path: &Path, key: Option<&SpoolKey>) -> io::Result<u64> {
-    let mut f = File::open(path)?;
-    let mut magic = [0u8; 8];
-    if f.read_exact(&mut magic).is_ok() && &magic == b"amqspool" {
-        let key = key.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "a sealed part without a key"))?;
-        return Ok(SealedFile::open(File::open(path)?, key.clone())?.len());
-    }
-    Ok(fs::metadata(path)?.len())
+    Ok(match sealed_part(path, key)? {
+        Some(sealed) => sealed.len(),
+        None => fs::metadata(path)?.len(),
+    })
 }
 
 /// Reads `inner`, keeping a keyed hash of what passed: the ETag of a part in
@@ -134,6 +135,21 @@ impl<R: Read> Read for KeyedReader<R> {
         self.mac.update(&buf[..n]);
         Ok(n)
     }
+}
+
+/// The part files in `folder` (`<number>.<etag>`): number, ETag and path,
+/// by number.
+fn part_files(folder: &Path) -> io::Result<Vec<(i32, String, PathBuf)>> {
+    let mut parts = Vec::new();
+    for e in fs::read_dir(folder)? {
+        let e = e?;
+        let Some(name) = e.file_name().to_str().map(String::from) else { continue };
+        let Some((n, etag)) = name.split_once('.') else { continue };
+        let Ok(number) = n.parse::<i32>() else { continue };
+        parts.push((number, etag.to_string(), e.path()));
+    }
+    parts.sort_by_key(|p| p.0);
+    Ok(parts)
 }
 
 fn now_ms() -> i64 {
@@ -155,13 +171,7 @@ impl Uploads {
     pub fn new(data: &Path, passwords: HashMap<String, String>) -> io::Result<Uploads> {
         let dir = data.join(".amqhorad").join("uploads");
         fs::create_dir_all(&dir)?;
-        Ok(Uploads {
-            dir,
-            keys: data.join(".amqhorad").join("keys"),
-            passwords,
-            argon2: (amqhora::DEFAULT_ARGON2_MEMORY_KIB, amqhora::DEFAULT_ARGON2_PASSES),
-            derived: Mutex::new(HashMap::new()),
-        })
+        Ok(Uploads { dir, keys: data.join(".amqhorad").join("keys"), passwords, derived: Mutex::new(HashMap::new()) })
     }
 
     /// The spool key of `bucket`; `None` for a bucket without a password.
@@ -187,7 +197,12 @@ impl Uploads {
             }
             Err(e) => return Err(e),
         };
-        let key = sealed_spool::derive_key(password, &salt, self.argon2.0, self.argon2.1)?;
+        let key = sealed_spool::derive_key(
+            password,
+            &salt,
+            amqhora::DEFAULT_ARGON2_MEMORY_KIB,
+            amqhora::DEFAULT_ARGON2_PASSES,
+        )?;
         derived.insert(bucket.to_string(), key.clone());
         Ok(Some(key))
     }
@@ -296,8 +311,8 @@ impl Uploads {
             }
         };
         let path = folder.join(format!("{number}.{etag}"));
-        for old in self.parts_in(&folder)?.into_iter().filter(|p| p.number == number) {
-            let _ = fs::remove_file(old.path);
+        for (_, _, old) in part_files(&folder)?.into_iter().filter(|(n, _, _)| *n == number) {
+            let _ = fs::remove_file(old);
         }
         tmp.persist(&path).map_err(|e| e.error)?;
         Ok(Part { number, etag, size, modified: now_ms(), path })
@@ -306,25 +321,11 @@ impl Uploads {
     /// The parts of `upload` by number.
     pub fn parts(&self, upload: &Upload) -> Result<Vec<Part>, UploadError> {
         let key = self.key(&upload.bucket)?;
-        let mut parts = self.parts_in(&self.folder(&upload.id)?)?;
-        for p in &mut parts {
-            p.size = part_size(&p.path, key.as_ref())?;
-        }
-        Ok(parts)
-    }
-
-    /// The parts in `folder` by number, with their sizes on disk.
-    fn parts_in(&self, folder: &Path) -> Result<Vec<Part>, UploadError> {
         let mut parts = Vec::new();
-        for e in fs::read_dir(folder)? {
-            let e = e?;
-            let Some(name) = e.file_name().to_str().map(String::from) else { continue };
-            let Some((n, etag)) = name.split_once('.') else { continue };
-            let Ok(number) = n.parse::<i32>() else { continue };
-            let size = e.metadata()?.len();
-            parts.push(Part { number, etag: etag.into(), size, modified: modified_ms(&e.path()), path: e.path() });
+        for (number, etag, path) in part_files(&self.folder(&upload.id)?)? {
+            let size = part_size(&path, key.as_ref())?;
+            parts.push(Part { number, etag, size, modified: modified_ms(&path), path });
         }
-        parts.sort_by_key(|p| p.number);
         Ok(parts)
     }
 
@@ -365,9 +366,22 @@ impl Uploads {
         for p in &chosen {
             content = Box::new(content.chain(open_part(&p.path, key.as_ref())?));
         }
-        let info = objects::put(b, &upload.key, content, &upload.media_type, &upload.headers, Some(etag), conditions)?;
+        let media_type = Some(upload.media_type.as_str()).filter(|t| !t.is_empty());
+        let info = objects::put(b, &upload.key, content, media_type, &upload.headers, Some(etag), conditions)?;
         let _ = fs::remove_dir_all(self.folder(&upload.id)?);
         Ok(info)
+    }
+
+    /// Drops every upload into `bucket`, which is gone, and the salt of its
+    /// spool key.
+    pub fn drop_bucket(&self, bucket: &str) {
+        for u in self.list(bucket, "") {
+            if let Err(e) = self.abort(&u) {
+                tracing::error!(bucket, upload = %u.id, error = ?e, "an upload of a deleted bucket stays");
+            }
+        }
+        self.derived.lock().unwrap_or_else(|e| e.into_inner()).remove(bucket);
+        let _ = fs::remove_file(self.keys.join(format!("{bucket}.salt")));
     }
 
     /// Drops the upload and its parts.

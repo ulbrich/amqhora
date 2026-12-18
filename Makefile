@@ -1,4 +1,4 @@
-.PHONY: help setup doctor check schema-sync schema-check spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall amqhorad-lint amqhorad-test amqhorad-build kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
+.PHONY: help setup doctor check schema-sync schema-check schema-lock spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall amqhorad-lint amqhorad-test amqhorad-build amqhorad-litmus kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
 
 default: help
 
@@ -59,8 +59,12 @@ check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go
 schema-sync: ## Copy schema/amqhora-1.sql into SPECIFICATION.md and the implementations
 	scripts/schema-sync.sh
 
-schema-check: ## Fail if a copy of the schema differs from schema/amqhora-1.sql
+schema-check: ## Fail if a copy of the schema differs from schema/amqhora-1.sql, or the schema changed but the format version did not (schema/format.lock)
 	scripts/schema-sync.sh --check
+	scripts/schema-lock.sh --check
+
+schema-lock: ## Record the format version and the hash of the normalised schema in schema/format.lock (after bumping the version)
+	scripts/schema-lock.sh
 
 spec: ## Build the Lean specification and check all proofs
 	cd spec && lake build
@@ -136,6 +140,9 @@ amqhorad-test: ## Run the amqhorad server's tests: S3 through the AWS SDK, WebDA
 
 amqhorad-build: ## Build the amqhorad server (release) into amqhorad/target/release/amqhorad
 	cd amqhorad && cargo build --release --locked
+
+amqhorad-litmus: ## Run the WebDAV test suite litmus against amqhorad and write amqhorad/litmus/results.txt (needs litmus: amqhorad/README.md); not part of check
+	amqhorad/litmus/run.sh
 
 kotlin-lint: ## Check the Kotlin library's formatting with ktlint (warnings are errors when compiling)
 	cd impl/kotlin && ./gradlew --no-daemon ktlintCheck

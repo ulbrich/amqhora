@@ -121,6 +121,8 @@ fn help_lists_the_environment_and_every_command_has_an_example() {
     let out = bare(&["--help"]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("AMQHORA_FILE") && text.contains("AMQHORA_AUTHOR"), "{text}");
+    let long = String::from_utf8_lossy(&bare(&["--help"]).output().unwrap().stdout).into_owned();
+    assert!(long.contains("only host: and ssh: are known") && long.contains("cp and revert write"), "{long}");
     for cmd in ["init", "info", "ls", "tree", "stat", "cat", "cp", "mv", "mkdir", "rmdir", "rm"] {
         assert!(text.contains(cmd), "{cmd} missing from --help");
         let out = bare(&[cmd, "--help"]).output().unwrap();
@@ -137,4 +139,20 @@ fn help_lists_the_environment_and_every_command_has_an_example() {
 fn version_flag() {
     let out = bare(&["--version"]).output().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains(env!("CARGO_PKG_VERSION")));
+}
+
+// Messages name nodes by path, never by ID: also the folder a path was
+// looked up in.
+#[test]
+fn messages_name_paths_not_ids() {
+    let e = Env::init();
+    e.ok(&["mkdir", "/Docs"]);
+    let id = e.json(&["stat", "/Docs"])["id"].as_str().unwrap().to_string();
+    let err = e.fails(&["stat", "/Docs/nope"], "NOT_FOUND");
+    assert_eq!(err.trim_end(), "amqhora: NOT_FOUND: /Docs/nope: no node of that name in /Docs");
+    let err = e.fails(&["cp", "/nope/x", "/Docs"], "NOT_FOUND");
+    assert!(err.trim_end().ends_with("no node of that name in /") && !err.contains(&id), "{err}");
+    let out = e.run(&["--json", "rm", "/Docs/a/b"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("in /Docs\"") && !err.contains(&id), "{err}");
 }

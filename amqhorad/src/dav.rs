@@ -1,24 +1,32 @@
 //! The WebDAV personality, under `/dav/`: `/dav/` lists the buckets,
 //! `/dav/<bucket>/` is the root folder of the bucket's container. A PUT
-//! writes a new version; a DELETE moves to the trash.
+//! writes a new version; a DELETE moves to the trash. Dead properties
+//! (PROPPATCH) are node properties ([`crate::deadprops`]).
 
 use std::io::{self, Read, SeekFrom};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use amqhora::{Id, Kind, Node};
 use bytes::{Buf, Bytes};
 use dav_server::davpath::DavPath;
 use dav_server::fs::{
-    DavDirEntry, DavFile, DavFileSystem, DavMetaData, FsError, FsFuture, FsResult, FsStream, OpenOptions, ReadDirMeta,
+    DavDirEntry, DavFile, DavFileSystem, DavMetaData, DavProp, FsError, FsFuture, FsResult, FsStream, OpenOptions,
+    ReadDirMeta,
 };
-use dav_server::ls::DavLockSystem;
-use futures::FutureExt;
+use futures::future::BoxFuture;
+use futures::{FutureExt, StreamExt};
+use http::StatusCode;
 
 use crate::access::Who;
-use crate::conditions::Conditions;
-use crate::objects::{self, Headers, ObjectError, Spooled};
-use crate::store::{Bucket, Store, StoreError};
+use crate::conditions::{Conditions, Tag};
+use crate::copies::{self, Replace};
+use crate::deadprops;
+use crate::locks;
+use crate::objects::{self, Headers, ObjectError, Parents, Spooled};
+use crate::store::{Bucket, KeyGuard, Store, StoreError};
+use crate::streams;
 
 /// The containers of a store as one file system.
 #[derive(Clone)]
@@ -26,6 +34,66 @@ pub struct AmqhoraFs {
     pub(crate) store: Arc<Store>,
     /// Who makes the request: it sees only the buckets it may use.
     pub(crate) who: Who,
+    /// What dav-server does not hand over of the request.
+    pub(crate) request: Arc<Request>,
+}
+
+/// What the file system needs of a request that dav-server does not pass
+/// on to it.
+#[derive(Debug, Default)]
+pub struct Request {
+    /// A COPY's source and destination.
+    pub copying: Option<Copying>,
+    /// A PUT's `Content-Type`.
+    pub content_type: Option<String>,
+    /// A PUT's `If-Match` and `If-None-Match`: dav-server checks them before
+    /// the upload, and the write checks them again with the key held, so
+    /// that a write between the two cannot slip through.
+    pub conditions: Conditions,
+    /// Set when that second check fails: the answer is 412.
+    pub precondition_failed: AtomicBool,
+}
+
+/// A COPY: dav-server makes each folder and copies each file itself; the
+/// server copies a folder whole when dav-server makes it, with what
+/// dav-server does not carry (properties, flags, the server's rows), and
+/// takes the calls for what lies inside as done.
+#[derive(Debug)]
+pub struct Copying {
+    pub from: DavPath,
+    pub to: DavPath,
+    /// Whether the copy goes deep (`Depth: infinity`, the default).
+    pub deep: bool,
+    /// The destinations copied whole so far, trimmed of slashes.
+    done: Mutex<Vec<Vec<u8>>>,
+}
+
+/// `p` without slashes at either end.
+fn trim(p: &[u8]) -> Vec<u8> {
+    let start = p.iter().position(|&c| c != b'/').unwrap_or(p.len());
+    let end = p.iter().rposition(|&c| c != b'/').map_or(start, |i| i + 1);
+    p[start..end.max(start)].to_vec()
+}
+
+/// Whether `path` is `top` or below it; both trimmed.
+fn under(path: &[u8], top: &[u8]) -> bool {
+    path.strip_prefix(top).is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+}
+
+impl Copying {
+    pub fn new(from: DavPath, to: DavPath, deep: bool) -> Copying {
+        Copying { from, to, deep, done: Mutex::new(Vec::new()) }
+    }
+
+    /// Whether `path` lies in a destination copied whole.
+    fn covered(&self, path: &DavPath) -> bool {
+        let path = trim(path.as_bytes());
+        self.done.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|d| under(&path, d))
+    }
+
+    fn mark_done(&self, path: &DavPath) {
+        self.done.lock().unwrap_or_else(|e| e.into_inner()).push(trim(path.as_bytes()));
+    }
 }
 
 /// Where a path leads.
@@ -53,11 +121,16 @@ impl From<ObjectError> for FsError {
             ObjectError::Conflict(_) => FsError::Exists,
             ObjectError::PreconditionFailed => FsError::Exists,
             ObjectError::Library(e) => library_error(&e),
-            ObjectError::Io(_) => FsError::GeneralFailure,
+            ObjectError::Io(e) => io_error(&e),
             // WebDAV sends no headers to keep
-            ObjectError::HeadersInSealedBucket => FsError::NotImplemented,
+            ObjectError::HeadersInSealedBucket => FsError::Forbidden,
         }
     }
+}
+
+/// An I/O error of the server: 507 for a full disk, else 500.
+fn io_error(e: &io::Error) -> FsError {
+    if e.kind() == io::ErrorKind::StorageFull { FsError::InsufficientStorage } else { FsError::GeneralFailure }
 }
 
 impl From<StoreError> for FsError {
@@ -68,13 +141,16 @@ impl From<StoreError> for FsError {
             StoreError::Exists => FsError::Exists,
             StoreError::NotEmpty => FsError::Forbidden,
             StoreError::Library(e) => library_error(&e),
-            StoreError::Io(_) => FsError::GeneralFailure,
+            StoreError::Io(e) => io_error(&e),
         }
     }
 }
 
 fn library_error(e: &amqhora::Error) -> FsError {
     use amqhora::Code;
+    if let amqhora::Error::Io(io) = e {
+        return io_error(io);
+    }
     match e.code() {
         // a path through a file leads nowhere
         Some(Code::NotFound | Code::NotAFolder) => FsError::NotFound,
@@ -89,7 +165,11 @@ fn library_error(e: &amqhora::Error) -> FsError {
 impl AmqhoraFs {
     /// The place of `path`; a path that is not UTF-8 leads nowhere.
     fn place(&self, path: &DavPath) -> FsResult<Place> {
-        let text = std::str::from_utf8(path.as_bytes()).map_err(|_| FsError::NotFound)?;
+        self.place_of(path.as_bytes())
+    }
+
+    fn place_of(&self, path: &[u8]) -> FsResult<Place> {
+        let text = std::str::from_utf8(path).map_err(|_| FsError::NotFound)?;
         let text = text.trim_matches('/');
         if text.is_empty() {
             return Ok(Place::Top);
@@ -102,10 +182,50 @@ impl AmqhoraFs {
         Ok(Place::In(bucket, rest.to_string()))
     }
 
+    /// The longest a lock on `path` may last: the maximum of its bucket
+    /// ([`locks::max_lock`]). A lock on the root, which would cover every
+    /// bucket, is refused (`Forbidden`), and so is one outside a bucket the
+    /// account may use (`NotFound`, as for every other request).
+    pub async fn lock_max(&self, path: &DavPath) -> FsResult<Duration> {
+        let Place::In(bucket, _) = self.place(path)? else { return Err(FsError::Forbidden) };
+        blocking(move || Ok(locks::bucket_max(&bucket))).await
+    }
+
+    /// The source of `path` if it is the destination of the COPY being
+    /// made, or lies under it: the folder it copies.
+    fn copy_source(&self, path: &DavPath) -> Option<(Arc<Bucket>, String)> {
+        let Copying { from, to, .. } = self.request.copying.as_ref()?;
+        let (path, to) = (trim(path.as_bytes()), trim(to.as_bytes()));
+        let rest = path.strip_prefix(to.as_slice())?;
+        if !rest.is_empty() && rest[0] != b'/' {
+            return None;
+        }
+        let source = [trim(from.as_bytes()).as_slice(), rest].concat();
+        match self.place_of(&source).ok()? {
+            Place::In(b, key) => Some((b, key)),
+            Place::Top => None,
+        }
+    }
+
     /// The bucket name of a path that names a bucket itself, if it does.
     fn bucket_name(path: &DavPath) -> Option<String> {
         let text = std::str::from_utf8(path.as_bytes()).ok()?.trim_matches('/');
         (!text.is_empty() && !text.contains('/')).then(|| text.to_string())
+    }
+}
+
+/// Holds `ak` of `a` and `bk` of `b`, in the order of bucket name and key,
+/// so that two requests that each need both cannot wait for each other.
+fn hold_both<'a>(a: &'a Bucket, ak: &str, b: &'a Bucket, bk: &str) -> (KeyGuard<'a>, Option<KeyGuard<'a>>) {
+    if std::ptr::eq(a, b) {
+        return a.lock_keys(ak, bk);
+    }
+    if (a.name.as_str(), ak) < (b.name.as_str(), bk) {
+        let first = a.lock_key(ak);
+        (first, Some(b.lock_key(bk)))
+    } else {
+        let first = b.lock_key(bk);
+        (first, Some(a.lock_key(ak)))
     }
 }
 
@@ -197,6 +317,18 @@ struct File {
     /// The chunk read last and where it starts: dav-server reads in small
     /// pieces, and each would otherwise read its whole chunk again.
     chunk: Option<(u64, Bytes)>,
+    /// A read of the whole content from its start, which checks the content
+    /// against its hash as it goes, as an S3 GET does.
+    download: Option<Whole>,
+    request: Arc<Request>,
+}
+
+/// A whole read: the download, what of its last piece is left, and where
+/// that begins.
+struct Whole {
+    stream: streams::Download,
+    pending: Bytes,
+    at: u64,
 }
 
 /// The spool, whatever a panic left in its lock.
@@ -222,7 +354,8 @@ struct Spool {
     /// Sealed in an encrypted bucket; shared with the blocking tasks.
     file: Arc<std::sync::Mutex<Spooled>>,
     dirty: bool,
-    media_type: String,
+    /// The media type the client gave; else the write chooses one.
+    media_type: Option<String>,
     /// Every write goes to the end, wherever the position is.
     append: bool,
 }
@@ -285,6 +418,32 @@ impl DavFile for File {
             if start >= end {
                 return Ok(Bytes::new());
             }
+            // a read from the start goes on as one download, checked
+            if start == 0 && self.download.is_none() && self.chunk.is_none() {
+                let stream = streams::download(self.bucket.clone(), file, version, None);
+                self.download = Some(Whole { stream, pending: Bytes::new(), at: 0 });
+            }
+            if let Some(w) = &mut self.download {
+                if w.at == start {
+                    while w.pending.is_empty() {
+                        match w.stream.next().await {
+                            Some(Ok(piece)) => w.pending = piece,
+                            Some(Err(e)) => {
+                                tracing::error!(path = %self.path, error = %e, "the content does not read whole");
+                                self.download = None;
+                                return Err(FsError::GeneralFailure);
+                            }
+                            None => return Ok(Bytes::new()),
+                        }
+                    }
+                    let data = w.pending.split_to(w.pending.len().min((end - start) as usize));
+                    w.at += data.len() as u64;
+                    self.pos = w.at;
+                    return Ok(data);
+                }
+                // a seek: chunk by chunk from here on
+                self.download = None;
+            }
             // from the chunk read last; a read across its end stops there,
             // and dav-server asks for the rest
             if let Some((at, chunk)) = &self.chunk
@@ -339,16 +498,25 @@ impl DavFile for File {
             }
             let content = SpoolReader { file: spool.file.clone(), pos: 0 };
             let (bucket, path, media_type) = (self.bucket.clone(), self.path.clone(), spool.media_type.clone());
+            let request = self.request.clone();
             let info = blocking(move || {
-                Ok(objects::put(
+                let conditions = &request.conditions;
+                match objects::put(
                     &bucket,
                     &path,
                     content,
-                    &media_type,
+                    media_type.as_deref(),
                     &Headers::default(),
                     None,
-                    &Conditions::default(),
-                )?)
+                    conditions,
+                ) {
+                    Ok(info) => Ok(info),
+                    Err(ObjectError::PreconditionFailed | ObjectError::NoSuchKey) if conditions.any() => {
+                        request.precondition_failed.store(true, Ordering::Relaxed);
+                        Err(FsError::Exists)
+                    }
+                    Err(e) => Err(e.into()),
+                }
             })
             .await?;
             spool.dirty = false;
@@ -361,15 +529,6 @@ impl DavFile for File {
     }
 }
 
-/// The media type of a new file, from the extension of its name.
-fn guess(path: &str) -> String {
-    mime_guess::from_path(path)
-        .first()
-        .map(|m| m.essence_str().to_string())
-        .filter(|t| amqhora::valid_media_type(t))
-        .unwrap_or_else(|| objects::DEFAULT_MEDIA_TYPE.to_string())
-}
-
 impl DavFileSystem for AmqhoraFs {
     fn open<'a>(&'a self, path: &'a DavPath, options: OpenOptions) -> FsFuture<'a, Box<dyn DavFile>> {
         async move {
@@ -379,21 +538,28 @@ impl DavFileSystem for AmqhoraFs {
             }
             let b = bucket.clone();
             let k = key.clone();
+            let writing = options.write || options.append;
+            // content that is sealed in a bucket the server cannot unlock:
+            // refused before the answer begins
+            let reads = !writing || !options.truncate;
             let existing = blocking(move || match node_at(&b, &k) {
                 Ok(n) if n.kind == Kind::File => {
-                    let meta = Meta::of(&b, &n)?;
-                    let media_type = match n.head {
-                        Some(v) => b.container.version(v).map(|v| v.media_type).unwrap_or_default(),
-                        None => guess(&k),
+                    let sealed = match n.head {
+                        Some(v) => b.reader().container.version(v).map_err(|e| library_error(&e))?.sealed,
+                        None => false,
                     };
-                    Ok(Some((n.id, n.head, meta, media_type)))
+                    if sealed && reads && !b.sealed {
+                        return Err(FsError::Forbidden);
+                    }
+                    Ok(Some((n.id, n.head, Meta::of(&b, &n)?)))
                 }
+                // PUT onto a folder: 409, as for a file where a folder must be
+                Ok(_) if writing => Err(FsError::Exists),
                 Ok(_) => Err(FsError::Forbidden),
                 Err(FsError::NotFound) => Ok(None),
                 Err(e) => Err(e),
             })
             .await?;
-            let writing = options.write || options.append;
             if writing && existing.is_none() {
                 // WebDAV makes no folders on the way, unlike S3
                 let b = bucket.clone();
@@ -410,14 +576,17 @@ impl DavFileSystem for AmqhoraFs {
                 _ => {}
             }
             let now = SystemTime::now();
-            let (read, meta, media_type) = match existing {
-                Some((id, head, meta, media_type)) => (Some((id, head)), meta, media_type),
-                None => (None, Meta { len: 0, modified: now, created: now, dir: false, etag: None }, guess(&key)),
+            let (read, meta) = match existing {
+                Some((id, head, meta)) => (Some((id, head)), meta),
+                None => (None, Meta { len: 0, modified: now, created: now, dir: false, etag: None }),
             };
-            let mut file = File { bucket, path: key, read, meta, pos: 0, write: None, chunk: None };
+            let request = self.request.clone();
+            let mut file =
+                File { bucket, path: key, read, meta, pos: 0, write: None, chunk: None, download: None, request };
             if writing {
-                let spool = Spooled::new(&file.bucket).map_err(|_| FsError::GeneralFailure)?;
+                let spool = Spooled::new(&file.bucket).map_err(|e| io_error(&e))?;
                 let spool = Arc::new(std::sync::Mutex::new(spool));
+                let media_type = self.request.content_type.clone();
                 file.write = Some(Spool { file: spool.clone(), dirty: false, media_type, append: options.append });
                 if let (Some((id, version)), false) = (file.read, options.truncate) {
                     // a partial write keeps the rest of the content
@@ -497,29 +666,70 @@ impl DavFileSystem for AmqhoraFs {
 
     fn create_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
         async move {
+            let copying = self.request.copying.as_ref();
+            if copying.is_some_and(|c| c.covered(path)) {
+                return Ok(()); // copied whole with a folder above
+            }
+            let source = self.copy_source(path);
+            let deep = copying.is_some_and(|c| c.deep);
             if let Some(name) = Self::bucket_name(path) {
                 if !self.who.may_write(&name) {
                     return Err(FsError::Forbidden);
                 }
                 let store = self.store.clone();
-                return blocking(move || store.create(&name).map(|_| ()).map_err(FsError::from)).await;
+                let request = self.request.clone();
+                let path = path.clone();
+                return blocking(move || {
+                    let made = store.create(&name)?;
+                    if let Some((src, from)) = source {
+                        let folder = node_at(&src, &from)?;
+                        copies::carry(&src, &folder, &made, Id::ROOT)?;
+                        if deep {
+                            for child in src.reader().container.children(folder.id).map_err(|e| library_error(&e))? {
+                                let name = child.name.clone().ok_or(FsError::Forbidden)?;
+                                copies::copy_node(&src, &child, &made, Id::ROOT, &name)?;
+                            }
+                            if let Some(c) = &request.copying {
+                                c.mark_done(&path);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
             }
             let Place::In(b, key) = self.place(path)? else { return Err(FsError::Exists) };
+            let request = self.request.clone();
+            let path = path.clone();
             blocking(move || {
                 let parsed = objects::parse_key(&key)?;
                 let name = parsed.name.ok_or(FsError::Forbidden)?;
-                let parent = node_at(&b, &parsed.folders.join("/")).map_err(|e| match e {
-                    FsError::NotFound => FsError::NotFound,
-                    e => e,
-                })?;
+                // a file where a folder must be: 409, as for a missing folder
+                let parent = node_at(&b, &parsed.folders.join("/"))?;
                 if parent.kind == Kind::File {
-                    return Err(FsError::Forbidden);
+                    return Err(FsError::NotFound);
                 }
                 let _held = b.lock_key(&key);
-                b.container
-                    .create_folder_with(parent.id, name, b.node_options())
-                    .map(|_| ())
-                    .map_err(|e| library_error(&e))
+                if let (Some((src, from)), true) = (&source, deep) {
+                    // the whole folder, as one copy within a bucket
+                    let folder = node_at(src, from)?;
+                    copies::copy_node(src, &folder, &b, parent.id, name)?;
+                    if let Some(c) = &request.copying {
+                        c.mark_done(&path);
+                    }
+                    return Ok(());
+                }
+                let made =
+                    b.container.create_folder_with(parent.id, name, b.node_options()).map_err(|e| library_error(&e));
+                match (made, source) {
+                    (Ok(id), Some((src, from))) => copies::carry(&src, &node_at(&src, &from)?, &b, id)?,
+                    // a COPY of depth 0 onto a folder copies only its dead properties
+                    (Err(FsError::Exists), Some((src, from))) => {
+                        deadprops::copy(&src, node_at(&src, &from)?.id, &b, node_at(&b, &key)?.id)?
+                    }
+                    (made, _) => return made.map(|_| ()),
+                }
+                Ok(())
             })
             .await
         }
@@ -539,7 +749,8 @@ impl DavFileSystem for AmqhoraFs {
                     return Err(FsError::Forbidden);
                 }
                 let _held = b.lock_key(&key);
-                b.container.trash().delete(node.id).map_err(|e| library_error(&e))
+                b.container.trash().delete(node.id).map_err(|e| library_error(&e))?;
+                Ok(objects::settle(&b.container, node.parent, &Parents::Keep)?)
             })
             .await
         }
@@ -553,7 +764,7 @@ impl DavFileSystem for AmqhoraFs {
                 if node_at(&b, &key)?.kind != Kind::File {
                     return Err(FsError::Forbidden);
                 }
-                objects::delete(&b, &key).map(|_| ()).map_err(FsError::from)
+                objects::delete(&b, &key, &Parents::Keep).map(|_| ()).map_err(FsError::from)
             })
             .await
         }
@@ -568,18 +779,19 @@ impl DavFileSystem for AmqhoraFs {
             if from_key.is_empty() || to_key.is_empty() {
                 return Err(FsError::Forbidden);
             }
-            if !Arc::ptr_eq(&src, &dst) {
-                // across containers: a copy, then a delete
-                self.copy(from, to).await?;
-                return blocking(move || objects::delete(&src, &from_key).map(|_| ()).map_err(FsError::from)).await;
-            }
             blocking(move || {
-                let node = node_at(&src, &from_key)?;
                 let parsed = objects::parse_key(&to_key)?;
                 let name = parsed.name.ok_or(FsError::Forbidden)?;
-                let parent = node_at(&src, &parsed.folders.join("/"))?;
-                let (_a, _b) = (src.lock_key(&from_key), src.lock_key(&to_key));
-                src.container.move_as(node.id, parent.id, name).map_err(|e| library_error(&e))
+                let _held = hold_both(&src, &from_key, &dst, &to_key);
+                let node = node_at(&src, &from_key)?;
+                let parent = node_at(&dst, &parsed.folders.join("/"))?;
+                if !Arc::ptr_eq(&src, &dst) {
+                    // across containers: a copy, then the source to the trash
+                    copies::move_across(&src, &node, &dst, parent.id, name)?;
+                    return Ok(());
+                }
+                src.container.move_as(node.id, parent.id, name).map_err(|e| library_error(&e))?;
+                Ok(objects::settle(&src.container, node.parent, &Parents::Keep)?)
             })
             .await
         }
@@ -588,6 +800,9 @@ impl DavFileSystem for AmqhoraFs {
 
     fn copy<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
         async move {
+            if self.request.copying.as_ref().is_some_and(|c| c.covered(to)) {
+                return Ok(()); // copied whole with a folder above
+            }
             let (Place::In(src, from_key), Place::In(dst, to_key)) = (self.place(from)?, self.place(to)?) else {
                 return Err(FsError::Forbidden);
             };
@@ -596,12 +811,7 @@ impl DavFileSystem for AmqhoraFs {
                 if node.kind != Kind::File {
                     return Err(FsError::Forbidden);
                 }
-                let media_type = match node.head {
-                    Some(v) => src.container.version(v).map_err(|e| library_error(&e))?.media_type,
-                    None => objects::DEFAULT_MEDIA_TYPE.to_string(),
-                };
-                let content = objects::spool(&src, node.id, None)?;
-                objects::put(&dst, &to_key, content, &media_type, &Headers::default(), None, &Conditions::default())?;
+                copies::copy_file(&src, &node, None, &dst, &to_key, &Replace::default(), &Conditions::default())?;
                 Ok(())
             })
             .await
@@ -612,92 +822,153 @@ impl DavFileSystem for AmqhoraFs {
     fn get_quota(&self) -> FsFuture<'_, (u64, Option<u64>)> {
         async move { Err(FsError::NotImplemented) }.boxed()
     }
+
+    /// Dead properties everywhere in a bucket, except an encrypted one.
+    fn have_props<'a>(&'a self, path: &'a DavPath) -> BoxFuture<'a, bool> {
+        async move { matches!(self.place(path), Ok(Place::In(b, _)) if !b.sealed) }.boxed()
+    }
+
+    /// Sets and removes dead properties, all or none: when one cannot be
+    /// changed, nothing is, and the others report 424 (Failed Dependency).
+    /// An encrypted bucket, or an account that may not write, refuses each
+    /// with 403; a key or value beyond the limits of node properties is 507
+    /// (Insufficient Storage), as RFC 4918 9.2.1 has it.
+    fn patch_props<'a>(
+        &'a self,
+        path: &'a DavPath,
+        patch: Vec<(bool, DavProp)>,
+    ) -> FsFuture<'a, Vec<(StatusCode, DavProp)>> {
+        async move {
+            let Place::In(b, key) = self.place(path)? else { return Err(FsError::Forbidden) };
+            let writable = !b.sealed && self.who.may_write(&b.name);
+            blocking(move || {
+                let node = node_at(&b, &key)?;
+                let mut changes = Vec::new();
+                let mut out = Vec::new();
+                for (set, prop) in patch {
+                    let k = deadprops::key(prop.namespace.as_deref(), &prop.name);
+                    let value = if set { prop.xml.as_deref().and_then(deadprops::content) } else { None };
+                    let status = if !writable {
+                        StatusCode::FORBIDDEN
+                    } else if k.len() > deadprops::MAX_KEY_BYTES {
+                        StatusCode::INSUFFICIENT_STORAGE
+                    } else if set && value.is_none() {
+                        StatusCode::CONFLICT
+                    } else if value.as_ref().is_some_and(|v| v.len() > deadprops::MAX_VALUE_BYTES) {
+                        StatusCode::INSUFFICIENT_STORAGE
+                    } else {
+                        changes.push((k, value));
+                        StatusCode::OK
+                    };
+                    out.push((status, DavProp { xml: None, ..prop }));
+                }
+                if out.iter().any(|(s, _)| *s != StatusCode::OK) {
+                    for (s, _) in &mut out {
+                        if *s == StatusCode::OK {
+                            *s = StatusCode::FAILED_DEPENDENCY;
+                        }
+                    }
+                    return Ok(out);
+                }
+                let _held = b.lock_key(&key);
+                deadprops::apply(&b, node.id, &changes).map_err(|e| library_error(&e))?;
+                Ok(out)
+            })
+            .await
+        }
+        .boxed()
+    }
+
+    fn get_props<'a>(&'a self, path: &'a DavPath, do_content: bool) -> FsFuture<'a, Vec<DavProp>> {
+        async move {
+            let Place::In(b, key) = self.place(path)? else { return Ok(Vec::new()) };
+            blocking(move || deadprops::list(&b, node_at(&b, &key)?.id, do_content)).await
+        }
+        .boxed()
+    }
+
+    fn get_prop<'a>(&'a self, path: &'a DavPath, prop: DavProp) -> FsFuture<'a, Vec<u8>> {
+        async move {
+            let Place::In(b, key) = self.place(path)? else { return Err(FsError::NotFound) };
+            blocking(move || deadprops::get(&b, node_at(&b, &key)?.id, prop.namespace.as_deref(), &prop.name)).await
+        }
+        .boxed()
+    }
 }
 
-/// The lock tokens an `If` header submits: every `<…>` in it that is not a
-/// URL of a resource.
-fn submitted_tokens(req: &http::Request<axum::body::Body>) -> Vec<String> {
-    let Some(h) = req.headers().get("if").and_then(|v| v.to_str().ok()) else { return Vec::new() };
-    h.split('<')
-        .skip(1)
-        .filter_map(|s| s.split('>').next())
-        .filter(|t| !t.starts_with("http://") && !t.starts_with("https://") && !t.starts_with('/'))
-        .map(String::from)
-        .collect()
+/// The path of a request under `prefix`, as dav-server reads it.
+pub fn request_path(req: &http::Request<axum::body::Body>, prefix: &str) -> Option<DavPath> {
+    let mut path = DavPath::new(req.uri().path()).ok()?;
+    path.set_prefix(prefix).ok()?;
+    Some(path)
 }
 
-fn status(code: http::StatusCode) -> http::Response<axum::body::Body> {
+/// The destination of a COPY or MOVE request under `prefix`.
+pub fn destination(req: &http::Request<axum::body::Body>, prefix: &str) -> Option<DavPath> {
+    let destination = req.headers().get("destination")?.to_str().ok()?.parse::<http::Uri>().ok()?;
+    let mut to = DavPath::new(destination.path()).ok()?;
+    to.set_prefix(prefix).ok()?;
+    Some(to)
+}
+
+/// What the file system needs of `req` that dav-server does not pass on.
+pub fn request(req: &http::Request<axum::body::Body>, prefix: &str) -> Request {
+    let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
+    let mut r = Request::default();
+    match req.method().as_str() {
+        "COPY" => {
+            let deep = header("depth").is_none_or(|d| !d.trim().eq_ignore_ascii_case("0"));
+            r.copying =
+                request_path(req, prefix).zip(destination(req, prefix)).map(|(from, to)| Copying::new(from, to, deep));
+        }
+        "PUT" => {
+            r.content_type = header("content-type").map(String::from);
+            r.conditions.if_match = header("if-match").map(|h| Tag::parse(h, true));
+            r.conditions.if_none_match = header("if-none-match").map(|h| Tag::parse(h, false));
+        }
+        _ => {}
+    }
+    r
+}
+
+/// The bucket names of the request's path and destination, for which the
+/// locks are cut to their buckets' maxima before dav-server looks at them.
+pub fn buckets(req: &http::Request<axum::body::Body>, prefix: &str) -> Vec<String> {
+    let first = |p: DavPath| -> Option<String> {
+        let text = std::str::from_utf8(p.as_bytes()).ok()?.trim_matches('/');
+        let name = text.split('/').next()?;
+        (!name.is_empty()).then(|| name.to_string())
+    };
+    let mut out: Vec<String> =
+        [request_path(req, prefix), destination(req, prefix)].into_iter().flatten().filter_map(first).collect();
+    out.dedup();
+    out
+}
+
+impl AmqhoraFs {
+    /// Cuts the locks of `bucket` to its maximum ([`locks::enforce`]), if
+    /// the account may use it.
+    pub async fn cut_locks(&self, locks: &locks::Locks, bucket: &str) {
+        if !self.who.may_use(bucket) || !locks.any_in(bucket) {
+            return;
+        }
+        let (store, locks, name) = (self.store.clone(), locks.clone(), bucket.to_string());
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(b) = store.get(&name) {
+                locks::enforce(&locks, &b);
+            }
+        })
+        .await;
+    }
+}
+
+/// An empty answer with status `code`.
+pub fn status(code: http::StatusCode) -> http::Response<axum::body::Body> {
     http::Response::builder().status(code).body(axum::body::Body::empty()).unwrap_or_default()
 }
 
-/// What [`overwrite`] needs of a MOVE or COPY with `Overwrite: T`: whether
-/// it moves, its source and destination, and the lock tokens it submits.
-/// `None` for every other request.
-pub struct Overwrite {
-    moves: bool,
-    from: DavPath,
-    to: DavPath,
-    tokens: Vec<String>,
-}
-
-pub fn overwrite_request(req: &http::Request<axum::body::Body>, prefix: &str) -> Option<Overwrite> {
-    let method = req.method().as_str();
-    if method != "MOVE" && method != "COPY" {
-        return None;
-    }
-    if req.headers().get("overwrite").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"F")) {
-        return None;
-    }
-    let dest = req.headers().get("destination")?.to_str().ok()?;
-    let dest = dest.parse::<http::Uri>().ok()?.path().to_string();
-    let path = |p: &str| {
-        let mut d = DavPath::new(p).ok()?;
-        d.set_prefix(prefix).ok()?;
-        Some(d)
-    };
-    let (from, to) = (path(req.uri().path())?, path(&dest)?);
-    if from == to {
-        return None;
-    }
-    Some(Overwrite { moves: method == "MOVE", from, to, tokens: submitted_tokens(req) })
-}
-
-/// A MOVE or COPY from a file onto an existing file, with `Overwrite: T`:
-/// the source's content becomes a new version of the destination, which
-/// keeps its history (dav-server would move it to the trash first); a MOVE
-/// then moves the source to the trash. Locks are checked as dav-server
-/// checks them, and the destination keeps its own. `None` when source or
-/// destination is not a file: dav-server handles that.
-pub async fn overwrite(
-    fs: &AmqhoraFs,
-    locks: &dyn DavLockSystem,
-    o: Overwrite,
-) -> Option<http::Response<axum::body::Body>> {
-    let Overwrite { moves, from, to, tokens } = o;
-    let is_file = |m: FsResult<Box<dyn DavMetaData>>| m.is_ok_and(|m| !m.is_dir());
-    if !is_file(fs.metadata(&from).await) || !is_file(fs.metadata(&to).await) {
-        return None;
-    }
-    if moves && locks.check(&from, None, false, true, &tokens).await.is_err() {
-        return Some(status(http::StatusCode::LOCKED));
-    }
-    if locks.check(&to, None, false, false, &tokens).await.is_err() {
-        return Some(status(http::StatusCode::LOCKED));
-    }
-    if let Err(e) = fs.copy(&from, &to).await {
-        return Some(status(fs_status(e)));
-    }
-    if moves {
-        if let Err(e) = fs.remove_file(&from).await {
-            return Some(status(fs_status(e)));
-        }
-        let _ = locks.delete(&from).await;
-    }
-    Some(status(http::StatusCode::NO_CONTENT))
-}
-
 /// The status of a failed file system call.
-fn fs_status(e: FsError) -> http::StatusCode {
+pub fn fs_status(e: FsError) -> http::StatusCode {
     match e {
         FsError::NotFound => http::StatusCode::NOT_FOUND,
         FsError::Forbidden | FsError::NotImplemented => http::StatusCode::FORBIDDEN,
@@ -707,15 +978,16 @@ fn fs_status(e: FsError) -> http::StatusCode {
     }
 }
 
-/// Bytes of a successful empty answer, for tests of the module.
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn media_types_by_extension() {
-        assert_eq!(guess("a/b.txt"), "text/plain");
-        assert_eq!(guess("x.pdf"), "application/pdf");
-        assert_eq!(guess("noext"), objects::DEFAULT_MEDIA_TYPE);
+    fn paths_under() {
+        assert!(under(b"a/b", b"a"));
+        assert!(under(b"a", b"a"));
+        assert!(!under(b"ab", b"a"));
+        assert_eq!(trim(b"/a/b/"), b"a/b");
+        assert_eq!(trim(b"//"), b"");
     }
 }

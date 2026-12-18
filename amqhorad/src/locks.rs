@@ -12,6 +12,11 @@
 //! infinity (`deep`) everything below. A check with `deep` (a DELETE or
 //! MOVE of a folder) also meets the locks below the path. A lock whose
 //! timeout has run out no longer counts and is dropped.
+//!
+//! Every lock runs out after at most [`MAX_LOCK`], whatever timeout the
+//! client asks for, so that a client that forgets its lock, or crashes,
+//! blocks writes for a limited time only. A bucket's container may lower
+//! the maximum with its property [`MAX_LOCK_PROPERTY`] ([`max_lock`]).
 
 use std::fs;
 use std::io;
@@ -25,9 +30,58 @@ use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use xmltree::Element;
 
-/// The locks of a data folder.
+use crate::store::Bucket;
+
+/// The longest a lock lasts: two hours, long enough for an editor that
+/// refreshes its lock now and then, short enough that a forgotten one
+/// does not block a document for a day.
+pub const MAX_LOCK: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The container property by which a bucket lowers [`MAX_LOCK`], in
+/// seconds.
+pub const MAX_LOCK_PROPERTY: &str = "amqhorad.max_lock_seconds";
+
+/// The longest a lock lasts in a bucket whose container has `value` as its
+/// [`MAX_LOCK_PROPERTY`]: the value if it is a positive integer below
+/// [`MAX_LOCK`], otherwise [`MAX_LOCK`]. A value that is not a positive
+/// integer is ignored.
+pub fn max_lock(value: Option<&str>) -> Duration {
+    lowered(value, MAX_LOCK)
+}
+
+/// `max`, or less if `value` (of a container property) is a positive
+/// integer of seconds below it. Anything else is ignored: a property can
+/// lower a server's limit, never raise it.
+pub fn lowered(value: Option<&str>, max: Duration) -> Duration {
+    value
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .map_or(max, |s| Duration::from_secs(s).min(max))
+}
+
+/// The longest a lock lasts in bucket `b`: [`max_lock`] of its container's
+/// [`MAX_LOCK_PROPERTY`].
+pub fn bucket_max(b: &Bucket) -> Duration {
+    max_lock(b.reader().container.properties().get(MAX_LOCK_PROPERTY).ok().flatten().as_deref())
+}
+
+/// Cuts the locks of bucket `b` to its maximum ([`Locks::cut_to`]), if it
+/// has any: before a request looks at them, since a program may lower the
+/// maximum in the container while the server runs.
+pub fn enforce(locks: &Locks, b: &Bucket) {
+    if locks.any_in(&b.name) {
+        locks.cut_to(&b.name, bucket_max(b));
+    }
+}
+
+/// The locks of a data folder, with the longest a lock taken or refreshed
+/// through it may last.
 #[derive(Debug, Clone)]
-pub struct Locks(Arc<Inner>);
+pub struct Locks {
+    inner: Arc<Inner>,
+    max: Duration,
+}
 
 #[derive(Debug)]
 struct Inner {
@@ -45,9 +99,11 @@ struct Record {
     principal: Option<String>,
     /// The `owner` element the client sent, as XML.
     owner: Option<String>,
-    /// The timeout the client asked for, in seconds; `None` for infinite.
+    /// The timeout of the lock, in seconds; `None` (from older files) is
+    /// read as the maximum.
     timeout: Option<u64>,
-    /// When the lock runs out, in milliseconds since 1970.
+    /// When the lock runs out, in milliseconds since 1970; `None` (from
+    /// older files) is read as the maximum from now.
     expires: Option<u64>,
     shared: bool,
     deep: bool,
@@ -79,6 +135,26 @@ fn live(l: &DavLock, now: SystemTime) -> bool {
     l.timeout_at.is_none_or(|t| t > now)
 }
 
+/// Whether lock `l` is on bucket `bucket` or something in it.
+fn in_bucket(l: &DavLock, bucket: &str) -> bool {
+    let at = l.path.as_bytes();
+    let at = at.strip_prefix(b"/").unwrap_or(at);
+    at.strip_prefix(bucket.as_bytes()).is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+}
+
+/// Cuts lock `l` to `max`, counted from when it was taken or last
+/// refreshed (and never from later than `now`); whether it changed.
+fn cut(l: &mut DavLock, max: Duration, now: SystemTime) -> bool {
+    let timeout = l.timeout.unwrap_or(MAX_LOCK);
+    let at = l.timeout_at.unwrap_or(now + timeout);
+    let taken = at.checked_sub(timeout).unwrap_or(UNIX_EPOCH).min(now);
+    let (timeout_at, timeout) = (at.min(taken + max), timeout.min(max));
+    let changed = l.timeout_at != Some(timeout_at) || l.timeout != Some(timeout);
+    l.timeout_at = Some(timeout_at);
+    l.timeout = Some(timeout);
+    changed
+}
+
 impl Locks {
     /// The locks of the data folder `data`, as the last run left them;
     /// `prefix` is where WebDAV is served.
@@ -104,21 +180,70 @@ impl Locks {
                 )),
                 None => None,
             };
-            let lock = DavLock {
+            let timeout = r.timeout.map_or(MAX_LOCK, Duration::from_secs);
+            let mut lock = DavLock {
                 token: r.token,
                 path: Box::new(path),
                 principal: r.principal,
                 owner,
-                timeout_at: r.expires.map(|ms| UNIX_EPOCH + Duration::from_millis(ms)),
-                timeout: r.timeout.map(Duration::from_secs),
+                timeout_at: Some(r.expires.map_or(now + timeout, |ms| UNIX_EPOCH + Duration::from_millis(ms))),
+                timeout: Some(timeout),
                 shared: r.shared,
                 deep: r.deep,
             };
+            // a lock from a file written with a longer maximum, or by hand,
+            // runs out within the maximum from when it was taken; a
+            // bucket's own maximum cuts it before a request looks at it
+            // ([`Locks::cut_to`])
+            cut(&mut lock, MAX_LOCK, now);
             if live(&lock, now) {
                 locks.push(lock);
             }
         }
-        Ok(Locks(Arc::new(Inner { file, locks: Mutex::new(locks) })))
+        Ok(Locks { inner: Arc::new(Inner { file, locks: Mutex::new(locks) }), max: MAX_LOCK })
+    }
+
+    /// The same locks, through which a lock lasts at most `max` (never more
+    /// than [`MAX_LOCK`]).
+    pub fn with_max(&self, max: Duration) -> Locks {
+        Locks { inner: self.inner.clone(), max: max.min(MAX_LOCK) }
+    }
+
+    /// The timeout of a lock for which the client asks `asked`: `None` (no
+    /// timeout, or infinite) and anything longer become the maximum.
+    fn capped(&self, asked: Option<Duration>) -> Duration {
+        asked.map_or(self.max, |t| t.min(self.max))
+    }
+
+    /// Whether a lock is on `bucket` or something in it.
+    pub fn any_in(&self, bucket: &str) -> bool {
+        self.held().iter().any(|l| in_bucket(l, bucket))
+    }
+
+    /// Cuts the locks of `bucket` to `max`, the bucket's maximum, counted
+    /// from when each was taken or last refreshed: locks kept from an
+    /// earlier run, and those taken before the bucket lowered its maximum.
+    pub fn cut_to(&self, bucket: &str, max: Duration) {
+        let mut locks = self.held();
+        let now = SystemTime::now();
+        let mut changed = false;
+        for l in locks.iter_mut().filter(|l| in_bucket(l, bucket)) {
+            changed |= cut(l, max, now);
+        }
+        locks.retain(|l| live(l, now));
+        if changed {
+            self.save(&locks);
+        }
+    }
+
+    /// Drops every lock of `bucket`, which is gone.
+    pub fn drop_bucket(&self, bucket: &str) {
+        let mut locks = self.held();
+        let before = locks.len();
+        locks.retain(|l| !in_bucket(l, bucket));
+        if locks.len() < before {
+            self.save(&locks);
+        }
     }
 
     /// Whether a lock covers `key` of `bucket`: an S3 write there is refused.
@@ -130,7 +255,7 @@ impl Locks {
 
     /// The locks still live; the others are dropped.
     fn held(&self) -> MutexGuard<'_, Vec<DavLock>> {
-        let mut locks = self.0.locks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut locks = self.inner.locks.lock().unwrap_or_else(|e| e.into_inner());
         let now = SystemTime::now();
         locks.retain(|l| live(l, now));
         locks
@@ -141,7 +266,7 @@ impl Locks {
     /// is logged; the locks hold in memory until the server stops.
     fn save(&self, locks: &[DavLock]) {
         if let Err(e) = self.write(locks) {
-            tracing::error!(file = %self.0.file.display(), error = %e, "cannot keep the WebDAV locks");
+            tracing::error!(file = %self.inner.file.display(), error = %e, "cannot keep the WebDAV locks");
         }
     }
 
@@ -163,12 +288,12 @@ impl Locks {
                 deep: l.deep,
             })
             .collect();
-        let dir = self.0.file.parent().unwrap_or(Path::new("."));
+        let dir = self.inner.file.parent().unwrap_or(Path::new("."));
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut tmp, &records)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(&self.0.file).map_err(|e| e.error)?;
+        tmp.persist(&self.inner.file).map_err(|e| e.error)?;
         Ok(())
     }
 }
@@ -193,8 +318,8 @@ impl DavLockSystem for Locks {
             path: Box::new(path.clone()),
             principal: principal.map(String::from),
             owner: owner.map(|o| Box::new(o.clone())),
-            timeout_at: timeout.map(|d| SystemTime::now() + d),
-            timeout,
+            timeout_at: Some(SystemTime::now() + self.capped(timeout)),
+            timeout: Some(self.capped(timeout)),
             shared,
             deep,
         };
@@ -219,8 +344,9 @@ impl DavLockSystem for Locks {
         let Some(l) = locks.iter_mut().find(|l| l.token == token && covers(l, path.as_bytes(), false)) else {
             return futures::future::ready(Err(())).boxed();
         };
-        l.timeout = timeout;
-        l.timeout_at = timeout.map(|d| SystemTime::now() + d);
+        let timeout = self.capped(timeout);
+        l.timeout = Some(timeout);
+        l.timeout_at = Some(SystemTime::now() + timeout);
         let lock = l.clone();
         self.save(&locks);
         futures::future::ready(Ok(lock)).boxed()
@@ -283,5 +409,80 @@ mod tests {
         assert!(below(b"/a", b"/"));
         assert!(!below(b"/ab", b"/a"));
         assert!(!below(b"/a", b"/a/"));
+    }
+
+    #[test]
+    fn maxima() {
+        assert_eq!(max_lock(None), MAX_LOCK);
+        assert_eq!(max_lock(Some("60")), Duration::from_secs(60));
+        assert_eq!(max_lock(Some("0060")), Duration::from_secs(60));
+        for ignored in ["0", "-5", "+5", "1.5", " 60", "", "an hour", "99999", "99999999999999999999999"] {
+            assert_eq!(max_lock(Some(ignored)), MAX_LOCK, "{ignored:?}");
+        }
+    }
+
+    // Locks kept by a run with a longer maximum, or without one, are cut
+    // to the maximum from now when they are read.
+    #[test]
+    fn kept_locks_are_cut_to_the_maximum() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".amqhorad")).unwrap();
+        let far = millis(SystemTime::now() + Duration::from_secs(10 * 24 * 60 * 60));
+        let soon = millis(SystemTime::now() + Duration::from_secs(60));
+        let file = format!(
+            r#"[{{"token":"a","path":"/box/a","principal":null,"owner":null,"timeout":null,"expires":null,"shared":false,"deep":true}},
+               {{"token":"b","path":"/box/b","principal":null,"owner":null,"timeout":864000,"expires":{far},"shared":false,"deep":false}},
+               {{"token":"c","path":"/box/c","principal":null,"owner":null,"timeout":60,"expires":{soon},"shared":false,"deep":false}}]"#
+        );
+        std::fs::write(dir.path().join(".amqhorad/locks.json"), file).unwrap();
+        let locks = Locks::open(dir.path(), "/dav").unwrap();
+        let latest = SystemTime::now() + MAX_LOCK;
+        let held = locks.held();
+        assert_eq!(held.len(), 3);
+        for l in held.iter() {
+            assert!(l.timeout_at.unwrap() <= latest, "{}", l.token);
+            assert!(l.timeout.unwrap() <= MAX_LOCK, "{}", l.token);
+        }
+        let c = held.iter().find(|l| l.token == "c").unwrap();
+        assert_eq!(c.timeout, Some(Duration::from_secs(60)), "a shorter lock stays as it is");
+    }
+
+    // A bucket's maximum cuts its locks, counted from when each was taken;
+    // other buckets' locks stay as they are.
+    #[test]
+    fn locks_are_cut_to_a_buckets_maximum() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".amqhorad")).unwrap();
+        let hour = millis(SystemTime::now() + Duration::from_secs(3600));
+        let file = format!(
+            r#"[{{"token":"a","path":"/box/a","principal":null,"owner":null,"timeout":3600,"expires":{hour},"shared":false,"deep":false}},
+               {{"token":"b","path":"/box2/b","principal":null,"owner":null,"timeout":3600,"expires":{hour},"shared":false,"deep":false}},
+               {{"token":"c","path":"/box/","principal":null,"owner":null,"timeout":3600,"expires":{hour},"shared":false,"deep":true}}]"#
+        );
+        std::fs::write(dir.path().join(".amqhorad/locks.json"), file).unwrap();
+        let locks = Locks::open(dir.path(), "/dav").unwrap();
+        assert!(locks.any_in("box") && locks.any_in("box2") && !locks.any_in("bo"));
+        locks.cut_to("box", Duration::from_secs(60));
+        let soon = SystemTime::now() + Duration::from_secs(61);
+        for l in locks.held().iter() {
+            let cut = l.token != "b";
+            assert_eq!(l.timeout_at.unwrap() <= soon, cut, "{}", l.token);
+            assert_eq!(l.timeout == Some(Duration::from_secs(60)), cut, "{}", l.token);
+        }
+        // kept so
+        let again = Locks::open(dir.path(), "/dav").unwrap();
+        assert!(again.held().iter().all(|l| (l.timeout_at.unwrap() <= soon) == (l.token != "b")));
+        again.drop_bucket("box");
+        assert_eq!(again.held().len(), 1);
+        assert_eq!(Locks::open(dir.path(), "/dav").unwrap().held().len(), 1);
+        // a lock whose time is up under the new maximum is gone
+        let old = millis(SystemTime::now() + Duration::from_secs(3000));
+        let file = format!(
+            r#"[{{"token":"d","path":"/box/d","principal":null,"owner":null,"timeout":3600,"expires":{old},"shared":false,"deep":false}}]"#
+        );
+        std::fs::write(dir.path().join(".amqhorad/locks.json"), file).unwrap();
+        let locks = Locks::open(dir.path(), "/dav").unwrap();
+        locks.cut_to("box", Duration::from_secs(60));
+        assert!(!locks.locked("box", "d"));
     }
 }
