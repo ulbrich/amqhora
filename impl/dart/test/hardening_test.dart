@@ -281,6 +281,44 @@ void main() {
       );
       expect(c.children(NodeId.root), isEmpty);
     });
+
+    test('an SQLite Archive that cannot be read fails as a ZIP file does', () {
+      final c = create('unreadable.amqhora');
+      addTearDown(c.close);
+      final locked = File(at('locked'))..writeAsStringSync('x');
+      Process.runSync('chmod', ['000', locked.path]);
+      addTearDown(() => Process.runSync('chmod', ['600', locked.path]));
+      Directory(at('folder')).createSync();
+      File(at('text')).writeAsStringSync('not a database' * 100);
+      for (final name in [
+        // root reads a file without permission
+        if (Process.runSync('id', ['-u']).stdout.toString().trim() != '0') 'locked',
+        'folder',
+        'missing',
+      ]) {
+        Object? zip, sqlar;
+        try {
+          c.exchange.importFrom(at(name), format: AmqhoraArchive.zip);
+        } catch (e) {
+          zip = e;
+        }
+        try {
+          c.exchange.importFrom(at(name), format: AmqhoraArchive.sqlar);
+        } catch (e) {
+          sqlar = e;
+        }
+        expect(zip, isA<FileSystemException>(), reason: name);
+        expect(sqlar.runtimeType, zip.runtimeType, reason: name);
+        expect((sqlar as FileSystemException).osError?.errorCode, (zip as FileSystemException).osError?.errorCode);
+        expect(sqlar.path, at(name), reason: name);
+      }
+      // a file that can be read but is no database is damaged
+      expect(
+        () => c.exchange.importFrom(at('text'), format: AmqhoraArchive.sqlar),
+        throwsA(isA<DamagedArchiveException>()),
+      );
+      expect(c.children(NodeId.root), isEmpty);
+    }, testOn: 'linux || mac-os');
   });
 
   // Decision D9 (G5): thousands of levels give NESTED_TOO_DEEP, not a stack
@@ -670,6 +708,9 @@ void main() {
       create('d.amqhora').close();
       final (db, c) = openWithDb('d.amqhora');
       addTearDown(c.close);
+      // both limits, or neither
+      expect(connectionLimit(db, 'sql_length') == null, connectionLimit(db, 'length') == null);
+      expect(() => connectionLimit(db, 'columns'), throwsArgumentError);
       if (connectionLimit(db, 'length') == null) {
         markTestSkipped('This SQLite library does not export sqlite3_limit');
         return;
@@ -747,6 +788,33 @@ void main() {
       await expectLater(r.writeFrom(f, content(), mediaType: 'text/plain'), throwsA(isA<SqliteException>()));
       await expectLater(r.createFileFrom('b', content(), mediaType: 'text/plain'), throwsA(isA<SqliteException>()));
       expect(listened, 0);
+    });
+
+    test('an import fails with the read-only error before it reads the archive or checks the target', () {
+      final c = create('r.amqhora');
+      final f = c.createFile('a', content: bytes('text'), mediaType: 'text/plain');
+      for (final format in AmqhoraArchive.values) {
+        c.exchange.exportTo(at('valid.${format.name}'), format: format);
+      }
+      c.close();
+      File(at('text')).writeAsStringSync('not an archive');
+      final before = File(at('r.amqhora')).readAsBytesSync();
+      final r = openContainer(at('r.amqhora'), readOnly: true);
+      addTearDown(r.close);
+      var asked = 0;
+      for (final format in AmqhoraArchive.values) {
+        for (final path in [at('missing'), at('text'), at('valid.${format.name}')]) {
+          for (final into in [null, NodeId.parse('01' * 16), f]) {
+            expect(
+              () => r.exchange.importFrom(path, format: format, into: into, mediaTypeOf: (_) => '${asked++}'),
+              throwsA(isA<SqliteException>().having((e) => e.resultCode, 'resultCode', 8)),
+              reason: '$format $path $into',
+            );
+          }
+        }
+      }
+      expect(asked, 0);
+      expect(File(at('r.amqhora')).readAsBytesSync(), before);
     });
   });
 
@@ -932,6 +1000,13 @@ void main() {
       expect(File(p.join(from.path, 'a')).existsSync(), isTrue);
       renameNoReplace(from.path, at('new'));
       expect(File(p.join(at('new'), 'a')).readAsStringSync(), 'a');
+      // any other failure is that of dart:io's rename, for a file or a folder
+      expect(() => renameNoReplace(at('missing'), at('x')), throwsA(isA<PathNotFoundException>()));
+      expect(
+        () => renameNoReplace(at('new'), p.join(at('no folder'), 'x')),
+        throwsA(isA<FileSystemException>().having((e) => e.path, 'path', at('new'))),
+      );
+      expect(Directory(at('new')).existsSync(), isTrue);
     });
 
     test('a listed file read later must be the same file, not a link or another file', () {
@@ -944,6 +1019,8 @@ void main() {
       }
       expect(listed.size, 10);
       expect(readListedFile(path, listed.key, 4).map((p) => p.length), [4, 4, 2]);
+      // without a key (where files cannot be listed so), dart:io reads it
+      expect(readListedFile(path, null, 4).map((p) => p.length), [4, 4, 2]);
       // a symbolic link swapped in
       File(at('other')).writeAsBytesSync([2, 2]);
       File(path).deleteSync();
@@ -1017,6 +1094,42 @@ void main() {
       d.exchange.importFrom(at('srclink'), format: AmqhoraArchive.folder);
       expect(d.read(d.nodeAt('sub/b.txt').id), utf8.encode('b'));
     }, testOn: '!windows');
+
+    test('a folder import of a missing path or a file fails as listing it does', () {
+      final c = create('i.amqhora');
+      addTearDown(c.close);
+      expect(
+        () => c.exchange.importFrom(at('missing'), format: AmqhoraArchive.folder),
+        throwsA(isA<PathNotFoundException>().having((e) => e.path, 'path', at('missing'))),
+      );
+      File(at('file')).writeAsStringSync('x');
+      expect(
+        () => c.exchange.importFrom(at('file'), format: AmqhoraArchive.folder),
+        throwsA(
+          isA<FileSystemException>()
+              .having((e) => e.osError?.errorCode, 'errno', 20) // ENOTDIR
+              .having((e) => e.path, 'path', at('file')),
+        ),
+      );
+      expect(c.children(NodeId.root), isEmpty);
+    }, testOn: 'linux || mac-os');
+
+    test('a folder import leaves out FIFOs and sockets', () async {
+      final src = Directory(at('src'))..createSync();
+      Directory(p.join(src.path, 'sub')).createSync();
+      File(p.join(src.path, 'a.txt')).writeAsStringSync('a');
+      File(p.join(src.path, 'sub', 'b.txt')).writeAsStringSync('b');
+      expect(Process.runSync('mkfifo', [p.join(src.path, 'pipe'), p.join(src.path, 'sub', 'pipe')]).exitCode, 0);
+      // a socket's path must be short
+      final socket = await ServerSocket.bind(InternetAddress(p.join(src.path, 's'), type: InternetAddressType.unix), 0);
+      addTearDown(socket.close);
+      expect(FileSystemEntity.typeSync(p.join(src.path, 's'), followLinks: false), FileSystemEntityType.unixDomainSock);
+      final c = create('i.amqhora');
+      addTearDown(c.close);
+      expect(c.exchange.importFrom(src.path, format: AmqhoraArchive.folder), 2);
+      expect(c.children(NodeId.root).map((n) => n.name), ['a.txt', 'sub']);
+      expect(c.children(c.nodeAt('sub').id).map((n) => n.name), ['b.txt']);
+    }, testOn: 'linux || mac-os');
   });
 
   group('export', () {

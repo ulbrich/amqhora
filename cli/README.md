@@ -118,13 +118,13 @@ is a usage error.
 | `stat PATH` | ID, type, path, role, flags, times, the current version (label, size, media type, author, comment), the number of versions, node properties |
 | `log PATH` | The versions of a file as a tree, oldest first: label, time, size, author, comment; `*` marks the current version, and a branch is indented under the version it starts from. `-a`: with versions in the trash, marked `(in trash)` |
 | `show PATH VERSION` | One version: ID, parent, size, media type, author, comment, time, hash. `-c/--content` writes its content to stdout instead, streamed. VERSION is a label (`1.1.2`) or a version's ID, here and below |
-| `diff PATH FROM [TO]` | A unified diff of two versions of a text file; without TO, against the current version. Both must be UTF-8 without NUL bytes, at most 16 MiB (`NOT_TEXT`) |
-| `revert PATH VERSION` | Writes the content and media type of VERSION again, as a new version on top of the current one; `-m`, `--author` as for `cp`. The old version may be in the trash. Sealed as `cp` seals ([Encryption](#encryption)) |
+| `diff PATH FROM [TO]` | A unified diff of two versions of a text file; without TO, against the current version. Both must be UTF-8 without NUL bytes, at most 16 MiB (`NOT_TEXT`). For `log`, `show` and `diff`, PATH may also be the file's ID, which names a file in the trash too (`trash list` shows the IDs); a path with a leading `/` is always a path |
+| `revert PATH VERSION` | Writes the content and media type of VERSION again, as a new version on top of the current one; `-m`, `--author` as for `cp`. The old version may be in the trash. Sealed as `cp` seals ([Encryption](#encryption)). If the current version has that content, media type and sealing already, nothing is written (`changed: false`): a new version would only push a real one out of the history. An empty VERSION over content fails with `INVALID_ARGUMENT` unless `--allow-empty`, because an empty first version is often only how a client created the file (Finder over WebDAV, for one) |
 | `checkout PATH VERSION` | Makes VERSION the current one; the next write starts a branch from it. Nothing changes if it is current already |
 | `keep PATH [COPIES]` | How many earlier versions per branch a file keeps (`keep_copies`), or every file below a folder, at any depth (not what is in the trash). Without COPIES shows the value of each file (`all` for every version); with a number or `all` sets it, and reports how many files changed and how many versions it deleted. Lowering it deletes the earlier versions it no longer keeps for good, at once. A read-only file below the folder fails it (`NOT_WRITABLE`) before anything changes |
 | `cat PATH...` | The current content, streamed to stdout; a file without content prints nothing |
-| `cp SRC... DEST` | Copies within the container, in from `host:` or out to `host:` (below). Several SRCs need a folder or directory as DEST; folders and directories need `-r` |
-| `mv SRC DEST` | Renames or moves, with the same rule for DEST. With `host:` or `ssh:` on one side, copies and then removes the source ([Locations](#locations)) |
+| `cp SRC... DEST` | Copies within the container, in from `host:` or out to `host:` (below). Several SRCs need a folder or directory as DEST; folders and directories need `-r`. A DEST that ends with `/` is a folder or directory that must exist (`NOT_FOUND`; `NOT_A_FOLDER` if it is a file), in every direction; only `-p` from `host:` makes it |
+| `mv SRC DEST` | Renames or moves, with the same rule for DEST, a trailing `/` included. With `host:` or `ssh:` on one side, copies and then removes the source ([Locations](#locations)) |
 | `mkdir PATH...` | Creates folders; `-p` creates parents and accepts existing folders; `--seal` seals the names of the folders it creates |
 | `rmdir PATH...` | Moves empty folders to the trash (nodes already in the trash do not count) |
 | `rm PATH...` | Moves files to the trash; folders need `-r`; `-f` ignores missing paths. `--version VERSION` moves one version of one file to the trash instead; the current version cannot go (`IS_HEAD`) |
@@ -136,7 +136,7 @@ is a usage error.
 | `import SRC [INTO]` | Adds the files of `host:SRC` (a directory, ZIP file or SQLite Archive, told apart by what is there, or `--format`) to INTO (default `/`), creating INTO as `mkdir -p` does. Folders that exist are reused; a taken file name fails with `NAME_TAKEN`, a damaged archive with `DAMAGED_ARCHIVE`, and a failed import changes nothing. Media types are guessed from the names; `--seal` seals names and content |
 | `merge OTHER` | Merges `host:OTHER`, another copy of the same container, into this one; OTHER does not change. Lists the conflicts it fixed (a branch where both changed a file, a suffix where both took a name); merging again reports none. `OTHER_CONTAINER` for a copy of another container |
 | `mcp` | Serves the container to an LLM agent over the Model Context Protocol on stdio; see [below](#llm-agents-mcp). `--read-only` offers only the tools that read |
-| `trash` | Lists the trash: each node there by the path it had (what is inside a folder there comes back with it), and the versions there. Also `trash list` |
+| `trash` | Lists the trash: each node there by the path it had (what is inside a folder there comes back with it), when it went there and its ID, and the versions there (path, label, time, ID). The ID is what `trash restore` and `trash purge` take when two nodes in the trash had the same path. Also `trash list` |
 | `trash restore ITEM [VERSION]` | Takes a node out of the trash under its old name, or `--as NAME`. ITEM is the path the node had or its ID; a path that two nodes in the trash had fails with `AMBIGUOUS`. With VERSION, ITEM is a file outside the trash and the version comes back |
 | `trash purge ITEM` | Deletes a node in the trash and everything in it for good; asks first, `--yes` skips the question (needed without a terminal) |
 | `trash empty` | Deletes everything in the trash for good, apart from what the format keeps (SPECIFICATION 2.5); asks first, `--yes` as for `purge` |
@@ -160,7 +160,7 @@ is a usage error.
 | Direction | What it does |
 |---|---|
 | Container to container | The library's copy (new IDs, one version, no history). Into DEST if it is an existing folder, else to DEST's parent under DEST's name. If a file of that name is there already, the source's current content becomes a new version of it, with the source's media type (`-m`, `--author`), as `cp host:` does. A source without content gives it an empty version with its own media type; if it has no content either, nothing changes (`unchanged`) |
-| `cp host:SRC... DEST` | An existing file DEST gets a new version; into an existing folder DEST (or one written with a trailing `/`) files are created or updated by name; otherwise a new file is made at DEST. `host:-` reads stdin. `-m` comment, `--author`, `--type`, `-p` creates missing folders, `-r` copies directories, `--seal` seals the content and new names, `--seal-content` only the content, `--allow-plain` writes plain over sealed content ([Encryption](#encryption)) |
+| `cp host:SRC... DEST` | An existing file DEST gets a new version; into an existing folder DEST (or one that `-p` makes, written with a trailing `/`) files are created or updated by name; otherwise a new file is made at DEST. `host:-` reads stdin. `-m` comment, `--author`, `--type`, `-p` creates missing folders, `-r` copies directories, `--seal` seals the content and new names, `--seal-content` only the content, `--allow-plain` writes plain over sealed content ([Encryption](#encryption)) |
 | `cp SRC... host:DEST` | Copies files out; `host:-` is stdout. `-r` copies folders to local directories. Existing local files are never overwritten without `-f/--force` |
 | `cp host:A host:B` | A usage error: use your shell |
 
@@ -199,12 +199,39 @@ Details:
   empty version like any other.
 - **Streaming.** `cat` and `cp` to and from `host:` never hold a whole file
   in memory: into the container through the library's `create_file` and
-  `write` with a `Content::stream`, out through its `open_reader`. A new file and its first
-  version are made in one transaction, so a failed copy in leaves no empty
-  file; a failed copy out removes the local file it began. With
-  `-f/--force` a file is written under a short temporary name
-  (`.amq-` and 8 hex digits) in the same directory and renamed over the old one only when complete, so a failed
-  copy leaves the old file as it was. The new file keeps the old one's
+  `write` with a `Content::stream` or its `import`, which reads each file
+  a piece at a time, out through its `open_reader`.
+- **A failed copy leaves nothing behind**, in either direction, also with
+  several sources or `-r`, and so does a failed `mv` (which then keeps its
+  source). Into the container a copy is all or nothing: a single file is
+  one write, and anything more (several sources, `-r`, folders that `-p`
+  makes) is one import of the library (SPECIFICATION 2.13), which writes
+  every file and folder in one transaction and gives files that exist a
+  new version, with the checks of a write. If any file fails, also the
+  last one (an unreadable file, a read error, a full disk, sealed content
+  without the key), the container stays exactly as it was: no file or
+  folder is made, every file keeps its versions and its current version,
+  and no older version is pruned. What can be checked without reading
+  content is checked first: the targets, the names, whether a file to
+  update is writable (`NOT_WRITABLE`) and how each new version is sealed
+  (`LOCKED`). A local directory whose folder exists (`cp -r host:Docs /`
+  once `/Docs` is there) is imported into it as it is. Otherwise `cp`
+  first lays the sources out as they should land in a private temporary
+  directory, `.amq-` and 8 hex digits next to the container (or in the
+  system's temporary directory if it cannot make one there): as hard
+  links where the file system allows them, else as copies (a file on
+  another file system, stdin, a pipe). It removes that directory again
+  however the copy ends; only a copy that is killed leaves it behind. Out of
+  the container every file is written under a short temporary name
+  (`.amq-` and 8 hex digits) in its directory, and every new directory is
+  filled as a hidden temporary directory next to where it goes; only once
+  every file is complete does each go into place by a rename. A failure
+  before that, such as damaged content (`CORRUPT`), removes them all; a
+  file that `-f/--force` replaces stays as it was. A copy that is killed
+  can leave `.amq-` files or directories behind. If a rename fails, what
+  was already put in place new is removed again. Without `-f/--force`
+  nothing that appeared meanwhile is overwritten (`EXISTS`).
+- **`-f/--force` to `host:`.** A file replaced keeps the old one's
   permission bits (on Unix) but not its owner, and a hard link to the old
   file keeps the old content; the directory is synced after the rename.
   The rename replaces a symbolic link at the target with the file; what
@@ -216,9 +243,11 @@ Details:
   differ only in case. A sealed name needs the key (`LOCKED` without it)
   and is checked once unsealed. Any other name fails with `UNPORTABLE_NAME` before anything is written; a
   local name of your own (`cp /CON host:con.txt`) is fine.
-- **Several paths.** `cat`, `cp`, `mkdir`, `rmdir` and `rm` work through
+- **Several paths.** `cat`, `mkdir`, `rmdir` and `rm` work through
   their paths in order and stop at the first error; what came before it is
-  done. `cp` with `host:` is the exception. `cp … host:` finds every
+  done. `cp` within the container does too, but finds every source and
+  DEST, and decides how each new version is sealed, before the first copy.
+  `cp` with `host:` checks everything first, as follows. `cp … host:` finds every
   source and checks every local path before it writes the first file: no
   path twice (`cp -r / /x host:dir` reaches `dir/x` twice and fails with
   `INVALID_ARGUMENT`), and without `-f/--force` no file that exists
@@ -488,7 +517,9 @@ What happens to what is sealed:
   lands in plain text by accident. That needs the key: `cp` unlocks with
   `--password-file` or `--unlock-key-file`, or (on a terminal) with a
   password typed at the prompt, and without a way to unlock fails with
-  `LOCKED` before it reads anything and changes nothing. A version that
+  `LOCKED` before it reads anything and changes nothing, also when the
+  sealed file is one of several targets of a `cp` (several sources, `-r`)
+  or `mv`: every target's sealing is decided before the first write. A version that
   `cp` within the container copies from sealed content needs the key to
   read it, and is sealed. `revert` seals the same way: the new version is
   sealed if the current or the old version is (SPECIFICATION.md 2.11).
@@ -638,7 +669,8 @@ version (UTF-8, at most 1 MiB, else `NOT_TEXT`), and `write` creates a file
 or adds a version from text. `read` returns `path`, `version` (the label),
 `media_type`, `size` and `text`; `write` returns `path`, `created`,
 `version`, `size` and `sealed`. `write` and `revert` take `allow_plain`
-(see Sealing below). A
+(see Sealing below), and `revert` takes `allow_empty` as the command's
+`--allow-empty`. A
 failed call is a result with `isError` and the text
 `CODE: message`, so the model sees the same codes as a script.
 
@@ -747,7 +779,7 @@ A value that is not set is `null`. These field names are stable:
 | `mkdir` | `created`: `path`, `id` (with `-p` also the parents it made) |
 | `rm`, `rmdir` | `trashed`: `path`, `id`; `rm` adds `missing`, the paths `-f` skipped |
 | `rm --version` | `path` (the file), `version` (the label), `id` (of the version) |
-| `log` | `path`, `head` (the current version's ID), `versions`: `id`, `label`, `parent` (ID), `size`, `media_type`, `author`, `comment`, `created_at`, `hash`, `sealed`, `in_trash`, `current` |
+| `log` | `path` (for a file in the trash, the path it had), `in_trash`, `head` (the current version's ID), `versions`: `id`, `label`, `parent` (ID), `size`, `media_type`, `author`, `comment`, `created_at`, `hash`, `sealed`, `in_trash`, `current` |
 | `show` | One entry of `log`'s `versions` |
 | `diff` | `path`, `from`, `to` (labels), `same`, `diff` (the unified diff, empty if `same`) |
 | `revert`, `checkout` | `path`, `from` (the label named), `id` and `label` (of the new version, or of the one made current), `changed`; `revert` adds `sealed` as for `cp host:` |
@@ -843,7 +875,7 @@ model ([CLAUDE.md](../CLAUDE.md)).
 | `args.rs` | Global options, commands and their arguments (`clap`) |
 | `paths.rs` | Paths inside the container, and `host:` locations |
 | `commands.rs` | `init`, `info`, `ls`, `tree`, `stat`, `cp` and `mv` within the container, `mkdir`, `rmdir`, `rm` |
-| `content.rs` | `cat`, and `cp` from and to `host:`, streamed both ways |
+| `content.rs` | `cat`, and `cp` from and to `host:`, streamed both ways; into the container one write or one import |
 | `history.rs` | `log`, `show`, `diff`, `revert`, `checkout`: the versions of a file, named by label or ID; `keep`, how many files keep |
 | `remote.rs` | `ssh:` paths: parsing, the listing there that a copy checks against, and files through `ssh HOST cat` and `tar` |
 | `mcp.rs` | `mcp`: the tools, each a command line for clap, and `read` and `write` |
@@ -863,6 +895,8 @@ agents, `~/.ssh/config`) applies. A folder (`cp -r`) goes through `tar` at
 both ends. A copy there is decided and checked as one to `host:` is: a PATH
 that is a directory there takes what is copied (a folder merges into a
 directory of the same name), several SRCs need one (`NOT_A_FOLDER`), a
+PATH that ends with `/` must be a directory there (`NOT_FOUND`, or
+`NOT_A_FOLDER` for a file), a
 folder without `-r` is `IS_A_FOLDER`, and nothing there is overwritten
 without `-f` (`EXISTS`). Everything is checked before the first write, with
 one listing there, so a refused copy changes nothing there. Every file goes
@@ -882,6 +916,8 @@ make cli-lint    # cargo fmt --check and clippy -D warnings
 
 The tests in `tests/` run the binary as a user would, one file per group of
 commands; `tests/json.rs` checks `--json` across commands, since scripts
-rely on its fields. `tests/fixtures/keys/` holds fixed test keys.
+rely on its fields; `tests/terminal.rs` runs it on a pseudo-terminal of its
+own, to type passwords at its prompts and answer its questions.
+`tests/fixtures/keys/` holds fixed test keys.
 
 Licence: MIT or Apache-2.0, at your option.

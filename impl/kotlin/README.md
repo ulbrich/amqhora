@@ -106,7 +106,8 @@ and iOS; app connections get it too) of a new container. `Container.createInMemo
 `Container.open(path, OpenOptions(readOnly = true))` opens the file read-only
 (and sets `PRAGMA query_only`), as `isReadOnly` tells: every change fails with
 a `DatabaseException` holding SQLite's error, a streamed write before it reads
-its input, and the file is never written, not even its journal mode on
+its input, an import before it checks its target or reads the archive or
+folder, and the file is never written, not even its journal mode on
 close (rule R6). Its app connections are read-only too, and
 `openAppConnection(wal = true)` is an `InvalidArgumentException`; creating a
 container with `readOnly` is one as well.
@@ -121,7 +122,18 @@ a plain version, and a revert is also sealed if the old version is.
 also over sealed content, and is the way to unseal a file. A streamed write
 decides when its checks first run, before it reads its input. Java gets
 an overload of each options constructor for every number of leading
-arguments. The top-level constants and functions (`MAX_CHUNK_SIZE`,
+arguments.
+
+`import` adds a folder, ZIP file or SQLite Archive to a folder of the
+container in one transaction: all of it or nothing. Its `ImportOptions`:
+`updateExisting = true` gives a file whose name an entry takes a new version,
+exactly as `write` would (its checks, its pruning), instead of failing with
+`NAME_TAKEN`; `sealed = true` seals the names of what it makes and all
+content; without it, `sealing` chooses for the content alone, as for `write`
+(`Sealing.SEALED` for sealed content under plain names, `Sealing.PLAIN` to
+write plain content also over sealed content); `comment` and `author` go on
+every version it writes; `mediaTypeOf` gives each file's media type. The
+top-level constants and functions (`MAX_CHUNK_SIZE`,
 `PACKAGE_VERSION`, `isValidName`, …) are static members of the class
 `Amqhora` in Java. `import` is a keyword in Java, so Java calls
 `Container.import` as `importFrom`.
@@ -224,9 +236,11 @@ between they hold no lock of the container:
   entries in order. The checks of each entry (names, `NAME_TAKEN`, depth,
   media type) stay in that transaction, in the order they always had: an
   entry that failed to read fails where it is, so that an earlier entry's
-  error wins, and nothing after it is read. Sealed content staged while the
-  container was locked is hashed with the data key in the write transaction,
-  so unlocking during the import does not fail it.
+  error wins, and nothing after it is read. Content whose sealing the file
+  decides (`Sealing.LIKE_CURRENT` with `updateExisting`), and sealed content
+  staged while the container was locked, is hashed again with the data key
+  in the write transaction where its version is sealed, so unlocking during
+  the import does not fail it.
 
 `merge` is one write transaction that checks and writes step by step; if a
 later step fails, the transaction rolls back the earlier ones. Everything it
@@ -345,9 +359,15 @@ A container in memory has no file to connect to
   function such as `pragma_table_info`, `cache_search`), a recursive common
   table expression (with or without the keyword `RECURSIVE`), a `PRAGMA`,
   `ATTACH` or `DETACH`, `EXPLAIN`, `VACUUM`, a change of the schema, or a
-  transaction or savepoint statement; a second statement is refused before
-  any runs, and so is anything after the statement that SQLite does not take
-  as white space. Anything else fails with `InvalidArgumentException` before
+  transaction or savepoint statement. It must be exactly one statement: text
+  with a NUL character, text that starts with an empty statement (`;INSERT
+  …`), and anything after the statement's `;` but comments, spaces, tabs,
+  line feeds, form feeds and carriage returns (also a second `;`) are
+  refused before any of it is compiled. Parameters are positional (`?`,
+  `?NNN`): a named one (`:a`, `@a`, `$a`, `#a`, also Tcl's `$a(x)` and
+  `$a::b`) is refused, since JDBC would bind it by its position. The values
+  given must be as many as the statement takes, each of a type it binds.
+  Anything else fails with `InvalidArgumentException` before
   it runs, and the write fails with it and changes nothing, also if the
   callback catches the exception. The search index is off
   limits because writes on the library's own connection do not change

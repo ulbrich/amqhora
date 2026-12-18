@@ -9,6 +9,7 @@ mod common;
 #[path = "conformance/open.rs"]
 mod open;
 
+use std::cell::Cell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -491,7 +492,7 @@ fn raw_dump(path: &Path) -> String {
 fn raw_dump_path(file: &str, i: usize) -> Option<PathBuf> {
     let dir = std::env::var("AMQHORA_RAW_DUMP_DIR").ok().filter(|d| !d.is_empty())?;
     let slice = file.strip_suffix(".json").unwrap_or(file);
-    ["tree", "content", "history", "previews", "signatures", "encryption", "copy", "metadata"]
+    ["tree", "content", "history", "previews", "signatures", "encryption", "copy", "exchange", "metadata"]
         .contains(&slice)
         .then(|| PathBuf::from(dir).join(format!("{slice}-{:03}.txt", i + 1)))
 }
@@ -630,7 +631,19 @@ impl Exchange {
                 path
             }
         };
-        let options = ImportOptions::new().sealed(step["sealed"].as_bool().unwrap_or(false));
+        let mut options = ImportOptions::new()
+            .sealed(step["sealed"].as_bool().unwrap_or(false))
+            .update_existing(step["update_existing"].as_bool().unwrap_or(false))
+            .sealing(sealing(step));
+        if let Some(comment) = step["comment"].as_str() {
+            options = options.comment(comment);
+        }
+        if let Some(author) = step["created_by"].as_str() {
+            options = options.author(author);
+        }
+        if let Some(media_type) = step["media_type"].as_str() {
+            options = options.media_type_of(move |_| media_type.to_owned());
+        }
         Ok(match c.import(&path, archive_format(step), id(&step["into"]), options) {
             Ok(files) if Some(files) != step["files"].as_u64() => {
                 return Err(format!("imported {files} files, want {}", step["files"]));
@@ -751,13 +764,16 @@ impl Side {
         Side { c, s, path: path.to_path_buf() }
     }
 
-    fn run_all(&self, steps: &Value, label: &str) -> Result<(), String> {
+    /// Runs steps on this copy; `count` counts the steps of the case, whose
+    /// number gives each step's random stream.
+    fn run_all(&self, steps: &Value, label: &str, count: &Cell<u64>) -> Result<(), String> {
         let mut x = Exchange::new();
         x.container = Some(self.path.clone());
         for (n, step) in steps.as_array().expect("steps").iter().enumerate() {
             if let Some(now) = step["now"].as_i64() {
                 self.s.clock.0.store(now, Ordering::SeqCst);
             }
+            self.s.random.start_step(next_step(count));
             let got = run_step(&self.c, &self.s, step, Some(&x));
             if got != string(&step["expect"]) {
                 return Err(format!(
@@ -771,6 +787,12 @@ impl Side {
         }
         Ok(())
     }
+}
+
+/// The number of the next step of a merge case, the merges included.
+fn next_step(count: &Cell<u64>) -> u64 {
+    count.set(count.get() + 1);
+    count.get()
 }
 
 /// Copies a container file with a connection of its own; the container must
@@ -809,15 +831,16 @@ fn merge_code<T>(what: &str, result: &amqhora::Result<T>) -> Result<String, Stri
 
 /// Runs the `between` steps of a merge case: steps on copy a, b or c, and
 /// merges of copy `from` into copy `copy`.
-fn run_between(case: &Value, sides: &[(&str, &Side)]) -> Result<(), String> {
+fn run_between(case: &Value, sides: &[(&str, &Side)], count: &Cell<u64>) -> Result<(), String> {
     let side = |name: &Value| sides.iter().find(|(n, _)| *n == string(name)).map(|(_, s)| *s).expect("a copy");
     for (n, step) in case["between"].as_array().into_iter().flatten().enumerate() {
         let label = format!("between, step {} ({}: {})", n + 1, string(&step["copy"]), string(&step["op"]));
         let into = side(&step["copy"]);
         if string(&step["op"]) != "merge" {
-            into.run_all(&Value::Array(vec![step.clone()]), &label)?;
+            into.run_all(&Value::Array(vec![step.clone()]), &label, count)?;
             continue;
         }
+        into.s.random.start_step(next_step(count));
         let from = side(&step["from"]);
         let (before, from_before) = (dump_json(&into.c), dump_json(&from.c));
         let result = into.c.merge(&from.c);
@@ -838,14 +861,16 @@ fn run_between(case: &Value, sides: &[(&str, &Side)]) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs a merge case in one direction, from scratch.
-fn run_merge_case(case: &Value, a_first: bool) -> Result<(), String> {
+/// Runs a merge case in one direction, from scratch; with `raw`, writes the
+/// canonical raw dump of the copy merged into there.
+fn run_merge_case(case: &Value, a_first: bool, raw: Option<PathBuf>) -> Result<(), String> {
     let dir = tempfile::tempdir().unwrap();
+    let count = Cell::new(0); // the steps of the case so far, the merges included
     let a_id = Id::parse("ffffffffffffffffffffffffffffffff").unwrap();
     let path = dir.path().join("a.amqhora");
     let (c, s) = new_container_at(case, a_id, Some(&path));
     let a = Side { c, s, path };
-    a.run_all(&case["base"], "base")?;
+    a.run_all(&case["base"], "base", &count)?;
     let b = if case["other_container"].as_bool().unwrap_or(false) {
         let b_id = Id::parse("fffffffffffffffffffffffffffffffe").unwrap();
         let path = dir.path().join("b.amqhora");
@@ -865,11 +890,12 @@ fn run_merge_case(case: &Value, a_first: bool) -> Result<(), String> {
     if let Some(c) = &c {
         sides.push(("c", c));
     }
-    run_between(case, &sides)?;
-    a.run_all(&case["a"], "A")?;
-    b.run_all(&case["b"], "B")?;
+    run_between(case, &sides, &count)?;
+    a.run_all(&case["a"], "A", &count)?;
+    b.run_all(&case["b"], "B", &count)?;
     let (into, from, direction, want) =
         if a_first { (&a, &b, "A merges B", &case["conflicts"]) } else { (&b, &a, "B merges A", &case["conflicts_b"]) };
+    into.s.random.start_step(next_step(&count));
     let before = dump_json(&into.c);
     let from_before = dump_json(&from.c);
     let result = into.c.merge(&from.c);
@@ -898,11 +924,25 @@ fn run_merge_case(case: &Value, a_first: bool) -> Result<(), String> {
     if dump_json(&from.c) != from_before {
         return Err(format!("{direction}: the other copy changed"));
     }
+    let into = into.path.clone();
     if let Some(c) = c {
         c.c.close().map_err(|e| e.to_string())?;
     }
     a.c.close().map_err(|e| e.to_string())?;
-    b.c.close().map_err(|e| e.to_string())
+    b.c.close().map_err(|e| e.to_string())?;
+    if let Some(raw) = raw {
+        std::fs::create_dir_all(raw.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&raw, format!("{}\n{}", string(&case["name"]), raw_dump(&into))).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Where case `i` of merge.json writes the canonical raw dump of the copy
+/// merged into, A (`a_first`) or B: below the directory
+/// AMQHORA_RAW_DUMP_DIR names, if it is set.
+fn merge_raw_dump_path(i: usize, a_first: bool) -> Option<PathBuf> {
+    let dir = std::env::var("AMQHORA_RAW_DUMP_DIR").ok().filter(|d| !d.is_empty())?;
+    Some(PathBuf::from(dir).join(format!("merge-{:03}-{}.txt", i + 1, if a_first { "a" } else { "b" })))
 }
 
 #[test]
@@ -910,10 +950,10 @@ fn conformance_merge() {
     let doc = conformance_file("merge.json");
     let cases = doc["cases"].as_array().unwrap();
     let mut failures = Vec::new();
-    for case in cases {
+    for (i, case) in cases.iter().enumerate() {
         // both directions, each from scratch; the first also merges twice
         for a_first in [true, false] {
-            if let Err(e) = run_merge_case(case, a_first) {
+            if let Err(e) = run_merge_case(case, a_first, merge_raw_dump_path(i, a_first)) {
                 failures.push(format!("merge.json: {}: {e}", string(&case["name"])));
             }
         }

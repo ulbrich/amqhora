@@ -4,11 +4,14 @@ import org.sqlite.SQLiteConnection
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.LinkOption
 import java.nio.file.NotDirectoryException
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.sql.SQLException
 import java.util.zip.Inflater
@@ -33,6 +36,8 @@ private fun mediaTypeFrom(f: MediaTypeOf, path: String): String {
  * not depend on when the entry was read. Nothing after a failed entry is read.
  */
 internal fun Container.importFrom(path: Path, format: Archive, into: Id, options: ImportOptions): Long {
+    // a read-only container fails as every write does, before the target is checked or the source is read
+    if (isReadOnly) locked { s -> s.write {} }
     val source: ImportSource =
         translate {
             when (format) {
@@ -55,19 +60,25 @@ internal fun Container.importFrom(path: Path, format: Archive, into: Id, options
                 }
             }
         val sealed = options.sealed
-        // the data key's ID and a copy of its content MAC key, to hash sealed content; without it, sealed content
-        // is not hashed, and the first file fails as it always did (`NOT_ENCRYPTED`, `LOCKED`)
+        val sealing = options.contentSealing
+        val note = VersionOptions(comment = options.comment, author = options.author, sealing = sealing)
+        // the data key's ID and a copy of its content MAC key, to hash content that is sealed; content whose sealing
+        // only the file decides is hashed plain, and again with the key when its version is sealed. Without the key,
+        // the first file fails as it always did (`NOT_ENCRYPTED`, `LOCKED`)
         val key =
             locked { s ->
                 s.read { t ->
                     t.checkImportTarget(into)
-                    if (sealed) t.key?.let { it.id.copyOf() to it.content.copyOf() } else null
+                    if (sealing == Sealing.SEALED) t.key?.let { it.id.copyOf() to it.content.copyOf() } else null
                 }
             }
+        // content that may be sealed waits sealed with a throw-away key: like the current version is plain for a new
+        // file, but may be sealed for one the import updates
+        val mayBeSealed = sealing == Sealing.SEALED || (sealing == Sealing.LIKE_CURRENT && options.updateExisting)
         try {
             // damage the directory declares, before anything is read
             source.check()
-            StagingTable(this, sealed).use { table ->
+            StagingTable(this, mayBeSealed).use { table ->
                 val staged = stageItems(source, items, table, key, info.chunkSize, beforeImportRead)
                 return locked { s ->
                     s.write { t ->
@@ -86,12 +97,18 @@ internal fun Container.importFrom(path: Path, format: Archive, into: Id, options
                             val parent = t.folderAt(folders, above, sealed)
                             val name = utf8Name(item.path.copyOfRange(slash + 1, item.path.size))
                             val file =
-                                t.withNewId { u, id, now -> u.createBody(Kind.FILE, parent, name, sealed, id, now) }
+                                (if (options.updateExisting) t.fileToUpdate(parent, name, sealed) else null)
+                                    ?: t.withNewId {
+                                        u,
+                                        id,
+                                        now,
+                                        ->
+                                        u.createBody(Kind.FILE, parent, name, sealed, id, now)
+                                    }
                             val content = staged[k] ?: throw InternalException("entry $k was not read")
                             // content of one chunk at most was read before the version's ID, larger content once
                             // its checks passed
                             if (size <= t.chunkSize) content.failure?.let { throw it }
-                            val note = VersionOptions(sealing = if (sealed) Sealing.SEALED else Sealing.PLAIN)
                             t.withNewId { u, vid, now ->
                                 u.writeBody(file, size, mediaTypes[k], note, content.source, vid, now)
                             }
@@ -112,6 +129,29 @@ private fun Session.checkImportTarget(into: Id): Id {
     val top = existing(into) // NOT_FOUND
     ensure(!top.isFile, Code.NOT_A_FOLDER) { "node $into is a file" }
     return top.id
+}
+
+/**
+ * The file in [parent] that a file entry named [name] updates with `update_existing`, if one holds the name and is not
+ * soft-deleted. First the checks of `create_file` that come before its name check, in the order of SPECIFICATION 3.3,
+ * without those of a new ID: the name is valid, the parent a folder outside the trash, and the key there if the
+ * import seals names ([sealed]) or the folder holds names of the other kind, as comparing a plain name with a sealed
+ * one needs it.
+ */
+private fun Session.fileToUpdate(parent: Id, name: String, sealed: Boolean): Id? {
+    ensure(isValidName(name), Code.INVALID_NAME) { "invalid name" }
+    val p = need(nodeOrNull(parent), Code.NOT_FOUND) { "no node $parent" }
+    ensure(!p.isFile, Code.NOT_A_FOLDER) { "node $parent is a file" }
+    ensure(!inTrash(parent), Code.IN_TRASH) { "the parent is in the trash" }
+    if (keyNeededForName(sealed, parent, sealed, Id.ROOT)) requireKey() // NOT_ENCRYPTED, LOCKED
+    return selectIds(
+        "id",
+        "FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND type = 'file' " +
+            "AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?)",
+        parent,
+        name,
+        nameMac(name),
+    ).firstOrNull()
 }
 
 /** The content of one entry, staged: its source, and what reading it threw, if it failed. */
@@ -156,7 +196,7 @@ private fun stageItems(
                 e
             }
         val sum = if (failure == null) hashing.finish() else null
-        staged[k] = StagedItem(table.source(k, key?.first, sum, chunks, failure), failure)
+        staged[k] = StagedItem(table.source(k, key?.first, sum, chunks, failure, rehash = true), failure)
         if (failure != null) break
     }
     return staged
@@ -460,7 +500,9 @@ private class SqlarSource(
 
     companion object {
         fun open(path: Path): SqlarSource {
-            Files.readAttributes(path, BasicFileAttributes::class.java)
+            // a file that cannot be read (no permission, a folder) is an I/O error, as for a ZIP file; what SQLite
+            // then finds wrong with a readable file is a damaged archive
+            FileChannel.open(path, StandardOpenOption.READ).use { it.read(ByteBuffer.allocate(1)) }
             try {
                 return read(path)
             } catch (e: DamagedArchiveException) {

@@ -127,7 +127,7 @@ pub fn backup(c: &Container, file: &Path, a: BackupArgs) -> Result<Report, Failu
     fs::OpenOptions::new().write(true).create_new(true).open(target).map_err(|e| Failure::from(e).local(target))?;
     let mut left = Leftovers { placeholder: Some(target.clone()), temporary: None };
     // VACUUM INTO writes into an empty file
-    let (_, temporary) = temporary_next_to(target)?;
+    let temporary = temporary_next_to(target, |p| fs::OpenOptions::new().write(true).create_new(true).open(p))?;
     left.temporary = Some(temporary.clone());
     let absolute = std::path::absolute(&temporary).map_err(|e| Failure::from(e).local(target))?;
     let Some(name) = absolute.to_str() else {

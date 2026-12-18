@@ -112,3 +112,18 @@ impl Node {
         self.deleted_at.is_some()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The stored types and their text are the same strings; nothing else
+    // is a kind.
+    #[test]
+    fn kinds_round_trip() {
+        for kind in [Kind::Root, Kind::Folder, Kind::File] {
+            assert_eq!(Kind::parse(&kind.to_string()), Some(kind));
+        }
+        assert_eq!(Kind::parse("link"), None);
+    }
+}

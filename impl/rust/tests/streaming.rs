@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -752,7 +752,7 @@ fn write_tx_guards_the_statements_of_the_callback() {
     };
     let run = |sql: &str, params: &[&str], ignore: bool| {
         let options = VersionOptions::new().media_type("text/plain").transaction(move |tx| {
-            let r = tx.execute(sql, rusqlite::params_from_iter(params));
+            let r = tx.execute(sql, params);
             if ignore { Ok(()) } else { r.map(|_| ()) }
         });
         c.write(f, Content::stream(&b"x"[..]), options)
@@ -763,6 +763,7 @@ fn write_tx_guards_the_statements_of_the_callback() {
         ("DELETE FROM x_t WHERE v=?", &["q"]),
         ("INSERT INTO x_t(v) SELECT name FROM nodes WHERE name IS NOT NULL LIMIT 1", &[]),
         ("SELECT count(*) FROM versions", &[]),
+        (" \x0bSELECT count(*) FROM versions", &[]),
         ("WITH a(n) AS (SELECT 'w') INSERT INTO x_t(v) SELECT n FROM a", &[]),
         ("INSERT INTO x_t(v) VALUES ('r') RETURNING k", &[]),
     ] {
@@ -793,6 +794,11 @@ fn write_tx_guards_the_statements_of_the_callback() {
         "explain query plan SELECT * FROM x_t",
         "VACUUM",
         " -- a comment\n/* another */ ;vacuum main",
+        // white space as SQLite reads it: a vertical tab may go on a run
+        " \x0bVACUUM",
+        "\t\x0b vacuum main",
+        " \x0bEXPLAIN SELECT * FROM x_t",
+        "\n\x0bEXPLAIN QUERY PLAN SELECT * FROM x_t",
     ] {
         for ignore in [false, true] {
             let r = run(sql, &[], ignore);
@@ -802,6 +808,195 @@ fn write_tx_guards_the_statements_of_the_callback() {
     }
     // the container goes on as before
     c.write(f, b"after", VersionOptions::new().media_type("text/plain")).unwrap();
+}
+
+/// The line every library draws around exactly one statement: no NUL, no
+/// empty statement first, nothing but white space and comments after the
+/// first statement, which is never compiled, and exactly as many parameters
+/// as the statement takes. A refusal fails the write even if the callback
+/// ignores it.
+#[test]
+fn write_tx_runs_exactly_one_statement() {
+    let (c, _t) = streaming_container();
+    let app = c.open_app_connection().unwrap();
+    app.execute_batch("CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.set_keep_copies(f, None).unwrap();
+    let state = || -> String {
+        let values: Option<String> =
+            app.query_row("SELECT group_concat(v, ',') FROM (SELECT v FROM x_t ORDER BY k)", [], |r| r.get(0)).unwrap();
+        let versions: i64 = app.query_row("SELECT count(*) FROM versions", [], |r| r.get(0)).unwrap();
+        format!("{:?}, {versions} versions", values.unwrap_or_default())
+    };
+    let run = |sql: &str, params: &[&str], ignore: bool| {
+        let failed = RefCell::new(None);
+        let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+            let r = tx.execute(sql, params);
+            if let Err(e) = &r {
+                *failed.borrow_mut() = Some(e.to_string());
+            }
+            if ignore { Ok(()) } else { r.map(|_| ()) }
+        });
+        let r = c.write(f, Content::stream(&b"x"[..]), options);
+        (r, failed.into_inner())
+    };
+    for (sql, params) in [
+        ("INSERT INTO x_t(v) VALUES ('a');", &[][..]),
+        ("INSERT INTO x_t(v) VALUES ('b') ; -- done\n /* really; */ \t\x0c\r\n", &[]),
+        ("INSERT INTO x_t(v) VALUES (';')", &[]),
+        ("INSERT INTO \"x_t\"(v) VALUES ('c') -- a comment; with a semicolon", &[]),
+        ("INSERT INTO [x_t](v) VALUES ('d'); /* a comment to the end", &[]),
+        ("INSERT INTO x_t(v) VALUES (?)", &["e"]),
+        ("INSERT INTO x_t(v) VALUES (?2 || ?1)", &["g", "f"]),
+        ("INSERT INTO x_t(v) VALUES (?1 || ?1)", &["h"]),
+        ("INSERT INTO x_t(v) VALUES (?3 || CAST(x'3b3b' AS TEXT) || ?) ;", &["x", "y", "i", "z"]),
+        (" \x0b\t\x0bINSERT INTO x_t(v) VALUES ('j')", &[]),
+        (" -- comment\n\x0b INSERT INTO x_t(v) VALUES ('k')", &[]),
+    ] {
+        let (r, failed) = run(sql, params, false);
+        r.unwrap_or_else(|e| panic!("{sql:?}: {e:?} ({failed:?})"));
+    }
+    assert_eq!(state(), r#""a,b,;,c,d,e,fg,hh,i;;z,j,k", 11 versions"#);
+    let before = state();
+    for (sql, params) in [
+        (";INSERT INTO x_t(v) VALUES ('semi')", &[][..]),
+        ("  ; SELECT 1", &[]),
+        ("/* first */ -- then\n;INSERT INTO x_t(v) VALUES ('semi')", &[]),
+        (";", &[]),
+        ("", &[]),
+        (" -- nothing\n", &[]),
+        ("INSERT INTO x_t(v) VALUES ('nul')\0", &[]),
+        ("INSERT INTO x_t(v) VALUES ('nul');\0", &[]),
+        ("INSERT INTO x_t(v) VALUES ('nul')\0; DELETE FROM x_t", &[]),
+        ("INSERT INTO x_t(v) VALUES ('nul\0')", &[]),
+        ("INSERT INTO x_t(v) VALUES ('one'); INSERT INTO x_t(v) VALUES ('two')", &[]),
+        ("INSERT INTO x_t(v) VALUES ('one');;", &[]),
+        ("INSERT INTO x_t(v) VALUES ('one'); x", &[]),
+        ("INSERT INTO x_t(v) VALUES ('one');\x0b", &[]),
+        ("INSERT INTO x_t(v) VALUES ('one'); \x0b", &[]),
+        ("INSERT INTO x_t(v) VALUES ($a(;)); x", &["one"]),
+        ("\x0bINSERT INTO x_t(v) VALUES ('one')", &[]),
+        ("/* a */\x0bINSERT INTO x_t(v) VALUES ('one')", &[]),
+        (" \x0b; INSERT INTO x_t(v) VALUES ('one')", &[]),
+        ("INSERT INTO x_t(v) VALUES (?)", &[]),
+        ("INSERT INTO x_t(v) VALUES (?)", &["one", "two"]),
+        ("INSERT INTO x_t(v) VALUES ('one')", &["one"]),
+        ("INSERT INTO x_t(v) VALUES (?2)", &["one"]),
+    ] {
+        for ignore in [false, true] {
+            let (r, failed) = run(sql, params, ignore);
+            assert!(matches!(r, Err(Error::InvalidArgument(_))), "{sql:?} (error ignored: {ignore}): {r:?}");
+            assert!(failed.is_some(), "{sql:?}: execute succeeded");
+            assert_eq!(state(), before, "{sql:?} (error ignored: {ignore})");
+        }
+    }
+    // what follows the first statement is refused without being compiled:
+    // compiling it would report the missing table or SQLite's authorizer
+    for sql in [
+        "INSERT INTO x_t(v) VALUES ('one'); SELECT * FROM x_missing",
+        "INSERT INTO x_t(v) VALUES ('one'); PRAGMA foreign_keys = OFF",
+        "INSERT INTO x_t(v) VALUES ('one'); (",
+    ] {
+        let (r, failed) = run(sql, &[], false);
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{sql:?}: {r:?}");
+        let failed = failed.unwrap();
+        assert!(failed.contains("more than one statement"), "{sql:?}: {failed}");
+    }
+    assert_eq!(state(), before);
+}
+
+/// Parameters are positional only: a named one (`:a`, `@a`, `$a`, `#a` and
+/// Tcl's forms) is refused, values given by name are refused, and the number of
+/// values must match whatever form they come in. A value that cannot be
+/// bound is refused too. Each refusal fails the write even if the callback
+/// ignores it.
+#[test]
+fn write_tx_takes_positional_values_only() {
+    struct Unbindable;
+    impl rusqlite::ToSql for Unbindable {
+        fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+            Err(rusqlite::Error::ToSqlConversionFailure("not a value".into()))
+        }
+    }
+    struct NotUtf8;
+    impl rusqlite::ToSql for NotUtf8 {
+        fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+            Ok(rusqlite::types::ToSqlOutput::Borrowed(rusqlite::types::ValueRef::Text(b"a\xffb")))
+        }
+    }
+    let (c, _t) = streaming_container();
+    let app = c.open_app_connection().unwrap();
+    app.execute_batch("CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT)").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.set_keep_copies(f, None).unwrap();
+    let state = || -> String {
+        let values: Option<String> =
+            app.query_row("SELECT group_concat(v, ',') FROM (SELECT v FROM x_t ORDER BY k)", [], |r| r.get(0)).unwrap();
+        let versions: i64 = app.query_row("SELECT count(*) FROM versions", [], |r| r.get(0)).unwrap();
+        format!("{:?}, {versions} versions", values.unwrap_or_default())
+    };
+    type Call<'a> = &'a dyn Fn(&amqhora::WriteTx<'_>) -> amqhora::Result<usize>;
+    let run = |call: Call<'_>, ignore: bool| {
+        let failed = RefCell::new(None);
+        let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+            let r = call(tx);
+            if let Err(e) = &r {
+                *failed.borrow_mut() = Some(e.to_string());
+            }
+            if ignore { Ok(()) } else { r.map(|_| ()) }
+        });
+        (c.write(f, Content::stream(&b"x"[..]), options), failed.into_inner())
+    };
+    const ONE: &str = "INSERT INTO x_t(v) VALUES (?)";
+    const TWO: &str = "INSERT INTO x_t(v) VALUES (?1 || ?2)";
+    let accepted: [(&str, Call<'_>); 8] = [
+        ("tuple", &|tx| tx.execute(ONE, ("a",))),
+        ("pair", &|tx| tx.execute(TWO, ("b", 1))),
+        ("array", &|tx| tx.execute(TWO, ["c", "d"])),
+        ("array of references", &|tx| tx.execute(ONE, [&"e"])),
+        ("params!", &|tx| tx.execute(TWO, rusqlite::params!["f", 2])),
+        ("slice", &|tx| tx.execute(TWO, &["g", "h"][..])),
+        ("no values", &|tx| tx.execute("INSERT INTO x_t(v) VALUES ('i')", ())),
+        ("empty array", &|tx| tx.execute("INSERT INTO x_t(v) VALUES ('j')", [])),
+    ];
+    for (what, call) in accepted {
+        let (r, failed) = run(call, false);
+        r.unwrap_or_else(|e| panic!("{what}: {e:?} ({failed:?})"));
+    }
+    assert_eq!(state(), r#""a,b1,cd,e,f2,gh,i,j", 8 versions"#);
+    let before = state();
+    let refused: [(&str, Call<'_>); 20] = [
+        (":a", &|tx| tx.execute("INSERT INTO x_t(v) VALUES (:a)", ("one",))),
+        ("@a", &|tx| tx.execute("INSERT INTO x_t(v) VALUES (@a)", ("one",))),
+        ("$a", &|tx| tx.execute("INSERT INTO x_t(v) VALUES ($a)", ("one",))),
+        ("#a", &|tx| tx.execute("INSERT INTO x_t(v) VALUES (#a)", ("one",))),
+        ("$a::b", &|tx| tx.execute("INSERT INTO x_t(v) VALUES ($a::b)", ("one",))),
+        ("$a(x)", &|tx| tx.execute("INSERT INTO x_t(v) VALUES ($a(x))", ("one",))),
+        ("$a(;)", &|tx| tx.execute("INSERT INTO x_t(v) VALUES ($a(;) || ';')", ("one",))),
+        ("?1 and :a", &|tx| tx.execute("INSERT INTO x_t(v) VALUES (?1 || :a)", ("one", "two"))),
+        ("named_params! for :a", &|tx| {
+            tx.execute("INSERT INTO x_t(v) VALUES (:a)", rusqlite::named_params! {":a": "one"})
+        }),
+        ("named_params! for ?1", &|tx| tx.execute(ONE, rusqlite::named_params! {"?1": "one"})),
+        ("empty named_params!", &|tx| tx.execute("INSERT INTO x_t(v) VALUES ('one')", rusqlite::named_params! {})),
+        ("too few by name", &|tx| tx.execute(TWO, &[("?1", &"one")])),
+        ("by index", &|tx| tx.execute(TWO, &[(1, "one"), (2, "two")][..])),
+        ("too few in a tuple", &|tx| tx.execute(TWO, ("one",))),
+        ("too many in a tuple", &|tx| tx.execute(ONE, ("one", "two"))),
+        ("too few in an array", &|tx| tx.execute(TWO, ["one"])),
+        ("too few in a slice", &|tx| tx.execute(TWO, &["one"][..])),
+        ("none for one", &|tx| tx.execute(ONE, ())),
+        ("unbindable", &|tx| tx.execute(ONE, (Unbindable,))),
+        ("text that is not UTF-8", &|tx| tx.execute(ONE, (NotUtf8,))),
+    ];
+    for (what, call) in refused {
+        for ignore in [false, true] {
+            let (r, failed) = run(call, ignore);
+            assert!(matches!(r, Err(Error::InvalidArgument(_))), "{what} (error ignored: {ignore}): {r:?}");
+            assert!(failed.is_some(), "{what}: execute succeeded");
+            assert_eq!(state(), before, "{what} (error ignored: {ignore})");
+        }
+    }
 }
 
 /// A callback that calls its own container fails instead of waiting for

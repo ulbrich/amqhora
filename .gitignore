@@ -32,3 +32,6 @@ bench/rust/target
 
 # containers made while trying the command line at the root
 /*.amqhora
+
+# Coverage reports (make coverage)
+/coverage/

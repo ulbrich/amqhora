@@ -56,6 +56,8 @@ impl VersionReport {
 #[derive(Serialize)]
 struct LogReport {
     path: String,
+    /// The file itself is in the trash (named by its ID)
+    in_trash: bool,
     head: Option<String>,
     versions: Vec<VersionReport>,
 }
@@ -63,6 +65,19 @@ struct LogReport {
 /// The file at `path`, with its name if it is sealed and can be unlocked.
 fn file(c: &Container, path: &str) -> Result<Node, Failure> {
     let n = paths::reveal(c, paths::lookup(c, path)?, false)?;
+    is_file(n, path)
+}
+
+/// The file that `item` names for reading its history: its path, or its
+/// ID, which also names a file in the trash (as `trash list` shows it).
+/// A path with a leading `/` is always a path.
+fn file_or_trashed(c: &Container, item: &str) -> Result<Node, Failure> {
+    let Ok(id) = item.parse::<Id>() else { return file(c, item) };
+    let n = c.node(id).map_err(|e| Failure::from(e).at(item))?;
+    is_file(paths::reveal(c, n, false)?, item)
+}
+
+fn is_file(n: Node, path: &str) -> Result<Node, Failure> {
     if !n.is_file() {
         return Err(Failure::new(amqhora::Code::NotAFile, "not a file").at(path));
     }
@@ -95,7 +110,7 @@ pub(crate) fn named(c: &Container, n: &Node, path: &str, name: &str) -> Result<V
 }
 
 pub fn log(c: &Container, a: LogArgs) -> Result<Report, Failure> {
-    let n = file(c, &a.path)?;
+    let n = file_or_trashed(c, &a.path)?;
     let path = paths::path_of(c, n.id)?;
     let all = versions(c, &n, &a.path)?;
     let shown: Vec<&Version> = all.iter().filter(|v| a.all || !v.is_deleted()).collect();
@@ -136,6 +151,7 @@ pub fn log(c: &Container, a: LogArgs) -> Result<Report, Failure> {
     }
     let report = LogReport {
         path,
+        in_trash: n.deleted_at.is_some(),
         head: n.head.map(|h| h.to_string()),
         versions: shown.iter().map(|v| VersionReport::of(v, n.head)).collect(),
     };
@@ -145,7 +161,7 @@ pub fn log(c: &Container, a: LogArgs) -> Result<Report, Failure> {
 }
 
 pub fn show(c: &Container, a: ShowArgs) -> Result<Report, Failure> {
-    let n = file(c, &a.path)?;
+    let n = file_or_trashed(c, &a.path)?;
     let v = named(c, &n, &a.path, &a.version)?;
     if a.content {
         if v.sealed {
@@ -213,7 +229,7 @@ fn text_of(c: &Container, n: &Node, v: &Version, path: &str) -> Result<String, F
 }
 
 pub fn diff(c: &Container, a: DiffArgs) -> Result<Report, Failure> {
-    let n = file(c, &a.path)?;
+    let n = file_or_trashed(c, &a.path)?;
     let path = paths::path_of(c, n.id)?;
     let from = named(c, &n, &a.path, &a.from)?;
     let to = match &a.to {
@@ -281,6 +297,36 @@ pub fn revert(c: &Container, a: RevertArgs) -> Result<Report, Failure> {
     let path = paths::path_of(c, n.id)?;
     let v = named(c, &n, &a.path, &a.version)?;
     let current = n.head.map(|h| c.version(h)).transpose()?;
+    if let Some(cur) = &current {
+        // the content, media type and sealing the file has already: a new
+        // version would change nothing, and on a file that keeps few
+        // copies it would push a real one out of the history for good
+        let sealed = a.seal || (!a.allow_plain && (v.sealed || cur.sealed));
+        if v.hash == cur.hash && v.media_type == cur.media_type && sealed == cur.sealed {
+            let text = format!("{path}: version {} already has the content of version {}\n", cur.label, v.label);
+            let report = RevertReport {
+                path,
+                from: v.label,
+                id: cur.id.to_string(),
+                label: cur.label.clone(),
+                changed: false,
+                sealed: cur.sealed,
+            };
+            return Report::new(text, &report);
+        }
+        // emptying a file is rarely what reverting means: an empty first
+        // version is often only how a client created the file
+        if v.size == 0 && cur.size > 0 && !a.allow_empty {
+            return Err(Failure::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "version {} is empty and the current version {} has {} bytes; --allow-empty empties the file",
+                    v.label, cur.label, cur.size
+                ),
+            )
+            .at(&a.path));
+        }
+    }
     let sealing = crate::commands::sealing(c, a.seal, a.allow_plain, current.as_ref(), Some(&v), &a.path)?;
     let mut options = VersionOptions::new().sealing(sealing);
     if let Some(m) = &a.message {

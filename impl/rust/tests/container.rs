@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use amqhora::testing::OpenOptionsExt;
 use amqhora::{
-    AppConnectionOptions, Code, Container, Content, CreateOptions, Error, FORMAT_VERSION, FileOptions, Id, IdSource,
-    OpenOptions, UuidV7Source, valid_name,
+    AppConnectionOptions, Archive, Code, Container, Content, CreateOptions, Error, FORMAT_VERSION, FileOptions, Id,
+    IdSource, ImportOptions, OpenOptions, UuidV7Source, valid_name,
 };
 use common::*;
 
@@ -542,8 +542,9 @@ fn read_only_container_reads_and_refuses_changes() {
     assert_eq!(std::fs::read(&t.path).unwrap(), before);
 }
 
-// Streamed writes on a read-only container fail before they read their
-// source.
+// Streamed writes on a read-only container fail with SQLite's error before
+// they read their source, also where their own checks would fail, as
+// writes of bytes in memory do.
 #[test]
 fn read_only_streamed_writes_fail_before_reading() {
     struct Untouched;
@@ -561,6 +562,58 @@ fn read_only_streamed_writes_fail_before_reading() {
     assert!(refused_read_only(r.write(f, Content::stream(Untouched), options())));
     let new = FileOptions::new().content(Content::stream(Untouched)).version(options());
     assert!(refused_read_only(r.create_file(Id::ROOT, "b", new)));
+    let missing = Id([9; 16]);
+    let bad = || amqhora::VersionOptions::new().media_type("bad");
+    for (what, r) in [
+        ("write to a missing file", r.write(missing, Content::stream(Untouched), options())),
+        ("write with a bad media type", r.write(f, Content::stream(Untouched), bad())),
+        ("write of bytes to a missing file", r.write(missing, b"x", options())),
+        ("write of bytes with a bad media type", r.write(f, b"x", bad())),
+        (
+            "create in a missing folder",
+            r.create_file(missing, "b", FileOptions::new().content(Content::stream(Untouched)).version(options())),
+        ),
+        (
+            "create with a taken name",
+            r.create_file(Id::ROOT, "a", FileOptions::new().content(Content::stream(Untouched))),
+        ),
+        (
+            "create with a bad media type",
+            r.create_file(Id::ROOT, "b", FileOptions::new().content(Content::stream(Untouched)).version(bad())),
+        ),
+        ("create of bytes in a missing folder", r.create_file(missing, "b", FileOptions::new().content(b"x"))),
+    ] {
+        let shown = format!("{r:?}");
+        assert!(refused_read_only(r), "{what}: {shown}");
+    }
+}
+
+// An import into a read-only container fails with SQLite's error first:
+// before its target is checked and before its source is read, so a
+// missing source, one of the wrong kind and a valid one fail alike.
+#[test]
+fn read_only_import_fails_first() {
+    let t = temp_path("r.amqhora");
+    let c = Container::create(&t.path, cheap(4)).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new().content(b"x")).unwrap();
+    let dir = t.path.with_extension("sources");
+    std::fs::create_dir(&dir).unwrap();
+    for (format, name) in [(Archive::Folder, "folder"), (Archive::Zip, "a.zip"), (Archive::Sqlar, "a.sqlar")] {
+        c.export(dir.join(name), format, Id::ROOT).unwrap();
+    }
+    c.close().unwrap();
+    let text = dir.join("text");
+    std::fs::write(&text, "neither a ZIP file nor an SQLite database").unwrap();
+    let r = Container::open(&t.path, OpenOptions::new().read_only(true)).unwrap();
+    for (format, valid) in [(Archive::Folder, "folder"), (Archive::Zip, "a.zip"), (Archive::Sqlar, "a.sqlar")] {
+        for source in [dir.join(valid), dir.join("missing"), text.clone()] {
+            for into in [Id::ROOT, Id([9; 16]), f] {
+                let got = r.import(&source, format, into, ImportOptions::new());
+                let shown = format!("{got:?}");
+                assert!(refused_read_only(got), "{format:?} of {source:?} into {into}: {shown}");
+            }
+        }
+    }
 }
 
 // A file in WAL mode stays in WAL mode when a read-only container closes:
@@ -603,4 +656,37 @@ fn read_only_app_connection() {
     assert!(!other.path.exists());
     let in_memory = Container::create_in_memory(CreateOptions::from(OpenOptions::new().read_only(true)));
     assert!(matches!(in_memory, Err(Error::InvalidArgument(_))), "{in_memory:?}");
+}
+
+// full_sync turns on SQLite's full syncs on the container's connection and
+// on every app connection it opens; without it they stay off.
+#[test]
+fn full_sync_reaches_app_connections() {
+    for on in [false, true] {
+        let t = temp_path("c.amqhora");
+        let c = Container::create(&t.path, CreateOptions::from(cheap_open().full_sync(on))).unwrap();
+        let app = c.open_app_connection().unwrap();
+        for pragma in ["fullfsync", "checkpoint_fullfsync"] {
+            let value: bool = app.query_row(&format!("PRAGMA {pragma}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(value, on, "{pragma}");
+        }
+    }
+}
+
+// The options show what is set, never a secret or a callback itself.
+#[test]
+fn options_show_what_is_set() {
+    let options = OpenOptions::new().clock(Arc::new(FixedClock(1))).full_sync(true);
+    assert_eq!(
+        format!("{options:?}"),
+        "OpenOptions { clock: true, id_source: false, random: false, argon2: None, full_sync: true, read_only: false }"
+    );
+    let import = ImportOptions::new().update_existing(true).author("me").media_type_of(|_| "text/plain".into());
+    assert_eq!(
+        format!("{import:?}"),
+        "ImportOptions { sealed: false, update_existing: true, sealing: LikeCurrent, comment: \"\", \
+         created_by: \"me\", media_type_of: true }"
+    );
+    let ids = UuidV7Source::new(Arc::new(FixedClock(1)));
+    assert_eq!(format!("{ids:?}"), "UuidV7Source { .. }");
 }

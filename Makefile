@@ -1,4 +1,4 @@
-.PHONY: help setup doctor check test schema-sync schema-check schema-lock spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall amqhorad-lint amqhorad-test amqhorad-build amqhorad-litmus kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
+.PHONY: help setup doctor check test schema-sync schema-check schema-lock spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall amqhorad-lint amqhorad-test amqhorad-build amqhorad-litmus kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench coverage clean
 
 default: help
 
@@ -6,7 +6,7 @@ help:
 	@echo "Amqhora"
 	@perl -nle'print $& if m{^[a-zA-Z0-9_-]+:.*?## .*$$}' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
 
-setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-versions), Lean via elan (spec/lean-toolchain); Rust via rustup (rust-toolchain.toml); checks for a JDK 21 (Kotlin) and libsodium
+setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-versions), Lean via elan (spec/lean-toolchain); Rust via rustup (rust-toolchain.toml) with LLVM's tools and cargo-llvm-cov (make coverage); checks for a JDK 21 (Kotlin) and libsodium
 	@command -v asdf >/dev/null 2>&1 || { echo "asdf is missing: https://asdf-vm.com/guide/getting-started.html"; exit 1; }
 	asdf plugin add dart >/dev/null 2>&1 || true
 	asdf install dart
@@ -22,6 +22,8 @@ setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-ve
 	elan toolchain install `cat spec/lean-toolchain`
 	@if command -v rustup >/dev/null 2>&1; then \
 	  rustup toolchain install; \
+	  rustup component add llvm-tools-preview; \
+	  cargo llvm-cov --version >/dev/null 2>&1 || cargo install cargo-llvm-cov --locked; \
 	elif command -v cargo >/dev/null 2>&1; then \
 	  echo "\ncargo is not managed by rustup, so the version pinned in rust-toolchain.toml is not used.\nimpl/rust needs Rust 1.88 or newer; install rustup from https://rustup.rs"; \
 	else \
@@ -44,6 +46,8 @@ doctor: ## Show the versions of all tools this repository uses
 	@printf "%-10s %s\n" go "`command -v go >/dev/null 2>&1 && go version || echo missing`"
 	@printf "%-10s %s\n" flutter "`command -v flutter >/dev/null 2>&1 && flutter --version 2>/dev/null | head -1 || echo missing`"
 	@printf "%-10s %s\n" cargo "`cargo --version 2>/dev/null || echo missing`"
+	@printf "%-10s %s\n" llvm-cov "`cargo llvm-cov --version 2>/dev/null || echo 'missing (make coverage): cargo install cargo-llvm-cov'`"
+	@printf "%-10s %s\n" llvm-tools "`rustup component list --installed 2>/dev/null | grep '^llvm-tools' || echo 'missing (make coverage): rustup component add llvm-tools-preview'`"
 	@printf "%-10s %s\n" java "`command -v java >/dev/null 2>&1 && java -version 2>&1 | grep -v JAVA_TOOL_OPTIONS | head -1 || echo missing` (impl/kotlin needs 21)"
 	@printf "%-10s %s\n" elan "`elan --version 2>/dev/null || echo missing`"
 	@printf "%-10s %s\n" lean "`cd spec && lean --version 2>/dev/null || echo missing`"
@@ -175,12 +179,16 @@ bench-build: ## Build the benchmark programs in bench/: Dart ahead of time, Go, 
 bench: ## Run the benchmark on every implementation and write bench/results.md (BENCH_SCALE, BENCH_RUNS, ...: bench/README.md); not part of check
 	bench/run.sh
 
-clean: ## Remove build outputs and caches: Lean's .lake, Dart's .dart_tool, Rust's targets, Kotlin's build and Gradle caches, the example app's build and generated Flutter files, the benchmark programs, stray test containers
+coverage: dart-get ## Measure the tests' line coverage of every library, the command line and the server, and list the files below COVERAGE_MIN (90) percent; reports in coverage/ (COVERAGE_STRICT=1, COVERAGE_PARTS: scripts/coverage.sh); not part of check
+	scripts/coverage.sh
+
+clean: ## Remove build outputs and caches: Lean's .lake, Dart's .dart_tool, Rust's targets, Kotlin's build and Gradle caches, the example app's build and generated Flutter files, the benchmark programs, the coverage reports, stray test containers
 	rm -rf spec/.lake
 	rm -rf impl/dart/.dart_tool
 	rm -rf impl/rust/target cli/target amqhorad/target
 	rm -rf impl/kotlin/build impl/kotlin/.gradle impl/kotlin/.kotlin
 	rm -rf bench/dart/out bench/dart/.dart_tool bench/go/out bench/rust/out bench/rust/target bench/kotlin/out
+	rm -rf coverage
 	rm -rf impl/dart/example/.dart_tool impl/dart/example/build impl/dart/example/.flutter-plugins-dependencies
 	rm -rf impl/dart/example/macos/Flutter/ephemeral impl/dart/example/ios/Flutter/ephemeral \
 	  impl/dart/example/linux/flutter/ephemeral impl/dart/example/windows/flutter/ephemeral

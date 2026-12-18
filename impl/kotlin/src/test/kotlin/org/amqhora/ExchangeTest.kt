@@ -417,6 +417,95 @@ class ExchangeTest {
     }
 
     @Test
+    fun importUpdatesExistingFilesLikeWrite() {
+        val dir = tempDir()
+        // chunks of 4 bytes: every content here is longer than a chunk, so it is hashed after the checks
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            c.encryption.addPassword("pw")
+            val plain = c.createFile(Id.ROOT, "p.txt")
+            c.write(plain, "plain old".toByteArray())
+            val sealed = c.createFile(Id.ROOT, "s.txt")
+            c.write(sealed, "sealed old".toByteArray(), VersionOptions(sealing = Sealing.SEALED))
+            val src =
+                writeFiles(dir.resolve("src"), "p.txt" to "plain new", "s.txt" to "sealed new", "n.txt" to "new!!")
+            val options =
+                ImportOptions(
+                    mediaTypeOf = { "text/plain" },
+                    updateExisting = true,
+                    comment = "imported",
+                    author = "me",
+                )
+            assertEquals(3, c.import(src, Archive.FOLDER, Id.ROOT, options))
+            // like the current version: the sealed file stays sealed, its content hashed with the key as a write's
+            val s = c.versions(sealed).last()
+            assertTrue(s.sealed, "the update of sealed content is plain")
+            assertEquals("sealed new", String(c.read(sealed)!!))
+            val twin = c.createFile(Id.ROOT, "twin.txt")
+            c.write(twin, "sealed new".toByteArray(), VersionOptions(sealing = Sealing.SEALED))
+            assertEquals(c.versions(twin).single().hash, s.hash, "sealed content hashed otherwise than by write")
+            val p = c.versions(plain).last()
+            assertFalse(p.sealed, "the update of plain content is sealed")
+            assertEquals(listOf("imported", "me", "text/plain"), listOf(p.comment, p.createdBy, p.mediaType))
+            assertEquals(2, c.versions(plain).size)
+            val n = c.nodeAt("n.txt")
+            assertFalse(c.versions(n.id).single().sealed, "a new file is sealed")
+
+            // without the key the sealed file fails, and the plain one before it is undone
+            c.encryption.lock()
+            writeFiles(src, "p.txt" to "plain 3", "s.txt" to "sealed 3")
+            assertCode(Code.LOCKED) { c.import(src, Archive.FOLDER, Id.ROOT, options) }
+            assertEquals(2, c.versions(plain).size, "the update before the failure stayed")
+            // plain also over sealed content, without the key
+            c.import(src, Archive.FOLDER, Id.ROOT, ImportOptions(updateExisting = true, sealing = Sealing.PLAIN))
+            assertFalse(c.versions(sealed).last().sealed, "plain over sealed content is sealed")
+            assertEquals("sealed 3", String(c.read(sealed)!!))
+        }
+    }
+
+    @Test
+    fun importUpdateRollsBackPruning() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val a = c.createFile(Id.ROOT, "a.txt")
+            for (v in 1..4) c.write(a, "version $v".toByteArray())
+            val before = c.versions(a)
+            val zip = dir.resolve("a.zip")
+            writeZip(zip, "a.txt" to "version 5".toByteArray(), "b/../x" to "x".toByteArray())
+            assertCode(Code.INVALID_NAME) { c.import(zip, Archive.ZIP, Id.ROOT, ImportOptions(updateExisting = true)) }
+            assertEquals(before, c.versions(a), "the pruned version is gone")
+            // without the option the name is taken
+            assertCode(Code.NAME_TAKEN) { c.import(zip, Archive.ZIP) }
+            writeZip(zip, "a.txt" to "version 5".toByteArray())
+            assertEquals(1, c.import(zip, Archive.ZIP, Id.ROOT, ImportOptions(updateExisting = true)))
+            val after = c.versions(a)
+            assertEquals(4, after.size, "not pruned to its three copies and the head")
+            assertFalse(after.any { it.id == before.first().id }, "the oldest version stayed")
+            assertEquals("version 5", String(c.read(a)!!))
+        }
+    }
+
+    @Test
+    fun importOptionsValues() {
+        val f = MediaTypeOf { "text/plain" }
+        val a = ImportOptions(true, f, true, Sealing.PLAIN, "c", "me")
+        assertEquals(a, ImportOptions(true, f, true, Sealing.PLAIN, "c", "me"))
+        assertEquals(a.hashCode(), ImportOptions(true, f, true, Sealing.PLAIN, "c", "me").hashCode())
+        assertNotEquals(a, ImportOptions(true, MediaTypeOf { "text/plain" }, true, Sealing.PLAIN, "c", "me"))
+        assertNotEquals(a, ImportOptions(true, f, false, Sealing.PLAIN, "c", "me"))
+        assertNotEquals(a, ImportOptions(true, f, true, Sealing.SEALED, "c", "me"))
+        assertNotEquals(a, ImportOptions(true, f, true, Sealing.PLAIN, "", "me"))
+        assertNotEquals(a, ImportOptions(true, f, true, Sealing.PLAIN, "c", ""))
+        assertEquals(
+            "ImportOptions(sealed=true, mediaTypeOf=<function>, updateExisting=true, sealing=PLAIN, comment=c, " +
+                "author=me)",
+            a.toString(),
+        )
+        // sealed seals the content whatever sealing says
+        assertEquals(Sealing.SEALED, a.contentSealing)
+        assertEquals(Sealing.PLAIN, ImportOptions(sealing = Sealing.PLAIN).contentSealing)
+    }
+
+    @Test
     fun exportCleanCopy() {
         val dir = tempDir()
         testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
@@ -647,6 +736,30 @@ class ExchangeTest {
             val path = dir.resolve("bomb.sqlar")
             newSqlar(path, listOf(t("zeros"), 0x81a4, 0, 1000, b(zlib(ByteArray(32 shl 20)))))
             assertDamaged("bomb") { c.import(path, Archive.SQLAR) }
+            assertTrue(children(c).isEmpty(), "imported")
+        }
+    }
+
+    /**
+     * An archive that cannot be read (a folder, a file without read permission) is the same I/O error for a ZIP file
+     * and an SQLite Archive; a readable file that is not an SQLite database is a damaged archive.
+     */
+    @Test
+    fun importUnreadableArchive() {
+        val dir = tempDir()
+        testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
+            val folder = Files.createDirectory(dir.resolve("folder"))
+            val noRead = Files.write(dir.resolve("noread"), "PK".toByteArray())
+            Files.setPosixFilePermissions(noRead, PosixFilePermissions.fromString("-w-------"))
+            // root reads any file
+            val unreadable = listOf(folder) + if (Files.isReadable(noRead)) listOf() else listOf(noRead)
+            for (path in unreadable) {
+                val zip = ioCause { c.import(path, Archive.ZIP) }
+                val sqlar = ioCause { c.import(path, Archive.SQLAR) }
+                assertEquals(zip.javaClass, sqlar.javaClass, "$path: $zip, $sqlar")
+            }
+            val text = Files.write(dir.resolve("text.sqlar"), "not a database, only some text".repeat(10).toByteArray())
+            assertDamaged("text") { c.import(text, Archive.SQLAR) }
             assertTrue(children(c).isEmpty(), "imported")
         }
     }

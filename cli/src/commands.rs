@@ -400,12 +400,15 @@ pub fn mkdir(c: &Container, a: MkdirArgs) -> Result<Report, Failure> {
 }
 
 /// Where `cp` and `mv` put SRC: into DEST under SRC's name if DEST is an
-/// existing folder, otherwise into DEST's parent under DEST's name.
+/// existing folder, otherwise into DEST's parent under DEST's name. A DEST
+/// that ends with `/` is a folder that must exist (`NOT_FOUND`, or
+/// `NOT_A_FOLDER` for a file).
 fn destination(c: &Container, dest: &str) -> Result<(Node, Option<String>), Failure> {
-    if let Some(n) = paths::find(c, dest)?
-        && !n.is_file()
-    {
-        return Ok((n, None));
+    match paths::find(c, dest)? {
+        Some(n) if !n.is_file() => return Ok((n, None)),
+        Some(_) if paths::names_folder(dest) => return Err(Failure::new(Code::NotAFolder, "is a file").at(dest)),
+        None if paths::names_folder(dest) => return Err(Failure::new(Code::NotFound, "no such folder").at(dest)),
+        _ => {}
     }
     let Some((parent, name)) = paths::split(dest) else { unreachable!("the root is a folder") };
     Ok((paths::folder(c, parent)?, Some(name.to_string())))
@@ -462,9 +465,14 @@ pub fn cp(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Location>
     };
     let outside = || Failure::usage("use ssh, scp or your shell to copy between places outside the container");
     // ssh: is host: with a staged copy (remote.rs); `shown` turns the
-    // staged paths in the report back into what was given
-    let stage = std::env::temp_dir();
-    let stage = tempdir_in(&stage)?;
+    // staged paths in the report back into what was given. A copy into the
+    // container is staged next to it if it can be, so that the import
+    // links what it stages rather than copying it once more.
+    let near = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let stage = match dest {
+        Location::Container(_) => tempdir_in(near).or_else(|_| tempdir_in(&std::env::temp_dir()))?,
+        _ => tempdir_in(&std::env::temp_dir())?,
+    };
     let mut shown: Vec<(String, String)> = Vec::new();
     let force = a.force;
     let report = match dest {
@@ -564,6 +572,17 @@ fn send_to_ssh(
         dirs.extend(files);
         Ok(dirs)
     };
+    // a trailing `/` names a directory, which must exist
+    if r.path.len() > 1 && r.path.ends_with('/') {
+        let bare = r.path.trim_end_matches('/').to_string();
+        let (is_dir, kinds) = r.probe(&[], std::slice::from_ref(&bare))?;
+        if !is_dir {
+            return Err(match kinds.first() {
+                Some(Kind::Nothing) | None => Failure::new(Code::NotFound, format!("{}: no such directory", r.shown())),
+                Some(_) => Failure::new(Code::NotAFolder, format!("{}: is not a directory", r.shown())),
+            });
+        }
+    }
     let into: Vec<crate::remote::Remote> =
         units.iter().map(|(_, name)| name.as_ref().map_or_else(|| r.clone(), |n| r.join(n))).collect();
     let mut into_paths = Vec::new();
@@ -583,9 +602,6 @@ fn send_to_ssh(
         ));
     }
     let (targets, planned) = if is_dir { (into, into_paths) } else { (vec![r.clone()], onto_paths) };
-    if !is_dir && r.path.ends_with('/') && !units[0].0.is_dir() {
-        return Err(Failure::new(ErrorCode::Io, format!("{}: is not a directory", r.shown())));
-    }
     for ((path, dir), kind) in planned.iter().zip(&kinds) {
         let exists = match kind {
             Kind::Nothing => false,
@@ -618,7 +634,7 @@ fn tempdir_in(dir: &Path) -> Result<Staging, Failure> {
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).map_err(|e| Failure::new(ErrorCode::Io, e.to_string()))?;
     let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let path = dir.join(format!("amqhora-ssh-{name}"));
+    let path = dir.join(format!(".amqhora-ssh-{name}"));
     let mut builder = std::fs::DirBuilder::new();
     // only this user reads what is staged
     #[cfg(unix)]
@@ -767,8 +783,31 @@ impl Copied {
     }
 }
 
-/// `cp` within the container: the library's copy.
+/// `cp` within the container: the library's copy. Before the first write,
+/// every source that replaces a file gets its sealing decided, so that a
+/// new version over sealed content without the key fails with `LOCKED`
+/// before anything is copied.
 fn copy(c: &Container, a: &CpArgs, sources: &[&str], dest: &str) -> Result<Report, Failure> {
+    for src_path in sources {
+        let src = paths::lookup(c, src_path)?;
+        let (folder, name) = if sources.len() > 1 { (paths::folder(c, dest)?, None) } else { destination(c, dest)? };
+        let Some(target) = name.as_ref().or(src.name.as_ref()) else { continue };
+        let target_path = shown_dest(c, folder.id, Some(target))?;
+        if let Some(existing) = paths::find(c, &target_path)?
+            && existing.is_file()
+            && src.is_file()
+            && existing.id != src.id
+        {
+            let version = |n: &Node, path: &str| match n.head {
+                Some(h) => c.version(h).map(Some).map_err(|e| Failure::from(e).at(path)),
+                None => Ok(None),
+            };
+            let (from, previous) = (version(&src, src_path)?, version(&existing, &target_path)?);
+            if from.is_some() || previous.is_some() {
+                seal_version(c, a, previous.as_ref(), from.as_ref(), &target_path)?;
+            }
+        }
+    }
     let mut files = Vec::new();
     for src_path in sources {
         let src = paths::lookup(c, src_path)?;

@@ -8,6 +8,7 @@ plugins {
     id("org.jlleitschuh.gradle.ktlint") version "13.1.0"
     id("org.jetbrains.kotlinx.binary-compatibility-validator") version "0.18.1"
     id("org.jetbrains.dokka-javadoc") version "2.0.0"
+    jacoco
 }
 
 group = "org.amqhora"
@@ -77,6 +78,15 @@ tasks.test {
         events("failed", "skipped")
         showStandardStreams = true
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
+// Line coverage of the tests, for `make coverage`: build/reports/jacoco/test/jacocoTestReport.xml (and .html).
+tasks.jacocoTestReport {
+    dependsOn(tasks.test)
+    reports {
+        xml.required.set(true)
+        html.required.set(true)
     }
 }
 

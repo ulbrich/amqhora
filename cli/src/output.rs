@@ -324,7 +324,8 @@ fn ids_in(text: &str) -> Vec<amqhora::Id> {
 
 /// A container path as messages show it: with a leading `/`.
 pub fn shown(path: &str) -> String {
-    if path.starts_with('/') { path.to_string() } else { format!("/{path}") }
+    // an ID stays one: [`Failure::with_paths`] puts the node's path for it
+    if path.starts_with('/') || path.parse::<amqhora::Id>().is_ok() { path.to_string() } else { format!("/{path}") }
 }
 
 /// Unix milliseconds as ISO 8601 in UTC, e.g. `2026-12-11T09:30:00.000Z`.

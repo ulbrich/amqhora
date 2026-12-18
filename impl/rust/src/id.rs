@@ -210,6 +210,30 @@ mod tests {
         assert_eq!(id.next_v7().hex(), "00000000000170008000000000000100");
     }
 
+    // The last UUIDv7 of a millisecond wraps around: every free bit 0,
+    // the version and variant bits as they were.
+    #[test]
+    fn next_wraps_at_the_end() {
+        assert_eq!(Id([0xff; 16]).next_v7().hex(), "000000000000f000c000000000000000");
+    }
+
+    // With 36 characters, the dashes must be where a UUID has them.
+    #[test]
+    fn dashes_only_where_a_uuid_has_them() {
+        let id: Id = "0190f5e2-7b1c-7d3e-8f00-0123456789ab".parse().unwrap();
+        assert_eq!(format!("{id:?}"), "Id(0190f5e2-7b1c-7d3e-8f00-0123456789ab)");
+        assert!(matches!(Id::parse("0190f5e27-b1c-7d3e-8f00-0123456789ab"), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn shows_hashes_and_binds_them() {
+        let h = ContentHash([0xab; 32]);
+        assert_eq!((h.as_bytes(), h.to_string()), (&[0xab; 32], "ab".repeat(32)));
+        assert_eq!(format!("{h:?}"), format!("ContentHash({})", "ab".repeat(32)));
+        assert_eq!(Some(h).sql(), Some(&[0xab; 32]));
+        assert_eq!(None::<ContentHash>.sql(), None);
+    }
+
     #[test]
     fn hex_round_trip() {
         assert_eq!(from_hex("00ff10"), Some(vec![0, 255, 16]));

@@ -149,7 +149,7 @@ milliseconds.
   "nodes": [
     { "id": "…", "parent": "…" | null, "type": "root" | "folder" | "file",
       "name": "…" | null, "name_sealed": false, "name_mac": "<hex>" | null, "head": "…" | null, "is_writable": true, "is_deletable": true,
-      "keep_copies": 0 | null, "change_count": 0,
+      "keep_copies": 3 | null, "change_count": 0,
       "created_at": 0, "updated_at": 0, "changed_at": 0, "deleted_at": 0 | null }
   ],
   "versions": [
@@ -215,7 +215,7 @@ operation on plain values.
 | `use_as_container_preview` | The node's sealed previews by `max_px` |
 | `copy` | Node by node, the node before what is inside it, children by ID: the sealed name, then the sealed previews by `max_px` |
 | `merge` | The names written anew (a row that changed and was or becomes sealed) by node ID, then the previews sealed anew (plain in the stored row, sealed in the result) by node ID and `max_px` |
-| `import` with sealing (SPECIFICATION 2.13) | Entry by entry, in the order of the archive: the name of each folder it creates, from the top; the file's name; its chunks by `seq` |
+| `import` with sealing (SPECIFICATION 2.13) | Entry by entry, in the order of the archive: the name of each folder it creates, from the top, if `sealed`; the file's name if it makes the file and `sealed`; then, if the version is sealed, as `write`, sealed: its chunks by `seq` (none if the sealed blob exists already), `comment`, `created_by` (each only if not empty), the file's plain previews by `max_px` |
 
 "By ID" and "by hash" mean byte order, as in the dump. A test sets the
 deterministic stream of step *n* (counted from 1; 0 before the first step)
@@ -231,12 +231,17 @@ conformance-cross` runs every implementation's runner with the environment
 variable `AMQHORA_RAW_DUMP_DIR` set and compares what they write byte by
 byte; no implementation is the reference. For case *i* (from 1) of
 `tree.json`, `content.json`, `history.json`, `previews.json`,
-`signatures.json`, `encryption.json` and `copy.json`, a runner writes
-`<slice>-<i, three digits>.txt` to that directory after the last step,
-the container closed: the case's name and a line break, then for each table
-(`sqlite_schema` of type `table`, names not starting with `sqlite_` or
-`cache_`, by name: derived tables hold SQLite's own bytes)
-its name and a line break, then for each row a space, the columns in schema
+`signatures.json`, `encryption.json`, `copy.json`, `exchange.json` and
+`metadata.json`, a runner writes `<slice>-<i, three digits>.txt` to that
+directory after the last step, the container closed. For case *i* of
+`merge.json` it writes the copy merged into, after the merges of step 5:
+`merge-<i, three digits>-a.txt` for A, `merge-<i, three digits>-b.txt` for
+B. `open.json` has no raw dump: opening and the steps of `after` draw
+nothing, so its stored bytes are those of the steps of the other files and
+of the damage. Each file holds the case's name and a line break, then for
+each table (`sqlite_schema` of type `table`, names not starting with
+`sqlite_` or `cache_`, by name: derived tables hold SQLite's own bytes) its
+name and a line break, then for each row a space, the columns in schema
 order (`pragma_table_info`, by `cid`), each as SQLite's `quote()` gives it,
 separated by commas, and a line break. Rows are sorted by those quoted values,
 column by column. The row `created_by` of `meta` is left out: it names the
@@ -251,7 +256,7 @@ import) or `export`.
 
 | Operation | Fields |
 |---|---|
-| `import` | `format` (`zip`, `sqlar` or `folder`), `archive`, `into` (the target folder), `new_ids`, `now`; `sealed: true` to import with sealing; a successful step also has `files`, the number of files `import` returns |
+| `import` | `format` (`zip`, `sqlar` or `folder`), `archive`, `into` (the target folder), `new_ids`, `now`; the import's options, each only where it differs from the default: `sealed: true` (seal names and content), `update_existing: true` (a file entry whose name a file holds updates that file), `sealing` (`sealed` or `plain`, as for `write`; absent: `like_current`), `comment` and `created_by` (text for every version the import writes; absent: none), `media_type` (what the app's media-type callback returns for every file; absent: no callback). A successful step also has `files`, the number of files `import` returns, created and updated |
 | `export` | `format`, `from` (the folder to export); a successful step also has `files` and `entries` |
 | `sql` | `sql`, a statement that another program runs on the container's file between two operations of the library |
 
@@ -263,8 +268,9 @@ true}`), a file (`{"path": "a/b.txt", "content": "text"}`) or a symbolic
 link (`{"path": "l", "link": "b.txt"}`), each folder before what is inside
 it, which the runner makes in that order in a new folder; or `null` for the
 file or folder the last `export` step of the case wrote. The runner writes it
-to a file and imports it with the default media type,
-`application/octet-stream`, sealed only with `sealed: true`.
+to a file and imports it with the step's options: without `media_type`
+with the default media type, `application/octet-stream`; sealed only with
+`sealed: true` or `sealing`.
 
 A case with an `sql` step keeps its container in a file (a runner may also
 run the statement on the container's own connection). Here the cases use it for
@@ -272,8 +278,9 @@ a crafted file: one statement makes every blob claim 0xFFFFFFFF bytes or
 more, which a ZIP file cannot hold, and a later one sets the true sizes
 again. The container's ID source gives the IDs
 of `new_ids` in order (folders, then each file and its version, entry by
-entry) and, when they run out, the root's ID, as for `copy`; an import may
-leave some unused.
+entry; a file entry that updates a file takes one ID, for its version, and
+none before its name is looked up) and, when they run out, the root's ID,
+as for `copy`; an import may leave some unused.
 
 An `export` step writes to a new path. Its `entries` list what the archive
 holds, in order: for ZIP the records of the central directory, for an SQLite
@@ -400,6 +407,13 @@ A merge case has no `steps` and no `final`; instead:
    and the conflicts `conflicts_b`. The merged copy is the same either way;
    the report is not, as it holds only what the merge changed in the copy
    merged into.
+
+The steps of a case, merges included, are numbered from 1 in the order they
+run: `base`, `between`, `a`, `b`, then the merge of step 5, the same in
+both directions. Before each step the random source of the copy it runs on
+starts the deterministic stream of that number ("Random bytes", above); a
+copy starts with the stream of step 0. The merges that must change nothing
+draw on without a new stream.
 
 ## `crypto.json`
 

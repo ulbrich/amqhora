@@ -713,13 +713,16 @@ public class Container internal constructor(
 
     /**
      * Imports a folder of the file system, a ZIP file or an SQLite Archive into the folder [into], in one
-     * transaction: all of it or nothing. The target is checked first (`NOT_FOUND`, `NOT_A_FOLDER`), then what the
-     * archive declares, then the entries are imported in order. Only a source that cannot be read as the format at
-     * all fails before the target is checked: a folder that is missing, a ZIP file whose directory is damaged or uses
-     * what is not supported, an SQLite Archive that is no database, has no `sqlar` table or a value of the wrong type
-     * in it. Folders that exist already are reused; a file whose name is taken fails with `NAME_TAKEN`, a name that
-     * breaks the rules (SPECIFICATION 2.2), also one that is not UTF-8, with `INVALID_NAME` at its entry. Every file gets
-     * one version with its content. Symbolic links are skipped. It returns the number of files.
+     * transaction: all of it or nothing. A read-only container ([isReadOnly]) fails first, with the
+     * [DatabaseException] of every write, before the target is checked or anything of the source is read. The target
+     * is checked next (`NOT_FOUND`, `NOT_A_FOLDER`), then what the archive declares, then the entries are imported in
+     * order. Only a source that cannot be read as the format at all fails before the target is checked: a folder that
+     * is missing, a ZIP file whose directory is damaged or uses what is not supported, an SQLite Archive that is no
+     * database, has no `sqlar` table or a value of the wrong type in it. Folders that exist already are reused; a file
+     * whose name is taken fails with `NAME_TAKEN` unless [ImportOptions.updateExisting] makes the entry a [write] of
+     * that file, with its checks; a name that breaks the rules (SPECIFICATION 2.2), also one that is not UTF-8, fails
+     * with `INVALID_NAME` at its entry. Every file entry writes one version with its content, with the [options]'
+     * sealing, comment and author. Symbolic links are skipped. It returns the number of files created or updated.
      *
      * Archives are untrusted: the content of a file in a folder or of a ZIP entry is read, inflated and hashed one
      * piece at a time, into a temporary table of this container's connection, with no lock held, so that other

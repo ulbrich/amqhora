@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -17,8 +18,12 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
+	"unsafe"
 
 	"golang.org/x/crypto/chacha20poly1305"
+	"modernc.org/libc"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // ReadOption configures OpenReader.
@@ -494,15 +499,59 @@ func goroutineID() uint64 {
 	return 0
 }
 
-// oneStatement reports whether query holds at most one SQL statement: no
-// text but spaces, comments and semicolons after the first semicolon outside
-// a string, quoted name or comment. The driver would run the statements of a
-// longer string one by one, each compiled only after the one before ran.
-func oneStatement(query string) bool {
-	ended := false
-	for i := 0; i < len(query); i++ {
+// sqliteSpace reports whether ch is white space to SQLite's tokenizer: a
+// space, \t, \n, \f or \r. A vertical tab is not, nor is any byte above
+// ASCII.
+func sqliteSpace(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\f' || ch == '\r'
+}
+
+// skipLeading returns the index of the first byte of query at or after i
+// that SQLite's tokenizer reads as neither white space nor part of a comment.
+// Its white space is a run that starts with sqliteSpace and may go on with a
+// vertical tab too: " \vSELECT" starts with SELECT, "\vSELECT" with a byte
+// SQLite refuses.
+func skipLeading(query string, i int) int {
+	for i < len(query) {
 		switch ch := query[i]; {
-		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v':
+		case sqliteSpace(ch):
+			for i++; i < len(query) && (sqliteSpace(query[i]) || query[i] == '\v'); i++ {
+			}
+		case strings.HasPrefix(query[i:], "--"):
+			end := strings.IndexByte(query[i:], '\n')
+			if end < 0 {
+				return len(query)
+			}
+			i += end + 1
+		case strings.HasPrefix(query[i:], "/*"):
+			end := strings.Index(query[i+2:], "*/")
+			if end < 0 {
+				return len(query)
+			}
+			i += end + 4
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// statementProblem returns why Exec refuses query before SQLite compiles
+// any of it, or "" if it holds exactly one statement: no NUL character
+// (SQLite would stop reading at it), no empty statement first, and nothing
+// but white space (sqliteSpace, never a vertical tab) and comments after the
+// semicolon that ends the statement, outside a string, quoted name or
+// comment. The driver would run the statements of a longer string one by
+// one, each compiled only after the one before ran, and compiling some
+// (PRAGMA) already applies them. Every library draws this line.
+func statementProblem(query string) string {
+	if strings.IndexByte(query, 0) >= 0 {
+		return "a NUL character"
+	}
+	started, ended := false, false
+	for i := skipLeading(query, 0); i < len(query); i++ {
+		switch ch := query[i]; {
+		case sqliteSpace(ch):
 		case ch == '-' && i+1 < len(query) && query[i+1] == '-':
 			for i < len(query) && query[i] != '\n' {
 				i++
@@ -510,57 +559,51 @@ func oneStatement(query string) bool {
 		case ch == '/' && i+1 < len(query) && query[i+1] == '*':
 			end := strings.Index(query[i+2:], "*/")
 			if end < 0 {
-				return true // a comment to the end
+				i = len(query) // a comment to the end
+				break
 			}
 			i += end + 3
-		case ch == ';':
-			ended = true
 		case ended:
-			return false
-		case ch == '\'' || ch == '"' || ch == '`' || ch == '[':
-			closing := ch
-			if ch == '[' {
-				closing = ']'
+			return "more than one statement"
+		case ch == ';':
+			if !started {
+				return "an empty statement first"
 			}
-			// a doubled quote inside reads as two quoted parts in a row
-			end := strings.IndexByte(query[i+1:], closing)
-			if end < 0 {
-				return true // SQLite refuses the open quote
+			ended = true
+		default:
+			started = true
+			if ch == '\'' || ch == '"' || ch == '`' || ch == '[' {
+				closing := ch
+				if ch == '[' {
+					closing = ']'
+				}
+				// a doubled quote inside reads as two quoted parts in a row
+				end := strings.IndexByte(query[i+1:], closing)
+				if end < 0 {
+					return "" // SQLite refuses the open quote, and stops there
+				}
+				i += end + 1
 			}
-			i += end + 1
 		}
 	}
-	return true
+	if !started {
+		return "no statement"
+	}
+	return ""
 }
 
 // firstKeyword returns the first word of query in upper case (ASCII), after
-// spaces, comments and semicolons. Exec refuses EXPLAIN and VACUUM by it:
-// EXPLAIN shows a program instead of running it, and VACUUM cannot run in a
-// transaction; every library refuses both before they are compiled. An
-// empty result means no statement, which every library refuses too.
+// white space and comments (skipLeading); "" if it does not start with a
+// letter. Exec refuses EXPLAIN and VACUUM by it: EXPLAIN shows a program
+// instead of running it, and VACUUM cannot run in a transaction; every
+// library refuses both before they are compiled.
 func firstKeyword(query string) string {
-	for i := 0; i < len(query); i++ {
-		switch ch := query[i]; {
-		case ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v' || ch == ';':
-		case ch == '-' && i+1 < len(query) && query[i+1] == '-':
-			for i < len(query) && query[i] != '\n' {
-				i++
-			}
-		case ch == '/' && i+1 < len(query) && query[i+1] == '*':
-			end := strings.Index(query[i+2:], "*/")
-			if end < 0 {
-				return ""
-			}
-			i += end + 3
-		default:
-			j := i
-			for j < len(query) && (query[j] >= 'a' && query[j] <= 'z' || query[j] >= 'A' && query[j] <= 'Z') {
-				j++
-			}
-			return strings.ToUpper(query[i:j])
-		}
+	i := skipLeading(query, 0)
+	j := i
+	for j < len(query) && (query[j] >= 'a' && query[j] <= 'z' || query[j] >= 'A' && query[j] <= 'Z') {
+		j++
 	}
-	return ""
+	return strings.ToUpper(query[i:j])
 }
 
 // Exec runs one SQL statement in the transaction and returns the number of
@@ -572,8 +615,16 @@ func firstKeyword(query string) string {
 // column of such a table on its own. It must not use a virtual
 // table (FTS5, or a table-valued function such as pragma_table_info), WITH
 // RECURSIVE, PRAGMA, ATTACH or DETACH, BEGIN, COMMIT, SAVEPOINT or a change
-// to the schema, EXPLAIN or VACUUM, and query must be exactly one statement
-// (not only spaces and comments).
+// to the schema, EXPLAIN or VACUUM. query must be exactly one statement:
+// no NUL character, no empty statement first (";INSERT …"), nothing but
+// white space and comments after its semicolon (SQLite's white space: a
+// vertical tab is not), and not only white space and comments; nothing after
+// the first statement is compiled. White space before the statement is
+// SQLite's tokenizer's: a run that starts with a space, \t, \n, \f or \r
+// may go on with a vertical tab too. Parameters are positional only: ? and
+// ?NNN, never :a, @a, $a or #a, and args must give exactly as many values
+// as the statement takes (sqlite3_bind_parameter_count), none of them a
+// sql.NamedArg and each one the driver can bind.
 // Anything else returns an error matching ErrInvalidArgument before any of
 // it runs, and the write fails with it even if the function ignores it: it
 // would skip the package's checks, or let the package trust a search index
@@ -590,15 +641,11 @@ func (tx *WriteTx) Exec(ctx context.Context, query string, args ...any) (int64, 
 	if tx.rolledBack() {
 		return 0, tx.refuse(invalidArgument("%s: the transaction is gone", query))
 	}
-	if !oneStatement(query) {
-		return 0, tx.refuse(invalidArgument("%s: more than one statement", query))
+	if problem := statementProblem(query); problem != "" {
+		return 0, tx.refuse(invalidArgument("%q: %s", query, problem))
 	}
-	switch kw := firstKeyword(query); kw {
-	case "":
-		// only spaces, comments and semicolons: SQLite compiles no statement
-		return 0, tx.refuse(invalidArgument("%q: no statement", query))
-	case "EXPLAIN", "VACUUM":
-		return 0, tx.refuse(invalidArgument("%s: %s is not allowed", query, kw))
+	if kw := firstKeyword(query); kw == "EXPLAIN" || kw == "VACUUM" {
+		return 0, tx.refuse(invalidArgument("%q: %s is not allowed", query, kw))
 	}
 	if tx.tables == nil {
 		tables, err := ordinaryTables(ctx, c)
@@ -633,12 +680,26 @@ func (tx *WriteTx) run(ctx context.Context, query string, args []any) (int64, er
 	c.guard.tables = tx.tables
 	c.guard.on.Store(true)
 	defer c.guard.on.Store(false)
+	params, named, err := parameters(c.conn.Conn, query)
+	if err != nil {
+		return 0, tx.refuse(invalidArgument("%q: %v", query, err))
+	}
+	if named != "" {
+		return 0, tx.refuse(invalidArgument("%q: the named parameter %s; only ? and ?NNN are allowed", query, named))
+	}
+	if params != len(args) {
+		return 0, tx.refuse(invalidArgument("%q takes %d parameters, %d given", query, params, len(args)))
+	}
+	values, err := positionalValues(args)
+	if err != nil {
+		return 0, tx.refuse(invalidArgument("%q: %v", query, err))
+	}
 	stmt, err := c.conn.Conn.PrepareContext(ctx, query)
 	if err != nil {
-		return 0, tx.refuse(invalidArgument("%s: %v", query, err))
+		return 0, tx.refuse(invalidArgument("%q: %v", query, err))
 	}
 	defer stmt.Close()
-	res, err := stmt.ExecContext(ctx, args...)
+	res, err := stmt.ExecContext(ctx, values...)
 	if err != nil {
 		if tx.gone == nil && tx.rolledBack() {
 			tx.gone = err
@@ -646,6 +707,69 @@ func (tx *WriteTx) run(ctx context.Context, query string, args []any) (int64, er
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// parameters compiles the first statement of query on conn and returns how
+// many parameters it takes, and the name of the first named one (:a, @a, $a,
+// #a), or "" if all are ? or ?NNN; SQLite names a ?NNN parameter "?NNN" and leaves
+// a ? without a name. The driver reports no count (NumInput is -1), binds no
+// more values than the statement takes and ignores the rest. The caller has
+// refused a query with a NUL character, so the C string holds all of it.
+func parameters(conn *sql.Conn, query string) (n int, named string, err error) {
+	err = conn.Raw(func(dc any) error {
+		db, tls, ok := driverHandle(dc)
+		if !ok {
+			return errors.New("the driver's connection cannot be reached to count the parameters")
+		}
+		text, err := libc.CString(query)
+		if err != nil {
+			return err
+		}
+		defer libc.Xfree(tls, text)
+		out := tls.Alloc(int(unsafe.Sizeof(uintptr(0))))
+		defer tls.Free(int(unsafe.Sizeof(uintptr(0))))
+		*(*uintptr)(cMemory(out)) = 0
+		rc := sqlite3.Xsqlite3_prepare_v2(tls, db, text, -1, out, 0)
+		stmt := *(*uintptr)(cMemory(out))
+		if stmt != 0 {
+			n = int(sqlite3.Xsqlite3_bind_parameter_count(tls, stmt))
+			for i := int32(1); i <= int32(n) && named == ""; i++ {
+				if name := libc.GoString(sqlite3.Xsqlite3_bind_parameter_name(tls, stmt, i)); name != "" && name[0] != '?' {
+					named = name
+				}
+			}
+			sqlite3.Xsqlite3_finalize(tls, stmt)
+		}
+		if rc != sqlite3.SQLITE_OK {
+			return errors.New(libc.GoString(sqlite3.Xsqlite3_errmsg(tls, db)))
+		}
+		return nil
+	})
+	return n, named, err
+}
+
+// positionalValues converts args to the values the driver binds, as
+// database/sql would (driver.DefaultParameterConverter, which calls a
+// driver.Valuer), so that a value it cannot bind is refused like a wrong
+// count rather than failing in the driver. A sql.NamedArg is refused: values
+// are bound by position only.
+func positionalValues(args []any) ([]any, error) {
+	values := make([]any, len(args))
+	for i, arg := range args {
+		if named, ok := arg.(sql.NamedArg); ok {
+			return nil, fmt.Errorf("value %d is named (%s); values are bound by position only", i+1, named.Name)
+		}
+		v, err := driver.DefaultParameterConverter.ConvertValue(arg)
+		if err != nil {
+			return nil, fmt.Errorf("value %d: %w", i+1, err)
+		}
+		// SQLite would store the bytes as they are, as text it cannot read
+		if s, ok := v.(string); ok && !utf8.ValidString(s) {
+			return nil, fmt.Errorf("value %d is not valid UTF-8", i+1)
+		}
+		values[i] = v
+	}
+	return values, nil
 }
 
 // rowsChangedSoFar is SQLite's count of the rows the connection has changed.
@@ -699,6 +823,9 @@ func (tx *WriteTx) SetKeepCopies(ctx context.Context, file ID, copies int) error
 // in that form.
 func (c *Container) stream(ctx context.Context, r io.Reader, note *versionNote,
 	check func(src *contentSource) (apply func() error, err error)) error {
+	if c.readOnly {
+		return c.refuseReadOnly(ctx)
+	}
 	coming := c.groups.come()
 	defer coming.arrive()
 	var key stagingKey
@@ -730,9 +857,28 @@ func (c *Container) stream(ctx context.Context, r io.Reader, note *versionNote,
 	})
 }
 
-// stagingKey is the data key that staged content is hashed with, if sealed.
+// refuseReadOnly returns the error every write on a read-only container
+// fails with, SQLite's refusal of its write transaction (SQLITE_READONLY),
+// for a streamed write: like a write from memory, it fails with it before
+// its own checks, and before it reads its source.
+func (c *Container) refuseReadOnly(ctx context.Context) error {
+	unlock, err := c.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return c.transaction(ctx, true, func() error {
+		// unreachable: SQLite opened the file read-only
+		return errors.New("amqhora: the container is read-only")
+	})
+}
+
+// stagingKey is the data key that staged content is hashed with, if sealed;
+// both also hashes it plain, for content whose form only the write
+// transaction decides (an import's update like the current version).
 type stagingKey struct {
 	sealed bool
+	both   bool
 	id     [keyIDSize]byte
 	mac    []byte
 }
@@ -791,6 +937,7 @@ type staged struct {
 	sealed  bool
 	staging cipher.AEAD // nil for plain content
 	sum     []byte      // the hash, keyed if sealed
+	plain   []byte      // the plain hash of sealed content staged for both forms, else nil
 	count   int
 	size    int64
 }
@@ -860,9 +1007,12 @@ func (t *stagingTable) stage(ctx context.Context, entry int, key stagingKey, eac
 			return nil, err
 		}
 	}
-	var hashing gohash.Hash
+	var hashing, plain gohash.Hash
 	if key.sealed {
 		hashing = hmac.New(sha256.New, key.mac)
+		if key.both {
+			plain = sha256.New()
+		}
 	} else {
 		hashing = sha256.New()
 	}
@@ -874,6 +1024,9 @@ func (t *stagingTable) stage(ctx context.Context, entry int, key stagingKey, eac
 			return nil
 		}
 		hashing.Write(piece)
+		if plain != nil {
+			plain.Write(piece)
+		}
 		data := piece
 		if st.staging != nil {
 			data = st.staging.Seal(nil, stagingNonce(st.count), data, nil)
@@ -889,6 +1042,9 @@ func (t *stagingTable) stage(ctx context.Context, entry int, key stagingKey, eac
 		return nil, err
 	}
 	st.sum = hashing.Sum(nil)
+	if plain != nil {
+		st.plain = plain.Sum(nil)
+	}
 	return st, nil
 }
 
@@ -902,13 +1058,17 @@ func (st *staged) source(ctx context.Context) contentSource {
 }
 
 // hash is the hash of the staged content, checked right after the key:
-// ErrLocked if the data key changed since it was staged. sealed is how the
-// version is stored, which the staging chose when the checks first ran.
+// ErrLocked if the data key changed since it was staged, also from none to
+// one. sealed is how the version is stored, which the staging chose when the
+// checks first ran, or, for content staged in both forms, the write's checks.
 func (st *staged) hash(sealed bool) ([]byte, error) {
-	if sealed != st.sealed {
+	switch {
+	case !sealed && st.plain != nil:
+		return st.plain, nil
+	case !sealed && st.sealed:
 		return nil, errors.New("amqhora: internal error: content staged in the other form")
 	}
-	if st.sealed && (st.t.c.key == nil || st.t.c.key.id != st.keyID) {
+	if sealed && (!st.sealed || st.t.c.key == nil || st.t.c.key.id != st.keyID) {
 		return nil, fail(CodeLocked, "the data key changed")
 	}
 	return st.sum, nil

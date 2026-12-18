@@ -403,3 +403,43 @@ fn a_new_version_of_sealed_content_is_sealed_and_needs_the_key() {
     let out = e.run(&["cp", "--allow-plain", "/p.txt", &host(e.path("out.txt"))]);
     assert_eq!(out.status.code(), Some(2));
 }
+
+// Sealing is decided for every target before the first write: a sealed
+// file among several targets, without the key, fails the whole cp with
+// LOCKED, and nothing before it is written.
+#[test]
+fn a_sealed_target_among_several_fails_before_the_first_write() {
+    let e = with_password();
+    let pw = pw(&e);
+    e.ok(&["mkdir", "/Docs", "/Plain"]);
+    e.ok(&with(&pw, &["cp", "--seal-content", &host(e.local("old", b"old")), "/Docs/b.txt"]));
+    e.ok(&["cp", &host(e.local("old", b"old")), "/Docs/c.txt"]);
+    // a local directory Docs whose b.txt meets the sealed one
+    let a = host(e.local("D/Docs/a.txt", b"a"));
+    let b = host(e.local("D/Docs/b.txt", b"b"));
+    e.fails(&["cp", &a, &b, "/Docs/"], "LOCKED");
+    e.fails(&["cp", "-r", &host(e.path("D/Docs")), "/"], "LOCKED");
+    e.fails(&["mv", &host(e.path("D/Docs")), "/"], "LOCKED");
+    assert!(e.path("D/Docs/a.txt").exists());
+    assert_eq!(e.ok(&["ls", "/"]), "Docs/\nPlain/\n");
+    assert_eq!(e.ok(&["ls", "/Docs"]), "b.txt\nc.txt\n");
+    // within the container
+    e.ok(&["cp", &a, &b, "/Plain"]);
+    e.fails(&["cp", "/Plain/a.txt", "/Docs/c.txt", "/Docs/b.txt", "/Plain"], "LOCKED");
+    e.fails(&["cp", "/Plain/b.txt", "/Plain/a.txt", "/Docs"], "LOCKED");
+    assert_eq!(e.ok(&["ls", "/Plain"]), "a.txt\nb.txt\n");
+    assert_eq!(e.ok(&["ls", "/Docs"]), "b.txt\nc.txt\n");
+    assert_eq!(e.json(&["log", "/Plain/b.txt"])["versions"].as_array().unwrap().len(), 1);
+    // with the key all goes through, the sealed file sealed again
+    let v = e.json(&with(&pw, &["cp", &a, &b, "/Docs/"]));
+    assert_eq!(v["files"][1]["sealed"], true);
+    // --allow-plain: plain over sealed content, without the key, in one import
+    let v = e.json(&["cp", "--allow-plain", &a, &b, "/Docs/"]);
+    assert_eq!((&v["files"][0]["sealed"], &v["files"][1]["sealed"]), (&false.into(), &false.into()));
+    // --seal-content in one import: sealed content, comment and author, plain names
+    let v = e.json(&with(&pw, &["cp", "--seal-content", "-m", "note", "--author", "Ann", &a, &b, "/Plain"]));
+    assert!(v["files"].as_array().unwrap().iter().all(|f| f["sealed"] == true && f["action"] == "updated"), "{v}");
+    assert_eq!(e.ok(&["ls", "/Plain"]), "a.txt\nb.txt\n");
+    let log = e.json(&with(&pw, &["log", "/Plain/b.txt"]));
+    assert_eq!((&log["versions"][1]["comment"], &log["versions"][1]["author"]), (&"note".into(), &"Ann".into()));
+}

@@ -274,14 +274,19 @@ does. A container path whose first name contains ':' must start with '/'
 Within the container: the library's copy (new IDs, one version, no history);
 onto an existing file, the source's content becomes a new version of it.
 From host: DEST an existing file gets a new version; into an existing folder DEST
-(or one written with a trailing /) files are created or updated by name;
-otherwise a new file is made at DEST.
-To host: or ssh: into an existing directory DEST, else to DEST; everything is
-checked before the first write, and never overwrites a file without
--f/--force; -f replaces a file (or a symbolic link) at the target by a rename. Never onto the container itself
-or its -journal, -wal or -shm file, nor from it (SAME_FILE).
-DEST must be a folder or directory if there are several SRCs. Folders and
-directories need -r.
+files are created or updated by name; otherwise a new file is made at DEST.
+To host: or ssh: into an existing directory DEST, else to DEST; never
+overwrites a file without -f/--force; -f replaces a file (or a symbolic link)
+at the target by a rename. Never onto the container itself or its -journal,
+-wal or -shm file, nor from it (SAME_FILE).
+DEST must be a folder or directory if there are several SRCs, and is one
+that must exist if it ends with / (NOT_FOUND; from host: -p makes it).
+Folders and directories need -r.
+
+With host: everything is checked before the first write, and a failed copy
+leaves nothing behind: out of the container files go into place only once
+all are complete; into it everything is one write or one import, so the
+container stays as it was (no new files or folders, no new versions).
 
 Sealing is sticky: a new version of a file whose current content is sealed is
 sealed too, and so is a copy of sealed content within the container. That
@@ -303,7 +308,8 @@ Example:
     /// Rename or move a file or folder
     #[command(after_help = "\
 If DEST is an existing folder, SRC moves into it under its own name;
-otherwise it moves into DEST's parent under DEST's name.
+otherwise it moves into DEST's parent under DEST's name. A DEST that ends
+with / is a folder that must exist (NOT_FOUND).
 
 Example:
   amqhora mv /Docs/draft.md /Archive/")]
@@ -697,7 +703,7 @@ pub struct StatArgs {
 
 #[derive(Args, Debug)]
 pub struct LogArgs {
-    /// The file
+    /// The file: its path, or its ID (also of a file in the trash)
     pub path: String,
     /// Also versions in the trash
     #[arg(short = 'a')]
@@ -706,7 +712,7 @@ pub struct LogArgs {
 
 #[derive(Args, Debug)]
 pub struct ShowArgs {
-    /// The file
+    /// The file: its path, or its ID (also of a file in the trash)
     pub path: String,
     /// A label or a version's ID
     pub version: String,
@@ -717,7 +723,7 @@ pub struct ShowArgs {
 
 #[derive(Args, Debug)]
 pub struct DiffArgs {
-    /// The file
+    /// The file: its path, or its ID (also of a file in the trash)
     pub path: String,
     /// The older version: a label or an ID
     pub from: String,
@@ -743,6 +749,9 @@ pub struct RevertArgs {
     /// Write the new version plain, also over sealed content (a sealed old version still needs the key)
     #[arg(long, conflicts_with = "seal")]
     pub allow_plain: bool,
+    /// Revert to an empty version even though the current one has content
+    #[arg(long)]
+    pub allow_empty: bool,
 }
 
 #[derive(Args, Debug)]

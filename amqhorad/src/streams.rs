@@ -176,3 +176,35 @@ where
     let stream = body.map_err(|e| io::Error::other(BodyError(e.to_string())));
     tokio_util::io::SyncIoBridge::new(tokio_util::io::StreamReader::new(stream))
 }
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+
+    use super::*;
+    use crate::conditions::Conditions;
+    use crate::objects::{self, Headers};
+    use crate::store::Store;
+
+    // A download of something that is no file's content fails at once,
+    // with an error instead of an empty body; one the client leaves before
+    // the first chunk stops its reading task, which sends nothing more.
+    #[tokio::test]
+    async fn downloads_that_fail_or_are_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), true).unwrap();
+        let b = store.create("box").unwrap();
+        let info =
+            objects::put(&b, "a.txt", &b"hello"[..], None, &Headers::default(), None, &Conditions::default()).unwrap();
+        let mut folder = download(b.clone(), amqhora::Id::ROOT, None, None);
+        assert!(folder.next().await.unwrap().is_err());
+        assert!(folder.next().await.is_none());
+        let mut range = download(b.clone(), info.node, info.version, Some((1, 3)));
+        assert_eq!(range.next().await.unwrap().unwrap(), "el");
+        assert!(range.next().await.is_none());
+        // left at once: the reading task finds no one to send to and stops
+        for range in [Some((1, 3)), None] {
+            drop(download(b.clone(), info.node, info.version, range));
+        }
+    }
+}

@@ -416,10 +416,18 @@ public final class org/amqhora/ImportOptions {
 	public fun <init> ()V
 	public fun <init> (Z)V
 	public fun <init> (ZLorg/amqhora/MediaTypeOf;)V
-	public synthetic fun <init> (ZLorg/amqhora/MediaTypeOf;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (ZLorg/amqhora/MediaTypeOf;Z)V
+	public fun <init> (ZLorg/amqhora/MediaTypeOf;ZLorg/amqhora/Sealing;)V
+	public fun <init> (ZLorg/amqhora/MediaTypeOf;ZLorg/amqhora/Sealing;Ljava/lang/String;)V
+	public fun <init> (ZLorg/amqhora/MediaTypeOf;ZLorg/amqhora/Sealing;Ljava/lang/String;Ljava/lang/String;)V
+	public synthetic fun <init> (ZLorg/amqhora/MediaTypeOf;ZLorg/amqhora/Sealing;Ljava/lang/String;Ljava/lang/String;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public fun equals (Ljava/lang/Object;)Z
+	public final fun getAuthor ()Ljava/lang/String;
+	public final fun getComment ()Ljava/lang/String;
 	public final fun getMediaTypeOf ()Lorg/amqhora/MediaTypeOf;
 	public final fun getSealed ()Z
+	public final fun getSealing ()Lorg/amqhora/Sealing;
+	public final fun getUpdateExisting ()Z
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }

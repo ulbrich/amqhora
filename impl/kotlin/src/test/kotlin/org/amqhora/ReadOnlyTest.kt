@@ -48,11 +48,54 @@ class ReadOnlyTest {
                 r.write(f, "new".toByteArray(), VersionOptions(mediaType = "text/plain"))
             }
             assertFailsWith<DatabaseException> { r.properties.set("k", "v") }
+            // also with nothing to give back, as every write that changes nothing
+            assertFailsWith<DatabaseException> { r.maintenance.compact() }
             assertContentEquals("text".toByteArray(), r.read(f))
             assertEquals(r.maintenance.dump(), r.maintenance.dump())
         }
         assertContentEquals(before, Files.readAllBytes(path), "the file changed")
         Container.open(path).use { assertFalse(it.isReadOnly) }
+    }
+
+    /**
+     * An import into a read-only container fails with SQLite's read-only error first: before the target is checked
+     * and before the archive or folder is read, so a missing source, one that is no archive and a valid one fail
+     * alike.
+     */
+    @Test
+    fun importFailsReadOnlyFirst() {
+        val dir = tempDir()
+        val (c, path) = testContainer(dir.resolve("i.amqhora"), chunkSize = 4)
+        val f =
+            c.use {
+                val f = it.createFile(Id.ROOT, "a", FileOptions(content = Content.of("text".toByteArray())))
+                it.export(dir.resolve("a.zip"), Archive.ZIP)
+                it.export(dir.resolve("a.sqlar"), Archive.SQLAR)
+                it.export(dir.resolve("folder"), Archive.FOLDER)
+                f
+            }
+        val text = Files.write(dir.resolve("text"), "not an archive".toByteArray())
+        val sources =
+            mapOf(
+                Archive.ZIP to dir.resolve("a.zip"),
+                Archive.SQLAR to dir.resolve("a.sqlar"),
+                Archive.FOLDER to dir.resolve("folder"),
+            )
+        val before = Files.readAllBytes(path)
+        Container.open(path, readOnly).use { r ->
+            for ((format, valid) in sources) {
+                for (source in listOf(valid, dir.resolve("missing"), text)) {
+                    // the root, a file and a node that does not exist as the target
+                    for (into in listOf(Id.ROOT, f, Id.of(7, 7))) {
+                        assertFailsWith<DatabaseException>("$format $source into $into") {
+                            r.import(source, format, into)
+                        }
+                    }
+                }
+            }
+            assertEquals(listOf("a"), r.children(Id.ROOT).map { it.name })
+        }
+        assertContentEquals(before, Files.readAllBytes(path), "the file changed")
     }
 
     @Test

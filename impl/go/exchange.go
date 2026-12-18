@@ -61,8 +61,9 @@ func (a Archive) String() string {
 // ErrDamagedArchive is wrapped by the errors of Import for an archive that is
 // damaged or not supported: an entry that inflates to more or less than it
 // declares, a ZIP file this package cannot read (encrypted or ZIP64 entries,
-// a name with the UTF-8 flag that is not UTF-8), an SQLite Archive whose sqlar
-// is not a table or holds values of the wrong type.
+// a name with the UTF-8 flag that is not UTF-8), a readable file that is not
+// an SQLite database, an SQLite Archive whose sqlar is not a table or holds
+// values of the wrong type.
 var ErrDamagedArchive = errors.New("amqhora: damaged or unsupported archive")
 
 // ErrUnportableName is wrapped by the error of Export to a folder when a name
@@ -290,6 +291,7 @@ func (c *Container) dropDerivedTables(ctx context.Context) error {
 // created only if path does not exist. On failure nothing is left at path,
 // and nothing that was there before is touched.
 func (c *Container) Export(ctx context.Context, path string, format Archive, from ID) (files int, err error) {
+	written := false
 	err = c.view(ctx, func() error {
 		folder, err := c.existing(ctx, from)
 		if err != nil {
@@ -321,6 +323,7 @@ func (c *Container) Export(ctx context.Context, path string, format Archive, fro
 		if err != nil {
 			return err
 		}
+		written = true
 		for _, item := range items {
 			if item.chunks != nil {
 				files++
@@ -329,6 +332,11 @@ func (c *Container) Export(ctx context.Context, path string, format Archive, fro
 		return nil
 	})
 	if err != nil {
+		if written {
+			// the read transaction failed to end: path is what this call
+			// made, as it did not exist before
+			_ = os.RemoveAll(path)
+		}
 		return 0, err
 	}
 	return files, nil
@@ -791,16 +799,57 @@ func exportSQLar(ctx context.Context, path string, items []exportItem) (err erro
 type ImportOption func(*importOptions)
 
 type importOptions struct {
-	sealed      bool
-	mediaTypeOf func(path string) string
+	sealed         bool
+	updateExisting bool
+	sealing        Sealing
+	comment        string
+	author         string
+	mediaTypeOf    func(path string) string
 }
 
-// ImportSealed seals the names and content of everything Import creates; it
-// needs the container unlocked.
+// ImportSealed seals the names of the folders and files Import creates and
+// the content, comment and author of every version it writes; it needs the
+// container unlocked. It takes precedence over ImportWithSealing.
 func ImportSealed() ImportOption { return func(o *importOptions) { o.sealed = true } }
 
-// WithMediaTypeOf sets the media type of each imported file from its path
-// inside the archive ("/" between the parts); without it every file is
+// ImportUpdatingExisting lets a file entry whose name a file in its folder
+// holds (one not in the trash) give that file a new version instead of
+// failing with ErrNameTaken: exactly what Write does with the import's
+// sealing, comment, author and media type, with its checks (ErrNotWritable,
+// ErrLocked for a sealed current version without the key, …) and pruning
+// per the file's keep_copies. A file entry whose name a folder holds, and a
+// folder entry whose name a file holds, still fail with ErrNameTaken. The
+// updated file keeps its name as it is stored.
+func ImportUpdatingExisting() ImportOption { return func(o *importOptions) { o.updateExisting = true } }
+
+// ImportWithSealing sets how the content, comment and author of every
+// version Import writes are sealed, as WithSealing does for Write; the
+// default is SealingLikeCurrent, which writes a new file's version plain.
+// Names stay plain: ImportSealed seals them, and every version, whatever s.
+// SealingSealed needs the container unlocked; SealingPlain writes plain also
+// over a sealed current version, without the key.
+func ImportWithSealing(s Sealing) ImportOption { return func(o *importOptions) { o.sealing = s } }
+
+// ImportWithComment sets the Comment of every version Import writes (at most
+// 64 KiB, ErrInvalidText; empty means none), as WithComment does for Write.
+func ImportWithComment(s string) ImportOption { return func(o *importOptions) { o.comment = s } }
+
+// ImportWithAuthor sets the CreatedBy of every version Import writes (at
+// most 1 KiB, ErrInvalidText; empty means none), as WithAuthor does for
+// Write.
+func ImportWithAuthor(s string) ImportOption { return func(o *importOptions) { o.author = s } }
+
+// contentSealing is the sealing of every version the import writes.
+func (o importOptions) contentSealing() Sealing {
+	if o.sealed {
+		return SealingSealed
+	}
+	return o.sealing
+}
+
+// WithMediaTypeOf sets the media type of the version each file entry writes
+// from its path inside the archive ("/" between the parts), for a new file
+// and an updated one alike; without it every version is
 // "application/octet-stream". The result is used as it is: an empty or
 // otherwise invalid media type fails the import with ErrInvalidMediaType.
 // Import calls f for every file before it takes the container's lock and
@@ -812,21 +861,36 @@ func WithMediaTypeOf(f func(path string) string) ImportOption {
 
 // Import imports a folder of the file system, a ZIP file or an SQLite Archive
 // into the folder into (RootID for the root), in one transaction: all of it or
-// nothing. The target is checked first (ErrNotFound, ErrNotAFolder), then
+// nothing. On a container opened with ReadOnly it fails with the driver's
+// error (SQLITE_READONLY) before it checks the target or reads the archive.
+// Otherwise the target is checked first (ErrNotFound, ErrNotAFolder), then
 // what the archive declares of its entries, then the entries are imported in
 // order. Folders that exist already are reused; a file whose name is taken
-// fails with ErrNameTaken, a name that breaks the rules (SPECIFICATION 2.2) with
-// ErrInvalidName. Every file gets one version with its content. Symbolic links
-// are skipped. It returns the number of files.
+// fails with ErrNameTaken (unless ImportUpdatingExisting lets the entry
+// update that file), a name that breaks the rules (SPECIFICATION 2.2) with
+// ErrInvalidName. Every file entry writes one version with its content, the
+// media type of WithMediaTypeOf, and the comment and author of
+// ImportWithComment and ImportWithAuthor, sealed as ImportSealed and
+// ImportWithSealing say. Symbolic links are skipped. It returns the number
+// of files created or updated.
 //
 // Archives are untrusted: content is read, inflated and staged one piece at
 // a time, so a large entry never has to fit in memory. The archive is read
 // before the write transaction, without the container's lock (but for each
 // staged piece), so other callers go on meanwhile. A damaged archive, an
 // entry that inflates to more or less than it declares, and an SQLite Archive
-// whose sqlar is not a table or holds values of the wrong type give an error
-// matching ErrDamagedArchive.
+// that is not an SQLite database, or whose sqlar is not a table or holds
+// values of the wrong type, give an error matching ErrDamagedArchive. An
+// archive that cannot be read (no permission, a directory) fails with the
+// file system's error, a ZIP file and an SQLite Archive alike; a folder to
+// import that does not exist fails with an *fs.PathError matching
+// fs.ErrNotExist, a path to it that is a file with one wrapping
+// syscall.ENOTDIR.
 func (c *Container) Import(ctx context.Context, path string, format Archive, into ID, opts ...ImportOption) (files int, err error) {
+	if c.readOnly {
+		// before the target's checks and before the archive is read
+		return 0, c.refuseReadOnly(ctx)
+	}
 	var o importOptions
 	for _, opt := range opts {
 		opt(&o)
@@ -862,12 +926,16 @@ func (c *Container) Import(ctx context.Context, path string, format Archive, int
 	// first pass: the target's checks, and the key that sealed content is
 	// hashed with
 	var key stagingKey
+	sealing := o.contentSealing()
 	if err = c.view(ctx, func() error {
 		if _, err := c.importTarget(ctx, into); err != nil {
 			return err
 		}
-		if o.sealed && c.key != nil {
+		if c.key != nil && (sealing == SealingSealed || sealing == SealingLikeCurrent && o.updateExisting) {
 			key = c.stagingKey(versionNote{sealed: true})
+			// like the current version: an update may be sealed, a new
+			// file is not, which only the write transaction tells
+			key.both = sealing == SealingLikeCurrent
 		}
 		return nil
 	}); err != nil {
@@ -894,6 +962,7 @@ func (c *Container) Import(ctx context.Context, path string, format Archive, int
 		if err != nil {
 			return err
 		}
+		note := versionNote{comment: o.comment, createdBy: o.author, sealing: sealing}
 		// CreateFolder and CreateFile inside this transaction
 		create := func(kind Kind, parent ID, name string) (ID, error) {
 			id, now := c.ids.NextID(), c.now()
@@ -941,11 +1010,20 @@ func (c *Container) Import(ctx context.Context, path string, format Archive, int
 			if err != nil {
 				return err
 			}
-			file, err := create(KindFile, parent, parts[len(parts)-1])
-			if err != nil {
-				return err
+			name := parts[len(parts)-1]
+			var file ID
+			found := false
+			if o.updateExisting {
+				if file, found, err = c.importedFile(ctx, parent, name, o.sealed); err != nil {
+					return err
+				}
 			}
-			if err := c.writeItem(ctx, file, content.entries[i], mediaTypes[i], o.sealed); err != nil {
+			if !found {
+				if file, err = create(KindFile, parent, name); err != nil {
+					return err
+				}
+			}
+			if err := c.writeItem(ctx, file, content.entries[i], mediaTypes[i], note); err != nil {
 				return err
 			}
 			files++
@@ -966,6 +1044,37 @@ func (c *Container) importTarget(ctx context.Context, into ID) (Node, error) {
 		return Node{}, err
 	}
 	return top, ensure(!top.IsFile(), CodeNotAFolder, "node %s is a file", top.ID)
+}
+
+// importedFile looks up the file a file entry named name in parent updates
+// with ImportUpdatingExisting: one not soft-deleted. It first runs the
+// checks of CreateFile before its name check, without those of the new ID,
+// as an update draws none: comparing a plain name with a sealed one needs
+// the key. Order: SPECIFICATION 2.13, the checks of an import.
+func (c *Container) importedFile(ctx context.Context, parent ID, name string, sealed bool) (ID, bool, error) {
+	if err := checkName(name); err != nil { // INVALID_NAME
+		return ID{}, false, err
+	}
+	folder, err := c.existing(ctx, parent) // NOT_FOUND
+	if err != nil {
+		return ID{}, false, err
+	}
+	if err := ensure(!folder.IsFile(), CodeNotAFolder, "node %s is a file", parent); err != nil {
+		return ID{}, false, err
+	}
+	if err := refuse(CodeInTrash, "the parent is in the trash")(c.inTrash(ctx, parent)); err != nil {
+		return ID{}, false, err
+	}
+	// no node is the root's sibling: nothing in parent is excepted
+	if err := c.keyForName(ctx, sealed, parent, sealed, RootID); err != nil { // NOT_ENCRYPTED, LOCKED
+		return ID{}, false, err
+	}
+	found, err := c.selectIDs(ctx, "SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND type = 'file' "+
+		"AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?)", parent[:], name, c.nameMac(name))
+	if err != nil || len(found) == 0 {
+		return ID{}, false, err
+	}
+	return found[0], true, nil
 }
 
 // importContent is the content of an import's files, staged before its
@@ -1043,12 +1152,12 @@ var beforeImportRead func()
 
 var errEntryChanged = fmt.Errorf("%w: content changed or is not as long as declared", ErrDamagedArchive)
 
-// writeItem is Write for an item's staged content, inside the caller's
-// transaction. An error reading it comes where Import read the content in
-// its transaction: before the checks of the Write for content of at most a
-// chunk, as their last (the hash) for larger content.
-func (c *Container) writeItem(ctx context.Context, file ID, item stagedItem, mediaType string, sealed bool) error {
-	note := versionNote{sealing: sealingOf(sealed)}
+// writeItem is Write of file, new or updated, with an item's staged content
+// and note, inside the caller's transaction. An error reading it comes where
+// Import read the content in its transaction: before the checks of the
+// Write for content of at most a chunk, as their last (the hash) for larger
+// content.
+func (c *Container) writeItem(ctx context.Context, file ID, item stagedItem, mediaType string, note versionNote) error {
 	if item.err != nil && item.small {
 		return item.err
 	}
@@ -1133,7 +1242,8 @@ func folderSource(root string) ([]importItem, error) {
 		return nil, err
 	}
 	if !info.IsDir() {
-		return nil, &fs.PathError{Op: "import", Path: root, Err: errors.New("not a folder")}
+		// the error of opening it as a folder, as other languages report it
+		return nil, &fs.PathError{Op: "open", Path: root, Err: syscall.ENOTDIR}
 	}
 	// the root itself may be a link
 	base, err := filepath.EvalSymlinks(root)
@@ -1612,7 +1722,7 @@ func checkLocalHeader(at *readRecorder, f *zip.File) (data int64, err error) {
 // opened read-only and without trusting its schema; the content of one row is
 // read at a time, inflated piece by piece.
 func sqlarSource(ctx context.Context, path string) (items []importItem, closer func() error, err error) {
-	if _, err := os.Stat(path); err != nil {
+	if err := readable(path); err != nil {
 		return nil, nil, err
 	}
 	db, raw, err := openSQLite(ctx, path, "ro")
@@ -1670,6 +1780,23 @@ func sqlarSource(ctx context.Context, path string) (items []importItem, closer f
 		return nil, nil, err
 	}
 	return items, closeArchive, nil
+}
+
+// readable returns the error of opening path and reading its first byte, as
+// an import of a ZIP file gets it: an archive that cannot be read (no
+// permission, a directory) fails with this I/O error, whatever its format.
+// SQLite would report it as its own error, or only at the first query, as it
+// reports a file that is not a database (a damaged archive).
+func readable(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.ReadAt(make([]byte, 1), 0); err != nil && err != io.EOF {
+		return err
+	}
+	return nil
 }
 
 // sqlarRowid returns a name of the rowid of sqlar that no column of it takes,

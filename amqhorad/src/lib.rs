@@ -8,10 +8,12 @@ pub mod config;
 mod copies;
 mod dav;
 mod deadprops;
+mod finder;
 mod listing;
 mod locks;
 mod multipart;
 mod objects;
+mod placeholders;
 mod s3;
 mod sealed_spool;
 mod sql;
@@ -26,6 +28,7 @@ use axum::error_handling::HandleError;
 use s3s::service::S3ServiceBuilder;
 
 pub use access::Account;
+pub use finder::MacosMetadata;
 pub use sql::SqlLimits;
 pub use store::valid_bucket_name;
 
@@ -63,12 +66,23 @@ pub struct Config {
     /// password is written plain, with a warning in the log; otherwise it
     /// is refused (403), since the server cannot seal it.
     pub allow_plain: bool,
+    /// What WebDAV does with the files macOS writes next to what Finder
+    /// copies (`._NAME`, `.DS_Store`, …): keeps them in memory for a short
+    /// time, or stores them like any file.
+    pub macos_metadata: MacosMetadata,
+    /// How long after a WebDAV PUT made a new file empty the same
+    /// account's next PUT of content replaces that empty version, which
+    /// then goes to the version trash: Finder and Windows make each file
+    /// they copy empty first. Zero keeps every empty version.
+    pub placeholder_window: std::time::Duration,
 }
 
 impl Config {
     /// Serves `data` without keys and without SQL, in WAL mode, with four
-    /// read connections per bucket, with full syncs on macOS, and never
-    /// writing plain over sealed content.
+    /// read connections per bucket, with full syncs on macOS, never
+    /// writing plain over sealed content, discarding macOS's housekeeping
+    /// files, and replacing the empty version of a file a WebDAV PUT made
+    /// for 60 seconds.
     pub fn new(data: impl Into<PathBuf>) -> Config {
         Config {
             data: data.into(),
@@ -81,6 +95,8 @@ impl Config {
             sql_limits: SqlLimits::default(),
             full_sync: cfg!(target_vendor = "apple"),
             allow_plain: false,
+            macos_metadata: MacosMetadata::default(),
+            placeholder_window: std::time::Duration::from_secs(60),
         }
     }
 }
@@ -151,8 +167,11 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
             .build_handler(),
     );
     let (dav_store, dav_accounts) = (store.clone(), accounts.clone());
+    let scratch = (!config.macos_metadata.keep).then(|| Arc::new(finder::Scratch::new(config.macos_metadata.clone())));
+    let placeholders = Arc::new(placeholders::Placeholders::new(config.placeholder_window));
     let handler = move |req: axum::extract::Request| {
         let (dav, store, accounts, locks) = (dav.clone(), dav_store.clone(), dav_accounts.clone(), locks.clone());
+        let (scratch, placeholders) = (scratch.clone(), placeholders.clone());
         async move {
             let Some(who) = accounts.who(header(&req)) else {
                 return axum::response::Response::builder()
@@ -168,8 +187,14 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
                     .body(axum::body::Body::empty())
                     .unwrap_or_default();
             }
+            if dav::copies_the_top(&req, DAV_PREFIX) {
+                return dav::status(http::StatusCode::FORBIDDEN);
+            }
             let request = Arc::new(dav::request(&req, DAV_PREFIX));
-            let fs = dav::AmqhoraFs { store, who, request: request.clone() };
+            let fs = dav::AmqhoraFs { store, who, request: request.clone(), scratch, placeholders };
+            if fs.moves_a_folder_across().await {
+                return dav::status(http::StatusCode::FORBIDDEN);
+            }
             for bucket in dav::buckets(&req, DAV_PREFIX) {
                 fs.cut_locks(&locks, &bucket).await;
             }
@@ -190,7 +215,7 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
             if request.precondition_failed.load(std::sync::atomic::Ordering::Relaxed) {
                 return dav::status(http::StatusCode::PRECONDITION_FAILED);
             }
-            if request.sealed.load(std::sync::atomic::Ordering::Relaxed) {
+            if request.refused.load(std::sync::atomic::Ordering::Relaxed) {
                 return dav::status(http::StatusCode::FORBIDDEN);
             }
             res.map(axum::body::Body::new)

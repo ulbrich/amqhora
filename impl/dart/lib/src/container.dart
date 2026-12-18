@@ -922,15 +922,24 @@ final class AmqhoraContainer {
   void _checkCreate(NodeId id, NodeId parent, String name, bool sealed) {
     _ensure(!_idUsed(id), AmqhoraErrorCode.idTaken, 'ID $id is in use');
     _ensure(!_idBuried(id), AmqhoraErrorCode.hardDeleted, 'ID $id was hard-deleted');
+    _checkNameLookup(parent, name, sealed, except: id);
+    _ensure(!_nameTaken(parent, name, _nameMac(name), id), AmqhoraErrorCode.nameTaken, 'The name exists in $parent');
+    _ensure(_depth(parent) + 1 <= maxDepth, AmqhoraErrorCode.nestedTooDeep, 'More than $maxDepth levels deep');
+  }
+
+  /// The checks of `create_file` between its new ID and its name check
+  /// (`name.free`), in that order: those that decide whether [name] can be
+  /// looked up in [parent] for a node whose name is sealed if [sealed], as
+  /// comparing a plain name with a sealed one needs the key. [except]: the
+  /// node itself, if it exists.
+  void _checkNameLookup(NodeId parent, String name, bool sealed, {NodeId? except}) {
     _ensure(isValidName(name), AmqhoraErrorCode.invalidName, _invalidName(name));
     final p = _need(_nodeOrNull(parent), AmqhoraErrorCode.notFound, 'No parent $parent');
     _ensure(!p.isFile, AmqhoraErrorCode.notAFolder, 'Node $parent is a file');
     _ensure(!_isInTrash(parent), AmqhoraErrorCode.inTrash, 'The parent is in the trash');
-    final needsKey = sealed || _otherKindOfName(parent, sealed, except: id);
+    final needsKey = sealed || _otherKindOfName(parent, sealed, except: except ?? NodeId.root);
     _ensure(!needsKey || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
     _ensure(!needsKey || _key != null, AmqhoraErrorCode.locked, _locked);
-    _ensure(!_nameTaken(parent, name, _nameMac(name), id), AmqhoraErrorCode.nameTaken, 'The name exists in $parent');
-    _ensure(_depth(parent) + 1 <= maxDepth, AmqhoraErrorCode.nestedTooDeep, 'More than $maxDepth levels deep');
   }
 
   void _applyCreate(NodeKind kind, NodeId id, NodeId parent, String name, bool sealed, int now) {
@@ -1483,10 +1492,11 @@ final class AmqhoraContainer {
   /// If the content goes while the stream runs ([AmqhoraEncryption.seal],
   /// [AmqhoraEncryption.rekeyWithPassword], [AmqhoraMaintenance.collectGarbage]
   /// after a change), the stream ends with a [ContentChangedException]; read
-  /// again to get what is there now. If the data key goes while a stream of
-  /// sealed content runs ([AmqhoraEncryption.lock], or a rekey by another
-  /// connection, which this one notices as a stale key), the stream ends with
-  /// `LOCKED`, also when the content is still there; unlock and read again.
+  /// again to get what is there now. This holds also for a rekey by another
+  /// connection, which seals the content again under another hash and takes
+  /// the data key this one holds with it. If only the data key goes while a
+  /// stream of sealed content runs ([AmqhoraEncryption.lock]), the stream
+  /// ends with `LOCKED`; unlock and read again.
   Stream<Uint8List> openRead(NodeId file, {VersionId? version, int start = 0, int? end}) =>
       _openRead(file, version: version, start: start, end: end);
 

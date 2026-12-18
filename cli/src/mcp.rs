@@ -118,6 +118,14 @@ struct Tool {
 use Kind::{Flag, Opt, Pos};
 
 const PATH: Param = p("path", Pos, "string", true, "Path in the container, e.g. /Docs/report.md");
+/// The `path` of `log`, `show` and `diff`, which also take a file's ID.
+const FILE_OR_ID: Param = p(
+    "path",
+    Pos,
+    "string",
+    true,
+    "Path in the container, e.g. /Docs/report.md, or the file's ID, which also names a file in the trash (from trash)",
+);
 
 /// `allow_plain` of `write` and `revert`.
 const ALLOW_PLAIN: Param = p(
@@ -217,7 +225,13 @@ const TOOLS: &[Tool] = &[
         description: "Move or rename a file or folder; into DEST if DEST is a folder.",
         params: &[
             p("src", Pos, "string", true, "What to move"),
-            p("dest", Pos, "string", true, "The new path, or a folder to move into"),
+            p(
+                "dest",
+                Pos,
+                "string",
+                true,
+                "The new path, or a folder to move into; ending with /, a folder that must exist",
+            ),
         ],
     },
     Tool {
@@ -238,15 +252,16 @@ const TOOLS: &[Tool] = &[
         writes: false,
         destructive: false,
         description: "The versions of a file as a tree: labels, times, authors, messages; the current one marked.",
-        params: &[PATH, p("all", Flag("-a"), "boolean", false, "Also versions in the trash")],
+        params: &[FILE_OR_ID, p("all", Flag("-a"), "boolean", false, "Also versions in the trash")],
     },
     Tool {
         name: "show",
         words: &["show"],
         writes: false,
         destructive: false,
-        description: "One version of a file: label, time, author, message, size, hash, signatures.",
-        params: &[PATH, p("version", Pos, "string", true, "A version label or ID")],
+        description: "One version of a file: label, ID, parent, whether it is current, size, media type, whether it is \
+                      sealed, author, message, time, hash. verify checks its signatures.",
+        params: &[FILE_OR_ID, p("version", Pos, "string", true, "A version label or ID")],
     },
     Tool {
         name: "diff",
@@ -255,7 +270,7 @@ const TOOLS: &[Tool] = &[
         destructive: false,
         description: "A unified diff between two versions of a text file.",
         params: &[
-            PATH,
+            FILE_OR_ID,
             p("from", Pos, "string", true, "The older version: label or ID"),
             p("to", Pos, "string", false, "The newer version [default: the current]"),
         ],
@@ -266,12 +281,22 @@ const TOOLS: &[Tool] = &[
         writes: true,
         destructive: true,
         description: "Make an old version's content current again, as a new version; the earlier ones are deleted \
-                      for good unless the file keeps copies.",
+                      for good unless the file keeps copies. Writes nothing if the file has that content already \
+                      (changed: false); refuses an empty version over content unless allow_empty.",
         params: &[
             PATH,
             p("version", Pos, "string", true, "The version to bring back: label or ID"),
             p("message", Opt("--message"), "string", false, "Why, kept with the new version"),
             ALLOW_PLAIN,
+            p(
+                "allow_empty",
+                Flag("--allow-empty"),
+                "boolean",
+                false,
+                "Revert to an empty version although the current one has content, which empties the file. Only if \
+                 the user asked for it: an empty first version is often just how a client created the file \
+                 [default: false]",
+            ),
         ],
     },
     Tool {
@@ -337,7 +362,7 @@ const TOOLS: &[Tool] = &[
         words: &["trash", "list"],
         writes: false,
         destructive: false,
-        description: "What is in the trash: nodes by the path they had, and single versions.",
+        description: "What is in the trash: nodes by the path they had, with their IDs (restore takes the ID when two had the same path), and single versions.",
         params: &[],
     },
     Tool {
@@ -611,6 +636,14 @@ fn write(
     allow_plain: bool,
 ) -> Result<Value, Failure> {
     let (parent, name) = paths::split(path).ok_or_else(|| Failure::usage("write needs the path of a file"))?;
+    // a path that ends with / names a folder, not a file to write
+    if paths::names_folder(path) {
+        return Err(match paths::find(c, path)? {
+            Some(n) if n.is_file() => Failure::new(amqhora::Code::NotAFolder, "is a file").at(path),
+            Some(_) => Failure::new(amqhora::Code::NotAFile, "is a folder").at(path),
+            None => Failure::new(amqhora::Code::NotFound, "no such folder").at(path),
+        });
+    }
     let existing = paths::find(c, path)?;
     let previous = match &existing {
         Some(n) => n.head.map(|h| c.version(h)).transpose()?,
@@ -728,4 +761,65 @@ pub fn serve(c: &Container, file: &Path, a: McpArgs) -> Result<Report, Failure> 
         }
     }
     Ok(Report::Streamed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The command `amqhora LINE…` becomes.
+    fn command(line: &[&str]) -> Cmd {
+        Cli::try_parse_from(std::iter::once("amqhora").chain(line.iter().copied())).unwrap().command
+    }
+
+    // --read-only decides on the command a call becomes: the commands that
+    // only read pass, and so do prop, describe and keep without a value;
+    // anything else counts as writing.
+    #[test]
+    fn which_commands_write() {
+        let reading: &[&[&str]] = &[
+            &["info"],
+            &["ls"],
+            &["tree"],
+            &["stat", "/a"],
+            &["log", "/a"],
+            &["show", "/a", "1"],
+            &["diff", "/a", "1"],
+            &["verify"],
+            &["cat", "/a"],
+            &["tables"],
+            &["tables", "list"],
+            &["trash"],
+            &["trash", "list"],
+            &["prop", "/a", "k"],
+            &["prop", "--container", "k"],
+            &["describe", "/a"],
+            &["keep", "/a"],
+        ];
+        for line in reading {
+            assert!(!writes(&command(line)), "{line:?}");
+        }
+        let writing: &[&[&str]] = &[
+            &["prop", "/a", "k", "v"],
+            &["prop", "--container", "k", "v"],
+            &["prop", "--delete", "/a", "k"],
+            &["describe", "/a", "--title", "T"],
+            &["describe", "/a", "--purpose", "P"],
+            &["keep", "/a", "3"],
+            &["search", "x"],
+            &["mkdir", "/x"],
+            &["trash", "empty", "--yes"],
+        ];
+        for line in writing {
+            assert!(writes(&command(line)), "{line:?}");
+        }
+    }
+
+    // A parameter made with w makes the call write and is never required.
+    #[test]
+    fn parameters_that_write() {
+        let (read, write) = (p("a", Pos, "string", true, "A"), w("b", Flag("--b"), "boolean", "B"));
+        assert!(!read.writes && read.required);
+        assert!(write.writes && !write.required);
+    }
 }

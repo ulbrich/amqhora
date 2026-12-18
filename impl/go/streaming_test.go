@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
@@ -1048,8 +1049,12 @@ func TestWriteTxRefusesExplainVacuumViewsAndTemp(t *testing.T) {
 		"EXPLAIN SELECT 1",
 		"explain query plan SELECT * FROM x_a",
 		" /* first */ -- line\n Explain SELECT 1",
+		// SQLite's white space before them: a run may go on with \v
+		" \vEXPLAIN SELECT 1",
+		"\t\v\v /* c */ \n\vexplain SELECT 1",
 		"VACUUM",
 		"vacuum main",
+		" \vVACUUM",
 		"SELECT * FROM trash",
 		"SELECT * FROM temp.sqlite_schema",
 		"UPDATE sqlite_sequence SET seq = 100",
@@ -1075,6 +1080,114 @@ func TestWriteTxRefusesExplainVacuumViewsAndTemp(t *testing.T) {
 		t.Fatalf("sequence %d, %d rows", seq, rows)
 	}
 }
+
+// Exec runs exactly one statement with exactly its parameters: a NUL
+// character, an empty statement first, anything but SQLite's white space
+// and comments after the semicolon, and a wrong number of values are
+// refused, and the write fails even if the function ignores the error.
+// Nothing after the first statement is compiled.
+func TestWriteTxRunsExactlyOneStatement(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	must[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_t (v TEXT)"))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	state := func() string {
+		var rows, versions int
+		check(t, db.QueryRowContext(ctx, "SELECT count(*) FROM x_t").Scan(&rows))
+		check(t, db.QueryRowContext(ctx, "SELECT count(*) FROM versions").Scan(&versions))
+		return fmt.Sprintf("%d rows, %d versions", rows, versions)
+	}
+	run := func(query string, ignore bool, args ...any) error {
+		_, err := writeWith(ctx, c, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+			_, err := tx.Exec(ctx, query, args...)
+			if ignore {
+				return nil
+			}
+			return err
+		})
+		return err
+	}
+	for _, s := range []struct {
+		query string
+		args  []any
+	}{
+		{"INSERT INTO x_t(v) VALUES ('a'); -- done\n /* and white space */ \t\f\r\n", nil},
+		{"INSERT INTO x_t(v) VALUES (?1 || ?1)", []any{"b"}},
+		{"INSERT INTO x_t(v) VALUES (?2 || ?1)", []any{"c", 1}},
+		{"INSERT INTO x_t(v) VALUES (';'); /* ; */", nil},
+		// SQLite's white space before the statement: a run may go on with \v
+		{" \vINSERT INTO x_t(v) VALUES ('d')", nil},
+		{"/* c */\r\v\v--\n\f\vINSERT INTO x_t(v) VALUES (?)", []any{"e"}},
+	} {
+		if err := run(s.query, false, s.args...); err != nil {
+			t.Fatalf("%q: %v", s.query, err)
+		}
+	}
+	before := state()
+	for _, s := range []struct {
+		query string
+		args  []any
+	}{
+		{"INSERT INTO x_t(v) VALUES ('vt');\v", nil},
+		{"INSERT INTO x_t(v) VALUES ('vt')\v;", nil},
+		{"INSERT INTO x_t(v) VALUES ('nul');\x00", nil},
+		{"INSERT INTO x_t(v) VALUES ('nul')\x00; DELETE FROM x_t", nil},
+		{"INSERT INTO x_t(v) VALUES ('nul\x00')", nil},
+		{";INSERT INTO x_t(v) VALUES ('e')", nil},
+		{"  ; SELECT 1", nil},
+		{"/* c */ ;INSERT INTO x_t(v) VALUES ('e')", nil},
+		{"INSERT INTO x_t(v) VALUES ('s');;", nil},
+		{"INSERT INTO x_t(v) VALUES ('s'); ;", nil},
+		{"INSERT INTO x_t(v) VALUES ('t'); x", nil},
+		{"INSERT INTO x_t(v) VALUES ('p'); PRAGMA query_only = ON", nil},
+		{"INSERT INTO x_t(v) VALUES (?)", nil},
+		{"INSERT INTO x_t(v) VALUES (?)", []any{"one", "two"}},
+		{"INSERT INTO x_t(v) VALUES ('none')", []any{"one"}},
+		{"INSERT INTO x_t(v) VALUES (?1 || ?1)", []any{"one", "two"}},
+		{"INSERT INTO x_t(v) VALUES (?3)", []any{"one"}},
+		// a run of white space starts with space, \t, \n, \f or \r
+		{"\vINSERT INTO x_t(v) VALUES ('vt')", nil},
+		{"/* c */\vINSERT INTO x_t(v) VALUES ('vt')", nil},
+		{" \v;INSERT INTO x_t(v) VALUES ('vt')", nil},
+		// positional parameters only
+		{"INSERT INTO x_t(v) VALUES (:v)", []any{"named"}},
+		{"INSERT INTO x_t(v) VALUES (:v)", []any{sql.Named("v", "named")}},
+		{"INSERT INTO x_t(v) VALUES (@v)", []any{"named"}},
+		{"INSERT INTO x_t(v) VALUES ($v)", []any{"named"}},
+		{"INSERT INTO x_t(v) VALUES ($1)", []any{"named"}},
+		{"INSERT INTO x_t(v) VALUES ($v(x))", []any{"named"}},
+		{"INSERT INTO x_t(v) VALUES ($v::b)", []any{"named"}},
+		{"INSERT INTO x_t(v) VALUES (#v)", []any{"named"}},
+		{"INSERT INTO x_t(v) VALUES (#1)", []any{"named"}},
+		{"INSERT INTO x_t(v) VALUES (?1 || :v)", []any{"named"}},
+		{"INSERT INTO x_t(v) VALUES (?)", []any{sql.Named("v", "named")}},
+		{"INSERT INTO x_t(v) VALUES (?1)", []any{sql.Named("1", "named")}},
+		// values the driver cannot bind
+		{"INSERT INTO x_t(v) VALUES (?)", []any{struct{}{}}},
+		{"INSERT INTO x_t(v) VALUES (?)", []any{failingValuer{}}},
+		{"INSERT INTO x_t(v) VALUES (?)", []any{uint64(1 << 63)}},
+		{"INSERT INTO x_t(v) VALUES (?)", []any{"a\xffb"}},
+	} {
+		for _, ignore := range []bool{false, true} {
+			if err := run(s.query, ignore, s.args...); !errors.Is(err, amqhora.ErrInvalidArgument) {
+				t.Fatalf("%q %v (error ignored: %v): %v", s.query, s.args, ignore, err)
+			}
+			if after := state(); after != before {
+				t.Fatalf("%q %v (error ignored: %v) changed %s to %s", s.query, s.args, ignore, before, after)
+			}
+		}
+	}
+	// no PRAGMA of a tail was compiled: the container still writes
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("after")), amqhora.WithMediaType("text/plain")))
+	check(t, run("INSERT INTO x_t(v) VALUES ('last')", false))
+}
+
+// failingValuer is a driver.Valuer whose value cannot be had.
+type failingValuer struct{}
+
+func (failingValuer) Value() (driver.Value, error) { return nil, errors.New("no value") }
 
 // An error of this package that the source of a streamed write returns
 // comes out of the write as it is, with its code.

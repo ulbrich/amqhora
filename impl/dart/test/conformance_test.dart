@@ -98,9 +98,27 @@ String rawDump(Database db) {
 /// make conformance-cross compares; else null.
 String? rawDumpPath(String slice, int index) {
   final dir = Platform.environment['AMQHORA_RAW_DUMP_DIR'];
-  const compared = {'tree', 'content', 'history', 'previews', 'signatures', 'encryption', 'copy', 'metadata'};
+  const compared = {
+    'tree',
+    'content',
+    'history',
+    'previews',
+    'signatures',
+    'encryption',
+    'copy',
+    'exchange',
+    'metadata',
+  };
   if (dir == null || dir.isEmpty || !compared.contains(slice)) return null;
   return p.join(dir, '$slice-${(index + 1).toString().padLeft(3, '0')}.txt');
+}
+
+/// Where case [index] of merge.json writes the canonical raw dump of the copy
+/// merged into, A ([aFirst]) or B; null without AMQHORA_RAW_DUMP_DIR.
+String? mergeRawDumpPath(int index, {required bool aFirst}) {
+  final dir = Platform.environment['AMQHORA_RAW_DUMP_DIR'];
+  if (dir == null || dir.isEmpty) return null;
+  return p.join(dir, 'merge-${(index + 1).toString().padLeft(3, '0')}-${aFirst ? 'a' : 'b'}.txt');
 }
 
 final sodium = Sodium.open();
@@ -236,14 +254,15 @@ void main() {
     final doc = jsonDecode(File(conformanceFile('merge.json')).readAsStringSync()) as Map<String, dynamic>;
     final cases = (doc['cases'] as List).cast<Map<String, dynamic>>();
     group('merge (${cases.length} cases from ${doc['generated_by']})', () {
-      for (final c in cases) {
+      for (final (caseIndex, c) in cases.indexed) {
         test(c['name'] as String, () {
           // both directions, each from scratch; the first also merges twice
           for (final aFirst in [true, false]) {
             final dir = Directory.systemTemp.createTempSync('amqhora_merge');
             addTearDown(() => dir.deleteSync(recursive: true));
+            final steps = _StepCount();
             final a = _MergeSide.create(c, sodium, null);
-            _runAll(a, c['base'] as List, 'base');
+            _runAll(a, c['base'] as List, 'base', steps);
             final b = c['other_container'] == true
                 ? _MergeSide.create(c, sodium, NodeId.parse('fffffffffffffffffffffffffffffffe'))
                 : a.copyTo('${dir.path}/b.amqhora', sodium);
@@ -256,9 +275,10 @@ void main() {
               final label = 'between, step ${i + 1} (${st['copy']}: ${st['op']})';
               final side = sides[st['copy']]!;
               if (st['op'] != 'merge') {
-                _runAll(side, [st], label);
+                _runAll(side, [st], label, steps);
                 continue;
               }
+              side.random.startStep(steps.next());
               final other = sides[st['from']]!;
               final before = dumpForTesting(side.container);
               final otherBefore = dumpForTesting(other.container);
@@ -273,9 +293,10 @@ void main() {
               }
               expect(dumpForTesting(other.container), otherBefore, reason: '$label: the other copy does not change');
             }
-            _runAll(a, c['a'] as List, 'A');
-            _runAll(b, c['b'] as List, 'B');
+            _runAll(a, c['a'] as List, 'A', steps);
+            _runAll(b, c['b'] as List, 'B', steps);
             final (into, from) = aFirst ? (a, b) : (b, a);
+            into.random.startStep(steps.next());
             final before = dumpForTesting(into.container);
             final fromBefore = dumpForTesting(from.container);
             try {
@@ -297,6 +318,12 @@ void main() {
               expect(dumpForTesting(into.container), before, reason: 'a failed merge changes nothing');
             }
             expect(dumpForTesting(from.container), fromBefore, reason: 'the other copy does not change');
+            final rawPath = mergeRawDumpPath(caseIndex, aFirst: aFirst);
+            if (rawPath != null) {
+              File(rawPath)
+                ..parent.createSync(recursive: true)
+                ..writeAsStringSync('${c['name']}\n${rawDump(into.db)}');
+            }
             a.close();
             b.close();
             sides['c']?.close();
@@ -399,7 +426,8 @@ void main() {
                 .fold(<int>[], (a, b) => a..addAll(b));
             expect(streamed, content);
           }
-          final rawPath = rawDumpPath(slice, caseIndex);
+          // the exchange cases a second time only to inflate otherwise
+          final rawPath = inflater == null ? rawDumpPath(slice, caseIndex) : null;
           if (rawPath != null) {
             File(rawPath)
               ..parent.createSync(recursive: true)
@@ -533,6 +561,14 @@ String _import(AmqhoraContainer container, Map<String, dynamic> step, _Exchange?
       format: _formats[step['format']]!,
       into: NodeId.parse(step['into'] as String),
       sealed: step['sealed'] == true,
+      updateExisting: step['update_existing'] == true,
+      sealing: _sealing(step),
+      comment: step['comment'] as String?,
+      author: step['created_by'] as String?,
+      mediaTypeOf: switch (step['media_type']) {
+        final String type => (_) => type,
+        _ => null,
+      },
     );
     expect(files, step['files'], reason: 'files imported');
     return 'ok';
@@ -901,9 +937,18 @@ List<Map<String, String>> _conflictList(List<AmqhoraConflict> conflicts) => [
   for (final x in conflicts) {'kind': x.kind.value, 'id': x.id.hex},
 ];
 
-void _runAll(_MergeSide side, List<dynamic> steps, String label) {
+/// The steps of a merge case so far, the merges included; a step's number
+/// gives its random stream.
+final class _StepCount {
+  int _n = 0;
+
+  int next() => ++_n;
+}
+
+void _runAll(_MergeSide side, List<dynamic> steps, String label, _StepCount count) {
   for (final (index, step) in steps.cast<Map<String, dynamic>>().indexed) {
     if (step['now'] != null) side.clock.ms = step['now'] as int;
+    side.random.startStep(count.next());
     expect(
       _run(side.container, side.ids, side.random, step, side.db),
       step['expect'],

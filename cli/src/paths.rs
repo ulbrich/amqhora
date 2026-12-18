@@ -72,6 +72,12 @@ pub fn split(path: &str) -> Option<(&str, &str)> {
     (!name.is_empty()).then_some((parent, name))
 }
 
+/// Whether `path` names a folder by its form: it ends with `/` and is not
+/// the root. Such a path, as a destination, is a folder that must exist.
+pub fn names_folder(path: &str) -> bool {
+    path.ends_with('/') && split(path).is_some()
+}
+
 /// The path of a node with a leading `/`: `/` for the root. A sealed name
 /// on it while locked, unless a secret is given to unlock with, shows as
 /// `?<ID>`, as [`name`] shows it.

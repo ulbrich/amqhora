@@ -120,8 +120,17 @@ extension _Exchange on AmqhoraContainer {
     required AmqhoraArchive format,
     NodeId? into,
     bool sealed = false,
+    bool updateExisting = false,
+    Sealing sealing = Sealing.likeCurrent,
+    String? comment,
+    String? author,
     String Function(String path)? mediaTypeOf,
   }) {
+    // `sealed` seals the content too
+    final contentSealing = sealed ? Sealing.sealed : sealing;
+    // a connection that refuses writes fails first, before the archive or
+    // folder is read and before [into] is checked: BEGIN IMMEDIATE fails
+    if (_queryOnly(_db)) _transaction(() {});
     final source = switch (format) {
       AmqhoraArchive.folder => _folderSource(path),
       AmqhoraArchive.zip => _zipSource(path),
@@ -172,8 +181,29 @@ extension _Exchange on AmqhoraContainer {
             folderAt(parts);
             continue;
           }
-          final file = createFile(parts.last, into: folderAt(parts.sublist(0, parts.length - 1)), sealedName: sealed);
-          _writePieces(file, item.size, pieces, mediaType: mediaTypes[i]!, sealed: sealed);
+          final parent = folderAt(parts.sublist(0, parts.length - 1));
+          final name = parts.last;
+          // with [updateExisting], a file of that name gets a new version
+          // instead; the checks that let its name be looked up come first
+          NodeId? existing;
+          if (updateExisting) {
+            _checkNameLookup(parent, name, sealed);
+            existing = _select(
+              "SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND type = 'file' "
+              "AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?)",
+              [parent.bytes, name, _nameMac(name)],
+            ).map((r) => _id(r['id'])).firstOrNull;
+          }
+          final file = existing ?? createFile(name, into: parent, sealedName: sealed);
+          _writePieces(
+            file,
+            item.size,
+            pieces,
+            mediaType: mediaTypes[i]!,
+            sealing: contentSealing,
+            comment: comment,
+            author: author,
+          );
           files++;
         }
         return files;
@@ -186,13 +216,16 @@ extension _Exchange on AmqhoraContainer {
   /// [write] for content of [size] bytes that comes in [pieces] of any size,
   /// read twice if it is larger than a chunk: once for the hash, once to store
   /// it chunk by chunk. A [DamagedArchiveException] if the content is not
-  /// [size] bytes long.
+  /// [size] bytes long: for content of at most a chunk before the checks of
+  /// [write], for longer content after them.
   VersionId _writePieces(
     NodeId file,
     int size,
     Iterable<Uint8List> Function() pieces, {
     required String mediaType,
-    required bool sealed,
+    required Sealing sealing,
+    required String? comment,
+    required String? author,
   }) {
     Never changed() => throw const DamagedArchiveException('Content changed or is not as long as declared');
     if (size <= info.chunkSize) {
@@ -202,11 +235,11 @@ extension _Exchange on AmqhoraContainer {
         if (all.length > size) changed();
       }
       if (all.length != size) changed();
-      // plain or sealed as the import says
-      return write(file, all.takeBytes(), mediaType: mediaType, sealing: _sealingOf(sealed));
+      return write(file, all.takeBytes(), mediaType: mediaType, sealing: sealing, comment: comment, author: author);
     }
-    // the hash of what passes through, checked against the declared size
-    (Iterable<Uint8List>, Uint8List Function()) hashed() {
+    // the hash of what passes through, keyed if the version is [sealed],
+    // checked against the declared size
+    (Iterable<Uint8List>, Uint8List Function()) hashed(bool sealed) {
       final hashing = sealed ? Sha256Hasher.hmac(_key!.content) : Sha256Hasher();
       var total = 0;
       Iterable<Uint8List> pass() sync* {
@@ -229,11 +262,14 @@ extension _Exchange on AmqhoraContainer {
     }
 
     late final Uint8List hash;
+    // whether the version is sealed, as the checks of [write] resolved it
+    late final bool sealed;
     return _writeVersion(
       file,
       size,
-      (_) {
-        final (pass, result) = hashed();
+      (resolved) {
+        sealed = resolved;
+        final (pass, result) = hashed(sealed);
         for (final _ in pass) {}
         return hash = result();
       },
@@ -241,7 +277,7 @@ extension _Exchange on AmqhoraContainer {
         final chunkSize = info.chunkSize;
         final buffer = BytesBuilder(copy: false);
         // the second pass must read what the first one hashed
-        final (pass, result) = hashed();
+        final (pass, result) = hashed(sealed);
         for (final piece in pass) {
           buffer.add(piece);
           if (buffer.length >= chunkSize) {
@@ -257,9 +293,9 @@ extension _Exchange on AmqhoraContainer {
         if (buffer.length > 0) yield buffer.takeBytes();
       },
       mediaType: mediaType,
-      comment: null,
-      author: null,
-      sealing: _sealingOf(sealed),
+      comment: comment,
+      author: author,
+      sealing: sealing,
     );
   }
 
@@ -503,16 +539,28 @@ void _exportSqlar(String path, List<_ExportItem> items) {
   }
 }
 
-/// The entries of a folder of the file system, without following links,
-/// each folder before what is inside it and a folder's entries by the bytes
-/// of their names; files are read a chunk at a time.
+/// The entries of a folder of the file system that are regular files or
+/// folders, without following links (links, FIFOs, sockets and devices are
+/// left out), each folder before what is inside it and a folder's entries
+/// by the bytes of their names; files are read a chunk at a time.
 ///
 /// `dart:io` decodes names that are not UTF-8 with U+FFFD and gives no way to
 /// their bytes. Such a name is recognised by the path it decodes to: nothing
 /// is there, or two entries of one folder share it. It becomes a name that
 /// is not valid, so the import fails with `INVALID_NAME` at its entry.
 _ImportSource _folderSource(String root) {
-  if (!Directory(root).existsSync()) throw FileSystemException('No such folder', root);
+  // a path that is missing or not a folder fails as listing it does, with
+  // the error of the file system (a [PathNotFoundException], or a
+  // [FileSystemException] with the OS error ENOTDIR), for the path as given
+  if (FileSystemEntity.typeSync(root) != FileSystemEntityType.directory) {
+    try {
+      Directory(root).listSync();
+    } on PathNotFoundException catch (e) {
+      throw PathNotFoundException(root, e.osError ?? const OSError(), e.message);
+    } on FileSystemException catch (e) {
+      throw FileSystemException(e.message, root, e.osError);
+    }
+  }
   final items = <_ImportItem>[];
   final sep = Platform.pathSeparator;
   // per folder on the way down: its path in the archive, the entries still
@@ -532,6 +580,11 @@ _ImportSource _folderSource(String root) {
     final name = e.path.substring(e.path.lastIndexOf(sep) + 1);
     final path = '$prefix${notUtf8 ? '$_notUtf8$name' : name}';
     switch (e) {
+      // `dart:io` lists FIFOs, sockets and devices as files; they are left
+      // out as links are. It does not know devices, which it reports as
+      // nothing there, as it does a file removed since the listing.
+      case File() when !notUtf8 && FileSystemEntity.typeSync(e.path, followLinks: false) != FileSystemEntityType.file:
+        break;
       case File():
         if (notUtf8) {
           items.add((path: path, size: 0, pieces: () => readListedFile(e.path, null, defaultChunkSize)));
@@ -618,10 +671,20 @@ _ImportSource _zipSource(String path) {
 }
 
 /// The entries of an SQLite Archive, opened read-only and without trusting
-/// its schema; the content of one row at a time, inflated piece by piece.
+/// its schema; the content of one row at a time, inflated piece by piece. A
+/// file that cannot be read (missing, without permission, a folder) is the
+/// [FileSystemException] a ZIP file gives; one that can be read but is not
+/// an SQLite Archive is a [DamagedArchiveException].
 _ImportSource _sqlarSource(String path) {
-  if (!File(path).existsSync()) throw FileSystemException('No such file', path);
-  final archive = sqlite3.open(path, mode: OpenMode.readOnly);
+  // as [ZipReader] opens it, so that both fail alike
+  File(path).openSync().closeSync();
+  final CommonDatabase archive;
+  try {
+    archive = sqlite3.open(path, mode: OpenMode.readOnly);
+  } on SqliteException catch (e) {
+    // the file changed since it was opened above
+    throw FileSystemException('Cannot open file', path, OSError(e.message));
+  }
   T guarded<T>(T Function() body) {
     try {
       return body();

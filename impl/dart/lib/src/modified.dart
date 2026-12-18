@@ -28,14 +28,7 @@ void setModified(String path, int ms) {
   final utimensat = _utimensat;
   final seconds = ms ~/ 1000 - (ms % 1000 != 0 && ms < 0 ? 1 : 0);
   final nanoseconds = (ms - seconds * 1000) * 1000000;
-  if (utimensat == null) {
-    // DateTime covers ±8.64e15 ms
-    if (ms > 8640000000000000 || ms < -8640000000000000) {
-      throw FileSystemException('The file system cannot hold the time $ms', path);
-    }
-    File(path).setLastModifiedSync(DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true));
-    return;
-  }
+  if (utimensat == null) return setModifiedWithDartIo(path, ms);
   final apple = Platform.isMacOS || Platform.isIOS;
   final atFdcwd = apple ? -2 : -100, utimeOmit = apple ? -2 : (1 << 30) - 2, noFollow = apple ? 0x20 : 0x100;
   using((arena) {
@@ -50,4 +43,13 @@ void setModified(String path, int ms) {
       throw FileSystemException('Failed to set the modification time $ms', path);
     }
   });
+}
+
+/// [setModified] where there is no `utimensat` (Windows): through
+/// `dart:io`, for the times a [DateTime] holds (±8.64 × 10^15 ms).
+void setModifiedWithDartIo(String path, int ms) {
+  if (ms > 8640000000000000 || ms < -8640000000000000) {
+    throw FileSystemException('The file system cannot hold the time $ms', path);
+  }
+  File(path).setLastModifiedSync(DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true));
 }

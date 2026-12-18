@@ -76,8 +76,12 @@ async fn buckets_are_folders() {
     assert_eq!(d.status("PROPFIND", "/nothing/").await, StatusCode::NOT_FOUND);
     // a bucket cannot go by WebDAV
     assert_eq!(d.status("DELETE", "/made/").await, StatusCode::FORBIDDEN);
-    // nor can a file live next to the buckets
+    // nor can a file live next to the buckets, or be one
     assert_eq!(d.put("/top.txt", "x").await, StatusCode::CONFLICT);
+    assert_eq!(d.put("/made/", "x").await, StatusCode::FORBIDDEN);
+    // nor does a bucket move into another
+    assert_eq!(d.moved("MOVE", "/made/", "/box/made", false).await, StatusCode::FORBIDDEN);
+    assert_eq!(d.list("/box/").await, ["/dav/box/"]);
 }
 
 #[tokio::test]
@@ -657,6 +661,19 @@ async fn dead_properties_are_node_properties() {
     assert!(
         node_properties(&s, "box", "a.txt").iter().any(|(k, v)| k == "amqhorad.dav.{DAV:}displayname" && v == "Shown")
     );
+    // CDATA stays CDATA, comments go, elements keep their namespaces at
+    // every level
+    let mixed = "1 &lt; 2<![CDATA[<raw>]]><!-- dropped --><x:outer><x:inner>deep</x:inner></x:outer>";
+    assert_eq!(statuses(&d.proppatch("/box/a.txt", &format!("<x:mixed>{mixed}</x:mixed>"), "").await.1), ["mixed 200"]);
+    let stored = node_properties(&s, "box", "a.txt");
+    let value = &stored.iter().find(|(k, _)| k.ends_with("}mixed")).unwrap().1;
+    assert_eq!(
+        value,
+        r#"1 &lt; 2<![CDATA[<raw>]]><x:outer xmlns:x="urn:example:props"><x:inner>deep</x:inner></x:outer>"#
+    );
+    let xml = d.propfind("/box/a.txt", "<D:prop><x:mixed/></D:prop>").await;
+    assert!(xml.contains("<![CDATA[<raw>]]>") && xml.contains(">deep</x:inner>"), "{xml}");
+    d.proppatch("/box/a.txt", "", "<x:mixed/>").await;
     // removing a property that is not set is no error
     assert_eq!(statuses(&d.proppatch("/box/a.txt", "", "<x:never/>").await.1), ["never 200"]);
     // other node properties stay out of WebDAV: the mark of a folder that
@@ -932,4 +949,258 @@ async fn a_lowered_maximum_cuts_locks_taken_before() {
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     put().await.unwrap();
     assert_eq!(d.put("/box/f", "z").await, StatusCode::NO_CONTENT);
+}
+
+/// Opens a bucket's container next to the server, as another program would.
+fn container(s: &Server, bucket: &str) -> amqhora::Container {
+    amqhora::Container::open(s.data().join(format!("{bucket}.amqhora")), amqhora::OpenOptions::new()).unwrap()
+}
+
+// A PUT with an empty body onto a file writes an empty version, as S3's
+// PutObject does.
+#[tokio::test]
+async fn an_empty_put_writes_an_empty_version() {
+    let (_s, c, d) = setup().await;
+    assert_eq!(d.put("/box/a.txt", "hello").await, StatusCode::CREATED);
+    assert_eq!(d.put("/box/a.txt", "").await, StatusCode::NO_CONTENT);
+    assert_eq!(d.get("/box/a.txt").await, (StatusCode::OK, String::new()));
+    let (versions, _) = history(&c, "a.txt").await;
+    assert_eq!(versions.len(), 2);
+    let head = c.head_object().bucket("box").key("a.txt").send().await.unwrap();
+    assert_eq!(head.content_length(), Some(0));
+}
+
+// A DELETE of a folder moves it to the trash as one item with all inside,
+// as `amqhora rm -r` does: restoring the folder brings back its files. So
+// does a COPY or MOVE with `Overwrite: T` onto a folder. A DELETE of a
+// folder with something protected inside, or of a bucket, changes nothing.
+#[tokio::test]
+async fn a_folder_goes_to_the_trash_whole() {
+    let (s, c, d) = setup().await;
+    for key in ["f/a.txt", "f/sub/b.txt", "g/c.txt", "h/x.txt"] {
+        c.put_object().bucket("box").key(key).body(ByteStream::from_static(b"x")).send().await.unwrap();
+    }
+    let ct = container(&s, "box");
+    let ids = |paths: &[&str]| paths.iter().map(|p| ct.node_at(p).unwrap().id).collect::<Vec<_>>();
+    let f = ids(&["f", "f/a.txt", "f/sub", "f/sub/b.txt"]);
+    assert_eq!(d.status("DELETE", "/box/f/").await, StatusCode::NO_CONTENT);
+    let trashed =
+        |ids: &[amqhora::Id]| ids.iter().map(|&id| ct.node(id).unwrap().deleted_at.is_some()).collect::<Vec<_>>();
+    assert_eq!(trashed(&f), vec![true, false, false, false], "only the folder itself is soft-deleted");
+    ct.trash().restore(f[0]).unwrap();
+    assert_eq!(d.get("/box/f/sub/b.txt").await, (StatusCode::OK, "x".into()));
+
+    let g = ids(&["g", "g/c.txt"]);
+    assert_eq!(d.moved("COPY", "/box/h/", "/box/g/", true).await, StatusCode::NO_CONTENT);
+    assert_eq!(trashed(&g), vec![true, false]);
+    let g = ids(&["g", "g/x.txt"]);
+    assert_eq!(d.moved("MOVE", "/box/f/", "/box/g/", true).await, StatusCode::NO_CONTENT);
+    assert_eq!(trashed(&g), vec![true, false]);
+    assert_eq!(d.get("/box/g/sub/b.txt").await.1, "x");
+
+    // something protected inside keeps the folder, all of it
+    ct.set_deletable(ct.node_at("h/x.txt").unwrap().id, false).unwrap();
+    c.put_object().bucket("box").key("h/y.txt").body(ByteStream::from_static(b"y")).send().await.unwrap();
+    assert_eq!(d.status("DELETE", "/box/h/").await, StatusCode::FORBIDDEN);
+    assert_eq!(d.get("/box/h/y.txt").await, (StatusCode::OK, "y".into()));
+    assert_eq!(d.status("DELETE", "/box/").await, StatusCode::FORBIDDEN);
+    assert_eq!(d.get("/box/h/x.txt").await, (StatusCode::OK, "x".into()));
+}
+
+// A COPY or MOVE with `Overwrite: T` that would fail once its destination
+// went to the trash is refused before: the destination stays where it is.
+#[tokio::test]
+async fn a_refused_copy_or_move_leaves_the_destination() {
+    let (s, c, d) = setup().await;
+    c.create_bucket().bucket("other").send().await.unwrap();
+    // a deep folder whose copy or move would nest too deep
+    let deep = "d/".repeat(249);
+    let mut keys = vec!["a/b/x.txt".to_string(), "s/1/2/3/4/5/6/x.txt".into(), format!("{deep}t/x.txt")];
+    keys.extend(["dest.txt".into(), "p.txt".into()]);
+    for key in &keys {
+        c.put_object().bucket("box").key(key).body(ByteStream::from_static(b"kept")).send().await.unwrap();
+    }
+    c.put_object().bucket("other").key("p.txt").body(ByteStream::from_static(b"p")).send().await.unwrap();
+    let theirs = container(&s, "other");
+    theirs.set_deletable(theirs.node_at("p.txt").unwrap().id, false).unwrap();
+    let forbidden = StatusCode::FORBIDDEN;
+    // a protected source cannot leave its bucket
+    assert_eq!(d.moved("MOVE", "/other/p.txt", "/box/dest.txt", true).await, forbidden);
+    // a folder cannot move into itself, onto a folder in it or to a new one
+    assert_eq!(d.moved("MOVE", "/box/a/", "/box/a/b/", true).await, forbidden);
+    assert_eq!(d.moved("MOVE", "/box/a/", "/box/a/b/new/", false).await, forbidden);
+    // the destination holds the source
+    assert_eq!(d.moved("MOVE", "/box/a/b/x.txt", "/box/a/", true).await, forbidden);
+    assert_eq!(d.moved("COPY", "/box/a/b/x.txt", "/box/a/", true).await, forbidden);
+    // more than 255 levels deep
+    assert_eq!(d.moved("MOVE", "/box/s/", &format!("/box/{deep}t/"), true).await, forbidden);
+    assert_eq!(d.moved("COPY", "/box/s/", &format!("/box/{deep}t/"), true).await, forbidden);
+    for key in &keys {
+        assert_eq!(d.get(&format!("/box/{key}")).await, (StatusCode::OK, "kept".into()), "{key}");
+    }
+    let versions = c.list_object_versions().bucket("box").send().await.unwrap();
+    assert!(versions.delete_markers().is_empty(), "{:?}", versions.delete_markers());
+    assert_eq!(d.get("/other/p.txt").await.1, "p");
+}
+
+// The top, `/dav/`, lists the buckets and is no folder: a COPY or MOVE from
+// it or onto it is refused and changes nothing.
+#[tokio::test]
+async fn copy_and_move_leave_the_top_alone() {
+    let (_s, _c, d) = setup().await;
+    d.put("/box/f", "F").await;
+    for (method, from, to) in [("COPY", "/", "/box/all"), ("MOVE", "/", "/box/all"), ("COPY", "/box/f", "/")] {
+        for overwrite in [false, true] {
+            assert_eq!(d.moved(method, from, to, overwrite).await, StatusCode::FORBIDDEN, "{method} {from} {to}");
+        }
+    }
+    assert_eq!(d.moved("MOVE", "/box/f", "/", true).await, StatusCode::FORBIDDEN);
+    assert_eq!(d.moved("COPY", "/box/f", "", true).await, StatusCode::FORBIDDEN);
+    assert_eq!(d.list("/").await, ["/dav/", "/dav/box/"]);
+    assert_eq!(d.list("/box/").await, ["/dav/box/", "/dav/box/f"]);
+    assert_eq!(d.get("/box/f").await.1, "F");
+}
+
+impl Dav {
+    /// A COPY with `Depth: 0`.
+    async fn copy_flat(&self, from: &str, to: &str, overwrite: bool) -> StatusCode {
+        let r = self
+            .req("COPY", from)
+            .header("Destination", format!("{}{to}", self.base))
+            .header("Overwrite", if overwrite { "T" } else { "F" })
+            .header("Depth", "0")
+            .send()
+            .await
+            .unwrap();
+        r.status()
+    }
+}
+
+// A COPY of a folder onto a bucket that does not exist makes the bucket:
+// with what is inside (`Depth: infinity`) or empty (`Depth: 0`), and with
+// the folder's dead properties on its root folder. No COPY replaces a
+// bucket that exists.
+#[tokio::test]
+async fn a_copy_onto_a_new_bucket_makes_it() {
+    let (_s, c, d) = setup().await;
+    c.create_bucket().bucket("other").send().await.unwrap();
+    d.put("/other/kept.txt", "K").await;
+    d.status("MKCOL", "/box/dir").await;
+    d.status("MKCOL", "/box/dir/sub").await;
+    d.put("/box/dir/a.txt", "A").await;
+    d.put("/box/dir/sub/b.txt", "B").await;
+    d.proppatch("/box/dir/", "<x:p>dir</x:p>", "").await;
+    d.proppatch("/box/dir/a.txt", "<x:p>a</x:p>", "").await;
+
+    assert_eq!(d.moved("COPY", "/box/dir/", "/whole/", false).await, StatusCode::CREATED);
+    assert_eq!(d.list("/whole/").await, ["/dav/whole/", "/dav/whole/a.txt", "/dav/whole/sub/"]);
+    assert_eq!(d.get("/whole/sub/b.txt").await.1, "B");
+    assert_eq!(d.prop("/whole/", "p").await.as_deref(), Some("dir"));
+    assert_eq!(d.prop("/whole/a.txt", "p").await.as_deref(), Some("a"));
+    let listed = c.list_objects_v2().bucket("whole").send().await.unwrap();
+    let keys: Vec<_> = listed.contents().iter().map(|o| o.key().unwrap()).collect();
+    assert_eq!(keys, ["a.txt", "sub/", "sub/b.txt"]);
+
+    assert_eq!(d.copy_flat("/box/dir/", "/bare/", false).await, StatusCode::CREATED);
+    assert_eq!(d.list("/bare/").await, ["/dav/bare/"]);
+    assert_eq!(d.prop("/bare/", "p").await.as_deref(), Some("dir"));
+
+    // a bucket that exists stays as it is
+    assert_eq!(d.moved("COPY", "/box/dir/", "/other/", false).await, StatusCode::PRECONDITION_FAILED);
+    let r = d
+        .req("COPY", "/box/dir/")
+        .header("Destination", format!("{}/other/", d.base))
+        .header("Overwrite", "T")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::MULTI_STATUS);
+    assert!(r.text().await.unwrap().contains("403 Forbidden"));
+    assert_eq!(d.list("/other/").await, ["/dav/other/", "/dav/other/kept.txt"]);
+    assert_eq!(d.prop("/other/", "p").await, None);
+}
+
+// A COPY with `Depth: 0` copies a folder without what is inside: a new
+// folder with the source's dead properties, or, onto a folder that exists,
+// the dead properties alone, which replace the destination's. An encrypted
+// bucket keeps none, so a copy from it takes the destination's away.
+#[tokio::test]
+async fn a_copy_of_depth_0_copies_a_folder_alone() {
+    let s = Server::start_with(|c| {
+        c.passwords.insert("vault".into(), "correct horse".into());
+    })
+    .await;
+    let c = s.client();
+    let d = Dav::new(&s);
+    for b in ["box", "vault"] {
+        c.create_bucket().bucket(b).send().await.unwrap();
+        d.status("MKCOL", &format!("/{b}/dir")).await;
+        d.put(&format!("/{b}/dir/a.txt"), "A").await;
+    }
+    d.proppatch("/box/dir/", "<x:p>dir</x:p>", "").await;
+
+    assert_eq!(d.copy_flat("/box/dir/", "/box/flat", false).await, StatusCode::CREATED);
+    assert_eq!(d.list("/box/flat/").await, ["/dav/box/flat/"]);
+    assert_eq!(d.prop("/box/flat/", "p").await.as_deref(), Some("dir"));
+
+    // onto a folder that exists: its dead properties become the source's,
+    // what it holds stays
+    d.status("MKCOL", "/box/dst").await;
+    d.put("/box/dst/mine.txt", "M").await;
+    d.proppatch("/box/dst/", "<x:old>o</x:old>", "").await;
+    assert_eq!(d.copy_flat("/box/dir/", "/box/dst/", true).await, StatusCode::NO_CONTENT);
+    assert_eq!(d.prop("/box/dst/", "p").await.as_deref(), Some("dir"));
+    assert_eq!(d.prop("/box/dst/", "old").await, None);
+    assert_eq!(d.get("/box/dst/mine.txt").await.1, "M");
+
+    // into an encrypted bucket nothing arrives; from one, nothing does
+    // either, and the destination's go
+    d.status("MKCOL", "/vault/dst").await;
+    assert_eq!(d.copy_flat("/box/dir/", "/vault/dst/", true).await, StatusCode::NO_CONTENT);
+    assert!(node_properties(&s, "vault", "").iter().all(|(k, _)| !k.starts_with("amqhorad.dav.")));
+    assert_eq!(d.copy_flat("/vault/dir/", "/box/dst/", true).await, StatusCode::NO_CONTENT);
+    assert_eq!(d.prop("/box/dst/", "p").await, None);
+    assert_eq!(d.get("/box/dst/mine.txt").await.1, "M");
+}
+
+// A GET of several ranges reads the first from the start, then seeks to
+// the others: each part holds its own bytes.
+#[tokio::test]
+async fn several_ranges_in_one_get() {
+    let (_s, _c, d) = setup().await;
+    d.put("/box/f", "0123456789").await;
+    let r = d.req("GET", "/box/f").header("Range", "bytes=0-1,5-6,8-9").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    let kind = r.headers()["content-type"].to_str().unwrap().to_string();
+    assert!(kind.starts_with("multipart/byteranges"), "{kind}");
+    let body = r.text().await.unwrap().replace("\r\n", "\n");
+    let mut at = 0;
+    for (range, bytes) in [("0-1", "01"), ("5-6", "56"), ("8-9", "89")] {
+        let part = format!("Content-Range: bytes {range}/10\nContent-Type: application/octet-stream\n\n{bytes}\n");
+        let found = body[at..].find(&part).unwrap_or_else(|| panic!("{range} in {body}"));
+        at += found + part.len();
+    }
+}
+
+// The server keeps no quota: a PROPFIND for the quota properties finds
+// none.
+#[tokio::test]
+async fn no_quota() {
+    let (_s, _c, d) = setup().await;
+    let xml = d.propfind("/box/", "<D:prop><D:quota-available-bytes/><D:quota-used-bytes/></D:prop>").await;
+    let doc = xmltree::Element::parse(xml.as_bytes()).unwrap();
+    let response = doc.get_child("response").unwrap();
+    let propstats: Vec<_> =
+        response.children.iter().filter_map(|n| n.as_element()).filter(|e| e.name == "propstat").collect();
+    assert_eq!(propstats.len(), 1, "{xml}");
+    assert!(propstats[0].get_child("status").unwrap().get_text().unwrap().contains(" 404"), "{xml}");
+    let names: Vec<_> = propstats[0]
+        .get_child("prop")
+        .unwrap()
+        .children
+        .iter()
+        .filter_map(|n| n.as_element())
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(names, ["quota-available-bytes", "quota-used-bytes"]);
 }

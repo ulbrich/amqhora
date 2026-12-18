@@ -46,10 +46,13 @@ func driverHandle(dc any) (db uintptr, tls *libc.TLS, ok bool) {
 
 // openSQLarBlob opens the column data of the row of sqlar with the given
 // rowid for reading; nil if it cannot (no such row, a value that is not a
-// BLOB or TEXT, or a driver whose connection it cannot reach).
+// BLOB or TEXT, a driver whose connection it cannot reach, or a connection
+// that is closed).
 func openSQLarBlob(conn *sql.Conn, rowid int64) *sqlarBlob {
 	var b *sqlarBlob
-	err := conn.Raw(func(dc any) error {
+	// b is set last, when nothing can fail any more: an error of Raw leaves
+	// it nil
+	_ = conn.Raw(func(dc any) error {
 		db, tls, ok := driverHandle(dc)
 		if !ok {
 			return nil
@@ -89,10 +92,6 @@ func openSQLarBlob(conn *sql.Conn, rowid int64) *sqlarBlob {
 			size: int64(sqlite3.Xsqlite3_blob_bytes(tls, blob))}
 		return nil
 	})
-	if err != nil && b != nil {
-		b.Close()
-		return nil
-	}
 	return b
 }
 

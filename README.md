@@ -314,8 +314,8 @@ a node from deletion.
 until you add the first password or key. Then you choose per file and per
 write what to seal: names, content, comments and previews, with
 XChaCha20-Poly1305. Sealing is sticky: by default a new version is sealed
-like the file's current one, so a write over sealed content needs the key,
-and only an explicit plain write unseals a file. The structure stays
+like the file's current one, so a write over sealed content needs the key
+and stores it plain only when the write asks for that. The structure stays
 readable, so a locked container still opens and lists its tree. Passwords
 use Argon2id; several passwords or keys
 can unlock the same container (add, remove, unlock, lock, seal, rekey).
@@ -332,7 +332,10 @@ every current file of the container. `Verify` says `valid`, `changed` or
 to share. To only read a container, open it read-only (`ReadOnly()` in Go,
 `OpenOptions::read_only` in Rust, `openContainer(readOnly: true)` in Dart,
 `OpenOptions(readOnly = true)` in Kotlin): the file is never written, and
-anything that would write fails with SQLite's error.
+anything that would write, `Compact` included, fails with SQLite's
+read-only error (`SQLITE_READONLY`) before its own checks; a streamed
+write fails so before it reads its source, and an import before it checks
+its destination or reads its archive or folder.
 
 ### Your own tables
 
@@ -394,8 +397,15 @@ in the version's transaction; it learns the file's and the version's IDs
 from the transaction it gets. The callback
 may write only `x_…` and `cache_…` tables, with one plain statement at a
 time, and must not call the container; a refused statement fails the whole
-write. The exact line is in SPECIFICATION.md section 5, "Rows that belong to
-a new version".
+write. Each call takes exactly one statement with exactly as many values as
+it has parameters: a NUL character, an empty statement first (`;INSERT …`)
+or anything but white space and comments after its `;` is refused before
+anything after the first statement is compiled. White space before the
+statement is what SQLite's tokenizer takes as such (` \vSELECT 1` runs,
+`\vSELECT 1` does not). Placeholders are positional only, `?` and `?NNN`;
+a named one (`:a`, `@a`, `$a`, `#a`) is refused, and so are values passed
+by name and values that cannot be bound. The exact line is in
+SPECIFICATION.md section 5, "Rows that belong to a new version".
 
 ## Reading a container with plain SQL
 
@@ -528,6 +538,7 @@ and what is not supported.
 ```sh
 make setup    # Dart, Go and Flutter (asdf), Rust (rustup), a JDK 21, Lean (elan)
 make check    # everything CI checks: schema copies, proofs, conformance, all implementations, the tools, the example app
+make coverage # line coverage of the tests, and the files below 90%
 make help     # all commands
 ```
 

@@ -153,3 +153,20 @@ fn backup_that_fails_leaves_nothing() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(files(&e), ["test.amqhora"]);
 }
+
+// SQLite takes the path of the copy as UTF-8: a backup into a directory
+// whose path is not (where the file system allows one) fails once it holds
+// the place of the target and a temporary file next to it, and removes
+// both again.
+#[cfg(target_os = "linux")]
+#[test]
+fn backup_into_a_directory_that_is_not_utf8_leaves_nothing() {
+    use std::os::unix::ffi::OsStrExt;
+    let e = Env::init();
+    let dir = e.dir.path().join(std::ffi::OsStr::from_bytes(b"in-\xff"));
+    fs::create_dir(&dir).unwrap();
+    let out = e.cmd(&["backup"]).arg(dir.join("backup.amqhora")).output().unwrap();
+    assert_fails(&out, "IO", &["backup"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not UTF-8"));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "something was left behind");
+}

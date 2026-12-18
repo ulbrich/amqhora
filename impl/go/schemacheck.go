@@ -13,15 +13,18 @@ import (
 type schemaObject struct{ typ, sql string }
 
 // canonicalSchema returns the objects schemaSQL creates, as SQLite stores them
-// and normalized, by running it on a database in memory once.
-var canonicalSchema = sync.OnceValues(func() (map[string]schemaObject, error) {
-	db, err := sql.Open("sqlite", ":memory:")
-	if err != nil {
-		return nil, err
-	}
+// and normalized, built once.
+var canonicalSchema = sync.OnceValues(func() (map[string]schemaObject, error) { return schemaObjects(schemaSQL) })
+
+// schemaObjects returns the objects schema creates, as SQLite stores them and
+// normalized, by running it on a database in memory.
+func schemaObjects(schema string) (map[string]schemaObject, error) {
+	// sql.Open fails only for a driver name that is not registered, and this
+	// package registers "sqlite" by importing the driver
+	db, _ := sql.Open("sqlite", ":memory:")
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schemaSQL); err != nil {
+	if _, err := db.Exec(schema); err != nil {
 		return nil, err
 	}
 	rows, err := db.Query("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL")
@@ -38,7 +41,7 @@ var canonicalSchema = sync.OnceValues(func() (map[string]schemaObject, error) {
 		objects[name] = schemaObject{typ, normalizeSQL(text)}
 	}
 	return objects, rows.Err()
-})
+}
 
 var (
 	sqlComment = regexp.MustCompile(`--[^\n]*`)
@@ -82,14 +85,9 @@ func (c *Container) checkSchema(ctx context.Context) error {
 	}
 	// type, name and tbl_name are text, sql is text or NULL: anything else
 	// (a BLOB, a number) the other libraries cannot read as text
-	rows, err := c.conn.QueryContext(ctx, "SELECT type, name, tbl_name, sql, typeof(type) = 'text' AND "+
-		"typeof(name) = 'text' AND typeof(tbl_name) = 'text' AND typeof(sql) IN ('text', 'null') FROM sqlite_schema")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
 	found := map[string]schemaObject{}
-	for rows.Next() {
+	err = c.eachRow(ctx, "SELECT type, name, tbl_name, sql, typeof(type) = 'text' AND typeof(name) = 'text' AND "+
+		"typeof(tbl_name) = 'text' AND typeof(sql) IN ('text', 'null') FROM sqlite_schema", nil, func(rows *sql.Rows) error {
 		var rawType, rawName, rawTable, rawText []byte
 		var isText bool
 		if err := rows.Scan(&rawType, &rawName, &rawTable, &rawText, &isText); err != nil {
@@ -121,8 +119,9 @@ func (c *Container) checkSchema(ctx context.Context) error {
 		default:
 			return fail(CodeNotAContainer, "unknown %s %s", typ, name)
 		}
-	}
-	if err := rows.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	for name, want := range canonical {
@@ -162,9 +161,13 @@ func (c *Container) missingIndexes(ctx context.Context) (names, create []string,
 
 // indexSQL is the CREATE INDEX statement of each optimisation index, as
 // schemaSQL has it.
-var indexSQL = func() map[string]string {
+var indexSQL = indexStatements(schemaSQL)
+
+// indexStatements returns the CREATE INDEX statement of each optimisation
+// index in schema, white space normalized; it panics if one is missing.
+func indexStatements(schema string) map[string]string {
 	out := map[string]string{}
-	for _, stmt := range strings.Split(sqlComment.ReplaceAllString(schemaSQL, ""), ";") {
+	for _, stmt := range strings.Split(sqlComment.ReplaceAllString(schema, ""), ";") {
 		fields := strings.Fields(stmt)
 		if len(fields) >= 3 && fields[0] == "CREATE" && fields[1] == "INDEX" &&
 			slices.Contains(optimisationIndexes, fields[2]) {
@@ -177,4 +180,4 @@ var indexSQL = func() map[string]string {
 		}
 	}
 	return out
-}()
+}

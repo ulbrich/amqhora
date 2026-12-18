@@ -84,6 +84,16 @@ the client sees when it reaches one is under "Limits" in "SQL".
 | `streams_per_socket` | `16` | Streams per WebSocket |
 | `cursors_per_socket` | `4` | Open cursors per WebSocket |
 
+**`[dav]`**: what WebDAV does with the files macOS writes for itself
+("Finder's housekeeping files" in "WebDAV" below), and with the empty file
+a client makes before its content ("Empty files before the content").
+
+| Key | Default | Meaning |
+|---|---|---|
+| `macos_metadata` | `"discard"` | `"discard"`: `._NAME`, `.DS_Store` and the like are kept in memory for a short time and never reach a container. `"keep"`: they are stored like any file |
+| `macos_metadata_seconds` | `300` | How long one stays in memory after it was last written, at least 1 |
+| `placeholder_seconds` | `60` | How long after a PUT made a new file empty the same account's PUT of content moves that empty version to the version trash; `0` keeps every empty version |
+
 ### HTTPS
 
 The server speaks plain HTTP only. Keys, passwords and content cross the
@@ -243,8 +253,8 @@ aws --endpoint-url http://127.0.0.1:9000 s3api list-object-versions --bucket doc
 | Versions kept | As many before the current one as the file's `keep_copies` says (SPECIFICATION.md, section 2). A file the server makes keeps every version. The server does not change the setting of a file made elsewhere: one made by a library keeps 3 by default, and one set to `0` keeps only its current version, so a write by S3 or WebDAV removes the one before. ListObjectVersions shows only the versions that are there; a version ID that went is `NoSuchVersion` |
 | `Content-Type` | The version's media type: the one the request gives, else the current version's, else one guessed from the extension of the key's last part, else `application/octet-stream`. The guess is the [command line](../cli/README.md)'s, from the crate [media-types](../media-types/src/lib.rs) that both use: its own table first (`application/xml`, `application/yaml`, `application/toml`, `application/vnd.sqlite3` among them), then the larger one of `mime_guess`. `application/octet-stream` and `binary/octet-stream` (which S3 clients send when they know no type; the AWS SDK for Rust always does), and a type the format refuses, count as none given |
 | `x-amz-meta-*`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires` | Kept with the version in the server's table `x_amqhorad_headers` and returned by GET and HEAD as given. User metadata is limited to 2 KiB (`MetadataTooLarge`). CopyObject copies them, or with `MetadataDirective: REPLACE` takes the request's; a multipart upload takes them when it begins. WebDAV writes none; its COPY and MOVE carry them |
-| CopyObject | What the command line's `cp` carries within a container (the library's copy): the content and media type of the source's version, its flags, `keep_copies`, node properties (WebDAV dead properties included) and previews, with no history; and the version's ETag and headers. Onto an existing file, the content becomes a new version of it, which keeps its own properties and history, as `cp` onto a file does. Between buckets the server carries the same. A copy into an encrypted bucket is sealed and drops the headers; one of sealed content needs the source bucket's password (`AccessDenied`), and is plain in a bucket without one |
-| ETag | The MD5 of the content, or for a multipart upload the MD5 of the parts' MD5s with `-N`. The server keeps it in its own table `x_amqhorad_objects`. A version that another program wrote gets the first half of its SHA-256 instead |
+| CopyObject | What the command line's `cp` carries within a container (the library's copy): the content and media type of the source's version, its flags, `keep_copies`, node properties (WebDAV dead properties included) and previews, with no history; and the version's ETag and headers. Onto an existing file, the content becomes a new version of it, which keeps its own properties and history, as `cp` onto a file does. Between buckets the server carries the same. The new version has the ETag of the version copied, within a bucket, between buckets and onto an existing file alike: also a multipart upload's ETag with `-N`, where S3 would give a single request's copy the MD5 of the content, because a copy within a bucket shares the content and does not read it. A copy into an encrypted bucket is sealed, has the keyed hash as its ETag, as everything there, and drops the headers; one of sealed content needs the source bucket's password (`AccessDenied`), and is plain in a bucket without one |
+| ETag | The MD5 of the content, or for a multipart upload the MD5 of the parts' MD5s with `-N`; a copy keeps the ETag of the version it copies. The server keeps it in its own table `x_amqhorad_objects`. A version that another program wrote gets the first half of its SHA-256 instead |
 | Version ID | The version's ID |
 | DELETE | Moves the file to the trash. The answer is a delete marker whose version ID is the file's ID |
 | DELETE with a version ID | Moves that version to the trash. If it was the current one, the one before becomes current; if it was the only one, the file goes to the trash |
@@ -309,18 +319,21 @@ http://127.0.0.1:9000/dav/docs/     the root folder of docs.amqhora
 
 Log in with the access key as user and the secret key as password (Basic
 authentication). Finder (Go › Connect to Server), Windows Explorer (Map
-network drive) and tools such as `rclone` and `cadaver` work.
+network drive) and tools such as `rclone` and `cadaver` work. The files
+macOS writes for itself (`._NAME`, `.DS_Store`) stay in memory for a short
+time instead of in the container, unless the server keeps them
+("Finder's housekeeping files" below).
 
 | WebDAV | In the container |
 |---|---|
 | MKCOL `/dav/name` | Creates the bucket `name` |
 | MKCOL in a bucket | Creates a folder; it stays when it is empty |
 | GET | The content; a GET of a whole file checks it against its hash, as S3's GET does |
-| PUT | A new file, or a new version of the file. The media type as for S3: the request's `Content-Type`, else the current version's, else from the name's extension. The folder must exist (409 otherwise). `If-Match` and `If-None-Match` hold for the write itself: dav-server checks them before the upload, and the write checks them again with the key held, so a write in between gets 412 |
-| DELETE | Moves the file or folder to the trash. The folder it was in stays, also one that an S3 write made on the way (which becomes an ordinary folder). A bucket cannot be deleted over WebDAV |
+| PUT | A new file, or a new version of the file. The media type as for S3: the request's `Content-Type`, else the current version's, else from the name's extension. The folder must exist (409 otherwise). `If-Match` and `If-None-Match` hold for the write itself: dav-server checks them before the upload, and the write checks them again with the key held, so a write in between gets 412. An empty body writes an empty version, as S3's PutObject does; the empty version of a new file goes to the version trash when the same account's content follows soon ("Empty files before the content") |
+| DELETE | Moves the file or folder to the trash, a folder as one item with all inside, as `amqhora rm -r` does: restoring the folder brings it back whole. A folder with something protected against deletion inside stays, all of it (403). The folder it was in stays, also one that an S3 write made on the way (which becomes an ordinary folder). A bucket cannot be deleted over WebDAV: 403, and nothing in it changes |
 | MOVE in a bucket | Moves or renames the node; its history comes along. The folder it leaves stays, as after DELETE |
-| MOVE to another bucket | A copy as COPY makes it, of a file or of a folder with all inside, then the source to the trash, where its history stays. If the source cannot go (protected, say), the copy goes again and the MOVE fails |
-| COPY | What S3's CopyObject carries (see the S3 table): content, media type, flags, `keep_copies`, node properties (dead properties included), previews, the S3 headers, within a bucket and between buckets. A folder is copied whole; with `Depth: 0`, only the folder and its properties |
+| MOVE to another bucket | A copy as COPY makes it, of a file or of a folder with all inside, then the source to the trash, where its history stays. A source protected against deletion, itself or anything inside, is refused (403) before the copy; if the source cannot go for another reason, the copy goes again and the MOVE fails |
+| COPY | What S3's CopyObject carries (see the S3 table): content, media type, flags, `keep_copies`, node properties (dead properties included), previews, the S3 headers, within a bucket and between buckets. A folder is copied whole; with `Depth: 0`, only the folder and its properties (onto a folder that exists, only its dead properties, which replace the destination's). A folder copied to `/dav/name/` of a bucket that does not exist makes the bucket; no COPY replaces a bucket that exists |
 | PROPPATCH | Optional: sets and removes dead properties, node properties of the file or folder ("Dead properties" below) |
 | LOCK, UNLOCK | Optional: locks kept in `<data>/.amqhorad/locks.json` ("Locks" below) |
 
@@ -333,9 +346,17 @@ while they write it, and some editors keep their own metadata in dead
 properties.
 
 A MOVE or COPY onto an existing file or folder (`Overwrite: T`) moves the
-destination to the trash first, as WebDAV has it, and its locks go with
-it; a lock on the destination needs its token in the `If` header. So a
-COPY onto a file replaces it, where S3's CopyObject adds a version.
+destination to the trash first, as WebDAV has it, a folder as one item
+with all inside, and its locks go with it; a lock on the destination
+needs its token in the `If` header. So a COPY onto a file replaces it,
+where S3's CopyObject adds a version. What would fail once the
+destination is gone is refused (403) before it goes, so that a refused
+COPY or MOVE changes nothing: a source inside the destination, a folder
+moved into itself, content or a name the copy cannot read without the
+source bucket's password, a MOVE to another bucket of something
+protected against deletion, and a result more than 255 levels deep.
+A COPY or MOVE from or onto `/dav/` itself, which lists the buckets and
+is no folder, is refused (403).
 
 Without the bucket's password, a GET of sealed content is refused with 403
 (see "Accounts and encrypted buckets").
@@ -414,6 +435,103 @@ other programs read them, and they live and die with the node:
   encrypted bucket takes none of them. A new version
   (PUT) keeps them. A DELETE moves the node with its properties to the
   trash: a new file or folder at the same path starts without any.
+
+### Empty files before the content
+
+Finder and Windows Explorer copy a file to a WebDAV volume in two PUTs:
+the first makes it empty, the second, milliseconds to seconds later,
+sends the content. Kept as they come, every file copied this way would
+begin with an empty version 1, and a revert to it would empty the file.
+So when a WebDAV PUT makes a new file empty, the server notes it in
+memory for that account; when the same account's next PUT of content to
+it follows within `placeholder_seconds` (60) of `[dav]`, and the empty
+version is still the file's only one (no comment or author, not signed),
+the content is written as version 2 and the empty version 1 then goes to
+the version trash. Nextcloud likewise keeps no version of an empty file.
+
+Version labels stay as they are: `amqhora log` begins with 2, `log -a`
+also shows 1, marked `(in trash)`. `amqhora trash restore PATH VERSION`
+brings it back, and S3 then lists it again with its ETag; until then S3
+lists only the versions outside the trash, as for any version there.
+The empty version stays when the PUT of content comes later, from another
+account, or after another version was written, by any protocol or
+program; a file emptied on purpose, alone or after it had content, keeps
+its empty version too. S3 is left alone: a PutObject sends the whole
+object, an empty object written over S3 is meant (a marker, a flag), and
+its client holds the version ID the response gave. A restart forgets the
+notes; an empty version then stays. Should moving it to the trash fail,
+the upload still succeeds and the log says why.
+
+### Finder's housekeeping files
+
+When Finder copies `a.pdf` to a WebDAV volume, macOS also writes
+`._a.pdf`, an AppleDouble file with the file's extended attributes: Finder
+tags, the quarantine flag, the address it was downloaded from
+(`kMDItemWhereFroms`), and rarely a resource fork. A folder Finder shows
+gets a `.DS_Store` with the window's view settings. Stored, these files
+are clutter that S3, SQL, the command line and every other client see,
+one per file, and the download addresses tell others where each file came
+from. So by default the server discards them, as SabreDAV's
+TemporaryFileFilterPlugin does; `macos_metadata = "keep"` in `[dav]`
+stores them like any file, so that tags and the rest travel with the files
+to other Macs.
+
+With `discard`, a name is housekeeping when it starts with `._`, or is
+`.DS_Store` (view settings), `.TemporaryItems` (where apps save before they
+replace a file), `.Trashes`, `.fseventsd`, `.Spotlight-V100` (a volume's
+trash, event log and search index), `.apdisk` (a volume's description) or
+`Icon\r` (a folder's custom icon; the icon itself is in `._Icon\r`).
+Names compare as bytes: `.ds_store` is an ordinary file. What WebDAV
+writes at such a name, or anywhere below a folder of such a name, never
+reaches the container:
+
+- **Kept in memory** for each account, `macos_metadata_seconds` (5
+  minutes) after it was last written, so that Finder reads back what it
+  wrote: PUT, MKCOL, GET, PROPFIND, LOCK, UNLOCK, DELETE, COPY and MOVE
+  work on it as on any file or folder, and the account's PROPFIND lists
+  list it next to the container's files, as SabreDAV does. After the time
+  it is gone (404). Nothing of it is ever on the disk, also in an
+  encrypted bucket, and a restart forgets it.
+- **Seen only by the account that wrote it** over WebDAV, and in that
+  bucket: not by other accounts, nor S3, SQL or other programs. A server
+  without keys has one account.
+- **Bounded**: an account holds at most 1,000 such files and folders and
+  16 MiB of content. Past either, the one written longest ago goes, so
+  that Finder's copies never fail for them; a single file larger than
+  16 MiB is refused with 507 (Insufficient Storage) as its upload passes
+  the limit.
+- **No dead properties** (PROPPATCH answers 403 for each). Locks on these
+  names are kept with the other locks.
+- **Between memory and the container**, a COPY or MOVE of a file crosses:
+  a kept file copied or moved to an ordinary name is written to the
+  container as a new file, as a PUT writes it (so an app that saves in
+  `.TemporaryItems` and then moves the file into place works); a stored
+  file copied or moved to a housekeeping name is read into memory, and a
+  MOVE then moves the stored one to the trash, as a DELETE does. A folder
+  crosses neither way (403), so that a COPY or MOVE never half-moves a
+  tree.
+
+A housekeeping name the container already holds at that place, stored
+before with `keep` or by another program, is an ordinary file or folder:
+listed to everyone, written as a new version, deleted to the trash. So is
+everything below it. A file that S3 writes at a name an account keeps in
+memory takes the name from then on. With `keep`, `Icon\r` is refused
+(403), since the format allows no control characters in names.
+
+To remove the `._*` and `.DS_Store` files a container holds, with the
+[command line](../cli/README.md) and `jq`:
+
+```sh
+amqhora -f buckets/docs.amqhora --json tree / | jq -r 'def f($p): .children[]? | ($p + "/" + .name) as $q | if .type == "file" then select(.name | startswith("._") or . == ".DS_Store") | $q else f($q) end; f("")' | while IFS= read -r p; do amqhora -f buckets/docs.amqhora rm -- "$p"; done
+```
+
+They go to the trash, where `amqhora trash empty` deletes them for good.
+
+On the Mac, `defaults write com.apple.desktopservices DSDontWriteNetworkStores -bool true`
+stops `.DS_Store` on network volumes (after logging out and in again). No
+setting stops the `._NAME` files: macOS writes them whenever a file has
+extended attributes and the volume cannot store them itself, as a WebDAV
+volume cannot.
 
 ### WebDAV conformance
 
@@ -620,6 +738,8 @@ flowchart TD
 | `locks.rs` | WebDAV locks, kept in `<data>/.amqhorad/locks.json`, and their maximum time; S3 writes check them |
 | `s3.rs`, `dav.rs` | The S3 and WebDAV personalities: map each request onto the layer above |
 | `deadprops.rs` | WebDAV dead properties as node properties: keys, values in XML, copies |
+| `finder.rs` | Finder's housekeeping files (`._NAME`, `.DS_Store`, …), kept in memory per account for a short time |
+| `placeholders.rs` | The empty files WebDAV clients make before the content, noted in memory, whose empty version the next PUT moves to the version trash |
 | `sql.rs`, `sql/ws.rs` | Hrana over HTTP and over WebSocket, streams with their own connections, cursors, the guard, the limits |
 | `streams.rs` | Bridges between the library's blocking reads and writes and async bodies |
 

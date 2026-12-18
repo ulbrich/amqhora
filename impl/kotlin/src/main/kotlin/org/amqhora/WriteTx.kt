@@ -73,14 +73,18 @@ public class WriteTx internal constructor(
      * `cache_…` other than those (rule R12). It must not read a view or anything of the `temp` database, use a virtual
      * table at all (an FTS5 table of the app, a pragma table function such as `pragma_table_info`, `cache_search`), a
      * recursive common table expression, a `PRAGMA`, `ATTACH` or `DETACH`, `EXPLAIN` (also `EXPLAIN QUERY PLAN`),
-     * `VACUUM`, a change of the schema, a transaction or savepoint statement, and must be one statement. Anything else
+     * `VACUUM`, a change of the schema, a transaction or savepoint statement, and must be one statement: no NUL
+     * character, no empty statement before it, nothing after its `;` but comments, spaces, tabs, line feeds, form feeds
+     * and carriage returns. Anything else
      * fails with [InvalidArgumentException] before it runs, since it would skip the library's checks or let the
      * search index trust what it did not write; the write then fails with it, also if the callback catches it. An
      * error of SQLite while it runs (a broken constraint) is a [DatabaseException]. If SQLite rolled back the whole
      * transaction for it (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), the write fails with that error, and every
-     * later statement is refused, since it would commit on its own. [params] fill its `?` placeholders in order:
-     * `null`, an [Id] (as its 16 bytes), a [ByteArray], a [String], a [Long], [Int], [Short], [Byte], [Double],
-     * [Float] or [Boolean].
+     * later statement is refused, since it would commit on its own. Parameters are positional: `?` and `?NNN`; a
+     * named one (`:a`, `@a`, `$a`) is refused as above. [params], as many as the statement takes (or it is refused as
+     * above), fill its parameters in order: `null`, an [Id] (as its 16 bytes), a [ByteArray], a [String], a [Long],
+     * [Int], [Short], [Byte], [Double], [Float] or [Boolean]; a value of another type, or a string that is not valid
+     * Unicode, is refused as above too.
      */
     public fun execute(sql: String, vararg params: Any?): Int {
         val s = session()
@@ -92,7 +96,16 @@ public class WriteTx internal constructor(
                     throw refuse(e)
                 }
             s.conn.prepareStatement(sql).use { st ->
-                st.bindApp(params)
+                // too few would bind NULL to the rest; too many has nothing to bind to
+                val takes = st.parameterMetaData.parameterCount
+                if (params.size != takes) {
+                    throw refuse(InvalidArgumentException("$sql: takes $takes parameters, given ${params.size}"))
+                }
+                try {
+                    st.bindApp(sql, params)
+                } catch (e: InvalidArgumentException) {
+                    throw refuse(e)
+                }
                 // a query, or a change with RETURNING, gives rows: they are read to the end, which runs it all
                 if (st.execute()) st.resultSet.use { rs -> while (rs.next()) Unit }
                 if (writes) (s.conn as SQLiteConnection).database.changes().toInt() else 0
@@ -114,7 +127,7 @@ public class WriteTx internal constructor(
 internal class CallbackException(cause: Throwable) : RuntimeException(cause)
 
 /** Binds the app's [params] of [WriteTx.execute]. */
-private fun PreparedStatement.bindApp(params: Array<out Any?>) {
+private fun PreparedStatement.bindApp(sql: String, params: Array<out Any?>) {
     for ((n, p) in params.withIndex()) {
         val i = n + 1
         when (p) {
@@ -123,7 +136,7 @@ private fun PreparedStatement.bindApp(params: Array<out Any?>) {
             is ByteArray -> setBytes(i, p)
             is String -> {
                 // sqlite-jdbc would write an unpaired surrogate as "?"
-                if (!isValidUnicode(p)) throw InvalidArgumentException("parameter $i is not valid Unicode")
+                if (!isValidUnicode(p)) throw InvalidArgumentException("$sql: parameter $i is not valid Unicode")
                 setString(i, p)
             }
             is Long -> setLong(i, p)
@@ -133,7 +146,7 @@ private fun PreparedStatement.bindApp(params: Array<out Any?>) {
             is Double -> setDouble(i, p)
             is Float -> setDouble(i, p.toDouble())
             is Boolean -> setLong(i, if (p) 1 else 0)
-            else -> throw InvalidArgumentException("cannot bind a ${p.javaClass.name} as parameter $i")
+            else -> throw InvalidArgumentException("$sql: cannot bind a ${p.javaClass.name} as parameter $i")
         }
     }
 }
@@ -438,9 +451,13 @@ internal fun Session.checkAppSql(sql: String): Boolean {
 /** [checkAppSql] on [this] connection, without the self-test: also how the self-test classifies its probes. */
 private fun Connection.checkAppStatement(sql: String): Boolean {
     fun refuse(why: String): Nothing = throw InvalidArgumentException("$sql: $why")
+    // SQLite would stop at it and run the text before it alone
+    if ('\u0000' in sql) refuse("contains a NUL character")
     val first = firstWord(sql)?.uppercase()
     if (first == null || first !in APP_STATEMENTS) refuse("not a statement that reads or writes rows")
     if (moreThanOneStatement(sql)) refuse("more than one statement")
+    // parameters are positional: JDBC would bind a name by its position
+    if (namedParameter(sql)) refuse("has a named parameter; only ? and ?NNN are bound")
     val program =
         try {
             explain(sql)
@@ -671,7 +688,10 @@ private fun firstWord(sql: String): String? {
     return if (end > start) sql.substring(start, end) else null
 }
 
-/** Whether anything but whitespace, comments and semicolons follows the first `;` outside quotes and comments. */
+/**
+ * Whether anything but white space and comments follows the first `;` outside quotes and comments, also a second `;`.
+ * White space here is only space, tab, line feed, form feed and carriage return, never a vertical tab.
+ */
 private fun moreThanOneStatement(sql: String): Boolean {
     var i = 0
     while (i < sql.length) {
@@ -681,13 +701,56 @@ private fun moreThanOneStatement(sql: String): Boolean {
                 c == '\'' || c == '"' || c == '`' -> sql.indexOf(c, i + 1).let { if (it < 0) sql.length else it + 1 }
                 c == '[' -> sql.indexOf(']', i + 1).let { if (it < 0) sql.length else it + 1 }
                 c == '-' || c == '/' -> skipSpace(sql, i).let { if (it == i) i + 1 else it }
-                c == ';' -> {
+                c == ';' -> return skipTail(sql, i + 1) < sql.length
+                else -> i + 1
+            }
+    }
+    return false
+}
+
+/** Where the first character after [from] starts that is neither [TAIL_SPACE] nor part of a comment. */
+private fun skipTail(sql: String, from: Int): Int {
+    var i = from
+    while (i < sql.length) {
+        i =
+            when {
+                sql[i] in TAIL_SPACE -> i + 1
+                sql.startsWith("--", i) -> sql.indexOf('\n', i).let { if (it < 0) sql.length else it + 1 }
+                sql.startsWith("/*", i) -> sql.indexOf("*/", i + 2).let { if (it < 0) sql.length else it + 2 }
+                else -> return i
+            }
+    }
+    return i
+}
+
+/** The white space that may follow the statement's `;`. */
+private const val TAIL_SPACE = " \t\n\u000c\r"
+
+/**
+ * Whether [sql] has a named parameter outside quotes and comments, as SQLite's tokenizer reads one: `:`, `@`, `$` or
+ * `#`, then a name, also after `::` (Tcl's `$a::b`, `$::b`); Tcl's `$a(x)` starts with one.
+ */
+private fun namedParameter(sql: String): Boolean {
+    fun idChar(c: Char) = c == '_' || c == '$' || c.code >= 0x80 || c in '0'..'9' || c in 'a'..'z' || c in 'A'..'Z'
+    var i = 0
+    while (i < sql.length) {
+        val c = sql[i]
+        i =
+            when {
+                c == '\'' || c == '"' || c == '`' -> sql.indexOf(c, i + 1).let { if (it < 0) sql.length else it + 1 }
+                c == '[' -> sql.indexOf(']', i + 1).let { if (it < 0) sql.length else it + 1 }
+                c == '-' || c == '/' -> skipSpace(sql, i).let { if (it == i) i + 1 else it }
+                c == ':' || c == '@' || c == '$' || c == '#' -> {
                     var j = i + 1
-                    while (true) {
-                        j = skipSpace(sql, j)
-                        if (j < sql.length && sql[j] == ';') j++ else break
-                    }
-                    return j < sql.length
+                    while (j + 1 < sql.length && sql[j] == ':' && sql[j + 1] == ':') j += 2
+                    if (j < sql.length && idChar(sql[j])) return true
+                    i + 1
+                }
+                // a word, also with `$` inside it, or a number
+                idChar(c) -> {
+                    var j = i + 1
+                    while (j < sql.length && idChar(sql[j])) j++
+                    j
                 }
                 else -> i + 1
             }

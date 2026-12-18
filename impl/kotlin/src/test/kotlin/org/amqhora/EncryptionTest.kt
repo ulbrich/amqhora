@@ -971,8 +971,9 @@ class EncryptionTest {
         val plain = c.createFile(Id.ROOT, "plain.txt")
         assertTrue("plain.txt" in c.node(plain).toString())
         val options = ImportOptions(sealed = true, mediaTypeOf = { "text/plain" })
-        assertEquals("ImportOptions(sealed=true, mediaTypeOf=<function>)", options.toString())
-        assertEquals("ImportOptions(sealed=false, mediaTypeOf=null)", ImportOptions().toString())
+        val tail = "updateExisting=false, sealing=LIKE_CURRENT, comment=, author=)"
+        assertEquals("ImportOptions(sealed=true, mediaTypeOf=<function>, $tail", options.toString())
+        assertEquals("ImportOptions(sealed=false, mediaTypeOf=null, $tail", ImportOptions().toString())
     }
 
     // Another connection's rekey leaves this connection's data key stale: every operation that needs it fails with

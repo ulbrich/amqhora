@@ -41,6 +41,23 @@ readers = 4
 # protection from then on.
 allow_plain = false
 
+# What WebDAV does with the files macOS writes for itself next to what
+# Finder copies: `._NAME` (Finder tags, the quarantine flag, the download
+# address), `.DS_Store` and the like. "discard" keeps them in memory for the
+# account that wrote them, for a short time after each write, and never in
+# a container; "keep" stores them like any file. A name the container
+# already holds stays an ordinary file.
+[dav]
+macos_metadata = "discard"
+# How long one stays in memory after its last write; at least 1.
+macos_metadata_seconds = 300
+# Finder and Windows copy a file to WebDAV in two PUTs: an empty file
+# first, then its content. When the same account's PUT of content follows
+# within this many seconds, and the empty version is still the file's only
+# one, the empty version goes to the version trash, so that the history
+# begins with the content. 0 keeps every empty version.
+placeholder_seconds = 60
+
 # The limits of SQL (served with --sql); each is at least 1.
 [sql]
 # A stream's transaction waits this long for the next request before it is

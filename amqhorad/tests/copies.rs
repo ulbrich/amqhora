@@ -193,3 +193,29 @@ async fn crossing_moves_do_not_wait_for_each_other() {
         assert!(y.unwrap().status().as_u16() < 500);
     }
 }
+
+// A copy has the ETag of the version it copies, also one that is not the
+// MD5 of its content (a multipart upload's): within a bucket, into another
+// bucket and onto an existing file alike.
+#[tokio::test]
+async fn copies_carry_the_version_etag() {
+    use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+    let (_s, c) = setup().await;
+    let up = c.create_multipart_upload().bucket("box").key("mp").send().await.unwrap();
+    let id = up.upload_id().unwrap();
+    let body = ByteStream::from_static(b"in one part");
+    let part = c.upload_part().bucket("box").key("mp").upload_id(id).part_number(1).body(body).send().await.unwrap();
+    let parts = CompletedMultipartUpload::builder()
+        .parts(CompletedPart::builder().part_number(1).e_tag(part.e_tag().unwrap()).build())
+        .build();
+    let done = c.complete_multipart_upload().bucket("box").key("mp").upload_id(id).multipart_upload(parts);
+    let etag = done.send().await.unwrap().e_tag().unwrap().to_string();
+    assert!(etag.ends_with("-1\""), "{etag}");
+    c.put_object().bucket("other").key("there").body(ByteStream::from_static(b"old")).send().await.unwrap();
+    for (bucket, key) in [("box", "new"), ("other", "new"), ("other", "there")] {
+        let copied = c.copy_object().bucket(bucket).key(key).copy_source("box/mp").send().await.unwrap();
+        assert_eq!(copied.copy_object_result().unwrap().e_tag(), Some(etag.as_str()), "{bucket}/{key}");
+        let head = c.head_object().bucket(bucket).key(key).send().await.unwrap();
+        assert_eq!(head.e_tag(), Some(etag.as_str()), "{bucket}/{key}");
+    }
+}

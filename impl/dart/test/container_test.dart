@@ -1685,23 +1685,30 @@ void _copyAndSealingTests(Directory Function() dir) {
         expect(() => c.read(f), throwsAmqhora(AmqhoraErrorCode.locked));
       });
 
-      test('openRead gives LOCKED or ContentChangedException when the key goes mid-stream', () async {
+      test('openRead gives ContentChangedException when a rekey replaced the content mid-stream', () async {
         final chunks = StreamIterator(c.openRead(f));
         expect(await chunks.moveNext(), isTrue);
         expect(utf8.decode(chunks.current), 'seal');
         b.encryption.rekeyWithPassword('new');
-        await expectLater(
-          () async {
-            while (await chunks.moveNext()) {}
-          }(),
-          throwsA(
-            anyOf(
-              isA<ContentChangedException>(),
-              isA<AmqhoraException>().having((e) => e.code, 'code', AmqhoraErrorCode.locked),
-            ),
-          ),
-        );
+        await expectLater(() async {
+          while (await chunks.moveNext()) {}
+        }(), throwsA(isA<ContentChangedException>()));
+        // the same for a reader that pulls
+        c.encryption.unlock('new');
+        final reader = c.openReader(f);
+        expect(utf8.decode(reader.nextChunk()!), 'seal');
+        b.encryption.rekeyWithPassword('newer');
+        expect(reader.nextChunk, throwsA(isA<ContentChangedException>()));
         expect(c.encryption.isUnlocked, isFalse);
+      });
+
+      test('openRead gives LOCKED when the key goes but the content stays', () async {
+        final chunks = StreamIterator(c.openRead(f));
+        expect(await chunks.moveNext(), isTrue);
+        c.encryption.lock();
+        await expectLater(() async {
+          while (await chunks.moveNext()) {}
+        }(), throwsAmqhora(AmqhoraErrorCode.locked));
       });
     });
 
@@ -1837,6 +1844,54 @@ void _exchangeTests(Directory Function() dir) {
       c.encryption.unlock('pw');
       c.exchange.exportTo(at('out'), format: AmqhoraArchive.folder);
       expect(File(p.join(at('out'), 's', 'x.txt')).readAsStringSync(), 'secret');
+    });
+
+    test('an import updates files with content longer than a chunk, sealed like their current version', () {
+      c.encryption.addPassword('pw');
+      final plain = c.createFile('plain.txt', content: bytes('old plain'));
+      final sealed = c.createFile('sealed.txt', content: bytes('old sealed'), sealing: Sealing.sealed);
+      final src = _writeFolder(at('src'), {
+        'plain.txt': 'new plain content',
+        'sealed.txt': 'new sealed content',
+        'new.txt': 'a new file',
+      });
+      expect(
+        c.exchange.importFrom(
+          src,
+          format: AmqhoraArchive.folder,
+          updateExisting: true,
+          comment: 'synced',
+          author: 'me',
+          mediaTypeOf: (_) => 'text/plain',
+        ),
+        3,
+      );
+      for (final (file, content, isSealed) in [
+        (plain, 'new plain content', false),
+        (sealed, 'new sealed content', true),
+        (c.nodeAt('new.txt').id, 'a new file', false),
+      ]) {
+        final head = c.version(c.node(file).head!);
+        expect((head.isSealed, head.comment, head.createdBy, head.mediaType), (isSealed, 'synced', 'me', 'text/plain'));
+        expect(utf8.decode(c.read(file)!), content);
+      }
+      // the sealed content is stored under its keyed hash, and reads back whole
+      expect(c.maintenance.check(), isEmpty);
+      // without the key, like the current version fails at the sealed file,
+      // and the update of the plain one before it is undone
+      c.encryption.lock();
+      expect(
+        () => c.exchange.importFrom(src, format: AmqhoraArchive.folder, updateExisting: true),
+        throwsAmqhora(AmqhoraErrorCode.locked),
+      );
+      expect(c.versions(plain).length, 2);
+      // plain content over the sealed one needs no key
+      expect(
+        c.exchange.importFrom(src, format: AmqhoraArchive.folder, updateExisting: true, sealing: Sealing.plain),
+        3,
+      );
+      final head = c.version(c.node(sealed).head!);
+      expect((head.isSealed, head.label), (false, '3'));
     });
 
     test('a clean copy has no trash, no history and a new container ID', () {

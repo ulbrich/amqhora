@@ -541,7 +541,8 @@ The app chooses per node what to seal, and per new version: `create_folder`
 and `create_file` with a sealed name (every later rename seals the new name
 too), and the content, comment and author of every new version. Each
 operation that adds a version (`write`, a streamed write,
-`create_file_with_content`, `revert`) takes a **sealing**:
+`create_file_with_content`, `revert`, `import` for every version it
+writes, 2.13) takes a **sealing**:
 
 | Sealing | The new version is sealed |
 |---|---|
@@ -629,7 +630,10 @@ Operations:
   uses the data key, that the key's `key_id` is still in `encryption_keys`.
   If another connection has rekeyed, it forgets the key and the operation
   fails with `LOCKED`, so nothing is ever sealed with a key that no wrapping
-  holds.
+  holds. A reader of sealed content (2.4) opened before is not such an
+  operation: the new data key sealed its content again, under another hash,
+  so its next read fails with the language's content-changed error, as for
+  any content that went while it was read, not with `LOCKED`.
 - `remove_key(id)` removes one wrapping; the last one cannot be removed.
   Whoever had the data key keeps access to existing copies of the file, and
   to this one if they kept the data key.
@@ -744,15 +748,51 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   bytes, as a depth-first walk. The conformance tests rely on this order.
 - `import(path, format, into)` adds what the folder or archive holds to a
   folder of the container, in one transaction: all of it or nothing. Folders
-  that exist are reused. Every file gets one version, with a media type the
-  app chooses (by default `application/octet-stream`). Names follow 2.2, so an
+  that exist are reused. Every file entry writes one version, with a media
+  type the app chooses (by default `application/octet-stream`; the app's
+  callback runs before the transaction, for new and updated files alike)
+  and the import's `author` and `comment`, if given, as `write` takes them.
+  Names follow 2.2, so an
   entry such as `../x` fails with `INVALID_NAME`; a file whose name is taken
-  fails with `NAME_TAKEN`. An archive path is split at `/`. One leading `/`
+  fails with `NAME_TAKEN`, unless `update_existing` lets the entry update
+  that file (below). `import` returns the number of files it created or
+  updated. An archive path is split at `/`. One leading `/`
   is dropped, so `/a.txt` lands in `into` and `/` alone names `into` itself.
   A trailing `/` marks a folder entry. An empty part in between, as in
   `a//b`, fails with `INVALID_NAME`.
-  Symbolic links are skipped. With `sealed`, names
-  and content are sealed.
+  Every entry that is neither a regular file nor a folder is skipped: in a
+  folder of the file system, symbolic links, FIFOs, sockets and devices
+  (none is read or followed). A ZIP file or an SQLite Archive that cannot
+  be read (no permission, a directory) fails with the language's I/O error,
+  the same for both. A folder to import that does not exist, or a path to
+  it that is a file, fails with the language's ordinary file-system error
+  for that (not found; not a directory, `ENOTDIR`). On a container opened
+  read-only, every import
+  fails with SQLite's read-only error before anything else: before the
+  target's checks and before the folder or archive is read, so a missing
+  archive, a file that is no archive and a valid one all give that error.
+- **Updating files on import.** With `update_existing` (off by default), a
+  file entry whose name a file in its folder holds, one that is not
+  soft-deleted, gives that file a new version instead of failing: exactly
+  `write` of that file (2.3) with the import's sealing, author, comment and
+  media type, so with its checks (`NOT_WRITABLE`; `LOCKED` for a sealed
+  current version without the key; …), the new version as a child of the
+  head, and pruning per `keep_copies`. Like `write`, it adds a version also
+  when the content is the same. A file entry whose name a folder holds, and
+  a folder entry whose name a file holds, still fail with `NAME_TAKEN`. A
+  file in the trash is not updated: its name is free, so the entry makes a
+  new file. A file entry that comes twice in one archive makes the file,
+  then updates it. So a whole folder can be brought up to date at once: a
+  failure at any entry undoes the updates before it too, the versions their
+  pruning removed included. An update draws one ID, for its version.
+- **Sealing on import.** `sealed` seals the names of the folders and files
+  the import makes and the content, comment and author of every version it
+  writes. Without `sealed`, `sealing` (2.11) chooses for the versions alone:
+  like the current version (the default; a new file has none, so its
+  version is plain), sealed, or plain. So `sealing` sealed gives plain
+  names with sealed content, and plain writes plain content also over a
+  sealed current version, without the key. An update keeps the stored name
+  of the file it updates.
 - ZIP files are read and written with stored or deflated entries and UTF-8
   names; ZIP64 and encrypted entries are not supported. A writer sets the
   UTF-8 flag (0x800) for every name that is not plain ASCII. A name longer
@@ -792,14 +832,17 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   other modes than folder (`0o040000`), regular file (`0o100000`) and
   symbolic link are skipped like links: no type bits (mode 0), FIFOs,
   devices and sockets.
-- **Check order of an import.** First the archive is opened and its directory
+- **Check order of an import.** First, on a container opened read-only,
+  SQLite's read-only error. Then the archive is opened and its directory
   read: a folder that does not exist or is not a folder; for a ZIP file the
   end record and directory (ZIP64, encrypted entries, a name not UTF-8
   despite its flag, an unsupported compression method, bytes in the
   directory that are not one of the entries the end record counts, a folder
   entry with a size or another method); for an SQLite
-  Archive a file that is not one, no `sqlar` table, a `mode`, `mtime` or `sz`
-  of the wrong type (all damaged). Then the target: `NOT_FOUND`,
+  Archive a file that is not one (also a readable file that is not an
+  SQLite database), no `sqlar` table, a `mode`, `mtime` or `sz` of the
+  wrong type (all damaged). An archive that cannot be read fails here with
+  the I/O error. Then the target: `NOT_FOUND`,
   `NOT_A_FOLDER`. Then what the archive declares as a whole: sizes, ranges,
   overlaps, a CRC-32 of 0 on content, and local headers and data descriptors
   that do not repeat the directory (damaged). What the directory and end
@@ -809,8 +852,17 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   Archive; in a folder each folder before what is inside it, a folder's
   entries by the bytes of their names), each with the checks of
   `create_folder` or `create_file` (3.3; a target in the trash fails here
-  with `IN_TRASH`) and then its content (a CRC-32 that does not match or bad
-  deflate data is damaged).
+  with `IN_TRASH`), then, for a file, its content (a CRC-32 that does not
+  match or bad deflate data is damaged) and the checks of `write` (3.3) on
+  the new file. Damage to content of at most a chunk, and a declared size
+  too large to store, count before those checks; longer content is hashed
+  as their last, so its damage counts after them. With `update_existing`,
+  a file entry first runs the checks of `create_file` that come before
+  `NAME_TAKEN` (name.free), without those of the new ID: they decide
+  whether its name can be looked up, as comparing a plain name with a
+  sealed one needs the key. If a file holds the name, its content and the
+  checks of `write` on that file follow, in the same way; otherwise the
+  rest of the checks of `create_file`, as without the option.
   The import is one transaction: a failure at any point leaves the container
   as it was.
 - `export_clean_copy(path, history)` writes a copy to share (R11): without
@@ -821,10 +873,11 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   its free pages hold nothing. Sealed values stay sealed with the same keys.
 
 Exchange is outside the Lean model's operations, but an import is a sequence
-of them: `create_folder` and `create_file` for each entry, then `write`.
+of them: `create_folder` and `create_file` for each entry, then `write`;
+with `update_existing`, `write` alone for a file whose name is taken.
 `conformance/exchange.json` imports ZIP files and SQLite Archives built byte
 by byte from these rules, damaged ones included, and folders it describes,
-with and without sealing, and checks what an export writes, also of sealed
+with and without sealing and updates of existing files, and checks what an export writes, also of sealed
 content and of a crafted file too large for ZIP (8.4).
 
 ### 2.14 Extension tables and full-text search
@@ -938,7 +991,7 @@ the row says so, by unit tests); 📐 designed in this document, not implemented
 | Area | Operation | Status |
 |---|---|---|
 | Container | `create`, `open` (with the checks of rules R8–R10), `close`, `info` | ✅ |
-| Container | `open` read-only: the file opens in SQLite's read-only mode with `query_only` on, so every write fails with the driver's error before it changes anything (a streamed write before it reads its source), and the file is never written, also not by `close` switching it back from WAL; `open_app_connection` then opens read-only connections and refuses its WAL option; unit-tested | ✅ |
+| Container | `open` read-only: the file opens in SQLite's read-only mode with `query_only` on, so every write, `compact` included, fails with the driver's read-only error (`SQLITE_READONLY`) before its own checks and before it changes anything; a streamed write or creation with content fails so before it reads its source, an `import` before it checks its target or reads its archive or folder. The file is never written, also not by `close` switching it back from WAL; `open_app_connection` then opens read-only connections and refuses its WAL option; unit-tested | ✅ |
 | Container | `check` (integrity, foreign keys, unreachable nodes, orphaned blobs, damaged content, missing optimisation indexes), `repair` (also creates those indexes), `compact` (incremental vacuum); unit-tested, not in the conformance tests | ✅ |
 | Container | `check` reports a registered extension table that does not exist (`missing_extension_table`), a table `x_…` that is not registered (`unregistered_extension_table`) and a foreign key that breaks R12 (`extension_foreign_key`); it checks foreign keys table by table, so that a table SQLite refuses to check ("foreign key mismatch") is reported as `foreign_key` rather than failing the check; unit-tested | ✅ |
 | Container | `check` reports text in the core tables that is not UTF-8 and that operations read strictly (`invalid_text`, R10), one finding per value; `open.json` damages each such column | ✅ |
@@ -970,6 +1023,7 @@ the row says so, by unit tests); 📐 designed in this document, not implemented
 | Signatures | CMS signatures (2.10) | 📐 |
 | Exchange | `export` and `import` (folder, ZIP, `sqlar`) (2.13) | ✅ |
 | Exchange | Sealed import and export (2.13) | ✅ |
+| Exchange | `import` with `update_existing` (a new version for each file whose name is taken), `sealing` for content alone, `author` and `comment` (2.13) | ✅ |
 | Exchange | `export_clean_copy`; unit-tested | ✅ |
 
 Every implementation also has a canonical **dump** of a container's state as
@@ -1126,7 +1180,10 @@ the generator lists the pairs no state reaches, with the reason.
 
 `import` checks the archive's directory (damaged), `NOT_FOUND` (target),
 `NOT_A_FOLDER`, the archive as a whole (damaged), then per entry the checks of
-`create_folder` or `create_file` and its content (damaged); details in 2.13.
+`create_folder` or `create_file`, its content (damaged) and the checks of
+`write`. With `update_existing`, a file entry whose name a file holds runs
+the checks of `create_file` only up to the name check, then its content
+and the checks of `write` on that file; details in 2.13.
 
 ## 4. Data model
 
@@ -1464,8 +1521,29 @@ rows and the version commit together or not at all. The callback's
 statements bypass the library's checks, so each library holds them to one
 line, the same in all four:
 
-- one statement per call; a string with several is refused before any of
-  it runs;
+- exactly one statement per call, refused before anything after the first
+  statement is compiled (compiling a `PRAGMA` already applies it), and
+  before any of it runs, if the text holds a NUL character anywhere (SQLite
+  would stop reading at it), starts with an empty statement (`;INSERT …`,
+  `  ; SELECT 1`), or holds anything but white space and comments after
+  the first statement's `;` (a second `;` too). White space is what
+  SQLite's tokenizer takes as such: space, tab, line feed, form feed and
+  carriage return, not a vertical tab. Text with only white space and
+  comments holds no statement and is refused too. White space before the
+  first statement also follows the tokenizer, which reads a run of white
+  space that starts with one of those characters and may go on with
+  vertical tabs too: ` \vSELECT 1` runs, ` \vVACUUM` is refused like
+  `VACUUM`, and `\vSELECT 1` is refused, as SQLite cannot read it;
+- parameters by position only: `?` and `?NNN`. A named parameter (`:a`,
+  `@a`, `$a`, `#a`, Tcl's forms such as `$a(x)` and `$a::b` included) is refused
+  before anything after the first statement is compiled, and so is a value
+  that the language passes by name (Go's `sql.Named`, rusqlite's named
+  parameters);
+- exactly as many parameter values as the statement takes
+  (`sqlite3_bind_parameter_count`), too few or too many, and each one a
+  value the binding takes: a value that cannot be bound (a kind the
+  language's binding does not know, text it cannot pass to SQLite, a name
+  it cannot find) is refused too;
 - reads only of ordinary tables of the `main` database (no view, no
   temporary table, no attached database), and of these any except the
   search index: `cache_search` and every table whose name starts with
@@ -1834,7 +1912,7 @@ implementation before the next.
 | Copies | ✅ | Partly | 107 cases, 4,595 steps | ✅ | ✅ | ✅ | ✅ |
 | Signatures (Ed25519) | ✅ | Partly | 108 cases, 4,119 steps | ✅ | ✅ | ✅ | ✅ |
 | Metadata: node properties, extension tables, search (2.8, 2.14) | ✅ | Partly | 115 cases, 4,270 steps | ✅ | ✅ | ✅ | ✅ |
-| Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 215 cases, 612 steps (127 ZIP imports, 50 SQLite Archive imports, 9 folder imports, 29 exports) | ✅ | ✅ | ✅ | ✅ |
+| Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 242 cases, 783 steps (147 ZIP imports, 53 SQLite Archive imports, 11 folder imports, 31 exports) | ✅ | ✅ | ✅ | ✅ |
 | Opening damaged and foreign files (R8–R10, R12) | Setup as model operations | | 104 cases, 357 steps (51 `NOT_A_CONTAINER`, 8 `CORRUPT`, 5 `UNSUPPORTED_VERSION`, 40 that open) | ✅ | ✅ | ✅ | ✅ |
 | Cryptographic vectors (`crypto.json`) | | | 3 Ed25519, 27 Ed25519 verification, 2 HMAC, 1 HKDF, 1 XChaCha20-Poly1305, 2 Argon2id | ✅ | ✅ | ✅ | ✅ |
 

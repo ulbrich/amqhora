@@ -49,12 +49,13 @@ func (f openOnly) applyOpen(o *openOptions) { f(o) }
 
 // ReadOnly opens the file for reading only (SQLite's read-only mode and
 // PRAGMA query_only): whatever would change it fails with the driver's
-// error (a *sqlite.Error, SQLITE_READONLY), and the file is never written,
-// not even by housekeeping such as Close's switch back from WAL (rule R6).
-// A streamed write fails before it reads its source. Search fails too: it
-// brings its index up to date first, as it cannot tell that another
-// connection left it current. The connections of OpenAppDB are read-only
-// too, and WithWAL is refused.
+// error (a *sqlite.Error, SQLITE_READONLY) before its own checks, and the
+// file is never written, not even by housekeeping such as Close's switch
+// back from WAL (rule R6). A streamed write fails so before it reads its
+// source, an import before it checks its target or reads its archive or
+// folder. Search fails too: it brings its index up to date first, as it
+// cannot tell that another connection left it current. The connections of
+// OpenAppDB are read-only too, and WithWAL is refused.
 func ReadOnly() OpenOption { return openOnly(func(o *openOptions) { o.readOnly = true }) }
 
 // WithCreatedBy sets meta.created_by of a new container (default:

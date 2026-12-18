@@ -178,7 +178,7 @@ counted `fsync` calls.
 6. **WAL by default** (`wal = false` in `[containers]` to turn it off): see
    the mixed table. The server closes the library's connection last, so that the file goes back
    to `DELETE` when it stops, as R6 requires of a file at rest.
-7. **The ETag in the version's transaction** (`write_from_with`): one
+7. **The ETag in the version's transaction** (the `transaction` option of a streamed `write`): one
    commit per PUT, and no version without its ETag.
 8. **Group commit.** Writes at the same time share a transaction, each in a
    savepoint of its own, so a failed write leaves the others; queued SQL
@@ -196,6 +196,6 @@ counted `fsync` calls.
 
 | Change | Where | Expected effect |
 |---|---|---|
-| Staging without a temporary table for small content | library | `write_from` about 2× |
+| Staging without a temporary table for small content | library | a streamed `write` about 2× |
 | A queue that S3 writes share with SQL | amqhorad, library | fairer split of the one writer in mixed loads |
 | A run of the current build, `native` included, on a machine that stays awake | bench | tables for the current build, and rates on a real disk |

@@ -15,7 +15,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use amqhora::testing::OpenOptionsExt;
 use amqhora::{
     Archive, CheckOptions, CleanCopyOptions, Code, Container, CreateOptions, Error, FileOptions, Id, IdSource,
-    ImportOptions, Node, OpenOptions, SystemClock, UuidV7Source, VersionOptions,
+    ImportOptions, Node, OpenOptions, Sealing, SystemClock, UuidV7Source, VersionOptions,
 };
 use common::{FixedClock, code};
 use flate2::Compression;
@@ -469,6 +469,47 @@ fn import_large_entries_chunk_by_chunk() {
     assert_eq!(c.maintenance().check(CheckOptions::new().content(true)).unwrap(), []);
 }
 
+// With update_existing and sealing like the current version, content is
+// staged before it is known which file is sealed: an update of a file with
+// sealed content is sealed, one of a file with plain content and a new file
+// plain, each hashed as it is stored, also over many chunks.
+#[test]
+fn import_updates_sealed_and_plain_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = exchange_container(dir.path(), "c.amqhora", options());
+    c.encryption().add_password("pw", "").unwrap();
+    let plain = c.create_file(Id::ROOT, "plain.txt", FileOptions::new()).unwrap();
+    c.write(plain, b"old plain", VersionOptions::new()).unwrap();
+    let sealed = c.create_file(Id::ROOT, "sealed.txt", FileOptions::new()).unwrap();
+    c.write(sealed, b"old sealed", VersionOptions::new().sealing(Sealing::Sealed)).unwrap();
+    let src = write_files(
+        &dir.path().join("src"),
+        &[("plain.txt", "new plain content"), ("sealed.txt", "new sealed content"), ("new.txt", "new file")],
+    );
+    let options = ImportOptions::new().update_existing(true).comment("sync").author("me");
+    assert_eq!(c.import(&src, Archive::Folder, Id::ROOT, options).unwrap(), 3);
+    let head = |id: Id| c.versions(id).unwrap().pop().unwrap();
+    let new = c.node_at("new.txt").unwrap().id;
+    for (id, content, is_sealed) in
+        [(plain, "new plain content", false), (sealed, "new sealed content", true), (new, "new file", false)]
+    {
+        let v = head(id);
+        assert_eq!((v.sealed, v.comment.as_deref(), v.created_by.as_deref()), (is_sealed, Some("sync"), Some("me")));
+        assert_eq!(c.read(id).unwrap().unwrap(), content.as_bytes());
+    }
+    assert_eq!(c.versions(sealed).unwrap().len(), 2);
+    assert_eq!(c.maintenance().check(CheckOptions::new().content(true)).unwrap(), []);
+    // locked, the sealed file fails, and the plain one before it stays as it was
+    c.encryption().lock();
+    let options = ImportOptions::new().update_existing(true);
+    assert_eq!(code(c.import(&src, Archive::Folder, Id::ROOT, options)), Code::Locked);
+    assert_eq!(c.versions(plain).unwrap().len(), 2);
+    // plain on purpose needs no key, and unseals the file
+    let options = ImportOptions::new().update_existing(true).sealing(Sealing::Plain);
+    assert_eq!(c.import(&src, Archive::Folder, Id::ROOT, options).unwrap(), 3);
+    assert!(!head(sealed).sealed);
+}
+
 /// A value of an `sqlar` row.
 #[derive(Clone, Debug)]
 enum V {
@@ -627,6 +668,42 @@ fn import_sqlar_wrong_shape() {
     assert!(children(&c).is_empty(), "imported");
 }
 
+/// An archive that cannot be read fails with the same I/O error as a ZIP
+/// file and an SQLite Archive; a readable file that is neither is damaged.
+#[test]
+fn import_unreadable_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = exchange_container(dir.path(), "c.amqhora", options());
+    let import = |path: &Path, archive| c.import(path, archive, Id::ROOT, ImportOptions::new());
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let missing = dir.path().join("missing");
+    let mut unreadable = vec![(missing, io::ErrorKind::NotFound), (folder, io::ErrorKind::IsADirectory)];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.path().join("locked");
+        new_sqlar(&locked, &[]);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // the superuser reads it anyway
+        if fs::read(&locked).is_err() {
+            unreadable.push((locked, io::ErrorKind::PermissionDenied));
+        }
+    }
+    for (path, kind) in unreadable {
+        for archive in [Archive::Zip, Archive::Sqlar] {
+            assert_eq!(io_kind(import(&path, archive)), kind, "{archive:?} from {path:?}");
+        }
+    }
+    let text = dir.path().join("text");
+    fs::write(&text, "neither a ZIP file nor an SQLite database, but long enough to be taken for one ".repeat(20))
+        .unwrap();
+    for archive in [Archive::Zip, Archive::Sqlar] {
+        assert!(is_damaged(&import(&text, archive)), "{archive:?}");
+    }
+    assert!(children(&c).is_empty(), "imported");
+}
+
 #[test]
 fn export_unportable_names() {
     for name in ["a:b", "a\\b", "what?", "star*", "q\"", "<", ">", "pipe|", "dot.", "space ", "CON", "nul.txt"] {
@@ -670,6 +747,9 @@ fn export_target_survives() {
             let kind = io_kind(c.export(target, format, Id::ROOT));
             assert_eq!(kind, io::ErrorKind::AlreadyExists, "{format} to {}", target.display());
         }
+        // a path below a file cannot be checked: the file system's error
+        let kind = io_kind(c.export(taken.join("x"), format, Id::ROOT));
+        assert_eq!(kind, io::ErrorKind::NotADirectory, "{format} below a file");
         assert_eq!(fs::read(out.join("keep.txt")).unwrap(), b"mine", "{format} changed the folder");
         assert_eq!(fs::read(&taken).unwrap(), b"mine", "{format} changed the file");
     }

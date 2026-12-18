@@ -65,6 +65,27 @@ func (x *exchangeState) importStep(ctx context.Context, c *amqhora.Container, s 
 	if s.Sealed {
 		opts = append(opts, amqhora.ImportSealed())
 	}
+	if s.UpdateExisting {
+		opts = append(opts, amqhora.ImportUpdatingExisting())
+	}
+	switch s.Sealing {
+	case "sealed":
+		opts = append(opts, amqhora.ImportWithSealing(amqhora.SealingSealed))
+	case "plain":
+		opts = append(opts, amqhora.ImportWithSealing(amqhora.SealingPlain))
+	case "", "like_current":
+	default:
+		t.Fatalf("unknown sealing %q", s.Sealing)
+	}
+	if s.Comment != nil {
+		opts = append(opts, amqhora.ImportWithComment(*s.Comment))
+	}
+	if s.CreatedBy != nil {
+		opts = append(opts, amqhora.ImportWithAuthor(*s.CreatedBy))
+	}
+	if s.MediaType != "" {
+		opts = append(opts, amqhora.WithMediaTypeOf(func(string) string { return s.MediaType }))
+	}
 	files, err := c.Import(ctx, path, archiveFormats[s.Format], amqhora.MustParseID(s.Into), opts...)
 	if err == nil && (s.Files == nil || files != *s.Files) {
 		t.Fatalf("imported %d files, want %v", files, s.Files)

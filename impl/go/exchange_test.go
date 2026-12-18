@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -510,6 +511,39 @@ func TestImportSQLarWrongShape(t *testing.T) {
 	}
 }
 
+// An archive that cannot be read fails with the same I/O error as a ZIP file
+// and an SQLite Archive; a readable file that is not an SQLite database is a
+// damaged SQLite Archive.
+func TestImportSQLarThatCannotBeRead(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	c := exchangeContainer(t, dir, "c.amqhora")
+	unreadable := []string{filepath.Join(dir, "folder")}
+	check(t, os.Mkdir(unreadable[0], 0o755))
+	if runtime.GOOS != "windows" && os.Getuid() != 0 {
+		locked := filepath.Join(dir, "locked.sqlar")
+		newSQLar(t, locked, []any{"a", 0o100644, 0, 1, []byte("a")})
+		check(t, os.Chmod(locked, 0))
+		unreadable = append(unreadable, locked)
+	}
+	for _, path := range unreadable {
+		_, zipErr := c.Import(ctx, path, amqhora.ArchiveZIP, amqhora.RootID)
+		_, err := c.Import(ctx, path, amqhora.ArchiveSQLar, amqhora.RootID)
+		var pathErr *fs.PathError
+		if err == nil || errors.Is(err, amqhora.ErrDamagedArchive) || !errors.As(err, &pathErr) ||
+			zipErr == nil || err.Error() != zipErr.Error() {
+			t.Fatalf("%s: %v, as a ZIP file %v", filepath.Base(path), err, zipErr)
+		}
+	}
+	for name, data := range map[string]string{"text.sqlar": "not a database, only text\n", "empty.sqlar": ""} {
+		path := filepath.Join(dir, name)
+		check(t, os.WriteFile(path, []byte(data), 0o644))
+		if _, err := c.Import(ctx, path, amqhora.ArchiveSQLar, amqhora.RootID); !errors.Is(err, amqhora.ErrDamagedArchive) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}
+
 // A crafted sqlar whose names compare without case: each entry still gets its
 // own row's data, found by rowid, or by the exact name in a table without
 // rowid. A column named rowid does not get in the way.
@@ -645,6 +679,23 @@ func TestExportFromTrashOrFile(t *testing.T) {
 	src := writeFiles(t, filepath.Join(dir, "src"), map[string]string{"x": "x"})
 	if _, err := c.Import(ctx, src, amqhora.ArchiveFolder, f); !errors.Is(err, amqhora.ErrNotAFolder) {
 		t.Fatalf("import into a file: %v", err)
+	}
+}
+
+// A folder to import that does not exist, or is a file, fails with the file
+// system's error, as opening it as a folder gives it.
+func TestImportFolderThatIsNone(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	c := exchangeContainer(t, dir, "c.amqhora")
+	file := filepath.Join(dir, "file")
+	check(t, os.WriteFile(file, []byte("x"), 0o644))
+	for path, want := range map[string]error{filepath.Join(dir, "missing"): fs.ErrNotExist, file: syscall.ENOTDIR} {
+		_, err := c.Import(ctx, path, amqhora.ArchiveFolder, amqhora.RootID)
+		var pathErr *fs.PathError
+		if !errors.As(err, &pathErr) || pathErr.Path != path || !errors.Is(err, want) {
+			t.Fatalf("%s: %v", filepath.Base(path), err)
+		}
 	}
 }
 

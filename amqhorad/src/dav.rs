@@ -1,7 +1,10 @@
 //! The WebDAV personality, under `/dav/`: `/dav/` lists the buckets,
 //! `/dav/<bucket>/` is the root folder of the bucket's container. A PUT
-//! writes a new version; a DELETE moves to the trash. Dead properties
-//! (PROPPATCH) are node properties ([`crate::deadprops`]).
+//! writes a new version; a DELETE moves to the trash, a folder as one item
+//! with all inside. Dead properties (PROPPATCH) are node properties
+//! ([`crate::deadprops`]). Finder's housekeeping files that the container
+//! does not hold are kept in memory ([`crate::finder`]), unless the server
+//! keeps them.
 
 use std::io::{self, Read, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +26,10 @@ use crate::access::Who;
 use crate::conditions::{Conditions, Tag};
 use crate::copies::{self, Replace};
 use crate::deadprops;
+use crate::finder::{self, Scratch};
 use crate::locks;
-use crate::objects::{self, Headers, ObjectError, Parents, Spooled};
+use crate::objects::{self, Headers, ObjectError, ObjectInfo, Parents, Spooled};
+use crate::placeholders::Placeholders;
 use crate::store::{Bucket, KeyGuard, Store, StoreError};
 use crate::streams;
 
@@ -36,6 +41,12 @@ pub struct AmqhoraFs {
     pub(crate) who: Who,
     /// What dav-server does not hand over of the request.
     pub(crate) request: Arc<Request>,
+    /// Finder's housekeeping files of every account; `None` stores them in
+    /// the containers like any file.
+    pub(crate) scratch: Option<Arc<Scratch>>,
+    /// The empty files PUTs made, whose empty version the next PUT of
+    /// content replaces.
+    pub(crate) placeholders: Arc<Placeholders>,
 }
 
 /// What the file system needs of a request that dav-server does not pass
@@ -44,6 +55,14 @@ pub struct AmqhoraFs {
 pub struct Request {
     /// A COPY's source and destination.
     pub copying: Option<Copying>,
+    /// A MOVE's source and destination.
+    pub moving: Option<(DavPath, DavPath)>,
+    /// What the request moves to the trash whole: the path of a DELETE, the
+    /// destination of a COPY or MOVE (with `Overwrite: T`, which dav-server
+    /// checks). dav-server deletes a folder file by file, then the folder;
+    /// the server lists no files in it, so the folder goes as one item with
+    /// all inside, as the command line's `rm -r` moves it.
+    pub trashing: Option<DavPath>,
     /// A PUT's `Content-Type`.
     pub content_type: Option<String>,
     /// A PUT's `If-Match` and `If-None-Match`: dav-server checks them before
@@ -52,19 +71,26 @@ pub struct Request {
     pub conditions: Conditions,
     /// Set when that second check fails: the answer is 412.
     pub precondition_failed: AtomicBool,
-    /// Set when a COPY or MOVE would read sealed content or a sealed name
-    /// without the bucket's password: the answer is 403 for the whole
+    /// Set when a COPY or MOVE is refused as a whole: it would read sealed
+    /// content or a sealed name without the bucket's password, or it would
+    /// fail once its destination went to the trash
+    /// ([`AmqhoraFs::may_replace`]). The answer is 403 for the whole
     /// request, not a multistatus that names the destination.
-    pub sealed: AtomicBool,
+    pub refused: AtomicBool,
 }
 
 impl Request {
     /// `e` as WebDAV reports it, noting a refusal of what is sealed.
     fn copy_error(&self, e: ObjectError) -> FsError {
         if matches!(e, ObjectError::Sealed(_)) {
-            self.sealed.store(true, Ordering::Relaxed);
+            self.refused.store(true, Ordering::Relaxed);
         }
         e.into()
+    }
+
+    /// Whether `path` is what the request moves to the trash whole.
+    fn trashes(&self, path: &DavPath) -> bool {
+        self.trashing.as_ref().is_some_and(|t| trim(t.as_bytes()) == trim(path.as_bytes()))
     }
 }
 
@@ -238,6 +264,424 @@ impl AmqhoraFs {
         let text = std::str::from_utf8(path.as_bytes()).ok()?.trim_matches('/');
         (!text.is_empty() && !text.contains('/')).then(|| text.to_string())
     }
+
+    /// Before a COPY or MOVE moves its destination `path` to the trash
+    /// (`Overwrite: T`): refuses (403, with nothing changed) what would fail
+    /// once the destination is gone, so that a refused COPY or MOVE changes
+    /// nothing, as a refused CopyObject does. Refused are a source in the
+    /// destination, which would go with it; a MOVE of the root folder, or of
+    /// a folder into itself; content or a name the copy cannot read without
+    /// the source bucket's password; a MOVE to another bucket of a source
+    /// protected against deletion, here or anywhere inside; and a result more
+    /// than 255 levels deep (SPECIFICATION R13).
+    async fn may_replace(&self, path: &DavPath) -> FsResult<()> {
+        let (from, to, moving, deep) = match (&self.request.copying, &self.request.moving) {
+            (Some(c), _) => (&c.from, &c.to, false, c.deep),
+            (None, Some((from, to))) => (from, to, true, true),
+            (None, None) => return Ok(()),
+        };
+        if trim(to.as_bytes()) != trim(path.as_bytes()) {
+            return Ok(());
+        }
+        let refuse = || {
+            self.request.refused.store(true, Ordering::Relaxed);
+            FsError::Forbidden
+        };
+        let (Place::In(src, from_key), Place::In(dst, to_key)) = (self.place(from)?, self.place(to)?) else {
+            return Err(refuse());
+        };
+        if to_key.is_empty() {
+            return Ok(()); // a bucket, which no COPY or MOVE replaces
+        }
+        // nothing to look at in memory, and no depth there
+        let kept_target = self.kept(&dst, &to_key).await?.is_some();
+        if self.kept(&src, &from_key).await?.is_some() {
+            if !kept_target && objects::parse_key(&to_key)?.folders.len() + 1 > copies::MAX_DEPTH {
+                return Err(refuse());
+            }
+            return Ok(());
+        }
+        let same = Arc::ptr_eq(&src, &dst);
+        let (source, target) = (from_key.as_bytes(), to_key.as_bytes());
+        if (moving && from_key.is_empty()) || (same && (under(source, target) || moving && under(target, source))) {
+            return Err(refuse());
+        }
+        let request = self.request.clone();
+        blocking(move || {
+            let node = node_at(&src, &from_key)?;
+            // all of it arrives, but for a folder copied with `Depth: 0`;
+            // a MOVE within a bucket reads none of it
+            let whole = deep || node.kind == Kind::File;
+            let found = copies::survey(&src, &node, whole && !(moving && same)).map_err(|e| request.copy_error(e))?;
+            let depth = match kept_target {
+                true => 0,
+                false => objects::parse_key(&to_key)?.folders.len() + 1 + if whole { found.height } else { 0 },
+            };
+            if (moving && !same && found.protected) || depth > copies::MAX_DEPTH {
+                request.refused.store(true, Ordering::Relaxed);
+                return Err(FsError::Forbidden);
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// A path that Finder's housekeeping keeps in memory ([`crate::finder`]).
+struct Kept {
+    scratch: Arc<Scratch>,
+    /// Whether it is the first housekeeping name of its path, in a folder
+    /// of the container; otherwise its folder is kept in memory too.
+    top: bool,
+}
+
+/// The folder of `key` in the container: `NotFound` if it is not there or
+/// is a file.
+fn container_folder(b: &Bucket, key: &str) -> FsResult<()> {
+    let parent = key.rsplit_once('/').map_or("", |(p, _)| p);
+    match node_at(b, parent)? {
+        n if n.kind == Kind::File => Err(FsError::NotFound),
+        _ => Ok(()),
+    }
+}
+
+/// The content of the file at `key`, for a copy into memory: `Forbidden`
+/// for a folder or content sealed without the bucket's password,
+/// `InsufficientStorage` for more than `max` bytes.
+fn read_whole(b: &Bucket, key: &str, max: u64) -> FsResult<Bytes> {
+    let node = node_at(b, key)?;
+    if node.kind != Kind::File {
+        return Err(FsError::Forbidden);
+    }
+    let info = objects::info(b, &node)?;
+    if info.sealed && !b.sealed {
+        return Err(FsError::Forbidden);
+    }
+    if info.size > max {
+        return Err(FsError::InsufficientStorage);
+    }
+    let mut out = Vec::new();
+    let mut r =
+        b.container.open_reader(node.id, objects::read_options(info.version, None)).map_err(|e| library_error(&e))?;
+    r.read_to_end(&mut out).map_err(|e| io_error(&e))?;
+    Ok(out.into())
+}
+
+impl AmqhoraFs {
+    /// Whose housekeeping files a request sees: the account's access key,
+    /// or `""` when the server serves without keys.
+    fn owner(&self) -> &str {
+        match &self.who {
+            Who::Anyone => "",
+            Who::Account(a) => &a.access_key,
+        }
+    }
+
+    /// Whether `key` of `b` is kept in memory: one of its names is a
+    /// housekeeping name ([`finder::is_housekeeping`]) that the container
+    /// does not hold at that place. A name the container holds stays a
+    /// normal file or folder.
+    async fn kept(&self, b: &Arc<Bucket>, key: &str) -> FsResult<Option<Kept>> {
+        let Some(scratch) = self.scratch.clone() else { return Ok(None) };
+        if !key.split('/').any(finder::is_housekeeping) {
+            return Ok(None);
+        }
+        use amqhora::Code;
+        let (b, key) = (b.clone(), key.to_string());
+        let first = blocking(move || {
+            let names: Vec<&str> = key.split('/').collect();
+            for (i, name) in names.iter().enumerate() {
+                if !finder::is_housekeeping(name) {
+                    continue;
+                }
+                match b.reader().container.node_at(&names[..=i].join("/")) {
+                    Ok(_) => {}
+                    // a name the format refuses, such as `Icon\r`, is never stored
+                    Err(e) if matches!(e.code(), Some(Code::NotFound | Code::NotAFolder | Code::InvalidName)) => {
+                        return Ok(Some(i + 1 == names.len()));
+                    }
+                    Err(e) => return Err(library_error(&e)),
+                }
+            }
+            Ok(None)
+        })
+        .await?;
+        Ok(first.map(|top| Kept { scratch, top }))
+    }
+
+    /// Checks that the folder of a new kept path at `key` of `b` is there.
+    async fn kept_parent(&self, k: &Kept, b: &Arc<Bucket>, key: &str) -> FsResult<()> {
+        if k.top {
+            let (b, key) = (b.clone(), key.to_string());
+            return blocking(move || container_folder(&b, &key)).await;
+        }
+        let parent = key.rsplit_once('/').map_or("", |(p, _)| p);
+        match k.scratch.get(self.owner(), &b.name, parent) {
+            Some(i) if i.content.is_none() => Ok(()),
+            _ => Err(FsError::NotFound),
+        }
+    }
+
+    /// The content of a kept file: `NotFound` if it is not there,
+    /// `Forbidden` for a folder.
+    fn kept_content(&self, k: &Kept, b: &Bucket, key: &str) -> FsResult<Bytes> {
+        k.scratch.get(self.owner(), &b.name, key).ok_or(FsError::NotFound)?.content.ok_or(FsError::Forbidden)
+    }
+
+    /// Opens a file kept in memory, with the checks of a file in the
+    /// container.
+    async fn open_kept(
+        &self,
+        k: Kept,
+        b: &Arc<Bucket>,
+        key: String,
+        options: OpenOptions,
+    ) -> FsResult<Box<dyn DavFile>> {
+        let writing = options.write || options.append;
+        let existing = k.scratch.get(self.owner(), &b.name, &key);
+        match (&existing, writing) {
+            (Some(i), true) if i.content.is_none() => return Err(FsError::Exists),
+            (Some(i), false) if i.content.is_none() => return Err(FsError::Forbidden),
+            (None, false) => return Err(FsError::NotFound),
+            (None, true) if !options.create && !options.create_new => return Err(FsError::NotFound),
+            (Some(_), true) if options.create_new => return Err(FsError::Exists),
+            (None, true) => self.kept_parent(&k, b, &key).await?,
+            _ => {}
+        }
+        let now = SystemTime::now();
+        let mut meta =
+            existing.as_ref().map_or(Meta { len: 0, modified: now, created: now, dir: false, etag: None }, Meta::kept);
+        let mut data = existing.and_then(|i| i.content).map(|c| c.to_vec()).unwrap_or_default();
+        let fresh = meta.etag.is_none();
+        if writing && options.truncate {
+            data.clear();
+            meta.len = 0;
+        }
+        Ok(Box::new(KeptFile {
+            scratch: k.scratch,
+            owner: self.owner().to_string(),
+            bucket: b.name.clone(),
+            path: key,
+            top: k.top,
+            data,
+            meta,
+            pos: 0,
+            writing,
+            // a PUT replaces the content, also with none
+            dirty: writing && (options.truncate || fresh),
+            append: options.append,
+        }) as Box<dyn DavFile>)
+    }
+
+    /// A COPY (of a file) or MOVE (`moving`) from `from_key` of `src` to
+    /// `to_key` of `dst` when either is kept in memory; `None` when both
+    /// are in the container. Kept to kept moves or copies in memory. A kept
+    /// file onto a normal name is written to the container as a new file,
+    /// as a PUT writes it. A stored file onto a housekeeping name is read
+    /// into memory, and a MOVE then moves it to the trash, as a DELETE
+    /// does. A folder crosses neither way ([`Self::moves_a_folder_across`]).
+    async fn kept_copy(
+        &self,
+        src: &Arc<Bucket>,
+        from_key: &str,
+        dst: &Arc<Bucket>,
+        to_key: &str,
+        moving: bool,
+    ) -> FsResult<Option<FsResult<()>>> {
+        let (from, to) = (self.kept(src, from_key).await?, self.kept(dst, to_key).await?);
+        let owner = self.owner();
+        let done = match (from, to) {
+            (None, None) => return Ok(None),
+            (Some(k), Some(t)) if moving => match self.kept_parent(&t, dst, to_key).await {
+                Ok(()) => k.scratch.rename(owner, (&src.name, from_key), (&dst.name, to_key), t.top),
+                Err(e) => Err(e),
+            },
+            (Some(k), Some(t)) => {
+                async {
+                    let content = self.kept_content(&k, src, from_key)?;
+                    self.kept_parent(&t, dst, to_key).await?;
+                    t.scratch.put_file(owner, &dst.name, to_key, t.top, content).map(|_| ())
+                }
+                .await
+            }
+            (Some(k), None) => {
+                async {
+                    let content = self.kept_content(&k, src, from_key)?;
+                    let (dst, key) = (dst.clone(), to_key.to_string());
+                    blocking(move || {
+                        container_folder(&dst, &key)?;
+                        objects::put(
+                            &dst,
+                            &key,
+                            content.reader(),
+                            None,
+                            &Headers::default(),
+                            None,
+                            &Conditions::default(),
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+                    if moving {
+                        k.scratch.remove(owner, &src.name, from_key);
+                    }
+                    Ok(())
+                }
+                .await
+            }
+            (None, Some(t)) => {
+                async {
+                    let (b, key, max) = (src.clone(), from_key.to_string(), t.scratch.limits().max_bytes);
+                    let content = blocking(move || read_whole(&b, &key, max)).await?;
+                    self.kept_parent(&t, dst, to_key).await?;
+                    t.scratch.put_file(owner, &dst.name, to_key, t.top, content)?;
+                    if moving {
+                        let (b, key) = (src.clone(), from_key.to_string());
+                        let gone = blocking(move || {
+                            objects::delete(&b, &key, &Parents::Keep).map(|_| ()).map_err(FsError::from)
+                        })
+                        .await;
+                        if gone.is_err() {
+                            t.scratch.remove(owner, &dst.name, to_key);
+                        }
+                        gone?;
+                    }
+                    Ok(())
+                }
+                .await
+            }
+        };
+        Ok(Some(done))
+    }
+
+    /// Whether the request is a COPY or MOVE of a folder between memory and
+    /// the container, either way, or of a kept folder onto a bucket:
+    /// refused (403) before anything changes. A file crosses: a kept one
+    /// becomes a file of the container, a stored one goes into memory.
+    pub async fn moves_a_folder_across(&self) -> bool {
+        let (from, to) = match (&self.request.copying, &self.request.moving) {
+            (Some(c), _) => (&c.from, &c.to),
+            (None, Some((from, to))) => (from, to),
+            (None, None) => return false,
+        };
+        let Ok(Place::In(src, from_key)) = self.place(from) else { return false };
+        if from_key.is_empty() {
+            return false;
+        }
+        let Ok(source) = self.kept(&src, &from_key).await else { return false };
+        // a bucket, which a COPY may make, is no housekeeping
+        let target = match self.place(to) {
+            _ if Self::bucket_name(to).is_some() => Ok(None),
+            Ok(Place::In(dst, to_key)) => self.kept(&dst, &to_key).await,
+            _ => return false,
+        };
+        let Ok(target) = target else { return false };
+        match (source, target) {
+            (Some(k), None) => k.scratch.get(self.owner(), &src.name, &from_key).is_some_and(|i| i.content.is_none()),
+            (None, Some(_)) => {
+                blocking(move || Ok(node_at(&src, &from_key)?.kind != Kind::File)).await.unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// An open file kept in memory ([`crate::finder`]): read and written
+/// whole, kept when it is flushed.
+struct KeptFile {
+    scratch: Arc<Scratch>,
+    owner: String,
+    bucket: String,
+    path: String,
+    top: bool,
+    data: Vec<u8>,
+    meta: Meta,
+    pos: u64,
+    writing: bool,
+    dirty: bool,
+    append: bool,
+}
+
+impl std::fmt::Debug for KeptFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeptFile").field("path", &self.path).field("pos", &self.pos).finish_non_exhaustive()
+    }
+}
+
+impl KeptFile {
+    fn write_all(&mut self, data: &[u8]) -> FsResult<()> {
+        if !self.writing {
+            return Err(FsError::Forbidden);
+        }
+        if self.append {
+            self.pos = self.data.len() as u64;
+        }
+        let end = self.pos.saturating_add(data.len() as u64);
+        // refused as it comes, so that a large upload never fills memory
+        if end > self.scratch.limits().max_bytes {
+            return Err(FsError::InsufficientStorage);
+        }
+        let (start, end) = (self.pos as usize, end as usize);
+        if self.data.len() < end {
+            self.data.resize(end, 0);
+        }
+        self.data[start..end].copy_from_slice(data);
+        self.pos = end as u64;
+        self.meta.len = self.data.len() as u64;
+        self.dirty = true;
+        Ok(())
+    }
+}
+
+impl DavFile for KeptFile {
+    fn metadata(&mut self) -> FsFuture<'_, Box<dyn DavMetaData>> {
+        let meta = self.meta.clone();
+        async move { Ok(Box::new(meta) as Box<dyn DavMetaData>) }.boxed()
+    }
+
+    fn write_buf(&mut self, mut buf: Box<dyn Buf + Send>) -> FsFuture<'_, ()> {
+        let data = buf.copy_to_bytes(buf.remaining());
+        async move { self.write_all(&data) }.boxed()
+    }
+
+    fn write_bytes(&mut self, buf: Bytes) -> FsFuture<'_, ()> {
+        async move { self.write_all(&buf) }.boxed()
+    }
+
+    fn read_bytes(&mut self, count: usize) -> FsFuture<'_, Bytes> {
+        let start = (self.pos as usize).min(self.data.len());
+        let end = start.saturating_add(count).min(self.data.len());
+        self.pos = end as u64;
+        let data = Bytes::copy_from_slice(&self.data[start..end]);
+        async move { Ok(data) }.boxed()
+    }
+
+    fn seek(&mut self, pos: SeekFrom) -> FsFuture<'_, u64> {
+        async move {
+            let new = match pos {
+                SeekFrom::Start(n) => Some(n),
+                SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+                SeekFrom::End(d) => self.meta.len.checked_add_signed(d),
+            };
+            self.pos = new.ok_or(FsError::GeneralFailure)?;
+            Ok(self.pos)
+        }
+        .boxed()
+    }
+
+    fn flush(&mut self) -> FsFuture<'_, ()> {
+        async move {
+            if !self.dirty {
+                return Ok(());
+            }
+            let content = Bytes::copy_from_slice(&self.data);
+            let item = self.scratch.put_file(&self.owner, &self.bucket, &self.path, self.top, content)?;
+            self.meta = Meta::kept(&item);
+            self.dirty = false;
+            Ok(())
+        }
+        .boxed()
+    }
 }
 
 /// Holds `ak` of `a` and `bk` of `b`, in the order of bucket name and key,
@@ -277,6 +721,17 @@ struct Meta {
 impl Meta {
     fn dir(modified: SystemTime) -> Meta {
         Meta { len: 0, modified, created: modified, dir: true, etag: None }
+    }
+
+    /// A file or folder kept in memory.
+    fn kept(item: &finder::Item) -> Meta {
+        Meta {
+            len: item.content.as_ref().map_or(0, |c| c.len() as u64),
+            modified: item.modified,
+            created: item.created,
+            dir: item.content.is_none(),
+            etag: item.content.as_ref().map(|_| format!("m{:x}", item.tag)),
+        }
     }
 
     fn of(b: &Bucket, node: &Node) -> FsResult<Meta> {
@@ -347,6 +802,10 @@ struct File {
     /// against its hash as it goes, as an S3 GET does.
     download: Option<Whole>,
     request: Arc<Request>,
+    /// Who writes, as [`AmqhoraFs::owner`], and the empty files of the
+    /// server's PUTs.
+    owner: String,
+    placeholders: Arc<Placeholders>,
 }
 
 /// A whole read: the download, what of its last piece is left, and where
@@ -525,17 +984,11 @@ impl DavFile for File {
             let content = SpoolReader { file: spool.file.clone(), pos: 0 };
             let (bucket, path, media_type) = (self.bucket.clone(), self.path.clone(), spool.media_type.clone());
             let request = self.request.clone();
+            let (owner, placeholders, file) = (self.owner.clone(), self.placeholders.clone(), self.read.map(|r| r.0));
             let info = blocking(move || {
                 let conditions = &request.conditions;
-                match objects::put(
-                    &bucket,
-                    &path,
-                    content,
-                    media_type.as_deref(),
-                    &Headers::default(),
-                    None,
-                    conditions,
-                ) {
+                let put = Put { bucket: &bucket, path: &path, media_type: media_type.as_deref(), conditions };
+                match put.write(content, &placeholders, &owner, file) {
                     Ok(info) => Ok(info),
                     Err(ObjectError::PreconditionFailed | ObjectError::NoSuchKey) if conditions.any() => {
                         request.precondition_failed.store(true, Ordering::Relaxed);
@@ -555,12 +1008,45 @@ impl DavFile for File {
     }
 }
 
+/// The write of a PUT.
+struct Put<'a> {
+    bucket: &'a Bucket,
+    path: &'a str,
+    media_type: Option<&'a str>,
+    conditions: &'a Conditions,
+}
+
+impl Put<'_> {
+    /// [`objects::put`] of `content`, by `owner`, to `file` as the PUT
+    /// opened it (`None`: a new file), with the key held while
+    /// `placeholders` looks at the file before and after.
+    fn write(
+        &self,
+        content: impl Read,
+        placeholders: &Placeholders,
+        owner: &str,
+        file: Option<Id>,
+    ) -> Result<ObjectInfo, ObjectError> {
+        let (b, path) = (self.bucket, self.path);
+        let key = objects::parse_key(path)?;
+        let _held = b.lock_key(path);
+        objects::check(b, path, self.conditions)?;
+        let found = placeholders.before(owner, b, file);
+        let info = objects::write(b, &key, content, self.media_type, &Headers::default(), None)?;
+        placeholders.after(owner, b, file.is_none(), found, &info);
+        Ok(info)
+    }
+}
+
 impl DavFileSystem for AmqhoraFs {
     fn open<'a>(&'a self, path: &'a DavPath, options: OpenOptions) -> FsFuture<'a, Box<dyn DavFile>> {
         async move {
             let Place::In(bucket, key) = self.place(path)? else { return Err(FsError::Forbidden) };
             if key.is_empty() {
                 return Err(FsError::Forbidden);
+            }
+            if let Some(k) = self.kept(&bucket, &key).await? {
+                return self.open_kept(k, &bucket, key, options).await;
             }
             let b = bucket.clone();
             let k = key.clone();
@@ -607,13 +1093,27 @@ impl DavFileSystem for AmqhoraFs {
                 None => (None, Meta { len: 0, modified: now, created: now, dir: false, etag: None }),
             };
             let request = self.request.clone();
-            let mut file =
-                File { bucket, path: key, read, meta, pos: 0, write: None, chunk: None, download: None, request };
+            let mut file = File {
+                bucket,
+                path: key,
+                read,
+                meta,
+                pos: 0,
+                write: None,
+                chunk: None,
+                download: None,
+                request,
+                owner: self.owner().to_string(),
+                placeholders: self.placeholders.clone(),
+            };
             if writing {
                 let spool = Spooled::new(&file.bucket).map_err(|e| io_error(&e))?;
                 let spool = Arc::new(std::sync::Mutex::new(spool));
                 let media_type = self.request.content_type.clone();
-                file.write = Some(Spool { file: spool.clone(), dirty: false, media_type, append: options.append });
+                // a PUT replaces the content, also with none: an empty
+                // version, as S3's PutObject writes it
+                let dirty = options.truncate;
+                file.write = Some(Spool { file: spool.clone(), dirty, media_type, append: options.append });
                 if let (Some((id, version)), false) = (file.read, options.truncate) {
                     // a partial write keeps the rest of the content
                     let b = file.bucket.clone();
@@ -636,6 +1136,11 @@ impl DavFileSystem for AmqhoraFs {
 
     fn read_dir<'a>(&'a self, path: &'a DavPath, _meta: ReadDirMeta) -> FsFuture<'a, FsStream<Box<dyn DavDirEntry>>> {
         async move {
+            // dav-server lists a folder to delete it file by file: it finds
+            // none, and the folder goes whole ([`Request::trashing`])
+            if self.request.trashes(path) {
+                return Ok(Box::pin(futures::stream::empty()) as FsStream<Box<dyn DavDirEntry>>);
+            }
             let entries: Vec<Box<dyn DavDirEntry>> = match self.place(path)? {
                 Place::Top => {
                     let (store, who) = (self.store.clone(), self.who.clone());
@@ -653,17 +1158,38 @@ impl DavFileSystem for AmqhoraFs {
                     .await?
                 }
                 Place::In(b, key) => {
-                    blocking(move || {
-                        let folder = node_at(&b, &key)?;
-                        if folder.kind == Kind::File {
-                            return Err(FsError::Forbidden);
+                    let kept_folder = self.kept(&b, &key).await?;
+                    if let Some(k) = &kept_folder {
+                        match k.scratch.get(self.owner(), &b.name, &key) {
+                            None => return Err(FsError::NotFound),
+                            Some(i) if i.content.is_some() => return Err(FsError::Forbidden),
+                            Some(_) => {}
                         }
+                    }
+                    // the account's housekeeping files in it, after those of
+                    // the container, which win a name both have
+                    let kept =
+                        self.scratch.as_ref().map(|s| s.children(self.owner(), &b.name, &key)).unwrap_or_default();
+                    blocking(move || {
                         let mut out = Vec::new();
-                        let view = b.reader();
-                        for child in view.container.children(folder.id).map_err(|e| library_error(&e))? {
-                            let Some(name) = child.name.clone() else { continue };
-                            let meta = Meta::of(&b, &child)?;
-                            out.push(Box::new(Entry { name, meta }) as Box<dyn DavDirEntry>);
+                        let mut names = std::collections::HashSet::new();
+                        if kept_folder.is_none() {
+                            let folder = node_at(&b, &key)?;
+                            if folder.kind == Kind::File {
+                                return Err(FsError::Forbidden);
+                            }
+                            let view = b.reader();
+                            for child in view.container.children(folder.id).map_err(|e| library_error(&e))? {
+                                let Some(name) = child.name.clone() else { continue };
+                                let meta = Meta::of(&b, &child)?;
+                                names.insert(name.clone());
+                                out.push(Box::new(Entry { name, meta }) as Box<dyn DavDirEntry>);
+                            }
+                        }
+                        for (name, item) in kept {
+                            if !names.contains(&name) {
+                                out.push(Box::new(Entry { name, meta: Meta::kept(&item) }) as Box<dyn DavDirEntry>);
+                            }
                         }
                         Ok(out)
                     })
@@ -679,7 +1205,10 @@ impl DavFileSystem for AmqhoraFs {
         async move {
             let meta = match self.place(path)? {
                 Place::Top => Meta::dir(SystemTime::now()),
-                Place::In(b, key) => blocking(move || Meta::of(&b, &node_at(&b, &key)?)).await?,
+                Place::In(b, key) => match self.kept(&b, &key).await? {
+                    Some(k) => Meta::kept(&k.scratch.get(self.owner(), &b.name, &key).ok_or(FsError::NotFound)?),
+                    None => blocking(move || Meta::of(&b, &node_at(&b, &key)?)).await?,
+                },
             };
             Ok(Box::new(meta) as Box<dyn DavMetaData>)
         }
@@ -736,6 +1265,13 @@ impl DavFileSystem for AmqhoraFs {
                 .await;
             }
             let Place::In(b, key) = self.place(path)? else { return Err(FsError::Exists) };
+            if let Some(k) = self.kept(&b, &key).await? {
+                if k.scratch.get(self.owner(), &b.name, &key).is_some() {
+                    return Err(FsError::Exists);
+                }
+                self.kept_parent(&k, &b, &key).await?;
+                return k.scratch.make_folder(self.owner(), &b.name, &key, k.top);
+            }
             let request = self.request.clone();
             let path = path.clone();
             blocking(move || {
@@ -780,6 +1316,20 @@ impl DavFileSystem for AmqhoraFs {
             if key.is_empty() {
                 return Err(FsError::Forbidden);
             }
+            if self.request.trashes(path) {
+                self.may_replace(path).await?;
+            }
+            if let Some(k) = self.kept(&b, &key).await? {
+                return match k.scratch.get(self.owner(), &b.name, &key) {
+                    None => Err(FsError::NotFound),
+                    Some(i) if i.content.is_some() => Err(FsError::Forbidden),
+                    Some(_) => {
+                        k.scratch.remove(self.owner(), &b.name, &key);
+                        Ok(())
+                    }
+                };
+            }
+            let (bucket, k) = (b.clone(), key.clone());
             blocking(move || {
                 let node = node_at(&b, &key)?;
                 if node.kind == Kind::File {
@@ -789,7 +1339,12 @@ impl DavFileSystem for AmqhoraFs {
                 b.container.trash().delete(node.id).map_err(|e| library_error(&e))?;
                 Ok(objects::settle(&b.container, node.parent, &Parents::Keep)?)
             })
-            .await
+            .await?;
+            // what the account kept in it goes too
+            if let Some(s) = &self.scratch {
+                s.remove(self.owner(), &bucket.name, &k);
+            }
+            Ok(())
         }
         .boxed()
     }
@@ -797,6 +1352,14 @@ impl DavFileSystem for AmqhoraFs {
     fn remove_file<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
         async move {
             let Place::In(b, key) = self.place(path)? else { return Err(FsError::Forbidden) };
+            if self.request.trashes(path) {
+                self.may_replace(path).await?;
+            }
+            if let Some(k) = self.kept(&b, &key).await? {
+                self.kept_content(&k, &b, &key)?;
+                k.scratch.remove(self.owner(), &b.name, &key);
+                return Ok(());
+            }
             blocking(move || {
                 if node_at(&b, &key)?.kind != Kind::File {
                     return Err(FsError::Forbidden);
@@ -816,7 +1379,12 @@ impl DavFileSystem for AmqhoraFs {
             if from_key.is_empty() || to_key.is_empty() {
                 return Err(FsError::Forbidden);
             }
+            if let Some(done) = self.kept_copy(&src, &from_key, &dst, &to_key, true).await? {
+                return done;
+            }
             let request = self.request.clone();
+            let (from_bucket, to_bucket) = (src.name.clone(), dst.name.clone());
+            let (from_path, to_path) = (from_key.clone(), to_key.clone());
             blocking(move || {
                 let parsed = objects::parse_key(&to_key)?;
                 let name = parsed.name.ok_or(FsError::Forbidden)?;
@@ -831,7 +1399,12 @@ impl DavFileSystem for AmqhoraFs {
                 src.container.move_as(node.id, parent.id, name).map_err(|e| library_error(&e))?;
                 Ok(objects::settle(&src.container, node.parent, &Parents::Keep)?)
             })
-            .await
+            .await?;
+            // what the account kept in a folder moves with it
+            if let Some(s) = &self.scratch {
+                s.follow(self.owner(), (&from_bucket, &from_path), (&to_bucket, &to_path));
+            }
+            Ok(())
         }
         .boxed()
     }
@@ -844,6 +1417,9 @@ impl DavFileSystem for AmqhoraFs {
             let (Place::In(src, from_key), Place::In(dst, to_key)) = (self.place(from)?, self.place(to)?) else {
                 return Err(FsError::Forbidden);
             };
+            if let Some(done) = self.kept_copy(&src, &from_key, &dst, &to_key, false).await? {
+                return done;
+            }
             let request = self.request.clone();
             blocking(move || {
                 let node = node_at(&src, &from_key)?;
@@ -865,14 +1441,19 @@ impl DavFileSystem for AmqhoraFs {
 
     /// Dead properties everywhere in a bucket, except an encrypted one.
     fn have_props<'a>(&'a self, path: &'a DavPath) -> BoxFuture<'a, bool> {
-        async move { matches!(self.place(path), Ok(Place::In(b, _)) if !b.sealed) }.boxed()
+        async move {
+            let Ok(Place::In(b, key)) = self.place(path) else { return false };
+            !b.sealed && matches!(self.kept(&b, &key).await, Ok(None))
+        }
+        .boxed()
     }
 
     /// Sets and removes dead properties, all or none: when one cannot be
     /// changed, nothing is, and the others report 424 (Failed Dependency).
-    /// An encrypted bucket, or an account that may not write, refuses each
-    /// with 403; a key or value beyond the limits of node properties is 507
-    /// (Insufficient Storage), as RFC 4918 9.2.1 has it.
+    /// An encrypted bucket, an account that may not write, or a file kept
+    /// in memory refuses each with 403; a key or value beyond the limits of
+    /// node properties is 507 (Insufficient Storage), as RFC 4918 9.2.1 has
+    /// it.
     fn patch_props<'a>(
         &'a self,
         path: &'a DavPath,
@@ -880,6 +1461,13 @@ impl DavFileSystem for AmqhoraFs {
     ) -> FsFuture<'a, Vec<(StatusCode, DavProp)>> {
         async move {
             let Place::In(b, key) = self.place(path)? else { return Err(FsError::Forbidden) };
+            // none on what is kept in memory
+            if self.kept(&b, &key).await?.is_some() {
+                return Ok(patch
+                    .into_iter()
+                    .map(|(_, prop)| (StatusCode::FORBIDDEN, DavProp { xml: None, ..prop }))
+                    .collect());
+            }
             let writable = !b.sealed && self.who.may_write(&b.name);
             blocking(move || {
                 let node = node_at(&b, &key)?;
@@ -922,6 +1510,9 @@ impl DavFileSystem for AmqhoraFs {
     fn get_props<'a>(&'a self, path: &'a DavPath, do_content: bool) -> FsFuture<'a, Vec<DavProp>> {
         async move {
             let Place::In(b, key) = self.place(path)? else { return Ok(Vec::new()) };
+            if self.kept(&b, &key).await?.is_some() {
+                return Ok(Vec::new());
+            }
             blocking(move || deadprops::list(&b, node_at(&b, &key)?.id, do_content)).await
         }
         .boxed()
@@ -930,6 +1521,9 @@ impl DavFileSystem for AmqhoraFs {
     fn get_prop<'a>(&'a self, path: &'a DavPath, prop: DavProp) -> FsFuture<'a, Vec<u8>> {
         async move {
             let Place::In(b, key) = self.place(path)? else { return Err(FsError::NotFound) };
+            if self.kept(&b, &key).await?.is_some() {
+                return Err(FsError::NotFound);
+            }
             blocking(move || deadprops::get(&b, node_at(&b, &key)?.id, prop.namespace.as_deref(), &prop.name)).await
         }
         .boxed()
@@ -951,6 +1545,17 @@ pub fn destination(req: &http::Request<axum::body::Body>, prefix: &str) -> Optio
     Some(to)
 }
 
+/// Whether `req` is a COPY or MOVE from or onto the top (`/dav/`), which
+/// lists the buckets and is no folder of a container: refused with 403.
+/// dav-server would copy every bucket into the destination, the
+/// destination's own bucket included, and it fails on a destination of the
+/// top without an answer.
+pub fn copies_the_top(req: &http::Request<axum::body::Body>, prefix: &str) -> bool {
+    let top = |p: Option<DavPath>| p.is_some_and(|p| trim(p.as_bytes()).is_empty());
+    matches!(req.method().as_str(), "COPY" | "MOVE")
+        && (top(request_path(req, prefix)) || top(destination(req, prefix)))
+}
+
 /// What the file system needs of `req` that dav-server does not pass on.
 pub fn request(req: &http::Request<axum::body::Body>, prefix: &str) -> Request {
     let header = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok());
@@ -960,7 +1565,13 @@ pub fn request(req: &http::Request<axum::body::Body>, prefix: &str) -> Request {
             let deep = header("depth").is_none_or(|d| !d.trim().eq_ignore_ascii_case("0"));
             r.copying =
                 request_path(req, prefix).zip(destination(req, prefix)).map(|(from, to)| Copying::new(from, to, deep));
+            r.trashing = destination(req, prefix);
         }
+        "MOVE" => {
+            r.moving = request_path(req, prefix).zip(destination(req, prefix));
+            r.trashing = destination(req, prefix);
+        }
+        "DELETE" => r.trashing = request_path(req, prefix),
         "PUT" => {
             r.content_type = header("content-type").map(String::from);
             r.conditions.if_match = header("if-match").map(|h| Tag::parse(h, true));
@@ -1044,5 +1655,35 @@ mod tests {
         assert_eq!(code_error(None), FsError::GeneralFailure);
         assert_eq!(FsError::from(ObjectError::TooDeep), FsError::Forbidden);
         assert_eq!(FsError::from(ObjectError::Sealed("a".into())), FsError::Forbidden);
+    }
+
+    // The errors that only a race or a failing disk brings about, which no
+    // request provokes reliably: a full disk is 507, another I/O error 500,
+    // a change by another request meanwhile 412 (dav-server's `Exists`).
+    #[test]
+    fn races_and_disk_errors_as_webdav_reports_them() {
+        use amqhora::Code;
+        let full = || io::Error::from(io::ErrorKind::StorageFull);
+        let broken = || io::Error::other("broken");
+        let cases = [
+            (FsError::from(ObjectError::NoSuchKey), FsError::NotFound),
+            (FsError::from(ObjectError::NoSuchVersion), FsError::NotFound),
+            (FsError::from(ObjectError::Conflict("a".into())), FsError::Exists),
+            (FsError::from(ObjectError::PreconditionFailed), FsError::Exists),
+            (FsError::from(ObjectError::HeadersInSealedBucket), FsError::Forbidden),
+            (FsError::from(ObjectError::Io(full())), FsError::InsufficientStorage),
+            (FsError::from(ObjectError::Io(broken())), FsError::GeneralFailure),
+            (FsError::from(StoreError::Exists), FsError::Exists),
+            (FsError::from(StoreError::NotEmpty), FsError::Forbidden),
+            (FsError::from(StoreError::Io(full())), FsError::InsufficientStorage),
+            (FsError::from(StoreError::Library(amqhora::Error::Io(broken()))), FsError::GeneralFailure),
+            (code_error(Some(Code::Cycle)), FsError::Forbidden),
+        ];
+        for (i, (got, want)) in cases.into_iter().enumerate() {
+            assert_eq!(got, want, "case {i}");
+        }
+        assert_eq!(fs_status(FsError::Exists), http::StatusCode::PRECONDITION_FAILED);
+        assert_eq!(fs_status(FsError::InsufficientStorage), http::StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(fs_status(FsError::GeneralFailure), http::StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

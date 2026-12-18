@@ -139,7 +139,7 @@ func TestImportedContentShorterThanDeclaredFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer content.drop(ctx)
-	err = c.change(ctx, func(int64) error { return c.writeItem(ctx, f, content.entries[0], "text/plain", false) })
+	err = c.change(ctx, func(int64) error { return c.writeItem(ctx, f, content.entries[0], "text/plain", versionNote{}) })
 	if !errors.Is(err, ErrDamagedArchive) {
 		t.Fatalf("got %v", err)
 	}

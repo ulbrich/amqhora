@@ -1,9 +1,11 @@
 // What the speed-ups must not change: every hashing backend (CommonCrypto,
-// libcrypto, libsodium, package:crypto) gives the known answers, and cached
-// statements leave nothing active.
+// libcrypto through the functions of OpenSSL 3 and of 1.1, libsodium,
+// package:crypto) gives the known answers, and cached statements leave
+// nothing active.
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
@@ -33,6 +35,39 @@ bool _hasLibcrypto() {
 
 Uint8List pattern(int length) => Uint8List.fromList([for (var i = 0; i < length; i++) (i * 131 + 7) & 0xff]);
 
+/// A library that has neither libsodium's nor libcrypto's functions.
+DynamicLibrary _otherLibrary() => Platform.isMacOS || Platform.isIOS
+    ? DynamicLibrary.open('/usr/lib/libSystem.B.dylib')
+    : Platform.isWindows
+    ? DynamicLibrary.open('kernel32.dll')
+    : DynamicLibrary.open(Platform.isAndroid ? 'libc.so' : 'libc.so.6');
+
+/// The operating systems as [Platform.operatingSystem] names them, by the
+/// system library they share.
+String _family(String os) => switch (os) {
+  'ios' => 'macos',
+  'android' => 'linux',
+  _ => os,
+};
+
+/// A backend as the tests choose it: libcrypto once more through the
+/// functions of OpenSSL 1.1, which 3.x still has.
+typedef _Variant = ({String name, HashBackend backend, bool openssl11});
+
+final _variants = <_Variant>[
+  for (final b in HashBackend.values) (name: b.name, backend: b, openssl11: false),
+  (name: 'libcrypto through OpenSSL 1.1 functions', backend: HashBackend.libcrypto, openssl11: true),
+];
+
+/// Hashes with [v] from now on; `false` if it is not available here.
+bool _use(_Variant v) {
+  Sodium.instance;
+  if (v.openssl11) return useSystemHashingForTesting(Platform.operatingSystem, openssl11: true) == v.backend;
+  if (!availableHashBackends.contains(v.backend)) return false;
+  useHashBackendForTesting(v.backend);
+  return true;
+}
+
 void main() {
   group('hashing', () {
     tearDown(() => useHashBackendForTesting(null));
@@ -57,18 +92,99 @@ void main() {
       }
     });
 
-    for (final backend in HashBackend.values) {
-      group(backend.name, () {
+    test('each operating system loads its own library only', () {
+      Sodium.instance;
+      final usual = hashBackend, system = availableHashBackends.first;
+      final hasSystem = system != HashBackend.libsodium && system != HashBackend.dart;
+      for (final os in ['macos', 'ios', 'linux', 'android', 'windows', 'fuchsia']) {
+        final own = _family(os) == _family(Platform.operatingSystem);
+        expect(useSystemHashingForTesting(os), own && hasSystem ? system : isNull, reason: os);
+        expect(hashBackend, own && hasSystem ? system : usual, reason: os);
+        useHashBackendForTesting(null);
+      }
+      expect(hashBackend, usual);
+    });
+
+    test('libcrypto loads from the first name that opens and has its functions', () {
+      if (!Platform.isLinux || !_hasLibcrypto()) {
+        markTestSkipped('needs libcrypto on Linux');
+        return;
+      }
+      final usual = hashBackend;
+      expect(useSystemHashingForTesting('linux', libcrypto: []), isNull);
+      expect(useSystemHashingForTesting('linux', libcrypto: ['libamqhora-missing.so.3']), isNull);
+      // a library that opens but is not libcrypto
+      expect(useSystemHashingForTesting('linux', libcrypto: ['libc.so.6']), isNull);
+      expect(hashBackend, usual);
+      expect(
+        useSystemHashingForTesting(
+          'linux',
+          libcrypto: ['libamqhora-missing.so.3', 'libcrypto.so.3', 'libcrypto.so.1.1'],
+        ),
+        HashBackend.libcrypto,
+      );
+      expect(hex(sha256Of(ascii.encode('abc'))), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    });
+
+    test('OpenSSL 1.1 on this machine', () {
+      try {
+        DynamicLibrary.open('libcrypto.so.1.1');
+      } on ArgumentError {
+        markTestSkipped('libcrypto.so.1.1 is not here; its functions are tested through those 3.x keeps');
+        return;
+      }
+      expect(useSystemHashingForTesting('linux', libcrypto: ['libcrypto.so.1.1']), HashBackend.libcrypto);
+      expect(
+        hex(hmacSha256(ascii.encode('Jefe'), ascii.encode('what do ya want for nothing?'))),
+        '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843',
+      );
+    });
+
+    test('a library without the hash functions is not taken for libsodium', () async {
+      // a new isolate, which has loaded no libsodium yet
+      final (taken, found, backends) = await Isolate.run(() {
+        useNativeHashing(_otherLibrary());
+        final taken = hasNativeHashing;
+        final backends = availableHashBackends; // looks for libsodium itself
+        return (taken, hasNativeHashing, backends);
+      });
+      expect(taken, isFalse);
+      expect(found, isTrue);
+      expect(backends, contains(HashBackend.libsodium));
+    });
+
+    test('every backend here gives the same bytes', () {
+      final inputs = [
+        for (final n in [0, 1, 63, 64, 65, 256 * 1024, 256 * 1024 + 1]) pattern(n),
+      ];
+      final keys = [<int>[], pattern(32), pattern(65), pattern(256 * 1024 + 1)];
+      List<String> results() => [
+        for (final data in inputs) hex(sha256Of(data)),
+        for (final key in keys)
+          for (final data in inputs.take(5)) hex(hmacSha256(key, data)),
+      ];
+      final seen = <String, List<String>>{};
+      for (final v in _variants) {
+        if (!_use(v)) continue;
+        seen[v.name] = results();
+        useHashBackendForTesting(null);
+      }
+      expect(seen.keys, containsAll(['libsodium', 'dart']));
+      for (final MapEntry(:key, :value) in seen.entries) {
+        expect(value, seen['dart'], reason: key);
+      }
+    });
+
+    for (final variant in _variants) {
+      final backend = variant.backend;
+      group(variant.name, () {
+        var available = false;
         setUp(() {
-          Sodium.instance;
-          if (!availableHashBackends.contains(backend)) {
-            markTestSkipped('${backend.name} is not available here');
-            return;
-          }
-          useHashBackendForTesting(backend);
+          available = _use(variant);
+          if (!available) markTestSkipped('${variant.name} is not available here');
         });
 
-        bool skip() => !availableHashBackends.contains(backend);
+        bool skip() => !available;
 
         test('is the one in use', () {
           if (skip()) return;
@@ -160,7 +276,8 @@ void main() {
 
         test('HMAC-SHA-256 with keys of any length', () {
           if (skip()) return;
-          for (final k in [0, 1, 32, 64, 65, 300]) {
+          // a key longer than the block the libraries copy it in is hashed first
+          for (final k in [0, 1, 32, 64, 65, 300, 256 * 1024 + 1]) {
             final key = pattern(k).reversed.toList(); // also a plain List<int>
             for (final n in [0, 3, 64, 100000]) {
               final data = pattern(n);
@@ -186,6 +303,24 @@ void main() {
           expect(b.close(), dart_crypto.Hmac(dart_crypto.sha256, [1, 2, 3]).convert([...y, ...x]).bytes);
           expect(() => a.add([1]), throwsStateError);
           expect(a.close, throwsStateError);
+          expect(() => b.add([]), throwsStateError);
+          expect(b.close, throwsStateError);
+          // the next hash starts afresh
+          expect(sha256Of(x), dart_crypto.sha256.convert(x).bytes);
+        });
+
+        test('many small pieces across the block the libraries copy in', () {
+          if (skip()) return;
+          final data = pattern(256 * 1024 + 1000);
+          final key = pattern(100); // longer than SHA-256's block of 64
+          final h = Sha256Hasher(), m = Sha256Hasher.hmac(key);
+          for (var o = 0, step = 1; o < data.length; o += step, step = step % 17 + 1) {
+            final piece = Uint8List.sublistView(data, o, o + step < data.length ? o + step : data.length);
+            h.add(piece);
+            m.add(piece);
+          }
+          expect(h.close(), dart_crypto.sha256.convert(data).bytes);
+          expect(m.close(), dart_crypto.Hmac(dart_crypto.sha256, key).convert(data).bytes);
         });
 
         test('closing frees the native context', () {
@@ -226,6 +361,56 @@ void main() {
       expect(c.read(sealed), pattern(2500));
       expect(c.maintenance.check(), isEmpty);
       expect(jsonEncode(dumpForTesting(c)), jsonEncode(dump));
+    });
+  });
+
+  group('what values and failures print', () {
+    test('values name what they are', () {
+      final c = AmqhoraContainer.create(sqlite3.openInMemory(), ownsDatabase: true, chunkSize: 10);
+      addTearDown(c.close);
+      expect('${c.info}', 'ContainerInfo(${c.info.containerId}, no document type)');
+      final f = c.createFile('a.txt', content: utf8.encode('hello'), mediaType: 'text/plain');
+      expect('${c.node(f)}', 'AmqhoraNode(file "a.txt" $f)');
+      expect('${c.version(c.node(f).head!)}', 'AmqhoraVersion(1 of $f, 5 bytes, text/plain)');
+      c.previews.set(f, Uint8List.fromList([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]), maxPx: 64);
+      expect('${c.previews.get(f)}', 'AmqhoraPreview($f 64 px image/png)');
+    });
+
+    test('failures name their kind and say why', () {
+      final c = AmqhoraContainer.create(sqlite3.openInMemory(), ownsDatabase: true);
+      final failure = (() {
+        try {
+          c.createFile('a/b');
+        } on AmqhoraException catch (e) {
+          return e;
+        }
+      })()!;
+      expect('$failure', startsWith('AmqhoraException(INVALID_NAME): '));
+      c.close();
+      final closed = (() {
+        try {
+          c.root;
+        } on ContainerClosedException catch (e) {
+          return e;
+        }
+      })()!;
+      for (final (AmqhoraFailure e, String printed) in [
+        (failure, 'AmqhoraException(INVALID_NAME): ${failure.message}'),
+        (closed, 'ContainerClosedException: the container is closed'),
+        (
+          const ChangedWhileSigningException(),
+          'ChangedWhileSigningException: the container changed while signing; sign again',
+        ),
+        (const ContentChangedException(), 'ContentChangedException: the content changed while it was read'),
+        (const DamagedArchiveException('bad CRC-32'), 'DamagedArchiveException: bad CRC-32'),
+        (
+          const UnportableNameException('a name ends with a dot', '/out'),
+          'UnportableNameException: a name ends with a dot (/out)',
+        ),
+        (const TooLargeForZipException('65,535 entries'), 'TooLargeForZipException: 65,535 entries'),
+      ]) {
+        expect('$e', printed);
+      }
     });
   });
 

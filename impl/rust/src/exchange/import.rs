@@ -20,7 +20,9 @@ use crate::zip::{Inflater, ZipReader, as_damaged, damaged};
 impl Container {
     /// Imports a folder of the file system, a ZIP file or an SQLite Archive
     /// into the folder `into` ([`Id::ROOT`] for the root), in one
-    /// transaction: all of it or nothing. The target is checked first
+    /// transaction: all of it or nothing. On a container opened read-only
+    /// it fails with SQLite's read-only error before anything else, also
+    /// before the source is read. The target is checked first
     /// (`NOT_FOUND`, `NOT_A_FOLDER`), then what the archive declares, then
     /// the entries are imported in order. Only a source that cannot be read
     /// as the format at all fails before the target is checked: a folder
@@ -28,10 +30,12 @@ impl Container {
     /// is not supported, an SQLite Archive that is no database, has no
     /// `sqlar` table or a value of the wrong type in it. Folders that exist
     /// already are reused; a file whose name is taken fails with
-    /// `NAME_TAKEN`, a name that breaks the rules (SPECIFICATION 2.2), also one
-    /// that is not UTF-8, with `INVALID_NAME` at its entry. Every file gets
-    /// one version with its content. Symbolic links are skipped. It returns
-    /// the number of files.
+    /// `NAME_TAKEN` unless [`ImportOptions::update_existing`] lets the entry
+    /// give that file a new version; a name that breaks the rules
+    /// (SPECIFICATION 2.2), also one that is not UTF-8, fails with
+    /// `INVALID_NAME` at its entry. Every file entry writes one version with
+    /// its content, with the checks of [`Container::write`]. Symbolic links
+    /// are skipped. It returns the number of files created or updated.
     ///
     /// It runs in two passes, as a streamed [`Container::create_file`] does. The
     /// target and what the archive declares are checked in a read
@@ -53,6 +57,7 @@ impl Container {
     /// whose `sqlar` is not a table or holds values of the wrong type fail
     /// with [`Error::DamagedArchive`].
     pub fn import(&self, path: impl AsRef<Path>, format: Archive, into: Id, options: ImportOptions<'_>) -> Result<u64> {
+        self.refuse_if_read_only()?;
         let path = path.as_ref();
         let source: Box<dyn Source> = match format {
             Archive::Folder => Box::new(FolderSource::open(path)?),
@@ -64,6 +69,7 @@ impl Container {
 
     /// [`Container::import`] of an opened source.
     pub(crate) fn import_source(&self, source: &dyn Source, into: Id, options: ImportOptions<'_>) -> Result<u64> {
+        self.refuse_if_read_only()?;
         let items = source.items();
         // before the lock: the callback may call the container
         let media_types: Vec<String> = items
@@ -78,16 +84,28 @@ impl Container {
             })
             .collect();
         let sealed = options.sealed;
+        let update = options.update_existing;
+        let note = VersionOptions::new()
+            .sealing(options.content_sealing())
+            .comment(options.comment.as_str())
+            .author(options.created_by.as_str());
         // first pass: the target, and the damage the directory declares
         let (key, locked, chunk_size) = self.view(|i| {
             check_import_target(i, into)?;
-            let key = if sealed { i.key.as_ref() } else { None };
-            Ok((staging_key(key), sealed && key.is_none(), i.chunk_size))
+            // like the current version is plain for a new file, and may be
+            // sealed for one the import updates: staged to be either
+            let key = match note.sealing {
+                Sealing::Sealed => i.key.as_ref(),
+                Sealing::LikeCurrent if update => i.key.as_ref(),
+                _ => None,
+            };
+            Ok((staging_key(key), note.sealing == Sealing::Sealed && key.is_none(), i.chunk_size))
         })?;
         source.check()?;
         // the content of the files, in order, without the lock; the first
         // that fails ends it, and fails at its entry
         let staging = Staging::create(self, key, chunk_size)?;
+        let staging = if note.sealing == Sealing::LikeCurrent { staging.either() } else { staging };
         let mut staged: Vec<Option<Staged<'_, '_>>> = Vec::with_capacity(items.len());
         let mut failed: Option<(usize, Error)> = None;
         for (k, item) in items.iter().enumerate() {
@@ -102,9 +120,9 @@ impl Container {
                     break;
                 }
             }
-            // sealed without the key: the first file fails at the latest
-            // with LOCKED or NOT_ENCRYPTED, before its content counts; the
-            // rest is never read
+            // sealed content without the key: the first file fails at the
+            // latest with LOCKED or NOT_ENCRYPTED, before its content
+            // counts; the rest is never read
             if locked {
                 break;
             }
@@ -124,7 +142,14 @@ impl Container {
                 };
                 let parent = i.folder_at(&mut folders, above, sealed)?;
                 let name = utf8_name(name)?;
-                let file = i.import_node(Kind::File, parent, name, sealed)?;
+                let file = match update {
+                    true => i.live_file(parent, name, sealed)?,
+                    false => None,
+                };
+                let file = match file {
+                    Some(file) => file,
+                    None => i.import_node(Kind::File, parent, name, sealed)?,
+                };
                 // An entry's damage fails where reading it failed: content
                 // of up to a chunk, and a size too large to store, before the
                 // checks of writing; longer content when it is hashed, after
@@ -135,12 +160,11 @@ impl Container {
                     return Err(failed.take().map(|(_, e)| e).unwrap_or_else(not_staged));
                 }
                 let (vid, now) = (i.ids.next_id(), i.now());
-                let note = VersionOptions::new().sealing(Sealing::of(sealed));
-                let plan = i.check_write(vid, file, Some(&media_types[k]), &note)?;
+                let plan =
+                    i.check_write_keyed(vid, file, Some(&media_types[k]), &note, |key| staging.check_key(key))?;
                 if fails_here {
                     return Err(failed.take().map(|(_, e)| e).unwrap_or_else(not_staged));
                 }
-                staging.check_key(plan.key)?;
                 let source = staged.get_mut(k).and_then(Option::as_mut).ok_or_else(not_staged)?;
                 i.apply_write(&plan, size, source, now)?;
                 files += 1;
@@ -178,6 +202,22 @@ fn not_staged() -> Error {
 }
 
 impl Inner {
+    /// The file `name` in `parent` that an import with
+    /// [`ImportOptions::update_existing`] updates: one that is not
+    /// soft-deleted, by its plain name or the MAC of its sealed one. First
+    /// the checks of creating a file there that come before its name is
+    /// compared (SPECIFICATION 2.13), without those of a new ID: comparing
+    /// a plain name with a sealed one needs the key.
+    fn live_file(&self, parent: Id, name: &str, sealed: bool) -> Result<Option<Id>> {
+        self.check_place(parent, name, sealed, Id::ROOT)?;
+        let found = self.select_ids(
+            "SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND type = 'file' \
+             AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?)",
+            params![parent, name, self.name_mac(name)],
+        )?;
+        Ok(found.first().copied())
+    }
+
     /// Creates a node of an import, with a new ID and the time, as
     /// [`Container::create_folder`] or [`Container::create_file`] would.
     fn import_node(&self, kind: Kind, parent: Id, name: &str, sealed: bool) -> Result<Id> {
@@ -509,8 +549,12 @@ enum RowKey {
 }
 
 impl SqlarSource {
+    /// Fails with the I/O error a ZIP file gives if the file cannot be read
+    /// (missing, a folder, no permission); once it can, with
+    /// `DamagedArchive` if SQLite cannot read it as an SQLite Archive.
     fn open(path: &Path) -> Result<SqlarSource> {
-        fs::metadata(path)?;
+        // as ZipReader::open reads: a folder opens, and fails when read
+        io::copy(&mut fs::File::open(path)?.take(1), &mut io::sink())?;
         Self::read(path).map_err(|e| match e {
             Error::DamagedArchive(_) | Error::Format { .. } => e,
             e => damaged(format!("not an SQLite Archive: {e}")),

@@ -310,14 +310,15 @@ internal fun Session.repairRows() {
 internal fun Session.compact(): Long {
     val pageSize = long("PRAGMA page_size")
     val before = long("PRAGMA page_count")
-    // each run frees at least one page; JDBC may not step through all of them at once
+    // each run frees at least one page; JDBC may not step through all of them at once. It runs at least once, also
+    // with no free page: a read-only container then fails as every other write on it does
     var free = long("PRAGMA freelist_count")
-    while (free > 0) {
+    do {
         conn.exec("PRAGMA incremental_vacuum")
         val now = long("PRAGMA freelist_count")
         if (now >= free) break
         free = now
-    }
+    } while (free > 0)
     val after = long("PRAGMA page_count")
     return maxOf(0L, before - after) * pageSize
 }

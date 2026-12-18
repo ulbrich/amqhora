@@ -317,8 +317,8 @@ where
 }
 
 /// Every way of writing a new version of `doc.txt` in bucket `plain`: S3
-/// PUT, multipart upload, CopyObject onto it, WebDAV PUT; the status of
-/// each, by name.
+/// PUT, multipart upload, CopyObject onto it, WebDAV PUT, empty and not;
+/// the status of each, by name.
 async fn writes_over_doc(s: &Server) -> Vec<(&'static str, String)> {
     let c = s.client();
     let mut got = Vec::new();
@@ -355,6 +355,8 @@ async fn writes_over_doc(s: &Server) -> Vec<(&'static str, String)> {
             .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), format!("{}/dav{path}", s.url()))
             .basic_auth(ACCESS_KEY, Some(SECRET_KEY))
     };
+    let r = dav("PUT", "/plain/doc.txt").body("").send().await.unwrap();
+    got.push(("WebDAV empty PUT", r.status().as_u16().to_string()));
     let r = dav("PUT", "/plain/doc.txt").body("dav put").send().await.unwrap();
     got.push(("WebDAV PUT", r.status().as_u16().to_string()));
     got
@@ -373,6 +375,7 @@ async fn writes_over_sealed_content_without_the_password_are_refused() {
         ("PUT", "AccessDenied".into()),
         ("multipart", "AccessDenied".into()),
         ("CopyObject", "AccessDenied".into()),
+        ("WebDAV empty PUT", "403".into()),
         ("WebDAV PUT", "403".into()),
     ];
     assert_eq!(got, want);
@@ -395,8 +398,22 @@ async fn writes_over_sealed_content_without_the_password_are_refused() {
         .send()
         .await
         .unwrap();
-    // a WebDAV COPY with Overwrite: T writes no version: the file there
-    // goes to the trash, sealed as it is, and the copy takes its place
+    // a WebDAV COPY of the sealed content with Overwrite: T is refused
+    // before the file there goes to the trash
+    let r = reqwest::Client::new()
+        .request(reqwest::Method::from_bytes(b"COPY").unwrap(), format!("{}/dav/plain/doc.txt", s.url()))
+        .header("Destination", format!("{}/dav/plain/plain.txt", s.url()))
+        .header("Overwrite", "T")
+        .basic_auth(ACCESS_KEY, Some(SECRET_KEY))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(get(&s.client(), "plain", "plain.txt").await.0, b"two");
+    let markers = s.client().list_object_versions().bucket("plain").send().await.unwrap();
+    assert!(markers.delete_markers().is_empty(), "{markers:?}");
+    // the other way, it writes no version: the file there goes to the
+    // trash, sealed as it is, and the copy takes its place
     let r = reqwest::Client::new()
         .request(reqwest::Method::from_bytes(b"COPY").unwrap(), format!("{}/dav/plain/plain.txt", s.url()))
         .header("Destination", format!("{}/dav/plain/doc.txt", s.url()))
@@ -418,7 +435,7 @@ async fn allow_plain_writes_plain_over_sealed_content() {
     plain_names_sealed_content(&s.data());
     let got = writes_over_doc(&s).await;
     assert!(got.iter().all(|(_, status)| ["ok", "201", "204"].contains(&status.as_str())), "{got:?}");
-    assert_eq!(doc_versions(&s), [true, false, false, false, false]);
+    assert_eq!(doc_versions(&s), [true, false, false, false, false, false]);
     assert_eq!(get(&s.client(), "plain", "doc.txt").await.0, b"dav put");
 }
 
@@ -487,5 +504,20 @@ async fn copies_of_sealed_content_need_the_password() {
     let plain = c.list_objects_v2().bucket("plain").send().await.unwrap();
     let keys: Vec<&str> = plain.contents().iter().filter_map(|o| o.key()).collect();
     assert!(!keys.iter().any(|k| k.contains("copy") || k.contains('2')), "{keys:?}");
+    // with `Overwrite: T` too, before the folder there goes to the trash
+    let dav = |method: &str, path: &str| {
+        reqwest::Client::new()
+            .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), format!("{}/dav{path}", s.url()))
+            .basic_auth(ACCESS_KEY, Some(SECRET_KEY))
+    };
+    assert_eq!(dav("MKCOL", "/plain/target/").send().await.unwrap().status(), reqwest::StatusCode::CREATED);
+    let r = dav("COPY", "/plain/dir/")
+        .header("Destination", format!("{}/dav/plain/target/", s.url()))
+        .header("Overwrite", "T")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), forbidden);
+    assert_eq!(dav("PROPFIND", "/plain/target/").header("Depth", "0").send().await.unwrap().status(), 207);
     assert_eq!(dav_copy(&s, "MOVE", "/plain/dir/", "/plain/moved/").await, reqwest::StatusCode::CREATED);
 }

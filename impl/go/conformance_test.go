@@ -126,8 +126,10 @@ type step struct {
 	Into    string          `json:"into"`
 	From    string          `json:"from"`
 	Files   *int            `json:"files"`
-	Entries json.RawMessage `json:"entries"`
-	SQL     string          `json:"sql"` // a statement another program runs on the container's file
+	// import: a file entry whose name a file holds updates that file
+	UpdateExisting bool            `json:"update_existing"`
+	Entries        json.RawMessage `json:"entries"`
+	SQL            string          `json:"sql"` // a statement another program runs on the container's file
 	// the register of extension tables
 	Purpose string  `json:"purpose"`
 	Owner   *string `json:"owner"`
@@ -217,7 +219,7 @@ func rawDumpPath(file string, i int) string {
 	dir := os.Getenv("AMQHORA_RAW_DUMP_DIR")
 	slice := file[:len(file)-len(filepath.Ext(file))]
 	switch slice {
-	case "tree", "content", "history", "previews", "signatures", "encryption", "copy", "metadata":
+	case "tree", "content", "history", "previews", "signatures", "encryption", "copy", "exchange", "metadata":
 	default:
 		return ""
 	}
@@ -772,12 +774,16 @@ func (s *mergeSide) copyTo(t *testing.T, path string) *mergeSide {
 	return copy
 }
 
-func (s *mergeSide) runAll(t *testing.T, steps []step, label string) {
+// runAll runs steps on the side; n counts the steps of the case, whose
+// number gives each step's random stream.
+func (s *mergeSide) runAll(t *testing.T, steps []step, label string, n *int) {
 	t.Helper()
 	for i, st := range steps {
 		if st.Now != nil {
 			s.clock.ms = *st.Now
 		}
+		*n++
+		s.random.startStep(*n)
 		if got := run(context.Background(), s.c, s.ids, s.random, st, nil); got != st.Expect {
 			t.Fatalf("%s step %d (%s %s): got %s, want %s", label, i+1, st.Op, st.ID, got, st.Expect)
 		}
@@ -802,21 +808,37 @@ func TestConformanceMerge(t *testing.T) {
 	if len(doc.Cases) == 0 {
 		t.Fatal("no cases")
 	}
-	for _, mc := range doc.Cases {
+	for i, mc := range doc.Cases {
 		t.Run(mc.Name, func(t *testing.T) {
 			// both directions, each from scratch; the first also merges twice
 			for _, aFirst := range []bool{true, false} {
-				runMergeCase(t, mc, aFirst)
+				runMergeCase(t, mc, aFirst, mergeRawDumpPath(i, aFirst))
 			}
 		})
 	}
 }
 
-func runMergeCase(t *testing.T, mc mergeCase, aFirst bool) {
+// mergeRawDumpPath is where case i of merge.json writes the canonical raw
+// dump of the copy merged into: A (a) or B (b); "" without
+// AMQHORA_RAW_DUMP_DIR.
+func mergeRawDumpPath(i int, aFirst bool) string {
+	dir := os.Getenv("AMQHORA_RAW_DUMP_DIR")
+	if dir == "" {
+		return ""
+	}
+	into := "a"
+	if !aFirst {
+		into = "b"
+	}
+	return filepath.Join(dir, fmt.Sprintf("merge-%03d-%s.txt", i+1, into))
+}
+
+func runMergeCase(t *testing.T, mc mergeCase, aFirst bool, rawPath string) {
 	ctx := context.Background()
+	n := 0 // the steps of the case so far, the merges included
 	a := newMergeSide(t, mc, "ffffffffffffffffffffffffffffffff")
 	defer a.c.Close()
-	a.runAll(t, mc.Base, "base")
+	a.runAll(t, mc.Base, "base", &n)
 	var b *mergeSide
 	if mc.OtherContainer {
 		b = newMergeSide(t, mc, "fffffffffffffffffffffffffffffffe")
@@ -836,9 +858,11 @@ func runMergeCase(t *testing.T, mc mergeCase, aFirst bool) {
 		label := fmt.Sprintf("between, step %d (%s: %s)", i+1, st.Copy, st.Op)
 		into := sides[st.Copy]
 		if st.Op != "merge" {
-			into.runAll(t, []step{st.step}, label)
+			into.runAll(t, []step{st.step}, label, &n)
 			continue
 		}
+		n++
+		into.random.startStep(n)
 		from := sides[st.From]
 		fromBefore := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, from.c))
 		before := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, into.c))
@@ -855,12 +879,14 @@ func runMergeCase(t *testing.T, mc mergeCase, aFirst bool) {
 			t.Fatalf("%s: the other copy changed", label)
 		}
 	}
-	a.runAll(t, mc.A, "A")
-	b.runAll(t, mc.B, "B")
+	a.runAll(t, mc.A, "A", &n)
+	b.runAll(t, mc.B, "B", &n)
 	into, from, direction, want := a, b, "A merges B", mc.Conflicts
 	if !aFirst {
 		into, from, direction, want = b, a, "B merges A", mc.ConflictsB
 	}
+	n++
+	into.random.startStep(n)
 	before := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, into.c))
 	fromBefore := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, from.c))
 	conflicts, err := into.c.Merge(ctx, from.c)
@@ -897,6 +923,14 @@ func runMergeCase(t *testing.T, mc mergeCase, aFirst bool) {
 	if fromAfter := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, from.c)); !reflect.DeepEqual(fromAfter,
 		fromBefore) {
 		t.Fatalf("%s: the other copy changed", direction)
+	}
+	if rawPath != "" {
+		raw, err := into.c.RawDump(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, os.MkdirAll(filepath.Dir(rawPath), 0o755))
+		check(t, os.WriteFile(rawPath, []byte(mc.Name+"\n"+raw), 0o644))
 	}
 }
 

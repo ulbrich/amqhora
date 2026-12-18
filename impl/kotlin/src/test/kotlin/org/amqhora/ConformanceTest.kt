@@ -77,7 +77,18 @@ class ConformanceTest {
                         }
                     }
             }
-        val files = c.import(path, archiveFormat(step), step.id("into"), ImportOptions(sealed = step.flag("sealed")))
+        val notes = notes(step)
+        val mediaType = step.strOrNull("media_type")
+        val options =
+            ImportOptions(
+                sealed = step.flag("sealed"),
+                mediaTypeOf = mediaType?.let { type -> MediaTypeOf { type } },
+                updateExisting = step.flag("update_existing"),
+                sealing = notes.sealing,
+                comment = notes.comment,
+                author = notes.author,
+            )
+        val files = c.import(path, archiveFormat(step), step.id("into"), options)
         if (files !=
             step.getValue("files").jsonPrimitive.long
         ) {
@@ -530,7 +541,7 @@ class ConformanceTest {
         val dir = System.getenv("AMQHORA_RAW_DUMP_DIR")?.takeIf { it.isNotEmpty() } ?: return null
         val slice = file.removeSuffix(".json")
         if (slice !in
-            listOf("tree", "content", "history", "previews", "signatures", "encryption", "copy", "metadata")
+            listOf("tree", "content", "history", "previews", "signatures", "encryption", "copy", "exchange", "metadata")
         ) {
             return null
         }
@@ -639,6 +650,13 @@ class ConformanceTest {
     @Test
     fun metadata() = runFile("metadata.json")
 
+    /** The steps of a merge case so far, the merges included. */
+    private class StepCount {
+        private var n = 0L
+
+        fun next(): Long = ++n
+    }
+
     /** One copy in a merge case, in a file, with its scripted sources. */
     private inner class Side(val c: Container, val s: Scripted, val path: Path) {
         /** A copy of this side's file, opened anew: locked. */
@@ -657,10 +675,15 @@ class ConformanceTest {
             return Side(c, s, to)
         }
 
-        fun runAll(steps: JsonElement, label: String): String? {
+        /**
+         * Runs [steps] on this copy; [count] counts the steps of the case, whose number gives each step's random
+         * stream.
+         */
+        fun runAll(steps: JsonElement, label: String, count: StepCount): String? {
             for ((n, element) in steps.jsonArray.withIndex()) {
                 val step = element.jsonObject
                 (step["now"] as? JsonPrimitive)?.let { s.clock.now = it.long }
+                s.random.startStep(count.next())
                 val got = runStep(c, s, step)
                 val expect = step.str("expect")
                 if (got !=
@@ -695,15 +718,16 @@ class ConformanceTest {
      * The `between` steps of a merge case: steps on copy a, b or c, and merges of one copy into another. Returns the
      * first difference, or `null`.
      */
-    private fun runBetween(steps: JsonArray, sides: Map<String, Side>): String? {
+    private fun runBetween(steps: JsonArray, sides: Map<String, Side>, count: StepCount): String? {
         for ((n, element) in steps.withIndex()) {
             val step = element.jsonObject
             val label = "between, step ${n + 1} (${step.str("copy")}: ${step.str("op")})"
             val into = sides.getValue(step.str("copy"))
             if (step.str("op") != "merge") {
-                into.runAll(JsonArray(listOf(step)), label)?.let { return it }
+                into.runAll(JsonArray(listOf(step)), label, count)?.let { return it }
                 continue
             }
+            into.s.random.startStep(count.next())
             val from = sides.getValue(step.str("from"))
             val fromBefore = dumpJson(from.c)
             val before = dumpJson(into.c)
@@ -720,16 +744,21 @@ class ConformanceTest {
         return null
     }
 
-    /** Runs a merge case in one direction, from scratch; returns the first difference, or `null`. */
-    private fun runMergeCase(case: JsonObject, aFirst: Boolean): String? {
+    /**
+     * Runs a merge case in one direction, from scratch; returns the first difference, or `null`. With [raw], writes the
+     * canonical raw dump of the copy merged into there.
+     */
+    private fun runMergeCase(case: JsonObject, aFirst: Boolean, raw: Path?): String? {
         val dir = tempDir()
+        val count = StepCount()
+        var merged: Path? = null
         val aPath = dir.resolve("a.amqhora")
         val (ac, asrc) = newContainer(case, Id.parse("ffffffffffffffffffffffffffffffff"), aPath)
         val a = Side(ac, asrc, aPath)
         var b: Side? = null
         var c: Side? = null
         try {
-            a.runAll(case.getValue("base"), "base")?.let { return it }
+            a.runAll(case.getValue("base"), "base", count)?.let { return it }
             b =
                 if (case.flag("other_container")) {
                     val bPath = dir.resolve("b.amqhora")
@@ -747,10 +776,12 @@ class ConformanceTest {
             ) {
                 c = a.copyTo(dir.resolve("c.amqhora"))
             }
-            runBetween(between, listOfNotNull("a" to a, "b" to b, c?.let { "c" to it }).toMap())?.let { return it }
-            a.runAll(case.getValue("a"), "A")?.let { return it }
-            b.runAll(case.getValue("b"), "B")?.let { return it }
+            runBetween(between, listOfNotNull("a" to a, "b" to b, c?.let { "c" to it }).toMap(), count)
+                ?.let { return it }
+            a.runAll(case.getValue("a"), "A", count)?.let { return it }
+            b.runAll(case.getValue("b"), "B", count)?.let { return it }
             val (into, from, direction) = if (aFirst) Triple(a, b, "A merges B") else Triple(b, a, "B merges A")
+            into.s.random.startStep(count.next())
             val want = if (aFirst) case["conflicts"] else case["conflicts_b"]
             val before = dumpJson(into.c)
             val fromBefore = dumpJson(from.c)
@@ -774,24 +805,38 @@ class ConformanceTest {
                 return "$direction: a failed merge changed the state"
             }
             if (dumpJson(from.c) != fromBefore) return "$direction: the other copy changed"
-            return null
+            merged = into.path
         } finally {
             a.c.close()
             b?.c?.close()
             c?.c?.close()
         }
+        if (raw != null) {
+            Files.createDirectories(raw.parent)
+            Files.writeString(raw, case.str("name") + "\n" + rawDump(merged))
+        }
+        return null
+    }
+
+    /**
+     * Where case [i] of merge.json writes the canonical raw dump of the copy merged into, A ([aFirst]) or B: below the
+     * directory AMQHORA_RAW_DUMP_DIR names, if it is set.
+     */
+    private fun mergeRawDumpPath(i: Int, aFirst: Boolean): Path? {
+        val dir = System.getenv("AMQHORA_RAW_DUMP_DIR")?.takeIf { it.isNotEmpty() } ?: return null
+        return Paths.get(dir, "merge-${(i + 1).toString().padStart(3, '0')}-${if (aFirst) "a" else "b"}.txt")
     }
 
     @Test
     fun merge() {
         val cases = conformanceFile("merge.json").getValue("cases").jsonArray.map { it.jsonObject }
         val failures = ArrayList<String>()
-        for (case in cases) {
+        for ((i, case) in cases.withIndex()) {
             // both directions, each from scratch; the first also merges twice
             for (aFirst in listOf(true, false)) {
                 val error =
                     try {
-                        runMergeCase(case, aFirst)
+                        runMergeCase(case, aFirst, mergeRawDumpPath(i, aFirst))
                     } catch (e: Exception) {
                         "unexpected exception: $e"
                     }

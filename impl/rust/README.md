@@ -115,20 +115,33 @@ always seals it; `Sealing::Plain` never does, which is how a file is
 unsealed. A write over sealed content therefore needs the key unless it is
 plain on purpose.
 
+`import` adds a folder, ZIP file or SQLite Archive to a folder in one
+transaction: all of it or nothing (SPECIFICATION 2.13). By default a file
+whose name is taken fails with `NAME_TAKEN`;
+`ImportOptions::update_existing(true)` gives that file a new version
+instead, exactly as `write` would, with its checks, so a whole folder can be
+brought up to date at once. `ImportOptions::sealed(true)` seals the names
+of what the import creates and the content of every version it writes;
+`ImportOptions::sealing` chooses for the content alone, as for `write`
+(`Sealing::Sealed`: plain names, sealed content; `Sealing::Plain`: plain
+also over sealed content). `ImportOptions::comment` and `author` go on
+every version it writes, and `media_type_of` gives the media type of each
+file from its path, for new and updated files alike.
+
 `OpenOptions::new().read_only(true)` opens a container for reading only, as
 for a file from elsewhere or a server that must not change it: SQLite opens
 the file read-only and with `PRAGMA query_only`, so every change fails with
-`Error::Sqlite` (code 8, `SQLITE_READONLY`), a streamed write before it
-reads its source. The file is never written, not even on closing: a file in
-WAL mode stays so (rule R6 would switch it back). Unlocking works, so
+`Error::Sqlite` (code 8, `SQLITE_READONLY`), a streamed write and an import
+before their checks and before they read their source. The file is never
+written, not even on closing: a file in WAL mode stays so (rule R6 would switch it back). Unlocking works, so
 sealed content can be read. `Container::is_read_only` tells which. App
 connections of such a container are read-only too and refuse WAL mode
 (`Error::InvalidArgument`); `create` refuses the option.
 `Container::create_in_memory` makes a container in memory.
 
 Apart from your own SQL (`open_app_connection` returns a
-`rusqlite::Connection`, `WriteTx::execute` takes `rusqlite::Params`, and the
-crate re-exports `rusqlite` for both), the public API uses no types or
+`rusqlite::Connection`, `WriteTx::execute` takes values that are
+`rusqlite::ToSql`, and the crate re-exports `rusqlite` for both), the public API uses no types or
 traits of its dependencies: `SigningKey`,
 `SignerError` and `SqliteError` are the crate's own, and `Id`,
 `ContentHash`, `Scheme` and `Kdf` implement no trait of `rusqlite` (the
@@ -161,7 +174,9 @@ let options = OpenOptions::new().clock(clock).argon2(8, 1);
   by path.
 - Other errors come from SQLite (`Error::Sqlite`, with the primary result
   code in `SqliteError::code`), the file system, a wrong argument, a
-  damaged archive on import (`Error::DamagedArchive`), an export
+  damaged archive on import (`Error::DamagedArchive`; a ZIP file or
+  SQLite Archive that cannot be read at all, such as a folder or a file
+  without read permission, is an `Error::Io`), an export
   (`UnportableName`, `TooLargeForZip`) or signing: `Error::Signer` carries
   the error of an `Ed25519Signer` (its `sign` returns a `SignerError`, any
   boxed error) as its source; `Error::Signing` is a signature discarded
@@ -298,7 +313,15 @@ connect to (`Error::InvalidArgument`).
   so both commit or neither does. It returns `Result<()>`; get a value out
   through what the function captures. Every
   library draws the same line for these statements, which SQLite's
-  authorizer enforces as each is compiled: one statement per call; reads of
+  authorizer enforces as each is compiled: exactly one statement per call
+  (no NUL character, no empty statement before it, nothing but white space
+  and comments after it, which is never compiled; white space before it
+  as SQLite reads it, where a vertical tab may go on a run that began with
+  other white space); positional parameters only (`?`, `?NNN`; `:a`, `@a`,
+  `$a` and `#a` are refused) with exactly as many values as it takes, given
+  in order (`execute` takes a tuple, an array or a slice of `ToSql`
+  values, or `params![…]`; values by name are refused, as is a value that
+  cannot be bound); reads of
   ordinary tables other than the search index (`cache_search` and
   `cache_search_…`); writes only to `x_…` and other `cache_…` tables; no
   virtual table at all (FTS5 tables of your own, or `pragma_table_info` and

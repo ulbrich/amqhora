@@ -299,19 +299,27 @@ impl Inner {
         sealed: bool,
     ) -> Result<CreatePlan<'a>> {
         self.check_new_id(id)?; // ID_TAKEN, HARD_DELETED
-        ensure!(valid_name(name), Code::InvalidName, "invalid name ({} UTF-8 bytes)", name.len());
-        let p = need!(self.find(parent)?, Code::NotFound, @parent, "no node {parent}");
-        ensure!(!p.is_file(), Code::NotAFolder, @parent, "node {parent} is a file");
-        ensure!(!self.in_trash(parent)?, Code::InTrash, @parent, "the parent is in the trash");
-        let key = if sealed || self.mixed_names(parent, sealed, id)? {
-            Some(self.require_key()?) // NOT_ENCRYPTED, LOCKED
-        } else {
-            None
-        };
+        let key = self.check_place(parent, name, sealed, id)?;
         let taken = self.name_taken(parent, Some(name), self.name_mac(name).as_deref(), id)?;
         ensure!(!taken, Code::NameTaken, @parent, "the name exists in {parent}");
         ensure!(self.depth(parent)? < MAX_DEPTH, Code::NestedTooDeep, @parent, "more than {MAX_DEPTH} levels deep");
         Ok(CreatePlan { kind, id, parent, name, key: key.filter(|_| sealed) })
+    }
+
+    /// The checks of creating a node `name` (sealed if `sealed`) in
+    /// `parent` that come after its new ID and before its name is compared
+    /// with the others (`name.free`): the name, the folder, and the key if
+    /// the name is sealed or compared with one of the other kind (other
+    /// than `except`'s). Returns the key, if required.
+    pub(crate) fn check_place(&self, parent: Id, name: &str, sealed: bool, except: Id) -> Result<Option<&DataKey>> {
+        ensure!(valid_name(name), Code::InvalidName, "invalid name ({} UTF-8 bytes)", name.len());
+        let p = need!(self.find(parent)?, Code::NotFound, @parent, "no node {parent}");
+        ensure!(!p.is_file(), Code::NotAFolder, @parent, "node {parent} is a file");
+        ensure!(!self.in_trash(parent)?, Code::InTrash, @parent, "the parent is in the trash");
+        if sealed || self.mixed_names(parent, sealed, except)? {
+            return Ok(Some(self.require_key()?)); // NOT_ENCRYPTED, LOCKED
+        }
+        Ok(None)
     }
 
     /// Writes a node [`Inner::check_create`] accepted: draws the nonce of a

@@ -12,6 +12,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -450,5 +451,74 @@ class ContainerTest {
         val e = assertFailsWith<ContainerClosedException> { c.root() }
         assertIs<AmqhoraException>(e)
         Container.createInMemory().use { other -> assertFailsWith<ContainerClosedException> { other.merge(c) } }
+    }
+
+    /** [a] equals [same], with the same hash, and none of [others]; its `toString` is [shown]. */
+    private fun assertValue(a: Any, same: Any, shown: String, vararg others: Any) {
+        assertEquals(same, a)
+        assertEquals(same.hashCode(), a.hashCode())
+        for (o in others) assertNotEquals(o, a)
+        assertNotEquals<Any?>(null, a)
+        assertEquals(shown, a.toString())
+    }
+
+    // Options and results are plain classes that compare by value and show their values, as data classes would
+    @Test
+    fun optionsAndInfoAreValues() {
+        assertValue(
+            OpenOptions(fullSync = true),
+            OpenOptions(fullSync = true),
+            "OpenOptions(fullSync=true, readOnly=false, testSources=null)",
+            OpenOptions(),
+            OpenOptions(fullSync = true, readOnly = true),
+        )
+        assertValue(
+            CreateOptions(createdBy = "app", chunkSize = 4),
+            CreateOptions(createdBy = "app", chunkSize = 4),
+            "CreateOptions(open=OpenOptions(fullSync=false, readOnly=false, testSources=null), createdBy=app, " +
+                "documentType=null, chunkSize=4)",
+            CreateOptions(createdBy = "app"),
+            CreateOptions(createdBy = "app", documentType = "x/y", chunkSize = 4),
+        )
+        assertValue(NodeOptions(true), NodeOptions(true), "NodeOptions(sealedName=true)", NodeOptions())
+        val note = VersionOptions(mediaType = "text/plain", comment = "c", author = "me", sealing = Sealing.PLAIN)
+        assertValue(
+            note,
+            VersionOptions("text/plain", "c", "me", Sealing.PLAIN),
+            "VersionOptions(mediaType=text/plain, comment=c, author=me, sealing=PLAIN, transaction=false)",
+            VersionOptions("text/plain", "c", "me"),
+            VersionOptions("text/plain", "c", "me", Sealing.PLAIN) {},
+        )
+        val bytes = Content.of(ByteArray(3))
+        assertValue(
+            FileOptions(true, bytes, note),
+            FileOptions(true, bytes, note),
+            "FileOptions(sealedName=true, content=Content.Bytes(size=3), version=$note)",
+            FileOptions(true, bytes),
+            FileOptions(true, Content.of(ByteArray(3)), note),
+        )
+        assertEquals("Content.Stream", Content.of(ByteArray(0).inputStream()).toString())
+        assertValue(
+            CleanCopyOptions(true),
+            CleanCopyOptions(true),
+            "CleanCopyOptions(history=true)",
+            CleanCopyOptions(),
+        )
+
+        val dir = tempDir()
+        val path = dir.resolve("c.amqhora")
+        Container.create(path, CreateOptions(createdBy = "app", documentType = "x/y", chunkSize = 4)).use { c ->
+            val info = c.info
+            Container.open(path).use { again ->
+                assertValue(
+                    again.info,
+                    info,
+                    "Info(containerId=${info.containerId}, formatVersion=$FORMAT_VERSION, " +
+                        "minReaderVersion=$FORMAT_VERSION, createdAt=${info.createdAt}, createdBy=app, " +
+                        "documentType=x/y, chunkSize=4)",
+                )
+            }
+            Container.createInMemory().use { other -> assertNotEquals(info, other.info) }
+        }
     }
 }

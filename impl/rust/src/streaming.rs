@@ -123,6 +123,21 @@ impl Container {
         })
     }
 
+    /// SQLite's error for a write on a container opened read-only, which a
+    /// write of bytes in memory gets when it begins its transaction: a
+    /// streamed write and an import return it before their checks and before
+    /// they read their source, as SPECIFICATION 3.1 says of every write.
+    pub(crate) fn refuse_if_read_only(&self) -> Result<()> {
+        if !self.is_read_only() {
+            return Ok(());
+        }
+        let code = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY);
+        Err(crate::error::sqlite(rusqlite::Error::SqliteFailure(
+            code,
+            Some("attempt to write a readonly database".into()),
+        )))
+    }
+
     /// [`Container::write`] with content read from `reader`.
     pub(crate) fn write_from(
         &self,
@@ -130,6 +145,7 @@ impl Container {
         reader: Box<dyn Read + '_>,
         mut options: VersionOptions<'_>,
     ) -> Result<Id> {
+        self.refuse_if_read_only()?;
         let then = options.transaction.take();
         let coming = self.groups.coming();
         let (vid, now) = {
@@ -166,6 +182,7 @@ impl Container {
         reader: Box<dyn Read + '_>,
         mut version: VersionOptions<'_>,
     ) -> Result<Id> {
+        self.refuse_if_read_only()?;
         let then = version.transaction.take();
         let coming = self.groups.coming();
         let (id, vid, now) = {
@@ -299,18 +316,44 @@ impl WriteTx<'_> {
     /// not use a virtual table (FTS5, or a table-valued function such as
     /// `pragma_table_info`), `WITH RECURSIVE`, `PRAGMA`, `ATTACH` or
     /// `DETACH`, `BEGIN`, `COMMIT`, `SAVEPOINT`, a change to the schema,
-    /// `EXPLAIN` (also `EXPLAIN QUERY PLAN`) or `VACUUM`, and `sql` must be
-    /// one statement. Anything else fails with
+    /// `EXPLAIN` (also `EXPLAIN QUERY PLAN`) or `VACUUM`. `sql` must be
+    /// exactly one statement: no NUL character, no empty statement (`;`)
+    /// before it, and nothing but white space and comments after its `;`.
+    /// White space before it is read as SQLite reads it: a run that starts
+    /// with a space, tab, line feed, form feed or carriage return, and may
+    /// go on with a vertical tab too; after its `;` a vertical tab is not
+    /// white space. Its parameters are positional only, `?` and `?NNN`; a
+    /// named one (`:a`, `@a`, `$a`, `#a`) is refused. `params` must give exactly
+    /// as many values as the statement takes, in order (see [`Values`]); a
+    /// value that cannot be bound is refused too. Anything else fails with
     /// [`Error::InvalidArgument`] before any of it runs, and the write fails
     /// with it even if the function ignores it: it would skip the library's
     /// checks, or let the library trust a search index it did not write.
     /// SQLite's authorizer enforces most of this while the statement is
-    /// compiled. After a statement that made SQLite roll back the whole transaction,
-    /// every statement is refused, since it would commit on its own.
-    pub fn execute(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+    /// compiled; what follows the first statement is never compiled. After
+    /// a statement that made SQLite roll back the whole transaction, every
+    /// statement is refused, since it would commit on its own.
+    pub fn execute(&self, sql: &str, params: impl Values) -> Result<usize> {
         if self.i.conn.is_autocommit() {
             return Err(self.refuse(format!("{sql}: the transaction is gone")));
         }
+        let text = sql.as_bytes();
+        // SQLite would end the text at a NUL and run what comes before it
+        if text.contains(&0) {
+            return Err(self.refuse(format!("{sql:?}: a NUL character")));
+        }
+        // SQLite would skip an empty statement and run the next one
+        let start = skip_leading_gaps(text);
+        if text.get(start) == Some(&b';') {
+            return Err(self.refuse(format!("{sql}: an empty statement first")));
+        }
+        // found by SQLite's rules for tokens, so that the rest is never
+        // compiled: compiling some statements already has an effect
+        let end = first_statement_end(text, start);
+        if skip_gaps(text, end) != text.len() {
+            return Err(self.refuse(format!("{sql}: more than one statement")));
+        }
+        let sql = &sql[..end];
         let read = self.tables.borrow().clone();
         let tables = match read {
             Some(t) => t,
@@ -329,17 +372,41 @@ impl WriteTx<'_> {
         // refused by every library: EXPLAIN lists a program instead of
         // running it, and VACUUM, which SQLite's authorizer is not asked
         // about, cannot run in a transaction
-        if stmt.is_explain() != 0 || starts_with_vacuum(sql) {
+        if stmt.is_explain() != 0 || is_vacuum(&text[start..end]) {
             return Err(self.refuse(format!("{sql}: EXPLAIN and VACUUM are not allowed")));
         }
+        // SQLite names `?NNN` parameters "?NNN" and leaves `?` unnamed
+        let count = stmt.parameter_count();
+        if let Some(name) = (1..=count).filter_map(|k| stmt.parameter_name(k)).find(|n| !n.starts_with('?')) {
+            return Err(self.refuse(format!("{sql}: the named parameter {name}; only ? and ?NNN are allowed")));
+        }
+        let Some(values) = params.values() else {
+            return Err(self.refuse(format!("{sql}: values by name; give them in order")));
+        };
+        if values.len() != count {
+            return Err(self.refuse(format!("{sql}: {} values for {count} parameters", values.len())));
+        }
+        // text that is not UTF-8 would be stored as it is, as the other
+        // libraries cannot store it; a ToSql of the app's can give it
+        for (k, v) in values.iter().enumerate() {
+            if let Ok(rusqlite::types::ToSqlOutput::Borrowed(rusqlite::types::ValueRef::Text(t))) = v.to_sql()
+                && std::str::from_utf8(t).is_err()
+            {
+                return Err(self.refuse(format!("{sql}: value {} is text that is not UTF-8", k + 1)));
+            }
+        }
+        // a value that cannot be bound is refused; binding runs nothing
+        let mut rows =
+            stmt.query(rusqlite::params_from_iter(values)).map_err(|e| self.refuse(format!("{sql}: {e}")))?;
         // stepped to its end, so that a SELECT or RETURNING runs too
-        let changed = (|| {
-            let mut rows = stmt.query(params)?;
+        let stepped = (|| {
             while rows.next()?.is_some() {}
-            drop(rows);
-            Ok(if stmt.readonly() { 0 } else { usize::try_from(self.i.conn.changes()).unwrap_or(usize::MAX) })
-        })()
-        .db();
+            Ok(())
+        })();
+        drop(rows);
+        let changed = stepped
+            .map(|()| if stmt.readonly() { 0 } else { usize::try_from(self.i.conn.changes()).unwrap_or(usize::MAX) })
+            .db();
         if let Err(e) = &changed
             && self.i.conn.is_autocommit()
         {
@@ -372,25 +439,200 @@ impl WriteTx<'_> {
     }
 }
 
-/// Whether the first word of `sql`, after white space, comments and empty
-/// statements, is `VACUUM` in any case: a `VACUUM` statement, which SQLite's
-/// authorizer is not asked about.
-fn starts_with_vacuum(sql: &str) -> bool {
-    let mut rest = sql.as_bytes();
-    loop {
-        match rest {
-            [c, tail @ ..] if c.is_ascii_whitespace() || *c == b';' => rest = tail,
-            [b'-', b'-', tail @ ..] => {
-                rest = tail.iter().position(|&c| c == b'\n').map_or(&[][..], |n| &tail[n + 1..]);
-            }
-            [b'/', b'*', tail @ ..] => {
-                rest = tail.windows(2).position(|w| w == b"*/").map_or(&[][..], |n| &tail[n + 2..]);
-            }
-            _ => break,
+/// The values for the parameters of [`WriteTx::execute`], in order: `()`,
+/// a tuple of up to 16 values, an array of up to 32 values (`[]` for none),
+/// a reference to an array of references, or a slice of references
+/// (`rusqlite::params![…]`, `&[&str]`). Each value is a
+/// [`rusqlite::ToSql`]. Values by name (`rusqlite::named_params!{…}`, a
+/// slice of pairs) are accepted here only to be refused when the statement
+/// runs, since a value left out would be bound as `NULL`.
+pub trait Values: values::Sealed {}
+
+mod values {
+    use rusqlite::ToSql;
+
+    /// The part of [`super::Values`] that only this crate implements.
+    pub trait Sealed {
+        /// The values in order, or `None` for values given by name.
+        fn values(&self) -> Option<Vec<&dyn ToSql>>;
+    }
+
+    impl<T: Sealed + ?Sized> super::Values for T {}
+
+    impl Sealed for () {
+        fn values(&self) -> Option<Vec<&dyn ToSql>> {
+            Some(Vec::new())
         }
     }
-    let word = rest.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
-    rest[..word].eq_ignore_ascii_case(b"vacuum")
+
+    macro_rules! tuple {
+        ($($field:tt $ty:ident),+) => {
+            impl<$($ty: ToSql),+> Sealed for ($($ty,)+) {
+                fn values(&self) -> Option<Vec<&dyn ToSql>> {
+                    Some(vec![$(&self.$field as &dyn ToSql),+])
+                }
+            }
+        };
+    }
+    tuple!(0 A);
+    tuple!(0 A, 1 B);
+    tuple!(0 A, 1 B, 2 C);
+    tuple!(0 A, 1 B, 2 C, 3 D);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G, 7 H);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G, 7 H, 8 I);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G, 7 H, 8 I, 9 J);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G, 7 H, 8 I, 9 J, 10 K);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G, 7 H, 8 I, 9 J, 10 K, 11 L);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G, 7 H, 8 I, 9 J, 10 K, 11 L, 12 M);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G, 7 H, 8 I, 9 J, 10 K, 11 L, 12 M, 13 N);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G, 7 H, 8 I, 9 J, 10 K, 11 L, 12 M, 13 N, 14 O);
+    tuple!(0 A, 1 B, 2 C, 3 D, 4 E, 5 F, 6 G, 7 H, 8 I, 9 J, 10 K, 11 L, 12 M, 13 N, 14 O, 15 P);
+
+    // `[]` for no values, as in rusqlite: an impl for every other length,
+    // so that the type of an empty array is found
+    impl Sealed for [&(dyn ToSql + Send + Sync); 0] {
+        fn values(&self) -> Option<Vec<&dyn ToSql>> {
+            Some(Vec::new())
+        }
+    }
+
+    macro_rules! arrays {
+        ($($n:literal)+) => {$(
+            impl<T: ToSql> Sealed for [T; $n] {
+                fn values(&self) -> Option<Vec<&dyn ToSql>> {
+                    Some(self.iter().map(|v| v as &dyn ToSql).collect())
+                }
+            }
+            impl<T: ToSql + ?Sized> Sealed for &[&T; $n] {
+                fn values(&self) -> Option<Vec<&dyn ToSql>> {
+                    Some(self.iter().map(|v| v as &dyn ToSql).collect())
+                }
+            }
+            impl<S, T: ?Sized> Sealed for &[(S, &T); $n] {
+                fn values(&self) -> Option<Vec<&dyn ToSql>> {
+                    None
+                }
+            }
+        )+};
+    }
+    arrays!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32);
+
+    impl<T: ToSql + ?Sized> Sealed for &[&T] {
+        fn values(&self) -> Option<Vec<&dyn ToSql>> {
+            Some(self.iter().map(|v| v as &dyn ToSql).collect())
+        }
+    }
+
+    impl<S, T> Sealed for &[(S, T)] {
+        fn values(&self) -> Option<Vec<&dyn ToSql>> {
+            None
+        }
+    }
+}
+
+/// Whether `c` is white space between SQLite's tokens: space, tab, line
+/// feed, form feed and carriage return; not a vertical tab.
+fn is_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\x0c' | b'\r')
+}
+
+/// The position in `sql` after the white space and comments it starts
+/// with, read as SQLite's tokenizer reads them: a run of white space starts
+/// with a character of [`is_space`] and may go on with a vertical tab too.
+fn skip_leading_gaps(sql: &[u8]) -> usize {
+    let mut at = 0;
+    loop {
+        at = skip_gaps(sql, at);
+        // a run that began with white space goes on with a vertical tab
+        if at == 0 || !is_space(sql[at - 1]) || sql.get(at) != Some(&b'\x0b') {
+            return at;
+        }
+        at += sql[at..].iter().take_while(|&&c| is_space(c) || c == b'\x0b').count();
+    }
+}
+
+/// The position in `sql` after the white space and comments from `at` on.
+/// A block comment without its end runs to the end of the text, as in
+/// SQLite.
+fn skip_gaps(sql: &[u8], mut at: usize) -> usize {
+    loop {
+        match &sql[at..] {
+            [c, ..] if is_space(*c) => at += 1,
+            [b'-', b'-', rest @ ..] => at += 2 + rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len()),
+            [b'/', b'*', rest @ ..] => {
+                at += 2 + rest.windows(2).position(|w| w == b"*/").map_or(rest.len(), |n| n + 2);
+            }
+            _ => return at,
+        }
+    }
+}
+
+/// Whether `c` may be part of an identifier or keyword in SQLite: an ASCII
+/// letter or digit, `_`, `$` or any byte of a character beyond ASCII.
+fn is_id_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
+}
+
+/// The position in `sql` just after the `;` that ends the statement
+/// starting at `at`, or the end of the text if none does. It reads the
+/// tokens as SQLite's tokenizer does where a `;` may hide: strings,
+/// quoted names, comments and variables such as `$a(…)`. A `;` inside a
+/// `CREATE TRIGGER` ends the statement here, which only refuses what the
+/// authorizer refuses anyway.
+fn first_statement_end(sql: &[u8], mut at: usize) -> usize {
+    while at < sql.len() {
+        let rest = &sql[at..];
+        at += match rest {
+            [b';', ..] => return at + 1,
+            [b'-', b'-', ..] | [b'/', b'*', ..] => skip_gaps(rest, 0),
+            // a doubled quote inside reads as two quoted parts in a row; an
+            // open quote runs to the end, where SQLite refuses it
+            [q @ (b'\'' | b'"' | b'`' | b'['), tail @ ..] => {
+                let close = if *q == b'[' { b']' } else { *q };
+                tail.iter().position(|&c| c == close).map_or(rest.len(), |n| n + 2)
+            }
+            [b'$' | b'@' | b':' | b'#', ..] => variable_length(rest),
+            [c, ..] if is_id_char(*c) => rest.iter().take_while(|&&c| is_id_char(c)).count(),
+            _ => 1,
+        };
+    }
+    sql.len()
+}
+
+/// The length of the variable at the start of `sql` (`$`, `@`, `:` or `#`
+/// and a name), as SQLite's tokenizer reads it: the name may hold `::`, and
+/// end in a part in parentheses that runs to the next `)` or white space.
+fn variable_length(sql: &[u8]) -> usize {
+    let mut i = 1;
+    let mut name = 0;
+    while i < sql.len() {
+        let c = sql[i];
+        if is_id_char(c) {
+            name += 1;
+        } else if c == b'(' && name > 0 {
+            i += 1;
+            while i < sql.len() && !sql[i].is_ascii_whitespace() && sql[i] != b'\x0b' && sql[i] != b')' {
+                i += 1;
+            }
+            return if i < sql.len() && sql[i] == b')' { i + 1 } else { i };
+        } else if c == b':' && sql.get(i + 1) == Some(&b':') {
+            i += 1;
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Whether the statement `sql`, which starts with its first token, is a
+/// `VACUUM` statement, which SQLite's authorizer is not asked about.
+fn is_vacuum(sql: &[u8]) -> bool {
+    let word = sql.iter().take_while(|&&c| is_id_char(c)).count();
+    sql[..word].eq_ignore_ascii_case(b"vacuum")
 }
 
 /// The names of the tables of the main database that are not virtual, for
@@ -446,6 +688,9 @@ pub(crate) struct Staging<'a> {
     cipher: Option<XChaCha20Poly1305>,
     /// The data key whose content key hashes the content, if sealed.
     key: Option<StagingKey>,
+    /// Whether the content may also be stored plain: it is hashed both
+    /// ways, with `key` and without.
+    either: bool,
     chunk_size: usize,
     /// The number of chunks staged so far.
     next: std::cell::Cell<i64>,
@@ -491,7 +736,16 @@ impl<'a> Staging<'a> {
             .conn
             .execute_batch(&format!("CREATE TABLE {name} (seq INTEGER PRIMARY KEY, data BLOB NOT NULL)"))
             .db()?;
-        Ok(Staging { c, name, cipher, key, chunk_size, next: std::cell::Cell::new(0) })
+        Ok(Staging { c, name, cipher, key, either: false, chunk_size, next: std::cell::Cell::new(0) })
+    }
+
+    /// Lets the content of this table be stored plain too, though it is
+    /// hashed with a key: each piece is hashed without the key as well, so
+    /// that the write transaction can choose, as an import with
+    /// [`Sealing::LikeCurrent`] does file by file.
+    pub(crate) fn either(mut self) -> Self {
+        self.either = self.key.is_some();
+        self
     }
 
     /// Reads `reader` to its end into the table. With `declared`, the
@@ -503,6 +757,7 @@ impl<'a> Staging<'a> {
         declared: Option<u64>,
     ) -> std::result::Result<Staged<'_, 'a>, StagingError> {
         let mut hashing = Hasher::new(self.key.as_ref().map(|(_, k)| &k[..]));
+        let mut plain = self.either.then(|| Hasher::new(None));
         let piece = match declared {
             // one byte more than declared shows content that is too long
             Some(size) => (self.chunk_size as u64).min(size.saturating_add(1)).max(1) as usize,
@@ -520,6 +775,9 @@ impl<'a> Staging<'a> {
             }
             if n > 0 {
                 hashing.update(&buf[..n]);
+                if let Some(h) = &mut plain {
+                    h.update(&buf[..n]);
+                }
                 self.insert(&buf[..n])?;
             }
             if eof || (declared.is_none() && n < buf.len()) {
@@ -529,7 +787,8 @@ impl<'a> Staging<'a> {
         if declared.is_some_and(|d| size != d) {
             return Err(wrong_length().into());
         }
-        Ok(Staged { table: self, first, chunks: self.next.get() - first, sum: hashing.finish(), size })
+        let plain = plain.map(Hasher::finish);
+        Ok(Staged { table: self, first, chunks: self.next.get() - first, sum: hashing.finish(), plain, size })
     }
 
     /// Adds the next chunk.
@@ -551,7 +810,11 @@ impl<'a> Staging<'a> {
     /// The check of a staged write in its write transaction, right after
     /// the data key is required (before `VERSION_TOO_LONG`): the content is
     /// to be sealed with the data key it was hashed with, else `LOCKED`.
+    /// Content that may be stored [`Staging::either`] way may also be plain.
     pub(crate) fn check_key(&self, key: Option<&DataKey>) -> Result<()> {
+        if self.either && key.is_none() {
+            return Ok(());
+        }
         ensure!(self.key.as_ref().map(|(id, _)| *id) == key.map(|k| k.id), Code::Locked, "the data key changed");
         Ok(())
     }
@@ -572,12 +835,17 @@ pub(crate) struct Staged<'s, 'a> {
     first: i64,
     chunks: i64,
     sum: ContentHash,
+    /// The hash without a key, of content that may be stored either way.
+    plain: Option<ContentHash>,
     pub(crate) size: u64,
 }
 
 impl ContentSource for Staged<'_, '_> {
-    fn hash(&mut self, _: Option<&DataKey>) -> Result<ContentHash> {
-        Ok(self.sum)
+    fn hash(&mut self, key: Option<&DataKey>) -> Result<ContentHash> {
+        Ok(match (key, self.plain) {
+            (None, Some(plain)) => plain,
+            _ => self.sum,
+        })
     }
 
     fn chunks(&mut self, inner: &Inner, _: usize, emit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {

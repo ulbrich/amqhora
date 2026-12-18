@@ -618,9 +618,24 @@ final class AmqhoraIsolateExchange {
     required AmqhoraArchive format,
     NodeId? into,
     bool sealed = false,
+    bool updateExisting = false,
+    Sealing sealing = Sealing.likeCurrent,
+    String? comment,
+    String? author,
     String Function(String path)? mediaTypeOf,
-  }) =>
-      _i.run((c) => c.exchange.importFrom(path, format: format, into: into, sealed: sealed, mediaTypeOf: mediaTypeOf));
+  }) => _i.run(
+    (c) => c.exchange.importFrom(
+      path,
+      format: format,
+      into: into,
+      sealed: sealed,
+      updateExisting: updateExisting,
+      sealing: sealing,
+      comment: comment,
+      author: author,
+      mediaTypeOf: mediaTypeOf,
+    ),
+  );
 }
 
 // -----------------------------------------------------------------------------

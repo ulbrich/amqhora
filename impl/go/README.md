@@ -104,16 +104,36 @@ Options are functional: `WithMediaType`, `WithComment`, `WithAuthor`,
 `CreateFile` (the default seals a new version like the file's current one,
 and `Revert` also like the old one; `Revert` copies the old version's media
 type and refuses `WithMediaType` and `WithTransaction`), `WithSealedName()`
-for folders and files, `WithContent` for files, `ImportSealed()` for imports, and
+for folders and files, `WithContent` for files, `ImportSealed()` (names
+and content), `ImportWithSealing` (content alone), `ImportUpdatingExisting()`,
+`ImportWithComment`, `ImportWithAuthor` and `WithMediaTypeOf` for imports, and
 `WithChunkSize`, `WithDocumentType`, `WithCreatedBy` and `WithFullSync` (which makes
 every commit reach the disk on macOS and iOS, for the package's connection
 and those of `OpenAppDB`) for `Create` and `Open`. `ReadOnly()` opens a
 file for reading only: SQLite's read-only mode and `PRAGMA query_only`, so
-every write fails with the driver's error (`SQLITE_READONLY`), a streamed
-write before it reads its source, and the file is never written, not even
+every write fails with the driver's error (`SQLITE_READONLY`) before its
+own checks (a streamed write and `Compact` too, a streamed write before it
+reads its source, `Import` before it checks its target or reads its archive
+or folder), and the file is never written, not even
 by `Close` switching it back from WAL. `Search` fails too, as it brings its
 index up to date first. `OpenAppDB` then opens read-only connections and
 refuses `WithWAL()`.
+
+`Import` adds a folder, ZIP file or SQLite Archive to a folder of the
+container in one transaction. A file whose name is taken fails with
+`ErrNameTaken`, unless `ImportUpdatingExisting()` lets the entry give that
+file a new version: exactly what `Write` does with the import's sealing,
+comment, author and media type, its checks and pruning included. A failure
+at any entry undoes the whole import, updates and the versions their pruning
+removed included. `Import` returns the number of files it created or
+updated.
+
+```go
+n, err := c.Import(ctx, "site.zip", amqhora.ArchiveZIP, docs,
+	amqhora.ImportUpdatingExisting(),
+	amqhora.ImportWithComment("nightly sync"),
+	amqhora.ImportWithSealing(amqhora.SealingPlain)) // plain also over sealed content
+```
 
 A write of a `Stream` returns an error of its reader as it is. An error of this package that the reader returns, such as
 `ErrContentChanged` or an `*Error` from a `*ContentReader` of another
@@ -273,9 +293,21 @@ does. A container in memory has no file to connect to
   	}))
   ```
 
-  Every library draws the same line for these statements, which SQLite's
-  authorizer enforces as each is compiled: one statement per call; reads
-  of ordinary tables of the main database (no view, no temporary table)
+  Every library draws the same line for these statements. Each call takes
+  exactly one statement: text with a NUL character, an empty statement
+  first (`;INSERT …`) or anything but white space and comments after its
+  `;` is refused before anything after the first statement is compiled
+  (white space is SQLite's: space, tab, newline, form feed and carriage
+  return, not a vertical tab). White space before the statement follows
+  SQLite's tokenizer: a run that starts with one of those may go on with
+  vertical tabs, so ` \vSELECT 1` runs and ` \vVACUUM` is refused like
+  `VACUUM`, while `\vSELECT 1` is refused. Parameters are positional
+  only: `?` and `?NNN`; a named one (`:a`, `@a`, `$a`, `#a`) is refused, and so
+  is a `sql.NamedArg` value. It takes exactly as many values as the
+  statement has parameters, too few or too many being refused, and a value
+  the driver cannot bind is refused too. SQLite's
+  authorizer enforces the rest as the statement is compiled: reads of
+  ordinary tables of the main database (no view, no temporary table)
   other than the search index (`cache_search` and `cache_search_…`);
   writes only to `x_…` and other `cache_…` tables (SQLite updates
   `sqlite_sequence` for their `AUTOINCREMENT` columns itself); no virtual
@@ -340,7 +372,10 @@ make go-test    # from the repository root; make go-vet for gofmt and go vet
 
 `conformance_test.go` runs every case in [`../../conformance/`](../../conformance/README.md);
 unit tests cover what the conformance tests cannot reach, such as damaged
-files and rollback.
+files and rollback. `faults_internal_test.go` runs every operation once per
+SQL statement it runs, with that statement failing, and checks that the
+operation reports the error, changes nothing and succeeds when run again;
+`Create` and `Open` likewise.
 
 Package `amqhoratest` holds what tests and benchmarks need beyond the API:
 `WithClock`, `WithIDSource`, `WithRandom` and `WithArgon2` fix the clock,

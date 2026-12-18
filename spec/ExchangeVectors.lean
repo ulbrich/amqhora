@@ -5,7 +5,8 @@ Archives, export to ZIP, SQLite Archive and a folder (SPECIFICATION 2.13).
 Exchange is outside the model's operations, but an import is a sequence of
 them: per entry in archive order, `create_folder` for every folder of its
 path that does not exist yet, then `create_file` and `write` with the
-entry's content. The generator builds each archive byte by byte, decides
+entry's content. With `update_existing`, a file entry whose name a file
+holds is a `write` of that file instead. The generator builds each archive byte by byte, decides
 from SPECIFICATION 2.13 where it is damaged, and runs the model's operations for
 the rest; the expected state is the model's. Export cases list what the
 archive must hold, as SPECIFICATION 2.13 says (names, sizes, CRC-32, times), and
@@ -209,16 +210,56 @@ def liveFolder? (s : State) (parent : Id) (name : String) : Option Id :=
   (s.nodes.find? fun n => n.parent == some parent && n.kind == .folder && n.deletedAt.isNone && n.name == name).map
     (·.id)
 
+/-- The file named `name` in `parent`, if it is not soft-deleted. -/
+def liveFile? (s : State) (parent : Id) (name : String) : Option Id :=
+  (s.nodes.find? fun n => n.parent == some parent && n.kind == .file && n.deletedAt.isNone && n.name == name).map
+    (·.id)
+
 def lift (r : Except Error State) : Except String State :=
   match r with
   | .ok s => .ok s
   | .error e => .error e.code
 
+/-- The options of an import (SPECIFICATION 2.13). -/
+structure ImportOpts where
+  /-- Seal the names of what the import creates, and the content of every
+  version it writes. -/
+  sealed : Bool := false
+  /-- A file entry whose name a file (not soft-deleted) in its folder holds
+  gives that file a new version instead of failing with `NAME_TAKEN`. -/
+  updateExisting : Bool := false
+  /-- How the content of every version the import writes is sealed, unless
+  `sealed`. -/
+  sealing : Sealing := .likeCurrent
+  comment : Option String := none
+  createdBy : Option String := none
+  /-- What the app's media-type callback gives every file; `none`: no callback. -/
+  mediaType : Option String := none
+
+/-- The sealing of every version an import writes: `sealed` seals it. -/
+def ImportOpts.contentSealing (o : ImportOpts) : Sealing := if o.sealed then .sealed else o.sealing
+
+/-- What an import checks before it looks up a file entry's name with
+`update_existing`: the checks of `create_file` that come before its name
+check (`name.free`), without those of the new ID, as an update draws none.
+Comparing a plain name with a sealed one needs the key. `create_file`
+repeats these checks when the name is not a file's, so they fail as they
+would without `update_existing`. -/
+def lookupChecks (parent : Id) (name : String) (sealed : Bool) (s : State) : List Check :=
+  [⟨"name.valid", .invalidName, !validName name⟩] ++ folderChecks "parent" parent s ++
+    [⟨"parent.not_in_trash", .inTrash, s.inTrash parent⟩] ++
+    requireKey (sealed || s.mixedNames parent sealed rootId) s
+
 /-- Import `items` into `into` as SPECIFICATION 2.13 says, taking IDs from `ids`;
 `directory`: the archive's directory is damaged, `whole`: what it declares
-as a whole is. The new state and the number of files, or the code. -/
+as a whole is. Per file entry: the lookup's checks (with
+`update_existing`), then `create_file` unless the name is a file's, then
+the entry's content (damaged or not), then `write` of the file with the
+import's sealing, comment, author and media type. A new file has no
+current version, so like the current version writes it plain. The new
+state and the number of files created or updated, or the code. -/
 def runImport (s0 : State) (into now : Nat) (ids : List Id) (items : List Item) (directory whole : Bool)
-    (sealed : Bool := false) : Except String (State × Nat) := do
+    (o : ImportOpts := {}) : Except String (State × Nat) := do
   if directory then throw damagedCode
   let some top := s0.find? into | throw Error.notFound.code
   if top.kind == .file then throw Error.notAFolder.code
@@ -239,16 +280,26 @@ def runImport (s0 : State) (into now : Nat) (ids : List Id) (items : List Item) 
         | none =>
           let id := ids.head!
           ids := ids.tail
-          s ← lift (createNode .folder id parent name sealed now s)
+          s ← lift (createNode .folder id parent name o.sealed now s)
           parent := id
       k := k + 1
     unless item.dir do
-      let file := ids.head!
-      s ← lift (createNode .file file parent parts.getLast! sealed now s)
+      let name := parts.getLast!
+      let mut existing : Option Id := none
+      if o.updateExisting then
+        s ← lift (runChecks (lookupChecks parent name o.sealed s) fun _ => s)
+        existing := liveFile? s parent name
+      let mut file := 0
+      match existing with
+      | some f => file := f
+      | none =>
+        file := ids.head!
+        ids := ids.tail
+        s ← lift (createNode .file file parent name o.sealed now s)
       if item.damaged then throw damagedCode
-      let vid := ids.tail.head!
-      ids := ids.tail.tail
-      s ← lift (writeAs sealed file vid item.content mediaType none none now s)
+      let vid := ids.head!
+      ids := ids.tail
+      s ← lift (write file vid item.content (o.mediaType.getD mediaType) o.comment o.createdBy o.contentSealing now s)
       files := files + 1
   return (s, files)
 
@@ -416,16 +467,16 @@ def zipMaxSize : Nat := 0xFFFFFFFF
 inductive Step where
   /-- An operation of the model; it must succeed. -/
   | op (f : Time → Op)
-  /-- Import a ZIP file into `into`; `sealed`: with sealing. -/
-  | zip (into : Id) (bytes : Bytes) (items : List Item) (directory whole : Bool) (sealed : Bool := false)
+  /-- Import a ZIP file into `into` with the options `o`. -/
+  | zip (into : Id) (bytes : Bytes) (items : List Item) (directory whole : Bool) (o : ImportOpts := {})
   /-- Import an SQLite Archive made with these SQL statements. -/
-  | sqlar (into : Id) (sql : List String) (items : List Item) (directory : Bool) (sealed : Bool := false)
+  | sqlar (into : Id) (sql : List String) (items : List Item) (directory : Bool) (o : ImportOpts := {})
   /-- Import a folder of the file system that holds these entries. -/
-  | folderImport (into : Id) (entries : List FsEntry) (sealed : Bool := false)
+  | folderImport (into : Id) (entries : List FsEntry) (o : ImportOpts := {})
   /-- Export `src` to a new archive of this format. -/
   | exp (fmt : String) (src : Id)
   /-- Import what the last export wrote. -/
-  | importLast (into : Id) (sealed : Bool := false)
+  | importLast (into : Id) (o : ImportOpts := {})
   /-- Change the file behind the library's back, as another program could:
   every blob claims `size` bytes; `none` sets the true sizes again. -/
   | claimSize (size : Option Nat)
@@ -448,13 +499,22 @@ def idsJson (ids : List Id) : Json := Json.arr (ids.map (toJson ∘ uuid)).toArr
 def idBudget (items : List Item) : Nat :=
   items.foldl (fun n i => n + (i.path.splitOn "/").length + 2) 0
 
+/-- The fields of an import's options that differ from the defaults. -/
+def optsJson (o : ImportOpts) : List (String × Json) :=
+  (if o.sealed then [("sealed", toJson true)] else []) ++
+  (if o.updateExisting then [("update_existing", toJson true)] else []) ++
+  (if o.sealing != .likeCurrent then [("sealing", sealingJson o.sealing)] else []) ++
+  (o.comment.map fun c => ("comment", toJson c)).toList ++
+  (o.createdBy.map fun c => ("created_by", toJson c)).toList ++
+  (o.mediaType.map fun m => ("media_type", toJson m)).toList
+
 def importStep (s : State) (fmt : String) (archive : Json) (into now : Nat) (items : List Item)
-    (directory whole sealed : Bool) (out : Out) : State × Out :=
+    (directory whole : Bool) (o : ImportOpts) (out : Out) : State × Out :=
   let base := s.nodes.foldl (fun m n => max m n.id) (s.versions.foldl (fun m v => max m v.id) 1000) + 1
   let ids := (List.range (idBudget items)).map (base + ·)
   let fields := [("op", toJson "import"), ("format", toJson fmt), ("archive", archive), ("into", toJson (uuid into)),
-    ("new_ids", idsJson ids), ("now", toJson now)] ++ (if sealed then [("sealed", toJson true)] else [])
-  match runImport s into now ids items directory whole sealed with
+    ("new_ids", idsJson ids), ("now", toJson now)] ++ optsJson o
+  match runImport s into now ids items directory whole o with
   | .ok (s', files) =>
     (s', { out with steps := out.steps.push (Json.mkObj (fields ++ [("expect", toJson "ok"), ("files", toJson files)])) })
   | .error code =>
@@ -478,16 +538,16 @@ def runCase (c : Case) :
         out := { out with steps := out.steps.push (Json.mkObj (opJson s op ++ [("expect", toJson "ok")])) }
         s := s'
       | .error e => throw s!"setup step fails in '{c.name}': {e.code}"
-    | .zip into bytes items directory whole sealed =>
-      (s, out) := importStep s "zip" (toJson (hexBytes bytes)) into now items directory whole sealed out
-    | .sqlar into sql items directory sealed =>
-      (s, out) := importStep s "sqlar" (Json.arr (sql.map toJson).toArray) into now items directory false sealed out
-    | .folderImport into entries sealed =>
+    | .zip into bytes items directory whole o =>
+      (s, out) := importStep s "zip" (toJson (hexBytes bytes)) into now items directory whole o out
+    | .sqlar into sql items directory o =>
+      (s, out) := importStep s "sqlar" (Json.arr (sql.map toJson).toArray) into now items directory false o out
+    | .folderImport into entries o =>
       (s, out) := importStep s "folder" (Json.arr (entries.map fsEntryJson).toArray) into now
-        (fsItems entries 300 "") false false sealed out
-    | .importLast into sealed =>
+        (fsItems entries 300 "") false false o out
+    | .importLast into o =>
       let some (fmt, es) := last | throw s!"nothing exported before '{c.name}' imports it"
-      (s, out) := importStep s fmt Json.null into now (importedItems fmt es) false false sealed out
+      (s, out) := importStep s fmt Json.null into now (importedItems fmt es) false false o out
     | .claimSize size =>
       claimed := size
       let sql := match size with
@@ -990,6 +1050,8 @@ def addPw : Step := .op (.addKey 50 (.password "pw") none testDataKey 0xa1b2c3d4
 def lockStep : Step := .op fun _ => .lock
 def unlockStep : Step := .op fun _ => .unlock (.password "pw")
 
+def sealedOpts : ImportOpts := { sealed := true }
+
 def helloZip : Bytes := zipFile [dirEntry "Empty/", stored "Docs/a.txt" "alpha", stored "b.txt" "beta"]
 def helloZipItems : List Item := [dirItem "Empty", item "Docs/a.txt" "alpha", item "b.txt" "beta"]
 
@@ -1012,31 +1074,33 @@ def handMade : List FsEntry := [
   ⟨"link.txt", .link "b.txt"⟩, ⟨"Docs/up", .link ".."⟩]
 
 def folderCase (name : String) (entries : List FsEntry) (pre : List Step := []) (into : Id := rootId)
-    (sealed := false) : Case :=
-  { name, kind := "folder", steps := pre ++ [.folderImport into entries sealed] }
+    (o : ImportOpts := {}) : Case :=
+  { name, kind := "folder", steps := pre ++ [.folderImport into entries o] }
 
 def moreCases : List Case := [
   { name := "sealed import of a ZIP file", kind := "zip",
-    steps := [addPw, .zip rootId helloZip helloZipItems false false true] },
+    steps := [addPw, .zip rootId helloZip helloZipItems false false sealedOpts] },
   { name := "sealed import of an SQLite Archive", kind := "sqlar",
     steps := [addPw, .sqlar rootId (sqlarTable :: (sortRows [rowDir "Empty", rowStored "Docs/a.txt" "alpha",
       rowZlib "b.txt" "beta" (zOf "beta")]).map Row.sql) [item "Docs/a.txt" "alpha", dirItem "Empty",
-      item "b.txt" "beta"] false true] },
+      item "b.txt" "beta"] false sealedOpts] },
   { name := "sealed import into a sealed folder that exists", kind := "zip",
-    steps := [addPw, .op (.createSealed .folder 1 0 "Docs"), .zip rootId helloZip helloZipItems false false true] },
+    steps := [addPw, .op (.createSealed .folder 1 0 "Docs"),
+      .zip rootId helloZip helloZipItems false false sealedOpts] },
   { name := "sealed import while locked: the target first, then the key", kind := "zip",
-    steps := [addPw, lockStep, .zip 99 helloZip helloZipItems false false true,
-      .zip rootId helloZip helloZipItems false false true, unlockStep,
-      .zip rootId helloZip helloZipItems false false true] },
+    steps := [addPw, lockStep, .zip 99 helloZip helloZipItems false false sealedOpts,
+      .zip rootId helloZip helloZipItems false false sealedOpts, unlockStep,
+      .zip rootId helloZip helloZipItems false false sealedOpts] },
   { name := "sealed import without a key", kind := "zip",
-    steps := [.zip rootId helloZip helloZipItems false false true, .zip rootId helloZip helloZipItems false false] },
-  folderCase "sealed import of a folder" handMade (pre := [addPw]) (sealed := true),
+    steps := [.zip rootId helloZip helloZipItems false false sealedOpts,
+      .zip rootId helloZip helloZipItems false false] },
+  folderCase "sealed import of a folder" handMade (pre := [addPw]) (o := sealedOpts),
   { name := "sealed names and content to ZIP, and back", kind := "export",
-    steps := sealedTree ++ [.exp "zip" rootId, folder 900 0 "Back", .importLast 900, .importLast 1 true] },
+    steps := sealedTree ++ [.exp "zip" rootId, folder 900 0 "Back", .importLast 900, .importLast 1 sealedOpts] },
   { name := "sealed names and content to an SQLite Archive, and back", kind := "export",
-    steps := sealedTree ++ [.exp "sqlar" rootId, folder 900 0 "Back", .importLast 900, .importLast 1 true] },
+    steps := sealedTree ++ [.exp "sqlar" rootId, folder 900 0 "Back", .importLast 900, .importLast 1 sealedOpts] },
   { name := "sealed names and content to a folder, and back", kind := "export",
-    steps := sealedTree ++ [.exp "folder" rootId, folder 900 0 "Back", .importLast 900, .importLast 1 true] },
+    steps := sealedTree ++ [.exp "folder" rootId, folder 900 0 "Back", .importLast 900, .importLast 1 sealedOpts] },
   { name := "sealed names and content need the key", kind := "export",
     steps := sealedTree ++ [lockStep, .exp "zip" rootId, .exp "sqlar" rootId, .exp "folder" rootId,
       -- what is below a sealed name or beside sealed content can go
@@ -1061,10 +1125,132 @@ def moreCases : List Case := [
       .claimSize (some (zipMaxSize + 1)), .exp "zip" rootId,
       .claimSize none, .exp "zip" rootId, folder 900 0 "Back", .importLast 900] }]
 
+/-! #### Imports that give existing files a new version -/
+
+def upd : ImportOpts := { updateExisting := true }
+
+/-- An import of a ZIP file of stored entries, each a path and its content. -/
+def zipImport (into : Id) (files : List (String × String)) (o : ImportOpts := upd) : Step :=
+  .zip into (zipFile (files.map fun (n, c) => stored n c)) (files.map fun (n, c) => item n c) false false o
+
+/-- An import of an SQLite Archive of these rows. -/
+def sqlarImport (into : Id) (rows : List Row) (o : ImportOpts := upd) : Step :=
+  let rows := sortRows rows
+  .sqlar into (sqlarTable :: rows.map Row.sql) (rows.filterMap Row.item?) false o
+
+/-- A file `a.txt` at its `keep_copies` limit of 3: its head and the three
+versions above it. The next write prunes version `1` (ID 2). -/
+def atLimit : List Step := [file 1 0 "a.txt", put 1 2 "v1", put 1 3 "v2", put 1 4 "v3", put 1 5 "v4"]
+
+def tinyPng : List UInt8 := [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] ++ utf8 "IHDR 1"
+
+def longAuthor : String := String.ofList (List.replicate maxCreatedByBytes 'x')
+
+def updateCases : List Case := [
+  { name := "update_existing: a taken file name gets a new version, without it NAME_TAKEN", kind := "zip",
+    steps := [file 1 0 "a.txt", put 1 2 "old",
+      zipImport rootId [("b.txt", "b"), ("a.txt", "new")] {},
+      zipImport rootId [("b.txt", "b"), ("a.txt", "new")]] },
+  { name := "update_existing: a file at its keep_copies limit loses its oldest version", kind := "zip",
+    steps := atLimit ++ [file 6 0 "all.txt", .op (.setKeepCopies 6 none), put 6 7 "w1", put 6 8 "w2", put 6 9 "w3",
+      put 6 10 "w4", zipImport rootId [("a.txt", "v5"), ("all.txt", "w5")]] },
+  { name := "update_existing: a later entry fails, and the pruned version stays", kind := "zip",
+    steps := atLimit ++ [zipImport rootId [("a.txt", "v5"), ("../x", "x")]] },
+  { name := "update_existing: damaged content after an update", kind := "zip",
+    steps := atLimit ++ [.zip rootId (zipFile [stored "a.txt" "v5", { stored "b.txt" "b" with crc := 1 }])
+      [item "a.txt" "v5", bad "b.txt"] false false upd] },
+  { name := "update_existing: damaged content of an update", kind := "zip",
+    steps := atLimit ++ [.zip rootId (zipFile [{ stored "a.txt" "v5" with crc := 1 }]) [bad "a.txt"] false false upd] },
+  { name := "update_existing: updates and new files in nested folders", kind := "zip",
+    steps := [folder 1 0 "Docs", file 2 1 "a.txt", put 2 3 "a", file 4 0 "top.txt", put 4 5 "t",
+      file 6 1 "empty.txt",
+      zipImport rootId [("Docs/a.txt", "a2"), ("Docs/new.txt", "n"), ("top.txt", "t2"), ("Docs/empty.txt", "e"),
+        ("New/x.txt", "x")]] },
+  { name := "update_existing: a file entry twice, the second updates the first", kind := "zip",
+    steps := [zipImport rootId [("hello.txt", "hello"), ("hello.txt", "again")]] },
+  { name := "update_existing: the same content again is a new version", kind := "zip",
+    steps := [file 1 0 "a.txt", put 1 2 "same", zipImport rootId [("a.txt", "same")]] },
+  { name := "update_existing: a file in the trash is not updated", kind := "zip",
+    steps := [file 1 0 "a.txt", put 1 2 "old", at_ (.softDelete 1), zipImport rootId [("a.txt", "new")]] },
+  { name := "update_existing: a file entry where a folder is", kind := "zip",
+    steps := [folder 1 0 "a.txt", zipImport rootId [("b.txt", "b"), ("a.txt", "x")]] },
+  { name := "update_existing: a folder entry where a file is", kind := "zip",
+    steps := [file 1 0 "x", put 1 2 "x", .zip rootId (zipFile [dirEntry "x/"]) [dirItem "x"] false false upd,
+      zipImport rootId [("x/b.txt", "b")]] },
+  { name := "update_existing: a file that is not writable", kind := "zip",
+    steps := [file 1 0 "a.txt", put 1 2 "old", at_ (.setWritable 1 false),
+      zipImport rootId [("0.txt", "0"), ("a.txt", "new")]] },
+  { name := "update_existing: into a folder in the trash", kind := "zip",
+    steps := [folder 1 0 "Old", file 2 1 "a.txt", put 2 3 "old", at_ (.softDelete 1),
+      zipImport 1 [("a.txt", "new")]] },
+  { name := "update_existing: comment and author on new and updated versions", kind := "zip",
+    steps := [file 1 0 "a.txt", put 1 2 "old",
+      zipImport rootId [("a.txt", "new"), ("b.txt", "b")]
+        { upd with comment := some "imported", createdBy := some "me" },
+      -- the write's limits: an author of 1 KiB, an empty comment is none
+      zipImport rootId [("a.txt", "newer")] { upd with comment := some "", createdBy := some longAuthor },
+      -- an author over 1 KiB fails at the first version the import writes, an update or a new file
+      zipImport rootId [("a.txt", "x")] { upd with createdBy := some (longAuthor ++ "x") },
+      zipImport rootId [("c.txt", "c")] { upd with createdBy := some (longAuthor ++ "x") },
+      -- an import that writes no version checks no author
+      .zip rootId (zipFile [dirEntry "Empty/"]) [dirItem "Empty"] false false
+        { upd with createdBy := some (longAuthor ++ "x") }] },
+  { name := "update_existing: the media type the app gives", kind := "zip",
+    steps := [file 1 0 "a.md", put 1 2 "old",
+      zipImport rootId [("a.md", "# new"), ("b.md", "# b")] { upd with mediaType := some "text/markdown" }] },
+  -- sealing
+  { name := "update_existing: content sealed, names plain", kind := "zip",
+    steps := [addPw, file 1 0 "a.txt", put 1 2 "old", .op (.setPreview 1 tinyPng 64),
+      zipImport rootId [("a.txt", "new"), ("Docs/b.txt", "b")]
+        { upd with sealing := .sealed, comment := some "sealed too" }] },
+  { name := "update_existing: sealed names and content, over a file with a plain name", kind := "zip",
+    steps := [addPw, file 1 0 "a.txt", put 1 2 "old",
+      zipImport rootId [("a.txt", "new"), ("b.txt", "b")] { upd with sealed := true }] },
+  { name := "update_existing: like the current version, over plain and sealed content", kind := "zip",
+    steps := [addPw, file 1 0 "p.txt", put 1 2 "plain", file 3 0 "s.txt",
+      .op (.write 3 4 "sealed" "text/plain" none none .sealed),
+      zipImport rootId [("p.txt", "p2"), ("s.txt", "s2")],
+      lockStep,
+      -- the sealed current version needs the key, after p.txt was updated
+      zipImport rootId [("p.txt", "p3"), ("s.txt", "s3")],
+      -- plain also over sealed content, without the key
+      zipImport rootId [("p.txt", "p3"), ("s.txt", "s3")] { upd with sealing := .plain },
+      -- sealing needs the key
+      zipImport rootId [("p.txt", "p4")] { upd with sealing := .sealed }] },
+  { name := "update_existing: content sealing without a key", kind := "zip",
+    steps := [file 1 0 "a.txt", put 1 2 "old",
+      zipImport rootId [("a.txt", "new")] { upd with sealing := .sealed },
+      zipImport rootId [("n.txt", "new")] { upd with sealing := .sealed },
+      zipImport rootId [("n.txt", "new")] { sealing := .sealed }] },
+  { name := "update_existing: a sealed name is found only with the key", kind := "zip",
+    steps := [addPw, .op (.createSealed .file 1 0 "s.txt"), .op (.write 1 2 "sealed" "text/plain" none none .sealed),
+      lockStep, zipImport rootId [("s.txt", "plain")] { upd with sealing := .plain },
+      unlockStep, zipImport rootId [("s.txt", "plain")] { upd with sealing := .plain }] },
+  -- the other kinds of archive
+  { name := "update_existing: an SQLite Archive", kind := "sqlar",
+    steps := [folder 1 0 "Docs", file 2 1 "a.txt", put 2 3 "a", file 4 0 "z.txt", put 4 5 "z",
+      sqlarImport rootId [rowStored "Docs/a.txt" "a2", rowZlib "z.txt" "hello" (zOf "hello"), rowDir "Docs",
+        rowStored "n.txt" "n"]] },
+  { name := "update_existing: an SQLite Archive whose later row fails", kind := "sqlar",
+    steps := atLimit ++ [sqlarImport rootId [rowStored "a.txt" "v5", rowStored "b/../c" "x"]] },
+  { name := "update_existing: sealed content from an SQLite Archive", kind := "sqlar",
+    steps := [addPw, file 1 0 "a.txt", put 1 2 "old",
+      sqlarImport rootId [rowStored "a.txt" "new", rowDir "Docs"] { upd with sealing := .sealed }] },
+  folderCase "update_existing: into a folder that holds part of it" handMade
+    (pre := [folder 1 0 "T", folder 2 1 "Docs", file 3 2 "a.txt", put 3 4 "old", file 5 1 "b.txt", put 5 6 "b",
+      folder 7 1 "a", file 8 7 "inner.txt"]) (into := 1) (o := upd),
+  folderCase "update_existing: a folder where a file is" [⟨"Docs", .folder⟩, ⟨"Docs/a.txt", .file "a"⟩]
+    (pre := [file 1 0 "Docs"]) (o := upd),
+  { name := "update_existing: an export imported over what it came from", kind := "export",
+    steps := exportTree ++ [.exp "zip" rootId, .importLast rootId upd] },
+  { name := "update_existing: a sealed export imported sealed over what it came from", kind := "export",
+    steps := sealedTree ++ [.exp "sqlar" rootId, .importLast rootId { upd with sealed := true }] }]
+
 /-- Every code the cases must produce. -/
 def codes : List String :=
   [damagedCode, unportableCode, tooLargeCode] ++
-  [.notFound, .notAFolder, .invalidName, .nameTaken, .inTrash, .nestedTooDeep, .locked, .notEncrypted].map Error.code
+  [.notFound, .notAFolder, .invalidName, .nameTaken, .inTrash, .nestedTooDeep, .locked, .notEncrypted, .notWritable,
+    .invalidText].map Error.code
 
 /-- Self-checks of the checksums and of the hand-written deflate. -/
 def selfCheck : Except String Unit := do
@@ -1082,7 +1268,7 @@ def generate (dir : String) : IO Bool := do
   let mut out : Array Json := #[]
   let mut seen : List String := []
   let mut steps := 0
-  let all := zipCases ++ sqlarCases ++ exportCases ++ moreCases
+  let all := zipCases ++ sqlarCases ++ exportCases ++ moreCases ++ updateCases
   for c in all do
     match runCase c with
     | .error msg =>

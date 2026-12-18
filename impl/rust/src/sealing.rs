@@ -488,7 +488,9 @@ impl Inner {
     /// Stores the content of `b`, checked by [`Inner::check_blob`], sealed
     /// with `to` under its new hash, in the same chunks.
     fn store_resealed(&self, b: &CheckedBlob<'_>, to: &DataKey) -> Result<()> {
-        self.store_blob(&b.new_hash, b.size, &mut Resealed(b), Some(to))
+        let mut source = Resealed(b);
+        let hash = source.hash(Some(to))?;
+        self.store_blob(&hash, b.size, &mut source, Some(to))
     }
 
     /// The node and everything below it, also what is in the trash.

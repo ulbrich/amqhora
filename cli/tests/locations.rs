@@ -72,8 +72,12 @@ fn cp_from_and_to_ssh() {
     ok(&e, &["cp", "/in.txt", "/two.txt", &format!("{}/", remote(&e, "server", "sub"))]);
     assert_eq!(std::fs::read_to_string(e.path("remote/sub/in.txt")).unwrap(), "newer");
     assert_eq!(std::fs::read_to_string(e.path("remote/sub/two.txt")).unwrap(), "2");
-    // a remote directory that is not there
-    fails(&e, &["cp", "/in.txt", &format!("{}/", remote(&e, "server", "nowhere"))], "IO");
+    // a trailing / names a directory that must exist, also for a folder
+    fails(&e, &["cp", "/in.txt", &format!("{}/", remote(&e, "server", "nowhere"))], "NOT_FOUND");
+    e.ok(&["mkdir", "/F"]);
+    fails(&e, &["cp", "-r", "/F", &format!("{}/", remote(&e, "server", "nowhere"))], "NOT_FOUND");
+    assert!(!e.path("remote/nowhere").exists());
+    fails(&e, &["cp", "/in.txt", &format!("{}/", remote(&e, "server", "sub/in.txt"))], "NOT_A_FOLDER");
 }
 
 #[test]

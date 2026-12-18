@@ -21,6 +21,10 @@
 //!
 //! [sql]
 //! idle_seconds = 10
+//!
+//! [dav]
+//! macos_metadata = "discard"
+//! placeholder_seconds = 60
 //! ```
 //!
 //! Every key is optional; one left out keeps its default. An unknown key
@@ -35,7 +39,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::{Account, Config, SqlLimits};
+use crate::{Account, Config, MacosMetadata, SqlLimits};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +54,25 @@ struct File {
     containers: ContainersEntry,
     #[serde(default)]
     sql: SqlEntry,
+    #[serde(default)]
+    dav: DavEntry,
+}
+
+/// `[dav]`: what WebDAV does with macOS's housekeeping files and with the
+/// empty files clients make before their content.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DavEntry {
+    macos_metadata: Option<MacosMode>,
+    macos_metadata_seconds: Option<NonZeroU64>,
+    placeholder_seconds: Option<u64>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum MacosMode {
+    Discard,
+    Keep,
 }
 
 /// `[containers]`: how the server keeps the containers open.
@@ -110,6 +133,10 @@ pub struct Settings {
     pub allow_plain: bool,
     /// `[sql]`.
     pub sql_limits: SqlLimits,
+    /// `[dav]`: as [`Config::macos_metadata`] and
+    /// [`Config::placeholder_window`].
+    pub macos_metadata: MacosMetadata,
+    pub placeholder_window: Duration,
 }
 
 impl Default for Settings {
@@ -125,6 +152,8 @@ impl Default for Settings {
             readers: c.readers,
             allow_plain: c.allow_plain,
             sql_limits: c.sql_limits,
+            macos_metadata: c.macos_metadata,
+            placeholder_window: c.placeholder_window,
         }
     }
 }
@@ -140,6 +169,8 @@ impl Settings {
         config.readers = self.readers;
         config.allow_plain = self.allow_plain;
         config.sql_limits = self.sql_limits;
+        config.macos_metadata = self.macos_metadata;
+        config.placeholder_window = self.placeholder_window;
     }
 }
 
@@ -185,6 +216,12 @@ pub fn parse(text: &str, dir: &Path) -> Result<Settings, String> {
     l.socket_idle = secs(q.socket_idle_seconds, l.socket_idle);
     l.socket_streams = n(q.streams_per_socket, l.socket_streams);
     l.socket_cursors = n(q.cursors_per_socket, l.socket_cursors);
+    let (d, m) = (file.dav, &mut settings.macos_metadata);
+    if let Some(mode) = d.macos_metadata {
+        m.keep = matches!(mode, MacosMode::Keep);
+    }
+    m.window = secs(d.macos_metadata_seconds, m.window);
+    settings.placeholder_window = d.placeholder_seconds.map_or(settings.placeholder_window, Duration::from_secs);
     for a in file.accounts {
         let what = format!("account {}", a.access_key);
         if a.access_key.is_empty() {
@@ -246,6 +283,8 @@ mod tests {
         assert_eq!((s.anonymous, s.wal, s.readers, s.allow_plain), (d.anonymous, d.wal, d.readers, d.allow_plain));
         assert!(s.accounts.is_empty() && s.passwords.is_empty());
         assert_eq!(format!("{:?}", s.sql_limits), format!("{:?}", d.sql_limits));
+        assert_eq!(s.macos_metadata, d.macos_metadata);
+        assert_eq!(s.placeholder_window, d.placeholder_window);
     }
 
     #[test]
@@ -288,6 +327,30 @@ mod tests {
         let mut c = Config::new("d");
         parsed("[sql]\nidle_seconds = 3").apply(&mut c);
         assert_eq!(c.sql_limits.idle, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn dav() {
+        let s = parsed("");
+        assert!(!s.macos_metadata.keep, "discarded by default");
+        assert_eq!(s.macos_metadata.window, Duration::from_secs(300));
+        let s = parsed("[dav]\nmacos_metadata = \"keep\"");
+        assert!(s.macos_metadata.keep);
+        let s = parsed("[dav]\nmacos_metadata = \"discard\"\nmacos_metadata_seconds = 30");
+        assert!(!s.macos_metadata.keep && s.macos_metadata.window == Duration::from_secs(30));
+        assert_eq!(s.macos_metadata.max_bytes, MacosMetadata::default().max_bytes);
+        assert_eq!(s.placeholder_window, Duration::from_secs(60));
+        assert_eq!(parsed("[dav]\nplaceholder_seconds = 0").placeholder_window, Duration::ZERO, "0 turns it off");
+        let mut c = Config::new("d");
+        parsed("[dav]\nmacos_metadata = \"keep\"\nplaceholder_seconds = 5").apply(&mut c);
+        assert!(c.macos_metadata.keep);
+        assert_eq!(c.placeholder_window, Duration::from_secs(5));
+        assert!(error("[dav]\nplaceholder_seconds = -1").contains("placeholder_seconds"));
+        for bad in
+            ["[dav]\nmacos_metadata = \"drop\"", "[dav]\nmacos_metadata = true", "[dav]\nmacos_metadata_seconds = 0"]
+        {
+            assert!(error(bad).contains("macos_metadata"), "{bad}");
+        }
     }
 
     #[test]

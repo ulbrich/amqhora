@@ -209,10 +209,15 @@ public class ContentCheck internal constructor(
     private val size: Long,
 ) {
     private var seen = 0L
+    private var finished = false
 
-    /** Adds the next [length] bytes the reader returned, from [offset] in [data]. */
+    /**
+     * Adds the next [length] bytes the reader returned, from [offset] in [data]; [IllegalStateException] after
+     * [finish].
+     */
     @JvmOverloads
     public fun update(data: ByteArray, offset: Int = 0, length: Int = data.size - offset) {
+        check(!finished) { "the check is finished" }
         java.util.Objects.checkFromIndexSize(offset, length, data.size)
         hasher.update(data, offset, length)
         seen += length
@@ -220,9 +225,11 @@ public class ContentCheck internal constructor(
 
     /**
      * `CORRUPT` unless the bytes added are the whole content and match its hash, as the reader's last read would have
-     * reported it.
+     * reported it. Call it once: a second call is an [IllegalStateException].
      */
     public fun finish() {
+        check(!finished) { "the check is finished" }
+        finished = true
         if (seen != size || hasher.finish() != hash) throw fail(Code.CORRUPT, "content $hash does not match its hash")
     }
 
@@ -331,11 +338,18 @@ internal class StagingTable(private val container: Container, sealed: Boolean) :
 
     /**
      * The [chunks] chunks of [item] as the source of a new version: [sum] is their hash, keyed with the data key
-     * whose ID is [keyId] for sealed content; [failure], if any, is what reading the item threw, which the source's
-     * check throws again in its place.
+     * whose ID is [keyId] (`null`: plain); [failure], if any, is what reading the item threw, which the source's
+     * check throws again in its place. With [rehash] (an import, whose sealing each file decides) content hashed in
+     * another form than the version takes is hashed again; without it, a data key that changed is `LOCKED`.
      */
-    fun source(item: Int, keyId: ByteArray?, sum: ContentHash?, chunks: Long, failure: Throwable?): ContentSource =
-        Staged(item, keyId, sum, chunks, failure)
+    fun source(
+        item: Int,
+        keyId: ByteArray?,
+        sum: ContentHash?,
+        chunks: Long,
+        failure: Throwable?,
+        rehash: Boolean = false,
+    ): ContentSource = Staged(item, keyId, sum, chunks, failure, rehash)
 
     override fun close() {
         staging?.fill(0)
@@ -350,26 +364,27 @@ internal class StagingTable(private val container: Container, sealed: Boolean) :
         private val sum: ContentHash?,
         private val chunks: Long,
         private val failure: Throwable?,
+        private val rehash: Boolean,
     ) : ContentSource {
         /**
-         * What reading the content threw, then: the data key must be the one the content was hashed with. Sealed
-         * content staged while the container was locked (an import) was hashed with no key; [hash] hashes it now.
+         * What reading the content threw, then, unless [rehash]: the data key must be the one the content was hashed
+         * with.
          */
         override fun check(key: DataKey?) {
             failure?.let { throw it }
-            val unhashed = staging != null && keyId == null
+            if (rehash) return
             ensure(
-                unhashed ||
-                    (staging == null) == (keyId == null) && (keyId == null || key?.id?.contentEquals(keyId) == true),
+                (staging == null) == (keyId == null) && (keyId == null || key?.id?.contentEquals(keyId) == true),
                 Code.LOCKED,
             ) { "the data key changed" }
         }
 
         override fun hash(session: Session, key: DataKey?): ContentHash {
-            if (staging == null || keyId != null) return sum ?: throw InternalException("staged content without a hash")
-            // staged while locked: hashed with the data key the checks required
-            val k = key ?: throw InternalException("sealed content without the data key")
-            val hashing = Hasher(k.content)
+            val same = if (key == null) keyId == null else keyId?.contentEquals(key.id) == true
+            if (same) return sum ?: throw InternalException("staged content without a hash")
+            // hashed in another form than the version takes (an import's): hashed again, with the data key the checks
+            // required for a sealed version
+            val hashing = Hasher(key?.content)
             chunks(session, 0) { data, offset, length -> hashing.update(data, offset, length) }
             return hashing.finish()
         }

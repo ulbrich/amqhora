@@ -401,3 +401,164 @@ async fn a_later_hello_keeps_the_account() {
     assert_eq!(recv(&mut ws).await.unwrap()["type"], "hello_error");
     assert!(recv(&mut ws).await.is_none());
 }
+
+// Only JSON is spoken: a binary message or a message of no known type
+// closes the socket; a ping is answered and changes nothing.
+#[tokio::test]
+async fn messages_the_socket_does_not_speak() {
+    let s = Server::start().await;
+    s.client().create_bucket().bucket("box").send().await.unwrap();
+
+    let (mut ws, _) = connect(&s, "box").await;
+    hello(&mut ws).await;
+    ws.send(Message::Ping(b"are you there".to_vec().into())).await.unwrap();
+    match ws.next().await.unwrap().unwrap() {
+        Message::Pong(p) => assert_eq!(&p[..], b"are you there"),
+        other => panic!("{other:?}"),
+    }
+    ok(&mut ws, 1, json!({"type": "open_stream", "stream_id": 1})).await;
+    ws.send(Message::Binary(b"{}".to_vec().into())).await.unwrap();
+    assert!(recv(&mut ws).await.is_none(), "a binary message closes the socket");
+
+    let (mut ws, _) = connect(&s, "box").await;
+    hello(&mut ws).await;
+    send(&mut ws, json!({"type": "goodbye"})).await;
+    assert!(recv(&mut ws).await.is_none(), "a message of no known type closes the socket");
+}
+
+// A hello with the key of an account that may not use the bucket is
+// refused, and the socket closes.
+#[tokio::test]
+async fn a_hello_for_another_bucket_is_refused() {
+    let s = Server::start_with(|c| {
+        c.accounts = vec![amqhorad::Account {
+            access_key: "other".into(),
+            secret_key: "other-secret".into(),
+            buckets: vec!["other".into()],
+            read_only: false,
+        }];
+    })
+    .await;
+    s.client().create_bucket().bucket("box").send().await.unwrap();
+    let (mut ws, _) = connect(&s, "box").await;
+    send(&mut ws, json!({"type": "hello", "jwt": "other-secret"})).await;
+    let r = recv(&mut ws).await.unwrap();
+    assert_eq!(r["type"], "hello_error", "{r}");
+    assert_eq!(r["error"]["code"], "UNAUTHORIZED", "{r}");
+    assert!(recv(&mut ws).await.is_none());
+}
+
+/// The error code of request `id`, which must fail.
+async fn fails(ws: &mut Socket, id: i64, request: Value) -> String {
+    let r = call(ws, id, request).await;
+    assert_eq!(r["type"], "response_error", "{r}");
+    r["error"]["code"].as_str().unwrap().to_string()
+}
+
+// Requests the socket refuses, each with its code; the socket stays open
+// and the stream usable after each.
+#[tokio::test]
+async fn refused_requests() {
+    let s = limited(|_| {}).await;
+    let (mut ws, _) = connect(&s, "box").await;
+    hello(&mut ws).await;
+    ok(&mut ws, 1, json!({"type": "open_stream", "stream_id": 1})).await;
+    assert_eq!(fails(&mut ws, 2, json!({"stream_id": 1})).await, "PROTO");
+    assert_eq!(fails(&mut ws, 3, json!({"type": "prepare", "stream_id": 1})).await, "NOT_SUPPORTED");
+    assert_eq!(fails(&mut ws, 4, json!({"type": "open_stream", "stream_id": 1})).await, "STREAM_EXISTS");
+    assert_eq!(fails(&mut ws, 5, json!({"type": "open_stream"})).await, "PROTO");
+    assert_eq!(fails(&mut ws, 6, json!({"type": "store_sql", "sql": "SELECT 1"})).await, "PROTO");
+    let select = json!({"steps": [{"stmt": {"sql": "SELECT 1"}}]});
+    assert_eq!(fails(&mut ws, 7, json!({"type": "open_cursor", "stream_id": 1, "batch": select})).await, "PROTO");
+    ok(&mut ws, 8, json!({"type": "open_cursor", "stream_id": 1, "cursor_id": 1, "batch": select})).await;
+    ok(&mut ws, 9, json!({"type": "open_stream", "stream_id": 2})).await;
+    let again = json!({"type": "open_cursor", "stream_id": 2, "cursor_id": 1, "batch": select});
+    assert_eq!(fails(&mut ws, 10, again).await, "CURSOR_EXISTS");
+    assert_eq!(fails(&mut ws, 11, json!({"type": "fetch_cursor", "cursor_id": 2})).await, "CURSOR_NOT_FOUND");
+    ok(&mut ws, 12, json!({"type": "close_cursor", "cursor_id": 1})).await;
+    let r = ok(&mut ws, 13, json!({"type": "execute", "stream_id": 2, "stmt": {"sql": "SELECT 2"}})).await;
+    assert_eq!(r["result"]["rows"][0][0]["value"], "2");
+}
+
+// Stored SQL is gone once closed; closing what is not stored is no error.
+#[tokio::test]
+async fn stored_sql_closes() {
+    let s = limited(|_| {}).await;
+    let (mut ws, _) = connect(&s, "box").await;
+    hello(&mut ws).await;
+    ok(&mut ws, 1, json!({"type": "open_stream", "stream_id": 1})).await;
+    ok(&mut ws, 2, json!({"type": "store_sql", "sql_id": 5, "sql": "SELECT 5"})).await;
+    let by_id = json!({"type": "execute", "stream_id": 1, "stmt": {"sql_id": 5}});
+    let r = ok(&mut ws, 3, by_id.clone()).await;
+    assert_eq!(r["result"]["rows"][0][0]["value"], "5");
+    ok(&mut ws, 4, json!({"type": "close_sql", "sql_id": 5})).await;
+    ok(&mut ws, 5, json!({"type": "close_sql", "sql_id": 6})).await;
+    let r = call(&mut ws, 6, by_id).await;
+    assert_eq!(r["type"], "response_error", "{r}");
+}
+
+// Closing a stream closes its cursor; closing the socket closes its
+// cursors and gives back their places among the account's cursors.
+#[tokio::test]
+async fn cursors_close_with_their_stream_and_socket() {
+    let s = limited(|l| l.account_cursors = 1).await;
+    let (mut ws, _) = connect(&s, "box").await;
+    hello(&mut ws).await;
+    ok(&mut ws, 1, json!({"type": "open_stream", "stream_id": 1})).await;
+    let many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) SELECT i FROM n";
+    let batch = json!({"steps": [{"stmt": {"sql": many}}]});
+    ok(&mut ws, 2, json!({"type": "open_cursor", "stream_id": 1, "cursor_id": 1, "batch": batch})).await;
+    ok(&mut ws, 3, json!({"type": "close_stream", "stream_id": 1})).await;
+    assert_eq!(fails(&mut ws, 4, json!({"type": "fetch_cursor", "cursor_id": 1})).await, "CURSOR_NOT_FOUND");
+    assert_eq!(fails(&mut ws, 5, json!({"type": "get_autocommit", "stream_id": 1})).await, "STREAM_NOT_FOUND");
+    // the place is free again: a cursor on another socket, left open as
+    // that socket closes
+    let (mut other, _) = connect(&s, "box").await;
+    hello(&mut other).await;
+    ok(&mut other, 1, json!({"type": "open_stream", "stream_id": 1})).await;
+    ok(&mut other, 2, json!({"type": "open_cursor", "stream_id": 1, "cursor_id": 1, "batch": batch})).await;
+    other.close(None).await.unwrap();
+    drop(other);
+    ok(&mut ws, 6, json!({"type": "open_stream", "stream_id": 1})).await;
+    let started = std::time::Instant::now();
+    let mut id = 7;
+    loop {
+        let open = json!({"type": "open_cursor", "stream_id": 1, "cursor_id": 1, "batch": batch});
+        let r = call(&mut ws, id, open).await;
+        if r["type"] == "response_ok" {
+            break;
+        }
+        assert_eq!(r["error"]["code"], "CURSOR_LIMIT", "{r}");
+        assert!(started.elapsed() < ms(2000), "the closed socket's cursor should be closed");
+        id += 1;
+        tokio::time::sleep(ms(20)).await;
+    }
+}
+
+// A transaction that a cursor's batch leaves open rolls back after the idle
+// time, also while the cursor is still open: it does not hold the bucket's
+// writer. The stream then refuses requests with the reason.
+#[tokio::test]
+async fn a_transaction_left_by_a_cursor_rolls_back() {
+    let s = limited(|l| l.idle = ms(300)).await;
+    let (mut ws, _) = connect(&s, "box").await;
+    hello(&mut ws).await;
+    ok(&mut ws, 1, json!({"type": "open_stream", "stream_id": 1})).await;
+    let steps = json!({"steps": [
+        {"stmt": {"sql": "BEGIN IMMEDIATE"}},
+        {"stmt": {"sql": "INSERT INTO x_t VALUES (1)"}},
+    ]});
+    ok(&mut ws, 2, json!({"type": "open_cursor", "stream_id": 1, "cursor_id": 1, "batch": steps})).await;
+    let r = ok(&mut ws, 3, json!({"type": "fetch_cursor", "cursor_id": 1, "max_count": 100})).await;
+    assert_eq!(r["done"], true, "{r}");
+    tokio::time::sleep(ms(800)).await;
+    write_elsewhere(&s, 2).await;
+    ok(&mut ws, 4, json!({"type": "close_cursor", "cursor_id": 1})).await;
+    let r = call(&mut ws, 5, json!({"type": "execute", "stream_id": 1, "stmt": {"sql": "COMMIT"}})).await;
+    assert_eq!(r["error"]["code"], "TRANSACTION_TIMEOUT", "{r}");
+    ok(&mut ws, 6, json!({"type": "close_stream", "stream_id": 1})).await;
+    ok(&mut ws, 7, json!({"type": "open_stream", "stream_id": 1})).await;
+    let sql = "SELECT group_concat(v) FROM x_t";
+    let r = ok(&mut ws, 8, json!({"type": "execute", "stream_id": 1, "stmt": {"sql": sql}})).await;
+    assert_eq!(r["result"]["rows"][0][0]["value"], "2", "the cursor's insert was rolled back");
+}

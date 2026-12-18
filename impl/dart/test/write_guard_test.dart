@@ -312,6 +312,182 @@ void main() {
     expect(app.select("SELECT seq FROM sqlite_sequence WHERE name = 'x_auto'").first['seq'], 3);
   });
 
+  test('one statement: nothing after it is compiled', () async {
+    final db = connectionForTesting(c);
+    int pragma(String name) => db.select('PRAGMA $name').first.values.first as int;
+    final head = c.node(f).head;
+    for (final sql in [
+      'SELECT 1; PRAGMA ignore_check_constraints = 1',
+      'SELECT 1; PRAGMA query_only = 1',
+      'SELECT 1;PRAGMA query_only = 1',
+      'SELECT 1 /* a */; -- b\nPRAGMA query_only = 1',
+      'SELECT 1\u0000PRAGMA query_only = 1',
+      'SELECT 1;\u0000PRAGMA query_only = 1',
+      '\u0000SELECT 1',
+      'SELECT 1;;',
+      'SELECT 1;\v',
+      ';SELECT 1',
+      '  ; SELECT 1',
+      '/* a */ ;INSERT INTO x_t(v) VALUES (1)',
+    ]) {
+      // also if the callback catches the refusal
+      await expectLater(
+        writeWith((tx) {
+          try {
+            tx.execute(sql);
+          } on ArgumentError {
+            // caught, and the write fails all the same
+          }
+        }),
+        throwsArgumentError,
+        reason: sql,
+      );
+      expect(c.node(f).head, head, reason: sql);
+      expect(pragma('query_only'), 0, reason: sql);
+      expect(pragma('ignore_check_constraints'), 0, reason: sql);
+    }
+    // white space and comments after the statement are fine
+    for (final sql in [
+      "INSERT INTO x_t(v) VALUES ('a');",
+      "INSERT INTO x_t(v) VALUES ('b') ; \t\n\f\r",
+      "INSERT INTO x_t(v) VALUES ('c'); -- done\n/* really */ -- done",
+      "  /* lead */ INSERT INTO x_t(v) VALUES ('d') -- no semicolon",
+    ]) {
+      await writeWith((tx) => tx.execute(sql));
+    }
+    expect(values(), ['a', 'b', 'c', 'd']);
+  });
+
+  test('the parameters fit the statement', () async {
+    final head = c.node(f).head;
+    for (final parameters in [
+      <Object?>[],
+      ['a', 'b'],
+    ]) {
+      await expectLater(
+        writeWith((tx) {
+          try {
+            tx.execute('INSERT INTO x_t(v) VALUES (?)', parameters);
+          } on ArgumentError {
+            // caught, and the write fails all the same
+          }
+        }),
+        throwsArgumentError,
+        reason: '$parameters',
+      );
+      expect(c.node(f).head, head);
+    }
+    await expectLater(writeWith((tx) => tx.execute('SELECT 1', [1])), throwsArgumentError);
+    expect(values(), isEmpty);
+    await writeWith((tx) => tx.execute('INSERT INTO x_t(v) VALUES (?2 || ?1)', ['b', 'a']));
+    expect(values(), ['ab']);
+  });
+
+  /// Whether [sql] with [parameters] is refused: an [ArgumentError] that
+  /// fails the write even if the callback catches it, and nothing written.
+  Future<void> expectRefused(String sql, [List<Object?> parameters = const []]) async {
+    final head = c.node(f).head;
+    final before = values();
+    await expectLater(
+      writeWith((tx) {
+        try {
+          tx.execute(sql, parameters);
+        } on ArgumentError {
+          // caught, and the write fails all the same
+        }
+      }),
+      throwsArgumentError,
+      reason: sql,
+    );
+    expect(c.node(f).head, head, reason: sql);
+    expect(values(), before, reason: sql);
+  }
+
+  test('white space in front as SQLite reads it: a vertical tab only inside a run', () async {
+    for (final sql in [
+      '\vSELECT 1',
+      '\v INSERT INTO x_t(v) VALUES (1)',
+      ' \vEXPLAIN SELECT 1',
+      ' \vVACUUM',
+      '\t\v\vPRAGMA query_only = 1',
+      '/* a */\vSELECT 1',
+      ' \v; SELECT 1',
+    ]) {
+      await expectRefused(sql);
+    }
+    for (final sql in [
+      " \vINSERT INTO x_t(v) VALUES ('a')",
+      "\n\v\v\f INSERT INTO x_t(v) VALUES ('b')",
+      "/* a */ \v-- b\n\r\vINSERT INTO x_t(v) VALUES ('c')",
+      ' \vSELECT 1',
+    ]) {
+      await writeWith((tx) => tx.execute(sql));
+    }
+    expect(values(), ['a', 'b', 'c']);
+  });
+
+  test('parameters are positional only', () async {
+    for (final sql in [
+      'INSERT INTO x_t(v) VALUES (:a)',
+      'INSERT INTO x_t(v) VALUES (@a)',
+      r'INSERT INTO x_t(v) VALUES ($a)',
+      r'INSERT INTO x_t(v) VALUES ($a(x))',
+      r'INSERT INTO x_t(v) VALUES ($a::b)',
+      'INSERT INTO x_t(v) VALUES (#a)',
+      'INSERT INTO x_t(v) VALUES (/* ? */ :a)',
+      "INSERT INTO x_t(v) VALUES (':' || :a)",
+    ]) {
+      await expectRefused(sql, ['x']);
+    }
+    await expectRefused('INSERT INTO x_t(v) VALUES (?1 || :a)', ['x', 'y']);
+    // a value that cannot be bound
+    await expectRefused('INSERT INTO x_t(v) VALUES (?)', [DateTime(2000)]);
+    await expectRefused('INSERT INTO x_t(v) VALUES (?)', [BigInt.two.pow(64)]);
+    await expectRefused('INSERT INTO x_t(v) VALUES (?)', ['a\uD800b']);
+    // `:`, `@`, `#` and `$` in literals, quoted names and comments, and `$`
+    // inside a name, are no parameters
+    await writeWith((tx) {
+      tx
+        ..execute(r"INSERT INTO x_t(v) VALUES (':a @b $c #d' || ?) -- :e", ['!'])
+        ..execute(r'SELECT 1 AS a$b, 2 AS "$c", 3 AS [:d], 4 AS `@e` /* $f */')
+        ..execute('INSERT INTO x_t(v) VALUES (?1 || ?2)', ['?', '2']);
+    });
+    expect(values(), [r':a @b $c #d!', '?2']);
+  });
+
+  test('a rolled back transaction fails the write with its error', () async {
+    await writeWith((tx) => tx.execute("INSERT INTO x_t(v) VALUES ('dup')"));
+    final head = c.node(f).head;
+    SqliteException? caught;
+    await expectLater(
+      writeWith((tx) {
+        try {
+          tx.execute("INSERT OR ROLLBACK INTO x_t(v) VALUES ('dup')");
+        } on SqliteException catch (e) {
+          caught = e;
+        }
+      }),
+      throwsA(predicate((e) => identical(e, caught) && caught!.extendedResultCode == 2067)),
+    );
+    expect(c.node(f).head, head);
+    expect(values(), ['dup']);
+    // and the same through write and createFile
+    void rollBack(AmqhoraWriteTransaction tx) {
+      try {
+        tx.execute("INSERT OR ROLLBACK INTO x_t(v) VALUES ('dup')");
+      } on SqliteException {
+        // caught, and the write fails all the same
+      }
+    }
+
+    expect(() => c.write(f, [1], transaction: rollBack), throwsA(isA<SqliteException>()));
+    expect(() => c.createFile('b', content: [1], transaction: rollBack), throwsA(isA<SqliteException>()));
+    expect(c.node(f).head, head);
+    expect([for (final n in c.children(NodeId.root)) n.name], ['a']);
+    await writeWith((tx) => tx.execute("INSERT INTO x_t(v) VALUES ('next')"));
+    expect(values(), ['dup', 'next']);
+  });
+
   test('a rolled back transaction ends the write', () async {
     await writeWith((tx) => tx.execute("INSERT INTO x_t(v) VALUES ('dup')"));
     final head = c.node(f).head;

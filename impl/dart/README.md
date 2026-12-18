@@ -156,8 +156,16 @@ or anything of `temp`, use a virtual table at all (your own FTS5 table, a
 pragma table function such as `pragma_table_info`, `cache_search`), a
 recursive common table expression (with or without the keyword
 `RECURSIVE`), a `PRAGMA`, `ATTACH`, `DETACH`, `EXPLAIN` or `VACUUM`, a
-change of the schema, or a transaction or savepoint statement; a second
-statement is refused before any runs. Anything else is an `ArgumentError`
+change of the schema, or a transaction or savepoint statement. It must be
+one statement: the text must hold no NUL character, must not start with an
+empty statement (`;`), and may have only white space (space, tab, line feed,
+form feed, carriage return) and comments after the first statement, which
+alone is compiled (compiling a `PRAGMA` after it would already apply it).
+In front of it, white space is what SQLite's tokenizer skips: a vertical
+tab only after one of those characters. Parameters are positional only
+(`?` and `?NNN`; a named one such as `:a`, `@a` or `$a` is refused), and
+the statement must get as many values as it takes, each of a kind SQLite
+can bind. Anything else is an `ArgumentError`
 before it runs, and the whole write fails with it and changes nothing, even
 if the callback catches it. The search index is off limits because writes
 on the library's own connection do not change `PRAGMA data_version`, so its refresh
@@ -170,9 +178,10 @@ tables it opens, by their root pages, and its opcodes. A view leaves no trace
 there, so a name of a view in the statement, or in a trigger it runs, is
 refused (also as a column name or an alias, and as a string literal where
 SQLite takes one for a name: `FROM 'v'`). If SQLite rolls back
-the whole transaction after an error (`OR ROLLBACK`, a full disk), every
-later `execute` and `setKeepCopies` is refused (an `ArgumentError`), and the
-write fails.
+the whole transaction after an error (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a
+full disk), the write fails with that error, also if the callback catches
+it; every later `execute` and `setKeepCopies` is refused (an
+`ArgumentError`), and the write then fails with the refusal.
 
 Opcode names, flag bits and the shape of a recursive query in `EXPLAIN` are
 SQLite internals that a release may change. So on its first statement in an
@@ -201,7 +210,17 @@ expectation around to see the self-test fail.
 | `extensions` | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables |
 | `search` | `query`, `refresh`, `drop` |
 | `maintenance` | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage` |
-| `exchange` | `exportTo`, `importFrom`: folders, ZIP files and SQLite Archives |
+| `exchange` | `exportTo`, `importFrom`: folders, ZIP files and SQLite Archives; a folder import leaves out links, FIFOs, sockets and devices |
+
+`importFrom` adds a folder, ZIP file or SQLite Archive to a folder of the
+container in one transaction: all of it or nothing. Its options:
+`updateExisting: true` gives a file whose name an entry takes a new version,
+exactly as `write` would (its checks, its pruning), instead of failing with
+`NAME_TAKEN`; `sealed: true` seals the names of what it makes and all
+content; without it, `sealing` chooses for the content alone, as for `write`
+(`Sealing.sealed` for sealed content under plain names, `Sealing.plain` to
+write plain content also over sealed content); `comment` and `author` go on
+every version it writes; `mediaTypeOf` gives each file's media type.
 
 `createContainer` and `openContainer` work on files by path;
 `AmqhoraContainer.create` and `.open` take any database of `package:sqlite3`,
@@ -221,7 +240,8 @@ canonical form of the conformance tests.
 `openContainer(path, readOnly: true)` opens the file read-only (and sets
 `PRAGMA query_only`): every operation that writes fails with
 `SqliteException` as it begins, before its checks, a streamed write before
-it reads its stream. That includes `search.query`, which writes its index,
+it reads its stream, an import before it reads the archive or folder. That
+includes `search.query`, which writes its index,
 and `repair`, `collectGarbage` and `compact`; reading, `check`, `unlock` and
 `lock` work. The file itself is never written, but in WAL mode SQLite
 creates its `-wal` and `-shm` files if they are missing, and closing leaves
@@ -249,10 +269,17 @@ connections the same setting.
   `AmqhoraErrorCode` has a `value` such as `NAME_TAKEN`, the same in every
   implementation.
 - Errors of SQLite itself (a busy or full database) pass through as
-  `SqliteException`, file system errors as `FileSystemException`.
+  `SqliteException`, file system errors as `FileSystemException`. An
+  archive to import that cannot be read (missing, without permission, a
+  folder) is the `FileSystemException` of opening it, for a ZIP file and an
+  SQLite Archive alike; a folder to import that is missing or a file is
+  that of listing it (`PathNotFoundException`, or a `FileSystemException`
+  whose OS error is `ENOTDIR`).
 - Failures the format does not cover have classes of their own, named as in
   Kotlin: `ContainerClosedException` for any call after `close`,
-  `ContentChangedException` when content goes while `openRead` reads it,
+  `ContentChangedException` when content goes while `openRead` reads it
+  (also when a rekey by another connection seals it again under another
+  hash),
   `ChangedWhileSigningException` when the container changed while a key
   signed (sign again), `DamagedArchiveException` for an archive to import
   that is damaged or not supported, or a file of a folder that changes while

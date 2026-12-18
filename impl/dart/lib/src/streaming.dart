@@ -44,10 +44,12 @@ extension _Streaming on AmqhoraContainer {
   }
 
   /// Chunk [seq] of the blob [hash], opened if [sealed], in a read
-  /// transaction of its own, which checks that the data key is still
-  /// current: after a rekey, `LOCKED` or a changed content.
+  /// transaction of its own. Content that went meanwhile is a
+  /// [ContentChangedException], also when a rekey by another connection
+  /// took the data key with it (the content is then sealed again under
+  /// another hash); for content still there, a data key that went (a lock,
+  /// or a rekey this connection notices as a stale key) is `LOCKED`.
   Uint8List _readChunk(Uint8List hash, int seq, bool sealed) => _transaction(write: false, () {
-    if (sealed && _key == null) _fail(AmqhoraErrorCode.locked, 'The container was locked while reading');
     final stored = _chunkData(hash, seq);
     if (stored == null) {
       if (!_flag('SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)', [hash])) {
@@ -55,6 +57,7 @@ extension _Streaming on AmqhoraContainer {
       }
       _fail(AmqhoraErrorCode.corrupt, 'Chunk $seq of ${_hex(hash)} is missing');
     }
+    if (sealed && _key == null) _fail(AmqhoraErrorCode.locked, 'The container was locked while reading');
     return sealed ? _open(sealContext('blob_chunks.data', [hash, be64(seq)]), stored) : stored;
   });
 
@@ -65,7 +68,8 @@ extension _Streaming on AmqhoraContainer {
   /// everything back. While it runs, a call of the container is an
   /// [ArgumentError] ([_enter]). That call, or a statement the guard refused
   /// ([_executeAppSql]), fails the write with its error even if the callback
-  /// caught it and returned.
+  /// caught it and returned; if there was none, so does the error after
+  /// which SQLite rolled back the whole transaction.
   void _runThen(int now, NodeId file, VersionId version, void Function(AmqhoraWriteTransaction tx) transaction) {
     final tx = AmqhoraWriteTransaction._(this, now, file, version);
     _callbackTx = tx;
@@ -82,6 +86,7 @@ extension _Streaming on AmqhoraContainer {
         );
       }
       if (tx._refused case (final e, final s)) Error.throwWithStackTrace(e, s);
+      if (tx._rolledBack case (final e, final s)) Error.throwWithStackTrace(e, s);
     } finally {
       _inCallback = false;
       _callbackTx = null;
@@ -96,9 +101,15 @@ extension _Streaming on AmqhoraContainer {
   /// all (an app's FTS5 table, a pragma table function such as
   /// `pragma_table_info`, `cache_search`) and no recursive common table
   /// expression, read no view and nothing of another database than `main`
-  /// (not `temp`, where the library stages content), and be one statement;
-  /// anything else is an [ArgumentError] before it runs, which fails the
-  /// whole write even if the callback catches it ([_refuseInCallback]).
+  /// (not `temp`, where the library stages content), and be one statement
+  /// with positional parameters only (`?`, `?NNN`), as many as [parameters]
+  /// holds, each a value SQLite can bind; anything else is an
+  /// [ArgumentError] before it runs, which fails the whole write even if
+  /// the callback catches it ([_refuseInCallback]). One statement: no NUL
+  /// character (where SQLite ends the text), no empty statement in front
+  /// ([_skipSpace]), and only white space and comments after it
+  /// ([_skipTail]). Only the first statement is compiled, since compiling a
+  /// `PRAGMA` already applies it.
   /// Writes on the library's own connection do not change `PRAGMA
   /// data_version`, so the search refresh would trust a `cache_search`
   /// changed here.
@@ -145,21 +156,42 @@ extension _Streaming on AmqhoraContainer {
   /// the name of that probe.
   ///
   /// If SQLite rolled back the whole transaction after an error (`OR
-  /// ROLLBACK`, a full disk), the statement is refused, as it would commit on
-  /// its own: an [ArgumentError], as in Go and Rust.
+  /// ROLLBACK`, a full disk), that error fails the write
+  /// ([AmqhoraWriteTransaction._rolledBack]), and every later statement is
+  /// refused, as it would commit on its own: an [ArgumentError], as in Go
+  /// and Rust.
   int _executeAppSql(String sql, List<Object?> parameters) {
     final db = _db;
     Never refuse(String why) => _refuseInCallback(ArgumentError.value(sql, 'sql', why));
     if (db.autocommit) refuse('SQLite rolled back the transaction of the write after an error');
     final selfTest = (_guardSelfTestResult ??= (failure: _guardSelfTest()));
     if (selfTest.failure case final failure?) refuse(failure);
+    // the binding would store a lone surrogate as U+FFFD, changing the text
+    for (final (i, p) in parameters.indexed) {
+      if (p is String && utf8Length(p) == null) refuse('Parameter ${i + 1} is not valid Unicode');
+    }
     final statement = _prepareAppSql(db, sql, parameters, refuse);
     try {
-      statement.execute(parameters);
-      // sqlite3_changes keeps the count of the last change, also for a query
-      return statement.isReadOnly ? 0 : db.updatedRows;
+      return _rollingBack(() {
+        statement.execute(parameters);
+        // sqlite3_changes keeps the count of the last change, also for a query
+        return statement.isReadOnly ? 0 : db.updatedRows;
+      });
     } finally {
       statement.close();
+    }
+  }
+
+  /// Runs [body] of a write's callback in the write's transaction; an error
+  /// after which SQLite rolled back the whole transaction is recorded on the
+  /// callback's [AmqhoraWriteTransaction], and fails the write.
+  T _rollingBack<T>(T Function() body) {
+    try {
+      return body();
+    } on Object catch (e, s) {
+      final tx = _callbackTx;
+      if (tx != null && tx._rolledBack == null && _database.autocommit) tx._rolledBack = (e, s);
+      rethrow;
     }
   }
 
@@ -172,17 +204,27 @@ extension _Streaming on AmqhoraContainer {
     List<Object?> parameters,
     Never Function(String why) refuse,
   ) {
+    // SQLite ends the text at a NUL character, so what follows would go unseen
+    if (sql.contains('\u0000')) refuse('Contains a NUL character');
+    if (sql.startsWith(';', _skipSpace(sql, 0))) refuse('Starts with an empty statement');
     if (!_appStatementKeywords.contains(_firstKeyword(sql))) refuse('Only a query or a change of rows may run here');
+    // only the first statement is compiled: compiling a second one would
+    // already apply it (`PRAGMA query_only = 1`), refused or not
     final CommonPreparedStatement statement;
     try {
-      statement = db.prepare(sql, persistent: false, checkNoTail: true);
+      statement = db.prepare(sql, persistent: false);
     } on SqliteException catch (e) {
       refuse(e.message);
-    } on ArgumentError catch (e) {
-      // a second statement (checkNoTail)
-      refuse('${e.message}');
     }
     try {
+      // the text of the first statement ends after its semicolon, if any
+      final bytes = utf8.encode(sql);
+      final tail = utf8.decode(bytes.sublist(utf8.encode(statement.sql).length));
+      if (_skipTail(tail, 0) != tail.length) refuse('Has more than one statement');
+      if (_hasNamedParameter(statement.sql)) refuse('Takes a named parameter; only ? and ?NNN may be used');
+      if (statement.parameterCount != parameters.length) {
+        refuse('Takes ${statement.parameterCount} parameters, not ${parameters.length}');
+      }
       _checkAppProgram(db, sql, parameters, refuse);
       return statement;
     } catch (_) {
@@ -236,8 +278,16 @@ extension _Streaming on AmqhoraContainer {
     List<Object?> parameters,
     Never Function(String why) refuse,
   ) {
+    final ResultSet explained;
+    try {
+      explained = db.select('EXPLAIN $sql', parameters);
+    } on Object catch (e) {
+      // a value that cannot be bound (a kind SQLite does not know, too big):
+      // the statement compiled already, and EXPLAIN runs nothing else
+      refuse('Cannot bind the parameters: $e');
+    }
     final program = [
-      for (final op in db.select('EXPLAIN $sql', parameters))
+      for (final op in explained)
         (
           addr: op['addr'] as int,
           opcode: op['opcode'] as String,
@@ -421,7 +471,40 @@ extension _Streaming on AmqhoraContainer {
   /// The first keyword of [sql] in lower case, after white space and
   /// comments; empty if there is none.
   static String _firstKeyword(String sql) {
-    var i = 0;
+    final word = RegExp('[A-Za-z]+').matchAsPrefix(sql, _skipSpace(sql, 0))?[0] ?? '';
+    return word.toLowerCase();
+  }
+
+  /// Where the first token of [sql] at or after [start] begins: after white
+  /// space and comments as SQLite's tokenizer reads them. A run of white
+  /// space starts with a space, tab, line feed, form feed or carriage return
+  /// and may go on with any of those or a vertical tab; a vertical tab
+  /// anywhere else is no white space to SQLite. A comment that is not closed
+  /// runs to the end, as in SQLite.
+  static int _skipSpace(String sql, int start) => _skip(sql, start, (sql, i) {
+    if (!_spaceStart.contains(sql[i])) return i;
+    var j = i + 1;
+    while (j < sql.length && (_spaceStart.contains(sql[j]) || sql[j] == '\v')) {
+      j++;
+    }
+    return j;
+  });
+
+  /// Where the first character of [sql] at or after [start] is that is
+  /// neither white space nor part of a comment, after a statement's `;`:
+  /// white space here is only a space, tab, line feed, form feed or carriage
+  /// return, never a vertical tab, the same in all four libraries.
+  static int _skipTail(String sql, int start) =>
+      _skip(sql, start, (sql, i) => _spaceStart.contains(sql[i]) ? i + 1 : i);
+
+  /// The characters that start a run of SQLite's white space.
+  static const _spaceStart = ' \t\n\f\r';
+
+  /// Where the first character of [sql] at or after [start] is that is
+  /// neither part of a comment nor skipped by [space], which gives the end
+  /// of the white space at an index, or the index itself if there is none.
+  static int _skip(String sql, int start, int Function(String sql, int i) space) {
+    var i = start;
     while (i < sql.length) {
       if (sql.startsWith('--', i)) {
         final eol = sql.indexOf('\n', i);
@@ -429,14 +512,52 @@ extension _Streaming on AmqhoraContainer {
       } else if (sql.startsWith('/*', i)) {
         final close = sql.indexOf('*/', i + 2);
         i = close < 0 ? sql.length : close + 2;
-      } else if (' \t\n\r\f'.contains(sql[i])) {
-        i++;
       } else {
-        break;
+        final end = space(sql, i);
+        if (end == i) break;
+        i = end;
       }
     }
-    final word = RegExp('[A-Za-z]+').matchAsPrefix(sql, i)?[0] ?? '';
-    return word.toLowerCase();
+    return i;
+  }
+
+  /// Whether the statement [sql], which compiled, takes a named parameter
+  /// (`:a`, `@a`, `$a`, `#a`, with SQLite's Tcl forms `$a(x)` and `$a::b`):
+  /// a `:`, `@`, `#` or `$` that starts a token. Outside string literals,
+  /// quoted names and comments none of them stands for anything else; a `$`
+  /// inside a word is part of the name. Parameters are positional only (`?`
+  /// and `?NNN`), the same in all four libraries.
+  static bool _hasNamedParameter(String sql) {
+    bool wordChar(int c) =>
+        c == 0x5F || c == 0x24 || c >= 0x80 || (c >= 0x30 && c <= 0x39) || ((c | 0x20) >= 0x61 && (c | 0x20) <= 0x7A);
+    var i = 0;
+    while (i < sql.length) {
+      final c = sql.codeUnitAt(i);
+      if (sql.startsWith('--', i)) {
+        final eol = sql.indexOf('\n', i);
+        i = eol < 0 ? sql.length : eol + 1;
+      } else if (sql.startsWith('/*', i)) {
+        final close = sql.indexOf('*/', i + 2);
+        i = close < 0 ? sql.length : close + 2;
+      } else if (c == 0x27 || c == 0x22 || c == 0x60) {
+        // '…', "…" and `…` double their quote inside, which this reads as
+        // two quoted parts in a row
+        final close = sql.indexOf(sql[i], i + 1);
+        i = close < 0 ? sql.length : close + 1;
+      } else if (c == 0x5B) {
+        final close = sql.indexOf(']', i + 1);
+        i = close < 0 ? sql.length : close + 1;
+      } else if (c == 0x3A || c == 0x40 || c == 0x23 || c == 0x24) {
+        return true;
+      } else if (wordChar(c)) {
+        while (i < sql.length && wordChar(sql.codeUnitAt(i))) {
+          i++;
+        }
+      } else {
+        i++;
+      }
+    }
+    return false;
   }
 
   /// [AmqhoraContainer.writeFrom].
@@ -1025,6 +1146,11 @@ final class AmqhoraWriteTransaction {
   /// was refused; the write fails with it ([AmqhoraContainer._runThen]).
   (ArgumentError, StackTrace)? _refused;
 
+  /// The error after which SQLite rolled back the whole transaction, with
+  /// where it was thrown; the write fails with it unless a statement or call
+  /// was refused ([AmqhoraContainer._runThen]).
+  (Object, StackTrace)? _rolledBack;
+
   /// The time of the version, which [setKeepCopies] records too.
   final int _now;
   var _open = true;
@@ -1042,15 +1168,21 @@ final class AmqhoraWriteTransaction {
   /// pragma table function such as `pragma_table_info`, `cache_search`), a
   /// recursive common table expression, a `PRAGMA`, `ATTACH` or `DETACH`,
   /// `EXPLAIN`, `VACUUM`, a change of the schema, a transaction or savepoint
-  /// statement, and must be one statement. Anything else is an
+  /// statement, and must be one statement: no NUL character, no empty
+  /// statement in front, only white space and comments after it, positional
+  /// parameters only (`?`, `?NNN`; not `:a`, `@a`, `$a` or `#a`), and as
+  /// many [parameters] as it takes, each one SQLite can bind. Anything else
+  /// is an
   /// [ArgumentError] before it runs, since it would skip the library's
   /// checks or let the search index trust what it did not write; the whole
   /// write then fails with it, even if the callback catches it and returns.
   /// An error of SQLite (a broken constraint) comes
   /// through as a `SqliteException`; let it end the callback, and nothing is
-  /// written. If SQLite rolled back the whole transaction for it, every
-  /// later call (this and [setKeepCopies]) is refused, an [ArgumentError],
-  /// and the write fails.
+  /// written. If SQLite rolled back the whole transaction for it (`OR
+  /// ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), the write fails with that
+  /// error even if the callback catches it, and every later call (this and
+  /// [setKeepCopies]) is refused, an [ArgumentError], with which the write
+  /// then fails instead.
   int execute(String sql, [List<Object?> parameters = const []]) {
     _checkOpen();
     return _c._fromCallback(() => _c._executeAppSql(sql, parameters));
@@ -1068,7 +1200,7 @@ final class AmqhoraWriteTransaction {
           ArgumentError.value(file, 'file', 'SQLite rolled back the transaction of the write after an error'),
         );
       }
-      _c._setKeepCopies(file, copies, _now);
+      _c._rollingBack(() => _c._setKeepCopies(file, copies, _now));
     });
   }
 }

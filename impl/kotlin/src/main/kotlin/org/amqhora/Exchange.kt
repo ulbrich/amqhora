@@ -46,31 +46,59 @@ public fun interface MediaTypeOf {
 }
 
 /**
- * Options of [Container.import]. Two options are equal if [sealed] is and they hold the same [mediaTypeOf] object
- * (or none): functions are compared by identity, as they cannot be compared by what they do.
+ * Options of [Container.import]. Two options are equal if their values are and they hold the same [mediaTypeOf]
+ * object (or none): functions are compared by identity, as they cannot be compared by what they do.
  *
- * @property sealed Seals the names and content of everything the import creates; it needs the container unlocked.
+ * @property sealed Seals the names of the folders and files the import creates, and the content, comment and author of
+ *   every version it writes, whatever [sealing] says; it needs the container unlocked.
  * @property mediaTypeOf Gives the media type of each imported file from its path inside the archive (`/` between the
- *   parts); without it every file is `application/octet-stream`. The result is used as it is: an empty or otherwise
- *   invalid media type fails the import with `INVALID_MEDIA_TYPE`. The import calls it for every file before it takes
- *   the container's lock and starts its transaction, so it may call the container but sees it as it was before the
- *   import.
+ *   parts), for a new file and for one it updates alike; without it every file is `application/octet-stream`. The
+ *   result is used as it is: an empty or otherwise invalid media type fails the import with `INVALID_MEDIA_TYPE`. The
+ *   import calls it for every file before it takes the container's lock and starts its transaction, so it may call
+ *   the container but sees it as it was before the import.
+ * @property updateExisting A file entry whose name a file in its folder holds (one that is not soft-deleted) gives
+ *   that file a new version, as [Container.write] with this import's sealing, comment, author and media type would,
+ *   with its checks (`NOT_WRITABLE`, `LOCKED` for sealed content without the key, …), instead of failing with
+ *   `NAME_TAKEN`. A file entry where a folder is and a folder entry where a file is still fail with `NAME_TAKEN`; a
+ *   file in the trash is not updated, so the entry makes a new file. The updated file keeps its name as it is stored,
+ *   sealed or plain. Off by default.
+ * @property sealing How the content, comment and author of every version the import writes are sealed, unless
+ *   [sealed] seals them: [Sealing.LIKE_CURRENT] by default, which is plain for a new file and like the current version
+ *   for one it updates. [Sealing.SEALED] seals the content and leaves the names plain; [Sealing.PLAIN] writes plain
+ *   content also over sealed content, without the key.
+ * @property comment The comment of every version the import writes, at most 64 KiB (`INVALID_TEXT` at the first file
+ *   otherwise); empty means none.
+ * @property author Who wrote every version the import writes, at most 1 KiB (`INVALID_TEXT` at the first file
+ *   otherwise); empty means none.
  */
 public class ImportOptions
     @JvmOverloads
     public constructor(
         public val sealed: Boolean = false,
         public val mediaTypeOf: MediaTypeOf? = null,
+        public val updateExisting: Boolean = false,
+        public val sealing: Sealing = Sealing.LIKE_CURRENT,
+        public val comment: String = "",
+        public val author: String = "",
     ) {
-        override fun equals(other: Any?): Boolean =
-            this === other || other is ImportOptions && sealed == other.sealed && mediaTypeOf === other.mediaTypeOf
+        /** How the content of the versions is sealed: [sealed] seals it. */
+        internal val contentSealing: Sealing get() = if (sealed) Sealing.SEALED else sealing
 
-        override fun hashCode(): Int = 31 * sealed.hashCode() + System.identityHashCode(mediaTypeOf)
+        private fun parts(): List<Any?> = listOf(sealed, updateExisting, sealing, comment, author)
+
+        override fun equals(other: Any?): Boolean = this === other ||
+            other is ImportOptions && parts() == other.parts() && mediaTypeOf === other.mediaTypeOf
+
+        override fun hashCode(): Int = 31 * parts().hashCode() + System.identityHashCode(mediaTypeOf)
 
         override fun toString(): String = describe(
             "ImportOptions",
             "sealed" to sealed,
             "mediaTypeOf" to if (mediaTypeOf == null) null else "<function>",
+            "updateExisting" to updateExisting,
+            "sealing" to sealing,
+            "comment" to comment,
+            "author" to author,
         )
     }
 

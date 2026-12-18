@@ -76,8 +76,13 @@ fn two_in_the_trash_under_one_name_need_the_id() {
         .map(|n| n["id"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(ids.len(), 2);
+    // the text list shows each one's ID, to restore by
+    let text = e.ok(&["trash", "list"]);
+    let shown: Vec<&str> =
+        text.lines().filter(|l| l.starts_with("/Docs/b.txt  ")).map(|l| l.rsplit("  ").next().unwrap()).collect();
+    assert_eq!(shown, ids, "{text}");
     e.fails(&["trash", "restore", "/Docs/b.txt"], "AMBIGUOUS");
-    e.ok(&["trash", "restore", &ids[1]]);
+    e.ok(&["trash", "restore", shown[1]]);
     assert_eq!(e.ok(&["cat", "/Docs/b.txt"]), "second");
 }
 
@@ -115,4 +120,34 @@ fn single_versions() {
     // --version takes one file, and no -r
     let out = e.run(&["rm", "--version", "1", "/Docs/a.txt", "/Docs/x"]);
     assert_eq!(out.status.code(), Some(2));
+}
+
+// log, show and diff take a file's ID, which also names one in the trash:
+// how to find the version to bring back when two files there had one path
+#[test]
+fn history_of_a_file_in_the_trash_by_its_id() {
+    let e = sample();
+    let list = e.json(&["trash"]);
+    let b = list["nodes"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(list["nodes"][0]["path"], "/Docs/b.txt");
+    let log = e.json(&["log", &b]);
+    assert_eq!(log["path"], "/Docs/b.txt");
+    assert_eq!(log["in_trash"], true);
+    assert_eq!(log["versions"][0]["label"], "1");
+    assert!(e.ok(&["log", &b]).starts_with("* 1 "));
+    assert_eq!(e.json(&["show", &b, "1"])["size"], 1);
+    assert_eq!(e.ok(&["show", "-c", &b, "1"]), "b");
+    assert_eq!(e.json(&["diff", &b, "1"])["same"], true);
+    // a file outside the trash by its ID, too
+    let a = e.json(&["stat", "/Docs/a.txt"])["id"].as_str().unwrap().to_string();
+    let log = e.json(&["log", &a]);
+    assert_eq!((log["path"].as_str(), log["in_trash"].as_bool()), (Some("/Docs/a.txt"), Some(false)));
+    assert!(e.json(&["diff", &a, "1", "2"])["diff"].as_str().unwrap().contains("+a2"));
+    // a folder's ID: not a file, named by its path
+    let old = list["nodes"][1]["id"].as_str().unwrap().to_string();
+    let msg = e.fails(&["log", &old], "NOT_A_FILE");
+    assert!(msg.contains("/Old: not a file") && !msg.contains("//"), "{msg}");
+    // an ID that names nothing; writes still take only paths
+    e.fails(&["log", &Id::ROOT.to_string().replace("00000000-", "11111111-")], "NOT_FOUND");
+    e.fails(&["revert", &b, "1"], "NOT_FOUND");
 }

@@ -26,7 +26,7 @@ use amqhora::{Container, Content, Id, Kind, Node, WriteTx};
 
 use crate::conditions::Conditions;
 use crate::deadprops;
-use crate::objects::{self, Headers, IMPLICIT, Md5Reader, ObjectError, ObjectInfo, Parents, parse_key};
+use crate::objects::{self, Headers, IMPLICIT, ObjectError, ObjectInfo, Parents, parse_key};
 use crate::store::Bucket;
 
 /// What a copy changes from its source (S3's `MetadataDirective: REPLACE`).
@@ -90,7 +90,8 @@ pub fn copy_file(
             return Err(ObjectError::Conflict(format!("{} is a folder", parsed.path())));
         }
         let content = objects::spool(src, node.id, version, dst.sealed)?;
-        return objects::write(dst, &parsed, content, media_type.as_deref(), &headers, None);
+        let etag = source.as_ref().map(|v| objects::etag(src, v));
+        return objects::write(dst, &parsed, content, media_type.as_deref(), &headers, etag);
     }
     let c = &dst.container;
     let parent = objects::ensure_folders(c, view.container, &parsed.folders, &dst.node_options())?;
@@ -131,15 +132,35 @@ pub fn readable(src: &Bucket, node: &Node) -> Result<(), ObjectError> {
     if src.sealed {
         return Ok(());
     }
+    survey(src, node, true).map(|_| ())
+}
+
+/// What [`survey`] finds in a node and all in it.
+#[derive(Debug, Default)]
+pub struct Survey {
+    /// How many levels lie below the node.
+    pub height: usize,
+    /// Whether the node or anything in it is protected against deletion.
+    pub protected: bool,
+}
+
+/// Walks `node` of `src` and all in it. With `reads` it refuses as
+/// [`readable`] does what a copy could not read.
+pub fn survey(src: &Bucket, node: &Node, reads: bool) -> Result<Survey, ObjectError> {
+    let reads = reads && !src.sealed;
     let view = src.reader();
     let c = view.container;
+    let mut found = Survey::default();
     let mut nodes = vec![(node.clone(), 0)];
     while let Some((n, depth)) = nodes.pop() {
         if depth > MAX_DEPTH {
             return Err(ObjectError::TooDeep);
         }
+        found.height = found.height.max(depth);
+        found.protected |= !n.is_deletable;
         if n.kind == Kind::File {
             if let Some(head) = n.head
+                && reads
                 && c.version(head)?.sealed
             {
                 let name = n.name.as_deref().unwrap_or("a file");
@@ -148,13 +169,13 @@ pub fn readable(src: &Bucket, node: &Node) -> Result<(), ObjectError> {
             continue;
         }
         for child in c.children(n.id)? {
-            if child.name.is_none() {
+            if reads && child.name.is_none() {
                 return Err(ObjectError::Sealed("a name in the folder".into()));
             }
             nodes.push((child, depth + 1));
         }
     }
-    Ok(())
+    Ok(found)
 }
 
 /// Moves the file or folder `node` of `src` into the folder `parent` of
@@ -215,7 +236,7 @@ fn finish(b: &Bucket, from: Id, to: Id, headers: Option<&Headers>) -> Result<(),
 }
 
 /// The deepest a node may be (SPECIFICATION R13): walks stop there.
-const MAX_DEPTH: usize = 255;
+pub const MAX_DEPTH: usize = 255;
 
 /// The versions of the files of `from` and of its copy `to`, matched by
 /// name, and the folders of the copy.
@@ -360,14 +381,13 @@ fn copy_one(
                         None => objects::headers(src, v),
                     };
                     let content = objects::spool(src, node.id, Some(v), dst.sealed)?;
-                    let reader = Md5Reader::new(content);
-                    let sum = reader.sum();
+                    let etag = objects::etag(src, &source);
                     let sealed = dst.sealed;
                     let then = |tx: &WriteTx<'_>| {
                         let version = tx.version();
                         tx.set_keep_copies(tx.file(), keep)?;
                         if !sealed {
-                            tx.execute(objects::STORE_ETAG, (&version.as_bytes()[..], sum.hex()))?;
+                            tx.execute(objects::STORE_ETAG, (&version.as_bytes()[..], &etag))?;
                             if !headers.is_empty() {
                                 tx.execute(objects::STORE_HEADERS, objects::header_row(version, &headers))?;
                             }
@@ -375,7 +395,7 @@ fn copy_one(
                         Ok(())
                     };
                     let version = dst.version_options().media_type(media_type).transaction(then);
-                    let options = dst.file_options().content(Content::stream(reader)).version(version);
+                    let options = dst.file_options().content(Content::stream(content)).version(version);
                     let id = c.create_file(parent, name, options)?;
                     made.get_or_insert(id);
                     id

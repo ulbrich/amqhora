@@ -51,6 +51,9 @@ class WriteGuardTest {
             " /* first */ -- line\n Explain SELECT 1",
             "VACUUM",
             "vacuum main",
+            // SQLite's white space: a run that starts with a space may go on with a vertical tab
+            " \u000bEXPLAIN SELECT 1",
+            " \u000bVACUUM",
         )
 
     /** A container with `x_t`, the FTS5 table `x_f` and `cache_search`, and a file to write; [body] gets them. */
@@ -220,7 +223,6 @@ class WriteGuardTest {
                     "SELECT k FROM x_t WHERE v = 'live_nodes' OR v = 'it''s trash'",
                     // SQLite's white space: a run of space, tab, line feed, form feed or return, then also vertical tabs
                     "SELECT 1; \t\r\n\u000c",
-                    "SELECT 1;  \u000b",
                     " \u000bSELECT 1",
                 )
             for (sql in allowed) c.writeWith(f) { tx -> tx.execute(sql) }
@@ -239,6 +241,8 @@ class WriteGuardTest {
                     "INSERT INTO sqlite_sequence VALUES ('x_b', 7)",
                     "SELECT 1;\u00a0",
                     "SELECT 1;\u000b",
+                    // after the statement's `;`, a vertical tab is never white space
+                    "SELECT 1;  \u000b",
                     "\u000bSELECT 1",
                     "\u00a0SELECT 1",
                 )
@@ -273,6 +277,88 @@ class WriteGuardTest {
                     }
                 }
             assertEquals(listOf("x_a" to 2L, "x_b" to 1L), seq)
+        }
+    }
+
+    /**
+     * Exactly one statement: no NUL character, no empty statement before it, nothing after its `;` but white space
+     * and comments, and as many parameters as it takes. Each is a refusal, which fails the write also when the
+     * callback catches it, and nothing after the statement is compiled (a `PRAGMA` would act then).
+     */
+    @Test
+    fun oneStatementWithItsParameters() {
+        withTables { c, f, app ->
+            val userVersion = {
+                app.createStatement().use { st ->
+                    st.executeQuery("PRAGMA user_version").use { it.getInt(1) }
+                }
+            }
+            val before = userVersion()
+            val allowed =
+                listOf(
+                    "INSERT INTO x_t(v) VALUES ('a'); -- done" to listOf<Any?>(),
+                    "INSERT INTO x_t(v) VALUES (?) ; /* done */ \n" to listOf<Any?>("b"),
+                    "INSERT INTO x_t(v) VALUES (?1), (?1 || 'x')" to listOf<Any?>("c"),
+                    // what looks like a named parameter in a quote, a name or a comment is none
+                    "INSERT INTO x_t(v) VALUES (':a @b \$c #d') -- :e" to listOf<Any?>(),
+                    "INSERT INTO x_t(v) SELECT \"x:y\" || [\$z] || ?2 FROM (SELECT ?1 AS \"x:y\", 'q' AS [\$z])" to
+                        listOf<Any?>("p", "s"),
+                    "SELECT 1 AS a\$b /* @c */" to listOf<Any?>(),
+                )
+            for ((sql, params) in allowed) c.writeWith(f) { tx -> tx.execute(sql, *params.toTypedArray()) }
+            val refused =
+                listOf(
+                    "INSERT INTO x_t(v) VALUES ('nul')\u0000; PRAGMA user_version = 7" to listOf<Any?>(),
+                    "INSERT INTO x_t(v) VALUES ('nul')\u0000" to listOf<Any?>(),
+                    "INSERT INTO x_t(v) VALUES ('nul'); --\u0000" to listOf<Any?>(),
+                    ";INSERT INTO x_t(v) VALUES ('empty')" to listOf<Any?>(),
+                    "  ; SELECT 1" to listOf<Any?>(),
+                    "INSERT INTO x_t(v) VALUES ('two');;" to listOf<Any?>(),
+                    "INSERT INTO x_t(v) VALUES ('two'); ;" to listOf<Any?>(),
+                    "INSERT INTO x_t(v) VALUES ('tail'); PRAGMA user_version = 7" to listOf<Any?>(),
+                    "INSERT INTO x_t(v) VALUES ('tail'); x" to listOf<Any?>(),
+                    "INSERT INTO x_t(v) VALUES (?)" to listOf<Any?>(),
+                    "INSERT INTO x_t(v) VALUES (?), (?)" to listOf<Any?>("few"),
+                    "INSERT INTO x_t(v) VALUES (?)" to listOf<Any?>("many", "more"),
+                    "INSERT INTO x_t(v) VALUES ('none')" to listOf<Any?>("many"),
+                    // parameters are positional only: JDBC would bind a name by its position
+                    "INSERT INTO x_t(v) VALUES (:a)" to listOf<Any?>("named"),
+                    "INSERT INTO x_t(v) VALUES (@a)" to listOf<Any?>("named"),
+                    "INSERT INTO x_t(v) VALUES (\$a)" to listOf<Any?>("named"),
+                    "INSERT INTO x_t(v) VALUES (#a)" to listOf<Any?>("named"),
+                    "INSERT INTO x_t(v) VALUES (\$a(x))" to listOf<Any?>("named"),
+                    "INSERT INTO x_t(v) VALUES (\$a::b)" to listOf<Any?>("named"),
+                    "INSERT INTO x_t(v) VALUES (\$::b)" to listOf<Any?>("named"),
+                    "INSERT INTO x_t(v) VALUES (?1), (:a)" to listOf<Any?>("named", "too"),
+                    // a value that does not bind
+                    "INSERT INTO x_t(v) VALUES (?)" to listOf<Any?>(Any()),
+                    "INSERT INTO x_t(v) VALUES (?)" to listOf<Any?>("\ud800"),
+                )
+            for ((sql, params) in refused) {
+                for (caught in listOf(false, true)) {
+                    val head = c.node(f).head
+                    val e =
+                        assertFailsWith<InvalidArgumentException>("$sql $params (caught: $caught)") {
+                            c.writeWith(f) { tx ->
+                                if (caught) {
+                                    assertFailsWith<InvalidArgumentException> {
+                                        tx.execute(sql, *params.toTypedArray())
+                                    }
+                                } else {
+                                    tx.execute(sql, *params.toTypedArray())
+                                }
+                            }
+                        }
+                    assertTrue(sql in e.message.orEmpty(), "${e.message}")
+                    assertEquals(head, c.node(f).head, "$sql $params: the whole write changes nothing")
+                }
+            }
+            assertEquals(
+                listOf("a", "b", "c", "cx", ":a @b \$c #d", "pqs"),
+                app.values(),
+                "nothing of a refused statement ran",
+            )
+            assertEquals(before, userVersion(), "no tail was compiled")
         }
     }
 

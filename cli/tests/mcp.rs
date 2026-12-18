@@ -263,6 +263,8 @@ fn bad_json_and_binary_content() {
 #[test]
 fn values_may_start_with_a_dash() {
     let e = Env::init();
+    // version 1 to revert to; the session's write is version 2
+    e.ok(&["cp", &host(e.local("zero", b"zero")), "/a.txt"]);
     let r = session(
         &e,
         &[],
@@ -583,4 +585,174 @@ fn keep_shows_and_sets() {
     );
     assert!(error_text(&r[7]).starts_with("USAGE"), "{}", r[7]);
     assert_eq!(e.json(&["log", "/Docs/a.md"])["versions"].as_array().unwrap().len(), 1);
+}
+
+// A dest or path ending with / names a folder that must exist; show says
+// what it returns, which verify, not show, covers for signatures.
+#[test]
+fn a_trailing_slash_names_a_folder() {
+    let e = Env::init();
+    e.ok(&["cp", &host(e.local("f", b"f")), "/f.txt"]);
+    let r = session(
+        &e,
+        &[],
+        &[
+            init(),
+            call(1, "mv", json!({"src": "/f.txt", "dest": "/C/"})),
+            call(2, "write", json!({"path": "/D/", "text": "x"})),
+            call(3, "mv", json!({"src": "/f.txt", "dest": "/f.txt/"})),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}),
+        ],
+    );
+    assert!(error_text(&r[1]).starts_with("NOT_FOUND"), "{}", r[1]);
+    assert!(error_text(&r[2]).starts_with("NOT_FOUND"), "{}", r[2]);
+    assert!(error_text(&r[3]).starts_with("NOT_A_FOLDER"), "{}", r[3]);
+    assert_eq!(e.ok(&["ls", "/"]), "f.txt\n");
+    let show = r[4]["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "show").unwrap();
+    let description = show["description"].as_str().unwrap();
+    assert!(!description.contains("hash, signatures"), "{description}");
+}
+
+// read refuses what is not text it can give whole: a folder, more than
+// 1 MiB, content that is damaged; a file without content reads as empty.
+#[test]
+fn read_edge_cases() {
+    let e = Env::new();
+    e.ok(&["init", "--chunk-size", "4"]);
+    e.ok(&["mkdir", "/D"]);
+    let c = e.container();
+    c.create_file(amqhora::Id::ROOT, "empty", amqhora::FileOptions::new()).unwrap();
+    let big = vec![b'x'; (1 << 20) + 1];
+    c.create_file(amqhora::Id::ROOT, "big.txt", amqhora::FileOptions::new().content(&big[..])).unwrap();
+    c.create_file(amqhora::Id::ROOT, "bad.txt", amqhora::FileOptions::new().content(&b"damaged"[..])).unwrap();
+    drop(c);
+    let db = rusqlite::Connection::open(&e.file).unwrap();
+    // the last of the 4-byte chunks of "damaged"
+    assert_eq!(db.execute("UPDATE blob_chunks SET data = x'00' WHERE data = x'676564'", []).unwrap(), 1);
+    drop(db);
+    let r = session(
+        &e,
+        &[],
+        &[
+            init(),
+            call(1, "read", json!({"path": "/D"})),
+            call(2, "read", json!({"path": "/empty"})),
+            call(3, "read", json!({"path": "/big.txt"})),
+            call(4, "read", json!({"path": "/bad.txt"})),
+        ],
+    );
+    assert!(error_text(&r[1]).starts_with("NOT_A_FILE"), "{}", r[1]);
+    assert_eq!(report(&r[2]), json!({"path": "/empty", "version": null, "media_type": null, "size": 0, "text": ""}));
+    let big = error_text(&r[3]);
+    assert!(big.starts_with("NOT_TEXT") && big.contains("1048577 bytes"), "{big}");
+    assert!(error_text(&r[4]).starts_with("CORRUPT"), "{}", r[4]);
+}
+
+// write to a path that ends with / names a folder: refused for a file, a
+// folder and nothing; --type and a read-only file as cp has them.
+#[test]
+fn write_edge_cases() {
+    let e = Env::init();
+    e.ok(&["mkdir", "/D"]);
+    e.ok(&["cp", &host(e.local("f", b"f")), "/f.txt"]);
+    let c = e.container();
+    let ro = c.create_file(amqhora::Id::ROOT, "ro.txt", amqhora::FileOptions::new()).unwrap();
+    c.set_writable(ro, false).unwrap();
+    drop(c);
+    let r = session(
+        &e,
+        &[],
+        &[
+            init(),
+            call(1, "write", json!({"path": "/f.txt/", "text": "x"})),
+            call(2, "write", json!({"path": "/D/", "text": "x"})),
+            call(3, "write", json!({"path": "/N/", "text": "x"})),
+            call(4, "write", json!({"path": "/D/n", "text": "# n", "media_type": "text/markdown"})),
+            call(5, "write", json!({"path": "/ro.txt", "text": "x"})),
+        ],
+    );
+    assert!(error_text(&r[1]).starts_with("NOT_A_FOLDER"), "{}", r[1]);
+    assert!(error_text(&r[2]).starts_with("NOT_A_FILE"), "{}", r[2]);
+    assert!(error_text(&r[3]).starts_with("NOT_FOUND"), "{}", r[3]);
+    report(&r[4]);
+    assert_eq!(e.json(&["stat", "/D/n"])["head"]["media_type"], "text/markdown");
+    let ro = error_text(&r[5]);
+    assert!(ro.starts_with("NOT_WRITABLE") && ro.contains("/ro.txt"), "{ro}");
+}
+
+// Blank lines are skipped; a line that is JSON but no object is an invalid
+// request.
+#[test]
+fn blank_lines_and_requests_that_are_no_objects() {
+    let e = Env::init();
+    let input = format!("\n   \n[1, 2]\n{}\n", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}));
+    let out = e.run_in(&["mcp"], input.as_bytes());
+    assert_eq!(out.status.code(), Some(0));
+    let r: Vec<Value> =
+        String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!((r[0]["id"].clone(), r[0]["error"]["code"].clone()), (Value::Null, json!(-32600)));
+    assert_eq!(r[1]["result"], json!({}));
+}
+
+// A command whose report ends in a failure, as verify with a signature
+// that does not hold: the call fails with the code, the message and the
+// report.
+#[test]
+fn a_report_that_ends_in_a_failure_is_an_error_with_the_report() {
+    let e = Env::init();
+    e.ok(&["cp", &host(e.local("one", b"one")), "/a"]);
+    let key = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/keys/ed25519");
+    e.ok(&["sign", "--key", key.to_str().unwrap(), "/a"]);
+    let db = rusqlite::Connection::open(&e.file).unwrap();
+    db.execute_batch("UPDATE signatures SET signature = zeroblob(64)").unwrap();
+    drop(db);
+    let r = session(&e, &["--read-only"], &[init(), call(1, "verify", json!({"path": "/a"}))]);
+    let text = error_text(&r[1]);
+    let (message, report) = text.split_once('\n').unwrap();
+    assert!(message.contains("1 invalid"), "{text}");
+    let report: Value = serde_json::from_str(report).unwrap();
+    assert_eq!(report["signatures"][0]["status"], "invalid");
+}
+
+// log and show take a file's ID, which also names one in the trash
+#[test]
+fn history_of_a_file_in_the_trash_by_its_id() {
+    let e = Env::init();
+    let f = e.local("a.txt", b"one");
+    e.ok(&["cp", &format!("host:{}", f.display()), "/a.txt"]);
+    let id = e.json(&["stat", "/a.txt"])["id"].as_str().unwrap().to_string();
+    e.ok(&["rm", "/a.txt"]);
+    let r = session(
+        &e,
+        &["--read-only"],
+        &[init(), call(1, "log", json!({"path": id})), call(2, "show", json!({"path": id, "version": "1"}))],
+    );
+    let log = report(&r[1]);
+    assert_eq!((log["path"].as_str(), log["in_trash"].as_bool()), (Some("/a.txt"), Some(true)));
+    assert_eq!(report(&r[2])["size"], 3);
+}
+
+// revert refuses to empty a file unless allow_empty, and writes nothing
+// for the content the file has already
+#[test]
+fn revert_guards_against_emptying_and_repeating() {
+    let e = Env::init();
+    e.ok(&["cp", &host(e.local("empty", b"")), "/a.txt"]);
+    e.ok(&["cp", &host(e.local("one", b"content")), "/a.txt"]);
+    let r = session(
+        &e,
+        &[],
+        &[
+            init(),
+            call(1, "revert", json!({"path": "/a.txt", "version": "1"})),
+            call(2, "revert", json!({"path": "/a.txt", "version": "2"})),
+            call(3, "revert", json!({"path": "/a.txt", "version": "1", "allow_empty": true})),
+        ],
+    );
+    let text = error_text(&r[1]);
+    assert!(text.starts_with("INVALID_ARGUMENT") && text.contains("allow-empty"), "{text}");
+    assert_eq!(report(&r[2])["changed"], false);
+    assert_eq!(report(&r[3])["label"], "3");
+    assert_eq!(e.ok(&["cat", "/a.txt"]), "");
 }

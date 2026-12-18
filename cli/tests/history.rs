@@ -185,3 +185,40 @@ fn revert_over_a_sealed_version_without_the_key_is_locked_unless_allow_plain() {
     assert_eq!(r["sealed"], true, "{r}");
     assert_eq!(e.run(&["revert", "--seal", "--allow-plain", "/s.txt", "1"]).status.code(), Some(2));
 }
+
+// A revert to the content the file has already writes nothing: on a file
+// that keeps few copies, a new version would push a real one out for good.
+#[test]
+fn revert_to_the_current_content_writes_nothing() {
+    let e = Env::init();
+    e.ok(&["cp", &host(e.local("one", b"one")), "/a.txt"]);
+    e.ok(&["cp", &host(e.local("two", b"two")), "/a.txt"]);
+    e.ok(&["revert", "/a.txt", "1"]);
+    let before = e.json(&["stat", "/a.txt"]);
+    for version in ["1", "3"] {
+        let r = e.json(&["revert", "/a.txt", version, "-m", "again"]);
+        assert_eq!((r["changed"].as_bool(), r["label"].as_str()), (Some(false), Some("3")), "{r}");
+    }
+    assert!(e.ok(&["revert", "/a.txt", "1"]).contains("already has the content of version 1"));
+    assert_eq!(e.json(&["stat", "/a.txt"]), before);
+    // another media type is a change
+    e.ok(&["cp", "--type", "text/markdown", &host(e.local("one", b"one")), "/a.txt"]);
+    assert_eq!(e.json(&["revert", "/a.txt", "1"])["changed"], true);
+}
+
+// Reverting to an empty version over content needs --allow-empty: an
+// empty first version is often only how a client created the file.
+#[test]
+fn revert_to_an_empty_version_needs_allow_empty() {
+    let e = Env::init();
+    e.ok(&["cp", &host(e.local("empty", b"")), "/a.txt"]);
+    e.ok(&["cp", &host(e.local("one", b"content")), "/a.txt"]);
+    let err = e.fails(&["revert", "/a.txt", "1"], "INVALID_ARGUMENT");
+    assert!(err.contains("version 1 is empty") && err.contains("7 bytes") && err.contains("--allow-empty"), "{err}");
+    assert_eq!(e.json(&["log", "/a.txt"])["versions"].as_array().unwrap().len(), 2);
+    let r = e.json(&["revert", "--allow-empty", "/a.txt", "1"]);
+    assert_eq!((r["changed"].as_bool(), r["label"].as_str()), (Some(true), Some("3")), "{r}");
+    assert_eq!(e.ok(&["cat", "/a.txt"]), "");
+    // empty over empty: nothing to write, nothing to refuse
+    assert_eq!(e.json(&["revert", "/a.txt", "1"])["changed"], false);
+}

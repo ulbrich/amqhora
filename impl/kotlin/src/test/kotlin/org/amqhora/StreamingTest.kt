@@ -752,6 +752,9 @@ class StreamingTest {
                 assertEquals(null, r.takeCheck(), "taken once")
                 for (part in chunks(r)) check.update(part)
                 check.finish()
+                // once: a second call is a mistake of the caller, not damage
+                assertFailsWith<IllegalStateException> { check.finish() }
+                assertFailsWith<IllegalStateException> { check.update(text) }
             }
             // only before the first read, and only for the whole content
             c.openReader(f).use { r ->

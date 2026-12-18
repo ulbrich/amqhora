@@ -117,10 +117,11 @@ fn list(c: &Container) -> Result<Report, Failure> {
     let mut text = String::new();
     for (n, path) in &nodes {
         let slash = if n.is_file() { "" } else { "/" };
-        text.push_str(&format!("{path}{slash}  {}\n", iso(n.deleted_at.unwrap_or_default())));
+        // the ID tells apart nodes that had the same path, for `restore`
+        text.push_str(&format!("{path}{slash}  {}  {}\n", iso(n.deleted_at.unwrap_or_default()), n.id));
     }
     for v in &versions {
-        text.push_str(&format!("{} {}  {}\n", v.path, v.label, v.deleted_at));
+        text.push_str(&format!("{} {}  {}  {}\n", v.path, v.label, v.deleted_at, v.id));
     }
     let report = ListReport {
         nodes: nodes

@@ -350,3 +350,78 @@ pub(crate) fn sqlite_code(e: &Error) -> Option<rusqlite::ErrorCode> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+
+    use super::*;
+
+    fn every_kind() -> Vec<Error> {
+        let busy = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None);
+        vec![
+            fail_at(Code::NameTaken, Id::ROOT, "the name exists"),
+            fail(Code::Locked, ""),
+            sqlite(busy),
+            Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "gone")),
+            Error::InvalidArgument("a chunk size of 0".into()),
+            Error::Internal("a bug".into()),
+            Error::ContentChanged,
+            Error::DamagedArchive("bad CRC".into()),
+            Error::UnportableName("CON".into()),
+            Error::TooLargeForZip("too many entries".into()),
+            Error::Signing("out of date".into()),
+            Error::Signer("unplugged".into()),
+        ]
+    }
+
+    // Every error says what it is; the errors of SQLite, the file system
+    // and a signer carry the original as their source.
+    #[test]
+    fn errors_display_and_source() {
+        let shown: Vec<String> = every_kind().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            shown,
+            [
+                "NAME_TAKEN: the name exists",
+                "LOCKED",
+                "sqlite: Error code 5: database is locked",
+                "gone",
+                "a chunk size of 0",
+                "internal error: a bug",
+                "the content changed while it was read",
+                "damaged or unsupported archive: bad CRC",
+                "not a portable file name: CON",
+                "the export is too large for a ZIP file without ZIP64: too many entries",
+                "signature discarded: out of date",
+                "the signer failed: unplugged",
+            ]
+        );
+        let sources: Vec<bool> = every_kind().iter().map(|e| e.source().is_some()).collect();
+        assert_eq!(sources, [false, false, true, true, false, false, false, false, false, false, false, true]);
+        let Error::Sqlite(e) = &every_kind()[2] else { unreachable!() };
+        assert_eq!(
+            (e.code(), e.source().map(ToString::to_string)),
+            (Some(5), Some("Error code 5: database is locked".into()))
+        );
+        assert_eq!(fail(Code::Locked, "").subject(), None);
+        assert_eq!(Error::ContentChanged.subject(), None);
+    }
+
+    // A duplicate is the same error for a caller: the same variant, code,
+    // subject, SQLite code, I/O kind and message.
+    #[test]
+    fn duplicates_keep_what_callers_test() {
+        for e in every_kind() {
+            let d = e.duplicate();
+            assert_eq!(std::mem::discriminant(&d), std::mem::discriminant(&e), "{e}");
+            assert_eq!((d.code(), d.subject()), (e.code(), e.subject()), "{e}");
+            match (&d, &e) {
+                (Error::Sqlite(a), Error::Sqlite(b)) => assert_eq!(a.code(), b.code()),
+                (Error::Io(a), Error::Io(b)) => assert_eq!(a.kind(), b.kind()),
+                _ => {}
+            }
+            assert_eq!(d.to_string(), e.to_string());
+        }
+    }
+}

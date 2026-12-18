@@ -142,6 +142,31 @@ fn cp_from_host_stdin() {
     assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
     let other = host(e.local("o", b"o"));
     assert_eq!(e.run_in(&["cp", "host:-", &other, "/D"], b"x").status.code(), Some(2));
+    // -p with folders to make: stdin is staged, and imported with them
+    let out = e.run_in(&["--json", "cp", "-p", "-m", "note", "host:-", "/P/Q/s.md"], b"# staged");
+    assert_ok(&out, &["cp"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"][0]["path"], "/P/Q/s.md");
+    assert_eq!(v["files"][0]["local"], "-");
+    assert_eq!(v["files"][0]["media_type"], "text/markdown");
+    assert_eq!(e.ok(&["cat", "/P/Q/s.md"]), "# staged");
+    assert_eq!(e.json(&["log", "/P/Q/s.md"])["versions"][0]["comment"], "note");
+}
+
+// A source that is not a plain file, such as a pipe, is staged as a copy
+// of what it reads; a link given is followed.
+#[cfg(unix)]
+#[test]
+fn cp_from_host_stages_pipes_and_links_as_copies_of_what_they_read() {
+    let e = Env::init();
+    let b = host(e.local("b.txt", b"B"));
+    std::os::unix::fs::symlink(e.path("b.txt"), e.path("link.txt")).unwrap();
+    e.ok(&["mkdir", "/D"]);
+    let out = e.run_in(&["cp", "host:/dev/stdin", &b, &host(e.path("link.txt")), "/D"], b"from a pipe");
+    assert_ok(&out, &["cp"]);
+    assert_eq!(e.ok(&["ls", "/D"]), "b.txt\nlink.txt\nstdin\n");
+    assert_eq!(e.ok(&["cat", "/D/stdin"]), "from a pipe");
+    assert_eq!(e.ok(&["cat", "/D/link.txt"]), "B");
 }
 
 #[test]
@@ -183,6 +208,12 @@ fn cp_from_host_errors() {
     drop(c);
     e.fails(&["cp", &l, "/ro"], "NOT_WRITABLE");
     assert_eq!(e.run(&["cp", &l]).status.code(), Some(2));
+    // -p checks the names of the folders it would make, before anything is read
+    e.fails(&["cp", "-p", &l, "/New/bad\u{1}name/a.txt"], "INVALID_NAME");
+    e.fails(&["ls", "/New"], "NOT_FOUND");
+    // a directory goes into a folder, never onto a file
+    e.local("Dir/x", b"x");
+    e.fails(&["cp", "-r", &host(e.path("Dir")), "/a.txt"], "NOT_A_FOLDER");
 }
 
 #[test]
@@ -842,4 +873,241 @@ fn cp_to_host_refuses_side_files_in_other_case() {
         e.fails(&["cp", "-f", "/x", &host(&side)], "SAME_FILE");
         e.fails(&["cp", "/x", &host(&side)], "SAME_FILE");
     }
+}
+
+/// Whether this process can read a file it took every permission from:
+/// as root it can, so a test of an unreadable file cannot run.
+#[cfg(unix)]
+fn unreadable(p: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::File::open(p).is_err()
+}
+
+// cp and mv from the host write everything in one import: an unreadable
+// file in the middle leaves the container as it was, and mv keeps its
+// source.
+#[cfg(unix)]
+#[test]
+fn a_failed_cp_from_host_leaves_nothing_in_the_container() {
+    let e = Env::init();
+    e.local("D/a", b"a");
+    let b = e.local("D/sub/b", b"b");
+    e.local("D/sub/c", b"c");
+    e.ok(&["mkdir", "/In"]);
+    e.ok(&["cp", &host(e.local("old", b"old")), "/In/a"]);
+    if !unreadable(&b) {
+        return;
+    }
+    e.fails(&["cp", "-r", &host(e.path("D")), "/"], "IO");
+    e.fails(&["mv", &host(e.path("D")), "/"], "IO");
+    assert_eq!(e.ok(&["ls", "/"]), "In/\n");
+    assert!(e.path("D/a").exists());
+    // several sources, one of them an update: nothing written
+    e.fails(&["cp", &host(e.path("D/a")), &host(&b), &host(e.path("D/sub/c")), "/In"], "IO");
+    assert_eq!(e.ok(&["ls", "/In"]), "a\n");
+    assert_eq!(e.ok(&["cat", "/In/a"]), "old");
+    assert_eq!(e.json(&["log", "/In/a"])["versions"].as_array().unwrap().len(), 1);
+    // -p: the folders it would make are not made
+    e.fails(&["cp", "-p", &host(e.path("D/a")), &host(&b), "/New/Deep/"], "IO");
+    e.fails(&["ls", "/New"], "NOT_FOUND");
+    assert_eq!(e.ok(&["trash"]), "");
+}
+
+/// What a test compares before and after a failed copy: the tree, each
+/// file's versions (also those in the trash), what `stat` says of it, and
+/// the trash.
+fn state(e: &Env, files: &[&str]) -> Vec<serde_json::Value> {
+    let mut all = vec![e.json(&["tree", "/"]), e.json(&["trash"])];
+    for f in files {
+        all.push(e.json(&["log", "-a", f]));
+        all.push(e.json(&["stat", f]));
+    }
+    all
+}
+
+/// The names in the container's directory that a copy stages in.
+fn staged_left(e: &Env) -> Vec<String> {
+    let names = fs::read_dir(e.dir.path()).unwrap().map(|d| d.unwrap().file_name().to_string_lossy().into_owned());
+    names.filter(|n| n.starts_with(".amq")).collect()
+}
+
+// cp -r from the host is one import: when it gives existing files new
+// versions and then fails at a later file, every file keeps its versions
+// and head, also the oldest one that a new version prunes (3 copies are
+// kept besides the current one), nothing new is made, and the staged
+// directory is gone. The message names the local file, not where it was
+// staged.
+#[cfg(unix)]
+#[test]
+fn a_cp_from_host_that_fails_after_updates_changes_nothing() {
+    let e = Env::init();
+    let d = e.path("D");
+    for k in 1..=4 {
+        e.local("D/a.txt", format!("a{k}").as_bytes());
+        e.local("D/b.txt", format!("b{k}").as_bytes());
+        e.local("D/sub/z.txt", format!("z{k}").as_bytes());
+        e.ok(&["cp", "-r", &host(&d), "/"]);
+    }
+    e.local("D/a.txt", b"a5");
+    e.local("D/b.txt", b"b5");
+    e.local("D/new.txt", b"new");
+    e.local("D/sub/deeper/n.txt", b"n");
+    let z = e.local("D/sub/z.txt", b"z5");
+    let files = ["/D/a.txt", "/D/b.txt", "/D/sub/z.txt"];
+    let before = state(&e, &files);
+    let labels = |log: &serde_json::Value| -> Vec<String> {
+        log["versions"].as_array().unwrap().iter().map(|v| v["label"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(labels(&before[2]), ["1", "2", "3", "4"]);
+    // a read that fails after the file opened (Linux's /proc/self/mem), after
+    // a file that gets a new version
+    #[cfg(target_os = "linux")]
+    {
+        e.fails(&["cp", &host(e.path("D/a.txt")), "host:/proc/self/mem", &host(e.path("D/b.txt")), "/D"], "IO");
+        assert_eq!(state(&e, &files), before);
+    }
+    if !unreadable(&z) {
+        return;
+    }
+    // into the folder that exists, as it is
+    let err = e.fails(&["cp", "-r", "-m", "four", &host(&d), "/"], "IO");
+    assert!(err.contains(&z.display().to_string()), "{err}");
+    assert_eq!(state(&e, &files), before);
+    // staged: several sources, a new name, -p
+    for args in [
+        vec!["cp", "-r", &host(e.path("D/a.txt")), &host(e.path("D/sub")), "/D"],
+        vec!["cp", "-r", &host(&d), "/Copy"],
+        vec!["cp", "-r", "-p", &host(&d), "/New/Deeper/"],
+        vec!["mv", &host(&d), "/"],
+    ] {
+        let err = e.fails(&args.iter().map(|s| s.as_ref()).collect::<Vec<&str>>(), "IO");
+        assert!(err.contains(&z.display().to_string()) && !err.contains(".amq"), "{args:?}: {err}");
+        assert_eq!(state(&e, &files), before, "{args:?}");
+    }
+    assert!(e.path("D/a.txt").exists(), "mv keeps its source");
+    assert_eq!(staged_left(&e), Vec::<String>::new());
+    // readable again: all of it, each update pruning the oldest version
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&z, fs::Permissions::from_mode(0o644)).unwrap();
+    let v = e.json(&["cp", "-r", "-m", "four", &host(&d), "/"]);
+    let actions: Vec<(&str, &str)> = v["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (f["path"].as_str().unwrap(), f["action"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ("/D/a.txt", "updated"),
+            ("/D/b.txt", "updated"),
+            ("/D/new.txt", "created"),
+            ("/D/sub/deeper/n.txt", "created"),
+            ("/D/sub/z.txt", "updated")
+        ]
+    );
+    assert_eq!(labels(&e.json(&["log", "-a", "/D/sub/z.txt"])), ["2", "3", "4", "5"], "the first is pruned now");
+    assert_eq!(e.ok(&["cat", "/D/sub/z.txt"]), "z5");
+    assert_eq!(staged_left(&e), Vec::<String>::new());
+}
+
+// A read that fails after the file opened (Linux's /proc/self/mem opens but
+// cannot be read from its start): nothing is made, also not the folders -p
+// would make.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cp_from_host_that_fails_while_reading_makes_nothing() {
+    let e = Env::init();
+    let a = host(e.local("a", b"a"));
+    let c = host(e.local("c", b"c"));
+    e.ok(&["mkdir", "/In"]);
+    e.fails(&["cp", &a, "host:/proc/self/mem", &c, "/In"], "IO");
+    assert_eq!(e.ok(&["ls", "/In"]), "");
+    e.fails(&["cp", "-p", &a, "host:/proc/self/mem", "/New/Deep/"], "IO");
+    assert_eq!(e.ok(&["ls", "/"]), "In/\n");
+    // a single file: one write, which fails as a whole
+    let err = e.fails(&["cp", "host:/proc/self/mem", "/In/m"], "IO");
+    assert!(err.contains("/proc/self/mem"), "{err}");
+    assert_eq!(e.ok(&["ls", "/In"]), "");
+    assert_eq!(e.ok(&["trash"]), "");
+}
+
+// cp and mv to the host write every file under a temporary name and put
+// them in place only once all are complete: damaged content in the middle
+// leaves nothing behind, in a new directory or an existing one.
+#[test]
+fn a_failed_cp_to_host_leaves_nothing_behind() {
+    let e = Env::new();
+    e.ok(&["init", "--chunk-size", "4"]);
+    e.ok(&["mkdir", "/Docs", "/Docs/s"]);
+    for (name, text) in [("a", "content a"), ("b", "content b"), ("c", "content c"), ("s/d", "content d")] {
+        e.ok(&["cp", &host(e.local(name, text.as_bytes())), &format!("/Docs/{name}")]);
+    }
+    let db = rusqlite::Connection::open(&e.file).unwrap();
+    // the last of the 4-byte chunks of "content b"
+    assert_eq!(db.execute("UPDATE blob_chunks SET data = x'00' WHERE data = x'62'", []).unwrap(), 1);
+    drop(db);
+    let out = e.path("out");
+    e.fails(&["cp", "-r", "/Docs", &host(&out)], "CORRUPT");
+    e.fails(&["mv", "/Docs", &host(&out)], "CORRUPT");
+    assert!(!out.exists());
+    fs::create_dir(&out).unwrap();
+    e.fails(&["cp", "-r", "/Docs", &host(&out)], "CORRUPT");
+    e.fails(&["cp", "/Docs/a", "/Docs/b", "/Docs/c", &host(&out)], "CORRUPT");
+    e.fails(&["cp", "-r", "/Docs/s", "/Docs/b", &host(&out)], "CORRUPT");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "something is left");
+    // -f: the files that were there stay as they were
+    fs::write(out.join("a"), b"mine").unwrap();
+    e.fails(&["cp", "-f", "/Docs/a", "/Docs/b", &host(&out)], "CORRUPT");
+    assert_eq!(fs::read(out.join("a")).unwrap(), b"mine");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1, "something is left");
+    assert_eq!(e.ok(&["ls", "/Docs"]), "a\nb\nc\ns/\n");
+    // a copy that goes through puts everything in place, and only that
+    e.ok(&["cp", "-r", "-f", "/Docs/s", "/Docs/a", "/Docs/c", &host(&out)]);
+    let mut names: Vec<_> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
+    names.sort();
+    assert_eq!(names, ["a", "c", "s"]);
+    assert_eq!(fs::read(out.join("s/d")).unwrap(), b"content d");
+    assert_eq!(fs::read(out.join("a")).unwrap(), b"content a");
+}
+
+// A trailing / on a destination names a folder or directory that must
+// exist: NOT_FOUND if it is missing, NOT_A_FOLDER if it is a file, in every
+// direction; -p makes it from the host.
+#[test]
+fn a_trailing_slash_names_a_folder_that_must_exist() {
+    let e = Env::init();
+    let a = host(e.local("a", b"a"));
+    e.ok(&["cp", &a, "/f.txt"]);
+    e.ok(&["mkdir", "/F"]);
+    for (args, code) in [
+        (vec!["cp", "/f.txt", "/New/"], "NOT_FOUND"),
+        (vec!["cp", "-r", "/F", "/New/"], "NOT_FOUND"),
+        (vec!["cp", "/f.txt", "/f.txt/"], "NOT_A_FOLDER"),
+        (vec!["mv", "/f.txt", "/New/"], "NOT_FOUND"),
+        (vec!["mv", "/F", "/New/"], "NOT_FOUND"),
+        (vec!["mv", "/F", "/f.txt/"], "NOT_A_FOLDER"),
+        (vec!["cp", &a, "/New/"], "NOT_FOUND"),
+        (vec!["cp", &a, "/f.txt/"], "NOT_A_FOLDER"),
+    ] {
+        e.fails(&args, code);
+    }
+    assert_eq!(e.ok(&["ls", "/"]), "F/\nf.txt\n");
+    // an existing folder with a trailing /: into it
+    e.ok(&["cp", "/f.txt", "/F/"]);
+    e.ok(&["mv", "/f.txt", "/F/g.txt"]);
+    e.ok(&["cp", "-p", &a, "/P/Q/"]);
+    assert_eq!(e.ok(&["ls", "/F"]), "f.txt\ng.txt\n");
+    assert_eq!(e.ok(&["ls", "/P/Q"]), "a\n");
+    // to the host
+    let out = format!("{}/", e.path("out").display());
+    e.fails(&["cp", "/F/f.txt", &format!("host:{out}")], "NOT_FOUND");
+    e.fails(&["cp", "-r", "/F", &format!("host:{out}")], "NOT_FOUND");
+    e.fails(&["mv", "/F", &format!("host:{out}")], "NOT_FOUND");
+    e.fails(&["cp", "/F/f.txt", &format!("{}/", host(e.path("a")))], "NOT_A_FOLDER");
+    assert!(!e.path("out").exists());
+    fs::create_dir(e.path("out")).unwrap();
+    e.ok(&["cp", "-r", "/F", &format!("host:{out}")]);
+    assert_eq!(fs::read(e.path("out/F/g.txt")).unwrap(), b"a");
 }

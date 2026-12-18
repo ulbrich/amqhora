@@ -267,6 +267,19 @@ void main() {
         setModified(f.path, ms);
         expect(FileStat.statSync(f.path).modified.millisecondsSinceEpoch, ms);
       }
+      expect(() => setModified(at('missing'), 0), throwsA(isA<FileSystemException>()));
+    });
+
+    test('without utimensat, dart:io sets the times a DateTime holds and refuses the others', () {
+      final f = File(at('t'))..writeAsStringSync('x');
+      for (final ms in [0, 1704067200123, 4102444800123]) {
+        setModifiedWithDartIo(f.path, ms);
+        expect(FileStat.statSync(f.path).modified.millisecondsSinceEpoch, ms);
+      }
+      for (final ms in [8640000000000001, -8640000000000001]) {
+        expect(() => setModifiedWithDartIo(f.path, ms), throwsA(isA<FileSystemException>()), reason: '$ms');
+      }
+      expect(FileStat.statSync(f.path).modified.millisecondsSinceEpoch, 4102444800123);
     });
 
     test('MS-DOS times hold 1980 to 2107: earlier times are its first moment, later ones its last', () {

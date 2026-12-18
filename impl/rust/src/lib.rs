@@ -165,7 +165,7 @@ pub use schema::SCHEMA_VERSION;
 pub use search::{DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchHit};
 pub use signatures::{Ed25519Signer, Scheme, Signature, SignatureStatus, SignerError, SigningKey};
 pub use sources::{Clock, IdSource, OsRandom, RandomSource, SystemClock, UuidV7Source};
-pub use streaming::{ContentCheck, ContentReader, ReadOptions, WriteTx};
+pub use streaming::{ContentCheck, ContentReader, ReadOptions, Values, WriteTx};
 pub use trash::DEFAULT_KEEP_COPIES;
 pub use validation::{valid_media_type, valid_name};
 

@@ -388,31 +388,78 @@ final class AmqhoraExchange {
   /// Imports a folder of the file system, a ZIP file or an SQLite Archive
   /// into the folder [into] (the root by default), in one transaction: all
   /// of it or nothing. Folders that exist already are reused; a file whose
-  /// name is taken fails with `NAME_TAKEN`, a name that breaks the rules
-  /// (2.2) with `INVALID_NAME`. Every file gets one version with its content
-  /// and the media type [mediaTypeOf] gives for its path, by default
-  /// `application/octet-stream`. [mediaTypeOf] runs for every file before
-  /// the import starts, so it sees the container as it was before and may
-  /// use it. With [sealed], names and content are sealed. Symbolic links are
-  /// skipped. Returns the number of files.
+  /// name is taken fails with `NAME_TAKEN` (unless [updateExisting]), a name
+  /// that breaks the rules (2.2) with `INVALID_NAME`. Every file entry
+  /// writes one version with its content, the media type [mediaTypeOf]
+  /// gives for its path (by default `application/octet-stream`), [comment]
+  /// and [author], as [AmqhoraContainer.write] takes them. [mediaTypeOf]
+  /// runs for every file before the import starts, so it sees the container
+  /// as it was before and may use it. Symbolic links are skipped, and in a
+  /// folder everything else that is neither a regular file nor a folder
+  /// (FIFOs, sockets, devices). Returns the number of files created or
+  /// updated.
   ///
-  /// First the archive is opened and its directory read, then [into] is
-  /// checked, then the structure of the whole archive, then each entry in
-  /// archive order (a folder's entries by the bytes of their names): its
-  /// names, depth and content. A name that is not UTF-8 is `INVALID_NAME` at
-  /// its entry; [mediaTypeOf] sees such a name with a lone surrogate.
+  /// With [updateExisting], a file entry whose name a file in its folder
+  /// holds (not one in the trash) gives that file a new version, exactly as
+  /// [AmqhoraContainer.write] would, with its checks (`NOT_WRITABLE`,
+  /// `LOCKED` for sealed content without the key, …) and its pruning; a
+  /// file entry where a folder is, and a folder entry where a file is, still
+  /// fail with `NAME_TAKEN`. A failure at any entry undoes the updates
+  /// before it too, with the versions their pruning removed.
+  ///
+  /// With [sealed], the names of the folders and files the import makes and
+  /// the content of every version it writes are sealed. Without it,
+  /// [sealing] chooses for the versions alone, as for
+  /// [AmqhoraContainer.write]: like the file's current version (a new file
+  /// has none, so plain), [Sealing.sealed] (plain names, sealed content) or
+  /// [Sealing.plain] (also over sealed content, without the key). An updated
+  /// file keeps its stored name.
+  ///
+  /// On a connection that refuses writes (`PRAGMA query_only`, as
+  /// [openContainer] sets with `readOnly`) the `SqliteException` comes
+  /// first, before the archive or folder is read. Then the archive is
+  /// opened and its directory read, then [into] is checked, then the
+  /// structure of the whole archive, then each entry in archive order (a
+  /// folder's entries by the bytes of their names): the checks of
+  /// [AmqhoraContainer.createFolder] or [AmqhoraContainer.createFile], then
+  /// for a file its content and the checks of [AmqhoraContainer.write]. With
+  /// [updateExisting], a file entry first runs the checks of
+  /// [AmqhoraContainer.createFile] up to its name check (name, folder,
+  /// trash, key), then, if a file holds the name, its content and the checks
+  /// of [AmqhoraContainer.write] on that file. A name that is not UTF-8 is
+  /// `INVALID_NAME` at its entry; [mediaTypeOf] sees such a name with a lone
+  /// surrogate.
   ///
   /// Archives are untrusted: content is read, inflated and stored one piece
   /// at a time, so a large entry never has to fit in memory. A damaged
   /// archive, an entry that inflates to more or less than it declares, and an
   /// SQLite Archive whose `sqlar` is not a table or holds values of the wrong
   /// type throw a [DamagedArchiveException], as does a file of a folder that
-  /// changes or is replaced while it is imported.
+  /// changes or is replaced while it is imported, and a file that is not an
+  /// SQLite database. A ZIP file or an SQLite Archive that cannot be read
+  /// (missing, without permission, a folder) throws the
+  /// [FileSystemException] of opening it; a folder [path] that is missing
+  /// or a file throws that of listing it (a [PathNotFoundException], or a
+  /// [FileSystemException] whose OS error is `ENOTDIR`).
   int importFrom(
     String path, {
     required AmqhoraArchive format,
     NodeId? into,
     bool sealed = false,
+    bool updateExisting = false,
+    Sealing sealing = Sealing.likeCurrent,
+    String? comment,
+    String? author,
     String Function(String path)? mediaTypeOf,
-  }) => _c._importFrom(path, format: format, into: into, sealed: sealed, mediaTypeOf: mediaTypeOf);
+  }) => _c._importFrom(
+    path,
+    format: format,
+    into: into,
+    sealed: sealed,
+    updateExisting: updateExisting,
+    sealing: sealing,
+    comment: comment,
+    author: author,
+    mediaTypeOf: mediaTypeOf,
+  );
 }

@@ -44,6 +44,23 @@ func (d *dbConn) uninterrupted(ctx context.Context) context.Context {
 	return ctx
 }
 
+// statementFault, if set, is asked before each statement; if it reports
+// true, the statement fails as SQL that does not compile does (faultSQL
+// runs instead). For tests that fail an operation at each of its
+// statements in turn.
+var statementFault func(query string) bool
+
+// faultSQL is the statement that runs instead of one statementFault fails.
+const faultSQL = "SELECT * FROM amqhora_statement_fault"
+
+// fault is the statement to run for query, and its arguments.
+func fault(query string, args []any) (string, []any) {
+	if statementFault != nil && statementFault(query) {
+		return faultSQL, nil
+	}
+	return query, args
+}
+
 func newDBConn(conn *sql.Conn) *dbConn {
 	return &dbConn{Conn: conn, stmts: map[string]*sql.Stmt{}, busy: map[string]bool{}}
 }
@@ -85,6 +102,7 @@ func (d *dbConn) stmt(ctx context.Context, query string) *sql.Stmt {
 
 func (d *dbConn) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
 	ctx = d.uninterrupted(ctx)
+	query, args = fault(query, args)
 	if s := d.stmt(ctx, query); s != nil {
 		return s.ExecContext(ctx, args...)
 	}
@@ -95,6 +113,7 @@ func (d *dbConn) ExecContext(ctx context.Context, query string, args ...any) (sq
 // statement before anything else runs.
 func (d *dbConn) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
 	ctx = d.uninterrupted(ctx)
+	query, args = fault(query, args)
 	if s := d.stmt(ctx, query); s != nil {
 		return s.QueryRowContext(ctx, args...)
 	}
@@ -105,6 +124,7 @@ func (d *dbConn) QueryRowContext(ctx context.Context, query string, args ...any)
 // closes the rows, before it runs the same SQL again.
 func (d *dbConn) query(ctx context.Context, query string, args ...any) (rows *sql.Rows, done func(), err error) {
 	ctx = d.uninterrupted(ctx)
+	query, args = fault(query, args)
 	s := d.stmt(ctx, query)
 	if s == nil {
 		rows, err = d.Conn.QueryContext(ctx, query, args...)
@@ -126,6 +146,7 @@ func (d *dbConn) query(ctx context.Context, query string, args ...any) (rows *sq
 
 // QueryContext is sql.Conn's, with uninterrupted.
 func (d *dbConn) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	query, args = fault(query, args)
 	return d.Conn.QueryContext(d.uninterrupted(ctx), query, args...)
 }
 

@@ -55,6 +55,36 @@ func TestReadOnlyOpenNeverWritesTheFile(t *testing.T) {
 		amqhora.WithMediaType("text/plain")); !readOnlyError(err) {
 		t.Fatalf("streamed CreateFile: %v", err)
 	}
+	// the read-only error comes before the write's own checks, also for a
+	// streamed write, as for one from memory
+	missing := must[amqhora.ID](t)(amqhora.ParseID("00000000-0000-0000-0000-0000000000ff"))
+	for name, write := range map[string]func() error{
+		"missing file": func() error {
+			_, err := r.Write(ctx, missing, amqhora.Stream(unreadable{t}), amqhora.WithMediaType("text/plain"))
+			return err
+		},
+		"bad media type": func() error {
+			_, err := r.Write(ctx, f, amqhora.Stream(unreadable{t}), amqhora.WithMediaType("bad"))
+			return err
+		},
+		"missing parent": func() error {
+			_, err := r.CreateFile(ctx, missing, "c", amqhora.WithContent(amqhora.Stream(unreadable{t})))
+			return err
+		},
+		"name taken": func() error {
+			_, err := r.CreateFile(ctx, amqhora.RootID, "a.txt", amqhora.WithContent(amqhora.Stream(unreadable{t})),
+				amqhora.WithMediaType("bad"))
+			return err
+		},
+		"from memory, missing file": func() error {
+			_, err := r.Write(ctx, missing, amqhora.Bytes([]byte("x")), amqhora.WithMediaType("bad"))
+			return err
+		},
+	} {
+		if err := write(); !readOnlyError(err) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
 	// the app's handle is read-only too, and cannot switch to WAL
 	app := must[*sql.DB](t)(r.OpenAppDB(ctx))
 	var n int
@@ -74,6 +104,38 @@ func TestReadOnlyOpenNeverWritesTheFile(t *testing.T) {
 	for _, extra := range []string{"-journal", "-wal", "-shm"} {
 		if _, err := os.Stat(path + extra); err == nil {
 			t.Fatalf("%s left behind", extra)
+		}
+	}
+}
+
+// An import into a read-only container fails with the driver's error before
+// it checks its target or reads its source, in every format.
+func TestReadOnlyImportFailsFirst(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "i.amqhora")
+	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
+	check(t, c.Close())
+	text := filepath.Join(dir, "text")
+	check(t, os.WriteFile(text, []byte("not an archive\n"), 0o644))
+	zipFile, sqlarFile := filepath.Join(dir, "a.zip"), filepath.Join(dir, "a.sqlar")
+	writeZIP(t, zipFile, map[string][]byte{"b.txt": []byte("b")})
+	newSQLar(t, sqlarFile, []any{"b.txt", 0o100644, 0, 1, []byte("b")})
+	folder := writeFiles(t, filepath.Join(dir, "folder"), map[string]string{"b.txt": "b"})
+	valid := map[amqhora.Archive]string{amqhora.ArchiveFolder: folder, amqhora.ArchiveZIP: zipFile,
+		amqhora.ArchiveSQLar: sqlarFile}
+	missing := must[amqhora.ID](t)(amqhora.ParseID("00000000-0000-0000-0000-0000000000ff"))
+
+	r := must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.ReadOnly()))
+	defer r.Close()
+	for format, source := range valid {
+		for _, from := range []string{source, filepath.Join(dir, "missing"), text} {
+			for _, into := range []amqhora.ID{amqhora.RootID, missing, f} {
+				if _, err := r.Import(ctx, from, format, into); !readOnlyError(err) {
+					t.Fatalf("%v from %s into %s: %v", format, filepath.Base(from), into, err)
+				}
+			}
 		}
 	}
 }
