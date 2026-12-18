@@ -8,6 +8,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/testing.dart';
 import 'package:crypto/crypto.dart';
 
 // ---------------------------------------------------------------------------
@@ -102,8 +103,8 @@ final class Sources {
   final Ids ids;
   final Rng random = Rng();
 
-  AmqhoraContainer create(String path) => createContainer(path, clock: clock, ids: ids, random: random);
-  AmqhoraContainer open(String path) => openContainer(path, clock: clock, ids: ids, random: random);
+  AmqhoraContainer create(String path) => createContainerForTesting(path, clock: clock, ids: ids, random: random);
+  AmqhoraContainer open(String path) => openContainerForTesting(path, clock: clock, ids: ids, random: random);
 }
 
 String folderName(int i) => 'folder-${i.toString().padLeft(3, '0')}';
@@ -151,7 +152,7 @@ void _record(String name, int ops, int bytes, Stopwatch watch) {
 void size(String name, String file) => sizes[name] = File(file).lengthSync();
 
 void takeDump(String name, AmqhoraContainer c) {
-  if (dumpFile != null) dumps[name] = c.maintenance.dump();
+  if (dumpFile != null) dumps[name] = dumpForTesting(c);
 }
 
 String hashAll(List<Uint8List> parts) {
@@ -256,7 +257,7 @@ Future<void> large() async {
   final block = content(4, 0, 1 << 20);
   final total = mib << 20;
   final f = c.createFile('large.bin');
-  await timedAsync('write', 1, total, () => c.writeStream(f, repeated(block, mib), mediaType: mediaType));
+  await timedAsync('write', 1, total, () => c.writeFrom(f, repeated(block, mib), mediaType: mediaType));
   final read = await timedAsync('read', 1, total, () async {
     var read = 0;
     await for (final part in c.openRead(f)) {
@@ -301,7 +302,7 @@ void encryption() {
     final files = <NodeId>[];
     for (var i = 0; i < n; i++) {
       final f = c.createFile(fileName(i), sealedName: true);
-      c.write(f, data[i], mediaType: mediaType, sealed: true);
+      c.write(f, data[i], mediaType: mediaType, sealing: Sealing.sealed);
       files.add(f);
     }
     return files;
@@ -368,10 +369,20 @@ void exchange() {
   ];
   for (final (k, (name, format, file)) in formats.indexed) {
     final out = path(file);
-    final exported = timed('export-$name', n, n * 4096, () => c.exchange.exportTo(out, format: format, from: NodeId.root));
+    final exported = timed(
+      'export-$name',
+      n,
+      n * 4096,
+      () => c.exchange.exportTo(out, format: format, from: NodeId.root),
+    );
     if (format != AmqhoraArchive.folder) size(name, out);
     final d = Sources(10 + k, t0).create(path('import-$name.amqhora'));
-    final imported = timed('import-$name', n, n * 4096, () => d.exchange.importFrom(out, format: format, into: NodeId.root));
+    final imported = timed(
+      'import-$name',
+      n,
+      n * 4096,
+      () => d.exchange.importFrom(out, format: format, into: NodeId.root),
+    );
     checks.add('$name=$exported/$imported');
     takeDump('import-$name', d);
     d.close();

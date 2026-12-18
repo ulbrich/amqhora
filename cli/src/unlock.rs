@@ -6,12 +6,10 @@
 //! is read, derived or asked until a command meets something sealed:
 //!
 //! - [`need`]: the command cannot go on without the key (a sealed name on a
-//!   path, sealed content, sealing). It unlocks with the secret given, else
+//!   path, sealed content, sealing, also a new version of sealed content,
+//!   which is sealed too). It unlocks with the secret given, else
 //!   asks on the terminal (never in the MCP server), else fails with
 //!   `LOCKED`.
-//! - [`at_hand`]: the key would seal a new version of sealed content. It
-//!   unlocks as `need` does, but without a way to unlock the version is
-//!   written plain (the caller warns).
 //! - [`want`]: the key would show more (sealed names, comments and authors
 //!   in `ls`, `tree`, `stat`; sealed versions in `verify`). It unlocks only
 //!   with a secret given by option or environment and never asks.
@@ -96,18 +94,6 @@ pub fn need(c: &Container, reason: &str) -> Result<(), Failure> {
         return Ok(());
     }
     unlock(c, reason).map_err(|f| if f.code == ErrorCode::Format(Code::Locked) { f } else { f.located() })
-}
-
-/// Whether the data key is at hand: the container is unlocked, or [`need`]
-/// unlocks it (with the secret given, else a prompt on the terminal).
-/// Where `need` fails with `LOCKED`, this is `false`; a wrong secret is
-/// still an error. For "seal if unlocked, else plain" (`cp`, MCP `write`).
-pub fn at_hand(c: &Container, reason: &str) -> Result<bool, Failure> {
-    match need(c, reason) {
-        Ok(()) => Ok(c.encryption().is_unlocked()),
-        Err(f) if f.code == ErrorCode::Format(Code::Locked) => Ok(false),
-        Err(f) => Err(f),
-    }
 }
 
 /// [`need`] once the container is known to be locked.

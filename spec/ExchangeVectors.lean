@@ -527,7 +527,7 @@ def at_ (f : Time → Op) : Step := .op f
 def folder (id parent : Id) (name : String) : Step := .op (.createFolder id parent name)
 def file (id parent : Id) (name : String) : Step := .op (.createFile id parent name)
 def put (fileId vid : Id) (content : String) (time : Option Time := none) : Step :=
-  .op fun now => .write fileId vid content "text/plain" none none (time.getD now)
+  .op fun now => .write fileId vid content "text/plain" none none .likeCurrent (time.getD now)
 
 def item (path content : String) : Item := { path, content }
 def dirItem (path : String) : Item := { path, dir := true }
@@ -870,6 +870,9 @@ def sqlarCases : List Case := [
   sqlarCase "existing folders are reused" [rowStored "Docs/a.txt" "a"] (pre := [folder 1 0 "Docs"]),
   sqlarCase "a table without rowid" [rowStored "b.txt" "b", rowZlib "a.txt" "hello" (zOf "hello")]
     (table := sqlarTable ++ " WITHOUT ROWID"),
+  -- the entries come in the order of their names' bytes, whatever collation the table declares: the IDs follow it
+  sqlarCase "a name column with a collation of its own" [rowStored "a.txt" "a", rowStored "B.txt" "b"]
+    (table := "CREATE TABLE sqlar(name TEXT COLLATE NOCASE PRIMARY KEY, mode INT, mtime INT, sz INT, data BLOB)"),
   sqlarCase "times at the limits" [{ rowStored "old.txt" "o" with mtime := "-8640000000000" },
       { rowStored "new.txt" "n" with mtime := "8640000000000" }],
   -- errors of the entries
@@ -994,8 +997,8 @@ def helloZipItems : List Item := [dirItem "Empty", item "Docs/a.txt" "alpha", it
 with a plain name, and a plain folder. -/
 def sealedTree : List Step := [
   addPw, .op (.createSealed .folder 1 0 "Secret"), file 2 1 "a.txt", put 2 3 "alpha",
-  .op (.createSealed .file 4 0 "s.txt"), .op (.writeSealed 4 5 "sealed content" "text/plain" none none),
-  file 6 0 "plain.txt", .op (.writeSealed 6 7 "sealed, plain name" "text/plain" none none),
+  .op (.createSealed .file 4 0 "s.txt"), .op (.write 4 5 "sealed content" "text/plain" none none .sealed),
+  file 6 0 "plain.txt", .op (.write 6 7 "sealed, plain name" "text/plain" none none .sealed),
   folder 8 0 "Plain", file 9 8 "p.txt", put 9 10 "plain", file 11 8 "empty.txt"]
 
 /-- A hand-made folder: nested and empty folders, an empty file, names that

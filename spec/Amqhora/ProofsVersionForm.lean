@@ -629,8 +629,8 @@ theorem writeAs_length {sealed file vid content mediaType comment createdBy now 
   simpa [checkVersionLength] using this
 
 /-- `revert` passed `version.length`. -/
-theorem revert_length {file version vid comment createdBy now s s'}
-    (h : revert file version vid comment createdBy now s = .ok s') :
+theorem revert_length {file version vid comment createdBy sealing now s s'}
+    (h : revert file version vid comment createdBy sealing now s = .ok s') :
     (nextVersion s file (((s.find? file).bind (·.head)).bind s.findVersion?)).utf8ByteSize ≤ maxVersionBytes := by
   unfold revert at h
   have := (runChecks_ok_iff.1 h).1 (checkVersionLength file s) (by simp [revert.checks])
@@ -663,7 +663,7 @@ theorem copiedVersion_one {s : State} {now : Time} {e : Node × Id × Option Id}
 theorem op_vformInv {op : Op} {s s' : State} (vinv : VersionInv s) (si : ShapeInv s) (vinv' : VersionInv s')
     (vi : VFormInv s) (h : op.apply s = .ok s') : VFormInv s' := by
   cases op
-  case write | writeSealed =>
+  case write =>
     have hlen := writeAs_length h
     obtain ⟨n, blob, hn, hk, hu, hb, rfl⟩ := writeAs_shape h
     unfold prune

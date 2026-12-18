@@ -1,0 +1,4 @@
+# amqhorad's configuration for the runs labelled amqhorad-delete: the
+# containers stay in the rollback journal (DELETE) while the server runs.
+[containers]
+wal = false

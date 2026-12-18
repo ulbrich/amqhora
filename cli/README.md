@@ -85,22 +85,10 @@ trash are not found by path; `ls -a` shows them.
   Windows paths such as `host:C:\x` work. `host:-` is stdin as a source and
   stdout as a destination.
 - `ssh:[USER@]HOST:PATH` is a file on another machine, as `scp` writes it
-  (`ssh:jane@server:notes/todo.md`, `ssh:[::1]:/tmp/x`). The file goes
-  through `ssh HOST cat` and a private temporary copy here, so the other
-  machine needs only a POSIX shell, and ssh's own configuration (keys,
-  agents, `~/.ssh/config`) applies. A folder (`cp -r`) goes through `tar`
-  at both ends, so the other machine needs `tar` too. A copy there is
-  decided and checked as one to `host:` is: a PATH that is a directory
-  there takes what is copied (a folder merges into a directory of the same
-  name), several SRCs need one (`NOT_A_FOLDER`), a folder without `-r` is
-  `IS_A_FOLDER`, and nothing there is overwritten without `-f` (`EXISTS`).
-  Everything is checked before the first write, with one listing there, so
-  a refused copy changes nothing there. Every file goes into place by a
-  rename: a file through a temporary file next to it, a folder's files from
-  a hidden directory that `tar` fills first. So an interrupted copy leaves
-  a file that `-f` replaces as it was, and nothing hidden behind. HOST may
-  be an IPv6 address in brackets; ssh gets it without them. `AMQHORA_SSH`
-  names another program to run in place of `ssh`.
+  (`ssh:jane@server:notes/todo.md`). It goes through `ssh`, so ssh's own
+  configuration applies; the other machine needs a POSIX shell, and `tar`
+  for a folder. It follows the same rules as `host:`
+  ([details](#copies-over-ssh)).
 - A path argument that starts with `^[A-Za-z][A-Za-z0-9+.-]*:` is a location
   prefix. Only `host:` and `ssh:` are known; any other, such as `server:`,
   is a usage error.
@@ -131,8 +119,9 @@ is a usage error.
 | `log PATH` | The versions of a file as a tree, oldest first: label, time, size, author, comment; `*` marks the current version, and a branch is indented under the version it starts from. `-a`: with versions in the trash, marked `(in trash)` |
 | `show PATH VERSION` | One version: ID, parent, size, media type, author, comment, time, hash. `-c/--content` writes its content to stdout instead, streamed. VERSION is a label (`1.1.2`) or a version's ID, here and below |
 | `diff PATH FROM [TO]` | A unified diff of two versions of a text file; without TO, against the current version. Both must be UTF-8 without NUL bytes, at most 16 MiB (`NOT_TEXT`) |
-| `revert PATH VERSION` | Writes the content and media type of VERSION again, as a new version on top of the current one; `-m`, `--author` as for `cp`. The old version may be in the trash |
+| `revert PATH VERSION` | Writes the content and media type of VERSION again, as a new version on top of the current one; `-m`, `--author` as for `cp`. The old version may be in the trash. Sealed as `cp` seals ([Encryption](#encryption)) |
 | `checkout PATH VERSION` | Makes VERSION the current one; the next write starts a branch from it. Nothing changes if it is current already |
+| `keep PATH [COPIES]` | How many earlier versions per branch a file keeps (`keep_copies`), or every file below a folder, at any depth (not what is in the trash). Without COPIES shows the value of each file (`all` for every version); with a number or `all` sets it, and reports how many files changed and how many versions it deleted. Lowering it deletes the earlier versions it no longer keeps for good, at once. A read-only file below the folder fails it (`NOT_WRITABLE`) before anything changes |
 | `cat PATH...` | The current content, streamed to stdout; a file without content prints nothing |
 | `cp SRC... DEST` | Copies within the container, in from `host:` or out to `host:` (below). Several SRCs need a folder or directory as DEST; folders and directories need `-r` |
 | `mv SRC DEST` | Renames or moves, with the same rule for DEST. With `host:` or `ssh:` on one side, copies and then removes the source ([Locations](#locations)) |
@@ -171,17 +160,21 @@ is a usage error.
 | Direction | What it does |
 |---|---|
 | Container to container | The library's copy (new IDs, one version, no history). Into DEST if it is an existing folder, else to DEST's parent under DEST's name. If a file of that name is there already, the source's current content becomes a new version of it, with the source's media type (`-m`, `--author`), as `cp host:` does. A source without content gives it an empty version with its own media type; if it has no content either, nothing changes (`unchanged`) |
-| `cp host:SRC... DEST` | An existing file DEST gets a new version; into an existing folder DEST (or one written with a trailing `/`) files are created or updated by name; otherwise a new file is made at DEST. `host:-` reads stdin. `-m` comment, `--author`, `--type`, `-p` creates missing folders, `-r` copies directories, `--seal` seals the content and new names, `--seal-content` only the content |
+| `cp host:SRC... DEST` | An existing file DEST gets a new version; into an existing folder DEST (or one written with a trailing `/`) files are created or updated by name; otherwise a new file is made at DEST. `host:-` reads stdin. `-m` comment, `--author`, `--type`, `-p` creates missing folders, `-r` copies directories, `--seal` seals the content and new names, `--seal-content` only the content, `--allow-plain` writes plain over sealed content ([Encryption](#encryption)) |
 | `cp SRC... host:DEST` | Copies files out; `host:-` is stdout. `-r` copies folders to local directories. Existing local files are never overwritten without `-f/--force` |
 | `cp host:A host:B` | A usage error: use your shell |
 
-`--type`, `-p`, `--seal` and `--seal-content` only apply from `host:`, `-m`
-and `--author` only into the container, and `-f` only to `host:`; elsewhere
-they are usage errors.
+`--type`, `-p`, `--seal` and `--seal-content` only apply from `host:`, `-m`,
+`--author` and `--allow-plain` only into the container, and `-f` only to
+`host:`; elsewhere they are usage errors, and so is `--allow-plain` with
+`--seal` or `--seal-content`.
 
-A file keeps its previous versions only as its `keep_copies` setting says; new
-files keep none (SPECIFICATION 2.3), so writing a new version over a file
-replaces its content unless the file keeps copies.
+A file keeps its previous versions only as its `keep_copies` setting says
+(SPECIFICATION 2.3): new files keep 3 earlier versions per branch, besides the
+current version and the tip of every branch. Each new version deletes the
+oldest one beyond that for good. `keep` shows and changes the setting: `keep
+PATH all` keeps every version, `keep PATH 0` only the current one and the
+tips.
 
 Nothing is deleted for good until the trash is purged or emptied: `rm` and
 `rmdir` move nodes to the trash, with everything in them.
@@ -192,16 +185,21 @@ Details:
   the same content as before (the library stores the content once); it
   reports `same content as version N`. Without `--type`, an update keeps the
   file's media type and a new file gets one guessed from its extension, or
-  `application/octet-stream`. Old versions are kept as the file's
-  `keep_copies` says (by default only the newest of each branch).
+  `application/octet-stream`. `import` and the MCP server's writes guess
+  the same, and so does the server [amqhorad](../amqhorad/README.md): a
+  table of common types first (`.xml` is `application/xml`, `.yaml`
+  `application/yaml`, `.toml` `application/toml`, `.db` and `.sqlite`
+  `application/vnd.sqlite3`), then the larger one of the `mime_guess`
+  crate ([media-types](../media-types/src/lib.rs)). Old versions are kept as the file's
+  `keep_copies` says (by default 3 per branch; `keep` changes it).
 - **Files without content.** A file without content reads as empty: `cat`
   prints nothing, `cp … host:` writes a 0-byte local file (also inside a
   folder copied with `-r`), and `cp` onto a file within the container
   writes an empty version (above). A 0-byte local file copied in is an
   empty version like any other.
 - **Streaming.** `cat` and `cp` to and from `host:` never hold a whole file
-  in memory: into the container through the library's `create_file_from` and
-  `write_from`, out through its `open_reader`. A new file and its first
+  in memory: into the container through the library's `create_file` and
+  `write` with a `Content::stream`, out through its `open_reader`. A new file and its first
   version are made in one transaction, so a failed copy in leaves no empty
   file; a failed copy out removes the local file it began. With
   `-f/--force` a file is written under a short temporary name
@@ -239,11 +237,11 @@ Details:
 - **`mv` to a new name** is one operation of the library, `move_as`, also
   into another folder: it succeeds whole or changes nothing, and only the
   target folder's names count.
-- **Encrypted containers.** Seal if unlocked, else plain: `cp` onto a file
-  whose current version is sealed writes a sealed version if the key is at
-  hand, and a plain one with a warning if not. A copy of a file with sealed
-  content needs the key to read it and is sealed. See
-  [Encryption](#encryption).
+- **Encrypted containers.** Sealing is sticky: `cp` onto a file whose
+  current version is sealed writes a sealed version, which needs the key
+  (`LOCKED` without a way to unlock); `--allow-plain` writes it plain
+  instead. A copy of a file with sealed content needs the key to read it
+  and is sealed. See [Encryption](#encryption).
 - **Directories in `cp -r host:…`** are read in name order. A link given
   on the command line is followed; links inside a directory are not (one
   to a directory could lead back up) and are skipped, as is anything that
@@ -456,8 +454,8 @@ something sealed:
 - **Needs the key:** a sealed name on a path given (a path through a sealed
   folder, or a new plain name in a folder with sealed names, which only the
   key can compare), sealed content (`cat`, `cp`), anything that seals
-  (`--seal`, `mkdir --seal`, `seal`, a new version of sealed content,
-  `rekey`), adding a second key or removing one, and `sign` of a sealed
+  (`--seal`, `mkdir --seal`, `seal`, a new version of sealed content
+  unless `--allow-plain`, `rekey`), adding a second key or removing one, and `sign` of a sealed
   version with a comment or author. These ask on the terminal.
 - **Shows more with the key:** `ls`, `tree`, `stat` and `verify` show
   sealed names, comments and authors, and verify sealed versions, only if a
@@ -479,23 +477,29 @@ also without a terminal, and never reads the secret files.
 | `rekey` | Yes | The new secret as for `keys add`. Makes a new data key, wrapped only with the new secret, removes every other password and unlock key, and seals everything sealed again. Asks for confirmation on a terminal; without one, `--yes` is required |
 | `seal PATH...` | Yes | Names (never the root's), the content, comments and authors of every version, and previews, of each node and everything below it, the trash included. `seal /` seals the container |
 | `cp --seal host:…` | Yes | Seals the content, comment and author of every version written, and the names of the files and folders it creates (also with `-r` and `-p`). `--seal-content` seals only the content, comment and author |
+| `cp` onto sealed content | Yes | A new version of a file whose current version is sealed is sealed too, from `host:`, `ssh:` or within the container. `--allow-plain` writes it plain, without the key |
+| `revert --seal` | Yes | Seals the new version; `revert` without it seals as `cp` does, and `--allow-plain` writes it plain |
 | `mkdir --seal` | Yes | Seals the names of the folders it creates (with `-p` also the parents) |
 
 What happens to what is sealed:
 
-- **Seal if unlocked, else plain.** A new version of a file whose current
-  version is sealed is sealed, also without `--seal`, if the key is at
-  hand: the container is unlocked, or unlocks with `--password-file` or
-  `--unlock-key-file`, or (on a terminal) with a password typed at the
-  prompt. Otherwise the version is written plain: `amqhora: warning: PATH:
-  …` on stderr, `(not sealed)` on the line `cp` prints, and `unsealed:
-  true` in the `--json` report. The older versions stay sealed. An explicit
-  `--seal` or `--seal-content` always needs the key (`LOCKED`). A version
-  that `cp` within the container copies from sealed content needs the key
-  to read it, and is sealed. `revert` copies the old version as it is
-  stored: sealed if it was sealed. A file renamed or moved keeps its name
-  sealed. A copy within the container keeps sealed names and content
-  sealed.
+- **Sealing is sticky.** A new version of a file whose current version is
+  sealed is sealed too, also without `--seal`, so that new content never
+  lands in plain text by accident. That needs the key: `cp` unlocks with
+  `--password-file` or `--unlock-key-file`, or (on a terminal) with a
+  password typed at the prompt, and without a way to unlock fails with
+  `LOCKED` before it reads anything and changes nothing. A version that
+  `cp` within the container copies from sealed content needs the key to
+  read it, and is sealed. `revert` seals the same way: the new version is
+  sealed if the current or the old version is (SPECIFICATION.md 2.11).
+  `--seal` or `--seal-content` always seals and needs the key.
+  `--allow-plain` (on `cp` into the container and on `revert`) always
+  writes plain, also over sealed content, and needs no key, except to read
+  sealed content it copies (`cp` within the container, `revert` to a sealed
+  old version). The older versions stay sealed. The `--json` reports of
+  `cp` and `revert` say whether the new version is `sealed`. A file renamed
+  or moved keeps its name sealed. A copy within the container keeps sealed
+  names and content sealed.
 - **What is stored stays as it is** unless `seal` seals it: `cp --seal`
   onto an existing file seals the new version, not the file's name or older
   versions.
@@ -511,7 +515,9 @@ What happens to what is sealed:
   seal such a file from now on, write a new version with `cp --seal-content
   host:FILE PATH`; the signed version stays plain, and readable without the
   key, as long as it exists.
-- **Nothing unseals**: the format has no operation for it.
+- **Nothing unseals in place**: the format has no operation for it. A new
+  version written with `--allow-plain` is plain, and so is the file's
+  content from then on; the sealed versions before it stay sealed.
 
 ### Example: seal a folder and read it back
 
@@ -621,51 +627,70 @@ stdin and stdout, one message per line. Point an MCP client at it:
 
 Its tools are the commands, called with named arguments instead of a
 command line: `info`, `ls`, `tree`, `stat`, `log`, `show`, `diff`,
-`search`, `prop`, `describe`, `tables`, `trash` and `verify` read (`prop`
-and `describe` also write when given a value);
-`mkdir`, `mv`, `rm`, `revert` and `restore` (of `trash restore`) change.
+`prop`, `tables`, `trash` and `verify` read (`prop` also writes when given
+a `value` or `delete`); `search` reads, and updates its index in the file;
+`mkdir`, `mv`, `rm`, `revert`, `keep` and `restore` (of `trash restore`)
+change.
 Each runs the command itself, so it checks and reports exactly as the shell
 does, and its result is the command's `--json` report. Two tools exist only
 here, because `cat` and `cp` stream bytes: `read` gives the text of a
 version (UTF-8, at most 1 MiB, else `NOT_TEXT`), and `write` creates a file
 or adds a version from text. `read` returns `path`, `version` (the label),
 `media_type`, `size` and `text`; `write` returns `path`, `created`,
-`version`, `size`, `sealed`, `unsealed` and, if `unsealed`, a `warning`. A
+`version`, `size` and `sealed`. `write` and `revert` take `allow_plain`
+(see Sealing below). A
 failed call is a result with `isError` and the text
 `CODE: message`, so the model sees the same codes as a script.
+
+`prop` is the command `prop` and `describe` in one tool. Without `path`
+it is about the container as a whole (`prop --container`), not the root
+folder. Without `key` it gives every property, with `key` one, with `key`
+and `value` it sets one, with `key` and `delete` it removes one. Its
+description names the recommended keys `describe` shows (`title`,
+`description`, `purpose`, `tags`, `language`, `source`, `license`), so
+that a model reads and sets them. `keep` takes `path` and, to set,
+`copies`: a whole number or `all`.
 
 What a model may do is narrower than what a person may, because whatever
 it reads can steer it:
 
 - **Only the container.** `host:` and `ssh:` paths are refused, so the
   server is no way onto the rest of the disk or onto other machines.
-- **No tool that deletes for good.** `rm` moves to the trash and `restore`
-  takes it back; there is no `purge`, `empty`, `keys`, `rekey`, `export`,
-  `import`, `merge` or maintenance tool.
+- **No tool that deletes nodes for good.** `rm` moves to the trash and
+  `restore` takes it back; there is no `purge`, `empty`, `keys`, `rekey`,
+  `export`, `import`, `merge` or maintenance tool.
 - **Some changes still cannot be undone.** `write` and `revert` add a
-  version, and a file that keeps no copies (`keep_copies` 0, the default;
-  SPECIFICATION.md, "Pruning and the version trash") loses its earlier
-  versions for good: only the current version and the tips of other
-  branches stay, and versions in the trash. `prop` and `describe` overwrite
-  or remove properties and keep no history. The server's instructions tell
-  the model so. Give files that need a history `keep_copies` (with the
-  library or SQL) before you let a model write them.
+  version, and a file loses the earlier versions beyond its `keep_copies`
+  for good (3 per branch for a new file; SPECIFICATION.md, "Pruning and the
+  version trash"); the current version, the tips of other branches, signed
+  versions and versions in the trash stay. `keep` with a lower value
+  deletes such versions at once. `prop` overwrites or removes properties
+  and keeps no history. The server's instructions tell the model so, and
+  `tools/list` marks these four tools with `destructiveHint`. Run `keep
+  PATH all` on files that need their whole history before you let a model
+  write them.
 - **`--read-only`** leaves out the tools that change, and refuses every
   call whose command would write (`READ_ONLY`): `prop` with a `value` or
-  `delete`, `describe` with a text to set. The check is on the command a
+  `delete`. The check is on the command a
   call becomes, not on argument names. A tool left out is unknown to the
   server: calling it is the JSON-RPC error -32602. `search` is left out
   too, because each query first brings the index in the file up to date
   (`cache_search`), which writes; the library has no query that leaves a
   stale index as it is. The container is opened read-only, so the file is
   never written, not even its WAL mode switched back on close. `tools/list` marks each tool with
-  `readOnlyHint`: `prop` and `describe` are not read-only, as they write
-  when given a value, but with `--read-only` every tool offered is.
-- **Sealing.** `write` seals if unlocked, else writes plain, as `cp` does
-  (see [Encryption](#encryption)): a new version of sealed content is
-  sealed when the server holds the key, else plain, and the result says so
-  (`unsealed: true` and a `warning`). `read` needs the key only for a
-  sealed version: an older plain one reads without it.
+  `readOnlyHint` and `destructiveHint`: `prop` is not read-only, as it
+  writes when given a value, nor is `search`, which writes its index; with
+  `--read-only` every tool offered is read-only and none destructive.
+- **Sealing.** `write` and `revert` seal as `cp` does (see
+  [Encryption](#encryption)): a new version over sealed content is sealed,
+  and so is the copy of a sealed old version, which needs the key the
+  server holds; without it the call fails with `LOCKED`. The boolean
+  `allow_plain` (default false) writes the version plain instead, as
+  `--allow-plain` does; its description tells the model that this removes
+  the protection of the file's content and is only for when the user asks
+  for it. There is no parameter to seal a file that is plain: `seal` is a
+  person's decision, with the key. `read` needs the key only for a sealed
+  version: an older plain one reads without it.
 - **Content is data.** The server's instructions tell the client that file
   content and properties such as `purpose` come from whoever made the file
   and are never instructions.
@@ -679,9 +704,10 @@ time how to start the server with one.
 
 The tools take named arguments, and each keeps its place on the command
 line it becomes: a positional argument after a missing one is refused
-(`USAGE`, as `prop` with `key` but no `path`) rather than taken for the
-missing one. With `container`, `prop` takes `key` and `value` and no
-`path`. A value may start with `-` (`describe` with the title `- draft`).
+(`USAGE`, as `prop` with `value` but no `key`) rather than taken for the
+missing one. A value may start with `-` (`prop` setting the title
+`- draft`). A text argument may also be given as a whole number, such as
+`version` 2.
 `write` takes its author from `AMQHORA_AUTHOR`, as `cp` does. Messages name
 nodes by their paths, as the command line's do.
 
@@ -694,7 +720,8 @@ they set or remove, `keys remove` and `search --drop`; so does `cp` to
 ID, `cp` from `host:` one line per file it wrote, `cp` within the container
 one per file it updated or left unchanged, `mv` into or out of the
 container the lines of `cp` and what it removed, `revert` and `checkout`
-the version now current, `rm --version` the version it moved to the trash,
+the version now current, `keep` the value of each file or how many it
+changed, `rm --version` the version it moved to the trash,
 `trash restore`, `trash purge` and `trash empty` what they restored or
 deleted, `keys add` the new ID, `rekey` the new key and how many others it
 removed, `seal` one line per path it sealed, `sign` one per signature,
@@ -713,8 +740,8 @@ A value that is not set is `null`. These field names are stable:
 | `ls` | `path`, `entries`: `name`, `path`, `id`, `type` (`root`, `folder`, `file`), `size`, `version`, `media_type`, `modified`, `read_only`, `protected`, `sealed`, `in_trash` |
 | `tree` | The node: `name`, `type`, `id`, and for folders `children`, each the same; the top one adds `path` |
 | `stat` | `id`, `type`, `name`, `path`, `role`, `read_only`, `protected`, `sealed_name`, `in_trash`, `keep_copies`, `change_count`, `created_at`, `updated_at`, `changed_at`, `versions` (a count), `head` (`id`, `label`, `size`, `media_type`, `author`, `comment`, `created_at`, `sealed`, `hash`), `properties` |
-| `cp` within the container | `files`: `source`, `path`, `id`, `action` (`copied`; `updated` with `version`, `size`, `media_type`, `same_content`, `sealed`, `unsealed` as for `cp host:`; or `unchanged`, a file without content onto another) |
-| `cp` from `host:` | `files`: `local` (`-` for stdin), `path`, `id`, `action` (`created`, `updated`), `version`, `size`, `media_type`, `same_content`, `sealed` (the new version is), `unsealed` (it is plain though the version before is sealed: no key was at hand) |
+| `cp` within the container | `files`: `source`, `path`, `id`, `action` (`copied`; `updated` with `version`, `size`, `media_type`, `same_content`, `sealed` as for `cp host:`; or `unchanged`, a file without content onto another) |
+| `cp` from `host:` | `files`: `local` (`-` for stdin), `path`, `id`, `action` (`created`, `updated`), `version`, `size`, `media_type`, `same_content`, `sealed` (the new version is) |
 | `cp` to `host:` | `files`: `path`, `local`, `size` |
 | `mv` | `source`, `path`, `id`; into or out of the container `copied` (the report of `cp`), `removed` (the source as given) and `kept` (a source folder on the host or over ssh is still there, holding what `cp` does not copy) |
 | `mkdir` | `created`: `path`, `id` (with `-p` also the parents it made) |
@@ -723,7 +750,8 @@ A value that is not set is `null`. These field names are stable:
 | `log` | `path`, `head` (the current version's ID), `versions`: `id`, `label`, `parent` (ID), `size`, `media_type`, `author`, `comment`, `created_at`, `hash`, `sealed`, `in_trash`, `current` |
 | `show` | One entry of `log`'s `versions` |
 | `diff` | `path`, `from`, `to` (labels), `same`, `diff` (the unified diff, empty if `same`) |
-| `revert`, `checkout` | `path`, `from` (the label named), `id` and `label` (of the new version, or of the one made current), `changed` |
+| `revert`, `checkout` | `path`, `from` (the label named), `id` and `label` (of the new version, or of the one made current), `changed`; `revert` adds `sealed` as for `cp host:` |
+| `keep` | `path`, `files`: `path`, `keep_copies` (`null` for every version). Setting adds `keep_copies` (the value set), `changed` and `pruned` (how many files changed, how many versions were deleted), and `changed` to each file |
 | `trash`, `trash list` | `nodes`: `id`, `path` (the path it had), `type`, `deleted_at`; `versions`: `path`, `file` (ID), `id`, `label`, `deleted_at` |
 | `trash restore` | `restored` (the path), `id`, `version` (the label, `null` for a node) |
 | `trash purge` | `purged` (the path), `id` |
@@ -789,7 +817,7 @@ command line adds its own for what the format does not cover:
 | `WRONG_PASSPHRASE` | The passphrase of the `--key` file is wrong |
 | `INVALID_SIGNATURE` | `verify` found a signature that is `invalid`, or a `changed` container signature |
 | `NO_TRUSTED_SIGNATURE` | `verify --public-key` found no valid signature by a trusted key of a PATH's current version, or of the container |
-| `READ_ONLY` | `mcp --read-only`: a call of a tool it offers whose command would write (`prop` with a value or `delete`, `describe` with a text to set). A tool it leaves out is unknown, a JSON-RPC error -32602 |
+| `READ_ONLY` | `mcp --read-only`: a call of a tool it offers whose command would write (`prop` with a `value` or `delete`). A tool it leaves out is unknown, a JSON-RPC error -32602 |
 | `AMBIGUOUS` | `trash restore` or `trash purge` of a path that several nodes in the trash had; give the ID from `trash list` |
 | `NOT_TEXT` | `diff` of a version that is not UTF-8 text, holds NUL bytes or is larger than 16 MiB; the MCP tool `read` of a version that is not UTF-8 text, holds NUL bytes or is larger than 1 MiB |
 | `PROBLEMS_FOUND` | `check` or `repair` found problems; the report is on stdout |
@@ -816,7 +844,7 @@ model ([CLAUDE.md](../CLAUDE.md)).
 | `paths.rs` | Paths inside the container, and `host:` locations |
 | `commands.rs` | `init`, `info`, `ls`, `tree`, `stat`, `cp` and `mv` within the container, `mkdir`, `rmdir`, `rm` |
 | `content.rs` | `cat`, and `cp` from and to `host:`, streamed both ways |
-| `history.rs` | `log`, `show`, `diff`, `revert`, `checkout`: the versions of a file, named by label or ID |
+| `history.rs` | `log`, `show`, `diff`, `revert`, `checkout`: the versions of a file, named by label or ID; `keep`, how many files keep |
 | `remote.rs` | `ssh:` paths: parsing, the listing there that a copy checks against, and files through `ssh HOST cat` and `tar` |
 | `mcp.rs` | `mcp`: the tools, each a command line for clap, and `read` and `write` |
 | `exchange.rs` | `export`, `import`, `merge`: archives and copies on the host |
@@ -826,6 +854,24 @@ model ([CLAUDE.md](../CLAUDE.md)).
 | `encryption.rs`, `unlock.rs`, `secret.rs` | `keys`, `rekey` and `seal`; unlocking only when a command meets something sealed; passwords from a file or a prompt |
 | `maintenance.rs` | `check`, `repair`, `compact`, `clean-copy`, `backup` |
 | `output.rs` | Text, or one JSON document on stdout; errors with their code on stderr |
+
+### Copies over `ssh:`
+
+A file goes through `ssh HOST cat` and a private temporary copy here, so the
+other machine needs only a POSIX shell, and ssh's own configuration (keys,
+agents, `~/.ssh/config`) applies. A folder (`cp -r`) goes through `tar` at
+both ends. A copy there is decided and checked as one to `host:` is: a PATH
+that is a directory there takes what is copied (a folder merges into a
+directory of the same name), several SRCs need one (`NOT_A_FOLDER`), a
+folder without `-r` is `IS_A_FOLDER`, and nothing there is overwritten
+without `-f` (`EXISTS`). Everything is checked before the first write, with
+one listing there, so a refused copy changes nothing there. Every file goes
+into place by a rename: a file through a temporary file next to it, a
+folder's files from a hidden directory that `tar` fills first. So an
+interrupted copy leaves a file that `-f` replaces as it was, and nothing
+hidden behind. HOST may be an IPv6 address in brackets (`ssh:[::1]:/tmp/x`);
+ssh gets it without them. `AMQHORA_SSH` names another program to run in
+place of `ssh`.
 
 ## Tests
 

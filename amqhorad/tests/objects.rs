@@ -175,14 +175,11 @@ async fn files_written_by_others() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("box.amqhora");
     let ct = amqhora::Container::create(&path, amqhora::CreateOptions::new()).unwrap();
-    let f = ct.create_file(amqhora::Id::ROOT, "empty.txt").unwrap();
-    ct.create_file_with_content(
+    let f = ct.create_file(amqhora::Id::ROOT, "empty.txt", amqhora::FileOptions::new()).unwrap();
+    ct.create_file(
         amqhora::Id::ROOT,
         "x.txt",
-        b"hello",
-        "text/plain",
-        amqhora::NodeOptions::new(),
-        amqhora::VersionOptions::new(),
+        amqhora::FileOptions::new().content(b"hello").version(amqhora::VersionOptions::new().media_type("text/plain")),
     )
     .unwrap();
     let hash = ct.version(ct.node(ct.node_at("x.txt").unwrap().id).unwrap().head.unwrap()).unwrap().hash;

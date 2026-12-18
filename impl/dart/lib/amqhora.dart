@@ -57,7 +57,7 @@ export 'src/encryption.dart'
         defaultArgon2MemoryKiB,
         defaultArgon2Passes;
 export 'src/errors.dart';
-export 'src/files.dart';
+export 'src/files.dart' hide createContainerForTesting, openContainerForTesting;
 export 'src/isolate.dart';
 export 'src/node.dart';
 export 'src/node_id.dart';

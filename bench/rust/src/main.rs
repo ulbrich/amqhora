@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use amqhora::testing::OpenOptionsExt;
 use amqhora::{
-    Archive, CheckOptions, Clock, Container, CreateOptions, Id, IdSource, ImportOptions, NodeOptions, OpenOptions,
-    RandomSource, ReadOptions, SignatureStatus, SigningKey, VersionOptions,
+    Archive, CheckOptions, Clock, Container, Content, CreateOptions, FileOptions, Id, IdSource, ImportOptions,
+    OpenOptions, RandomSource, ReadOptions, SignatureStatus, SigningKey, VersionOptions,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -198,9 +199,9 @@ fn fill_files(c: &Container, n: usize, folders: bool) -> Result<(Vec<Id>, Vec<Id
         if folders && i % 100 == 0 {
             parent = c.create_folder(Id::ROOT, &folder_name(i / 100))?;
         }
-        let f = c.create_file(parent, &file_name(i))?;
+        let f = c.create_file(parent, &file_name(i), FileOptions::new())?;
         files.push(f);
-        versions.push(c.write(f, &content(1, i as u64, 4096), MEDIA_TYPE, VersionOptions::new())?);
+        versions.push(c.write(f, &content(1, i as u64, 4096), VersionOptions::new().media_type(MEDIA_TYPE))?);
     }
     Ok((files, versions))
 }
@@ -213,7 +214,7 @@ fn tree(b: &mut Bench) -> Result<()> {
         for f in 0..folders {
             let id = c.create_folder(Id::ROOT, &folder_name(f))?;
             for j in 0..99 {
-                c.create_file(id, &file_name(j))?;
+                c.create_file(id, &file_name(j), FileOptions::new())?;
             }
         }
         Ok(())
@@ -230,12 +231,12 @@ fn small_writes(b: &mut Bench) -> Result<()> {
     let mut files = Vec::new();
     let mut data = Vec::new();
     for i in 0..n {
-        files.push(c.create_file(Id::ROOT, &file_name(i))?);
+        files.push(c.create_file(Id::ROOT, &file_name(i), FileOptions::new())?);
         data.push(content(1, i as u64, 4096));
     }
     b.timed("write", n, n as u64 * 4096, || {
         for i in 0..n {
-            c.write(files[i], &data[i], MEDIA_TYPE, VersionOptions::new())?;
+            c.write(files[i], &data[i], VersionOptions::new().media_type(MEDIA_TYPE))?;
         }
         Ok(())
     })?;
@@ -247,13 +248,13 @@ fn small_writes(b: &mut Bench) -> Result<()> {
 fn history(b: &mut Bench) -> Result<()> {
     let path = b.path("history.amqhora");
     let c = Sources::new(1, T0).create(&path)?;
-    let f = c.create_file(Id::ROOT, "history.bin")?;
+    let f = c.create_file(Id::ROOT, "history.bin", FileOptions::new())?;
     c.set_keep_copies(f, Some(10))?;
     let n = b.scaled(500, 12);
     let data: Vec<_> = (0..n).map(|i| content(3, i as u64, 16384)).collect();
     b.timed("write", n, n as u64 * 16384, || {
         for d in &data {
-            c.write(f, d, MEDIA_TYPE, VersionOptions::new())?;
+            c.write(f, d, VersionOptions::new().media_type(MEDIA_TYPE))?;
         }
         Ok(())
     })?;
@@ -292,9 +293,13 @@ fn large(b: &mut Bench) -> Result<()> {
     let mib = b.scaled(256, 1);
     let block = content(4, 0, 1 << 20);
     let total = (mib as u64) << 20;
-    let f = c.create_file(Id::ROOT, "large.bin")?;
+    let f = c.create_file(Id::ROOT, "large.bin", FileOptions::new())?;
     b.timed("write", 1, total, || {
-        Ok(c.write_from(f, Repeated { block, left: mib, off: 0 }, MEDIA_TYPE, VersionOptions::new())?)
+        Ok(c.write(
+            f,
+            Content::stream(Repeated { block, left: mib, off: 0 }),
+            VersionOptions::new().media_type(MEDIA_TYPE),
+        )?)
     })?;
     let read = b.timed("read", 1, total, || {
         let mut r = c.open_reader(f, ReadOptions::new())?;
@@ -348,8 +353,8 @@ fn encryption(b: &mut Bench) -> Result<()> {
     let files = b.timed("write", n, n as u64 * 4096, || {
         let mut files = Vec::with_capacity(n);
         for (i, d) in data.iter().enumerate() {
-            let f = c.create_file_with(Id::ROOT, &file_name(i), NodeOptions::new().sealed_name(true))?;
-            c.write(f, d, MEDIA_TYPE, VersionOptions::new().sealed(true))?;
+            let f = c.create_file(Id::ROOT, &file_name(i), FileOptions::new().sealed_name(true))?;
+            c.write(f, d, VersionOptions::new().media_type(MEDIA_TYPE).sealing(amqhora::Sealing::Sealed))?;
             files.push(f);
         }
         Ok(files)
@@ -465,7 +470,7 @@ fn merge(b: &mut Bench) -> Result<()> {
     let edit = |path: &Path, stream: u64, ms: i64, from: usize, suffix: &str| -> Result<Container> {
         let c = Sources::new(stream, ms).open(path)?;
         for i in from..from + changed {
-            c.write(files[i], &content(2, i as u64, 4096), MEDIA_TYPE, VersionOptions::new())?;
+            c.write(files[i], &content(2, i as u64, 4096), VersionOptions::new().media_type(MEDIA_TYPE))?;
         }
         let start = 2 * changed + (from / changed) * renamed;
         for i in start..start + renamed {
@@ -493,9 +498,9 @@ fn open(b: &mut Bench) -> Result<()> {
     for f in 0..folders {
         let id = c.create_folder(Id::ROOT, &folder_name(f))?;
         for j in 0..99 {
-            let file = c.create_file(id, &file_name(j))?;
+            let file = c.create_file(id, &file_name(j), FileOptions::new())?;
             if written < versions {
-                c.write(file, &content(1, written as u64, 4096), MEDIA_TYPE, VersionOptions::new())?;
+                c.write(file, &content(1, written as u64, 4096), VersionOptions::new().media_type(MEDIA_TYPE))?;
                 written += 1;
             }
         }

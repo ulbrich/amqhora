@@ -21,6 +21,11 @@ namespace State
 def findVersion? (s : State) (id : Id) : Option Version :=
   s.versions.find? (·.id == id)
 
+/-- Whether the file's current version (its head) is sealed; `false` for a
+file without content. -/
+def headSealed (s : State) (file : Id) : Bool :=
+  (((s.find? file).bind (·.head)).bind s.findVersion?).any (·.sealed)
+
 def versionsOf (s : State) (file : Id) : List Version :=
   s.versions.filter (·.node == file)
 
@@ -185,15 +190,19 @@ long branch chain is the only way to reach that, so it is checked last. -/
   | none => s
 
 /-- Write new content: a new version on top of the head. If `sealed`, the
-content, comment and author are sealed, and so are the file's previews. -/
+content, comment and author are sealed, and so are the file's previews. The
+operations choose `sealed` with a `Sealing`. -/
 def writeAs (sealed : Bool) (file vid : Id) (content : String) (mediaType : String)
     (comment createdBy : Option String) (now : Time) (s : State) : Except Error State :=
   runChecks (writeAs.checks sealed file vid mediaType comment createdBy s) fun _ =>
     writeAs.effect sealed file vid content mediaType comment createdBy now s
 
+/-- Write new content, sealed as `sealing` says: by default like the file's
+current version, so that writing over sealed content needs the key
+(`container.unlocked`). -/
 def write (file vid : Id) (content : String) (mediaType : String)
-    (comment createdBy : Option String) (now : Time) (s : State) : Except Error State :=
-  writeAs false file vid content mediaType comment createdBy now s
+    (comment createdBy : Option String) (sealing : Sealing) (now : Time) (s : State) : Except Error State :=
+  writeAs (sealing.resolve (s.headSealed file)) file vid content mediaType comment createdBy now s
 
 /-- The checks of `createFile`, then those of `write` on the new file, named
 `write.…`. -/
@@ -206,7 +215,9 @@ def write (file vid : Id) (content : String) (mediaType : String)
 
 /-- Create a file and write its first version in one step: `createNode`, then
 `writeAs` on the new file, at the same `now`. `nameSealed` seals the name (as
-`createSealed`), `sealed` the content, comment and author (as `writeSealed`).
+`createSealed`), `sealed` the content, comment and author. A new file has no
+current version, so `Sealing.likeCurrent` writes it plain (`Op.apply` passes
+`sealing.resolve false`).
 The checks are those of `createFile`, then those of `write`, each in its own
 order; the first that fails wins and nothing changes. On success the file's
 head is its version `1`. -/
@@ -235,23 +246,35 @@ def setHead (file version : Id) (now : Time) (s : State) : Except Error State :=
 /-- The content of version `version`, if its blob is there. -/
 def blobOf (s : State) (v : Version) : Option Blob := s.blobs.find? (·.hash == v.blob)
 
-@[checks] abbrev revert.checks (file version vid : Id) (comment createdBy : Option String) (s : State) : List Check :=
+/-- Whether the version `revert` adds is sealed: as `sealing` says, where like
+the current version means sealed if the head or the old version is, so that
+reverting never unseals content unless asked to. -/
+def revertSealed (sealing : Sealing) (file version : Id) (s : State) : Bool :=
+  sealing.resolve (s.headSealed file || (s.findVersion? version).any (·.sealed))
+
+@[checks] abbrev revert.checks (file version vid : Id) (comment createdBy : Option String) (sealing : Sealing)
+    (s : State) : List Check :=
   newIdChecks "new_version_id" vid s ++ [textCheck comment createdBy] ++
   fileNode file s ++ versionOf file version s ++ checkWritable file s ++
-  requireKey ((s.findVersion? version).any (·.sealed)) s ++ [checkVersionLength file s,
+  requireKey ((s.findVersion? version).any (·.sealed) || revertSealed sealing file version s) s ++
+  [checkVersionLength file s,
   -- cannot fail: every version's blob exists (`State.versionsValid`)
   ⟨"version_id.content", .notFound, (s.findVersion? version).any fun v => (blobOf s v).isNone⟩]
 
 /-- Copy an old version's content and media type into a new version on top of
-the head. The old version may be in the trash. A sealed version's copy is
-sealed too, so it needs the key. -/
-def revert (file version vid : Id) (comment createdBy : Option String) (now : Time)
+the head, sealed as `revertSealed` says. The old version may be in the trash.
+Reading a sealed version or sealing the copy needs the key. The content is
+stored as `writeAs` stores it, under its content hash or, sealed, its MAC:
+a copy in the old version's form has the old blob's hash and shares it; a
+copy in the other form is a blob of its own. -/
+def revert (file version vid : Id) (comment createdBy : Option String) (sealing : Sealing) (now : Time)
     (s : State) : Except Error State :=
-  runChecks (revert.checks file version vid comment createdBy s) fun _ =>
+  runChecks (revert.checks file version vid comment createdBy sealing s) fun _ =>
     match s.find? file, s.findVersion? version with
     | some _, some v =>
       match blobOf s v with
-      | some blob => prune file (addVersion file vid blob v.mediaType comment createdBy now s)
+      | some blob =>
+        writeAs.effect (revertSealed sealing file version s) file vid blob.content v.mediaType comment createdBy now s
       | none => s
     | none, _ => s
     | some _, none => s

@@ -13,12 +13,18 @@ void main() {
   final container = createContainer(path, documentType: 'application/vnd.example.notes');
   try {
     final docs = container.createFolder('Docs');
-    final readme = container.createFile('readme.md', into: docs);
-
-    final first = container.write(readme, utf8.encode('# Notes'), mediaType: 'text/markdown');
-    container.write(readme, utf8.encode('# Notes\n\nMore.'), mediaType: 'text/markdown', createdBy: 'Jane');
+    // the file and its first version in one step
+    final readme = container.createFile(
+      'readme.md',
+      into: docs,
+      content: utf8.encode('# Notes'),
+      mediaType: 'text/markdown',
+    );
+    final first = container.node(readme).head!;
+    // the media type stays that of the current version
+    container.write(readme, utf8.encode('# Notes\n\nMore.'), author: 'Jane');
     container.setHead(readme, first); // go back; the next write starts a branch
-    container.write(readme, utf8.encode('# Other notes'), mediaType: 'text/markdown');
+    container.write(readme, utf8.encode('# Other notes'));
 
     for (final v in container.versions(readme)) {
       print('${v.label}: ${v.size} bytes'); // 1, 2, 1.1.1

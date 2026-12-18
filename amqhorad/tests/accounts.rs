@@ -150,3 +150,57 @@ async fn keys_must_differ() {
     config.accounts = vec![account("b", "same", &["*"], false)];
     assert!(amqhorad::app(config).is_err());
 }
+
+// A key that may only read runs only deferred transactions: BEGIN IMMEDIATE
+// and BEGIN EXCLUSIVE would take the file's write lock, and with it the
+// writers' turn, from those who may write.
+#[tokio::test]
+async fn sql_reads_in_deferred_transactions_only() {
+    let s = setup().await;
+    let (status, body) = pipeline(
+        &s,
+        "docs",
+        SECRET_KEY,
+        None,
+        json!([exec("CREATE TABLE x_t (v TEXT)"), exec("INSERT INTO x_t VALUES ('a')"), {"type": "close"}]),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    for begin in ["BEGIN IMMEDIATE", "begin /* now */ exclusive transaction", "BEGIN EXCLUSIVE"] {
+        let (status, body) = pipeline(&s, "docs", "viewer-secret", None, json!([exec(begin)])).await;
+        assert_eq!(status, 200, "{body}");
+        let r = &body["results"][0];
+        assert_eq!(r["type"], "error", "{begin}: {body}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("only read"), "{body}");
+        let viewer_baton = body["baton"].as_str().map(str::to_string);
+        // nothing was begun, so a writer is not kept waiting
+        let started = std::time::Instant::now();
+        let (_, body) = pipeline(
+            &s,
+            "docs",
+            SECRET_KEY,
+            None,
+            json!([exec("BEGIN IMMEDIATE"), exec("INSERT INTO x_t VALUES ('b')"), exec("COMMIT"), {"type": "close"}]),
+        )
+        .await;
+        assert_eq!(body["results"][2]["type"], "ok", "{begin}: {body}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{begin}");
+        if let Some(baton) = viewer_baton {
+            pipeline(&s, "docs", "viewer-secret", Some(&baton), json!([{"type": "close"}])).await;
+        }
+    }
+    // a deferred transaction reads as it should
+    let (status, body) = pipeline(
+        &s,
+        "docs",
+        "viewer-secret",
+        None,
+        json!([exec("BEGIN"), exec("SELECT count(*) FROM x_t"), exec("SAVEPOINT s"), exec("RELEASE s"), exec("COMMIT"), {"type": "close"}]),
+    )
+    .await;
+    assert_eq!(status, 200);
+    for r in body["results"].as_array().unwrap() {
+        assert_eq!(r["type"], "ok", "{body}");
+    }
+    assert_eq!(body["results"][1]["response"]["result"]["rows"][0][0]["value"], "4");
+}

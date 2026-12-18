@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::{Archive, ImportOptions, MAX_SQLAR_SECONDS, from_io};
 use crate::container::{Container, Inner, open_database};
-use crate::content::VersionOptions;
+use crate::content::{Sealing, VersionOptions};
 use crate::error::{Code, Db, Error, Result, fail};
 use crate::id::Id;
 use crate::node::Kind;
@@ -33,7 +33,7 @@ impl Container {
     /// one version with its content. Symbolic links are skipped. It returns
     /// the number of files.
     ///
-    /// It runs in two passes, as [`Container::create_file_from`] does. The
+    /// It runs in two passes, as a streamed [`Container::create_file`] does. The
     /// target and what the archive declares are checked in a read
     /// transaction; then the content of every file is read, inflated and
     /// hashed without the container's lock into a temporary table, so other
@@ -135,8 +135,8 @@ impl Container {
                     return Err(failed.take().map(|(_, e)| e).unwrap_or_else(not_staged));
                 }
                 let (vid, now) = (i.ids.next_id(), i.now());
-                let note = VersionOptions::new().sealed(sealed);
-                let plan = i.check_write(vid, file, &media_types[k], &note)?;
+                let note = VersionOptions::new().sealing(Sealing::of(sealed));
+                let plan = i.check_write(vid, file, Some(&media_types[k]), &note)?;
                 if fails_here {
                     return Err(failed.take().map(|(_, e)| e).unwrap_or_else(not_staged));
                 }
@@ -537,8 +537,10 @@ impl SqlarSource {
         let rowid = rowid_name(&db)?;
         let (mut items, mut rows) = (Vec::new(), Vec::new());
         {
+            // in the order of the names' bytes, whatever collation the archive declares: the IDs are drawn in
+            // this order
             let query = format!(
-                "SELECT name, mode, mtime, sz, typeof(data), {} FROM sqlar ORDER BY name",
+                "SELECT name, mode, mtime, sz, typeof(data), {} FROM sqlar ORDER BY name COLLATE BINARY",
                 rowid.unwrap_or("NULL")
             );
             let mut stmt = db.prepare(&query).db()?;

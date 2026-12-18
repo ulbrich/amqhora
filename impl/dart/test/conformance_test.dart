@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/testing.dart';
 import 'package:amqhora/src/encryption.dart';
 import 'package:amqhora/src/inflate.dart' show InflateBackend, availableInflateBackends;
 import 'package:amqhora/src/testing.dart' show useInflateBackendForTesting;
@@ -259,43 +260,43 @@ void main() {
                 continue;
               }
               final other = sides[st['from']]!;
-              final before = side.container.maintenance.dump();
-              final otherBefore = other.container.maintenance.dump();
+              final before = dumpForTesting(side.container);
+              final otherBefore = dumpForTesting(other.container);
               try {
                 final conflicts = side.container.merge(other.container);
                 expect('ok', st['expect'], reason: label);
-                expect(side.container.maintenance.dump(), st['merged'], reason: label);
+                expect(dumpForTesting(side.container), st['merged'], reason: label);
                 expect(_conflictList(conflicts), st['conflicts'], reason: '$label: conflicts');
               } on AmqhoraException catch (e) {
                 expect(e.code.value, st['expect'], reason: label);
-                expect(side.container.maintenance.dump(), before, reason: '$label: a failed merge changes nothing');
+                expect(dumpForTesting(side.container), before, reason: '$label: a failed merge changes nothing');
               }
-              expect(other.container.maintenance.dump(), otherBefore, reason: '$label: the other copy does not change');
+              expect(dumpForTesting(other.container), otherBefore, reason: '$label: the other copy does not change');
             }
             _runAll(a, c['a'] as List, 'A');
             _runAll(b, c['b'] as List, 'B');
             final (into, from) = aFirst ? (a, b) : (b, a);
-            final before = into.container.maintenance.dump();
-            final fromBefore = from.container.maintenance.dump();
+            final before = dumpForTesting(into.container);
+            final fromBefore = dumpForTesting(from.container);
             try {
               final conflicts = into.container.merge(from.container);
               expect('ok', c['expect']);
-              expect(into.container.maintenance.dump(), c['merged'], reason: aFirst ? 'A merges B' : 'B merges A');
+              expect(dumpForTesting(into.container), c['merged'], reason: aFirst ? 'A merges B' : 'B merges A');
               expect(_conflictList(conflicts), c[aFirst ? 'conflicts' : 'conflicts_b']);
               if (aFirst) {
                 // a merge that changes nothing reports nothing
                 expect(into.container.merge(from.container), isEmpty, reason: 'merging again reports nothing');
-                expect(into.container.maintenance.dump(), c['merged'], reason: 'merging again changes nothing');
+                expect(dumpForTesting(into.container), c['merged'], reason: 'merging again changes nothing');
                 final itself = into.copyTo('${dir.path}/itself.amqhora', sodium);
                 expect(into.container.merge(itself.container), isEmpty, reason: 'merging with itself reports nothing');
                 itself.close();
-                expect(into.container.maintenance.dump(), c['merged'], reason: 'merging with itself changes nothing');
+                expect(dumpForTesting(into.container), c['merged'], reason: 'merging with itself changes nothing');
               }
             } on AmqhoraException catch (e) {
               expect(e.code.value, c['expect']);
-              expect(into.container.maintenance.dump(), before, reason: 'a failed merge changes nothing');
+              expect(dumpForTesting(into.container), before, reason: 'a failed merge changes nothing');
             }
-            expect(from.container.maintenance.dump(), fromBefore, reason: 'the other copy does not change');
+            expect(dumpForTesting(from.container), fromBefore, reason: 'the other copy does not change');
             a.close();
             b.close();
             sides['c']?.close();
@@ -337,7 +338,7 @@ void main() {
           final db = sqlite3.openInMemory();
           addTearDown(db.close);
           final random = ScriptedRandom();
-          final container = AmqhoraContainer.create(
+          final container = createContainerOnDatabaseForTesting(
             db,
             clock: clock,
             ids: ids,
@@ -355,12 +356,12 @@ void main() {
             if (step['now'] != null) clock.ms = step['now'] as int;
             random.startStep(index + 1);
             // a failing step must change nothing, also nothing a later step would hide
-            final before = step['expect'] == 'ok' ? null : container.maintenance.dump();
+            final before = step['expect'] == 'ok' ? null : dumpForTesting(container);
             final actual =
                 await _runStreaming(container, ids, step) ?? _run(container, ids, random, step, db, exchange);
             expect(actual, step['expect'], reason: 'step ${index + 1}: ${_short(step)}');
             if (before != null) {
-              expect(container.maintenance.dump(), before, reason: 'step ${index + 1} failed but changed the state');
+              expect(dumpForTesting(container), before, reason: 'step ${index + 1} failed but changed the state');
             }
             if (step['op'] == 'verify' && step['expect'] == 'ok') {
               expect(
@@ -370,7 +371,7 @@ void main() {
               );
             }
           }
-          final dump = container.maintenance.dump();
+          final dump = dumpForTesting(container);
           expect(dump, c['final']);
           for (final g in (dump['signatures'] as List).cast<Map<String, Object?>>()) {
             // a row of the reserved scheme `cms` is UNSUPPORTED_VERSION, after LOCKED
@@ -451,19 +452,19 @@ Future<String?> _runStreaming(AmqhoraContainer container, ScriptedIds ids, Map<S
         sealedName: step['sealed_name'] == true,
         mediaType: step['media_type'] as String,
         comment: step['comment'] as String?,
-        createdBy: step['created_by'] as String?,
-        sealed: step['sealed'] == true,
+        author: step['created_by'] as String?,
+        sealing: _sealing(step),
       );
       return 'ok';
     }
     ids.queue.add(NodeId.parse(step['new_version_id'] as String));
-    await container.writeStream(
+    await container.writeFrom(
       NodeId.parse(step['id'] as String),
       pieces,
       mediaType: step['media_type'] as String,
       comment: step['comment'] as String?,
-      createdBy: step['created_by'] as String?,
-      sealed: step['sealed'] == true,
+      author: step['created_by'] as String?,
+      sealing: _sealing(step),
     );
     return 'ok';
   } on AmqhoraException catch (e) {
@@ -686,20 +687,20 @@ String _run(
           Uint8List.fromList(utf8.encode(step['content'] as String)),
           mediaType: step['media_type'] as String,
           comment: step['comment'] as String?,
-          createdBy: step['created_by'] as String?,
-          sealed: sealed,
+          author: step['created_by'] as String?,
+          sealing: _sealing(step),
         );
       case 'create_file_with_content':
         ids.queue.addAll([id('id'), id('new_version_id')]);
-        container.createFileWithContent(
+        container.createFile(
           step['name'] as String,
-          Uint8List.fromList(utf8.encode(step['content'] as String)),
+          content: utf8.encode(step['content'] as String),
           into: id('parent'),
           sealedName: step['sealed_name'] == true,
           mediaType: step['media_type'] as String,
           comment: step['comment'] as String?,
-          createdBy: step['created_by'] as String?,
-          sealed: sealed,
+          author: step['created_by'] as String?,
+          sealing: _sealing(step),
         );
       case 'set_head':
         container.setHead(id('id'), id('version_id'));
@@ -709,7 +710,8 @@ String _run(
           id('id'),
           id('version_id'),
           comment: step['comment'] as String?,
-          createdBy: step['created_by'] as String?,
+          author: step['created_by'] as String?,
+          sealing: _sealing(step),
         );
       case 'set_property':
         container.properties.set(step['key'] as String, step['value'] as String);
@@ -846,7 +848,7 @@ final class _MergeSide {
     final ids = ScriptedIds()..queue.add(otherId ?? containerId);
     final random = ScriptedRandom();
     final db = sqlite3.openInMemory();
-    final container = AmqhoraContainer.create(
+    final container = createContainerOnDatabaseForTesting(
       db,
       clock: clock,
       ids: ids,
@@ -874,7 +876,7 @@ final class _MergeSide {
     final copy = sqlite3.open(path);
     return _MergeSide(
       copy,
-      AmqhoraContainer.open(
+      openContainerOnDatabaseForTesting(
         copy,
         clock: clock,
         ids: ids,
@@ -909,3 +911,11 @@ void _runAll(_MergeSide side, List<dynamic> steps, String label) {
     );
   }
 }
+
+/// The step's `sealing`: `like_current` (also when absent), `sealed` or `plain`.
+Sealing _sealing(Map<String, dynamic> step) => switch (step['sealing']) {
+  null || 'like_current' => Sealing.likeCurrent,
+  'sealed' => Sealing.sealed,
+  'plain' => Sealing.plain,
+  final other => throw ArgumentError('unknown sealing $other'),
+};

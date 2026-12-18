@@ -2,7 +2,7 @@
 
 mod common;
 
-use amqhora::{Id, NodeOptions, VersionOptions};
+use amqhora::{FileOptions, Id, VersionOptions};
 use common::*;
 use serde_json::Value;
 
@@ -10,12 +10,17 @@ use serde_json::Value;
 fn sample() -> Env {
     let e = Env::init();
     let c = e.container();
-    let (n, v) = (NodeOptions::new, VersionOptions::new);
+    let v = VersionOptions::new;
     let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
     let sub = c.create_folder(docs, "Sub").unwrap();
-    c.create_file_with_content(docs, "a.txt", b"alpha", "text/plain", n(), v()).unwrap();
-    c.create_file_with_content(sub, "b.md", b"beta", "text/markdown", n(), v()).unwrap();
-    c.create_file_with_content(Id::ROOT, "top.bin", b"\x00", "application/octet-stream", n(), v()).unwrap();
+    c.create_file(docs, "a.txt", FileOptions::new().content(b"alpha").version(v().media_type("text/plain"))).unwrap();
+    c.create_file(sub, "b.md", FileOptions::new().content(b"beta").version(v().media_type("text/markdown"))).unwrap();
+    c.create_file(
+        Id::ROOT,
+        "top.bin",
+        FileOptions::new().content(b"\x00").version(v().media_type("application/octet-stream")),
+    )
+    .unwrap();
     e
 }
 

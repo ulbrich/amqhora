@@ -4,124 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/hex"
+
+	idump "github.com/ulbrich/amqhora/impl/go/internal/dump"
 )
 
-// Dump is a container's state in the canonical form of the conformance tests.
-// It encodes with encoding/json to exactly that form.
-type Dump struct {
-	Nodes      []DumpNode      `json:"nodes"`      // sorted by ID
-	Versions   []DumpVersion   `json:"versions"`   // sorted by ID
-	Blobs      []DumpBlob      `json:"blobs"`      // sorted by hash
-	Tombstones []DumpTombstone `json:"tombstones"` // sorted by ID
-	Properties []DumpProperty  `json:"properties"` // sorted by key
-	// NodeProperties are sorted by node, then key.
-	NodeProperties []DumpNodeProperty `json:"node_properties"`
-	// ExtensionTables is the register of extension tables, sorted by name.
-	ExtensionTables []DumpExtension `json:"extension_tables"`
-	Previews        []DumpPreview   `json:"previews"`   // sorted by node and size
-	Signatures      []DumpSignature `json:"signatures"` // sorted by ID
-	Keys            []DumpKey       `json:"keys"`       // sorted by ID
-	Unlocked        bool            `json:"unlocked"`   // whether this connection holds the data key
-}
-
-// DumpKey is one wrapping of the data key, without the wrapped key.
-type DumpKey struct {
-	ID        string  `json:"id"`
-	KeyID     string  `json:"key_id"`
-	KDF       string  `json:"kdf"`
-	Label     *string `json:"label"`
-	CreatedAt int64   `json:"created_at"`
-}
-
-// DumpSignature is one signature without its signature bytes.
-type DumpSignature struct {
-	ID        string  `json:"id"`
-	Scope     string  `json:"scope"`
-	Version   *string `json:"version"`
-	Scheme    string  `json:"scheme"`
-	Signer    *string `json:"signer"`
-	PublicKey *string `json:"public_key"` // hex; nil without one (cms)
-	Payload   string  `json:"payload"`
-	CreatedAt int64   `json:"created_at"`
-}
-
-// DumpProperty is one app property.
-type DumpProperty struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
-}
-
-// DumpNodeProperty is one property of a node; Value is nil for a stored
-// value that is not text.
-type DumpNodeProperty struct {
-	Node  string  `json:"node"`
-	Key   string  `json:"key"`
-	Value *string `json:"value"`
-}
-
-// DumpExtension is one entry of the register of extension tables.
-type DumpExtension struct {
-	Name      string  `json:"name"`
-	Purpose   string  `json:"purpose"`
-	Owner     *string `json:"owner"`
-	ChangedAt int64   `json:"changed_at"`
-}
-
-// DumpNode is one row of the nodes table. IDs are 32 hex digits, times Unix
-// milliseconds.
-type DumpNode struct {
-	ID          string  `json:"id"`
-	Parent      *string `json:"parent"`
-	Type        string  `json:"type"`
-	Name        *string `json:"name"` // nil for a sealed name while locked
-	NameSealed  bool    `json:"name_sealed"`
-	NameMac     *string `json:"name_mac"`
-	Head        *string `json:"head"`
-	IsWritable  bool    `json:"is_writable"`
-	IsDeletable bool    `json:"is_deletable"`
-	KeepCopies  *int    `json:"keep_copies"` // nil: keep every version
-	ChangeCount int64   `json:"change_count"`
-	CreatedAt   int64   `json:"created_at"`
-	UpdatedAt   int64   `json:"updated_at"`
-	ChangedAt   int64   `json:"changed_at"`
-	DeletedAt   *int64  `json:"deleted_at"`
-}
-
-// DumpVersion is one row of the versions table.
-type DumpVersion struct {
-	ID        string  `json:"id"`
-	Node      string  `json:"node"`
-	Parent    *string `json:"parent"`
-	Version   string  `json:"version"`
-	Blob      string  `json:"blob"`
-	MediaType string  `json:"media_type"`
-	Comment   *string `json:"comment"`
-	CreatedBy *string `json:"created_by"`
-	CreatedAt int64   `json:"created_at"`
-	DeletedAt *int64  `json:"deleted_at"`
-	Sealed    bool    `json:"sealed"`
-}
-
-// DumpBlob is one stored content with the plain sizes of its chunks in order.
-type DumpBlob struct {
-	Hash   string  `json:"hash"`
-	Size   int64   `json:"size"`
-	Chunks []int64 `json:"chunks"`
-	Sealed bool    `json:"sealed"`
-}
-
-// DumpTombstone is one hard-deleted ID. A version's tombstone also names its
-// file and version string.
-type DumpTombstone struct {
-	ID      string  `json:"id"`
-	Kind    string  `json:"kind"`
-	Node    *string `json:"node"`
-	Version *string `json:"version"`
-}
-
-// Dump returns the container's state in canonical form.
-func (g Maintenance) Dump(ctx context.Context) (d Dump, err error) {
-	c := g.c
+// dumpView returns the container's state in canonical form, in a read
+// transaction (amqhoratest.DumpOf).
+func (c *Container) dumpView(ctx context.Context) (d idump.Dump, err error) {
 	err = c.view(ctx, func() error {
 		d, err = c.dump(ctx)
 		return err
@@ -129,16 +18,17 @@ func (g Maintenance) Dump(ctx context.Context) (d Dump, err error) {
 	return d, err
 }
 
-func (c *Container) dump(ctx context.Context) (Dump, error) {
-	d := Dump{Nodes: []DumpNode{}, Versions: []DumpVersion{}, Blobs: []DumpBlob{}, Tombstones: []DumpTombstone{},
-		Properties: []DumpProperty{}, NodeProperties: []DumpNodeProperty{}, ExtensionTables: []DumpExtension{}, Previews: []DumpPreview{}, Signatures: []DumpSignature{}, Keys: []DumpKey{},
+func (c *Container) dump(ctx context.Context) (idump.Dump, error) {
+	d := idump.Dump{Nodes: []idump.DumpNode{}, Versions: []idump.DumpVersion{}, Blobs: []idump.DumpBlob{},
+		Tombstones: []idump.DumpTombstone{},
+		Properties: []idump.DumpProperty{}, NodeProperties: []idump.DumpNodeProperty{}, ExtensionTables: []idump.DumpExtension{}, Previews: []idump.DumpPreview{}, Signatures: []idump.DumpSignature{}, Keys: []idump.DumpKey{},
 		Unlocked: c.key != nil}
 	nodes, err := c.nodes(ctx, nodeSelect+" ORDER BY id")
 	if err != nil {
 		return d, err
 	}
 	for _, n := range nodes {
-		dn := DumpNode{
+		dn := idump.DumpNode{
 			ID: n.ID.Hex(), Type: string(n.Kind), NameSealed: n.NameSealed,
 			IsWritable: n.IsWritable, IsDeletable: n.IsDeletable, ChangeCount: n.ChangeCount,
 			CreatedAt: n.CreatedAt.UnixMilli(), UpdatedAt: n.UpdatedAt.UnixMilli(), ChangedAt: n.ChangedAt.UnixMilli(),
@@ -166,7 +56,7 @@ func (c *Container) dump(ctx context.Context) (Dump, error) {
 		return d, err
 	}
 	for _, v := range versions {
-		dv := DumpVersion{
+		dv := idump.DumpVersion{
 			ID: v.ID.Hex(), Node: v.File.Hex(), Parent: hexOrNil(v.Parent), Version: v.Label, Blob: v.Hash,
 			MediaType: v.MediaType, Comment: stringOrNil(v.Comment), CreatedBy: stringOrNil(v.CreatedBy),
 			CreatedAt: v.CreatedAt.UnixMilli(), Sealed: v.Sealed,
@@ -187,7 +77,7 @@ func (c *Container) dump(ctx context.Context) (Dump, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var raw, node []byte
-		var t DumpTombstone
+		var t idump.DumpTombstone
 		if err := rows.Scan(&raw, &t.Kind, &node, &t.Version); err != nil {
 			return d, err
 		}
@@ -222,7 +112,7 @@ func (c *Container) dump(ctx context.Context) (Dump, error) {
 			if err := rows.Scan(&node, &key, &value, &text); err != nil {
 				return err
 			}
-			p := DumpNodeProperty{Node: hex.EncodeToString(node), Key: lossyUTF8([]byte(key))}
+			p := idump.DumpNodeProperty{Node: hex.EncodeToString(node), Key: lossyUTF8([]byte(key))}
 			if text {
 				v := lossyUTF8(value)
 				p.Value = &v
@@ -234,7 +124,7 @@ func (c *Container) dump(ctx context.Context) (Dump, error) {
 	}
 	if err := c.eachRow(ctx, "SELECT name, purpose, owner, changed_at FROM extension_tables ORDER BY name", nil,
 		func(rows *sql.Rows) error {
-			var e DumpExtension
+			var e idump.DumpExtension
 			var name, purpose string
 			var owner sql.NullString
 			if err := rows.Scan(&name, &purpose, &owner, &e.ChangedAt); err != nil {
@@ -264,7 +154,7 @@ func (c *Container) dump(ctx context.Context) (Dump, error) {
 		if g.Version == nil {
 			scope = "container"
 		}
-		d.Signatures = append(d.Signatures, DumpSignature{
+		d.Signatures = append(d.Signatures, idump.DumpSignature{
 			ID: g.ID.Hex(), Scope: scope, Version: hexOrNil(g.Version), Scheme: g.Scheme, Signer: stringOrNil(g.Signer),
 			PublicKey: hexBytesOrNil(g.PublicKey), Payload: lossyUTF8(g.Payload), CreatedAt: g.CreatedAt.UnixMilli(),
 		})
@@ -272,15 +162,15 @@ func (c *Container) dump(ctx context.Context) (Dump, error) {
 	return d, err
 }
 
-func (c *Container) dumpKeys(ctx context.Context) ([]DumpKey, error) {
+func (c *Container) dumpKeys(ctx context.Context) ([]idump.DumpKey, error) {
 	rows, err := c.conn.QueryContext(ctx, "SELECT id, key_id, kdf, label, created_at FROM encryption_keys ORDER BY id")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var keys []DumpKey
+	var keys []idump.DumpKey
 	for rows.Next() {
-		var k DumpKey
+		var k idump.DumpKey
 		var id, keyID []byte
 		if err := rows.Scan(&id, &keyID, &k.KDF, &k.Label, &k.CreatedAt); err != nil {
 			return nil, err
@@ -296,15 +186,15 @@ func (c *Container) dumpKeys(ctx context.Context) ([]DumpKey, error) {
 	return keys, rows.Err()
 }
 
-func (c *Container) dumpProperties(ctx context.Context) ([]DumpProperty, error) {
+func (c *Container) dumpProperties(ctx context.Context) ([]idump.DumpProperty, error) {
 	rows, err := c.conn.QueryContext(ctx, "SELECT key, value FROM container_properties ORDER BY key")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	props := []DumpProperty{}
+	props := []idump.DumpProperty{}
 	for rows.Next() {
-		var p DumpProperty
+		var p idump.DumpProperty
 		if err := rows.Scan(&p.Key, &p.Value); err != nil {
 			return nil, err
 		}
@@ -316,7 +206,7 @@ func (c *Container) dumpProperties(ctx context.Context) ([]DumpProperty, error) 
 	return props, rows.Err()
 }
 
-func (c *Container) dumpBlobs(ctx context.Context) ([]DumpBlob, error) {
+func (c *Container) dumpBlobs(ctx context.Context) ([]idump.DumpBlob, error) {
 	rows, err := c.conn.QueryContext(ctx,
 		"SELECT b.hash, b.size, b.encryption IS NOT NULL, c.size FROM blobs b LEFT JOIN blob_chunks c ON c.blob_hash = b.hash "+
 			"ORDER BY b.hash, c.seq")
@@ -324,7 +214,7 @@ func (c *Container) dumpBlobs(ctx context.Context) ([]DumpBlob, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	blobs := []DumpBlob{}
+	blobs := []idump.DumpBlob{}
 	for rows.Next() {
 		var hash []byte
 		var size int64
@@ -335,7 +225,7 @@ func (c *Container) dumpBlobs(ctx context.Context) ([]DumpBlob, error) {
 		}
 		h := hex.EncodeToString(hash)
 		if len(blobs) == 0 || blobs[len(blobs)-1].Hash != h {
-			blobs = append(blobs, DumpBlob{Hash: h, Size: size, Chunks: []int64{}, Sealed: sealed})
+			blobs = append(blobs, idump.DumpBlob{Hash: h, Size: size, Chunks: []int64{}, Sealed: sealed})
 		}
 		if chunk != nil {
 			last := &blobs[len(blobs)-1]

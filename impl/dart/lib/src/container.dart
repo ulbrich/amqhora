@@ -53,6 +53,73 @@ const defaultChunkSize = 4 * 1024 * 1024;
 /// The largest allowed chunk size: 64 MiB.
 const maxChunkSize = 64 * 1024 * 1024;
 
+/// [AmqhoraContainer.create] with the clock, the ID source, the random
+/// source and the Argon2id cost of new passwords fixed, for tests and
+/// benchmarks: with them fixed, the same steps give the same bytes. New
+/// passwords cost [argon2MemoryKiB] KiB (8 to 1,048,576) and [argon2Passes]
+/// passes (1 to 16); lower them only in tests, the cost is stored with each
+/// password. Exported by `package:amqhora/testing.dart` only.
+AmqhoraContainer createContainerOnDatabaseForTesting(
+  CommonDatabase db, {
+  Clock clock = const SystemClock(),
+  IdSource? ids,
+  String? createdBy,
+  String? documentType,
+  int chunkSize = defaultChunkSize,
+  bool ownsDatabase = false,
+  Sodium? sodium,
+  RandomSource? random,
+  int argon2MemoryKiB = defaultArgon2MemoryKiB,
+  int argon2Passes = defaultArgon2Passes,
+  bool fullSync = false,
+}) => AmqhoraContainer._createContainer(
+  db,
+  clock: clock,
+  ids: ids,
+  createdBy: createdBy,
+  documentType: documentType,
+  chunkSize: chunkSize,
+  ownsDatabase: ownsDatabase,
+  sodium: sodium,
+  random: random,
+  argon2MemoryKiB: argon2MemoryKiB,
+  argon2Passes: argon2Passes,
+  fullSync: fullSync,
+);
+
+/// [AmqhoraContainer.open] with the clock, the ID source, the random source
+/// and the Argon2id cost of new passwords fixed, as
+/// [createContainerOnDatabaseForTesting]. Exported by
+/// `package:amqhora/testing.dart` only.
+AmqhoraContainer openContainerOnDatabaseForTesting(
+  CommonDatabase db, {
+  Clock clock = const SystemClock(),
+  IdSource? ids,
+  bool ownsDatabase = false,
+  Sodium? sodium,
+  RandomSource? random,
+  int argon2MemoryKiB = defaultArgon2MemoryKiB,
+  int argon2Passes = defaultArgon2Passes,
+  bool requireLimits = false,
+  bool fullSync = false,
+}) => AmqhoraContainer._openContainer(
+  db,
+  clock: clock,
+  ids: ids,
+  ownsDatabase: ownsDatabase,
+  sodium: sodium,
+  random: random,
+  argon2MemoryKiB: argon2MemoryKiB,
+  argon2Passes: argon2Passes,
+  requireLimits: requireLimits,
+  fullSync: fullSync,
+);
+
+/// The state of [container] in the canonical form of the conformance tests
+/// (`conformance/README.md`), for tests and debugging. Exported by
+/// `package:amqhora/testing.dart` only.
+Map<String, Object?> dumpForTesting(AmqhoraContainer container) => container._dump();
+
 /// An open Amqhora container.
 ///
 /// Every operation runs in its own transaction (a savepoint if the caller has
@@ -94,11 +161,6 @@ final class AmqhoraContainer {
   /// Set while the callback of a write runs inside its transaction
   /// ([_runThen]), unless it calls its [AmqhoraWriteTransaction].
   var _inCallback = false;
-
-  /// The version of the SQLite the connection runs (`sqlite_version()`),
-  /// read on the first statement the guard of app SQL looks at
-  /// ([_executeAppSql]); tests set it with [sqliteVersionForTesting].
-  String? _sqliteVersion;
 
   /// The connection; [ContainerClosedException] after [close]. Every
   /// operation reaches the database through it.
@@ -190,17 +252,19 @@ final class AmqhoraContainer {
 
   /// Turns an empty database into a new container.
   ///
-  /// The container's own ID and every new node and version ID come from [ids]
-  /// (UUIDv7 by default), all times from [clock]. [createdBy] names the app
+  /// The container's own ID and every new node and version ID are UUIDv7,
+  /// all times come from the system clock. [createdBy] names the app
   /// (default: `amqhora-dart <packageVersion>`). Content is stored in chunks of
   /// [chunkSize] bytes (1 byte to 64 MiB); an app may fix it for its file
   /// format. [documentType] says which kind of app document this is, e.g.
   /// `application/vnd.example.project`.
   ///
   /// Signatures and field encryption use [sodium] (by default
-  /// [Sodium.instance], loaded on first use); random bytes come from [random], and new
-  /// passwords cost [argon2MemoryKiB] and [argon2Passes] (lower them only for
-  /// tests; the cost is stored with each password).
+  /// [Sodium.instance], loaded on first use); random bytes come from a
+  /// [SecureRandomSource], and new passwords cost [defaultArgon2MemoryKiB]
+  /// and [defaultArgon2Passes]. Tests fix the clock, the sources and the
+  /// cost with `createContainerOnDatabaseForTesting` of
+  /// `package:amqhora/testing.dart`.
   ///
   /// With [fullSync], every commit reaches the disk itself on macOS and iOS
   /// (see [open]).
@@ -208,17 +272,35 @@ final class AmqhoraContainer {
   /// With [ownsDatabase], [close] closes [db].
   static AmqhoraContainer create(
     CommonDatabase db, {
-    Clock clock = const SystemClock(),
-    IdSource? ids,
     String? createdBy,
     String? documentType,
     int chunkSize = defaultChunkSize,
     bool ownsDatabase = false,
     Sodium? sodium,
-    RandomSource? random,
-    int argon2MemoryKiB = defaultArgon2MemoryKiB,
-    int argon2Passes = defaultArgon2Passes,
     bool fullSync = false,
+  }) => createContainerOnDatabaseForTesting(
+    db,
+    createdBy: createdBy,
+    documentType: documentType,
+    chunkSize: chunkSize,
+    ownsDatabase: ownsDatabase,
+    sodium: sodium,
+    fullSync: fullSync,
+  );
+
+  static AmqhoraContainer _createContainer(
+    CommonDatabase db, {
+    required Clock clock,
+    required IdSource? ids,
+    required String? createdBy,
+    required String? documentType,
+    required int chunkSize,
+    required bool ownsDatabase,
+    required Sodium? sodium,
+    required RandomSource? random,
+    required int argon2MemoryKiB,
+    required int argon2Passes,
+    required bool fullSync,
   }) {
     RangeError.checkValueInInterval(argon2MemoryKiB, 8, maxArgon2MemoryKiB, 'argon2MemoryKiB');
     RangeError.checkValueInInterval(argon2Passes, 1, maxArgon2Passes, 'argon2Passes');
@@ -296,17 +378,36 @@ final class AmqhoraContainer {
   /// milliseconds instead of microseconds. Other systems flush with every
   /// `fsync` already and ignore it. Default: off, as in SQLite.
   /// [openAppDatabase] gives its connections the same setting.
+  ///
+  /// New IDs are UUIDv7, times come from the system clock, random bytes from
+  /// a [SecureRandomSource], and new passwords cost [defaultArgon2MemoryKiB]
+  /// and [defaultArgon2Passes]. Tests fix them with
+  /// `openContainerOnDatabaseForTesting` of `package:amqhora/testing.dart`.
   static AmqhoraContainer open(
     CommonDatabase db, {
-    Clock clock = const SystemClock(),
-    IdSource? ids,
     bool ownsDatabase = false,
     Sodium? sodium,
-    RandomSource? random,
-    int argon2MemoryKiB = defaultArgon2MemoryKiB,
-    int argon2Passes = defaultArgon2Passes,
     bool requireLimits = false,
     bool fullSync = false,
+  }) => openContainerOnDatabaseForTesting(
+    db,
+    ownsDatabase: ownsDatabase,
+    sodium: sodium,
+    requireLimits: requireLimits,
+    fullSync: fullSync,
+  );
+
+  static AmqhoraContainer _openContainer(
+    CommonDatabase db, {
+    required Clock clock,
+    required IdSource? ids,
+    required bool ownsDatabase,
+    required Sodium? sodium,
+    required RandomSource? random,
+    required int argon2MemoryKiB,
+    required int argon2Passes,
+    required bool requireLimits,
+    required bool fullSync,
   }) {
     // the reader limits of R10: a password must open in every reader
     RangeError.checkValueInInterval(argon2MemoryKiB, 8, maxArgon2MemoryKiB, 'argon2MemoryKiB');
@@ -529,8 +630,8 @@ final class AmqhoraContainer {
   /// the file at the same time in one process, from any isolate; a write
   /// waits for the other's. A file operation and the app's SQL on this
   /// database are two transactions: they cannot commit together; rows that
-  /// must commit with a new version go through [writeStreamWith] or
-  /// [createFileFromWith] instead. A container in memory has no
+  /// must commit with a new version go through the `transaction` callback
+  /// of [write] and its kin instead. A container in memory has no
   /// file to open ([StateError]). See the README, "Your own tables and SQL".
   ///
   /// With [wal], the file goes into WAL mode, so that readers and the one
@@ -576,7 +677,7 @@ final class AmqhoraContainer {
   /// Signing versions and the container, and checking signatures.
   AmqhoraSignatures get signatures => AmqhoraSignatures._(this);
 
-  /// Checking, repairing and compacting the file, clean copies and the dump.
+  /// Checking, repairing and compacting the file, and clean copies.
   AmqhoraMaintenance get maintenance => AmqhoraMaintenance._(this);
 
   /// Exporting to and importing from folders, ZIP files and SQLite Archives.
@@ -643,10 +744,14 @@ final class AmqhoraContainer {
   // Reading the tree
 
   /// The root folder.
-  AmqhoraNode get root => node(NodeId.root)!;
+  AmqhoraNode get root => node(NodeId.root);
+
+  /// The node with this ID, also if it is in the trash. Throws `NOT_FOUND`
+  /// for an unknown ID.
+  AmqhoraNode node(NodeId id) => _transaction(write: false, () => _existing(id));
 
   /// The node with this ID, also if it is in the trash, or `null`.
-  AmqhoraNode? node(NodeId id) => _transaction(write: false, () {
+  AmqhoraNode? _nodeOrNull(NodeId id) => _transaction(write: false, () {
     final row = _exact('$_nodeSelect WHERE id = ?', [id.bytes]).firstOrNull;
     return row == null ? null : _nodeFromRow(row);
   });
@@ -691,11 +796,11 @@ final class AmqhoraContainer {
     ),
   );
 
-  /// The node at a `/`-separated path from the root, e.g. `Docs/readme.md`,
-  /// or `null`. Only nodes outside the trash are found. The empty path is the
-  /// root; empty parts are skipped. Throws `LOCKED` if the node could be one
-  /// with a sealed name.
-  AmqhoraNode? nodeAt(String path) => _transaction(write: false, () {
+  /// The node at a `/`-separated path from the root, e.g. `Docs/readme.md`.
+  /// Only nodes outside the trash are found. The empty path is the root;
+  /// empty parts are skipped. Throws `NOT_FOUND` if there is no such node,
+  /// and `LOCKED` if it could be one with a sealed name.
+  AmqhoraNode nodeAt(String path) => _transaction(write: false, () {
     var current = root;
     for (final name in path.split('/').where((part) => part.isNotEmpty)) {
       final row = _exact(
@@ -711,7 +816,7 @@ final class AmqhoraContainer {
             )) {
           _fail(AmqhoraErrorCode.locked, 'The container is locked');
         }
-        return null;
+        _fail(AmqhoraErrorCode.notFound, 'No node of that name in ${current.id}');
       }
       current = _nodeFromRow(row);
     }
@@ -747,11 +852,61 @@ final class AmqhoraContainer {
   NodeId createFolder(String name, {NodeId? into, bool sealedName = false}) =>
       _create(NodeKind.folder, into ?? NodeId.root, name, sealedName);
 
-  /// Creates a file without content in the folder [into] (the root by
-  /// default) and returns its ID. [write] adds content. [sealedName] as for
-  /// [createFolder].
-  NodeId createFile(String name, {NodeId? into, bool sealedName = false}) =>
-      _create(NodeKind.file, into ?? NodeId.root, name, sealedName);
+  /// Creates a file in the folder [into] (the root by default) and returns
+  /// its ID. [sealedName] as for [createFolder].
+  ///
+  /// Without [content] the file is empty: it has no version until [write]
+  /// adds one, and the options of a version ([mediaType], [comment],
+  /// [author], [sealing], [transaction]) are an [ArgumentError]. With
+  /// [content], the file and its first version are made in one transaction,
+  /// as by this call without content and [write], with their checks in that
+  /// order: if either fails, nothing changes, so no empty file is left
+  /// behind. The version's options are those of [write]; a new file has no
+  /// current version, so [mediaType] defaults to `application/octet-stream`
+  /// and [Sealing.likeCurrent] writes plain content. The first version is the
+  /// file's head. [createFileFrom] takes the content from a stream.
+  NodeId createFile(
+    String name, {
+    NodeId? into,
+    bool sealedName = false,
+    List<int>? content,
+    String? mediaType,
+    String? comment,
+    String? author,
+    Sealing sealing = Sealing.likeCurrent,
+    void Function(AmqhoraWriteTransaction tx)? transaction,
+  }) {
+    final folder = into ?? NodeId.root;
+    if (content == null) {
+      if (mediaType != null || comment != null || author != null || sealing != Sealing.likeCurrent) {
+        throw ArgumentError('A file created without content has no version to take the options of one');
+      }
+      if (transaction != null) {
+        throw ArgumentError.value(transaction, 'transaction', 'A file created without content has no version');
+      }
+      return _create(NodeKind.file, folder, name, sealedName);
+    }
+    final bytes = _bytesOf(content);
+    final id = _ids.next();
+    final vid = _ids.next();
+    final now = _now();
+    _transaction(() {
+      final plan = _checkCreateFileWithContent(id, folder, name, sealedName, vid, mediaType, comment, author, sealing);
+      _applyCreate(NodeKind.file, id, folder, name, sealedName, now);
+      _applyWrite(
+        plan,
+        vid,
+        now,
+        bytes.length,
+        (sealed) => sealed ? hmacSha256(_key!.content, bytes) : sha256Of(bytes),
+        () => _chunksOf(bytes),
+        comment: comment,
+        author: author,
+      );
+      if (transaction != null) _runThen(now, id, vid, transaction);
+    });
+    return id;
+  }
 
   NodeId _create(NodeKind kind, NodeId parent, String name, bool sealed) {
     final id = _ids.next();
@@ -768,7 +923,7 @@ final class AmqhoraContainer {
     _ensure(!_idUsed(id), AmqhoraErrorCode.idTaken, 'ID $id is in use');
     _ensure(!_idBuried(id), AmqhoraErrorCode.hardDeleted, 'ID $id was hard-deleted');
     _ensure(isValidName(name), AmqhoraErrorCode.invalidName, _invalidName(name));
-    final p = _need(node(parent), AmqhoraErrorCode.notFound, 'No parent $parent');
+    final p = _need(_nodeOrNull(parent), AmqhoraErrorCode.notFound, 'No parent $parent');
     _ensure(!p.isFile, AmqhoraErrorCode.notAFolder, 'Node $parent is a file');
     _ensure(!_isInTrash(parent), AmqhoraErrorCode.inTrash, 'The parent is in the trash');
     final needsKey = sealed || _otherKindOfName(parent, sealed, except: id);
@@ -780,10 +935,12 @@ final class AmqhoraContainer {
 
   void _applyCreate(NodeKind kind, NodeId id, NodeId parent, String name, bool sealed, int now) {
     final (value, mac) = _storedName(id, name, sealed);
+    // the schema requires 0 for folders
+    final keep = kind == NodeKind.file ? defaultKeepCopies : 0;
     _run(
-      'INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) '
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      [id.bytes, parent.bytes, kind.value, value, mac, now, now, now],
+      'INSERT INTO nodes (id, parent_id, type, name, name_mac, keep_copies, created_at, updated_at, changed_at) '
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [id.bytes, parent.bytes, kind.value, value, mac, keep, now, now, now],
     );
   }
 
@@ -799,7 +956,7 @@ final class AmqhoraContainer {
   /// Order: SPECIFICATION 3.3, `rename`. The node, or `null` if the name
   /// stays.
   AmqhoraNode? _checkRename(NodeId id, String name) {
-    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    final n = _need(_nodeOrNull(id), AmqhoraErrorCode.notFound, 'No node $id');
     _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root has no name');
     _ensure(isValidName(name), AmqhoraErrorCode.invalidName, _invalidName(name));
     // a sealed name is sealed again
@@ -842,9 +999,9 @@ final class AmqhoraContainer {
 
   /// Order: SPECIFICATION 3.3, `move`. The node, or `null` if it stays.
   AmqhoraNode? _checkMove(NodeId id, NodeId into) {
-    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    final n = _need(_nodeOrNull(id), AmqhoraErrorCode.notFound, 'No node $id');
     _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root cannot be moved');
-    final p = _need(node(into), AmqhoraErrorCode.notFound, 'No folder $into');
+    final p = _need(_nodeOrNull(into), AmqhoraErrorCode.notFound, 'No folder $into');
     _ensure(!p.isFile, AmqhoraErrorCode.notAFolder, 'Node $into is a file');
     _ensure(!_isAncestorOrSelf(id, of: into), AmqhoraErrorCode.cycle, 'A folder cannot move into itself');
     _ensure(!_isInTrash(into), AmqhoraErrorCode.inTrash, 'The target folder is in the trash');
@@ -869,9 +1026,9 @@ final class AmqhoraContainer {
   /// Order: SPECIFICATION 3.3, `move_as`. The node and whether it stays in
   /// its folder, or `null` if nothing changes.
   ({AmqhoraNode node, bool stays})? _checkMoveAs(NodeId id, NodeId into, String name) {
-    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    final n = _need(_nodeOrNull(id), AmqhoraErrorCode.notFound, 'No node $id');
     _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root cannot be moved');
-    final p = _need(node(into), AmqhoraErrorCode.notFound, 'No folder $into');
+    final p = _need(_nodeOrNull(into), AmqhoraErrorCode.notFound, 'No folder $into');
     _ensure(!p.isFile, AmqhoraErrorCode.notAFolder, 'Node $into is a file');
     _ensure(isValidName(name), AmqhoraErrorCode.invalidName, _invalidName(name));
     _ensure(!_isAncestorOrSelf(id, of: into), AmqhoraErrorCode.cycle, 'A folder cannot move into itself');
@@ -925,7 +1082,7 @@ final class AmqhoraContainer {
 
   /// Order: SPECIFICATION 3.3, `soft_delete`.
   void _checkSoftDelete(NodeId id) {
-    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    final n = _need(_nodeOrNull(id), AmqhoraErrorCode.notFound, 'No node $id');
     _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root cannot be deleted');
     _ensure(!n.isDeleted, AmqhoraErrorCode.inTrash, 'Already in the trash');
     _ensure(
@@ -950,7 +1107,7 @@ final class AmqhoraContainer {
 
   /// Order: SPECIFICATION 3.3, `restore`.
   AmqhoraNode _checkRestore(NodeId id, String? newName) {
-    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    final n = _need(_nodeOrNull(id), AmqhoraErrorCode.notFound, 'No node $id');
     _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root is never in the trash');
     _ensure(n.isDeleted, AmqhoraErrorCode.notInTrash, 'Not soft-deleted');
     // the stored name is valid; a sealed one reads as empty while locked
@@ -973,7 +1130,7 @@ final class AmqhoraContainer {
 
   /// Order: SPECIFICATION 3.3, `purge`.
   void _checkPurge(NodeId id) {
-    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    final n = _need(_nodeOrNull(id), AmqhoraErrorCode.notFound, 'No node $id');
     _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root cannot be deleted');
     _ensure(
       !_subtreeHasNonDeletable(id),
@@ -993,7 +1150,7 @@ final class AmqhoraContainer {
 
   /// Order: SPECIFICATION 3.3, `set_deletable`. Whether the flag changes.
   bool _checkSetDeletable(NodeId id, bool deletable) {
-    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    final n = _need(_nodeOrNull(id), AmqhoraErrorCode.notFound, 'No node $id');
     _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root has no flags');
     return n.isDeletable != deletable;
   }
@@ -1009,7 +1166,7 @@ final class AmqhoraContainer {
 
   /// Order: SPECIFICATION 3.3, `set_writable`. Whether the flag changes.
   bool _checkSetWritable(NodeId id, bool writable) {
-    final n = _need(node(id), AmqhoraErrorCode.notFound, 'No node $id');
+    final n = _need(_nodeOrNull(id), AmqhoraErrorCode.notFound, 'No node $id');
     _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root has no flags');
     _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $id is not a file');
     return n.isWritable != writable;
@@ -1019,91 +1176,84 @@ final class AmqhoraContainer {
   // Content and versions
 
   /// Writes new content: a new version on top of the file's current one, which
-  /// becomes the current one. Returns the new version's ID.
+  /// becomes the current one. Returns the new version's ID. [writeFrom]
+  /// takes the content from a stream.
   ///
-  /// [mediaType] is e.g. `text/plain; charset=utf-8`. An empty [comment] or
-  /// [createdBy] counts as none.
+  /// [mediaType] is e.g. `text/plain; charset=utf-8`; by default the media
+  /// type of the file's current version, or `application/octet-stream` for a
+  /// file without content. An empty [comment] or [author] counts as none.
   ///
-  /// With [sealed], content, comment and author are sealed, and so are the
-  /// file's previews; that needs the container unlocked (`NOT_ENCRYPTED`
-  /// without any key, `LOCKED`).
+  /// [sealing] says whether content, comment and author are sealed, and
+  /// with them the file's previews: by default like the file's current
+  /// version ([Sealing.likeCurrent]), so writing over sealed content needs
+  /// the key; [Sealing.plain] unseals. A sealed version needs the container
+  /// unlocked (`NOT_ENCRYPTED` without any key, `LOCKED`).
+  ///
+  /// [transaction] runs in the transaction that makes the version, after it:
+  /// what it writes through its [AmqhoraWriteTransaction] (rows of the app's
+  /// own tables, the file's [setKeepCopies]) commits with the version, or
+  /// neither does. [AmqhoraWriteTransaction.file] and
+  /// [AmqhoraWriteTransaction.version] name the file and the new version. An
+  /// exception of [transaction] rolls everything back and comes through as
+  /// it is. It must be synchronous (an [ArgumentError] otherwise, which rolls
+  /// back too), and must not call this container. Such a call, and a
+  /// statement [AmqhoraWriteTransaction.execute] refuses, is an
+  /// [ArgumentError] that fails the whole write even if [transaction]
+  /// catches it. It returns nothing; a value it computes reaches the caller
+  /// through a variable it captures.
+  ///
+  /// Use [transaction] for what belongs to a version, such as an app's index
+  /// row: an app database ([openAppDatabase]) commits on its own, so a
+  /// failure between the two would leave one without the other.
   VersionId write(
     NodeId file,
-    Uint8List content, {
-    required String mediaType,
+    List<int> content, {
+    String? mediaType,
     String? comment,
-    String? createdBy,
-    bool sealed = false,
-  }) => _writeVersion(
-    file,
-    content.length,
-    () => sealed ? hmacSha256(_key!.content, content) : sha256Of(content),
-    () => _chunksOf(content),
-    mediaType: mediaType,
-    comment: comment,
-    createdBy: createdBy,
-    sealed: sealed,
-  );
-
-  /// Creates a file in the folder [into] (the root by default) with
-  /// [content] as its first version, in one transaction, and returns the
-  /// file's ID. The file
-  /// is created and written as by [createFile] and [write], at the same time,
-  /// with their checks in that order: if either fails, nothing changes.
-  /// [sealedName] seals the name, [sealed] the content, comment and author.
-  NodeId createFileWithContent(
-    String name,
-    Uint8List content, {
-    NodeId? into,
-    bool sealedName = false,
-    required String mediaType,
-    String? comment,
-    String? createdBy,
-    bool sealed = false,
+    String? author,
+    Sealing sealing = Sealing.likeCurrent,
+    void Function(AmqhoraWriteTransaction tx)? transaction,
   }) {
-    final id = _ids.next();
-    final vid = _ids.next();
-    final now = _now();
-    final folder = into ?? NodeId.root;
-    _transaction(() {
-      _checkCreateFileWithContent(id, folder, name, sealedName, vid, mediaType, comment, createdBy, sealed);
-      _applyCreate(NodeKind.file, id, folder, name, sealedName, now);
-      _applyWrite(
-        (file: id, head: null, label: '1'),
-        vid,
-        now,
-        content.length,
-        () => sealed ? hmacSha256(_key!.content, content) : sha256Of(content),
-        () => _chunksOf(content),
-        mediaType: mediaType,
-        comment: comment,
-        createdBy: createdBy,
-        sealed: sealed,
-      );
-    });
-    return id;
+    final bytes = _bytesOf(content);
+    return _writeVersion(
+      file,
+      bytes.length,
+      (sealed) => sealed ? hmacSha256(_key!.content, bytes) : sha256Of(bytes),
+      () => _chunksOf(bytes),
+      mediaType: mediaType,
+      comment: comment,
+      author: author,
+      sealing: sealing,
+      transaction: transaction,
+    );
   }
+
+  /// [content] as a [Uint8List], copied only if it is another list.
+  static Uint8List _bytesOf(List<int> content) => content is Uint8List ? content : Uint8List.fromList(content);
 
   /// Order: SPECIFICATION 3.3, `create_file_with_content`: every check of
   /// `create_file`, then those of `write` on the new file, which exists, is
   /// a writable file outside the trash and gets the version string `1`.
-  void _checkCreateFileWithContent(
+  /// What [_checkWrite] returns for it.
+  _WritePlan _checkCreateFileWithContent(
     NodeId id,
     NodeId parent,
     String name,
     bool sealedName,
     VersionId vid,
-    String mediaType,
+    String? mediaType,
     String? comment,
-    String? createdBy,
-    bool sealed, {
+    String? author,
+    Sealing sealing, {
     Uint8List? stagedWith,
   }) {
     _checkCreate(id, parent, name, sealedName);
+    // a new file has no current version
+    final sealed = _resolve(sealing, false);
     _ensure(vid != id && !_idUsed(vid), AmqhoraErrorCode.idTaken, 'ID $vid is in use');
     _ensure(!_idBuried(vid), AmqhoraErrorCode.hardDeleted, 'ID $vid was hard-deleted');
-    _ensure(isValidMediaType(mediaType), AmqhoraErrorCode.invalidMediaType, 'Invalid media type "$mediaType"');
-    _ensure(_validNotes(comment, createdBy), AmqhoraErrorCode.invalidText, _invalidNotes);
+    _ensure(_validMediaType(mediaType), AmqhoraErrorCode.invalidMediaType, 'Invalid media type "$mediaType"');
+    _ensure(_validNotes(comment, author), AmqhoraErrorCode.invalidText, _invalidNotes);
     _ensure(!sealed || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
     _ensure(!sealed || _key != null, AmqhoraErrorCode.locked, _locked);
     _ensure(
@@ -1111,7 +1261,16 @@ final class AmqhoraContainer {
       AmqhoraErrorCode.locked,
       'The data key changed while the content was staged',
     );
+    return (file: id, head: null, label: '1', sealed: sealed, mediaType: mediaType ?? _defaultMediaType);
   }
+
+  /// The media type of a version written without one to a file without
+  /// content.
+  static const _defaultMediaType = 'application/octet-stream';
+
+  /// Whether a media type given for a new version is valid; none is (the
+  /// default is).
+  static bool _validMediaType(String? mediaType) => mediaType == null || isValidMediaType(mediaType);
 
   /// [content] in chunks of `info.chunkSize` bytes.
   Iterable<Uint8List> _chunksOf(Uint8List content) sync* {
@@ -1122,58 +1281,51 @@ final class AmqhoraContainer {
   }
 
   /// [write] for content of [size] bytes in [chunks] of `info.chunkSize`,
-  /// with the [hash] of the plain content (keyed if [sealed]).
+  /// with the [hash] of the plain content (keyed if sealed).
   VersionId _writeVersion(
     NodeId file,
     int size,
-    Uint8List Function() hash,
+    Uint8List Function(bool sealed) hash,
     Iterable<Uint8List> Function() chunks, {
-    required String mediaType,
+    required String? mediaType,
     required String? comment,
-    required String? createdBy,
-    required bool sealed,
+    required String? author,
+    required Sealing sealing,
+    void Function(AmqhoraWriteTransaction tx)? transaction,
   }) {
     final vid = _ids.next();
     final now = _now();
     _transaction(() {
-      final plan = _checkWrite(file, vid, mediaType, comment, createdBy, sealed);
-      _applyWrite(
-        plan,
-        vid,
-        now,
-        size,
-        hash,
-        chunks,
-        mediaType: mediaType,
-        comment: comment,
-        createdBy: createdBy,
-        sealed: sealed,
-      );
+      final plan = _checkWrite(file, vid, mediaType, comment, author, sealing);
+      _applyWrite(plan, vid, now, size, hash, chunks, comment: comment, author: author);
+      if (transaction != null) _runThen(now, file, vid, transaction);
     });
     return vid;
   }
 
-  /// Order: SPECIFICATION 3.3, `write`. The file, its head and the new
-  /// version's string. With [stagedWith], the ID of the data key sealed
-  /// content was staged with ([writeStream]): `LOCKED` if
-  /// the container now holds another one.
+  /// Order: SPECIFICATION 3.3, `write`. The file, its head, the new
+  /// version's string, whether it is sealed and its media type: [mediaType],
+  /// or by default that of the file's current version. With [stagedWith],
+  /// the ID of the data key sealed content was staged with ([writeFrom]):
+  /// `LOCKED` if the container now holds another one.
   _WritePlan _checkWrite(
     NodeId file,
     VersionId vid,
-    String mediaType,
+    String? mediaType,
     String? comment,
-    String? createdBy,
-    bool sealed, {
+    String? author,
+    Sealing sealing, {
     Uint8List? stagedWith,
   }) {
     _ensure(!_idUsed(vid), AmqhoraErrorCode.idTaken, 'ID $vid is in use');
     _ensure(!_idBuried(vid), AmqhoraErrorCode.hardDeleted, 'ID $vid was hard-deleted');
-    _ensure(isValidMediaType(mediaType), AmqhoraErrorCode.invalidMediaType, 'Invalid media type "$mediaType"');
-    _ensure(_validNotes(comment, createdBy), AmqhoraErrorCode.invalidText, _invalidNotes);
-    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    _ensure(_validMediaType(mediaType), AmqhoraErrorCode.invalidMediaType, 'Invalid media type "$mediaType"');
+    _ensure(_validNotes(comment, author), AmqhoraErrorCode.invalidText, _invalidNotes);
+    final n = _need(_nodeOrNull(file), AmqhoraErrorCode.notFound, 'No node $file');
     _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
     _ensure(!_isInTrash(file), AmqhoraErrorCode.inTrash, 'The file is in the trash');
     _ensure(n.isWritable, AmqhoraErrorCode.notWritable, 'File $file is read-only');
+    final sealed = _resolve(sealing, _headSealed(n));
     _ensure(!sealed || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
     _ensure(!sealed || _key != null, AmqhoraErrorCode.locked, _locked);
     _ensure(
@@ -1183,7 +1335,27 @@ final class AmqhoraContainer {
     );
     final label = _nextLabelOf(n);
     _ensure(label.length <= maxVersionBytes, AmqhoraErrorCode.versionTooLong, _versionTooLong);
-    return (file: file, head: n.head, label: label);
+    return (file: file, head: n.head, label: label, sealed: sealed, mediaType: mediaType ?? _headMediaType(n));
+  }
+
+  /// The media type of the current version of the file [n], the default of
+  /// a new version; `application/octet-stream` for a file without content.
+  String _headMediaType(AmqhoraNode n) {
+    final head = n.head;
+    final v = head == null ? null : _versionOrNull(head);
+    return v?.mediaType ?? _defaultMediaType;
+  }
+
+  /// Whether the current version of the file [n] is sealed; `false` for a
+  /// file without content.
+  bool _headSealed(AmqhoraNode n) {
+    final head = n.head;
+    return head != null &&
+        _flag(
+          'SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash '
+          'WHERE v.id = ? AND b.encryption IS NOT NULL)',
+          [head.bytes],
+        );
   }
 
   /// Stores the content and the new version [vid] of [_checkWrite]'s [plan],
@@ -1193,16 +1365,14 @@ final class AmqhoraContainer {
     VersionId vid,
     int now,
     int size,
-    Uint8List Function() hash,
+    Uint8List Function(bool sealed) hash,
     Iterable<Uint8List> Function() chunks, {
-    required String mediaType,
     required String? comment,
-    required String? createdBy,
-    required bool sealed,
+    required String? author,
   }) {
-    final h = hash();
-    _storeBlob(h, size, chunks(), sealed);
-    _addVersion(plan, vid, h, mediaType, comment, createdBy, now, sealed);
+    final h = hash(plan.sealed);
+    _storeBlob(h, size, chunks(), plan.sealed);
+    _addVersion(plan, vid, h, plan.mediaType, comment, author, now);
     _prune(plan.file);
   }
 
@@ -1218,7 +1388,7 @@ final class AmqhoraContainer {
 
   /// Order: SPECIFICATION 3.3, `set_head`. Whether the head changes.
   bool _checkSetHead(NodeId file, VersionId version) {
-    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    final n = _need(_nodeOrNull(file), AmqhoraErrorCode.notFound, 'No node $file');
     _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
     final v = _need(_versionOfFile(n, version), AmqhoraErrorCode.notFound, 'No version $version of $file');
     _ensure(!_isInTrash(file), AmqhoraErrorCode.inTrash, 'The file is in the trash');
@@ -1230,14 +1400,40 @@ final class AmqhoraContainer {
   /// Writes the content and media type of the old [version] of [file] again,
   /// as a new version on top of the current one. Returns the new version's
   /// ID. [version] may be in the trash.
-  VersionId revert(NodeId file, VersionId version, {String? comment, String? createdBy}) {
+  ///
+  /// With [Sealing.likeCurrent], the default, the copy is sealed if the
+  /// current or the old version is; [sealing] chooses otherwise. Reading a
+  /// sealed version and sealing the copy need the container unlocked. A copy
+  /// in the other form than the old version's stores its content again,
+  /// plain or sealed.
+  VersionId revert(
+    NodeId file,
+    VersionId version, {
+    String? comment,
+    String? author,
+    Sealing sealing = Sealing.likeCurrent,
+  }) {
     final vid = _ids.next();
     final now = _now();
     _transaction(() {
-      final (plan, old) = _checkRevert(file, version, vid, comment, createdBy);
-      // the copy of a sealed version is sealed
-      _addVersion(plan, vid, _hexToBytes(old.hash), old.mediaType, comment, createdBy, now, old.isSealed);
-      _prune(file);
+      final (plan, old) = _checkRevert(file, version, vid, comment, author, sealing);
+      if (plan.sealed == old.isSealed) {
+        _addVersion(plan, vid, _hexToBytes(old.hash), old.mediaType, comment, author, now);
+        _prune(file);
+      } else {
+        // the content in the other form: stored again, as write stores it
+        final content = _readBlob(old);
+        _applyWrite(
+          plan,
+          vid,
+          now,
+          content.length,
+          (sealed) => sealed ? hmacSha256(_key!.content, content) : sha256Of(content),
+          () => _chunksOf(content),
+          comment: comment,
+          author: author,
+        );
+      }
     });
     return vid;
   }
@@ -1249,21 +1445,24 @@ final class AmqhoraContainer {
     VersionId version,
     VersionId vid,
     String? comment,
-    String? createdBy,
+    String? author,
+    Sealing sealing,
   ) {
     _ensure(!_idUsed(vid), AmqhoraErrorCode.idTaken, 'ID $vid is in use');
     _ensure(!_idBuried(vid), AmqhoraErrorCode.hardDeleted, 'ID $vid was hard-deleted');
-    _ensure(_validNotes(comment, createdBy), AmqhoraErrorCode.invalidText, _invalidNotes);
-    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    _ensure(_validNotes(comment, author), AmqhoraErrorCode.invalidText, _invalidNotes);
+    final n = _need(_nodeOrNull(file), AmqhoraErrorCode.notFound, 'No node $file');
     _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
     final old = _need(_versionOfFile(n, version), AmqhoraErrorCode.notFound, 'No version $version of $file');
     _ensure(!_isInTrash(file), AmqhoraErrorCode.inTrash, 'The file is in the trash');
     _ensure(n.isWritable, AmqhoraErrorCode.notWritable, 'File $file is read-only');
-    _ensure(!old.isSealed || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
-    _ensure(!old.isSealed || _key != null, AmqhoraErrorCode.locked, _locked);
+    final sealed = _resolve(sealing, _headSealed(n) || old.isSealed);
+    final needsKey = old.isSealed || sealed;
+    _ensure(!needsKey || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
+    _ensure(!needsKey || _key != null, AmqhoraErrorCode.locked, _locked);
     final label = _nextLabelOf(n);
     _ensure(label.length <= maxVersionBytes, AmqhoraErrorCode.versionTooLong, _versionTooLong);
-    return ((file: file, head: n.head, label: label), old);
+    return ((file: file, head: n.head, label: label, sealed: sealed, mediaType: old.mediaType), old);
   }
 
   /// The content of a file's current version, or of [version]; `null` if the
@@ -1305,105 +1504,63 @@ final class AmqhoraContainer {
       _openReader(file, version: version, start: start, end: end);
 
   /// [write] with content from a stream: chunk by chunk, so it never has to
-  /// fit in memory. Until the version is made the content waits in a
-  /// temporary table of this connection; sealed content is staged sealed with
-  /// a throw-away key of this stream, since temporary tables can reach the
-  /// disk.
+  /// fit in memory. The options are those of [write]. Until the version is
+  /// made the content waits in a temporary table of this connection; sealed
+  /// content is staged sealed with a throw-away key of this stream, since
+  /// temporary tables can reach the disk.
   ///
   /// The new version's ID and time are taken when the call starts. Every
   /// check of [write] runs before the first byte is read, in its order, and
   /// all of them again when the version is made at the end, which may find
-  /// what changed meanwhile. If the stream fails, its error comes through as
-  /// it is, and nothing changes. Sealed content fails with `LOCKED` if the
-  /// container was locked at the end or holds another data key than at the
-  /// start. On a connection that refuses writes (`PRAGMA query_only`, as
-  /// [openContainer] sets with `readOnly`) the `SqliteException` comes before
-  /// the stream is read.
-  Future<VersionId> writeStream(
+  /// what changed meanwhile. Whether the content is sealed is decided by the
+  /// first run of the checks: with [Sealing.likeCurrent], like the version
+  /// that is current then. Without [mediaType], the version gets the media
+  /// type of the version that is current when it is made. If the stream fails, its error comes through as it is, and
+  /// nothing changes. Sealed content fails with `LOCKED` if the container was
+  /// locked at the end or holds another data key than at the start. On a
+  /// connection that refuses writes (`PRAGMA query_only`, as [openContainer]
+  /// sets with `readOnly`) the `SqliteException` comes before the stream is
+  /// read. [transaction] runs as for [write], in the transaction that makes
+  /// the version at the end.
+  Future<VersionId> writeFrom(
     NodeId file,
     Stream<List<int>> content, {
-    required String mediaType,
+    String? mediaType,
     String? comment,
-    String? createdBy,
-    bool sealed = false,
-  }) => _writeStream(file, content, mediaType: mediaType, comment: comment, createdBy: createdBy, sealed: sealed);
-
-  /// [writeStream], and then [then] in the same transaction that makes the
-  /// version, with its ID: what [then] writes through its
-  /// [AmqhoraWriteTransaction] (rows of the app's own tables, the file's
-  /// [setKeepCopies]) commits with the version, or neither does. An
-  /// exception of [then] rolls everything back and comes through as it is.
-  /// [then] must be synchronous (an [ArgumentError] otherwise, which rolls
-  /// back too), and must not call this container. Such a call, and a
-  /// statement [AmqhoraWriteTransaction.execute] refuses, is an
-  /// [ArgumentError] that fails the whole write even if [then] catches it.
-  /// Returns the version's ID and what [then] returns.
-  ///
-  /// Use it for what belongs to a version, such as an app's index row: an
-  /// app database ([openAppDatabase]) commits on its own, so a failure
-  /// between the two would leave one without the other.
-  Future<(VersionId, T)> writeStreamWith<T>(
-    NodeId file,
-    Stream<List<int>> content,
-    T Function(AmqhoraWriteTransaction tx, VersionId version) then, {
-    required String mediaType,
-    String? comment,
-    String? createdBy,
-    bool sealed = false,
-  }) => _writeStreamWith(
+    String? author,
+    Sealing sealing = Sealing.likeCurrent,
+    void Function(AmqhoraWriteTransaction tx)? transaction,
+  }) => _writeFrom(
     file,
     content,
-    then,
     mediaType: mediaType,
     comment: comment,
-    createdBy: createdBy,
-    sealed: sealed,
+    author: author,
+    sealing: sealing,
+    transaction: transaction,
   );
 
-  /// [createFileFrom], and then [then] in the same transaction that makes
-  /// the file and its version, with their IDs, as [writeStreamWith] does.
-  /// Returns the file's ID and what [then] returns.
-  Future<(NodeId, T)> createFileFromWith<T>(
-    String name,
-    Stream<List<int>> content,
-    T Function(AmqhoraWriteTransaction tx, NodeId file, VersionId version) then, {
-    NodeId? into,
-    bool sealedName = false,
-    required String mediaType,
-    String? comment,
-    String? createdBy,
-    bool sealed = false,
-  }) => _createFileFromWith(
-    name,
-    content,
-    then,
-    into: into,
-    sealedName: sealedName,
-    mediaType: mediaType,
-    comment: comment,
-    createdBy: createdBy,
-    sealed: sealed,
-  );
-
-  /// [createFileWithContent] with content from a stream: chunk by chunk, so
-  /// it never has to fit in memory, staged as by [writeStream]. Returns the
-  /// new file's ID, as [createFileWithContent] does.
+  /// [createFile] with content from a stream: chunk by chunk, so it never has
+  /// to fit in memory, staged as by [writeFrom]. Returns the new file's ID;
+  /// the options are those of [createFile] with content.
   ///
-  /// Every check of [createFileWithContent] runs before the first byte is
+  /// Every check of [createFile] with content runs before the first byte is
   /// read, in its order (none depends on the content), and all of them again
   /// when the file is made at the end. If the stream fails, its error comes
   /// through as it is; whatever fails, no file is made. Sealed content fails
   /// with `LOCKED` if the container was locked at the end or holds another
-  /// data key than at the start.
+  /// data key than at the start. [transaction] runs as for [write], in the
+  /// transaction that makes the file and its version at the end.
   Future<NodeId> createFileFrom(
     String name,
     Stream<List<int>> content, {
     NodeId? into,
     bool sealedName = false,
-    required String mediaType,
+    String? mediaType,
     String? comment,
-    String? createdBy,
-    bool sealed = false,
+    String? author,
+    Sealing sealing = Sealing.likeCurrent,
+    void Function(AmqhoraWriteTransaction tx)? transaction,
   }) => _createFileFrom(
     name,
     content,
@@ -1411,12 +1568,18 @@ final class AmqhoraContainer {
     sealedName: sealedName,
     mediaType: mediaType,
     comment: comment,
-    createdBy: createdBy,
-    sealed: sealed,
+    author: author,
+    sealing: sealing,
+    transaction: transaction,
   );
 
+  /// One version, of any file, also if it is in the trash. Throws
+  /// `NOT_FOUND` for an unknown ID.
+  AmqhoraVersion version(VersionId id) =>
+      _transaction(write: false, () => _versionOrNull(id) ?? _fail(AmqhoraErrorCode.notFound, 'No version $id'));
+
   /// One version, or `null`.
-  AmqhoraVersion? version(VersionId id) => _transaction(write: false, () {
+  AmqhoraVersion? _versionOrNull(VersionId id) => _transaction(write: false, () {
     final row = _exact('$_versionSelect WHERE v.id = ?', [id.bytes]).firstOrNull;
     return row == null ? null : _versionFromRow(row);
   });
@@ -1453,7 +1616,7 @@ final class AmqhoraContainer {
 
   /// The version [id] of the file [n], or `null`.
   AmqhoraVersion? _versionOfFile(AmqhoraNode n, VersionId id) {
-    final v = version(id);
+    final v = _versionOrNull(id);
     return v != null && v.file == n.id ? v : null;
   }
 
@@ -1544,8 +1707,8 @@ final class AmqhoraContainer {
   }
 
   /// Adds the version [vid] of [_checkWrite]'s [plan] and makes it the head;
-  /// with [sealed], its comment and author and the file's previews are
-  /// sealed.
+  /// if the plan is sealed, so are its comment and author and the file's
+  /// previews.
   void _addVersion(
     _WritePlan plan,
     VersionId vid,
@@ -1554,8 +1717,8 @@ final class AmqhoraContainer {
     String? comment,
     String? createdBy,
     int now,
-    bool sealed,
   ) {
+    final sealed = plan.sealed;
     Object? text(String column, String? value) {
       if (value == null || value.isEmpty) return null;
       return sealed ? _seal(sealContext('versions.$column', [vid.bytes]), utf8.encode(value)) : value;
@@ -1640,7 +1803,7 @@ final class AmqhoraContainer {
 
   /// Order: SPECIFICATION 3.3, `soft_delete_version`.
   void _checkSoftDeleteVersion(NodeId file, VersionId version) {
-    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    final n = _need(_nodeOrNull(file), AmqhoraErrorCode.notFound, 'No node $file');
     _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
     final v = _need(_versionOfFile(n, version), AmqhoraErrorCode.notFound, 'No version $version of $file');
     _ensure(!v.isDeleted, AmqhoraErrorCode.inTrash, 'Version $version is in the trash already');
@@ -1658,7 +1821,7 @@ final class AmqhoraContainer {
 
   /// Order: SPECIFICATION 3.3, `restore_version`.
   void _checkRestoreVersion(NodeId file, VersionId version) {
-    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    final n = _need(_nodeOrNull(file), AmqhoraErrorCode.notFound, 'No node $file');
     _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
     final v = _need(_versionOfFile(n, version), AmqhoraErrorCode.notFound, 'No version $version of $file');
     _ensure(v.isDeleted, AmqhoraErrorCode.notInTrash, 'Version $version is not in the trash');
@@ -1667,8 +1830,9 @@ final class AmqhoraContainer {
   }
 
   /// Sets how many previous versions per branch [file] keeps (`null`: every
-  /// version) and prunes the others at once. A new file keeps 0: only the
-  /// current version and the tip of every branch. Every [write] and [revert]
+  /// version) and prunes the others at once. A new file keeps
+  /// [defaultKeepCopies]; 0 keeps only the current version and the tip of
+  /// every branch. Every [write] and [revert]
   /// prunes too. The current version, the branch tips and versions in the
   /// trash are never pruned. Like a content change, this needs a writable
   /// file outside the trash.
@@ -1690,7 +1854,7 @@ final class AmqhoraContainer {
   /// Order: SPECIFICATION 3.3, `set_keep_copies`. Whether the setting
   /// changes.
   bool _checkSetKeepCopies(NodeId file, int? copies) {
-    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    final n = _need(_nodeOrNull(file), AmqhoraErrorCode.notFound, 'No node $file');
     _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root has no versions');
     _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
     _ensure(!_isInTrash(file), AmqhoraErrorCode.inTrash, 'The file is in the trash');
@@ -1787,7 +1951,7 @@ final class AmqhoraContainer {
   /// Order: SPECIFICATION 3.3, `set_preview`. The image's media type and
   /// whether it is sealed, or `null` if the same preview is stored.
   ({String mediaType, bool sealed})? _checkSetPreview(NodeId node, Uint8List image, int maxPx) {
-    _need(this.node(node), AmqhoraErrorCode.notFound, 'No node $node');
+    _need(_nodeOrNull(node), AmqhoraErrorCode.notFound, 'No node $node');
     _ensure(
       maxPx >= minPreviewPx && maxPx <= maxPreviewPx,
       AmqhoraErrorCode.invalidPreview,
@@ -1829,7 +1993,7 @@ final class AmqhoraContainer {
   /// Order: SPECIFICATION 3.3, `use_as_container_preview`. The node's
   /// previews with their images opened, or `null` if the root has the same.
   List<AmqhoraPreview>? _checkUseAsContainerPreview(NodeId node) {
-    final n = _need(this.node(node), AmqhoraErrorCode.notFound, 'No node $node');
+    final n = _need(_nodeOrNull(node), AmqhoraErrorCode.notFound, 'No node $node');
     _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, "The root's previews are the container's already");
     final stored = _previewRows(node);
     // sealed previews stay sealed, sealed again for the root
@@ -1888,7 +2052,7 @@ final class AmqhoraContainer {
 
   void _checkRemovePreviews(NodeId node) {
     // order: SPECIFICATION 3.3, `remove_previews`
-    _need(this.node(node), AmqhoraErrorCode.notFound, 'No node $node');
+    _need(_nodeOrNull(node), AmqhoraErrorCode.notFound, 'No node $node');
   }
 
   /// A node's previews as stored: sealed images sealed.
@@ -2115,7 +2279,7 @@ final class AmqhoraContainer {
     _ensure(!_idUsed(sid), AmqhoraErrorCode.idTaken, 'ID $sid is in use');
     _ensure(!_idBuried(sid), AmqhoraErrorCode.hardDeleted, 'ID $sid was hard-deleted');
     _ensure(_validSigner(signer), AmqhoraErrorCode.invalidText, _invalidSigner);
-    final n = _need(node(file), AmqhoraErrorCode.notFound, 'No node $file');
+    final n = _need(_nodeOrNull(file), AmqhoraErrorCode.notFound, 'No node $file');
     _ensure(n.isFile, AmqhoraErrorCode.notAFile, 'Node $file is not a file');
     final v = _need(_versionOfFile(n, version), AmqhoraErrorCode.notFound, 'No version $version of $file');
     _ensure(!v.isDeleted, AmqhoraErrorCode.inTrash, 'Version ${v.label} is in the trash');
@@ -2148,7 +2312,7 @@ final class AmqhoraContainer {
     // a signature of a version that is gone, which only a damaged file holds
     final signed = g.version == null
         ? null
-        : _need(version(g.version!), AmqhoraErrorCode.notFound, 'No version ${g.version}');
+        : _need(_versionOrNull(g.version!), AmqhoraErrorCode.notFound, 'No version ${g.version}');
     final needsKey = signed != null && signed.isSealed && signed.hasText;
     _ensure(!needsKey || _hasKey, AmqhoraErrorCode.notEncrypted, _noKeys);
     _ensure(!needsKey || _key != null, AmqhoraErrorCode.locked, _locked);
@@ -2171,7 +2335,7 @@ final class AmqhoraContainer {
   List<AmqhoraSignature> _signatureList() => _transaction(write: false, () => _signatures('ORDER BY created_at, id'));
 
   List<AmqhoraSignature> _versionSignatures(VersionId version) => _transaction(write: false, () {
-    if (this.version(version) == null) _fail(AmqhoraErrorCode.notFound, 'No version $version');
+    if (_versionOrNull(version) == null) _fail(AmqhoraErrorCode.notFound, 'No version $version');
     return _signatures('WHERE version_id = ? ORDER BY created_at, id', [version.bytes]);
   });
 
@@ -2570,7 +2734,7 @@ final class AmqhoraContainer {
   /// Whether the ID belonged to a purged node or version.
   bool _idBuried(NodeId id) => _flag('SELECT EXISTS (SELECT 1 FROM tombstones WHERE id = ?)', [id.bytes]);
 
-  AmqhoraNode _existing(NodeId id) => node(id) ?? _fail(AmqhoraErrorCode.notFound, 'No node $id');
+  AmqhoraNode _existing(NodeId id) => _nodeOrNull(id) ?? _fail(AmqhoraErrorCode.notFound, 'No node $id');
 
   /// Runs [body] in a transaction: `BEGIN IMMEDIATE` for changes, a deferred
   /// one for reads, or a savepoint inside a transaction the caller opened.
@@ -2876,8 +3040,20 @@ void _ensure(bool ok, AmqhoraErrorCode code, String message) {
 T _need<T extends Object>(T? value, AmqhoraErrorCode code, String message) => value ?? _fail(code, message);
 
 /// What [AmqhoraContainer._checkWrite] finds for a new version: the file, its
-/// head (the new version's parent) and the new version's string.
-typedef _WritePlan = ({NodeId file, VersionId? head, String label});
+/// head (the new version's parent), the new version's string, whether it is
+/// sealed and its media type.
+typedef _WritePlan = ({NodeId file, VersionId? head, String label, bool sealed, String mediaType});
+
+/// Whether a version is sealed under [sealing], given whether the version it
+/// is like is ([current]).
+bool _resolve(Sealing sealing, bool current) => switch (sealing) {
+  Sealing.likeCurrent => current,
+  Sealing.sealed => true,
+  Sealing.plain => false,
+};
+
+/// The explicit choice that [sealed] resolved to.
+Sealing _sealingOf(bool sealed) => sealed ? Sealing.sealed : Sealing.plain;
 
 /// [read], with stored text that is not valid UTF-8 (a [FormatException] of
 /// the decoder) as `CORRUPT`.
@@ -2921,11 +3097,6 @@ void _setFullSync(CommonDatabase db) => db
 /// The library's own connection of [c], for this package's tests.
 @visibleForTesting
 CommonDatabase connectionForTesting(AmqhoraContainer c) => c._db;
-
-/// Makes the guard of app SQL in [c] take [version] as the version of
-/// SQLite, for this package's tests of [guardSqliteSeries].
-@visibleForTesting
-void sqliteVersionForTesting(AmqhoraContainer c, String version) => c._sqliteVersion = version;
 
 /// What [AmqhoraContainer.openAppDatabase] opens: the container's file
 /// (`null` in memory), whether it is read-only, and whether the container's

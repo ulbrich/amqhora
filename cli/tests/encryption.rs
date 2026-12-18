@@ -347,37 +347,59 @@ fn seal_of_a_signed_plain_version_says_why_and_what_to_do() {
     assert_eq!(e.ok(&with(&pw, &["cat", "/README.md"])), "readme 2");
 }
 
-// Seal if unlocked, else plain: a new version of sealed content is sealed
-// when the key is at hand, and plain with a warning when it is not. An
-// explicit --seal-content still needs the key.
+/// The `sealed` field of the first file of a `cp` report.
+fn sealed_in(v: &Value) -> Value {
+    v["files"][0]["sealed"].clone()
+}
+
+// Sealing is sticky: a new version of sealed content is sealed, which needs
+// the key; without a way to unlock, cp fails with LOCKED and changes
+// nothing. --allow-plain writes it plain without the key.
 #[test]
-fn a_new_version_of_sealed_content_is_sealed_only_with_the_key_at_hand() {
+fn a_new_version_of_sealed_content_is_sealed_and_needs_the_key() {
     let e = with_password();
     let pw = pw(&e);
     e.ok(&with(&pw, &["cp", "--seal-content", &host(e.local("v1", b"one")), "/s.txt"]));
     let v = e.json(&with(&pw, &["cp", &host(e.local("v2", b"two")), "/s.txt"]));
-    assert_eq!((v["files"][0]["sealed"].clone(), v["files"][0]["unsealed"].clone()), (true.into(), false.into()));
-    // locked and no way to unlock: plain, said on stderr and in the report
-    let out = e.run(&["--json", "cp", &host(e.local("v3", b"three")), "/s.txt"]);
-    common::assert_ok(&out, &["cp"]);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.starts_with("amqhora: warning: /s.txt: "), "{err}");
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!((v["files"][0]["sealed"].clone(), v["files"][0]["unsealed"].clone()), (false.into(), true.into()));
+    assert_eq!(sealed_in(&v), true);
+    // locked and no way to unlock: LOCKED, exit code 1, nothing written
+    let err = e.fails(&["cp", &host(e.local("v3", b"three")), "/s.txt"], "LOCKED");
+    assert!(err.contains("--allow-plain"), "{err}");
+    let out = e.run(&["--json", "cp", &host(e.path("v3")), "/s.txt"]);
+    assert_eq!(out.status.code(), Some(1));
+    let j: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(j["error"]["code"], "LOCKED", "{j}");
+    assert_eq!(e.json(&["log", "/s.txt"])["versions"].as_array().unwrap().len(), 2);
+    // --allow-plain: plain, without the key
+    let v = e.json(&["cp", "--allow-plain", &host(e.path("v3")), "/s.txt"]);
+    assert_eq!(sealed_in(&v), false);
     assert_eq!(e.ok(&["cat", "/s.txt"]), "three");
-    // an explicit --seal-content still needs the key
-    e.fails(&["cp", "--seal-content", &host(e.local("v4", b"four")), "/s.txt"], "LOCKED");
+    // over plain content again a new version is plain
+    let v = e.json(&["cp", &host(e.local("v4", b"four")), "/s.txt"]);
+    assert_eq!(sealed_in(&v), false);
+    // an explicit --seal-content needs the key, and contradicts --allow-plain
+    e.fails(&["cp", "--seal-content", &host(e.path("v4")), "/s.txt"], "LOCKED");
+    let out = e.run(&with(&pw, &["cp", "--seal", "--allow-plain", &host(e.path("v4")), "/s.txt"]));
+    assert_eq!(out.status.code(), Some(2));
     // the same within the container, onto a file whose content is sealed
     e.ok(&with(&pw, &["cp", "--seal-content", &host(e.local("v5", b"five")), "/s.txt"]));
     e.ok(&["cp", &host(e.local("p", b"plain")), "/p.txt"]);
     let v = e.json(&with(&pw, &["cp", "/p.txt", "/s.txt"]));
-    assert_eq!((v["files"][0]["sealed"].clone(), v["files"][0]["unsealed"].clone()), (true.into(), false.into()));
-    let out = e.run(&["--json", "cp", "/p.txt", "/s.txt"]);
-    common::assert_ok(&out, &["cp"]);
-    assert!(String::from_utf8_lossy(&out.stderr).contains("warning"));
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!((v["files"][0]["sealed"].clone(), v["files"][0]["unsealed"].clone()), (false.into(), true.into()));
-    // sealed content as the source needs the key to be read at all
+    assert_eq!(sealed_in(&v), true);
+    e.fails(&["cp", "/p.txt", "/s.txt"], "LOCKED");
+    let v = e.json(&["cp", "--allow-plain", "/p.txt", "/s.txt"]);
+    assert_eq!(sealed_in(&v), false);
+    assert_eq!(e.ok(&["cat", "/s.txt"]), "plain");
+    // sealed content as the source needs the key to be read at all, and
+    // its copy onto a plain file is sealed unless --allow-plain
     e.ok(&with(&pw, &["cp", "--seal-content", &host(e.local("q", b"secret")), "/q.txt"]));
     e.fails(&["cp", "/q.txt", "/p.txt"], "LOCKED");
+    e.fails(&["cp", "--allow-plain", "/q.txt", "/p.txt"], "LOCKED");
+    let v = e.json(&with(&pw, &["cp", "/q.txt", "/p.txt"]));
+    assert_eq!(sealed_in(&v), true);
+    let v = e.json(&with(&pw, &["cp", "--allow-plain", "/q.txt", "/p.txt"]));
+    assert_eq!(sealed_in(&v), false);
+    // --allow-plain only into the container
+    let out = e.run(&["cp", "--allow-plain", "/p.txt", &host(e.path("out.txt"))]);
+    assert_eq!(out.status.code(), Some(2));
 }

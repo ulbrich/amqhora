@@ -13,6 +13,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.longOrNull
+import org.amqhora.testing.withSources
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
@@ -219,8 +220,18 @@ class ConformanceTest {
             }
         }
 
-    private fun notes(step: JsonObject): VersionOptions =
-        VersionOptions(comment = step.strOrNull("comment") ?: "", author = step.strOrNull("created_by") ?: "")
+    /** The step's comment, author and `sealing`: `like_current` (also when absent), `sealed` or `plain`. */
+    private fun notes(step: JsonObject): VersionOptions = VersionOptions(
+        comment = step.strOrNull("comment") ?: "",
+        author = step.strOrNull("created_by") ?: "",
+        sealing =
+            when (val s = step.strOrNull("sealing")) {
+                null, "like_current" -> Sealing.LIKE_CURRENT
+                "sealed" -> Sealing.SEALED
+                "plain" -> Sealing.PLAIN
+                else -> error("unknown sealing $s")
+            },
+    )
 
     /** The operations this runner knows, each run on a container with its scripted sources. */
     private val steps: Map<String, (Container, Scripted, JsonObject) -> Unit> =
@@ -231,7 +242,7 @@ class ConformanceTest {
             },
             "create_file" to { c, s, step ->
                 s.ids.push(step.id("id"))
-                c.createFile(step.id("parent"), step.str("name"), NodeOptions(step.flag("sealed")))
+                c.createFile(step.id("parent"), step.str("name"), FileOptions(step.flag("sealed")))
             },
             "rename" to { c, _, step -> c.rename(step.id("id"), step.str("name")) },
             "move" to { c, _, step -> c.move(step.id("id"), step.id("parent")) },
@@ -245,16 +256,16 @@ class ConformanceTest {
             "remove_property" to { c, _, step -> c.properties.remove(step.str("key")) },
             "write" to { c, s, step ->
                 s.ids.push(step.id("new_version_id"))
-                val options = notes(step).copy(sealed = step.flag("sealed"))
+                val options = notes(step)
                 val pieces = step["pieces"]?.jsonArray
                 if (pieces == null) {
                     val content = step.str("content").toByteArray(Charsets.UTF_8)
-                    c.write(step.id("id"), content, step.str("media_type"), options)
+                    c.write(step.id("id"), content, options.copy(mediaType = step.str("media_type")))
                 } else {
                     // one stream per piece: a read returns at most one piece
                     val streams = pieces.map { it.jsonPrimitive.content.toByteArray(Charsets.UTF_8).inputStream() }
                     val input = java.io.SequenceInputStream(java.util.Collections.enumeration(streams))
-                    c.writeFrom(step.id("id"), input, step.str("media_type"), options)
+                    c.write(step.id("id"), input, options.copy(mediaType = step.str("media_type")))
                 }
             },
             "read_range" to { c, _, step ->
@@ -273,29 +284,23 @@ class ConformanceTest {
             "create_file_with_content" to { c, s, step ->
                 s.ids.push(step.id("id"))
                 s.ids.push(step.id("new_version_id"))
-                val nodeOptions = NodeOptions(sealedName = step.flag("sealed_name"))
-                val versionOptions = notes(step).copy(sealed = step.flag("sealed"))
+                val sealedName = step.flag("sealed_name")
+                val version = notes(step).copy(mediaType = step.str("media_type"))
                 val pieces = step["pieces"]?.jsonArray
                 if (pieces == null) {
-                    c.createFileWithContent(
+                    c.createFile(
                         step.id("parent"),
                         step.str("name"),
-                        step.str("content").toByteArray(Charsets.UTF_8),
-                        step.str("media_type"),
-                        nodeOptions,
-                        versionOptions,
+                        FileOptions(sealedName, Content.of(step.str("content").toByteArray(Charsets.UTF_8)), version),
                     )
                 } else {
                     // one stream per piece: a read returns at most one piece
                     val streams = pieces.map { it.jsonPrimitive.content.toByteArray(Charsets.UTF_8).inputStream() }
                     val input = java.io.SequenceInputStream(java.util.Collections.enumeration(streams))
-                    c.createFileFrom(
+                    c.createFile(
                         step.id("parent"),
                         step.str("name"),
-                        input,
-                        step.str("media_type"),
-                        nodeOptions,
-                        versionOptions,
+                        FileOptions(sealedName, Content.of(input), version),
                     )
                 }
             },
@@ -443,7 +448,7 @@ class ConformanceTest {
         s.ids.push(containerId)
         val options =
             CreateOptions(
-                open = OpenOptions(s.clock, s.ids, s.random, argon2MemoryKib = 8, argon2Passes = 1),
+                open = OpenOptions().withSources(s.clock, s.ids, s.random, argon2MemoryKib = 8, argon2Passes = 1),
                 chunkSize = case.getValue("chunk_size").jsonPrimitive.int,
             )
         val c = if (path == null) Container.createInMemory(options) else Container.create(path, options)
@@ -645,7 +650,10 @@ class ConformanceTest {
                 }
             }
             val s = scripted(s.clock.now)
-            val c = Container.open(to, OpenOptions(s.clock, s.ids, s.random, argon2MemoryKib = 8, argon2Passes = 1))
+            val c = Container.open(
+                to,
+                OpenOptions().withSources(s.clock, s.ids, s.random, argon2MemoryKib = 8, argon2Passes = 1),
+            )
             return Side(c, s, to)
         }
 

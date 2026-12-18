@@ -10,7 +10,7 @@ import (
 // fails; IsUnlocked then reports the key it holds.
 func TestLockWipesWhenTheStaleCheckFails(t *testing.T) {
 	ctx := context.Background()
-	c := get[*Container](t)(Create(ctx, Memory, WithArgon2(8, 1)))
+	c := get[*Container](t)(Create(ctx, Memory, withArgon2(8, 1)))
 	defer c.Close()
 	get[ID](t)(c.Encryption().AddKey(ctx, bytes.Repeat([]byte{1}, DataKeySize), ""))
 	held := c.key
@@ -52,7 +52,7 @@ func (r *firstOnlyRandom) Read(p []byte) (int, error) {
 func TestNewDataKeyWipesOnError(t *testing.T) {
 	ctx := context.Background()
 	random := &firstOnlyRandom{}
-	c := get[*Container](t)(Create(ctx, Memory, WithRandom(random)))
+	c := get[*Container](t)(Create(ctx, Memory, withRandom(random)))
 	defer c.Close()
 	if _, err := c.Encryption().AddKey(ctx, bytes.Repeat([]byte{1}, DataKeySize), ""); err == nil {
 		t.Fatal("AddKey without random bytes")

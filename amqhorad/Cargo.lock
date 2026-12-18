@@ -47,10 +47,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "amqhora-media-types"
+version = "0.1.0-dev.1"
+dependencies = [
+ "amqhora",
+ "mime_guess",
+]
+
+[[package]]
 name = "amqhorad"
 version = "0.1.0-dev.1"
 dependencies = [
  "amqhora",
+ "amqhora-media-types",
  "argon2",
  "async-trait",
  "aws-sdk-s3",
@@ -66,7 +75,6 @@ dependencies = [
  "hmac",
  "http",
  "md-5 0.10.6",
- "mime_guess",
  "reqwest",
  "rusqlite",
  "s3s",

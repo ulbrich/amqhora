@@ -14,6 +14,7 @@ import (
 	"time"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
+	"github.com/ulbrich/amqhora/impl/go/amqhoratest"
 )
 
 var streamText = []byte("0123456789abcdefghij!") // 21 bytes, 6 chunks of 4
@@ -21,7 +22,7 @@ var streamText = []byte("0123456789abcdefghij!") // 21 bytes, 6 chunks of 4
 func newStreamingContainer(t *testing.T) *amqhora.Container {
 	t.Helper()
 	c := must[*amqhora.Container](t)(amqhora.Create(context.Background(), filepath.Join(t.TempDir(), "s.amqhora"),
-		amqhora.WithChunkSize(4), amqhora.WithArgon2(8, 1)))
+		amqhora.WithChunkSize(4), amqhoratest.WithArgon2(8, 1)))
 	t.Cleanup(func() { c.Close() })
 	return c
 }
@@ -54,7 +55,7 @@ func TestReadAllOrPartAcrossChunks(t *testing.T) {
 	ctx := context.Background()
 	c := newStreamingContainer(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-	must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes(streamText), amqhora.WithMediaType("text/plain")))
 	if got := must[[]byte](t)(readAll(t, c, f)); !bytes.Equal(got, streamText) {
 		t.Fatalf("read %q", got)
 	}
@@ -110,8 +111,8 @@ func TestReaderGivesTheContentSize(t *testing.T) {
 		t.Fatalf("without content: %d", r.ContentSize())
 	}
 	check(t, c.SetKeepCopies(ctx, f, amqhora.KeepAll))
-	v := must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("short"), "text/plain"))
+	v := must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes(streamText), amqhora.WithMediaType("text/plain")))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("short")), amqhora.WithMediaType("text/plain")))
 	for _, tc := range []struct {
 		opts []amqhora.ReadOption
 		want int64
@@ -134,8 +135,8 @@ func TestReaderOfAnOlderVersion(t *testing.T) {
 	c := newStreamingContainer(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
 	check(t, c.SetKeepCopies(ctx, f, amqhora.KeepAll))
-	v1 := must[amqhora.ID](t)(c.Write(ctx, f, []byte("first"), "text/plain"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("second"), "text/plain"))
+	v1 := must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("first")), amqhora.WithMediaType("text/plain")))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("second")), amqhora.WithMediaType("text/plain")))
 	if got := must[[]byte](t)(readAll(t, c, f, amqhora.OfVersion(v1), amqhora.StartAt(1))); string(got) != "irst" {
 		t.Fatalf("read %q", got)
 	}
@@ -147,7 +148,7 @@ func TestWholeReadChecksTheHash(t *testing.T) {
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path, amqhora.WithChunkSize(4)))
 	defer c.Close()
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-	must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes(streamText), amqhora.WithMediaType("text/plain")))
 	rawSQL(t, path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0")
 	if _, err := readAll(t, c, f); !errors.Is(err, amqhora.ErrCorrupt) {
 		t.Fatalf("whole read: %v", err)
@@ -162,37 +163,42 @@ func TestWholeReadChecksTheHash(t *testing.T) {
 	}
 }
 
-func TestWriteFromStoresWhatWriteStores(t *testing.T) {
+func TestStreamedWriteStoresWhatWriteStores(t *testing.T) {
 	ctx := context.Background()
 	c := newStreamingContainer(t)
 	a := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
 	b := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "b"))
-	va := must[amqhora.ID](t)(c.Write(ctx, a, streamText, "text/plain", amqhora.WithComment("c")))
+	va := must[amqhora.ID](t)(c.Write(ctx, a, amqhora.Bytes(streamText), amqhora.WithMediaType("text/plain"),
+		amqhora.WithComment("c")))
 	source := io.MultiReader(bytes.NewReader(streamText[:1]), bytes.NewReader(streamText[1:10]),
 		bytes.NewReader(nil), iotest.OneByteReader(bytes.NewReader(streamText[10:])))
-	vb := must[amqhora.ID](t)(c.WriteFrom(ctx, b, source, "text/plain", amqhora.WithComment("c")))
+	vb := must[amqhora.ID](t)(c.Write(ctx, b, amqhora.Stream(source), amqhora.WithMediaType("text/plain"),
+		amqhora.WithComment("c")))
 	if must[amqhora.Version](t)(c.Version(ctx, vb)).Hash != must[amqhora.Version](t)(c.Version(ctx, va)).Hash {
 		t.Fatal("hashes differ")
 	}
 	if got := must[[]byte](t)(c.Read(ctx, b)); !bytes.Equal(got, streamText) {
 		t.Fatalf("read %q", got)
 	}
-	if n := len(must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)).Blobs); n != 1 {
+	if n := len(must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c)).Blobs); n != 1 {
 		t.Fatalf("%d blobs", n)
 	}
 	// new content in its own blob, with chunks like Write's
-	other := must[amqhora.ID](t)(c.WriteFrom(ctx, a, bytes.NewReader([]byte("streamed content")), "text/plain"))
+	other := must[amqhora.ID](t)(c.Write(ctx, a, amqhora.Stream(bytes.NewReader([]byte("streamed content"))),
+		amqhora.WithMediaType("text/plain")))
 	if got := must[[]byte](t)(c.ReadVersion(ctx, a, other)); string(got) != "streamed content" {
 		t.Fatalf("read %q", got)
 	}
 	e := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "e"))
-	empty := must[amqhora.ID](t)(c.WriteFrom(ctx, e, bytes.NewReader(nil), "text/plain"))
+	empty := must[amqhora.ID](t)(c.Write(ctx, e, amqhora.Stream(bytes.NewReader(nil)),
+		amqhora.WithMediaType("text/plain")))
 	if v := must[amqhora.Version](t)(c.Version(ctx, empty)); v.Size != 0 {
 		t.Fatalf("size %d", v.Size)
 	}
 	// the reader's error is returned and nothing is written
 	broken := errors.New("broken")
-	if _, err := c.WriteFrom(ctx, e, iotest.ErrReader(broken), "text/plain"); !errors.Is(err, broken) {
+	if _, err := c.Write(ctx, e, amqhora.Stream(iotest.ErrReader(broken)),
+		amqhora.WithMediaType("text/plain")); !errors.Is(err, broken) {
 		t.Fatalf("got %v", err)
 	}
 	if n := len(must[[]amqhora.Version](t)(c.Versions(ctx, e))); n != 1 {
@@ -208,22 +214,26 @@ func (u unreadable) Read([]byte) (int, error) {
 	return 0, io.EOF
 }
 
-func TestWriteFromFailsBeforeReading(t *testing.T) {
+func TestStreamedWriteFailsBeforeReading(t *testing.T) {
 	ctx := context.Background()
 	c := newStreamingContainer(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
 	check(t, c.SetWritable(ctx, f, false))
-	if _, err := c.WriteFrom(ctx, f, unreadable{t}, "text/plain"); !errors.Is(err, amqhora.ErrNotWritable) {
+	if _, err := c.Write(ctx, f, amqhora.Stream(unreadable{t}), amqhora.WithMediaType("text/plain")); !errors.Is(err,
+		amqhora.ErrNotWritable) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := c.WriteFrom(ctx, f, unreadable{t}, "nope"); !errors.Is(err, amqhora.ErrInvalidMediaType) {
+	if _, err := c.Write(ctx, f, amqhora.Stream(unreadable{t}), amqhora.WithMediaType("nope")); !errors.Is(err,
+		amqhora.ErrInvalidMediaType) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := c.WriteFrom(ctx, f, unreadable{t}, "text/plain", amqhora.Sealed()); !errors.Is(err, amqhora.ErrNotWritable) {
+	if _, err := c.Write(ctx, f, amqhora.Stream(unreadable{t}), amqhora.WithMediaType("text/plain"),
+		amqhora.WithSealing(amqhora.SealingSealed)); !errors.Is(err, amqhora.ErrNotWritable) {
 		t.Fatalf("got %v", err)
 	}
 	g := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "g"))
-	if _, err := c.WriteFrom(ctx, g, unreadable{t}, "text/plain", amqhora.Sealed()); !errors.Is(err, amqhora.ErrNotEncrypted) {
+	if _, err := c.Write(ctx, g, amqhora.Stream(unreadable{t}), amqhora.WithMediaType("text/plain"),
+		amqhora.WithSealing(amqhora.SealingSealed)); !errors.Is(err, amqhora.ErrNotEncrypted) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -243,18 +253,19 @@ func (m *meddler) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func TestWriteFromChecksAgainAtTheEnd(t *testing.T) {
+func TestStreamedWriteChecksAgainAtTheEnd(t *testing.T) {
 	ctx := context.Background()
 	c := newStreamingContainer(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
 	source := &meddler{r: bytes.NewReader(streamText), change: func() { check(t, c.SetWritable(ctx, f, false)) }}
-	if _, err := c.WriteFrom(ctx, f, source, "text/plain"); !errors.Is(err, amqhora.ErrNotWritable) {
+	if _, err := c.Write(ctx, f, amqhora.Stream(source), amqhora.WithMediaType("text/plain")); !errors.Is(err,
+		amqhora.ErrNotWritable) {
 		t.Fatalf("got %v", err)
 	}
 	if n := len(must[[]amqhora.Version](t)(c.Versions(ctx, f))); n != 0 {
 		t.Fatalf("%d versions", n)
 	}
-	if n := len(must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)).Blobs); n != 0 {
+	if n := len(must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c)).Blobs); n != 0 {
 		t.Fatalf("%d blobs", n)
 	}
 }
@@ -264,7 +275,8 @@ func TestSealedContentStreamsBothWays(t *testing.T) {
 	c := newStreamingContainer(t)
 	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-	must[amqhora.ID](t)(c.WriteFrom(ctx, f, bytes.NewReader(streamText), "text/plain", amqhora.Sealed()))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Stream(bytes.NewReader(streamText)),
+		amqhora.WithMediaType("text/plain"), amqhora.WithSealing(amqhora.SealingSealed)))
 	if got := must[[]byte](t)(readAll(t, c, f, amqhora.ByteRange(2, 6))); !bytes.Equal(got, streamText[2:6]) {
 		t.Fatalf("read %q", got)
 	}
@@ -278,13 +290,15 @@ func TestSealedContentStreamsBothWays(t *testing.T) {
 	if _, err := c.OpenReader(ctx, f); !errors.Is(err, amqhora.ErrLocked) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := c.WriteFrom(ctx, f, unreadable{t}, "text/plain", amqhora.Sealed()); !errors.Is(err, amqhora.ErrLocked) {
+	if _, err := c.Write(ctx, f, amqhora.Stream(unreadable{t}), amqhora.WithMediaType("text/plain"),
+		amqhora.WithSealing(amqhora.SealingSealed)); !errors.Is(err, amqhora.ErrLocked) {
 		t.Fatalf("got %v", err)
 	}
 	// locked while streaming
 	check(t, c.Encryption().Unlock(ctx, "pw"))
 	source := &meddler{r: bytes.NewReader(streamText), change: c.Encryption().Lock}
-	if _, err := c.WriteFrom(ctx, f, source, "text/plain", amqhora.Sealed()); !errors.Is(err, amqhora.ErrLocked) {
+	if _, err := c.Write(ctx, f, amqhora.Stream(source), amqhora.WithMediaType("text/plain"),
+		amqhora.WithSealing(amqhora.SealingSealed)); !errors.Is(err, amqhora.ErrLocked) {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -300,22 +314,24 @@ func (c *countingRandom) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// WriteFrom stages without the container's random source: it draws what
+// A streamed Write stages without the container's random source: it draws what
 // Write draws for the same content, so results stay reproducible.
-func TestWriteFromDrawsWhatWriteDraws(t *testing.T) {
+func TestStreamedWriteDrawsWhatWriteDraws(t *testing.T) {
 	ctx := context.Background()
 	var drawn [2]int
 	for i, stream := range []bool{false, true} {
 		random := &countingRandom{}
 		c := must[*amqhora.Container](t)(amqhora.Create(ctx, filepath.Join(t.TempDir(), "c.amqhora"),
-			amqhora.WithChunkSize(4), amqhora.WithArgon2(8, 1), amqhora.WithRandom(random)))
+			amqhora.WithChunkSize(4), amqhoratest.WithArgon2(8, 1), amqhoratest.WithRandom(random)))
 		must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
 		before := random.n
 		if stream {
-			must[amqhora.ID](t)(c.WriteFrom(ctx, f, bytes.NewReader(streamText), "text/plain", amqhora.Sealed()))
+			must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Stream(bytes.NewReader(streamText)),
+				amqhora.WithMediaType("text/plain"), amqhora.WithSealing(amqhora.SealingSealed)))
 		} else {
-			must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain", amqhora.Sealed()))
+			must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes(streamText), amqhora.WithMediaType("text/plain"),
+				amqhora.WithSealing(amqhora.SealingSealed)))
 		}
 		drawn[i] = random.n - before
 		if got := must[[]byte](t)(c.Read(ctx, f)); !bytes.Equal(got, streamText) {
@@ -324,12 +340,12 @@ func TestWriteFromDrawsWhatWriteDraws(t *testing.T) {
 		check(t, c.Close())
 	}
 	if drawn[0] != drawn[1] {
-		t.Fatalf("Write drew %d random bytes, WriteFrom %d", drawn[0], drawn[1])
+		t.Fatalf("Write drew %d random bytes, streamed Write %d", drawn[0], drawn[1])
 	}
 }
 
 // lockingReader locks the container (and unlocks it again) during a
-// WriteFrom.
+// streamed Write.
 type lockingReader struct {
 	r      io.Reader
 	c      *amqhora.Container
@@ -350,17 +366,17 @@ func (l *lockingReader) Read(p []byte) (int, error) {
 	return l.r.Read(p[:min(len(p), 3)])
 }
 
-func TestLockDuringWriteFrom(t *testing.T) {
+func TestLockDuringStreamedWrite(t *testing.T) {
 	ctx := context.Background()
 	for _, unlock := range []bool{false, true} {
 		c := newStreamingContainer(t)
 		must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-		_, err := c.WriteFrom(ctx, f, &lockingReader{r: bytes.NewReader(streamText), c: c, unlock: unlock},
-			"text/plain", amqhora.Sealed())
+		_, err := c.Write(ctx, f, amqhora.Stream(&lockingReader{r: bytes.NewReader(streamText), c: c, unlock: unlock}),
+			amqhora.WithMediaType("text/plain"), amqhora.WithSealing(amqhora.SealingSealed))
 		if !unlock {
 			if !errors.Is(err, amqhora.ErrLocked) {
-				t.Fatalf("locked during WriteFrom: got %v", err)
+				t.Fatalf("locked during streamed Write: got %v", err)
 			}
 			continue
 		}
@@ -377,7 +393,7 @@ func TestReaderOfContentThatGoes(t *testing.T) {
 	ctx := context.Background()
 	c := newStreamingContainer(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-	must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes(streamText), amqhora.WithMediaType("text/plain")))
 	r := must[io.ReadCloser](t)(c.OpenReader(ctx, f))
 	defer r.Close()
 	must[int](t)(io.ReadFull(r, make([]byte, 4)))
@@ -390,13 +406,15 @@ func TestReaderOfContentThatGoes(t *testing.T) {
 	}
 }
 
-func TestCreateFileFromStoresWhatCreateFileWithContentStores(t *testing.T) {
+func TestStreamedCreateFileStoresWhatCreateFileWithBytesStores(t *testing.T) {
 	ctx := context.Background()
 	c := newStreamingContainer(t)
-	a := must[amqhora.ID](t)(c.CreateFileWithContent(ctx, amqhora.RootID, "a", streamText, "text/plain"))
+	a := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a", amqhora.WithContent(amqhora.Bytes(streamText)),
+		amqhora.WithMediaType("text/plain")))
 	source := io.MultiReader(bytes.NewReader(streamText[:1]), bytes.NewReader(streamText[1:10]),
 		bytes.NewReader(nil), iotest.OneByteReader(bytes.NewReader(streamText[10:])))
-	b := must[amqhora.ID](t)(c.CreateFileFrom(ctx, amqhora.RootID, "b", source, "text/plain", amqhora.WithComment("c")))
+	b := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "b", amqhora.WithContent(amqhora.Stream(source)),
+		amqhora.WithMediaType("text/plain"), amqhora.WithComment("c")))
 	nb := must[amqhora.Node](t)(c.Node(ctx, b))
 	if nb.Head == nil || must[amqhora.Version](t)(c.Version(ctx, *nb.Head)).Label != "1" {
 		t.Fatal("no version 1")
@@ -404,24 +422,28 @@ func TestCreateFileFromStoresWhatCreateFileWithContentStores(t *testing.T) {
 	if got := must[[]byte](t)(c.Read(ctx, b)); !bytes.Equal(got, streamText) {
 		t.Fatalf("read %q", got)
 	}
-	if n := len(must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)).Blobs); n != 1 {
+	if n := len(must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c)).Blobs); n != 1 {
 		t.Fatalf("%d blobs", n)
 	}
 	na := must[amqhora.Node](t)(c.Node(ctx, a))
 	if must[amqhora.Version](t)(c.Version(ctx, *na.Head)).Hash != must[amqhora.Version](t)(c.Version(ctx, *nb.Head)).Hash {
 		t.Fatal("hashes differ")
 	}
-	// the checks of CreateFileWithContent run before the first byte is read
-	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "a", unreadable{t}, "text/plain"); !errors.Is(err, amqhora.ErrNameTaken) {
+	// the checks of CreateFile with bytes run before the first byte is read
+	if _, err := c.CreateFile(ctx, amqhora.RootID, "a", amqhora.WithContent(amqhora.Stream(unreadable{t})),
+		amqhora.WithMediaType("text/plain")); !errors.Is(err, amqhora.ErrNameTaken) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "", unreadable{t}, "nope"); !errors.Is(err, amqhora.ErrInvalidName) {
+	if _, err := c.CreateFile(ctx, amqhora.RootID, "", amqhora.WithContent(amqhora.Stream(unreadable{t})),
+		amqhora.WithMediaType("nope")); !errors.Is(err, amqhora.ErrInvalidName) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "c", unreadable{t}, "nope"); !errors.Is(err, amqhora.ErrInvalidMediaType) {
+	if _, err := c.CreateFile(ctx, amqhora.RootID, "c", amqhora.WithContent(amqhora.Stream(unreadable{t})),
+		amqhora.WithMediaType("nope")); !errors.Is(err, amqhora.ErrInvalidMediaType) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "c", unreadable{t}, "text/plain", amqhora.Sealed()); !errors.Is(err, amqhora.ErrNotEncrypted) {
+	if _, err := c.CreateFile(ctx, amqhora.RootID, "c", amqhora.WithContent(amqhora.Stream(unreadable{t})),
+		amqhora.WithMediaType("text/plain"), amqhora.WithSealing(amqhora.SealingSealed)); !errors.Is(err, amqhora.ErrNotEncrypted) {
 		t.Fatalf("got %v", err)
 	}
 	if n := len(must[[]amqhora.Node](t)(c.Children(ctx, amqhora.RootID))); n != 2 {
@@ -429,76 +451,83 @@ func TestCreateFileFromStoresWhatCreateFileWithContentStores(t *testing.T) {
 	}
 }
 
-func TestCreateFileFromLeavesNoFileWhenTheReaderFails(t *testing.T) {
+func TestStreamedCreateFileLeavesNoFileWhenTheReaderFails(t *testing.T) {
 	ctx := context.Background()
 	c := newStreamingContainer(t)
 	broken := errors.New("broken")
 	source := io.MultiReader(bytes.NewReader(streamText), iotest.ErrReader(broken))
-	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "a", source, "text/plain"); !errors.Is(err, broken) {
+	if _, err := c.CreateFile(ctx, amqhora.RootID, "a", amqhora.WithContent(amqhora.Stream(source)),
+		amqhora.WithMediaType("text/plain")); !errors.Is(err, broken) {
 		t.Fatalf("got %v", err)
 	}
-	d := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
+	d := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c))
 	if len(d.Nodes) != 1 || len(d.Blobs) != 0 {
 		t.Fatalf("%d nodes, %d blobs", len(d.Nodes), len(d.Blobs))
 	}
 	// the name is still free
-	must[amqhora.ID](t)(c.CreateFileFrom(ctx, amqhora.RootID, "a", bytes.NewReader(streamText), "text/plain"))
+	must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a",
+		amqhora.WithContent(amqhora.Stream(bytes.NewReader(streamText))), amqhora.WithMediaType("text/plain")))
 }
 
-func TestCreateFileFromStopsWhenTheContextIsCanceled(t *testing.T) {
+func TestStreamedCreateFileStopsWhenTheContextIsCanceled(t *testing.T) {
 	c := newStreamingContainer(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	source := &meddler{r: bytes.NewReader(streamText), change: cancel}
-	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "a", source, "text/plain"); !errors.Is(err, context.Canceled) {
+	if _, err := c.CreateFile(ctx, amqhora.RootID, "a", amqhora.WithContent(amqhora.Stream(source)),
+		amqhora.WithMediaType("text/plain")); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v", err)
 	}
-	d := must[amqhora.Dump](t)(c.Maintenance().Dump(context.Background()))
+	d := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(context.Background(), c))
 	if len(d.Nodes) != 1 || len(d.Blobs) != 0 {
 		t.Fatalf("%d nodes, %d blobs", len(d.Nodes), len(d.Blobs))
 	}
 	// canceled before the call: nothing is read
-	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "a", unreadable{t}, "text/plain"); !errors.Is(err, context.Canceled) {
+	if _, err := c.CreateFile(ctx, amqhora.RootID, "a", amqhora.WithContent(amqhora.Stream(unreadable{t})),
+		amqhora.WithMediaType("text/plain")); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v", err)
 	}
 }
 
-func TestCreateFileFromChecksAgainAtTheEnd(t *testing.T) {
+func TestStreamedCreateFileChecksAgainAtTheEnd(t *testing.T) {
 	ctx := context.Background()
 	c := newStreamingContainer(t)
 	source := &meddler{r: bytes.NewReader(streamText), change: func() {
 		must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
 	}}
-	if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "a", source, "text/plain"); !errors.Is(err, amqhora.ErrNameTaken) {
+	if _, err := c.CreateFile(ctx, amqhora.RootID, "a", amqhora.WithContent(amqhora.Stream(source)),
+		amqhora.WithMediaType("text/plain")); !errors.Is(err, amqhora.ErrNameTaken) {
 		t.Fatalf("got %v", err)
 	}
-	if n := len(must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)).Blobs); n != 0 {
+	if n := len(must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c)).Blobs); n != 0 {
 		t.Fatalf("%d blobs", n)
 	}
 }
 
-// The checks before reading seal nothing for good, so CreateFileFrom draws
-// what CreateFileWithContent draws for the same content.
-func TestCreateFileFromDrawsWhatCreateFileWithContentDraws(t *testing.T) {
+// The checks before reading seal nothing for good, so a streamed CreateFile draws
+// what CreateFile with bytes draws for the same content.
+func TestStreamedCreateFileDrawsWhatCreateFileWithBytesDraws(t *testing.T) {
 	ctx := context.Background()
 	drawn := func(stream bool) int {
 		random := &countingRandom{}
 		c := must[*amqhora.Container](t)(amqhora.Create(ctx, filepath.Join(t.TempDir(), "s.amqhora"),
-			amqhora.WithChunkSize(4), amqhora.WithArgon2(8, 1), amqhora.WithRandom(random)))
+			amqhora.WithChunkSize(4), amqhoratest.WithArgon2(8, 1), amqhoratest.WithRandom(random)))
 		defer c.Close()
 		must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 		before := random.n
 		if stream {
-			must[amqhora.ID](t)(c.CreateFileFrom(ctx, amqhora.RootID, "s", bytes.NewReader(streamText), "text/plain",
-				amqhora.SealedName(), amqhora.Sealed()))
+			must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "s",
+				amqhora.WithContent(amqhora.Stream(bytes.NewReader(streamText))), amqhora.WithMediaType("text/plain"),
+				amqhora.WithSealedName(), amqhora.WithSealing(amqhora.SealingSealed)))
 		} else {
-			must[amqhora.ID](t)(c.CreateFileWithContent(ctx, amqhora.RootID, "s", streamText, "text/plain",
-				amqhora.SealedName(), amqhora.Sealed()))
+			must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "s", amqhora.WithContent(amqhora.Bytes(streamText)),
+				amqhora.WithMediaType("text/plain"),
+				amqhora.WithSealedName(), amqhora.WithSealing(amqhora.SealingSealed)))
 		}
 		return random.n - before
 	}
 	if a, b := drawn(false), drawn(true); a != b || a == 0 {
-		t.Fatalf("CreateFileWithContent draws %d bytes, CreateFileFrom %d", a, b)
+		t.Fatalf("CreateFile with bytes draws %d bytes, streamed CreateFile %d", a, b)
 	}
 }
 
@@ -507,7 +536,7 @@ func newStreamingContainerAt(t *testing.T) (*amqhora.Container, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "s.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(context.Background(), path, amqhora.WithChunkSize(4),
-		amqhora.WithArgon2(8, 1)))
+		amqhoratest.WithArgon2(8, 1)))
 	t.Cleanup(func() { c.Close() })
 	return c, path
 }
@@ -535,7 +564,7 @@ func TestNextChunkGivesTheChunksWithinTheRange(t *testing.T) {
 	ctx := context.Background()
 	c, path := newStreamingContainerAt(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-	must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes(streamText), amqhora.WithMediaType("text/plain")))
 	r := must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
 	parts := must[[][]byte](t)(chunks(t, r))
 	var sizes []int
@@ -579,7 +608,7 @@ func TestTakeCheckMovesTheHashCheckToTheCaller(t *testing.T) {
 	ctx := context.Background()
 	c, path := newStreamingContainerAt(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-	must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes(streamText), amqhora.WithMediaType("text/plain")))
 	r := must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
 	sum := r.TakeCheck()
 	if sum == nil || r.TakeCheck() != nil {
@@ -626,7 +655,8 @@ func TestTakeCheckOfSealedContent(t *testing.T) {
 	c := newStreamingContainer(t)
 	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-	must[amqhora.ID](t)(c.Write(ctx, f, streamText, "text/plain", amqhora.Sealed()))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes(streamText), amqhora.WithMediaType("text/plain"),
+		amqhora.WithSealing(amqhora.SealingSealed)))
 	r := must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
 	sum := r.TakeCheck()
 	parts := must[[][]byte](t)(chunks(t, r))
@@ -639,7 +669,7 @@ func TestTakeCheckOfSealedContent(t *testing.T) {
 	check(t, sum.Finish())
 }
 
-func TestWriteFromWithCommitsAppRowsWithTheVersion(t *testing.T) {
+func TestWithTransactionCommitsAppRowsWithTheVersion(t *testing.T) {
 	ctx := context.Background()
 	c := newStreamingContainer(t)
 	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
@@ -658,42 +688,65 @@ func TestWriteFromWithCommitsAppRowsWithTheVersion(t *testing.T) {
 		check(t, rows.Err())
 		return strings.Join(all, " ")
 	}
-	// the function's value comes back with the ID
-	f, v, err := amqhora.CreateFileFromWith(ctx, c, amqhora.RootID, "a", bytes.NewReader(streamText), "text/plain",
-		func(tx *amqhora.WriteTx, f, version amqhora.ID) (amqhora.ID, error) {
-			if err := tx.SetKeepCopies(ctx, f, amqhora.KeepAll); err != nil {
-				return amqhora.ID{}, err
+	// streamed, the function sees the IDs of the new file and its version
+	var seen [2]amqhora.ID
+	f, err := c.CreateFile(ctx, amqhora.RootID, "a", amqhora.WithContent(amqhora.Stream(bytes.NewReader(streamText))),
+		amqhora.WithMediaType("text/plain"), amqhora.WithTransaction(func(tx *amqhora.WriteTx) error {
+			seen = [2]amqhora.ID{tx.File(), tx.Version()}
+			if err := tx.SetKeepCopies(ctx, tx.File(), amqhora.KeepAll); err != nil {
+				return err
 			}
-			_, err := tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'first')", version[:])
-			return version, err
-		})
+			_, err := tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'first')", idBytes(tx.Version()))
+			return err
+		}))
 	check(t, err)
-	if n := must[amqhora.Node](t)(c.Node(ctx, f)); n.Head == nil || *n.Head != v || n.KeepCopies != amqhora.KeepAll {
-		t.Fatalf("node %+v", n)
+	if n := must[amqhora.Node](t)(c.Node(ctx, f)); seen[0] != f || n.Head == nil || *n.Head != seen[1] ||
+		n.KeepCopies != amqhora.KeepAll {
+		t.Fatalf("node %+v, seen %v", n, seen)
 	}
-	v2, changed, err := amqhora.WriteFromWith(ctx, c, f, strings.NewReader("more"), "text/plain",
-		func(tx *amqhora.WriteTx, version amqhora.ID) (int64, error) {
-			return tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'second')", version[:])
-		})
+	// in memory too; a value leaves through the closure
+	var changed int64
+	v2, err := c.Write(ctx, f, amqhora.Bytes([]byte("more")), amqhora.WithTransaction(func(tx *amqhora.WriteTx) error {
+		var err error
+		changed, err = tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'second')", idBytes(tx.Version()))
+		return err
+	}))
 	check(t, err)
 	if n := must[amqhora.Node](t)(c.Node(ctx, f)); *n.Head != v2 || changed != 1 {
 		t.Fatalf("head %v, %d rows", n.Head, changed)
 	}
-	// a failed write returns the zero value, also if the function returned another
-	_, got, err := amqhora.WriteFromWith(ctx, c, f, strings.NewReader("x"), "text/plain",
-		func(tx *amqhora.WriteTx, _ amqhora.ID) (string, error) {
+	if v := must[amqhora.Version](t)(c.Version(ctx, v2)); v.MediaType != "text/plain" {
+		t.Fatalf("media type %q, not the current version's", v.MediaType)
+	}
+	// a refused statement fails the write, in memory and streamed
+	for _, content := range []amqhora.Content{amqhora.Bytes([]byte("x")), amqhora.Stream(strings.NewReader("x"))} {
+		_, err = c.Write(ctx, f, content, amqhora.WithTransaction(func(tx *amqhora.WriteTx) error {
 			_, _ = tx.Exec(ctx, "DELETE FROM nodes")
-			return "kept", nil
-		})
-	if !errors.Is(err, amqhora.ErrInvalidArgument) || got != "" {
-		t.Fatalf("got %q, %v", got, err)
+			return nil
+		}))
+		if !errors.Is(err, amqhora.ErrInvalidArgument) {
+			t.Fatalf("got %v", err)
+		}
 	}
-	// without a function, it is WriteFrom
-	v3, none, err := amqhora.WriteFromWith[int](ctx, c, f, strings.NewReader("plain"), "text/plain", nil)
+	// a file in memory with its first version
+	g, err := c.CreateFile(ctx, amqhora.RootID, "g", amqhora.WithContent(amqhora.Bytes([]byte("g"))),
+		amqhora.WithTransaction(func(tx *amqhora.WriteTx) error {
+			_, err := tx.Exec(ctx, "INSERT INTO x_test_tags VALUES (?, 'g')", idBytes(tx.Version()))
+			return err
+		}))
 	check(t, err)
-	if n := must[amqhora.Node](t)(c.Node(ctx, f)); *n.Head != v3 || none != 0 {
-		t.Fatalf("head %v, value %d", n.Head, none)
+	if v := must[amqhora.Version](t)(c.Version(ctx, *must[amqhora.Node](t)(c.Node(ctx, g)).Head)); v.MediaType !=
+		"application/octet-stream" {
+		t.Fatalf("media type %q", v.MediaType)
 	}
+	// without a function, it is a plain write
+	v3, err := c.Write(ctx, f, amqhora.Stream(strings.NewReader("plain")), amqhora.WithTransaction(nil))
+	check(t, err)
+	if n := must[amqhora.Node](t)(c.Node(ctx, f)); *n.Head != v3 {
+		t.Fatalf("head %v", n.Head)
+	}
+	check(t, c.Trash().Delete(ctx, g))
+	check(t, c.Trash().Purge(ctx, g))
 	check(t, c.SetHead(ctx, f, v2))
 	if got := tags(); got != "first second" {
 		t.Fatalf("tags %q", got)
@@ -752,7 +805,7 @@ func TestWriteFromWithCommitsAppRowsWithTheVersion(t *testing.T) {
 	check(t, c.Rename(ctx, f, "b"))
 }
 
-// The statements of a WriteFromWith callback, as all four libraries draw the
+// The statements of a WithTransaction function, as all four libraries draw the
 // line: reads of ordinary tables other than cache_search*, writes of x_… and
 // cache_… tables other than cache_search*, no virtual table, one statement.
 // A refused statement fails the whole write, even if the callback ignores
@@ -786,6 +839,7 @@ func TestWriteTxGuardsTheStatementsOfTheCallback(t *testing.T) {
 	must[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT UNIQUE)"))
 	must[sql.Result](t)(db.ExecContext(ctx, "CREATE VIRTUAL TABLE x_f USING fts5(a)"))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	check(t, c.SetKeepCopies(ctx, f, 0)) // one version after every write
 	must[[]amqhora.SearchHit](t)(c.Search().Query(ctx, "a", 10))
 	state := func() string {
 		var rows, versions int
@@ -856,7 +910,7 @@ func TestWriteTxGuardsTheStatementsOfTheCallback(t *testing.T) {
 		}
 	}
 	// the container goes on as before
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("after"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("after")), amqhora.WithMediaType("text/plain")))
 }
 
 // A callback that calls its own container fails instead of waiting for the
@@ -868,8 +922,11 @@ func TestWriteTxCallbackMustNotCallTheContainer(t *testing.T) {
 	calls := map[string]func() error{
 		"Node":         func() error { _, err := c.Node(ctx, f); return err },
 		"CreateFolder": func() error { _, err := c.CreateFolder(ctx, amqhora.RootID, "b"); return err },
-		"Write":        func() error { _, err := c.Write(ctx, f, []byte("y"), "text/plain"); return err },
-		"Close":        c.Close,
+		"Write": func() error {
+			_, err := c.Write(ctx, f, amqhora.Bytes([]byte("y")), amqhora.WithMediaType("text/plain"))
+			return err
+		},
+		"Close": c.Close,
 	}
 	for name, call := range calls {
 		done := make(chan error, 1)
@@ -898,12 +955,14 @@ func TestWriteTxCallbackMustNotCallTheContainer(t *testing.T) {
 	must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "b"))
 }
 
-// writeWith is amqhora.WriteFromWith with a function that returns no value.
+func idBytes(id amqhora.ID) []byte { return id[:] }
+
+// writeWith writes the stream r with then as its WithTransaction, which
+// gets the new version's ID.
 func writeWith(ctx context.Context, c *amqhora.Container, f amqhora.ID, r io.Reader, mediaType string,
 	then func(tx *amqhora.WriteTx, version amqhora.ID) error) (amqhora.ID, error) {
-	v, _, err := amqhora.WriteFromWith(ctx, c, f, r, mediaType,
-		func(tx *amqhora.WriteTx, version amqhora.ID) (struct{}, error) { return struct{}{}, then(tx, version) })
-	return v, err
+	return c.Write(ctx, f, amqhora.Stream(r), amqhora.WithMediaType(mediaType),
+		amqhora.WithTransaction(func(tx *amqhora.WriteTx) error { return then(tx, tx.Version()) }))
 }
 
 // After SQLite rolled back the whole transaction on its own (OR ROLLBACK,
@@ -960,7 +1019,7 @@ func TestWriteTxRefusesStatementsAfterSQLiteRolledBack(t *testing.T) {
 			}
 		}
 	}
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("after"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("after")), amqhora.WithMediaType("text/plain")))
 }
 
 // EXPLAIN and VACUUM are refused before they are compiled, views and
@@ -995,6 +1054,13 @@ func TestWriteTxRefusesExplainVacuumViewsAndTemp(t *testing.T) {
 		"SELECT * FROM temp.sqlite_schema",
 		"UPDATE sqlite_sequence SET seq = 100",
 		"DELETE FROM sqlite_sequence",
+		// no statement at all, as in every library
+		"",
+		" \n\t",
+		"-- only a comment",
+		"/* only a comment */",
+		";",
+		" ; ;",
 	} {
 		for _, ignore := range []bool{false, true} {
 			if err := run(query, ignore); !errors.Is(err, amqhora.ErrInvalidArgument) {
@@ -1022,22 +1088,24 @@ func TestStreamedWriteKeepsTheSourcesOwnError(t *testing.T) {
 	}
 	for _, want := range []error{notFound, amqhora.ErrContentChanged} {
 		r := io.MultiReader(strings.NewReader("abcdefgh"), iotest.ErrReader(want))
-		if _, err := c.WriteFrom(ctx, f, r, "text/plain"); err != want {
-			t.Fatalf("WriteFrom: %v, want %v", err, want)
+		if _, err := c.Write(ctx, f, amqhora.Stream(r), amqhora.WithMediaType("text/plain")); err != want {
+			t.Fatalf("streamed Write: %v, want %v", err, want)
 		}
 		r = io.MultiReader(strings.NewReader("abcdefgh"), iotest.ErrReader(want))
-		if _, err := c.CreateFileFrom(ctx, amqhora.RootID, "b", r, "text/plain"); err != want {
-			t.Fatalf("CreateFileFrom: %v, want %v", err, want)
+		if _, err := c.CreateFile(ctx, amqhora.RootID, "b", amqhora.WithContent(amqhora.Stream(r)),
+			amqhora.WithMediaType("text/plain")); err != want {
+			t.Fatalf("streamed CreateFile: %v, want %v", err, want)
 		}
 	}
 	// a reader of this package whose content went
 	g := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "c"))
-	must[amqhora.ID](t)(c.Write(ctx, g, streamText, "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, g, amqhora.Bytes(streamText), amqhora.WithMediaType("text/plain")))
 	r := must[*amqhora.ContentReader](t)(c.OpenReader(ctx, g))
 	defer r.Close()
 	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	check(t, c.Encryption().Seal(ctx, g))
-	if _, err := c.WriteFrom(ctx, f, r, "text/plain"); !errors.Is(err, amqhora.ErrContentChanged) {
+	if _, err := c.Write(ctx, f, amqhora.Stream(r), amqhora.WithMediaType("text/plain")); !errors.Is(err,
+		amqhora.ErrContentChanged) {
 		t.Fatalf("from a reader whose content went: %v", err)
 	}
 	if vs := must[[]amqhora.Version](t)(c.Versions(ctx, f)); len(vs) != 0 {
@@ -1074,7 +1142,8 @@ func TestKeyChangedWhileStagingComesBeforeVersionTooLong(t *testing.T) {
 	c := newStreamingContainer(t)
 	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-	v := must[amqhora.ID](t)(c.Write(ctx, f, []byte("x"), "text/plain", amqhora.Sealed()))
+	v := must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("x")), amqhora.WithMediaType("text/plain"),
+		amqhora.WithSealing(amqhora.SealingSealed)))
 	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
 	defer db.Close()
 	// while the content is staged, the head's string becomes 255 bytes long
@@ -1083,12 +1152,14 @@ func TestKeyChangedWhileStagingComesBeforeVersionTooLong(t *testing.T) {
 		_, err := db.ExecContext(ctx, "UPDATE versions SET version = ? WHERE id = ?", strings.Repeat("1.", 127)+"9", v[:])
 		return err
 	}
-	_, err := c.WriteFrom(ctx, f, &rekeyingReader{r: strings.NewReader("y"), c: c, change: long}, "text/plain",
-		amqhora.Sealed())
+	_, err := c.Write(ctx, f, amqhora.Stream(&rekeyingReader{r: strings.NewReader("y"), c: c, change: long}),
+		amqhora.WithMediaType("text/plain"),
+		amqhora.WithSealing(amqhora.SealingSealed))
 	if !errors.Is(err, amqhora.ErrLocked) {
 		t.Fatalf("rekeyed while staging: %v", err)
 	}
-	if _, err := c.WriteFrom(ctx, f, strings.NewReader("y"), "text/plain", amqhora.Sealed()); !errors.Is(err,
+	if _, err := c.Write(ctx, f, amqhora.Stream(strings.NewReader("y")), amqhora.WithMediaType("text/plain"),
+		amqhora.WithSealing(amqhora.SealingSealed)); !errors.Is(err,
 		amqhora.ErrVersionTooLong) {
 		t.Fatalf("a write after it: %v", err)
 	}

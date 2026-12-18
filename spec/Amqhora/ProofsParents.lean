@@ -249,15 +249,15 @@ theorem writeAs_valid {sealed file vid content mediaType comment createdBy now s
   simp only [writeAs] at h
   op_cases h
 
-theorem revert_valid {file version vid comment createdBy now s s'}
-    (h : revert file version vid comment createdBy now s = .ok s') :
+theorem revert_valid {file version vid comment createdBy sealing now s s'}
+    (h : revert file version vid comment createdBy sealing now s = .ok s') :
     comment.all validComment = true ∧ createdBy.all validCreatedBy = true := by
   simp only [revert] at h
   op_cases h
 
 /-- `revert` takes the media type of a version of the file. -/
-theorem revert_media {file version vid comment createdBy now s s'}
-    (h : revert file version vid comment createdBy now s = .ok s') :
+theorem revert_media {file version vid comment createdBy sealing now s s'}
+    (h : revert file version vid comment createdBy sealing now s = .ok s') :
     ∃ v blob, s.findVersion? version = some v ∧
       s' = prune file (addVersion file vid blob v.mediaType comment createdBy now s) := by
   simp only [revert] at h
@@ -295,7 +295,7 @@ theorem op_shapeInv {op : Op} {s s' : State} (vinv : VersionInv s) (si : ShapeIn
     (h : op.apply s = .ok s') : ShapeInv s' := by
   cases op
   case purge => obtain ⟨-, rfl⟩ := purge_ok h; exact si.removeNodes _
-  case write | writeSealed =>
+  case write =>
     have hval := writeAs_valid h
     obtain ⟨n, blob, hn, hk, hu, hb, rfl⟩ := writeAs_shape h
     exact (si.addVersion vinv hn hu blob _ _ _ _ hval.1 hval.2.1 hval.2.2).removeVersions
@@ -427,6 +427,13 @@ theorem FlagsInv.writeAs {sealed file vid content mediaType comment createdBy no
   exact (fi.modify_same file (fun n => { n with head := some vid, updatedAt := now })
     fun _ => ⟨rfl, rfl, rfl⟩).of_nodes hs
 
+/-- A new node is a file, or writable with `keepCopies = some 0`. -/
+theorem Node.new_flags (kind : Kind) (id : Id) (parent : Option Id) (name : String) (now : Time)
+    (sealed : Bool) :
+    let n := { Node.new kind id parent name now with nameSealed := sealed }
+    n.kind = .file ∨ (n.isWritable = true ∧ n.keepCopies = some 0) := by
+  cases kind <;> simp [Node.new]
+
 /-- Every operation keeps folders writable with `keepCopies = some 0`. -/
 theorem op_flagsInv {op : Op} {s s' : State} (inv : TreeInv s) (fi : FlagsInv s)
     (h : op.apply s = .ok s') : FlagsInv s' := by
@@ -436,7 +443,7 @@ theorem op_flagsInv {op : Op} {s s' : State} (inv : TreeInv s) (fi : FlagsInv s)
     intro m hm
     rcases List.mem_append.1 hm with hm | hm
     · exact fi m hm
-    · simp only [List.mem_singleton] at hm; subst hm; exact .inr ⟨rfl, rfl⟩
+    · simp only [List.mem_singleton] at hm; subst hm; exact Node.new_flags ..
   case rename =>
     rcases rename_checks h with rfl | ⟨_, _, _, _, _, rfl⟩
     · exact fi
@@ -468,12 +475,12 @@ theorem op_flagsInv {op : Op} {s s' : State} (inv : TreeInv s) (fi : FlagsInv s)
     · rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩
       · exact fi
       · exact fi.modify_file inv hn hk _ fun _ => rfl
-  case write | writeSealed => exact fi.writeAs h
+  case write => exact fi.writeAs h
   case setHead =>
     rcases setHead_shape h with rfl | ⟨_, _, _, _, _, _, _, rfl⟩
     · exact fi
     · exact fi.modify_same _ _ fun _ => ⟨rfl, rfl, rfl⟩
-  case revert file version vid comment createdBy now =>
+  case revert file version vid comment createdBy sealing now =>
     obtain ⟨_, _, _, hs⟩ := revert_checks h
     exact (fi.modify_same file (fun n => { n with head := some vid, updatedAt := now })
       fun _ => ⟨rfl, rfl, rfl⟩).of_nodes hs
@@ -515,7 +522,7 @@ theorem op_flagsInv {op : Op} {s s' : State} (inv : TreeInv s) (fi : FlagsInv s)
     refine FlagsInv.writeAs (fun m hm => ?_) h2
     rcases List.mem_append.1 hm with hm | hm
     · exact fi m hm
-    · simp only [List.mem_singleton] at hm; subst hm; exact .inr ⟨rfl, rfl⟩
+    · simp only [List.mem_singleton] at hm; subst hm; exact Node.new_flags ..
   all_goals exact fi.of_nodes ((Op.frame h).nodes (by untouched))
 
 theorem empty_flagsInv (now : Time) (chunkSize : Nat) : FlagsInv (State.empty now chunkSize) := by

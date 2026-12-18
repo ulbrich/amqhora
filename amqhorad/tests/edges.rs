@@ -217,11 +217,39 @@ async fn webdav_refusals() {
 async fn webdav_copy_of_an_empty_file() {
     let (s, _c) = setup().await;
     let ct = container(&s);
-    ct.create_file(amqhora::Id::ROOT, "empty").unwrap();
+    ct.create_file(amqhora::Id::ROOT, "empty", amqhora::FileOptions::new()).unwrap();
     drop(ct);
     let r =
         dav(&s, "COPY", "/box/empty").header("Destination", format!("{}/dav/box/copy", s.url())).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
     let r = dav(&s, "GET", "/box/copy").send().await.unwrap();
     assert_eq!(r.headers()["content-length"], "0");
+}
+
+// A path deeper than the format allows (255 folders, R13) is a key it
+// refuses: `InvalidObjectName` (400) over S3, 403 over WebDAV, as a name it
+// refuses.
+#[tokio::test]
+async fn too_deep() {
+    let (s, c) = setup().await;
+    let deepest = "a/".repeat(255);
+    put(&c, &deepest, b"").await;
+    let r =
+        c.put_object().bucket("box").key(format!("{deepest}f.txt")).body(ByteStream::from_static(b"x")).send().await;
+    assert_eq!(code(r), "InvalidObjectName");
+    let r = dav(&s, "MKCOL", &format!("/box/{deepest}b")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = dav(&s, "PUT", &format!("/box/{deepest}f.txt")).body("x").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // a folder copied where it would nest too deep: dav-server reports the
+    // destination's 403 in a multistatus
+    put(&c, "dir/sub/g.txt", b"g").await;
+    let r = dav(&s, "COPY", "/box/dir/")
+        .header("Destination", format!("{}/dav/box/{}dir/", s.url(), "a/".repeat(254)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::MULTI_STATUS);
+    let body = r.text().await.unwrap();
+    assert!(body.contains("403 Forbidden"), "{body}");
 }

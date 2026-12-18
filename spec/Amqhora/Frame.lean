@@ -28,7 +28,7 @@ def Op.touches : Op → List Part
   | .createFolder .. | .createFile .. | .createSealed .. | .rename .. | .move .. | .moveAs ..
   | .softDelete .. | .restore .. | .setDeletable .. | .setWritable .. | .setHead .. => [.nodes]
   | .purge .. | .emptyTrash => Part.removal
-  | .write .. | .writeSealed .. | .revert .. | .createFileWithContent .. =>
+  | .write .. | .revert .. | .createFileWithContent .. =>
     [.nodes, .blobs, .previews] ++ Part.pruning
   | .setKeepCopies .. => .nodes :: Part.pruning
   | .softDeleteVersion .. | .restoreVersion .. => [.versions]
@@ -83,7 +83,7 @@ theorem Op.frame {op : Op} {s s' : State} (h : op.apply s = .ok s') : Frame op.t
   all_goals
     simp only [Op.apply, Op.touches, Amqhora.createFolder, Amqhora.createFile, Amqhora.createSealed,
       Amqhora.createNode, Amqhora.rename, Amqhora.move, Amqhora.moveAs, Amqhora.softDelete, Amqhora.restore,
-      Amqhora.purge, Amqhora.setDeletable, Amqhora.setWritable, Amqhora.write, Amqhora.writeSealed,
+      Amqhora.purge, Amqhora.setDeletable, Amqhora.setWritable, Amqhora.write,
       Amqhora.writeAs, Amqhora.setHead, Amqhora.revert, Amqhora.setProperty, Amqhora.removeProperty,
       Amqhora.softDeleteVersion, Amqhora.restoreVersion, Amqhora.setKeepCopies, Amqhora.emptyTrash,
       Amqhora.gcBlobs, Amqhora.setPreview, Amqhora.useAsContainerPreview, Amqhora.removePreviews,

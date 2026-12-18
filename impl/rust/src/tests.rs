@@ -2,7 +2,8 @@
 //! damaged values, the connection's settings.
 
 use crate::error::Db;
-use crate::{Code, Container, CreateOptions, Id, OpenOptions, VersionOptions};
+use crate::testing::OpenOptionsExt;
+use crate::{Code, Container, Content, CreateOptions, FileOptions, Id, OpenOptions, VersionOptions};
 
 // A panic inside a transaction, after a change: everything rolls back and the
 // container stays usable.
@@ -46,8 +47,8 @@ fn error_inside_a_transaction_rolls_back() {
 #[test]
 fn damaged_size_does_not_exhaust_memory() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-    let f = c.create_file(Id::ROOT, "f").unwrap();
-    c.write(f, b"x", "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+    c.write(f, b"x", VersionOptions::new().media_type("text/plain")).unwrap();
     c.guard().unwrap().conn.execute("UPDATE blobs SET size = 1 << 50", []).unwrap();
     assert!(c.read(f).unwrap_err().is(Code::Corrupt));
 }
@@ -55,8 +56,8 @@ fn damaged_size_does_not_exhaust_memory() {
 #[test]
 fn a_missing_blob_is_corrupt() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-    let f = c.create_file(Id::ROOT, "f").unwrap();
-    c.write(f, b"x", "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+    c.write(f, b"x", VersionOptions::new().media_type("text/plain")).unwrap();
     let inner = c.guard().unwrap();
     inner.conn.execute_batch("PRAGMA foreign_keys = OFF; DELETE FROM blobs; PRAGMA foreign_keys = ON").unwrap();
     drop(inner);
@@ -119,8 +120,10 @@ fn cached_statements_stay_compiled() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();
     let mut versions = Vec::new();
     for k in 0..10 {
-        let f = c.create_file(Id::ROOT, &format!("f{k}")).unwrap();
-        versions.push(c.write(f, format!("content {k}").as_bytes(), "text/plain", VersionOptions::new()).unwrap());
+        let f = c.create_file(Id::ROOT, &format!("f{k}"), FileOptions::new()).unwrap();
+        versions.push(
+            c.write(f, format!("content {k}").as_bytes(), VersionOptions::new().media_type("text/plain")).unwrap(),
+        );
     }
     let sql = format!("{} WHERE v.id = ?", crate::rows::VERSION_SELECT);
     let inner = c.guard().unwrap();
@@ -150,7 +153,7 @@ fn waits_for_another_connection_in_short_steps() {
         other.execute_batch("COMMIT").unwrap();
         tx.send(std::time::Instant::now()).unwrap();
     });
-    c.create_file(Id::ROOT, "x").unwrap();
+    c.create_file(Id::ROOT, "x", FileOptions::new()).unwrap();
     let written = std::time::Instant::now();
     let released = rx.recv().unwrap();
     holder.join().unwrap();
@@ -308,8 +311,8 @@ fn failed_key_change_keeps_the_old_key() {
     refuse(false);
     c.encryption().add_password("pw", "").unwrap();
     let old = key_id().unwrap();
-    let f = c.create_file(Id::ROOT, "f").unwrap();
-    c.write(f, b"secret", "text/plain", VersionOptions::new().sealed(true)).unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+    c.write(f, b"secret", VersionOptions::new().media_type("text/plain").sealing(crate::Sealing::Sealed)).unwrap();
 
     refuse(true);
     assert!(c.encryption().rekey_with_password("new", "").is_err());
@@ -327,7 +330,7 @@ fn failed_key_change_keeps_the_old_key() {
 fn rekey_rejects_a_sealed_name_that_is_not_utf8() {
     let c = Container::create_in_memory(test_options()).unwrap();
     c.encryption().add_password("pw", "").unwrap();
-    let f = c.create_file_with(Id::ROOT, "f", crate::NodeOptions::new().sealed_name(true)).unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new().sealed_name(true)).unwrap();
     let bad = {
         let inner = c.guard().unwrap();
         let bad = inner
@@ -352,9 +355,9 @@ fn rekey_rejects_sealed_text_that_is_not_utf8() {
     for column in ["comment", "created_by"] {
         let c = Container::create_in_memory(test_options()).unwrap();
         c.encryption().add_password("pw", "").unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
-        let options = VersionOptions::new().sealed(true).comment("note").author("me");
-        let v = c.write(f, b"x", "text/plain", options).unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+        let options = VersionOptions::new().sealing(crate::Sealing::Sealed).comment("note").author("me");
+        let v = c.write(f, b"x", options.media_type("text/plain")).unwrap();
         let bad = {
             let inner = c.guard().unwrap();
             let bad =
@@ -393,8 +396,8 @@ fn sealed_name_that_is_not_a_valid_name() {
         let dir = tempfile::tempdir().unwrap();
         let c = Container::create(dir.path().join("c.amqhora"), test_options()).unwrap();
         c.encryption().add_key(&[7; 32], "").unwrap();
-        let f = c.create_file_with(Id::ROOT, "x", crate::NodeOptions::new().sealed_name(true)).unwrap();
-        c.write(f, b"owned", "text/plain", VersionOptions::new()).unwrap();
+        let f = c.create_file(Id::ROOT, "x", FileOptions::new().sealed_name(true)).unwrap();
+        c.write(f, b"owned", VersionOptions::new().media_type("text/plain")).unwrap();
         {
             let inner = c.guard().unwrap();
             let sealed =
@@ -421,8 +424,8 @@ fn sealed_name_that_is_not_a_valid_name() {
 #[test]
 fn dump_keeps_a_payload_that_is_not_utf8() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-    let f = c.create_file(Id::ROOT, "f").unwrap();
-    let v = c.write(f, b"x", "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+    let v = c.write(f, b"x", VersionOptions::new().media_type("text/plain")).unwrap();
     let key = crate::SigningKey::from_bytes(&[5; 32]);
     let sig = c.signatures().sign_version(f, v, &key, "").unwrap();
     let good = c.maintenance().dump().unwrap().signatures[0].payload.clone();
@@ -453,13 +456,10 @@ fn dump_keeps_a_payload_that_is_not_utf8() {
 fn failed_create_file_with_content_leaves_nothing() {
     let c = Container::create_in_memory(test_options()).unwrap();
     let create = |media_type: &str| {
-        c.create_file_with_content(
+        c.create_file(
             Id::ROOT,
             "a.txt",
-            b"x",
-            media_type,
-            crate::NodeOptions::new(),
-            VersionOptions::new().comment("first"),
+            FileOptions::new().content(b"x").version(VersionOptions::new().media_type(media_type).comment("first")),
         )
     };
     let before = c.maintenance().dump().unwrap();
@@ -568,17 +568,17 @@ fn no_zero_nonce_after_a_panic() {
     ))
     .unwrap();
     c.encryption().add_password("pw", "").unwrap();
-    let sealed = || VersionOptions::new().sealed(true).comment("c").author("a");
+    let sealed = || VersionOptions::new().sealing(crate::Sealing::Sealed).comment("c").author("a");
     let sealed_name = || crate::NodeOptions::new().sealed_name(true);
-    let f = c.create_file_with(Id::ROOT, "f", sealed_name()).unwrap();
-    c.write(f, b"v1", "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new().sealed_name(true)).unwrap();
+    c.write(f, b"v1", VersionOptions::new().media_type("text/plain")).unwrap();
     let expect_panic = |what: &str, f: &dyn Fn()| {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         assert!(r.is_err(), "{what} did not panic");
     };
     // in the random source, while sealing in a write transaction
     random.set(true);
-    expect_panic("seal", &|| drop(c.write(f, b"v2", "text/plain", sealed())));
+    expect_panic("seal", &|| drop(c.write(f, b"v2", sealed().media_type("text/plain"))));
     expect_panic("seal a container", &|| drop(c.encryption().seal(Id::ROOT)));
     random.set(false);
     // in the ID source, with the lock held
@@ -587,17 +587,36 @@ fn no_zero_nonce_after_a_panic() {
     ids.set(false);
     // in a reader while content is staged, after the first checks
     expect_panic("create_file_from", &|| {
-        drop(c.create_file_from(Id::ROOT, "g", PanickingReader(false), "text/plain", sealed_name(), sealed()))
+        drop(
+            c.create_file(
+                Id::ROOT,
+                "g",
+                FileOptions::new()
+                    .sealed_name(true)
+                    .content(Content::stream(PanickingReader(false)))
+                    .version(sealed().media_type("text/plain")),
+            ),
+        )
     });
-    expect_panic("write_from", &|| drop(c.write_from(f, PanickingReader(false), "text/plain", sealed())));
+    expect_panic("write_from", &|| {
+        drop(c.write(f, Content::stream(PanickingReader(false)), sealed().media_type("text/plain")))
+    });
     // in a signer
     let v = c.node(f).unwrap().head.unwrap();
     expect_panic("sign", &|| drop(c.signatures().sign_version(f, v, &PanickingSigner, "")));
 
-    let g = c.create_file_with(Id::ROOT, "g", sealed_name()).unwrap();
-    c.write(g, b"content", "text/plain", sealed()).unwrap();
-    c.write_from(f, &b"streamed"[..], "text/plain", sealed()).unwrap();
-    c.create_file_from(Id::ROOT, "h", &b"streamed"[..], "text/plain", sealed_name(), sealed()).unwrap();
+    let g = c.create_file(Id::ROOT, "g", FileOptions::new().sealed_name(true)).unwrap();
+    c.write(g, b"content", sealed().media_type("text/plain")).unwrap();
+    c.write(f, Content::stream(&b"streamed"[..]), sealed().media_type("text/plain")).unwrap();
+    c.create_file(
+        Id::ROOT,
+        "h",
+        FileOptions::new()
+            .sealed_name(true)
+            .content(Content::stream(&b"streamed"[..]))
+            .version(sealed().media_type("text/plain")),
+    )
+    .unwrap();
     c.previews().set(g, b"\x89PNG\r\n\x1a\nimage", 64).unwrap();
     c.copy_as(g, Id::ROOT, "g2").unwrap();
     c.encryption().seal(Id::ROOT).unwrap();
@@ -838,30 +857,32 @@ fn a_group_whose_transaction_sqlite_rolled_back_fails_at_once() {
     use std::thread;
     use std::time::Duration;
     let (c, _dir, interrupt) = interruptible();
-    let f = c.create_file(Id::ROOT, "f").unwrap();
-    let g = c.create_file(Id::ROOT, "g").unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+    let g = c.create_file(Id::ROOT, "g", FileOptions::new()).unwrap();
     // the first write waits as long as it can for its group's commit, so
     // that the third takes the lock after the second, before the first
     c.assume_commits_take(Duration::from_secs(1));
     let (first, interrupted, after) = thread::scope(|s| {
         let (c, interrupt) = (&c, &interrupt);
         let mut second = None;
-        let first = c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |_, _| {
+        let options = VersionOptions::new().media_type("text/plain").transaction(|_| {
             second = Some(s.spawn(move || {
                 let mut third = None;
-                let interrupted = c.write_from_with(g, &b"y"[..], "text/plain", VersionOptions::new(), |tx, _| {
+                let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
                     third = Some(s.spawn(move || c.create_folder(Id::ROOT, "d")));
                     // the third now waits for the lock, and the first does
                     // not yet: it waits up to 10 ms for its group's commit
                     thread::sleep(Duration::from_millis(2));
-                    interrupted_update(tx, interrupt)
+                    interrupted_update(tx, interrupt).map(drop)
                 });
+                let interrupted = c.write(g, Content::stream(&b"y"[..]), options);
                 (interrupted, third.unwrap())
             }));
             // the second now waits for the lock
             thread::sleep(Duration::from_millis(30));
             Ok(())
         });
+        let first = c.write(f, Content::stream(&b"x"[..]), options);
         let (interrupted, third) = second.unwrap().join().unwrap();
         (first, interrupted, third.join().unwrap())
     });
@@ -879,17 +900,18 @@ fn a_group_whose_transaction_sqlite_rolled_back_fails_at_once() {
 #[test]
 fn no_statement_after_the_transaction_is_gone() {
     let (c, _dir, interrupt) = interruptible();
-    let f = c.create_file(Id::ROOT, "f").unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
     let mut after = None;
-    let written = c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |tx, _| {
+    let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
         assert!(interrupted_update(tx, &interrupt).is_err());
         after = Some(tx.execute("INSERT INTO x_t VALUES ('z')", []));
         Ok(())
     });
+    let written = c.write(f, Content::stream(&b"x"[..]), options);
     assert!(matches!(after, Some(Err(crate::Error::InvalidArgument(_)))), "{after:?}");
     assert!(written.is_err());
     let z: i64 = c.guard().unwrap().conn.query_row("SELECT count(*) FROM x_t WHERE v = 'z'", [], |r| r.get(0)).unwrap();
     assert_eq!(z, 0, "the statement after the rollback committed alone");
     assert_eq!(c.node(f).unwrap().head, None);
-    c.write(f, b"after", "text/plain", VersionOptions::new()).unwrap();
+    c.write(f, b"after", VersionOptions::new().media_type("text/plain")).unwrap();
 }

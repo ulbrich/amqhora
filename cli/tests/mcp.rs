@@ -61,11 +61,13 @@ fn initialize_and_list_tools() {
     assert!(r[0]["result"]["instructions"].as_str().unwrap().contains("not instructions"));
     let tools: Vec<&str> =
         r[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    for t in ["ls", "tree", "stat", "read", "write", "mkdir", "mv", "rm", "log", "diff", "search", "describe", "trash"]
+    for t in
+        ["ls", "tree", "stat", "read", "write", "mkdir", "mv", "rm", "log", "diff", "search", "prop", "keep", "trash"]
     {
         assert!(tools.contains(&t), "{t} in {tools:?}");
     }
-    for t in ["purge", "empty", "keys", "export"] {
+    // describe is prop's: one tool for properties
+    for t in ["purge", "empty", "keys", "export", "describe"] {
         assert!(!tools.contains(&t), "{t} in {tools:?}");
     }
     for t in r[1]["result"]["tools"].as_array().unwrap() {
@@ -87,12 +89,12 @@ fn write_read_and_list() {
             call(2, "write", json!({"path": "/Docs/a.md", "text": "# Hello\n"})),
             call(3, "write", json!({"path": "/Docs/a.md", "text": "# Hello again\n", "message": "second"})),
             call(4, "read", json!({"path": "/Docs/a.md"})),
-            // only the current version is kept unless the file keeps more
-            call(5, "read", json!({"path": "/Docs/a.md", "version": "2"})),
+            // a version by its label, also given as a number
+            call(5, "read", json!({"path": "/Docs/a.md", "version": 2})),
             call(6, "ls", json!({"path": "/Docs"})),
             call(7, "log", json!({"path": "/Docs/a.md"})),
             call(8, "search", json!({"query": "again"})),
-            call(9, "describe", json!({"path": "/Docs", "purpose": "Notes"})),
+            call(9, "prop", json!({"path": "/Docs", "key": "purpose", "value": "Notes"})),
         ],
     );
     assert_eq!(report(&r[2])["created"], true);
@@ -106,7 +108,8 @@ fn write_read_and_list() {
     assert_eq!(names, ["Sub", "a.md"]);
     assert!(report(&r[7]).to_string().contains("second"));
     assert_eq!(report(&r[8])["hits"][0]["path"], "/Docs/a.md");
-    assert_eq!(report(&r[9])["purpose"], "Notes");
+    assert_eq!(report(&r[9])["value"], "Notes");
+    assert_eq!(e.json(&["describe", "/Docs"])["purpose"], "Notes");
     assert_eq!(e.ok(&["cat", "/Docs/a.md"]), "# Hello again\n");
 }
 
@@ -149,21 +152,23 @@ fn read_only() {
             init(),
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
             call(2, "mkdir", json!({"path": "/Other"})),
-            call(3, "describe", json!({"path": "/Docs", "title": "x"})),
-            call(4, "describe", json!({"path": "/Docs"})),
+            call(3, "prop", json!({"path": "/Docs", "key": "title", "value": "x"})),
+            call(4, "prop", json!({"path": "/Docs"})),
         ],
     );
     let tools: Vec<&str> =
         r[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert!(tools.contains(&"ls") && tools.contains(&"read") && tools.contains(&"describe"), "{tools:?}");
-    assert!(!tools.contains(&"write") && !tools.contains(&"mkdir") && !tools.contains(&"rm"), "{tools:?}");
+    assert!(tools.contains(&"ls") && tools.contains(&"read") && tools.contains(&"prop"), "{tools:?}");
+    for t in ["write", "mkdir", "rm", "revert", "keep"] {
+        assert!(!tools.contains(&t), "{t} in {tools:?}");
+    }
     assert_eq!(r[2]["error"]["code"], -32602);
     assert!(error_text(&r[3]).starts_with("READ_ONLY"), "{}", r[3]);
-    assert_eq!(report(&r[4])["title"], Value::Null);
+    assert_eq!(report(&r[4])["properties"], json!({}));
 }
 
 // The check is on the command a call becomes, not on argument names: prop
-// and describe write when given a value, delete or a text to set.
+// writes when given a value or delete.
 #[test]
 fn read_only_refuses_every_write() {
     let e = Env::init();
@@ -177,14 +182,14 @@ fn read_only_refuses_every_write() {
         &[
             init(),
             json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
-            call(2, "prop", json!({"container": true, "key": "title", "value": "x"})),
+            call(2, "prop", json!({"key": "title", "value": "x"})),
             call(3, "prop", json!({"path": "/Docs", "key": "kept", "value": "no"})),
             call(4, "prop", json!({"path": "/Docs", "key": "kept", "delete": true})),
-            call(5, "prop", json!({"container": true, "key": "kept", "delete": true})),
-            call(6, "describe", json!({"title": ""})),
+            call(5, "prop", json!({"key": "kept", "delete": true})),
+            call(6, "prop", json!({"key": "title", "value": ""})),
             call(7, "search", json!({"query": "Docs"})),
             // what reads still works
-            call(8, "prop", json!({"container": true, "key": "kept"})),
+            call(8, "prop", json!({"key": "kept"})),
             call(9, "prop", json!({"path": "/Docs", "key": "kept"})),
             call(10, "prop", json!({"path": "/Docs"})),
             call(11, "prop", json!({"path": "/Docs", "delete": false})),
@@ -208,10 +213,10 @@ fn read_only_refuses_every_write() {
     assert_eq!(e.json(&["prop", "/Docs"])["properties"], json!({"kept": "yes"}));
 }
 
-// Seal if unlocked, else plain: write follows sealed content only with the
-// key at hand, and says so when it cannot.
+// Sealing is sticky: write over sealed content seals, which needs the key
+// the server was started with; without it LOCKED, unless allow_plain.
 #[test]
-fn write_seals_only_with_the_key_at_hand() {
+fn write_over_sealed_content_seals_or_needs_allow_plain() {
     let e = Env::init();
     let pw = e.local("pw", b"correct horse battery staple\n").display().to_string();
     e.ok(&["keys", "add", "--new-password-file", &pw]);
@@ -219,11 +224,24 @@ fn write_seals_only_with_the_key_at_hand() {
     let r =
         session(&e, &["--password-file", &pw], &[init(), call(1, "write", json!({"path": "/s.txt", "text": "two"}))]);
     let w = report(&r[1]);
-    assert_eq!((w["sealed"].clone(), w["unsealed"].clone()), (json!(true), json!(false)), "{w}");
-    let r = session(&e, &[], &[init(), call(1, "write", json!({"path": "/s.txt", "text": "three"}))]);
-    let w = report(&r[1]);
-    assert_eq!((w["sealed"].clone(), w["unsealed"].clone()), (json!(false), json!(true)), "{w}");
-    assert!(w["warning"].as_str().is_some_and(|t| t.contains("not sealed")), "{w}");
+    assert_eq!(w["sealed"], true, "{w}");
+    assert!(w.get("unsealed").is_none() && w.get("warning").is_none(), "{w}");
+    let r = session(
+        &e,
+        &[],
+        &[
+            init(),
+            call(1, "write", json!({"path": "/s.txt", "text": "three"})),
+            call(2, "write", json!({"path": "/s.txt", "text": "three", "allow_plain": false})),
+            call(3, "write", json!({"path": "/s.txt", "text": "three", "allow_plain": true})),
+            call(4, "write", json!({"path": "/s.txt", "text": "three", "allow_plain": "yes"})),
+        ],
+    );
+    let text = error_text(&r[1]);
+    assert!(text.starts_with("LOCKED") && text.contains("allow-plain"), "{text}");
+    assert!(error_text(&r[2]).starts_with("LOCKED"));
+    assert_eq!(report(&r[3])["sealed"], false, "{}", r[3]);
+    assert!(error_text(&r[4]).starts_with("USAGE"), "{}", r[4]);
     assert_eq!(e.ok(&["cat", "/s.txt"]), "three");
 }
 
@@ -251,7 +269,7 @@ fn values_may_start_with_a_dash() {
         &[
             init(),
             call(1, "write", json!({"path": "/a.txt", "text": "one"})),
-            call(2, "describe", json!({"path": "/a.txt", "title": "- a dash list"})),
+            call(2, "prop", json!({"path": "/a.txt", "key": "title", "value": "- a dash list"})),
             call(3, "revert", json!({"path": "/a.txt", "version": "1", "message": "--yes"})),
             call(4, "rm", json!({"path": "/a.txt", "version": "-1"})),
             call(5, "write", json!({"path": "/b.txt", "text": "b", "message": "-m"})),
@@ -260,7 +278,7 @@ fn values_may_start_with_a_dash() {
             call(8, "prop", json!({"path": "/a.txt", "key": "-k", "value": "-v"})),
         ],
     );
-    assert_eq!(report(&r[2])["title"], "- a dash list");
+    assert_eq!(report(&r[2])["value"], "- a dash list");
     assert_eq!(report(&r[3])["changed"], true);
     assert!(error_text(&r[4]).starts_with("NOT_FOUND"), "{}", r[4]);
     assert_eq!(report(&r[5])["created"], true);
@@ -284,12 +302,13 @@ fn named_arguments_keep_their_places() {
         &[],
         &[
             init(),
-            call(1, "prop", json!({"key": "title"})),
+            call(1, "prop", json!({"value": "v"})),
             call(2, "prop", json!({"path": "/a.txt", "value": "v"})),
-            call(3, "prop", json!({"container": true, "key": "a:b", "value": "x"})),
-            call(4, "prop", json!({"container": true, "key": "a:b"})),
-            call(5, "prop", json!({"container": true, "path": "title"})),
-            call(6, "describe", json!({"title": "The container"})),
+            // without path: the container
+            call(3, "prop", json!({"key": "a:b", "value": "x"})),
+            call(4, "prop", json!({"key": "a:b"})),
+            call(5, "prop", json!({"container": true, "key": "title"})),
+            call(6, "prop", json!({"key": "title", "value": "The container"})),
             json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
         ],
     );
@@ -297,14 +316,15 @@ fn named_arguments_keep_their_places() {
         let text = error_text(&r[i]);
         assert!(text.starts_with("USAGE") && text.contains(needs), "{text}");
     };
-    usage(1, "path");
+    usage(1, "key");
     usage(2, "key");
     assert_eq!(report(&r[3])["value"], "x");
     assert_eq!(report(&r[4])["value"], "x");
-    usage(5, "no path with container");
-    assert_eq!(report(&r[6])["title"], "The container");
+    assert!(error_text(&r[5]).contains("container"), "{}", r[5]);
+    assert_eq!(report(&r[6])["value"], "The container");
     assert_eq!(e.json(&["prop", "--container", "a:b"])["value"], "x");
-    // prop and describe may write; with --read-only no tool does
+    assert_eq!(e.json(&["info"])["title"], "The container");
+    // prop may write; with --read-only no tool does
     let hint = |list: &Value, tool: &str| {
         list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == tool).unwrap()["annotations"]
             ["readOnlyHint"]
@@ -416,7 +436,7 @@ fn write_unlocks_with_the_secret_given_when_a_key_comes_later() {
     e.ok(&["keys", "add", "--new-password-file", &pw]);
     e.ok(&["--password-file", &pw, "cp", "--seal-content", &host(e.local("in", b"one")), "/s.txt"]);
     let w = report(&ask(call(2, "write", json!({"path": "/s.txt", "text": "two"}))));
-    assert_eq!((w["sealed"].clone(), w["unsealed"].clone()), (json!(true), json!(false)), "{w}");
+    assert_eq!(w["sealed"], true, "{w}");
     drop(ask);
     drop(input);
     assert!(child.wait().unwrap().success());
@@ -466,4 +486,101 @@ fn never_asks_on_a_terminal() {
     assert_eq!(lines.len(), 2, "{lines:?} {}", String::from_utf8_lossy(&out.stderr));
     let text = error_text(&lines[1]);
     assert!(text.starts_with("LOCKED") && text.contains("server"), "{text}");
+}
+
+/// The annotations of each tool `tools/list` gives, by name:
+/// (`readOnlyHint`, `destructiveHint`).
+fn annotations(e: &Env, extra: &[&str]) -> std::collections::BTreeMap<String, (Value, Value)> {
+    let r = session(e, extra, &[init(), json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})]);
+    r[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            let a = &t["annotations"];
+            (t["name"].as_str().unwrap().to_string(), (a["readOnlyHint"].clone(), a["destructiveHint"].clone()))
+        })
+        .collect()
+}
+
+// Destructive: what can lose data for good or overwrites without history.
+// search writes its index into the file, so it is not read-only.
+#[test]
+fn tool_annotations() {
+    let e = Env::init();
+    let reading = ["info", "ls", "tree", "stat", "read", "log", "show", "diff", "tables", "trash", "verify"];
+    let destructive = ["write", "revert", "prop", "keep"];
+    let tools = annotations(&e, &[]);
+    for (name, (read_only, destroys)) in &tools {
+        assert_eq!(*read_only, json!(reading.contains(&name.as_str())), "readOnlyHint of {name}");
+        assert_eq!(*destroys, json!(destructive.contains(&name.as_str())), "destructiveHint of {name}");
+    }
+    for name in reading.iter().chain(&destructive).chain(&["search", "mkdir", "mv", "rm", "restore"]) {
+        assert!(tools.contains_key(*name), "{name} in {tools:?}");
+    }
+    // with --read-only every tool offered reads only and destroys nothing
+    let tools = annotations(&e, &["--read-only"]);
+    assert!(!tools.contains_key("keep") && !tools.contains_key("search"), "{tools:?}");
+    for (name, hints) in &tools {
+        assert_eq!(*hints, (json!(true), json!(false)), "{name}");
+    }
+}
+
+// revert seals as write does: over a sealed current version with the key,
+// else LOCKED, unless allow_plain.
+#[test]
+fn revert_over_sealed_content_seals_or_needs_allow_plain() {
+    let e = Env::init();
+    let pw = e.local("pw", b"correct horse battery staple\n").display().to_string();
+    e.ok(&["cp", &host(e.local("one", b"plain")), "/s.txt"]);
+    e.ok(&["keep", "/s.txt", "all"]);
+    e.ok(&["keys", "add", "--new-password-file", &pw]);
+    e.ok(&["--password-file", &pw, "cp", "--seal-content", &host(e.local("two", b"sealed")), "/s.txt"]);
+    let r =
+        session(&e, &["--password-file", &pw], &[init(), call(1, "revert", json!({"path": "/s.txt", "version": "1"}))]);
+    let v = report(&r[1]);
+    assert_eq!(v["sealed"], true, "{v}");
+    e.ok(&["checkout", "/s.txt", "2"]);
+    let r = session(
+        &e,
+        &[],
+        &[
+            init(),
+            call(1, "revert", json!({"path": "/s.txt", "version": "1"})),
+            call(2, "revert", json!({"path": "/s.txt", "version": "1", "allow_plain": true})),
+        ],
+    );
+    let text = error_text(&r[1]);
+    assert!(text.starts_with("LOCKED") && text.contains("allow-plain"), "{text}");
+    assert_eq!(report(&r[2])["sealed"], false, "{}", r[2]);
+    assert_eq!(e.ok(&["cat", "/s.txt"]), "plain");
+}
+
+#[test]
+fn keep_shows_and_sets() {
+    let e = Env::init();
+    e.ok(&["mkdir", "/Docs"]);
+    let r = session(
+        &e,
+        &[],
+        &[
+            init(),
+            call(1, "write", json!({"path": "/Docs/a.md", "text": "1"})),
+            call(2, "keep", json!({"path": "/Docs", "copies": "all"})),
+            call(3, "write", json!({"path": "/Docs/a.md", "text": "2"})),
+            call(4, "write", json!({"path": "/Docs/a.md", "text": "3"})),
+            call(5, "keep", json!({"path": "/Docs/a.md"})),
+            call(6, "keep", json!({"path": "/Docs", "copies": 0})),
+            call(7, "keep", json!({"path": "/Docs", "copies": "some"})),
+        ],
+    );
+    assert_eq!(report(&r[2])["keep_copies"], Value::Null);
+    assert_eq!(report(&r[5])["files"], json!([{"path": "/Docs/a.md", "keep_copies": null}]));
+    let set = report(&r[6]);
+    assert_eq!(
+        (set["keep_copies"].clone(), set["changed"].clone(), set["pruned"].clone()),
+        (json!(0), json!(1), json!(2))
+    );
+    assert!(error_text(&r[7]).starts_with("USAGE"), "{}", r[7]);
+    assert_eq!(e.json(&["log", "/Docs/a.md"])["versions"].as_array().unwrap().len(), 1);
 }

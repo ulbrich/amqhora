@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 amqhora = { path = "../impl/rust" }
+amqhora-media-types = { path = "../media-types" }
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
@@ -29,7 +30,6 @@ hex = "0.4"
 hmac = "0.13"
 http = "1"
 md-5 = "0.10"
-mime_guess = "2"
 rusqlite = { version = "0.43", features = ["hooks", "column_decltype"] }
 s3s = "0.17"
 serde = { version = "1", features = ["derive"] }

@@ -61,15 +61,6 @@ are in `amqhorad/`. Next:
 
 ## Other
 
-- **Group commit in Kotlin:** a streamed write's first checks can see a
-  grouped write that is not committed yet, so it can fail with, say,
-  `NAME_TAKEN` for a name whose write then fails to commit. Go and Rust
-  check again after a failed commit; Kotlin does not yet.
-- **The callback guard of Kotlin and Dart** finds a recursive common table
-  expression by the shape of its program (`EXPLAIN`), since SQLite treats a
-  self-reference as recursive without the keyword. Check it again with each
-  new SQLite version.
-
 - **Statements recompiled on every call in Go and Kotlin:** SQLite
   recompiles cached statements for every new value bound once they were
   recompiled for any reason, under its global memory mutex, so reads get

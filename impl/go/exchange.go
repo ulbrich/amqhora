@@ -854,7 +854,7 @@ func (c *Container) Import(ctx context.Context, path string, format Archive, int
 		if item.open == nil {
 			continue
 		}
-		mediaTypes[i] = "application/octet-stream"
+		mediaTypes[i] = octetStream
 		if o.mediaTypeOf != nil {
 			mediaTypes[i] = o.mediaTypeOf(item.path)
 		}
@@ -1048,21 +1048,21 @@ var errEntryChanged = fmt.Errorf("%w: content changed or is not as long as decla
 // its transaction: before the checks of the Write for content of at most a
 // chunk, as their last (the hash) for larger content.
 func (c *Container) writeItem(ctx context.Context, file ID, item stagedItem, mediaType string, sealed bool) error {
-	note := versionNote{sealed: sealed}
+	note := versionNote{sealing: sealingOf(sealed)}
 	if item.err != nil && item.small {
 		return item.err
 	}
 	var src contentSource
 	switch {
 	case item.err != nil:
-		src.hash = func() ([]byte, error) { return nil, item.err }
+		src.hash = func(bool) ([]byte, error) { return nil, item.err }
 	case item.st == nil: // sealed, not read: the container was locked
-		src.hash = func() ([]byte, error) { return nil, fail(CodeLocked, "the data key changed") }
+		src.hash = func(bool) ([]byte, error) { return nil, fail(CodeLocked, "the data key changed") }
 	default:
 		src = item.st.source(ctx)
 	}
 	vid, now := c.ids.NextID(), c.now()
-	p, err := c.checkWrite(ctx, vid, file, nil, mediaType, note, &src, now)
+	p, err := c.checkWrite(ctx, vid, file, nil, &mediaType, note, &src, now)
 	if err != nil {
 		return err
 	}
@@ -1646,7 +1646,8 @@ func sqlarSource(ctx context.Context, path string) (items []importItem, closer f
 	if key == "" {
 		key = "NULL"
 	}
-	rows, err := conn.QueryContext(ctx, "SELECT name, mode, mtime, sz, typeof(data), "+key+" FROM sqlar ORDER BY name")
+	// in the order of the names' bytes, whatever collation the archive declares: the IDs are drawn in this order
+	rows, err := conn.QueryContext(ctx, "SELECT name, mode, mtime, sz, typeof(data), "+key+" FROM sqlar ORDER BY name COLLATE BINARY")
 	if err != nil {
 		return nil, nil, err
 	}

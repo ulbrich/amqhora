@@ -1,4 +1,5 @@
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/testing.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'example_container.dart';
@@ -9,8 +10,8 @@ void main() {
     final fresh = buildExampleInMemory();
     try {
       expect(
-        asset.maintenance.dump(),
-        fresh.maintenance.dump(),
+        dumpForTesting(asset),
+        dumpForTesting(fresh),
         reason: 'Run "dart run tool/build_example_container.dart" after changing example_content.dart',
       );
       expect(asset.info.containerId, fresh.info.containerId);

@@ -1,4 +1,4 @@
-.PHONY: help setup doctor check schema-sync schema-check schema-lock spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall amqhorad-lint amqhorad-test amqhorad-build amqhorad-litmus kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
+.PHONY: help setup doctor check test schema-sync schema-check schema-lock spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall amqhorad-lint amqhorad-test amqhorad-build amqhorad-litmus kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench clean
 
 default: help
 
@@ -56,6 +56,8 @@ doctor: ## Show the versions of all tools this repository uses
 
 check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test amqhorad-lint amqhorad-test kotlin-lint kotlin-test conformance-cross example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin, the command line, the server and the example app
 
+test: check
+
 schema-sync: ## Copy schema/amqhora-1.sql into SPECIFICATION.md and the implementations
 	scripts/schema-sync.sh
 
@@ -109,11 +111,16 @@ rust-lint: ## Check the Rust crate's formatting and run clippy
 rust-test: ## Run the Rust tests, including all conformance tests
 	cd impl/rust && cargo test
 
-cli-lint: ## Check the amqhora command line's formatting and run clippy
+# media-types/ is the media-type guess the command line shares with amqhorad;
+# it builds into cli/target, so that it needs no target folder of its own
+cli-lint: ## Check the formatting of the amqhora command line and of media-types/, and run clippy on both
 	cd cli && cargo fmt --check
 	cd cli && cargo clippy --all-targets -- -D warnings
+	cd media-types && cargo fmt --check
+	cd media-types && cargo clippy --all-targets --target-dir ../cli/target -- -D warnings
 
-cli-test: ## Run the amqhora command line's tests against the built binary
+cli-test: ## Run the amqhora command line's tests against the built binary, and those of media-types/
+	cd media-types && cargo test --target-dir ../cli/target
 	cd cli && cargo test
 
 cli-build: ## Build the amqhora command line (release) into cli/target/release/amqhora

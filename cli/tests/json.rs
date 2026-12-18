@@ -2,7 +2,7 @@
 
 mod common;
 
-use amqhora::{Id, NodeOptions, VersionOptions};
+use amqhora::{FileOptions, Id, VersionOptions};
 use common::*;
 
 #[test]
@@ -81,13 +81,10 @@ fn sealed_names_while_locked() {
     let c = e.container();
     c.encryption().add_key(&[7; 32], "test").unwrap();
     let id = c
-        .create_file_with_content(
+        .create_file(
             Id::ROOT,
             "hidden name",
-            b"x",
-            "text/plain",
-            NodeOptions::new().sealed_name(true),
-            VersionOptions::new(),
+            FileOptions::new().sealed_name(true).content(b"x").version(VersionOptions::new().media_type("text/plain")),
         )
         .unwrap();
     drop(c);

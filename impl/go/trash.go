@@ -16,6 +16,11 @@ func (c *Container) Trash() Trash { return Trash{c} }
 // KeepAll as a file's KeepCopies keeps every version: nothing is pruned.
 const KeepAll = -1
 
+// DefaultKeepCopies is the KeepCopies of a new file: three previous versions
+// per branch. Folders and the root keep 0. The schema's column default is 0,
+// so a file inserted with plain SQL that leaves keep_copies out keeps none.
+const DefaultKeepCopies = 3
+
 // DeleteVersion moves one version of a file to the trash. It returns
 // ErrInTrash if the version is there already or the file is in the trash,
 // ErrNotWritable for a read-only file, and ErrIsHead for the current version.
@@ -81,11 +86,11 @@ func (c *Container) checkRestoreVersion(ctx context.Context, file, version ID) e
 }
 
 // SetKeepCopies sets how many previous versions per branch a file keeps
-// (KeepAll: every version) and prunes the others at once. A new file keeps 0:
-// only the current version and the tip of every branch. Every Write and Revert
-// prunes too. The current version, the branch tips and versions in the trash
-// are never pruned. Like a content change, it needs a writable file outside
-// the trash. A negative number other than KeepAll returns ErrInvalidArgument.
+// (KeepAll: every version) and prunes the others at once. A new file keeps
+// DefaultKeepCopies; 0 keeps only the current version and the tip of every
+// branch. Every Write and Revert prunes too. The current version, the branch
+// tips and versions in the trash are never pruned. Like a content change, it
+// needs a writable file outside the trash. A negative number other than KeepAll returns ErrInvalidArgument.
 func (c *Container) SetKeepCopies(ctx context.Context, file ID, copies int) error {
 	if copies < 0 && copies != KeepAll {
 		return invalidArgument("keep copies %d is negative", copies)

@@ -347,7 +347,7 @@ fn textual_media_type(media_type: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Container, CreateOptions, Id, VersionOptions};
+    use crate::{Container, CreateOptions, FileOptions, Id, VersionOptions};
 
     // The search index works on the library's own connection, which has the
     // settings of rule R10: defensive (shadow tables cannot be written with
@@ -355,8 +355,8 @@ mod tests {
     #[test]
     fn search_under_the_r10_settings() {
         let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-        let f = c.create_file(Id::ROOT, "a.txt").unwrap();
-        c.write(f, b"hello world", "text/plain", VersionOptions::new()).unwrap();
+        let f = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
+        c.write(f, b"hello world", VersionOptions::new().media_type("text/plain")).unwrap();
         let trusted: i64 = c.guard().unwrap().conn.query_row("PRAGMA trusted_schema", [], |r| r.get(0)).unwrap();
         assert_eq!(trusted, 0);
         let hits = c.search().query("world", super::DEFAULT_SEARCH_LIMIT).unwrap();

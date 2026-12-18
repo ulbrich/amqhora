@@ -25,7 +25,7 @@ private fun mediaTypeFrom(f: MediaTypeOf, path: String): String {
 }
 
 /**
- * [Container.import], in two passes as [Container.createFileFrom]: the target's checks in a read transaction and what
+ * [Container.import], in two passes as [Container.createFile] with a stream: the target's checks in a read transaction and what
  * the archive declares; then, without the lock, the content of every file read, inflated and hashed into a staging
  * table, one piece at a time; then, in one write transaction, the target checked again and the entries imported in
  * order, each with its checks. Reading an entry may fail (a damaged entry, an I/O error): the failure is kept and
@@ -91,7 +91,7 @@ internal fun Container.importFrom(path: Path, format: Archive, into: Id, options
                             // content of one chunk at most was read before the version's ID, larger content once
                             // its checks passed
                             if (size <= t.chunkSize) content.failure?.let { throw it }
-                            val note = VersionOptions(sealed = sealed)
+                            val note = VersionOptions(sealing = if (sealed) Sealing.SEALED else Sealing.PLAIN)
                             t.withNewId { u, vid, now ->
                                 u.writeBody(file, size, mediaTypes[k], note, content.source, vid, now)
                             }
@@ -492,7 +492,9 @@ private class SqlarSource(
                 val items = ArrayList<ImportItem>()
                 val rows = ArrayList<SqlarRow>()
                 val cols = listOf("name", "mode", "mtime", "sz", "typeof(data)", rowid ?: "NULL")
-                db.prepareStatement(typedQuery(cols, "FROM sqlar ORDER BY name")).use { st ->
+                // in the order of the names' bytes, whatever collation the archive declares: the IDs are drawn in
+                // this order
+                db.prepareStatement(typedQuery(cols, "FROM sqlar ORDER BY name COLLATE BINARY")).use { st ->
                     st.eachRow(cols.size) { r ->
                         val item = sqlarItem(r) ?: return@eachRow
                         items.add(item)

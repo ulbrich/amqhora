@@ -89,7 +89,7 @@ func TestNextLabelWithManyTombstones(t *testing.T) {
 		}
 		switch r := rng.IntN(10); {
 		case r < 6 || len(versions) == 0:
-			v := get[ID](t)(c.Write(ctx, file, []byte(fmt.Sprint(step)), "text/plain"))
+			v := get[ID](t)(c.Write(ctx, file, Bytes([]byte(fmt.Sprint(step))), WithMediaType("text/plain")))
 			if got := get[Version](t)(c.Version(ctx, v)).Label; got != want {
 				t.Fatalf("step %d: written %q, want %q", step, got, want)
 			}
@@ -111,7 +111,7 @@ func TestNextLabelWithManyTombstones(t *testing.T) {
 	}
 	start := time.Now()
 	for range 50 {
-		get[ID](t)(c.Write(ctx, file, []byte("x"), "text/plain"))
+		get[ID](t)(c.Write(ctx, file, Bytes([]byte("x")), WithMediaType("text/plain")))
 	}
 	t.Logf("50 writes with 20,000 tombstones: %v", time.Since(start))
 }

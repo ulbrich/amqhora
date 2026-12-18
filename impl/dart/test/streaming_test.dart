@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/testing.dart';
 import 'package:amqhora/src/testing.dart' show connectionForTesting;
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
@@ -21,7 +22,7 @@ void main() {
   setUp(() {
     dir = Directory.systemTemp.createTempSync('amqhora_test_');
     path = p.join(dir.path, 's.amqhora');
-    c = createContainer(path, chunkSize: 4, argon2MemoryKiB: 8, argon2Passes: 1);
+    c = createContainerForTesting(path, chunkSize: 4, argon2MemoryKiB: 8, argon2Passes: 1);
   });
   tearDown(() {
     c.close();
@@ -79,7 +80,7 @@ void main() {
     });
 
     test('the reader notices content that went', () {
-      final f = c.createFileWithContent('a', text, mediaType: 'text/plain');
+      final f = c.createFile('a', content: text, mediaType: 'text/plain');
       final r = c.openReader(f);
       r.nextChunk();
       c.encryption.addPassword('pw');
@@ -123,7 +124,7 @@ void main() {
     test('takeCheck of sealed content', () {
       c.encryption.addPassword('pw');
       final f = c.createFile('a');
-      c.write(f, text, mediaType: 'text/plain', sealed: true);
+      c.write(f, text, mediaType: 'text/plain', sealing: Sealing.sealed);
       final r = c.openReader(f);
       final check = r.takeCheck()!;
       final parts = chunks(r);
@@ -138,7 +139,7 @@ void main() {
   });
 
   group('writes with the app rows', () {
-    test('writeStreamWith commits app rows with the version', () async {
+    test('the transaction callback commits app rows with the version', () async {
       final app = c.openAppDatabase();
       addTearDown(app.close);
       app.execute(
@@ -148,48 +149,78 @@ void main() {
         for (final r in app.select('SELECT tag FROM x_test_tags ORDER BY tag')) r['tag'] as String,
       ];
 
-      final (f, v) = await c.createFileFromWith('a', Stream.value(text), mediaType: 'text/plain', (tx, f, v) {
-        tx.setKeepCopies(f, null);
-        tx.execute("INSERT INTO x_test_tags VALUES (?, 'first')", [v.bytes]);
-        return v;
-      });
-      expect(c.node(f)!.head, v);
-      expect(c.node(f)!.keepCopies, isNull);
-      final (v2, n) = await c.writeStreamWith(
+      late VersionId v;
+      final f = await c.createFileFrom(
+        'a',
+        Stream.value(text),
+        mediaType: 'text/plain',
+        transaction: (tx) {
+          tx.setKeepCopies(tx.file, null);
+          tx.execute("INSERT INTO x_test_tags VALUES (?, 'first')", [tx.version.bytes]);
+          v = tx.version;
+        },
+      );
+      expect(c.node(f).head, v);
+      expect(c.node(f).keepCopies, isNull);
+      var n = 0;
+      final v2 = await c.writeFrom(
         f,
         Stream.value(utf8.encode('more')),
         mediaType: 'text/plain',
-        (tx, v) => tx.execute("INSERT INTO x_test_tags VALUES (?, 'second')", [v.bytes]),
+        transaction: (tx) => n = tx.execute("INSERT INTO x_test_tags VALUES (?, 'second')", [tx.version.bytes]),
       );
-      expect((c.node(f)!.head, n), (v2, 1));
+      expect((c.node(f).head, n), (v2, 1));
+      expect(tags(), ['first', 'second']);
+      // also with bytes, and in a new file's first version
+      final g = c.createFile(
+        'g',
+        content: utf8.encode('new'),
+        transaction: (tx) => tx.execute("INSERT INTO x_test_tags VALUES (?, 'new file')", [tx.version.bytes]),
+      );
+      final v3 = c.write(
+        g,
+        utf8.encode('bytes'),
+        transaction: (tx) => tx.execute("INSERT INTO x_test_tags VALUES (?, 'bytes')", [tx.version.bytes]),
+      );
+      expect(c.version(v3).mediaType, 'application/octet-stream');
+      expect(tags(), ['bytes', 'first', 'new file', 'second']);
+      expect(() => c.write(g, [1], transaction: (tx) => throw ArgumentError('no')), throwsArgumentError);
+      expect(c.node(g).head, v3);
+      c.trash.delete(g);
+      c.trash.empty();
       expect(tags(), ['first', 'second']);
 
       // an exception in the callback rolls the version back too
       AmqhoraWriteTransaction? kept;
       await expectLater(
-        c.writeStreamWith(f, Stream.value(utf8.encode('gone')), mediaType: 'text/plain', (tx, v) {
-          kept = tx;
-          tx.execute("INSERT INTO x_test_tags VALUES (?, 'third')", [v.bytes]);
-          throw ArgumentError('no');
-        }),
+        c.writeFrom(
+          f,
+          Stream.value(utf8.encode('gone')),
+          mediaType: 'text/plain',
+          transaction: (tx) {
+            kept = tx;
+            tx.execute("INSERT INTO x_test_tags VALUES (?, 'third')", [tx.version.bytes]);
+            throw ArgumentError('no');
+          },
+        ),
         throwsArgumentError,
       );
-      expect(c.node(f)!.head, v2);
+      expect(c.node(f).head, v2);
       expect(tags(), ['first', 'second']);
       // the transaction is over once the callback returns
       expect(() => kept!.execute('SELECT 1'), throwsStateError);
 
       // a callback that returns a Future would run outside the transaction
       await expectLater(
-        c.writeStreamWith(f, Stream.value(utf8.encode('x')), mediaType: 'text/plain', (tx, v) async => 1),
+        c.writeFrom(f, Stream.value(utf8.encode('x')), mediaType: 'text/plain', transaction: (tx) async {}),
         throwsArgumentError,
       );
-      expect(c.node(f)!.head, v2);
+      expect(c.node(f).head, v2);
 
       // the checks of setKeepCopies, and only the app's tables
       final other = c.createFolder('folder');
       await expectLater(
-        c.writeStreamWith(f, Stream.value([1]), mediaType: 'text/plain', (tx, _) => tx.setKeepCopies(other, null)),
+        c.writeFrom(f, Stream.value([1]), mediaType: 'text/plain', transaction: (tx) => tx.setKeepCopies(other, null)),
         throwsAmqhora(AmqhoraErrorCode.notAFile),
       );
       for (final sql in [
@@ -209,22 +240,25 @@ void main() {
         'DELETE FROM temp.sqlite_master',
       ]) {
         await expectLater(
-          c.writeStreamWith(f, Stream.value([1]), mediaType: 'text/plain', (tx, _) => tx.execute(sql)),
+          c.writeFrom(f, Stream.value([1]), mediaType: 'text/plain', transaction: (tx) => tx.execute(sql)),
           throwsArgumentError,
           reason: sql,
         );
       }
-      expect(c.node(f)!.head, v2);
-      expect(c.node(f)!.name, 'a');
+      expect(c.node(f).head, v2);
+      expect(c.node(f).name, 'a');
       expect(c.versions(f), hasLength(2));
       expect(connectionFlags(c), (foreignKeys: 1, ignoreChecks: 0));
 
       // reading any table, and the library's own statements afterwards
-      final (_, changed) = await c.writeStreamWith(
+      var changed = 0;
+      await c.writeFrom(
         f,
         Stream.value(utf8.encode('y')),
         mediaType: 'text/plain',
-        (tx, _) => tx.execute("UPDATE x_test_tags SET tag = tag || '!' WHERE version_id IN (SELECT id FROM versions)"),
+        transaction: (tx) => changed = tx.execute(
+          "UPDATE x_test_tags SET tag = tag || '!' WHERE version_id IN (SELECT id FROM versions)",
+        ),
       );
       expect(changed, 2);
       c.rename(f, 'b');
@@ -236,21 +270,28 @@ void main() {
         ..close();
       c.close();
       final i = await AmqhoraIsolate.open(path);
-      final (f, v) = await i.createFileFromWith('a', Stream.value(text), mediaType: 'text/plain', (tx, f, v) {
-        tx.execute("INSERT INTO x_test_tags VALUES (?, 'first')", [v.bytes]);
-        return v;
-      });
-      final (v2, n) = await i.writeStreamWith(
+      final f = await i.createFileFrom(
+        'a',
+        Stream.value(text),
+        mediaType: 'text/plain',
+        transaction: (tx) => tx.execute("INSERT INTO x_test_tags VALUES (?, 'first')", [tx.version.bytes]),
+      );
+      final v = (await i.node(f)).head;
+      final v2 = await i.writeFrom(
         f,
         Stream.value([1]),
         mediaType: 'text/plain',
-        (tx, v) => tx.execute("INSERT INTO x_test_tags VALUES (?, 'second')", [v.bytes]),
+        transaction: (tx) => tx.execute("INSERT INTO x_test_tags VALUES (?, 'second')", [tx.version.bytes]),
       );
-      expect(n, 1);
       expect(v2, isNot(v));
-      expect((await i.node(f))!.head, v2);
+      expect((await i.node(f)).head, v2);
       await expectLater(
-        i.writeStreamWith(f, Stream.value([2]), mediaType: 'text/plain', (tx, _) => tx.execute('DELETE FROM nodes')),
+        i.writeFrom(
+          f,
+          Stream.value([2]),
+          mediaType: 'text/plain',
+          transaction: (tx) => tx.execute('DELETE FROM nodes'),
+        ),
         throwsArgumentError,
       );
       await i.close();

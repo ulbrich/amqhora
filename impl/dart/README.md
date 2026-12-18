@@ -31,14 +31,20 @@ void main() {
   final c = createContainer('notes.amqhora'); // openContainer for an existing file
   try {
     final docs = c.createFolder('Docs'); // in the root
-    final readme = c.createFile('readme.md', into: docs);
+    final readme = c.createFile(
+      'readme.md',
+      into: docs,
+      content: utf8.encode('# Notes'), // the first version, in the same transaction
+      mediaType: 'text/markdown',
+      comment: 'First draft',
+    );
 
-    c.setKeepCopies(readme, null); // keep every version; the default keeps only the newest per branch
-    final v1 = c.write(readme, utf8.encode('# Notes'), mediaType: 'text/markdown', comment: 'First draft');
-    c.write(readme, utf8.encode('# Notes\n\nMilk.'), mediaType: 'text/markdown');
+    c.setKeepCopies(readme, null); // keep every version; a new file keeps 3 per branch
+    final v1 = c.node(readme).head!; // NOT_FOUND for an unknown ID
+    c.write(readme, utf8.encode('# Notes\n\nMilk.')); // the media type stays text/markdown
     print(utf8.decode(c.read(readme)!)); // null while a file has no content
     c.setHead(readme, v1); // back to "1"
-    c.write(readme, utf8.encode('# Ideas'), mediaType: 'text/markdown'); // a branch: "1.1.1"
+    c.write(readme, utf8.encode('# Ideas'), author: 'Jane'); // a branch: "1.1.1"
     print(c.versions(readme).map((v) => v.label)); // (1, 2, 1.1.1)
 
     c.trash.delete(docs); // to the trash, with everything in it
@@ -58,18 +64,20 @@ void main() {
 }
 ```
 
-`createFileWithContent` creates a file with its first version in one
-transaction, so a failed write leaves no empty file behind;
-`createFileFrom` does the same with content from a `Stream<List<int>>`, as
-`writeStream` writes it; both return the new file's ID.
+Two verbs write content, each in two forms: `createFile` makes a file, and
+with `content:` also its first version, in one transaction, so a failed
+write leaves no empty file behind; `write` adds a version. Both take bytes
+(`List<int>`) and are synchronous; `createFileFrom` and `writeFrom` take a
+`Stream<List<int>>` and return a `Future`, as a synchronous call cannot read
+a stream. `createFile` and `createFileFrom` return the new file's ID (its
+first version is its head), `write` and `writeFrom` the new version's.
 
 ## API groups
 
 The tree and the content are methods of `AmqhoraContainer`: `createFolder`,
-`createFile`, `createFileWithContent`, `createFileFrom`,
-`createFileFromWith`, `rename`, `move`, `copy`, `node`, `role` (the app's
-role of a node, if any), `root`, `children`, `nodeAt`, `pathOf`,
-`setWritable`, `setDeletable`, `write`, `writeStream`, `writeStreamWith`,
+`createFile`, `createFileFrom`, `rename`, `move`, `copy`, `node`, `role`
+(the app's role of a node, if any), `root`, `children`, `nodeAt`, `pathOf`,
+`setWritable`, `setDeletable`, `write`, `writeFrom`,
 `read`, `openRead` (a byte range as a `Stream`), `openReader` (the same,
 pulled chunk by chunk), `version`,
 `versions`, `setHead`, `revert`, `setKeepCopies`, `merge`,
@@ -83,6 +91,30 @@ a new name is `newName:` (`rename` takes it positionally, as it is its only
 argument); a version is positional (`setHead(file, version)`,
 `revert(file, version)`, `trash.deleteVersion(file, version)`).
 
+`node`, `nodeAt` and `version` throw `NOT_FOUND` where there is no such
+node or version, as in the other libraries; `node` also finds a node in the
+trash, `nodeAt` does not. Lookups of what may be missing return `null`:
+`read` of a file without content, `role`, and the `get` of properties,
+extensions and previews.
+
+The options of a new version are named arguments of `write`, `writeFrom`,
+`createFile` (with `content:`) and `createFileFrom`: `mediaType:` (by
+default the media type of the file's current version, or
+`application/octet-stream` for a file without one), `comment:`, `author:`,
+`sealing:` and `transaction:`. `createFile` without content takes none of
+them (an `ArgumentError`), so a callback is never skipped. `revert` takes
+`comment:`, `author:` and `sealing:` only: its media type is the old
+version's.
+
+Every operation that adds a version (`write`, `writeFrom`, `createFile`
+with content, `createFileFrom`, `revert`) takes `sealing:`, a `Sealing`. The default, `Sealing.likeCurrent`,
+seals the new version if the file's current version is sealed, so writing
+over sealed content needs the key; a new file gets a plain version, and
+`revert` also seals the copy of a sealed version. `Sealing.sealed` always
+seals, `Sealing.plain` always stores plain content, also over sealed
+content. A streamed write decides when its checks first run, before it
+reads the stream; a default media type is taken when the version is made.
+
 `openReader` reads what `openRead` streams, for a caller that pulls:
 `nextChunk()` hands over each chunk as it was read, without a copy, and
 `null` at the end; `readInto(buffer)` copies; the two mix. Reading the whole
@@ -93,22 +125,25 @@ costs about as much as reading, so a server can hash on another isolate
 while it sends the chunks. It gives `null` for a range, for a file without
 content and once the reader has read.
 
-`writeStreamWith` and `createFileFromWith` are `writeStream` and
-`createFileFrom` with a callback that runs in the transaction that makes the
-version, after it, with its ID (and the file's): what it writes commits with
-the version, or neither does. An exception of the callback rolls everything
-back and comes through; the callback must be synchronous, and must not call
-the container (an `ArgumentError`, which fails the write even if the callback
-catches it). Its `AmqhoraWriteTransaction` offers
-`execute(sql, parameters)` and `setKeepCopies(file, copies)` with its usual
-checks:
+`transaction:` is a callback that runs in the transaction that makes the
+version, after it: what it writes commits with the version, or neither
+does. It works with bytes and with streams. An exception of the callback
+rolls everything back and comes through; the callback must be synchronous,
+and must not call the container (an `ArgumentError`, which fails the write
+even if the callback catches it). It returns nothing: a value reaches the
+caller through a variable the closure captures (on `AmqhoraIsolate` the
+callback runs on the container's isolate, so only what it writes to the
+database comes back). Its `AmqhoraWriteTransaction` names the `file` and
+the new `version`, and offers `execute(sql, parameters)` and
+`setKeepCopies(file, copies)` with its usual checks:
 
 ```dart
-final (version, _) = await c.writeStreamWith(
+final version = await c.writeFrom(
   file,
   File('report.pdf').openRead(),
   mediaType: 'application/pdf',
-  (tx, version) => tx.execute('INSERT INTO x_acme_reviews (version_id, state) VALUES (?, ?)', [version.bytes, 'open']),
+  transaction: (tx) =>
+      tx.execute('INSERT INTO x_acme_reviews (version_id, state) VALUES (?, ?)', [tx.version.bytes, 'open']),
 );
 ```
 
@@ -140,16 +175,20 @@ later `execute` and `setKeepCopies` is refused (an `ArgumentError`), and the
 write fails.
 
 Opcode names, flag bits and the shape of a recursive query in `EXPLAIN` are
-SQLite internals that a release may change, so the guard runs only on the
-SQLite release series its tests passed on: 3.54 (`guardSqliteSeries` in
-`lib/src/streaming.dart`; any 3.54.x will do). On another version,
-`sqlite_version()` of the connection, every `execute` is an `ArgumentError`
-naming both versions, and the write changes nothing. So use the SQLite that
-`package:sqlite3` downloads, as this package does (see "Platform notes"),
-not the system's library, whose version is the system's.
-A test fails when the SQLite of the test run is of another series: after an
-upgrade, run the guard's tests (`test/write_guard_test.dart`) on it, check
-the opcodes against SQLite's release notes, then change the constant.
+SQLite internals that a release may change. So on its first statement in an
+isolate the guard checks itself: it classifies a fixed set of probe
+statements on a private database in memory, at least one for each rule it
+reads from a program and for the cases it lets through (a recursive query
+with and without `RECURSIVE`, each use of a virtual table, the search index,
+a view, `temp`, a trigger's own write of `sqlite_sequence`, a write of a
+core table, foreign key actions; reads and writes of `x_…` tables, an
+`AUTOINCREMENT` key, a plain `WITH`, window functions). If it classifies
+every probe as expected, it trusts what it reads from this SQLite, whatever
+its version, the system's library included. If not, every `execute` is an
+`ArgumentError` naming the probe it misread, and the write changes nothing.
+The probes are `_guardProbes` in `lib/src/streaming.dart`;
+`test/write_guard_test.dart` runs them, and also turns each one's
+expectation around to see the self-test fail.
 
 | Group | Methods |
 |---|---|
@@ -161,14 +200,23 @@ the opcodes against SQLite's release notes, then change the constant.
 | `signatures` | `signVersion`, `signContainer` (with an `AmqhoraSigningKey`), `verify`, `all`, `ofVersion` |
 | `extensions` | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables |
 | `search` | `query`, `refresh`, `drop` |
-| `maintenance` | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage`, `dump` |
+| `maintenance` | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage` |
 | `exchange` | `exportTo`, `importFrom`: folders, ZIP files and SQLite Archives |
 
 `createContainer` and `openContainer` work on files by path;
 `AmqhoraContainer.create` and `.open` take any database of `package:sqlite3`,
-for example one in memory. Both take a `Clock`, an `IdSource` and a
-`RandomSource`, which the conformance tests replace. IDs are `NodeId` and
-`VersionId` (UUIDv7); times are UTC.
+for example one in memory. IDs are `NodeId` and `VersionId` (UUIDv7);
+times are UTC.
+
+Tests and benchmarks import `package:amqhora/testing.dart`, which apps do not
+need. Its `createContainerForTesting`, `openContainerForTesting`,
+`createContainerOnDatabaseForTesting` and
+`openContainerOnDatabaseForTesting` take the ordinary parameters and fix the
+clock (`clock`), the ID source (`ids`), the random source (`random`) and the
+Argon2id cost of new passwords (`argon2MemoryKiB`, `argon2Passes`; lower it
+only in tests, the cost is stored with each password), so that the same steps
+give the same bytes. `dumpForTesting` gives a container's state in the
+canonical form of the conformance tests.
 
 `openContainer(path, readOnly: true)` opens the file read-only (and sets
 `PRAGMA query_only`): every operation that writes fails with
@@ -222,6 +270,13 @@ connections the same setting.
 
 ## Concurrency
 
+The API is synchronous. In an app with a UI, run the container on an
+isolate of its own with `AmqhoraIsolate`, so that large reads and writes,
+imports and Argon2id do not drop frames. The details below explain what you
+may observe.
+
+### Details
+
 - The API is synchronous, like `package:sqlite3`: every call does its file
   I/O, hashing and encryption on the calling isolate.
 - `AmqhoraIsolate` runs a container on a long-lived isolate of its own and
@@ -229,17 +284,17 @@ connections the same setting.
   with a UI, where a large read or write, an import or Argon2id would drop
   frames; a command-line tool or server code that may block needs no
   isolate. Open with `AmqhoraIsolate.open`, `.create`, or `.spawn` with a
-  function that opens the container on the new isolate (clock, ID and
-  random sources are given there). Errors come back as the same
+  function that opens the container on the new isolate (tests fix the
+  clock and the sources there, with `package:amqhora/testing.dart`). Errors come back as the same
   exceptions, `AmqhoraException` with the same code. Each call is a
   message to the other isolate and back, so batch many small reads into
   one `run((c) => c.readTransaction(() => …))`; the function must be
   sendable (a top-level function, or a closure that captures only data).
-  `openRead`, `writeStream` and `createFileFrom` stream one piece at a
+  `openRead`, `writeFrom` and `createFileFrom` stream one piece at a
   time between the isolates. A `sodium:` given to `open` or `create` also
   hashes on the new isolate.
 - Calls start in the order they are made. A synchronous call finishes
-  before the next starts; an asynchronous one (`openRead`, `writeStream`,
+  before the next starts; an asynchronous one (`openRead`, `writeFrom`,
   `createFileFrom`, an `async` action of `run`) lets later calls run while
   it waits, so await a call before the next where order matters.
 - `close` lets the synchronous calls made before it finish; calls still
@@ -249,7 +304,7 @@ connections the same setting.
   If closing the container fails, `close` throws that error once the
   isolate has ended. An action or result that cannot be sent fails its own
   call with an `ArgumentError`, and the container goes on serving.
-  `writeStream` or `createFileFrom` that fails before it reads its stream
+  `writeFrom` or `createFileFrom` that fails before it reads its stream
   (a check failed) listens to the stream and cancels it, so its source is
   told.
 - `AmqhoraIsolate.inline` gives the same API on the calling isolate, for
@@ -265,7 +320,7 @@ connections the same setting.
   content between events but makes its version in one synchronous step.
   Several isolates have several connections, which SQLite already lets
   write only one at a time. Batch writes that belong together into one
-  operation (`createFileWithContent`, `importFrom`) instead.
+  operation (`createFile` with content, `importFrom`) instead.
 - A container belongs to one isolate. Each keeps its prepared statements
   and, while unlocked, the data key until `close`; call `close` also when
   the container does not own the database. `close` wipes the key, and every
@@ -320,7 +375,7 @@ container in memory has no file to connect to (`StateError`).
   the row that refers to it: if the process stops in between, a file without
   a row is left, which a clean-up at start can find; the reverse cannot
   happen. Rows that belong to a new version can commit with it instead:
-  `writeStreamWith` and `createFileFromWith` (see "API groups").
+  the `transaction:` callback of `write` and its kin (see "API groups").
 - **One writer at a time.** Reads on both sides run in parallel; a write
   waits for the other side's write, up to the busy timeout. A streamed write
   stores its content in one transaction at the end, and your writes wait for
@@ -356,13 +411,14 @@ connection"](../../SPECIFICATION.md#extensions).
   macOS and iOS, OpenSSL's `libcrypto` on Linux and Android), else libsodium,
   else `package:crypto`. The choice is made once, on first use.
 - **SQLite.** Use the library `package:sqlite3` downloads, the one this
-  package is built and tested with: SQLite 3.54 with `sqlite3` 3.9. Keep
-  the app's `sqlite3` on a release that downloads SQLite 3.54 (the
-  `CHANGELOG` of `package:sqlite3` names the SQLite of each release), since
-  the guard of `writeStreamWith` and `createFileFromWith` runs only on that
-  series. Do not switch to the system's library (`source: system` in the
-  app's hook options): its version differs between systems, so the guard
-  refuses callback SQL there, and its compile-time options differ too.
+  package is built and tested with: SQLite 3.54 with `sqlite3` 3.9. Another
+  release, or the system's library (`source: system` in the app's hook
+  options), works as far as its SQLite does: the guard of
+  `transaction:` callback checks on first use with its
+  probe statements that it reads that SQLite's programs right, and refuses
+  callback SQL if not. The system's library differs between systems, in
+  version and in compile-time options (a SQLite without FTS5 fails the
+  probes, and has no search), so the downloaded one is the safer choice.
 - **SQLite limits.** Opening applies `SQLITE_DBCONFIG_DEFENSIVE` always, and
   the `sqlite3_limit()` values of rule R10 only with a SQLite library that
   exports `sqlite3_limit`. The one `package:sqlite3` downloads does not, so
@@ -379,9 +435,10 @@ make dart-analyze    # dart format and dart analyze --fatal-infos
 ```
 
 `test/conformance_test.dart` runs every case in
-[`../../conformance/`](../../conformance/README.md). Tests reach the
-library's test hooks through `package:amqhora/src/testing.dart`, which the
-public library does not export; `test/merge_reference.dart` holds the
+[`../../conformance/`](../../conformance/README.md). Tests fix the clock and
+the sources through `package:amqhora/testing.dart`, and reach the library's
+internal hooks through `package:amqhora/src/testing.dart`; the public
+library exports neither; `test/merge_reference.dart` holds the
 straightforward algorithms that the merge's faster ones are compared with.
 
 ## Example app

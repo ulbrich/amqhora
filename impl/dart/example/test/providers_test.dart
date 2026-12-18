@@ -2,7 +2,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
 // ignore: implementation_imports, the hook that makes closing fail
@@ -24,7 +23,7 @@ void main() {
   test('a preview of a version that is not there fails with NOT_FOUND', () async {
     final c = AmqhoraIsolate.inline(buildExampleInMemory());
     addTearDown(c.close);
-    final file = (await c.nodeAt('README.md'))!.id;
+    final file = (await c.nodeAt('README.md')).id;
     await expectLater(
       loadPreview(c, file, VersionId.parse('00000000-0000-0000-0000-0000000000ff')),
       throwsA(isA<AmqhoraException>().having((e) => e.code, 'code', AmqhoraErrorCode.notFound)),
@@ -74,12 +73,8 @@ void main() {
   test("the user's file opens read-only on its own isolate; previews read only what they show", () async {
     final path = '${dir.path}/big.amqhora';
     final c = createContainer(path);
-    final file = c.createFileWithContent(
-      'big.txt',
-      Uint8List.fromList(utf8.encode('x' * (previewTextBytes * 3))),
-      mediaType: 'text/plain',
-    );
-    final head = c.node(file)!.head!;
+    final file = c.createFile('big.txt', content: utf8.encode('x' * (previewTextBytes * 3)), mediaType: 'text/plain');
+    final head = c.node(file).head!;
     c.close();
 
     final opened = await openSource(LocalFile(path));

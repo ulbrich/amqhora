@@ -18,33 +18,71 @@ make amqhorad-build    # amqhorad/target/release/amqhorad
 ```sh
 export AMQHORAD_ACCESS_KEY=mykey AMQHORAD_SECRET_KEY=mysecret
 amqhorad --data ./buckets                     # http://127.0.0.1:9000
-amqhorad --data ./buckets --listen 0.0.0.0:9000
-amqhorad --data ./buckets --anonymous         # no keys: anyone who reaches it may write
+amqhorad --data ./buckets --listen 0.0.0.0:9000 --sql
+amqhorad --data ./buckets --config amqhorad.toml
 ```
+
+On start it prints `amqhorad listening on http://ADDRESS`; Ctrl-C stops it
+after the requests in progress. `RUST_LOG=amqhorad=debug` logs more.
+
+### Options
+
+Five things are given when the server starts; everything else is in an
+optional configuration file.
 
 | Option | Environment | Meaning |
 |---|---|---|
 | `--data FOLDER` | `AMQHORAD_DATA` | The folder of the containers; made if missing |
 | `--listen ADDRESS` | `AMQHORAD_LISTEN` | Where to listen; default `127.0.0.1:9000`, port 0 picks a free one |
-| `--access-key KEY` | `AMQHORAD_ACCESS_KEY` | The access key every request is signed with |
-| `--secret-key SECRET` | `AMQHORAD_SECRET_KEY` | Its secret key |
-| `--config FILE` | `AMQHORAD_CONFIG` | Accounts and the passwords of encrypted buckets ("Accounts and encrypted buckets" below) |
-| `--anonymous` | | Serve without keys. Needed when no keys are given, so that this is never an accident; not together with accounts |
 | `--sql` | `AMQHORAD_SQL` | Serve SQL at `/sql/BUCKET` (off by default) |
-| `--no-wal` | `AMQHORAD_NO_WAL` | Keep the containers in the rollback journal while the server runs. By default they are in WAL mode, so that readers and the one writer do not wait for each other, and each is switched back when the server stops (R6). Without WAL, uploads next to SQL writes wait for seconds |
-| `--full-sync BOOL` | `AMQHORAD_FULL_SYNC` | Whether each commit waits until it is on the disk itself (default `true` on macOS). A plain `fsync` on macOS stops at the drive's cache, so a power failure can lose commits the server confirmed; a full sync takes milliseconds instead. Other systems ignore it |
-| `--readers N` | `AMQHORAD_READERS` | How many more connections each bucket opens for reads (default 4): a container has one connection behind one lock, so reads on it would wait for each other. They open in the background after the bucket opens |
-| `--sql-idle SECONDS` | `AMQHORAD_SQL_IDLE` | How long a stream's open transaction may wait for the next request before it is rolled back (default 10); an HTTP stream ends then. A bucket may lower it ("Limits" under "SQL") |
-| `--sql-tx-max SECONDS` | `AMQHORAD_SQL_TX_MAX` | How long a transaction may hold the bucket's writer before it is rolled back (default 60) |
-| `--sql-tasks N` | `AMQHORAD_SQL_TASKS` | How many blocking SQL tasks a bucket runs at once (default 8) |
-| `--sql-cursors N` | `AMQHORAD_SQL_CURSORS` | Open cursors per account, over WebSocket and HTTP together (default 64) |
-| `--ws-sockets N` | `AMQHORAD_WS_SOCKETS` | WebSockets per account (default 64) |
-| `--ws-idle SECONDS` | `AMQHORAD_WS_IDLE` | How long a WebSocket may send nothing before it is closed (default 300) |
-| `--ws-streams N` | `AMQHORAD_WS_STREAMS` | Streams per WebSocket (default 16) |
-| `--ws-cursors N` | `AMQHORAD_WS_CURSORS` | Open cursors per WebSocket (default 4) |
+| | `AMQHORAD_ACCESS_KEY`, `AMQHORAD_SECRET_KEY` | The keys of one account that may do everything. Only in the environment, so that the secret does not show in the list of processes |
+| `--config FILE` | `AMQHORAD_CONFIG` | The configuration file (below). Without it, every setting has its default |
 
-On start it prints `amqhorad listening on http://ADDRESS`; Ctrl-C stops it after the requests in progress. `RUST_LOG=amqhorad=debug`
-logs more.
+The server needs keys, accounts in the configuration file, or
+`anonymous = true` in it; without any of them it does not start, so that
+serving without keys is never an accident.
+
+### The configuration file
+
+The configuration file is TOML.
+[amqhorad.example.toml](amqhorad.example.toml) lists every key with its
+default and says what it does; copy it and keep what you change. Every key
+is optional. An unknown key, or a value of the wrong type, stops the server
+at start-up with an error that names the key and its line, so that a typo
+never passes for a default. The server reads the file only at start-up and
+only from `--config`: it never looks for one by itself, so the settings in
+force are those on its command line.
+
+**At the top**
+
+| Key | Default | Meaning |
+|---|---|---|
+| `anonymous` | `false` | Serve without keys: anyone who reaches the address may read and write every bucket. Not together with keys or accounts |
+| `[[accounts]]` | none | More accounts, each with its buckets and whether it may only read ("Accounts and encrypted buckets" below) |
+| `[buckets.NAME]` | none | The password of an encrypted bucket (the same section) |
+
+**`[containers]`**: how the server keeps the containers open.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `wal` | `true` | WAL mode while the server runs, so that readers and the one writer do not wait for each other; each container goes back to the rollback journal when the server stops (R6). With `false`, uploads next to SQL writes wait for seconds |
+| `full_sync` | `true` on macOS, else `false` | Whether each commit waits until it is on the disk itself. A plain `fsync` on macOS stops at the drive's cache, so a power failure can lose commits the server confirmed; a full sync takes milliseconds instead. Other systems ignore it |
+| `readers` | `4` | How many more connections each bucket opens for reads: a container has one connection behind one lock, so reads on it would wait for each other. They open in the background after the bucket opens |
+| `allow_plain` | `false` | In a bucket without a password, whether a new version over sealed content is written plain, with a warning in the log, instead of refused with 403 ("Accounts and encrypted buckets" below). It lowers that file's protection from then on |
+
+**`[sql]`**: the limits of SQL, each a whole number of at least 1; what
+the client sees when it reaches one is under "Limits" in "SQL".
+
+| Key | Default | Meaning |
+|---|---|---|
+| `idle_seconds` | `10` | How long a stream's open transaction may wait for the next request before it is rolled back; an HTTP stream ends then. A bucket may lower it |
+| `transaction_seconds` | `60` | How long a transaction may hold the bucket's writer before it is rolled back |
+| `tasks_per_bucket` | `8` | How many blocking SQL tasks a bucket runs at once |
+| `cursors_per_account` | `64` | Open cursors per account, over WebSocket and HTTP together |
+| `sockets_per_account` | `64` | WebSockets per account |
+| `socket_idle_seconds` | `300` | How long a WebSocket may send nothing before it is closed |
+| `streams_per_socket` | `16` | Streams per WebSocket |
+| `cursors_per_socket` | `4` | Open cursors per WebSocket |
 
 ### HTTPS
 
@@ -82,8 +120,8 @@ location / {
 
 ## Accounts and encrypted buckets
 
-The keys on the command line are one account that may do everything. A
-configuration file in TOML adds more, and gives buckets a password:
+The keys in the environment are one account that may do everything. The
+configuration file adds more, and gives buckets a password:
 
 ```toml
 [[accounts]]
@@ -126,8 +164,9 @@ given a password, gets it as its first key, labelled `amqhorad`. A container
 with keys must be unlocked by the password; if it is not, the bucket's
 requests fail and the log says why.
 
-The server writes as the [command line](../cli/README.md) does, "seal if
-unlocked, else plain":
+The server writes as the [command line](../cli/README.md) does: sealing is
+sticky, so a new version over sealed content is sealed too
+(SPECIFICATION.md 2.11).
 
 - **A bucket with a password** writes as `amqhora cp --seal` with the key
   at hand: new names and every new version are sealed, also a new version
@@ -135,13 +174,24 @@ unlocked, else plain":
 - **A bucket without a password on a container with keys** stays locked,
   and the server works as the command line without a key. What is plain it
   serves. Sealed content it cannot read: a GET of it (S3 and WebDAV), and
-  a copy from it, is refused with 403 (`AccessDenied` over S3) before the
-  answer begins. Listings leave sealed names out, and a key in or below a
+  a copy of it (CopyObject, UploadPartCopy, WebDAV COPY, and MOVE to
+  another bucket), is refused with 403 (`AccessDenied` over S3) before the
+  answer begins, within the bucket too. So is a copy of a folder with
+  sealed content or a sealed name anywhere in it. Listings leave sealed names out, and a key in or below a
   folder with sealed names needs the key, since only the key can compare
   names: 403, for reads and writes. A new version of a file whose current
-  version is sealed is written plain, and the log warns ("the version
-  before is sealed, but the server has not the bucket's password: this
-  version is not sealed"), as `cp` onto such a file does without a key.
+  version is sealed would have to be sealed, which the server cannot do,
+  so it is refused as `cp` onto such a file without a key is: 403
+  (`AccessDenied` over S3) for PUT, a multipart upload's completion,
+  CopyObject onto the file and WebDAV PUT, and the file keeps its
+  versions. A partial WebDAV PUT reads the sealed content first and is
+  refused for that. A WebDAV COPY or MOVE with `Overwrite: T` writes no
+  version: the file there goes to the trash, sealed as it is, and the copy
+  takes its place, as a DELETE and a PUT would. With `allow_plain = true`
+  under `[containers]` such a version is written plain instead, as `cp
+  --allow-plain` writes it, and the log warns ("the version before is
+  sealed, but the server has not the bucket's password: this version is
+  not sealed").
 
 What stays readable in an encrypted bucket's file:
 
@@ -190,8 +240,8 @@ aws --endpoint-url http://127.0.0.1:9000 s3api list-object-versions --bucket doc
 | Folders on the way | Made by the write and marked so (the node property `amqhorad.implicit`). An S3 delete that leaves one empty moves it to the trash, and so the empty ones above it, unless a WebDAV lock covers it or it is protected against deletion. One that stays empty otherwise (after a WebDAV DELETE or MOVE, which keep the folder they leave; under a lock) becomes an ordinary folder, which S3 lists as `a/b/` |
 | Key `a/b/` with no content | The folder `a/b` itself, which stays when it is empty. ListObjects and ListObjectVersions list it, the latter with one version whose ID is `null` |
 | PUT, CopyObject, CompleteMultipartUpload | A new version of the file |
-| Versions kept | As many before the current one as the file's `keep_copies` says (SPECIFICATION.md, section 2). A file the server makes keeps every version. The server does not change the setting of a file made elsewhere: one with the format's default, `0`, keeps only its current version, and a write by S3 or WebDAV removes the one before. ListObjectVersions shows only the versions that are there; a version ID that went is `NoSuchVersion` |
-| `Content-Type` | The version's media type, chosen as the command line chooses it: the one the request gives, else the current version's, else one guessed from the key's last part, else `application/octet-stream`. `application/octet-stream` and `binary/octet-stream` (which S3 clients send when they know no type; the AWS SDK for Rust always does), and a type the format refuses, count as none given |
+| Versions kept | As many before the current one as the file's `keep_copies` says (SPECIFICATION.md, section 2). A file the server makes keeps every version. The server does not change the setting of a file made elsewhere: one made by a library keeps 3 by default, and one set to `0` keeps only its current version, so a write by S3 or WebDAV removes the one before. ListObjectVersions shows only the versions that are there; a version ID that went is `NoSuchVersion` |
+| `Content-Type` | The version's media type: the one the request gives, else the current version's, else one guessed from the extension of the key's last part, else `application/octet-stream`. The guess is the [command line](../cli/README.md)'s, from the crate [media-types](../media-types/src/lib.rs) that both use: its own table first (`application/xml`, `application/yaml`, `application/toml`, `application/vnd.sqlite3` among them), then the larger one of `mime_guess`. `application/octet-stream` and `binary/octet-stream` (which S3 clients send when they know no type; the AWS SDK for Rust always does), and a type the format refuses, count as none given |
 | `x-amz-meta-*`, `Cache-Control`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires` | Kept with the version in the server's table `x_amqhorad_headers` and returned by GET and HEAD as given. User metadata is limited to 2 KiB (`MetadataTooLarge`). CopyObject copies them, or with `MetadataDirective: REPLACE` takes the request's; a multipart upload takes them when it begins. WebDAV writes none; its COPY and MOVE carry them |
 | CopyObject | What the command line's `cp` carries within a container (the library's copy): the content and media type of the source's version, its flags, `keep_copies`, node properties (WebDAV dead properties included) and previews, with no history; and the version's ETag and headers. Onto an existing file, the content becomes a new version of it, which keeps its own properties and history, as `cp` onto a file does. Between buckets the server carries the same. A copy into an encrypted bucket is sealed and drops the headers; one of sealed content needs the source bucket's password (`AccessDenied`), and is plain in a bucket without one |
 | ETag | The MD5 of the content, or for a multipart upload the MD5 of the parts' MD5s with `-N`. The server keeps it in its own table `x_amqhorad_objects`. A version that another program wrote gets the first half of its SHA-256 instead |
@@ -213,9 +263,10 @@ Errors map onto each protocol's conventions:
 |---|---|---|
 | Nothing there; a path through a file, when reading | `NoSuchKey`, `NoSuchBucket` (404) | 404 |
 | A file where a folder must be, or a folder where a file must be, when writing | `ObjectConflict` (409) | 409 (PUT, MKCOL, the destination of COPY and MOVE) |
-| A name the format refuses | `InvalidObjectName` (400) | 403 |
+| A name the format refuses; a path deeper than it allows (255 folders) | `InvalidObjectName` (400) | 403 |
 | A read-only or protected node; a sealed name or sealed content without the password | `AccessDenied` (403) | 403 |
 | A WebDAV lock without its token | `Locked` (423) | 423 |
+| Another request changed the node meanwhile (it went to the trash, or a version became the current one) | `OperationAborted` (409) | 409 (as a file where a folder must be) |
 | A condition fails | `PreconditionFailed` (412); 304 for `If-None-Match` and `If-Modified-Since` on reads | 412; 304 on reads |
 | Headers in an encrypted bucket | `NotImplemented` (501) | (WebDAV writes none) |
 | A body shorter than its `Content-Length` | `IncompleteBody` (400) | as dav-server answers |
@@ -270,8 +321,16 @@ network drive) and tools such as `rclone` and `cadaver` work.
 | MOVE in a bucket | Moves or renames the node; its history comes along. The folder it leaves stays, as after DELETE |
 | MOVE to another bucket | A copy as COPY makes it, of a file or of a folder with all inside, then the source to the trash, where its history stays. If the source cannot go (protected, say), the copy goes again and the MOVE fails |
 | COPY | What S3's CopyObject carries (see the S3 table): content, media type, flags, `keep_copies`, node properties (dead properties included), previews, the S3 headers, within a bucket and between buckets. A folder is copied whole; with `Depth: 0`, only the folder and its properties |
-| PROPPATCH | Sets and removes dead properties: node properties of the file or folder (below) |
-| LOCK, UNLOCK | Locks kept in `<data>/.amqhorad/locks.json`, so that they survive a restart; one whose timeout has run out no longer counts |
+| PROPPATCH | Optional: sets and removes dead properties, node properties of the file or folder ("Dead properties" below) |
+| LOCK, UNLOCK | Optional: locks kept in `<data>/.amqhorad/locks.json` ("Locks" below) |
+
+The operations above PROPPATCH are all a client needs to read and write
+files. Locks and dead properties are extras for the clients that use
+them: a client that never sends LOCK or PROPPATCH reads and writes as
+well, and meets a lock only when another client holds one on what it
+writes (423). Clients such as Finder and Windows Explorer lock a file
+while they write it, and some editors keep their own metadata in dead
+properties.
 
 A MOVE or COPY onto an existing file or folder (`Overwrite: T`) moves the
 destination to the trash first, as WebDAV has it, and its locks go with
@@ -280,6 +339,13 @@ COPY onto a file replaces it, where S3's CopyObject adds a version.
 
 Without the bucket's password, a GET of sealed content is refused with 403
 (see "Accounts and encrypted buckets").
+
+### Locks
+
+A client that wants to keep others from writing a file while it works on
+it takes a lock with LOCK and gives it back with UNLOCK. Locks are kept in
+`<data>/.amqhorad/locks.json`, so that they survive a restart; one whose
+timeout has run out no longer counts.
 
 A lock covers its path, and with `Depth: infinity` everything below it;
 PROPPATCH without its token answers 423 like any other write. S3 writes
@@ -308,10 +374,11 @@ bucket; nor can anything outside a bucket the account may use (404).
 
 ### Dead properties
 
-The properties a client sets with PROPPATCH ("dead" properties, which the
-server stores but does not interpret) are node properties of the file or
-folder (SPECIFICATION.md, section 2.8), so other programs read them, and
-they live and die with the node:
+A client that keeps metadata of its own on a file or folder can store it
+on the server. The properties a client sets with PROPPATCH ("dead"
+properties, which the server stores but does not interpret) are node
+properties of the file or folder (SPECIFICATION.md, section 2.8), so
+other programs read them, and they live and die with the node:
 
 - **Key:** `amqhorad.dav.` and the property's name in Clark notation,
   `{namespace}name`: `<x:author xmlns:x="urn:example">` is
@@ -452,6 +519,10 @@ stands between SQL and them:
   S3 answers with what they hold, and writes need them.
 - No triggers, views, temporary objects, attached databases, extensions,
   or pragmas that change settings. Virtual tables only with `fts5`.
+- A key with `read_only` runs only statements that write nothing. Its
+  transactions are deferred (`BEGIN`, `SAVEPOINT`): `BEGIN IMMEDIATE` and
+  `BEGIN EXCLUSIVE` would take the bucket's writer, and are refused. Its
+  transactions never wait for the writer either.
 - A table whose foreign key to a core table breaks R12 (not to its primary
   key, or without `ON DELETE CASCADE`) is refused and leaves nothing behind.
 - New tables are registered in `extension_tables`, so `check` finds nothing
@@ -475,17 +546,17 @@ pool, which S3 and WebDAV use too; a cursor holds its thread while it runs.
 So no client may hold either for long, and no client may open without end
 what costs a connection or a thread.
 
-| Limit | Default (option) | What the client sees |
+| Limit | Default (key in `[sql]`) | What the client sees |
 |---|---|---|
-| A transaction waits for the next request | 10 s (`--sql-idle`) | It is rolled back. Over HTTP the stream ends: its baton gets status 400. Over WebSocket every request on the stream but `close_stream` fails with `TRANSACTION_TIMEOUT`, until the client closes it. An HTTP stream also ends after this time without a transaction |
-| A transaction holds the writer | 60 s (`--sql-tx-max`) | It is rolled back, whatever the client does; a statement still running is interrupted. The statement fails, and every request on the stream after it (`close` and `close_stream` aside) fails, with `TRANSACTION_TIMEOUT` |
-| A WebSocket sends nothing | 5 min (`--ws-idle`) | The server closes it (close code 1000) |
-| Streams per WebSocket | 16 (`--ws-streams`) | `open_stream` fails with `STREAM_LIMIT` |
-| Open cursors per WebSocket | 4 (`--ws-cursors`) | `open_cursor` fails with `CURSOR_LIMIT` until one is closed |
-| WebSockets per account | 64 (`--ws-sockets`) | An upgrade that sends the key (`Authorization` header) gets status 429; else the `hello` gets a `hello_error` with `TOO_MANY_SOCKETS`, and the socket closes |
-| Open cursors per account, WebSocket and HTTP | 64 (`--sql-cursors`) | `open_cursor` fails with `CURSOR_LIMIT`; `/v3/cursor` gets status 429 |
-| A cursor's client reads nothing | 30 s | The cursor ends: its entries end with an `error` entry, code `CURSOR_TIMEOUT` (a last line over HTTP, the last entry of `fetch_cursor` over WebSocket). If its transaction holds the writer, it ends at that deadline instead, with `TRANSACTION_TIMEOUT` |
-| Blocking SQL tasks per bucket | 8 (`--sql-tasks`) | Nothing but a wait: a request waits until a task is free. A cursor counts until it ends |
+| A transaction waits for the next request | 10 s (`idle_seconds`) | It is rolled back. Over HTTP the stream ends: its baton gets status 400. Over WebSocket every request on the stream but `close_stream` fails with `TRANSACTION_TIMEOUT`, until the client closes it. An HTTP stream also ends after this time without a transaction |
+| A transaction holds the writer | 60 s (`transaction_seconds`) | It is rolled back, whatever the client does; a statement still running is interrupted. The statement fails, and every request on the stream after it (`close` and `close_stream` aside) fails, with `TRANSACTION_TIMEOUT` |
+| A WebSocket sends nothing | 5 min (`socket_idle_seconds`) | The server closes it (close code 1000) |
+| Streams per WebSocket | 16 (`streams_per_socket`) | `open_stream` fails with `STREAM_LIMIT` |
+| Open cursors per WebSocket | 4 (`cursors_per_socket`) | `open_cursor` fails with `CURSOR_LIMIT` until one is closed |
+| WebSockets per account | 64 (`sockets_per_account`) | An upgrade that sends the key (`Authorization` header) gets status 429; else the `hello` gets a `hello_error` with `TOO_MANY_SOCKETS`, and the socket closes |
+| Open cursors per account, WebSocket and HTTP | 64 (`cursors_per_account`) | `open_cursor` fails with `CURSOR_LIMIT`; `/v3/cursor` gets status 429 |
+| A cursor's client reads nothing | 30 s (fixed) | The cursor ends: its entries end with an `error` entry, code `CURSOR_TIMEOUT` (a last line over HTTP, the last entry of `fetch_cursor` over WebSocket). If its transaction holds the writer, it ends at that deadline instead, with `TRANSACTION_TIMEOUT` |
+| Blocking SQL tasks per bucket | 8 (`tasks_per_bucket`) | Nothing but a wait: a request waits until a task is free. A cursor counts until it ends |
 
 A cursor is an open statement that a blocking thread steps through; it
 cannot stop between rows without losing its place, so its thread waits

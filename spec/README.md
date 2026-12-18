@@ -30,7 +30,7 @@ read the operations.
 | `Amqhora/Trash.lean` | The trash of versions, `setKeepCopies`, `emptyTrash`, `gcBlobs` |
 | `Amqhora/Previews.lean` | Previews: `setPreview`, `useAsContainerPreview`, `removePreviews`, `previewFor` |
 | `Amqhora/Signatures.lean` | RFC 8785 canonical JSON, the signed payloads, `signVersion`, `signContainer`, `verify` (a row of the reserved scheme `cms`, which the tests store with SQL, gives `UNSUPPORTED_VERSION`) |
-| `Amqhora/Encryption.lean` | Field encryption: `addKey`, `unlock`, `lock`, `removeKey`, `createSealed`, `writeSealed`, `sealNode`, `rekey`; the key checks of the other operations are in their own files |
+| `Amqhora/Encryption.lean` | Field encryption: `addKey`, `unlock`, `lock`, `removeKey`, `createSealed`, `sealNode`, `rekey`; the key checks of the other operations are in their own files, and how `write` and `revert` seal a new version (`Sealing`, sticky by default) is in `Content.lean` |
 | `Amqhora/Copy.lean` | `copy`: a file or a folder with new IDs, version "1" of each file, its check order |
 | `Amqhora/Metadata.lean` | Node properties, the register of extension tables, and search as a read with a simple reference matcher (SPECIFICATION 2.8, 2.14) |
 | `Amqhora/Merge.lean` | `merge`: one copy of a container merged into another, with the conflicts it fixed there; not an `Op` |
@@ -120,9 +120,9 @@ an `Error` case that no slice lists among its codes (`Error.all`, whose
 completeness `Error.mem_all` proves; `noSliceCode` names the exception,
 `CORRUPT`), and an `Op` constructor that no step runs (`Op.names`, whose
 completeness `Op.mem_names` proves). The table of 3.3 has a row per test
-name: `createSealed` shares `create_folder` and `create_file`, and
-`writeSealed` shares `write`, with the plain constructors, so one run of
-`createSealed`, of either kind, counts for it. The generator writes no file
+name: `createSealed` shares `create_folder` and `create_file` with the
+plain constructors, so one run of `createSealed`, of either kind, counts
+for it. The generator writes no file
 before all of this passes.
 `ProofsChecks.lean` proves the claims of `neverFails` (except `merge`'s,
 about damaged files, which is checked only) and of `unreachable`; the

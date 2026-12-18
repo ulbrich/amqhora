@@ -31,7 +31,7 @@ class MergeTest {
                 "0123456789".toByteArray()
         for (i in 0 until 5) {
             val f = c.createFile(Id.ROOT, "f$i")
-            for (w in 0 until 4) c.write(f, "$i $w".toByteArray(), "text/plain")
+            for (w in 0 until 4) c.write(f, "$i $w".toByteArray(), VersionOptions(mediaType = "text/plain"))
             c.previews.set(f, png, 16)
         }
         c.trash.purge(c.createFile(Id.ROOT, "gone"))
@@ -53,14 +53,14 @@ class MergeTest {
         val dir = tempDir()
         val c = Container.create(dir.resolve("base.amqhora"), CreateOptions(open = cheapOpen()))
         c.encryption.addPassword("pw")
-        val f = c.createFile(Id.ROOT, "notes.md", NodeOptions(sealedName = true))
-        c.write(f, "base".toByteArray(), "text/markdown", VersionOptions(sealed = true))
+        val f = c.createFile(Id.ROOT, "notes.md", FileOptions(sealedName = true))
+        c.write(f, "base".toByteArray(), VersionOptions(mediaType = "text/markdown", sealing = Sealing.SEALED))
         val folder = c.createFolder(Id.ROOT, "Plain")
         val x = copyOf(c, dir.resolve("x.amqhora"), cheapOpen())
         val y = copyOf(c, dir.resolve("y.amqhora"), cheapOpen()) // stays locked
         c.close()
         x.encryption.unlock("pw")
-        x.write(f, "from X".toByteArray(), "text/markdown", VersionOptions(sealed = true))
+        x.write(f, "from X".toByteArray(), VersionOptions(mediaType = "text/markdown", sealing = Sealing.SEALED))
         x.createFile(folder, "a.txt")
         y.createFile(folder, "a.txt")
 
@@ -98,7 +98,7 @@ class MergeTest {
         val b = copyOf(c, bPath)
         c.close()
         val content = "only in b, ".repeat(1000).toByteArray()
-        b.write(f, content, "text/plain")
+        b.write(f, content, VersionOptions(mediaType = "text/plain"))
         var changed: Boolean? = null
         a.beforeMergeApply = {
             changed =
@@ -143,7 +143,9 @@ class MergeTest {
         for ((i, damage) in damages.withIndex()) {
             val bPath = dir.resolve("b$i.amqhora")
             a.locked { s -> s.execute("VACUUM INTO ?", bPath.toAbsolutePath().toString()) }
-            Container.open(bPath).use { it.write(f, ByteArray(3000) { k -> k.toByte() }, "text/plain") }
+            Container.open(bPath).use {
+                it.write(f, ByteArray(3000) { k -> k.toByte() }, VersionOptions(mediaType = "text/plain"))
+            }
             rawSql(bPath, damage)
             val dump = a.maintenance.dump()
             Container.open(bPath).use { b -> assertCode(Code.CORRUPT, damage) { a.merge(b) } }
@@ -226,7 +228,7 @@ class MergeTest {
         c.encryption.addPassword("pw", "base label")
         val f = c.createFolder(Id.ROOT, "f")
         val file = c.createFile(Id.ROOT, "file")
-        val v = c.write(file, "x".toByteArray(), "text/plain")
+        val v = c.write(file, "x".toByteArray(), VersionOptions(mediaType = "text/plain"))
         val sig = c.signatures.signVersion(file, v, SigningKey.fromSeed(ByteArray(32) { 3 }), "signer")
         val a = copyOf(c, dir.resolve("a.amqhora"), cheapOpen())
         val b = copyOf(c, dir.resolve("b.amqhora"), cheapOpen())
@@ -282,7 +284,7 @@ class MergeTest {
         val f = c.createFile(Id.ROOT, "f")
         val a = copyOf(c, dir.resolve("a.amqhora"))
         val b = copyOf(c, dir.resolve("b.amqhora"))
-        b.write(f, "abc".toByteArray(), "text/plain")
+        b.write(f, "abc".toByteArray(), VersionOptions(mediaType = "text/plain"))
         b.sql("UPDATE blobs SET compression = 'deflate'")
         a.merge(b)
         val compression =
@@ -297,7 +299,7 @@ class MergeTest {
         val dir = tempDir()
         val c = Container.createInMemory()
         val f = c.createFile(Id.ROOT, "f")
-        val v = c.write(f, "abc".toByteArray(), "text/plain")
+        val v = c.write(f, "abc".toByteArray(), VersionOptions(mediaType = "text/plain"))
         val a = copyOf(c, dir.resolve("a.amqhora"))
         val b = copyOf(c, dir.resolve("b.amqhora"))
         val sid = b.signatures.signVersion(f, v, SigningKey.fromSeed(ByteArray(32)))
@@ -384,7 +386,7 @@ class MergeTest {
         val b = copyOf(c, dir.resolve("b.amqhora"))
         for ((k, f) in ids.withIndex()) {
             val side = if (k % 2 == 1) b else a
-            side.write(f, "$k new".toByteArray(), "text/plain")
+            side.write(f, "$k new".toByteArray(), VersionOptions(mediaType = "text/plain"))
         }
         val start = System.nanoTime()
         val conflicts = a.merge(b)
@@ -403,9 +405,9 @@ class MergeTest {
         Container.createInMemory().use { c ->
             val f = c.createFile(Id.ROOT, "f")
             c.setKeepCopies(f, null)
-            c.write(f, "1".toByteArray(), "text/plain")
+            c.write(f, "1".toByteArray(), VersionOptions(mediaType = "text/plain"))
             c.sql("UPDATE versions SET version = '99999999999999999999'")
-            c.write(f, "2".toByteArray(), "text/plain")
+            c.write(f, "2".toByteArray(), VersionOptions(mediaType = "text/plain"))
             assertEquals("100000000000000000000", c.versions(f).last().label)
         }
     }
@@ -434,7 +436,7 @@ class MergeTest {
         val dir = tempDir()
         val c = Container.createInMemory()
         val f = c.createFile(Id.ROOT, "f")
-        val v = c.write(f, "abc".toByteArray(), "text/plain")
+        val v = c.write(f, "abc".toByteArray(), VersionOptions(mediaType = "text/plain"))
         val sid = c.signatures.signVersion(f, v, SigningKey.fromSeed(ByteArray(32)), "signer")
         val want = c.signatures.all()
         for (intactInto in listOf(true, false)) {
@@ -472,7 +474,7 @@ class MergeTest {
         val a = Container.createInMemory()
         val f = a.createFile(Id.ROOT, "f")
         a.setKeepCopies(f, null)
-        for (k in 0 until 3000) a.write(f, k.toString().toByteArray(), "text/plain")
+        for (k in 0 until 3000) a.write(f, k.toString().toByteArray(), VersionOptions(mediaType = "text/plain"))
         val b = copyOf(a, dir.resolve("b.amqhora"))
         b.setKeepCopies(f, 0)
         assertEquals(1, b.versions(f).size)

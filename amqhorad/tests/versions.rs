@@ -288,16 +288,17 @@ async fn folder_markers_have_one_version() {
 }
 
 // The server keeps a file's keep_copies as it is: a file it makes keeps
-// every version, one made elsewhere keeps what its setting says (the
-// format's default: none before the current one). A version gone that way
+// every version, one made elsewhere keeps what its setting says (here none
+// before the current one). A version gone that way
 // is gone from the listing and from reads.
 #[tokio::test]
 async fn versions_kept_as_the_file_says() {
     let dir = tempfile::tempdir().unwrap();
     {
         let ct = amqhora::Container::create(dir.path().join("box.amqhora"), amqhora::CreateOptions::new()).unwrap();
-        let f = ct.create_file(amqhora::Id::ROOT, "theirs.txt").unwrap();
-        ct.write(f, b"one", "text/plain", amqhora::VersionOptions::new()).unwrap();
+        let f = ct.create_file(amqhora::Id::ROOT, "theirs.txt", amqhora::FileOptions::new()).unwrap();
+        ct.set_keep_copies(f, Some(0)).unwrap();
+        ct.write(f, b"one", amqhora::VersionOptions::new().media_type("text/plain")).unwrap();
     }
     let s = Server::start_in(dir).await;
     let c = s.client();

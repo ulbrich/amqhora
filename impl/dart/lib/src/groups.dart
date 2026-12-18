@@ -308,7 +308,7 @@ final class AmqhoraSignatures {
 /// Checking, repairing and compacting the file ([AmqhoraContainer.maintenance]):
 /// its physical state, which the specification's operations always keep
 /// valid, but which a crash of the storage, a bug elsewhere or a hand edit
-/// can break. Also clean copies for sharing and the canonical dump.
+/// can break. Also clean copies for sharing.
 final class AmqhoraMaintenance {
   const AmqhoraMaintenance._(this._c);
 
@@ -316,17 +316,18 @@ final class AmqhoraMaintenance {
 
   /// Looks for damage and returns what it finds; empty means healthy. With
   /// [content], every blob's chunks are read and its hash checked, which
-  /// reads the whole file. Sealed content is checked only while the container
-  /// is unlocked; locked, only its chunk sizes are.
-  List<AmqhoraProblem> check({bool content = true}) => _c._check(content: content);
+  /// reads the whole file; without it (the default, as in the Rust and
+  /// Kotlin libraries) only their sizes are. Sealed content is checked only
+  /// while the container is unlocked; locked, only its chunk sizes are.
+  List<AmqhoraProblem> check({bool content = false}) => _c._check(content: content);
 
   /// Fixes what can be fixed without losing anything a user made: creates
   /// missing optimisation indexes, rebuilds the indexes, removes content no
   /// version uses and rows that belong to nothing (chunks, properties,
   /// previews and signatures whose owner is gone). Returns what [check]
   /// still finds afterwards: damaged content and broken nodes or versions
-  /// need a backup.
-  List<AmqhoraProblem> repair({bool content = true}) => _c._repair(content: content);
+  /// need a backup. [content] is that of [check].
+  List<AmqhoraProblem> repair({bool content = false}) => _c._repair(content: content);
 
   /// Gives the space of deleted data back to the file system (incremental
   /// vacuum) and returns how many bytes the file shrank by. Deleted data is
@@ -353,10 +354,6 @@ final class AmqhoraMaintenance {
   /// Deletes the content no version uses any more, also no version in the
   /// trash.
   void collectGarbage() => _c._gcBlobs();
-
-  /// The container's state in the canonical form of the conformance tests
-  /// (`conformance/README.md`), for tests and debugging.
-  Map<String, Object?> dump() => _c._dump();
 }
 
 /// Exporting to and importing from the file system and other archive

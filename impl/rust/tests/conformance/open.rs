@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
+use amqhora::testing::OpenOptionsExt;
 use amqhora::{CheckOptions, Container, Id, OpenOptions};
 use serde_json::Value;
 

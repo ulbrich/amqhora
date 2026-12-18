@@ -1,5 +1,6 @@
 package org.amqhora
 
+import org.amqhora.testing.withSources
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -228,7 +229,7 @@ fun contains(haystack: ByteArray, needle: ByteArray): Boolean {
 }
 
 /** Open options with a cheap Argon2id cost. */
-fun cheapOpen(): OpenOptions = OpenOptions(argon2MemoryKib = 8, argon2Passes = 1)
+fun cheapOpen(): OpenOptions = OpenOptions().withSources(argon2MemoryKib = 8, argon2Passes = 1)
 
 /** Options with a cheap Argon2id cost and the given chunk size. */
 fun cheap(chunkSize: Int): CreateOptions = CreateOptions(open = cheapOpen(), chunkSize = chunkSize)
@@ -237,15 +238,21 @@ fun cheap(chunkSize: Int): CreateOptions = CreateOptions(open = cheapOpen(), chu
 fun openCheap(path: Path): Container = Container.open(path, cheapOpen())
 
 /** A copy with some fields changed: the options are plain classes, without the `copy` of a data class. */
-fun VersionOptions.copy(comment: String = this.comment, author: String = this.author, sealed: Boolean = this.sealed) =
-    VersionOptions(comment, author, sealed)
+fun VersionOptions.copy(
+    mediaType: String? = this.mediaType,
+    comment: String = this.comment,
+    author: String = this.author,
+    sealing: Sealing = this.sealing,
+    transaction: ((WriteTx) -> Unit)? = this.transaction,
+) = VersionOptions(mediaType, comment, author, sealing, transaction)
 
 /** A copy with some fields changed. */
 fun OpenOptions.copy(
-    clock: Clock? = this.clock,
-    idSource: IdSource? = this.idSource,
-    random: RandomSource? = this.random,
-    argon2MemoryKib: Int = this.argon2MemoryKib,
-    argon2Passes: Int = this.argon2Passes,
+    clock: Clock? = testSources?.clock,
+    idSource: IdSource? = testSources?.idSource,
+    random: RandomSource? = testSources?.random,
+    argon2MemoryKib: Int = testSources?.argon2MemoryKib ?: DEFAULT_ARGON2_MEMORY_KIB,
+    argon2Passes: Int = testSources?.argon2Passes ?: DEFAULT_ARGON2_PASSES,
     fullSync: Boolean = this.fullSync,
-) = OpenOptions(clock, idSource, random, argon2MemoryKib, argon2Passes, fullSync)
+    readOnly: Boolean = this.readOnly,
+) = OpenOptions(fullSync, readOnly).withSources(clock, idSource, random, argon2MemoryKib, argon2Passes)

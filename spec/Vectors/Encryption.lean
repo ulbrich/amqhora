@@ -19,7 +19,10 @@ def removeKeyAt (wid : Id) : Time → Op := fun _ => .removeKey wid
 def sealedFolder (id parent : Id) (name : String) : Time → Op := .createSealed .folder id parent name
 def sealedFile (id parent : Id) (name : String) : Time → Op := .createSealed .file id parent name
 def ws (file vid : Id) (content : String) (comment createdBy : Option String := none) : Time → Op :=
-  .writeSealed file vid content txt comment createdBy
+  .write file vid content txt comment createdBy .sealed
+
+/-- A plain write, also over sealed content. -/
+def wplain (file vid : Id) (content : String) : Time → Op := w file vid content (sealing := .plain)
 
 /-- The data key and `key_id` of a new data key (`rekey`). -/
 def newDataKey (wid : Id) : DataKey := ⟨(List.range 32).map fun i => (i + wid).toUInt8, by simp⟩
@@ -63,54 +66,77 @@ def encryptionScenarios : List (String × List (Time → Op)) := [
     sealedFile 2 1 "a", sealedFile 10 0 "a", sealedFile 2 0 "a", unlockPw "pw", sealedFile 2 0 "a",
     .createFile 3 0 "a", lockAt, .createFile 3 0 "a"]),
   ("sealing needs a key", [
-    .createFile 1 0 "a.txt", sealedFile 2 0 "b", ws 1 101 "x", .createFolder 3 0 "F", pw 10 "pw",
-    ws 1 101 "secret"]),
+    .createFile 1 0 "a.txt", sealedFile 2 0 "b", ws 1 101 "x", .createFolder 3 0 "F",
+    w 1 100 "plain", .revert 1 100 102 none none .sealed, .revert 1 100 102 none none .likeCurrent,
+    -- each step fails two neighbouring checks and expects the first one's code
+    .setWritable 1 false, ws 1 103 "x", .revert 1 100 103 none none .sealed, .setWritable 1 true,
+    pw 10 "pw", ws 1 101 "secret"]),
   ("sealed content", [
     pw 10 "pw", .createFile 1 0 "a.txt", keepAll 1, .setPreview 1 (png 1) 64,
-    ws 1 101 "secret" (some "A comment") (some "Jane"), w 1 102 "plain", .revert 1 101 103 none none,
-    .setPreview 1 (png 2) 128, .createFile 2 0 "b.txt", keepAll 2, ws 2 104 "secret", w 2 105 "secret",
-    lockAt, .revert 1 101 106 none none, ws 1 106 "more", w 1 106 "plain again",
-    .revert 1 102 107 none none, .setPreview 1 (png 3) 64, .setPreview 2 (png 3) 64,
+    ws 1 101 "secret" (some "A comment") (some "Jane"), wplain 1 102 "plain", .revert 1 101 103 none none .likeCurrent,
+    .setPreview 1 (png 2) 128, .createFile 2 0 "b.txt", keepAll 2, ws 2 104 "secret", wplain 2 105 "secret",
+    lockAt, .revert 1 101 106 none none .likeCurrent, ws 1 106 "more", wplain 1 106 "plain again",
+    .revert 1 102 107 none none .likeCurrent, .setPreview 1 (png 3) 64, .setPreview 2 (png 3) 64,
     .signVersion 1 101 201 none (pk 0), .signVersion 1 102 201 none (pk 0),
     .signVersion 2 104 202 none (pk 0), verifyAt 202, unlockPw "pw", .signVersion 1 101 203 none (pk 0),
     lockAt, verifyAt 203, verifyAt 201, .useAsContainerPreview 1, .useAsContainerPreview 2,
     unlockPw "pw", .useAsContainerPreview 1, .useAsContainerPreview 1, verifyAt 203]),
+  ("sealing is sticky", [
+    pw 10 "pw", .createFile 1 0 "a.txt", keepAll 1, ws 1 101 "secret" (some "c") (some "a"),
+    -- by default a write is sealed like the current version, so it needs the key
+    w 1 102 "more", lockAt, w 1 103 "x",
+    -- plain on request, also over sealed content; then like the plain head
+    wplain 1 103 "x", w 1 104 "y",
+    -- reading the sealed version needs the key, whatever the copy becomes
+    .revert 1 101 105 none none .likeCurrent, .revert 1 101 105 none none .plain,
+    .revert 1 103 105 none none .sealed, .revert 1 103 105 none none .likeCurrent, unlockPw "pw",
+    -- a plain copy of sealed content, a sealed copy of plain content
+    .revert 1 101 106 (some "unsealed") none .plain, .revert 1 103 107 none none .likeCurrent,
+    .revert 1 103 108 none (some "b") .sealed,
+    -- like the current version: sealed if the head or the old version is
+    .revert 1 104 109 none none .likeCurrent, w 1 110 "z", .setHead 1 104, w 1 111 "branch",
+    .revert 1 101 112 none none .likeCurrent, .revert 1 106 113 none none .likeCurrent,
+    .revert 1 101 114 none none .sealed,
+    -- a file without content is written plain
+    .createFile 2 0 "b.txt", keepAll 2, w 2 115 "new", w 2 116 "sealed" (sealing := .sealed), w 2 117 "again",
+    wplain 2 118 "plain", lockAt, w 2 119 "still plain", w 2 120 "x" (sealing := .sealed),
+    .revert 2 116 120 none none .plain, .revert 2 115 120 none none .likeCurrent]),
   ("the first failing check wins for sealed content", [
     pw 10 "pw", .createFile 1 0 "a.txt", ws 1 101 "x", lockAt, ws 1 101 "y", ws 1 102 "y" none (some tooLongAuthor),
-    ws 9 102 "y", .setWritable 1 false, ws 1 102 "y", .revert 1 101 102 none none,
+    ws 9 102 "y", .setWritable 1 false, ws 1 102 "y", .revert 1 101 102 none none .likeCurrent,
     .setWritable 1 true, ws 1 102 "y", .softDelete 1, ws 1 102 "y"]),
   ("removing a node keeps the key", [
     pw 10 "pw", sealedFolder 1 0 "S", sealedFile 2 1 "f", ws 2 101 "x", purgeAt 1, gcBlobsAt,
     lockAt, .createFile 3 0 "plain", unlockRaw (rawKey 0), unlockPw "pw", raw 11 (rawKey 0),
     removeKeyAt 10, lockAt, unlockPw "pw", unlockRaw (rawKey 0)]),
   ("sealing what is there", [
-    .createFolder 1 0 "F", .createFile 2 1 "a.txt", keepAll 2, .write 2 101 "x" txt (some "c") none,
+    .createFolder 1 0 "F", .createFile 2 1 "a.txt", keepAll 2, .write 2 101 "x" txt (some "c") none .likeCurrent,
     w 2 102 "y", .setPreview 2 (png 1) 64, .setPreview 1 (png 2) 32, .createFile 3 0 "b", w 3 103 "x",
     sealAt 1, pw 10 "pw", sealAt 9, sealAt 1, sealAt 1, lockAt, sealAt 1, sealAt 3, unlockPw "pw",
     .signVersion 3 103 201 none (pk 0), sealAt 0, .createFile 4 1 "c", w 4 104 "y", sealAt 4,
     .softDelete 4, .createFile 5 0 "d", w 5 105 "z", .signVersion 5 105 202 none (pk 0), sealAt 1,
-    w 2 106 "plain again", .setPreview 2 (png 3) 128, sealAt 2]),
+    wplain 2 106 "plain again", .setPreview 2 (png 3) 128, sealAt 2]),
   ("create with content, sealed", [
-    .createFileWithContent 1 0 "a" true 101 "x" txt none none false,
-    .createFileWithContent 1 0 "a" false 101 "x" txt none none true,
-    .createFileWithContent 1 0 "a" false 101 "x" txt none none false, pw 10 "pw",
-    .createFileWithContent 2 0 "s" true 102 "secret" txt (some "c") (some "a") true,
-    .createFileWithContent 3 0 "n" true 103 "plain" txt none none false,
-    .createFolder 4 0 "P", .createFileWithContent 5 4 "c" false 105 "secret" md (some "c") none true,
-    .createFileWithContent 6 4 "d" false 106 "secret" txt none none false, lockAt,
+    .createFileWithContent 1 0 "a" true 101 "x" txt none none .likeCurrent,
+    .createFileWithContent 1 0 "a" false 101 "x" txt none none .sealed,
+    .createFileWithContent 1 0 "a" false 101 "x" txt none none .likeCurrent, pw 10 "pw",
+    .createFileWithContent 2 0 "s" true 102 "secret" txt (some "c") (some "a") .sealed,
+    .createFileWithContent 3 0 "n" true 103 "plain" txt none none .likeCurrent,
+    .createFolder 4 0 "P", .createFileWithContent 5 4 "c" false 105 "secret" md (some "c") none .sealed,
+    .createFileWithContent 6 4 "d" false 106 "secret" txt none none .likeCurrent, lockAt,
     -- the create checks first: the sealed name needs the key, before the name is compared
-    .createFileWithContent 7 0 "s" true 107 "x" "bad" none none false,
-    .createFileWithContent 7 4 "c" true 107 "x" "bad" none none true,
+    .createFileWithContent 7 0 "s" true 107 "x" "bad" none none .likeCurrent,
+    .createFileWithContent 7 4 "c" true 107 "x" "bad" none none .sealed,
     -- a plain name among sealed ones needs the key
-    .createFileWithContent 7 0 "z" false 107 "x" txt none none false,
+    .createFileWithContent 7 0 "z" false 107 "x" txt none none .likeCurrent,
     -- among plain names: the name is taken before the content needs the key
-    .createFileWithContent 7 4 "c" false 107 "x" txt none none true,
+    .createFileWithContent 7 4 "c" false 107 "x" txt none none .sealed,
     -- the write checks: the arguments before the key
-    .createFileWithContent 7 4 "e" false 107 "x" "bad" none none true,
-    .createFileWithContent 7 4 "e" false 107 "x" txt none (some tooLongAuthor) true,
-    .createFileWithContent 7 4 "e" false 107 "x" txt none none true,
-    .createFileWithContent 7 4 "e" false 107 "plain" txt none none false, unlockPw "pw",
-    .createFileWithContent 8 4 "f" true 108 "secret" txt none (some "b") true]),
+    .createFileWithContent 7 4 "e" false 107 "x" "bad" none none .sealed,
+    .createFileWithContent 7 4 "e" false 107 "x" txt none (some tooLongAuthor) .sealed,
+    .createFileWithContent 7 4 "e" false 107 "x" txt none none .sealed,
+    .createFileWithContent 7 4 "e" false 107 "plain" txt none none .likeCurrent, unlockPw "pw",
+    .createFileWithContent 8 4 "f" true 108 "secret" txt none (some "b") .sealed]),
   ("a new data key", [
     rekeyPw 20 "new", pw 10 "pw", raw 11 (rawKey 0), sealedFile 1 0 "s", ws 1 101 "secret" (some "c"),
     .createFile 2 0 "p", w 2 102 "plain", .signVersion 2 102 201 none (pk 0), lockAt, rekeyPw 20 "new",
@@ -134,7 +160,7 @@ def encryptionScenarios : List (String × List (Time → Op)) := [
     .createFile 4 0 "x", sealedFile 5 10 "x", sealedFile 6 0 "c", .softDelete 6, lockAt, .rename 1 "b",
     .move 4 10, .restore 6 (some "b"), .moveAs 1 10 "b"]),
   ("the version string limit comes after the key", longVersionChain ++ [
-    pw 90 "pw", sealAt 1, lockAt, ws 1 2000 "x", .revert 1 1000 2001 none none]),
+    pw 90 "pw", sealAt 1, lockAt, ws 1 2000 "x", .revert 1 1000 2001 none none .likeCurrent]),
   ("rekey: the key before signatures", [
     pw 90 "pw", sealedFile 1 0 "s", ws 1 101 "x", .signVersion 1 101 201 none (pk 0), lockAt, rekeyPw 91 "new"])
 ]
@@ -147,12 +173,12 @@ nodes and versions several previews, comments and authors. -/
 def encryptionChunkScenarios : List (String × Nat × List (Time → Op)) := [
   ("the order of random draws", 4, [
     pw 10 "pw", .createFolder 7 0 "B", .createFolder 5 0 "A", .createFile 9 7 "z", .createFile 3 5 "y",
-    .createFile 4 7 "x", keepAll 9, keepAll 3, .write 9 109 "content of nine" txt (some "c9") (some "a9"),
-    .write 3 103 "three" txt (some "c3") none, .write 9 108 "nine again" txt none (some "b9"),
+    .createFile 4 7 "x", keepAll 9, keepAll 3, .write 9 109 "content of nine" txt (some "c9") (some "a9") .likeCurrent,
+    .write 3 103 "three" txt (some "c3") none .likeCurrent, .write 9 108 "nine again" txt none (some "b9") .likeCurrent,
     w 4 104 "four", .setPreview 9 (png 1) 128, .setPreview 9 (png 2) 32, .setPreview 3 (png 3) 64,
     .setPreview 7 (png 4) 16, .setPreview 0 (png 5) 256, sealAt 7, sealAt 0, .createFile 2 0 "q",
     .setPreview 2 (png 6) 64, .setPreview 2 (png 7) 16, ws 2 102 "sealed two" (some "c2") (some "a2"),
-    sealedFile 1 0 "p", .setPreview 2 (png 8) 32, .revert 9 109 110 (some "rc") (some "ra"),
+    sealedFile 1 0 "p", .setPreview 2 (png 8) 32, .revert 9 109 110 (some "rc") (some "ra") .likeCurrent,
     .copy 7 0 (some "B2") [20, 21, 121, 22, 122], .useAsContainerPreview 9, .rename 1 "p2",
     .softDelete 1, .restore 1 (some "p3"), rekeyPw 30 "new", raw 31 (rawKey 0), rekeyPw 32 "newer"])
 ]
@@ -193,8 +219,8 @@ def randomEncryptionOp (s : State) (x : Nat) : (Time → Op) × Nat := Id.run do
       (80, .createSealed .folder newId parent name),
       (40, .createSealed .file newId parent name),
       (40, .createFileWithContent newId parent name (r % 2 == 0) (newId + 1) content txt note note
-        (kind % 2 == 0)),
-      (80, .writeSealed file newId content txt note note),
+        (if kind % 2 == 0 then .sealed else .likeCurrent)),
+      (80, .write file newId content txt note note (pick [Sealing.likeCurrent, .sealed, .plain] x)),
       (50, sealAt (pick (s.nodes.map (·.id)) x))]
       (rekeyPw newId (if r < 500 then "pw" else "other"))
   return (op, x)

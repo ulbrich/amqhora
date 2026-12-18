@@ -108,14 +108,17 @@ internal fun Session.checkCreate(kind: Kind, parent: Id, name: String, sealed: B
 
 internal fun Session.applyCreate(p: CreatePlan, now: Long) {
     val (value, mac) = storedName(p.id, p.name, p.sealed)
+    // the schema requires 0 for folders
+    val keep = if (p.kind == Kind.FILE) DEFAULT_KEEP_COPIES else 0L
     execute(
-        "INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO nodes (id, parent_id, type, name, name_mac, keep_copies, created_at, updated_at, changed_at) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         p.id,
         p.parent,
         p.kind.text,
         value,
         mac,
+        keep,
         now,
         now,
         now,

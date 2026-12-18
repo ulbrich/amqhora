@@ -671,6 +671,14 @@ fn begins(sql: &str) -> bool {
     word.eq_ignore_ascii_case("begin") || word.eq_ignore_ascii_case("savepoint")
 }
 
+/// Whether a statement in autocommit waits for the writers' turn
+/// ([`Gate`]): one that writes, or begins a transaction that may write. A
+/// key that may only read writes nothing, and its transactions are
+/// deferred, so it never waits.
+fn takes_turn(read_only_key: bool, statement_reads: bool, sql: &str) -> bool {
+    !read_only_key && (!statement_reads || begins(sql))
+}
+
 /// An error of a statement, as Hrana sends it.
 fn error(message: impl Into<String>, code: &str) -> Value {
     json!({ "message": message.into(), "code": code })
@@ -1003,6 +1011,11 @@ fn run_into(
             });
         }
     };
+    // SQLite counts BEGIN IMMEDIATE and EXCLUSIVE as writes: they take the
+    // file's write lock, which the guard's authorizer cannot tell apart
+    if read_only && !st.readonly() {
+        return Err(error("not authorized: this key may only read", "SQLITE_AUTH"));
+    }
     let (tables, ddl) = {
         let mut seen = g.seen();
         (std::mem::take(&mut seen.tables), seen.ddl)
@@ -1025,7 +1038,7 @@ fn run_into(
         return Err(cursor_closed());
     }
     let readonly = st.readonly();
-    if !g.holding && g.conn.is_autocommit() && (!readonly || begins(sql)) {
+    if !g.holding && g.conn.is_autocommit() && takes_turn(read_only, readonly, sql) {
         g.holding = g.gate.enter();
     }
     // the statement and the savepoint share the connection
@@ -1867,6 +1880,18 @@ mod tests {
             json!({"stmt": {"sql": "ROLLBACK"}, "condition": {"type": "not", "cond": {"type": "is_autocommit"}}}),
         );
         json!({"type": "batch", "batch": {"steps": steps}})
+    }
+
+    // A key that may only read never waits for the writers' turn, not even
+    // with a transaction of its own.
+    #[test]
+    fn readers_take_no_turn() {
+        assert!(takes_turn(false, false, "INSERT INTO x_t VALUES (1)"));
+        assert!(takes_turn(false, true, "BEGIN"));
+        assert!(!takes_turn(false, true, "SELECT 1"));
+        assert!(!takes_turn(true, true, "BEGIN"));
+        assert!(!takes_turn(true, true, "SAVEPOINT a"));
+        assert!(!takes_turn(true, true, "SELECT 1"));
     }
 
     // Write transactions in one batch that is sure to end them join a group;

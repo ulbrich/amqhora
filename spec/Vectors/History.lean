@@ -20,7 +20,7 @@ def historyScenarios : List (String × List (Time → Op)) := [
     .createFile 1 0 "a.txt", keepAll 1, w 1 101 "one", w 1 102 "two", w 1 103 "three",
     .softDeleteVersion 1 102, .softDeleteVersion 1 102, .softDeleteVersion 1 103, .setHead 1 102,
     restoreVersionAt 1 103, restoreVersionAt 1 102, .setHead 1 102, .softDeleteVersion 1 103,
-    .softDeleteVersion 1 101, .revert 1 101 104 none none, restoreVersionAt 1 101]),
+    .softDeleteVersion 1 101, .revert 1 101 104 none none .likeCurrent, restoreVersionAt 1 101]),
   ("versions are found through their file", [
     .createFolder 1 0 "F", .createFile 2 0 "a.txt", .createFile 3 0 "b.txt", w 2 101 "a",
     w 3 102 "b", .softDeleteVersion 0 101, .softDeleteVersion 1 101, .softDeleteVersion 9 101,
@@ -52,9 +52,14 @@ def historyScenarios : List (String × List (Time → Op)) := [
     .softDelete 7, .setDeletable 7 false, emptyTrashAt, .createFile 1 0 "again",
     .createFile 8 5 "x", emptyTrashAt,
     .setDeletable 6 true, emptyTrashAt, restoreVersionAt 7 999]),
-  ("a new file keeps only its branch tips", [
-    .createFile 1 0 "a.txt", w 1 101 "one", w 1 102 "two", w 1 103 "three", .setHead 1 101,
-    .setHead 1 103, .revert 1 101 104 none none, w 1 105 "five"]),
+  ("a new file keeps three copies", [
+    .createFile 1 0 "a.txt", .createFolder 2 0 "F", cw 3 2 "b.txt" 301 "one",
+    w 1 101 "1", w 1 102 "2", w 1 103 "3", w 1 104 "4", w 1 105 "5", w 1 106 "6",
+    .setKeepCopies 1 (some defaultKeepCopies), .setHead 1 104, w 1 107 "4.1.1",
+    .setKeepCopies 2 (some 0), .setKeepCopies 3 (some defaultKeepCopies)]),
+  ("a file keeping no copies keeps only its branch tips", [
+    .createFile 1 0 "a.txt", .setKeepCopies 1 (some 0), w 1 101 "one", w 1 102 "two", w 1 103 "three", .setHead 1 101,
+    .setHead 1 103, .revert 1 101 104 none none .likeCurrent, w 1 105 "five"]),
   ("keep copies per branch", [
     .createFile 1 0 "a.txt", .setKeepCopies 1 (some 2), w 1 101 "1", w 1 102 "2", w 1 103 "3",
     w 1 104 "4", .setHead 1 102, w 1 105 "2.1.1", w 1 106 "2.1.2", .setHead 1 103,

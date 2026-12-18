@@ -19,6 +19,7 @@ import (
 	"time"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
+	"github.com/ulbrich/amqhora/impl/go/amqhoratest"
 )
 
 // ---------------------------------------------------------------------------
@@ -120,9 +121,9 @@ func TestFolderExportTimesOutsideTheNanosecondRange(t *testing.T) {
 		time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC),
 	} {
 		dir := t.TempDir()
-		c := exchangeContainer(t, dir, "c.amqhora", amqhora.WithClock(fixedClock(when)))
+		c := exchangeContainer(t, dir, "c.amqhora", amqhoratest.WithClock(fixedClock(when)))
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
-		must[amqhora.ID](t)(c.Write(ctx, f, []byte("x"), "text/plain"))
+		must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("x")), amqhora.WithMediaType("text/plain")))
 		must[int](t)(c.Export(ctx, filepath.Join(dir, "out"), amqhora.ArchiveFolder, amqhora.RootID))
 		got := must[os.FileInfo](t)(os.Stat(filepath.Join(dir, "out", "f"))).ModTime().UTC()
 		switch {
@@ -310,7 +311,7 @@ func TestImportZIPChecksTheTargetThenTheArchiveThenTheEntries(t *testing.T) {
 		empty := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "empty"))
 		path := filepath.Join(dir, "a.zip")
 		writeCraftedZIP(t, path, tc.entries)
-		before := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
+		before := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c))
 		for _, step := range []struct {
 			into amqhora.ID
 			want error
@@ -324,7 +325,7 @@ func TestImportZIPChecksTheTargetThenTheArchiveThenTheEntries(t *testing.T) {
 				t.Errorf("%s into %s: %v, want %v", tc.name, step.into, err, step.want)
 			}
 		}
-		if after := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)); !reflect.DeepEqual(before, after) {
+		if after := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c)); !reflect.DeepEqual(before, after) {
 			t.Errorf("%s: the failed import changed something", tc.name)
 		}
 	}
@@ -341,7 +342,8 @@ func TestStoredTextThatIsNotUTF8(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "c.amqhora")
 		c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
-		must[amqhora.ID](t)(c.Write(ctx, f, []byte("x"), "text/plain", amqhora.WithComment("c"), amqhora.WithAuthor("a")))
+		must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("x")), amqhora.WithMediaType("text/plain"),
+			amqhora.WithComment("c"), amqhora.WithAuthor("a")))
 		check(t, c.Properties().Set(ctx, "k", "v"))
 		check(t, c.Close())
 		return path, f
@@ -366,7 +368,7 @@ func TestStoredTextThatIsNotUTF8(t *testing.T) {
 		{"UPDATE container_properties SET value = " + bad,
 			func(c *amqhora.Container, f amqhora.ID) error { _, _, err := c.Properties().Get(ctx, "k"); return err }},
 		{"UPDATE container_properties SET key = " + bad,
-			func(c *amqhora.Container, f amqhora.ID) error { _, err := c.Maintenance().Dump(ctx); return err }},
+			func(c *amqhora.Container, f amqhora.ID) error { _, err := amqhoratest.DumpOf(ctx, c); return err }},
 	} {
 		path, f := setup(t)
 		withoutTrigger(t, path, "versions_immutable", tc.query)
@@ -423,31 +425,36 @@ func TestPathOfADamagedDeepChainIsCorrupt(t *testing.T) {
 func TestPruneEndsOnAVersionThatIsItsOwnParent(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	var dumps []amqhora.Dump
+	var dumps []amqhoratest.Dump
 	for i, keep := range []string{"9223372036854775807", "NULL"} {
 		path := filepath.Join(dir, fmt.Sprintf("c%d.amqhora", i))
-		c := must[*amqhora.Container](t)(amqhora.Create(ctx, path, amqhora.WithClock(fixedClock(time.UnixMilli(1000)))))
+		c := must[*amqhora.Container](t)(amqhora.Create(ctx, path,
+			amqhoratest.WithClock(fixedClock(time.UnixMilli(1000)))))
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
 		for _, s := range []string{"a", "b", "c"} {
-			must[amqhora.ID](t)(c.Write(ctx, f, []byte(s), "text/plain"))
+			must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte(s)), amqhora.WithMediaType("text/plain")))
 		}
 		check(t, c.Close())
 		rawSQL(t, path, "UPDATE versions SET parent_id = id WHERE version = '3'; UPDATE nodes SET keep_copies = "+keep+
 			" WHERE type = 'file'")
-		c = must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.WithClock(fixedClock(time.UnixMilli(2000)))))
+		c = must[*amqhora.Container](t)(amqhora.Open(ctx, path,
+			amqhoratest.WithClock(fixedClock(time.UnixMilli(2000)))))
 		done := make(chan error, 1)
-		go func() { _, err := c.Write(ctx, f, []byte("d"), "text/plain"); done <- err }()
+		go func() {
+			_, err := c.Write(ctx, f, amqhora.Bytes([]byte("d")), amqhora.WithMediaType("text/plain"))
+			done <- err
+		}()
 		select {
 		case err := <-done:
 			check(t, err)
 		case <-time.After(30 * time.Second):
 			t.Fatal("pruning does not end")
 		}
-		dumps = append(dumps, must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)))
+		dumps = append(dumps, must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c)))
 		check(t, c.Close())
 	}
 	// the versions by their strings: parent, deleted; the tombstones' strings
-	summary := func(d amqhora.Dump) []string {
+	summary := func(d amqhoratest.Dump) []string {
 		label := map[string]string{}
 		for _, v := range d.Versions {
 			label[v.ID] = v.Version
@@ -480,7 +487,7 @@ func TestChangeCountWrapsInSQL(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("x"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("x")), amqhora.WithMediaType("text/plain")))
 	check(t, c.Close())
 	count := func(c *amqhora.Container) int64 { return must[amqhora.Node](t)(c.Node(ctx, f)).ChangeCount }
 	for _, tc := range []struct {
@@ -488,7 +495,10 @@ func TestChangeCountWrapsInSQL(t *testing.T) {
 		op   func(c *amqhora.Container) error
 	}{
 		{"rename", func(c *amqhora.Container) error { return c.Rename(ctx, f, "g") }},
-		{"write", func(c *amqhora.Container) error { _, err := c.Write(ctx, f, []byte("y"), "text/plain"); return err }},
+		{"write", func(c *amqhora.Container) error {
+			_, err := c.Write(ctx, f, amqhora.Bytes([]byte("y")), amqhora.WithMediaType("text/plain"))
+			return err
+		}},
 		{"set writable", func(c *amqhora.Container) error { return c.SetWritable(ctx, f, false) }},
 		{"seal", func(c *amqhora.Container) error {
 			if _, err := c.Encryption().AddPassword(ctx, "pw", ""); err != nil {
@@ -527,11 +537,13 @@ func TestArgon2CostOutsideTheReaderLimitsIsRefused(t *testing.T) {
 	check(t, must[*amqhora.Container](t)(amqhora.Create(ctx, existing)).Close())
 	for i, cost := range [][2]uint32{{7, 1}, {0, 1}, {8, 0}, {1<<20 + 1, 1}, {8, 17}, {math.MaxUint32, math.MaxUint32}} {
 		var coded *amqhora.Error
-		_, err := amqhora.Create(ctx, filepath.Join(dir, fmt.Sprintf("n%d.amqhora", i)), amqhora.WithArgon2(cost[0], cost[1]))
+		_, err := amqhora.Create(ctx, filepath.Join(dir, fmt.Sprintf("n%d.amqhora", i)), amqhoratest.WithArgon2(cost[0],
+			cost[1]))
 		if err == nil || errors.As(err, &coded) {
 			t.Errorf("Create with %v: %v", cost, err)
 		}
-		if _, err := amqhora.Open(ctx, existing, amqhora.WithArgon2(cost[0], cost[1])); err == nil || errors.As(err, &coded) {
+		if _, err := amqhora.Open(ctx, existing, amqhoratest.WithArgon2(cost[0], cost[1])); err == nil || errors.As(err,
+			&coded) {
 			t.Errorf("Open with %v: %v", cost, err)
 		}
 	}
@@ -539,6 +551,7 @@ func TestArgon2CostOutsideTheReaderLimitsIsRefused(t *testing.T) {
 		t.Fatalf("refused options left files: %v", entries)
 	}
 	for _, cost := range [][2]uint32{{8, 1}, {1 << 20, 16}} {
-		check(t, must[*amqhora.Container](t)(amqhora.Open(ctx, existing, amqhora.WithArgon2(cost[0], cost[1]))).Close())
+		check(t, must[*amqhora.Container](t)(amqhora.Open(ctx, existing, amqhoratest.WithArgon2(cost[0],
+			cost[1]))).Close())
 	}
 }

@@ -7,6 +7,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/testing.dart';
 import 'package:amqhora/src/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
@@ -37,7 +38,7 @@ final class CountingRandom implements RandomSource {
   Uint8List bytes(int length) => Uint8List.fromList([for (var i = 0; i < length; i++) ++_n & 0xff]);
 }
 
-AmqhoraContainer inMemory() => AmqhoraContainer.create(
+AmqhoraContainer inMemory() => createContainerOnDatabaseForTesting(
   sqlite3.openInMemory(),
   ownsDatabase: true,
   clock: const FixedClock(),
@@ -64,14 +65,14 @@ Future<List<int>> collect(Stream<List<int>> s) => s.fold(<int>[], (a, b) => a..a
 /// depend on where the container runs.
 Future<Map<String, Object?>> script(AmqhoraIsolate c) async {
   final docs = await c.createFolder('Docs');
-  final f = await c.createFileWithContent('a.txt', bytes('hello world'), into: docs, mediaType: 'text/plain');
+  final f = await c.createFile('a.txt', content: bytes('hello world'), into: docs, mediaType: 'text/plain');
   await c.setKeepCopies(f, null);
   final v2 = await c.write(f, bytes('second'), mediaType: 'text/plain', comment: 'two');
   await c.nodeProperties.set(f, 'title', 'A');
   await c.properties.set('app', 'test');
   final copy = await c.copy(f, into: NodeId.root, newName: 'b.txt');
   await c.trash.delete(copy);
-  final streamed = await c.writeStream(
+  final streamed = await c.writeFrom(
     f,
     Stream.fromIterable([bytes('par'), bytes('ts '), bytes('in pieces')]),
     mediaType: 'text/plain',
@@ -85,7 +86,7 @@ Future<Map<String, Object?>> script(AmqhoraIsolate c) async {
     'root': (await c.root).id,
     'children': [for (final n in await c.children(NodeId.root, includeDeleted: true)) n.name],
     'path': await c.pathOf(f),
-    'at': (await c.nodeAt('Docs/a.txt'))?.id,
+    'at': (await c.nodeAt('Docs/a.txt')).id,
     'read': await c.read(f),
     'range': await collect(c.openRead(f, version: streamed, start: 2, end: 9)),
     'whole': await collect(c.openRead(fromStream)),
@@ -94,7 +95,7 @@ Future<Map<String, Object?>> script(AmqhoraIsolate c) async {
     'properties': await c.properties.all,
     'inTrash': await c.trash.contains(copy),
     'unlocked': await c.encryption.isUnlocked,
-    'dump': await c.maintenance.dump(),
+    'dump': await c.run(dumpForTesting),
   };
 }
 
@@ -154,13 +155,13 @@ void main() {
     expect(chunks, (pieces * size / (64 * 1024)).ceil());
     // a stream given up partway is closed on the other side too
     await c.openRead(f).first;
-    expect((await c.version((await c.node(f))!.head!))!.size, pieces * size);
+    expect((await c.version((await c.node(f)).head!)).size, pieces * size);
   });
 
   test('a file opens read-only; close ends the isolate and later calls fail', () async {
     final path = p.join(dir.path, 'r.amqhora');
     final w = await AmqhoraIsolate.create(path);
-    final f = await w.createFileWithContent('a', bytes('text'), mediaType: 'text/plain');
+    final f = await w.createFile('a', content: bytes('text'), mediaType: 'text/plain');
     await w.close();
     await expectLater(w.root, throwsClosed);
 
@@ -210,12 +211,12 @@ void main() {
   ]) {
     test('$name: close fails the calls still running; one close for all', () async {
       final c = await make();
-      final f = await c.createFileWithContent('f', bytes('abcdefgh'), mediaType: 'text/plain');
+      final f = await c.createFile('f', content: bytes('abcdefgh'), mediaType: 'text/plain');
       final waiting = c.run((_) => Completer<int>().future);
       final reading = StreamIterator(c.openRead(f));
       expect(await reading.moveNext(), isTrue);
       final source = StreamController<List<int>>();
-      final writing = c.writeStream(f, source.stream, mediaType: 'text/plain');
+      final writing = c.writeFrom(f, source.stream, mediaType: 'text/plain');
       source.add(bytes('abc'));
       final failures = [
         expectLater(waiting, throwsClosed),
@@ -280,7 +281,7 @@ void main() {
       var cancelled = false;
       final source = StreamController<List<int>>(onCancel: () => cancelled = true);
       await expectLater(
-        c.writeStream(NodeId.parse('00000000-0000-0000-0000-0000000000ff'), source.stream, mediaType: 'text/plain'),
+        c.writeFrom(NodeId.parse('00000000-0000-0000-0000-0000000000ff'), source.stream, mediaType: 'text/plain'),
         throwsAmqhora(AmqhoraErrorCode.notFound),
       );
       await pumpEventQueue();

@@ -3,7 +3,8 @@
 mod common;
 
 use amqhora::{
-    Code, Container, CreateOptions, Ed25519Signer, Error, Id, SignatureStatus, SignerError, SigningKey, VersionOptions,
+    Code, Container, CreateOptions, Ed25519Signer, Error, FileOptions, Id, SignatureStatus, SignerError, SigningKey,
+    VersionOptions,
 };
 use common::*;
 
@@ -23,8 +24,8 @@ fn getrandom_seed(seed: &mut [u8; 32]) {
 fn sign_and_verify() {
     let key = key();
     let (c, _t) = new_container();
-    let file = c.create_file(Id::ROOT, "a.txt").unwrap();
-    let v = c.write(file, b"hello", "text/plain", VersionOptions::new()).unwrap();
+    let file = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
+    let v = c.write(file, b"hello", VersionOptions::new().media_type("text/plain")).unwrap();
     let sig = c.signatures().sign_version(file, v, &key, "Jane").unwrap();
     let whole = c.signatures().sign_container(&key, "").unwrap();
     for id in [sig, whole] {
@@ -38,7 +39,7 @@ fn sign_and_verify() {
     let of_v = c.signatures().of_version(v).unwrap();
     assert!(of_v.len() == 1 && of_v[0].id == sig, "{of_v:?}");
     assert_eq!(code(c.signatures().of_version(Id::ROOT)), Code::NotFound);
-    c.write(file, b"changed", "text/plain", VersionOptions::new()).unwrap();
+    c.write(file, b"changed", VersionOptions::new().media_type("text/plain")).unwrap();
     assert_eq!(c.signatures().verify(whole).unwrap(), SignatureStatus::Changed);
     assert_eq!(c.signatures().verify(sig).unwrap(), SignatureStatus::Valid);
     assert_eq!(c.version(v).unwrap().label, "1", "a signed version is never pruned");
@@ -49,14 +50,14 @@ fn sign_and_verify() {
 fn signature_checks() {
     let key = key();
     let (c, _t) = new_container();
-    let file = c.create_file(Id::ROOT, "a.txt").unwrap();
-    let v = c.write(file, b"hello", "text/plain", VersionOptions::new()).unwrap();
+    let file = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
+    let v = c.write(file, b"hello", VersionOptions::new().media_type("text/plain")).unwrap();
     assert_eq!(code(c.signatures().sign_version(file, v, &key, &"x".repeat(1025))), Code::InvalidText);
     assert_eq!(code(c.signatures().sign_container(&key, &"x".repeat(1025))), Code::InvalidText);
     assert_eq!(code(c.signatures().sign_version(Id::ROOT, v, &key, "")), Code::NotAFile);
     assert_eq!(code(c.signatures().sign_version(file, Id::ROOT, &key, "")), Code::NotFound);
     c.set_keep_copies(file, None).unwrap();
-    c.write(file, b"two", "text/plain", VersionOptions::new()).unwrap();
+    c.write(file, b"two", VersionOptions::new().media_type("text/plain")).unwrap();
     c.trash().delete_version(file, v).unwrap();
     assert_eq!(code(c.signatures().sign_version(file, v, &key, "")), Code::InTrash);
     c.signatures().sign_version(file, v, &key, &"x".repeat(1024)).map(drop).unwrap_err();
@@ -122,8 +123,8 @@ impl Ed25519Signer for Garbage {
 #[test]
 fn a_signature_that_does_not_verify_is_refused() {
     let (c, _t) = new_container();
-    let file = c.create_file(Id::ROOT, "a.txt").unwrap();
-    let v = c.write(file, b"hello", "text/plain", VersionOptions::new()).unwrap();
+    let file = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
+    let v = c.write(file, b"hello", VersionOptions::new().media_type("text/plain")).unwrap();
     let before = c.maintenance().dump().unwrap();
     let wrong = Mismatched { named: key(), signing: key() };
     for err in [
@@ -162,8 +163,8 @@ impl Ed25519Signer for Blocking<'_> {
 fn signer_runs_without_write_lock() {
     let t = temp_path("c.amqhora");
     let c = Container::create(&t.path, cheap(1 << 20)).unwrap();
-    let file = c.create_file(Id::ROOT, "a.txt").unwrap();
-    let version = c.write(file, b"hello", "text/plain", VersionOptions::new()).unwrap();
+    let file = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
+    let version = c.write(file, b"hello", VersionOptions::new().media_type("text/plain")).unwrap();
     c.set_keep_copies(file, None).unwrap();
     let other = open_cheap(&t.path);
     let set_property = || other.properties().set("k", "v").expect("another connection writes while the signer runs");
@@ -172,7 +173,7 @@ fn signer_runs_without_write_lock() {
     assert_eq!(c.signatures().verify(sid).unwrap(), SignatureStatus::Valid);
     // the version goes to the trash while the signer runs: the second pass fails
     let trash = || {
-        other.write(file, b"newer", "text/plain", VersionOptions::new()).unwrap();
+        other.write(file, b"newer", VersionOptions::new().media_type("text/plain")).unwrap();
         other.trash().delete_version(file, version).unwrap();
     };
     let before = c.signatures().all().unwrap().len();
@@ -180,7 +181,7 @@ fn signer_runs_without_write_lock() {
     assert_eq!(code(c.signatures().sign_version(file, version, &s, "")), Code::InTrash);
     assert_eq!(c.signatures().all().unwrap().len(), before, "the signature was stored");
     let write = || {
-        other.write(file, b"newest", "text/plain", VersionOptions::new()).unwrap();
+        other.write(file, b"newest", VersionOptions::new().media_type("text/plain")).unwrap();
     };
     let s = Blocking { inner: key(), during: &write };
     let e = c.signatures().sign_container(&s, "").unwrap_err();
@@ -195,8 +196,8 @@ fn tampered_signatures() {
     let key = key();
     let t = temp_path("x.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-    let file = c.create_file(Id::ROOT, "a.txt").unwrap();
-    let v = c.write(file, b"hello", "text/plain", VersionOptions::new()).unwrap();
+    let file = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
+    let v = c.write(file, b"hello", VersionOptions::new().media_type("text/plain")).unwrap();
     let sig = c.signatures().sign_version(file, v, &key, "").unwrap();
     let whole = c.signatures().sign_container(&key, "").unwrap();
     c.close().unwrap();
@@ -240,8 +241,14 @@ fn sealed_versions_sign_macs() {
     let key = key();
     let c = Container::create_in_memory(cheap(4 << 20)).unwrap();
     c.encryption().add_password("pw", "").unwrap();
-    let f = c.create_file(Id::ROOT, "f").unwrap();
-    let v = c.write(f, b"x", "text/plain", VersionOptions::new().sealed(true).comment("secret note")).unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+    let v = c
+        .write(
+            f,
+            b"x",
+            VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed).comment("secret note"),
+        )
+        .unwrap();
     let sig = c.signatures().sign_version(f, v, &key, "").unwrap();
     let payload = String::from_utf8(c.signatures().all().unwrap()[0].payload.clone()).unwrap();
     assert!(payload.contains(r#""comment_mac":""#) && !payload.contains("secret note"), "{payload}");
@@ -250,7 +257,7 @@ fn sealed_versions_sign_macs() {
     assert_eq!(code(c.signatures().sign_version(f, v, &key, "")), Code::Locked);
     // without a comment or author, no key is needed
     c.encryption().unlock("pw").unwrap();
-    let w = c.write(f, b"y", "text/plain", VersionOptions::new().sealed(true)).unwrap();
+    let w = c.write(f, b"y", VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed)).unwrap();
     c.encryption().lock();
     let sig = c.signatures().sign_version(f, w, &key, "").unwrap();
     assert_eq!(c.signatures().verify(sig).unwrap(), SignatureStatus::Valid);
@@ -262,7 +269,7 @@ fn sealed_versions_sign_macs() {
 #[test]
 fn preview_for_a_size() {
     let (c, _t) = new_container();
-    let file = c.create_file(Id::ROOT, "a.txt").unwrap();
+    let file = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
     assert_eq!(c.previews().get(file, 64).unwrap(), None, "a new file has a preview");
     for px in [256u32, 32, 1024] {
         c.previews().set(file, &png(&char::from(b'a' + (px % 26) as u8).to_string()), px).unwrap();
@@ -291,7 +298,7 @@ fn container_preview() {
     let p = c.previews().container(512).unwrap().unwrap();
     assert!(p.image == png("cover") && p.node == Id::ROOT, "{p:?}");
     assert_eq!(code(c.previews().set_container(b"GIF89a", 128)), Code::InvalidPreview);
-    let f = c.create_file(Id::ROOT, "f").unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
     c.previews().set(f, &[0xFF, 0xD8, 0xFF, 1], 64).unwrap();
     c.previews().use_as_container(f).unwrap();
     let ours = c.previews().all(Id::ROOT).unwrap();
@@ -314,10 +321,10 @@ fn sealed_previews_need_the_key() {
 fn sealed_content_seals_previews() {
     let c = Container::create_in_memory(cheap(4 << 20)).unwrap();
     c.encryption().add_password("pw", "").unwrap();
-    let f = c.create_file(Id::ROOT, "f").unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
     c.previews().set(f, &png("before"), 64).unwrap();
     assert!(!c.previews().all(f).unwrap()[0].sealed);
-    c.write(f, b"x", "text/plain", VersionOptions::new().sealed(true)).unwrap();
+    c.write(f, b"x", VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed)).unwrap();
     c.previews().set(f, &png("after"), 128).unwrap();
     let all = c.previews().all(f).unwrap();
     assert!(all.iter().all(|p| p.sealed), "{all:?}");

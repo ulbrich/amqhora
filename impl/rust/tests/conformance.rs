@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use amqhora::testing::OpenOptionsExt;
 use amqhora::{
-    Archive, Code, Container, CreateOptions, Ed25519Signer, Error, Id, ImportOptions, OpenOptions, ReadOptions,
-    SignatureStatus, SigningKey, VersionOptions,
+    Archive, Code, Container, Content, CreateOptions, Ed25519Signer, Error, FileOptions, Id, ImportOptions,
+    OpenOptions, ReadOptions, SignatureStatus, SigningKey, VersionOptions,
 };
 use common::{ScriptedClock, ScriptedIds, ScriptedRandom, hex, unhex};
 use serde_json::Value;
@@ -84,6 +85,17 @@ impl Read for Pieces {
 /// `INVALID_RANGE` for [`Error::InvalidArgument`]. `u64` cannot hold a
 /// negative start or end; it reads as `u64::MAX`, which is past the end of
 /// any content, so the file's checks still come first.
+/// The step's `sealing`: `like_current` (also when absent), `sealed` or
+/// `plain`.
+fn sealing(step: &Value) -> amqhora::Sealing {
+    match step["sealing"].as_str() {
+        None | Some("like_current") => amqhora::Sealing::LikeCurrent,
+        Some("sealed") => amqhora::Sealing::Sealed,
+        Some("plain") => amqhora::Sealing::Plain,
+        Some(other) => panic!("unknown sealing {other}"),
+    }
+}
+
 fn read_range(c: &Container, step: &Value) -> String {
     let offset = |v: &Value| u64::try_from(v.as_i64().expect("an offset")).unwrap_or(u64::MAX);
     let start = offset(&step["start"]);
@@ -192,12 +204,12 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
     let result = match op {
         "create_folder" | "create_file" => {
             s.ids.push(id(&step["id"]));
-            let options = amqhora::NodeOptions::new().sealed_name(step["sealed"].as_bool().unwrap_or(false));
+            let sealed = step["sealed"].as_bool().unwrap_or(false);
             let (parent, name) = (id(&step["parent"]), string(&step["name"]));
             if op == "create_folder" {
-                c.create_folder_with(parent, name, options).map(drop)
+                c.create_folder_with(parent, name, amqhora::NodeOptions::new().sealed_name(sealed)).map(drop)
             } else {
-                c.create_file_with(parent, name, options).map(drop)
+                c.create_file(parent, name, FileOptions::new().sealed_name(sealed)).map(drop)
             }
         }
         "rename" => c.rename(id(&step["id"]), string(&step["name"])),
@@ -223,46 +235,35 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
         "remove_property" => c.properties().remove(string(&step["key"])),
         "write" => {
             s.ids.push(id(&step["new_version_id"]));
-            let options = notes().sealed(step["sealed"].as_bool().unwrap_or(false));
+            let options = notes().sealing(sealing(step)).media_type(string(&step["media_type"]));
             match step["pieces"].as_array() {
                 Some(pieces) => {
                     let pieces = pieces.iter().map(|p| string(p).as_bytes().to_vec()).collect();
-                    c.write_from(id(&step["id"]), Pieces { pieces, at: 0 }, string(&step["media_type"]), options)
-                        .map(drop)
+                    c.write(id(&step["id"]), Content::stream(Pieces { pieces, at: 0 }), options).map(drop)
                 }
-                None => c
-                    .write(id(&step["id"]), string(&step["content"]).as_bytes(), string(&step["media_type"]), options)
-                    .map(drop),
+                None => c.write(id(&step["id"]), string(&step["content"]).as_bytes(), options).map(drop),
             }
         }
         // a step with pieces goes through the streamed creation, which may fail
         "create_file_with_content" => {
             s.ids.push(id(&step["id"]));
             s.ids.push(id(&step["new_version_id"]));
-            let node = amqhora::NodeOptions::new().sealed_name(step["sealed_name"].as_bool().unwrap_or(false));
-            let version = notes().sealed(step["sealed"].as_bool().unwrap_or(false));
-            let (parent, name, media_type) = (id(&step["parent"]), string(&step["name"]), string(&step["media_type"]));
-            match step["pieces"].as_array() {
+            let version = notes().sealing(sealing(step)).media_type(string(&step["media_type"]));
+            let options = FileOptions::new().sealed_name(step["sealed_name"].as_bool().unwrap_or(false));
+            let (parent, name) = (id(&step["parent"]), string(&step["name"]));
+            let options = match step["pieces"].as_array() {
                 Some(pieces) => {
                     let pieces = pieces.iter().map(|p| string(p).as_bytes().to_vec()).collect();
-                    c.create_file_from(parent, name, Pieces { pieces, at: 0 }, media_type, node, version).map(drop)
+                    options.content(Content::stream(Pieces { pieces, at: 0 }))
                 }
-                None => c
-                    .create_file_with_content(
-                        parent,
-                        name,
-                        string(&step["content"]).as_bytes(),
-                        media_type,
-                        node,
-                        version,
-                    )
-                    .map(drop),
-            }
+                None => options.content(string(&step["content"]).as_bytes()),
+            };
+            c.create_file(parent, name, options.version(version)).map(drop)
         }
         "set_head" => c.set_head(id(&step["id"]), id(&step["version_id"])),
         "revert" => {
             s.ids.push(id(&step["new_version_id"]));
-            c.revert(id(&step["id"]), id(&step["version_id"]), notes()).map(drop)
+            c.revert(id(&step["id"]), id(&step["version_id"]), notes().sealing(sealing(step))).map(drop)
         }
         "soft_delete_version" => c.trash().delete_version(id(&step["id"]), id(&step["version_id"])),
         "restore_version" => c.trash().restore_version(id(&step["id"]), id(&step["version_id"])),

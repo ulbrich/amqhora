@@ -209,12 +209,12 @@ theorem writeAs_ok {sealed file vid content mediaType comment createdBy now s s'
   op_cases h
   all_goals pruned_from h
 
-theorem write_ok {file vid content mediaType comment createdBy now s s'}
-    (h : write file vid content mediaType comment createdBy now s = .ok s') : Modifies s s' :=
+theorem write_ok {file vid content mediaType comment createdBy sealing now s s'}
+    (h : write file vid content mediaType comment createdBy sealing now s = .ok s') : Modifies s s' :=
   writeAs_ok h
 
-theorem revert_ok {file version vid comment createdBy now s s'}
-    (h : revert file version vid comment createdBy now s = .ok s') : Modifies s s' := by
+theorem revert_ok {file version vid comment createdBy sealing now s s'}
+    (h : revert file version vid comment createdBy sealing now s = .ok s') : Modifies s s' := by
   simp only [revert] at h
   op_cases h
   all_goals pruned_from h
@@ -250,7 +250,7 @@ theorem createFileWithContent_eq (id parent : Id) (name : String) (nameSealed : 
 theorem createFileWithContent_plain (id parent : Id) (name : String) (vid : Id)
     (content mediaType : String) (comment createdBy : Option String) (now : Time) (s : State) :
     createFileWithContent id parent name false vid content mediaType comment createdBy false now s =
-      (createFile id parent name now s).bind (write id vid content mediaType comment createdBy now) :=
+      (createFile id parent name now s).bind (write id vid content mediaType comment createdBy .plain now) :=
   createFileWithContent_eq ..
 
 /-- It succeeds exactly when `createNode` succeeds and `writeAs` succeeds on its result. -/
@@ -526,12 +526,12 @@ theorem outcome {op : Op} {s s' : State} (h : op.apply s = .ok s') : Outcome s s
     rcases setWritable_ok h with h' | h'
     · exact .same h'
     · exact .modifies h'
-  case write file vid content mediaType comment createdBy now => exact .modifies (write_ok h)
+  case write file vid content mediaType comment createdBy sealing now => exact .modifies (write_ok h)
   case setHead file version now =>
     rcases setHead_ok h with h' | h'
     · exact .same h'
     · exact .modifies h'
-  case revert file version vid comment createdBy now => exact .modifies (revert_ok h)
+  case revert file version vid comment createdBy sealing now => exact .modifies (revert_ok h)
   case softDeleteVersion file version now => exact .keeps (softDeleteVersion_ok h)
   case restoreVersion file version => exact .keeps (restoreVersion_ok h)
   case setKeepCopies file value now =>
@@ -544,7 +544,6 @@ theorem outcome {op : Op} {s s' : State} (h : op.apply s = .ok s') : Outcome s s
   case createSealed kind id parent name now =>
     obtain ⟨h1, h2, rfl⟩ := createNode_ok h
     exact .creates _ h1 h2 rfl
-  case writeSealed file vid content mediaType comment createdBy now => exact .modifies (writeAs_ok h)
   case copy id parent name ids now =>
     obtain ⟨ns, h1, h2, h3, h4, h5⟩ := copy_ok h
     exact .adds ns h1 h2 h3 h4 h5
@@ -552,7 +551,7 @@ theorem outcome {op : Op} {s s' : State} (h : op.apply s = .ok s') : Outcome s s
     obtain ⟨f, h1, h2, h3, h4⟩ := sealNode_ok h
     exact .maps f h1 h2 h3 h4
   case rekey wid secret label dataKey keyId now => exact .keeps (rekey_ok h)
-  case createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now =>
+  case createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealing now =>
     obtain ⟨n, hid, hf, ht, hn, ht', hv⟩ := createFileWithContent_ok h
     refine .adds [n] (by simp [hid, hf, ht]) (by simp) hn ht' hv
   all_goals exact .keeps (KeepsNodes.of_frame (Op.frame h) (by untouched))
@@ -720,7 +719,7 @@ theorem content_frozen {s : State} {file : Id} {n : Node} (hn : s.find? file = s
       writeAs sealed file vid content mediaType comment createdBy now s ≠ .ok s') ∧
     (∀ version now s', setHead file version now s ≠ .ok s') ∧
     (∀ version vid comment createdBy now s',
-      revert file version vid comment createdBy now s ≠ .ok s') ∧
+      revert file version vid comment createdBy sealing now s ≠ .ok s') ∧
     (∀ version now s', softDeleteVersion file version now s ≠ .ok s') ∧
     (∀ version s', restoreVersion file version s ≠ .ok s') ∧
     (∀ value now s', setKeepCopies file value now s ≠ .ok s') := by

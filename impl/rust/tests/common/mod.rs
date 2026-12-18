@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+use amqhora::testing::OpenOptionsExt;
 use amqhora::{Clock, Code, Container, CreateOptions, Id, IdSource, OpenOptions, OsRandom, RandomSource};
 
 /// A temporary directory with a container file name in it.

@@ -58,9 +58,10 @@ theorem blobOf_isSome {s : State} (i : AllInv s) {v : Version} (hv : v ∈ s.ver
     exact absurd hh (h b hb)
 
 theorem version_content_passes {s : State} (i : AllInv s) {file version vid : Id} {comment createdBy : Option String}
+    {sealing : Sealing}
     {read : Option Id} :
-    (∃ c ∈ revert.checks file version vid comment createdBy s, c.name = "version_id.content") ∧
-    (∀ c ∈ revert.checks file version vid comment createdBy s, c.name = "version_id.content" → c.fails = false) ∧
+    (∃ c ∈ revert.checks file version vid comment createdBy sealing s, c.name = "version_id.content") ∧
+    (∀ c ∈ revert.checks file version vid comment createdBy sealing s, c.name = "version_id.content" → c.fails = false) ∧
     (∃ c ∈ readContent.checks file read s, c.name = "version_id.content") ∧
     (∀ c ∈ readContent.checks file read s, c.name = "version_id.content" → c.fails = false) := by
   have hv : ∀ j, (s.findVersion? j).any (fun v => (blobOf s v).isNone) = false := fun j => by
@@ -78,12 +79,12 @@ theorem version_content_passes {s : State} (i : AllInv s) {file version vid : Id
 generator takes them from here (`Run.step`); no wildcard, so a new operation
 must be placed. -/
 def Op.keyOnlyForSealed : Op → Bool
-  | .rename .. | .move .. | .moveAs .. | .restore .. | .revert .. | .setPreview .. | .useAsContainerPreview ..
+  | .rename .. | .move .. | .moveAs .. | .restore .. | .setPreview .. | .useAsContainerPreview ..
   | .signVersion .. | .verify .. | .copy .. => true
   | .createFolder .. | .createFile .. | .softDelete .. | .purge .. | .setDeletable .. | .setWritable ..
-  | .write .. | .setHead .. | .setProperty .. | .removeProperty .. | .softDeleteVersion .. | .restoreVersion ..
+  | .write .. | .revert .. | .setHead .. | .setProperty .. | .removeProperty .. | .softDeleteVersion .. | .restoreVersion ..
   | .setKeepCopies .. | .emptyTrash .. | .gcBlobs .. | .removePreviews .. | .signContainer .. | .addKey ..
-  | .unlock .. | .lock .. | .removeKey .. | .createSealed .. | .writeSealed .. | .sealNode .. | .rekey ..
+  | .unlock .. | .lock .. | .removeKey .. | .createSealed .. | .sealNode .. | .rekey ..
   | .createFileWithContent .. | .setNodeProperty .. | .removeNodeProperty .. | .registerExtension ..
   | .removeExtension .. => false
 
@@ -151,7 +152,7 @@ theorem container_encrypted_passes {s : State} (i : AllInv s) {op : Op} (hop : o
     rw [kl.find_any _ fun n hn => by simp [hn, kl.mixed]] at h; simp at h
   case move | restore =>
     rw [kl.find_any _ fun n hn => by simp [hn, kl.mixed]] at h; simp at h
-  case revert | signVersion =>
+  case signVersion =>
     rw [kl.version_any _ fun v hv => by simp [hv, Version.payloadNeedsKey]] at h; simp at h
   case setPreview => rename_i v hv _; simp [kl.versions v hv] at h
   case useAsContainerPreview => rename_i p hp; simp [kl.previews p (List.mem_filter.1 hp).1] at h
@@ -488,7 +489,7 @@ def Op.pairs : Op → List PairKind
     [.node "id" id]
   | .move id parent _ | .moveAs id parent .. | .copy id parent .. =>
     [.node "id" id, .folder "parent" parent]
-  | .write file vid .. | .writeSealed file vid .. | .revert file _ vid .. =>
+  | .write file vid .. | .revert file _ vid .. =>
     [.newId "new_version_id" vid, .file file]
   | .setHead file .. | .softDeleteVersion file .. | .restoreVersion file .. =>
     [.file file]

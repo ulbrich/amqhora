@@ -4,6 +4,7 @@ public final class org/amqhora/Amqhora {
 	public static final field DEFAULT_ARGON2_MEMORY_KIB I
 	public static final field DEFAULT_ARGON2_PASSES I
 	public static final field DEFAULT_CHUNK_SIZE I
+	public static final field DEFAULT_KEEP_COPIES J
 	public static final field DEFAULT_SEARCH_LIMIT I
 	public static final field FORMAT_VERSION Ljava/lang/String;
 	public static final field MAX_CHUNK_SIZE I
@@ -148,20 +149,8 @@ public final class org/amqhora/Container : java/io/Closeable {
 	public static final fun create (Ljava/nio/file/Path;)Lorg/amqhora/Container;
 	public static final fun create (Ljava/nio/file/Path;Lorg/amqhora/CreateOptions;)Lorg/amqhora/Container;
 	public final fun createFile (Lorg/amqhora/Id;Ljava/lang/String;)Lorg/amqhora/Id;
-	public final fun createFile (Lorg/amqhora/Id;Ljava/lang/String;Lorg/amqhora/NodeOptions;)Lorg/amqhora/Id;
-	public static synthetic fun createFile$default (Lorg/amqhora/Container;Lorg/amqhora/Id;Ljava/lang/String;Lorg/amqhora/NodeOptions;ILjava/lang/Object;)Lorg/amqhora/Id;
-	public final fun createFileFrom (Lorg/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;)Lorg/amqhora/Id;
-	public final fun createFileFrom (Lorg/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;Lorg/amqhora/NodeOptions;)Lorg/amqhora/Id;
-	public final fun createFileFrom (Lorg/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;Lorg/amqhora/NodeOptions;Lorg/amqhora/VersionOptions;)Lorg/amqhora/Id;
-	public static synthetic fun createFileFrom$default (Lorg/amqhora/Container;Lorg/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;Lorg/amqhora/NodeOptions;Lorg/amqhora/VersionOptions;ILjava/lang/Object;)Lorg/amqhora/Id;
-	public final fun createFileFromWith (Lorg/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;Lkotlin/jvm/functions/Function3;)Lkotlin/Pair;
-	public final fun createFileFromWith (Lorg/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;Lorg/amqhora/NodeOptions;Lkotlin/jvm/functions/Function3;)Lkotlin/Pair;
-	public final fun createFileFromWith (Lorg/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;Lorg/amqhora/NodeOptions;Lorg/amqhora/VersionOptions;Lkotlin/jvm/functions/Function3;)Lkotlin/Pair;
-	public static synthetic fun createFileFromWith$default (Lorg/amqhora/Container;Lorg/amqhora/Id;Ljava/lang/String;Ljava/io/InputStream;Ljava/lang/String;Lorg/amqhora/NodeOptions;Lorg/amqhora/VersionOptions;Lkotlin/jvm/functions/Function3;ILjava/lang/Object;)Lkotlin/Pair;
-	public final fun createFileWithContent (Lorg/amqhora/Id;Ljava/lang/String;[BLjava/lang/String;)Lorg/amqhora/Id;
-	public final fun createFileWithContent (Lorg/amqhora/Id;Ljava/lang/String;[BLjava/lang/String;Lorg/amqhora/NodeOptions;)Lorg/amqhora/Id;
-	public final fun createFileWithContent (Lorg/amqhora/Id;Ljava/lang/String;[BLjava/lang/String;Lorg/amqhora/NodeOptions;Lorg/amqhora/VersionOptions;)Lorg/amqhora/Id;
-	public static synthetic fun createFileWithContent$default (Lorg/amqhora/Container;Lorg/amqhora/Id;Ljava/lang/String;[BLjava/lang/String;Lorg/amqhora/NodeOptions;Lorg/amqhora/VersionOptions;ILjava/lang/Object;)Lorg/amqhora/Id;
+	public final fun createFile (Lorg/amqhora/Id;Ljava/lang/String;Lorg/amqhora/FileOptions;)Lorg/amqhora/Id;
+	public static synthetic fun createFile$default (Lorg/amqhora/Container;Lorg/amqhora/Id;Ljava/lang/String;Lorg/amqhora/FileOptions;ILjava/lang/Object;)Lorg/amqhora/Id;
 	public final fun createFolder (Lorg/amqhora/Id;Ljava/lang/String;)Lorg/amqhora/Id;
 	public final fun createFolder (Lorg/amqhora/Id;Ljava/lang/String;Lorg/amqhora/NodeOptions;)Lorg/amqhora/Id;
 	public static synthetic fun createFolder$default (Lorg/amqhora/Container;Lorg/amqhora/Id;Ljava/lang/String;Lorg/amqhora/NodeOptions;ILjava/lang/Object;)Lorg/amqhora/Id;
@@ -214,15 +203,12 @@ public final class org/amqhora/Container : java/io/Closeable {
 	public final fun setWritable (Lorg/amqhora/Id;Z)V
 	public final fun version (Lorg/amqhora/Id;)Lorg/amqhora/Version;
 	public final fun versions (Lorg/amqhora/Id;)Ljava/util/List;
-	public final fun write (Lorg/amqhora/Id;[BLjava/lang/String;)Lorg/amqhora/Id;
-	public final fun write (Lorg/amqhora/Id;[BLjava/lang/String;Lorg/amqhora/VersionOptions;)Lorg/amqhora/Id;
-	public static synthetic fun write$default (Lorg/amqhora/Container;Lorg/amqhora/Id;[BLjava/lang/String;Lorg/amqhora/VersionOptions;ILjava/lang/Object;)Lorg/amqhora/Id;
-	public final fun writeFrom (Lorg/amqhora/Id;Ljava/io/InputStream;Ljava/lang/String;)Lorg/amqhora/Id;
-	public final fun writeFrom (Lorg/amqhora/Id;Ljava/io/InputStream;Ljava/lang/String;Lorg/amqhora/VersionOptions;)Lorg/amqhora/Id;
-	public static synthetic fun writeFrom$default (Lorg/amqhora/Container;Lorg/amqhora/Id;Ljava/io/InputStream;Ljava/lang/String;Lorg/amqhora/VersionOptions;ILjava/lang/Object;)Lorg/amqhora/Id;
-	public final fun writeFromWith (Lorg/amqhora/Id;Ljava/io/InputStream;Ljava/lang/String;Lkotlin/jvm/functions/Function2;)Lkotlin/Pair;
-	public final fun writeFromWith (Lorg/amqhora/Id;Ljava/io/InputStream;Ljava/lang/String;Lorg/amqhora/VersionOptions;Lkotlin/jvm/functions/Function2;)Lkotlin/Pair;
-	public static synthetic fun writeFromWith$default (Lorg/amqhora/Container;Lorg/amqhora/Id;Ljava/io/InputStream;Ljava/lang/String;Lorg/amqhora/VersionOptions;Lkotlin/jvm/functions/Function2;ILjava/lang/Object;)Lkotlin/Pair;
+	public final fun write (Lorg/amqhora/Id;Ljava/io/InputStream;)Lorg/amqhora/Id;
+	public final fun write (Lorg/amqhora/Id;Ljava/io/InputStream;Lorg/amqhora/VersionOptions;)Lorg/amqhora/Id;
+	public final fun write (Lorg/amqhora/Id;[B)Lorg/amqhora/Id;
+	public final fun write (Lorg/amqhora/Id;[BLorg/amqhora/VersionOptions;)Lorg/amqhora/Id;
+	public static synthetic fun write$default (Lorg/amqhora/Container;Lorg/amqhora/Id;Ljava/io/InputStream;Lorg/amqhora/VersionOptions;ILjava/lang/Object;)Lorg/amqhora/Id;
+	public static synthetic fun write$default (Lorg/amqhora/Container;Lorg/amqhora/Id;[BLorg/amqhora/VersionOptions;ILjava/lang/Object;)Lorg/amqhora/Id;
 }
 
 public final class org/amqhora/Container$Companion {
@@ -239,6 +225,27 @@ public final class org/amqhora/Container$Companion {
 
 public final class org/amqhora/ContainerClosedException : org/amqhora/AmqhoraException {
 	public fun <init> ()V
+}
+
+public abstract class org/amqhora/Content {
+	public static final field Companion Lorg/amqhora/Content$Companion;
+	public static final fun of (Ljava/io/InputStream;)Lorg/amqhora/Content;
+	public static final fun of ([B)Lorg/amqhora/Content;
+}
+
+public final class org/amqhora/Content$Bytes : org/amqhora/Content {
+	public final fun getBytes ()[B
+	public fun toString ()Ljava/lang/String;
+}
+
+public final class org/amqhora/Content$Companion {
+	public final fun of (Ljava/io/InputStream;)Lorg/amqhora/Content;
+	public final fun of ([B)Lorg/amqhora/Content;
+}
+
+public final class org/amqhora/Content$Stream : org/amqhora/Content {
+	public final fun getInput ()Ljava/io/InputStream;
+	public fun toString ()Ljava/lang/String;
 }
 
 public final class org/amqhora/ContentChangedException : org/amqhora/AmqhoraException {
@@ -349,6 +356,20 @@ public final class org/amqhora/Extensions {
 	public final fun register (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
 	public static synthetic fun register$default (Lorg/amqhora/Extensions;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)V
 	public final fun remove (Ljava/lang/String;)V
+}
+
+public final class org/amqhora/FileOptions {
+	public fun <init> ()V
+	public fun <init> (Z)V
+	public fun <init> (ZLorg/amqhora/Content;)V
+	public fun <init> (ZLorg/amqhora/Content;Lorg/amqhora/VersionOptions;)V
+	public synthetic fun <init> (ZLorg/amqhora/Content;Lorg/amqhora/VersionOptions;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun equals (Ljava/lang/Object;)Z
+	public final fun getContent ()Lorg/amqhora/Content;
+	public final fun getSealedName ()Z
+	public final fun getVersion ()Lorg/amqhora/VersionOptions;
+	public fun hashCode ()I
+	public fun toString ()Ljava/lang/String;
 }
 
 public final class org/amqhora/FormatException : org/amqhora/AmqhoraException {
@@ -468,7 +489,6 @@ public final class org/amqhora/Maintenance {
 	public static synthetic fun cleanCopy$default (Lorg/amqhora/Maintenance;Ljava/nio/file/Path;Lorg/amqhora/CleanCopyOptions;ILjava/lang/Object;)V
 	public final fun collectGarbage ()V
 	public final fun compact ()J
-	public final fun dumpJson ()Ljava/lang/String;
 	public final fun repair ()Ljava/util/List;
 	public final fun repair (Lorg/amqhora/CheckOptions;)Ljava/util/List;
 	public static synthetic fun repair$default (Lorg/amqhora/Maintenance;Lorg/amqhora/CheckOptions;ILjava/lang/Object;)Ljava/util/List;
@@ -522,21 +542,11 @@ public final class org/amqhora/NodeProperties {
 
 public final class org/amqhora/OpenOptions {
 	public fun <init> ()V
-	public fun <init> (Lorg/amqhora/Clock;)V
-	public fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;)V
-	public fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;)V
-	public fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;I)V
-	public fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;II)V
-	public fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;IIZ)V
-	public fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;IIZZ)V
-	public synthetic fun <init> (Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;IIZZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Z)V
+	public fun <init> (ZZ)V
+	public synthetic fun <init> (ZZILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public fun equals (Ljava/lang/Object;)Z
-	public final fun getArgon2MemoryKib ()I
-	public final fun getArgon2Passes ()I
-	public final fun getClock ()Lorg/amqhora/Clock;
 	public final fun getFullSync ()Z
-	public final fun getIdSource ()Lorg/amqhora/IdSource;
-	public final fun getRandom ()Lorg/amqhora/RandomSource;
 	public final fun getReadOnly ()Z
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
@@ -628,6 +638,15 @@ public final class org/amqhora/Scheme : java/lang/Enum {
 	public fun toString ()Ljava/lang/String;
 	public static fun valueOf (Ljava/lang/String;)Lorg/amqhora/Scheme;
 	public static fun values ()[Lorg/amqhora/Scheme;
+}
+
+public final class org/amqhora/Sealing : java/lang/Enum {
+	public static final field LIKE_CURRENT Lorg/amqhora/Sealing;
+	public static final field PLAIN Lorg/amqhora/Sealing;
+	public static final field SEALED Lorg/amqhora/Sealing;
+	public static fun getEntries ()Lkotlin/enums/EnumEntries;
+	public static fun valueOf (Ljava/lang/String;)Lorg/amqhora/Sealing;
+	public static fun values ()[Lorg/amqhora/Sealing;
 }
 
 public final class org/amqhora/Search {
@@ -760,19 +779,43 @@ public final class org/amqhora/VersionOptions {
 	public fun <init> ()V
 	public fun <init> (Ljava/lang/String;)V
 	public fun <init> (Ljava/lang/String;Ljava/lang/String;)V
-	public fun <init> (Ljava/lang/String;Ljava/lang/String;Z)V
-	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;ZILkotlin/jvm/internal/DefaultConstructorMarker;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lorg/amqhora/Sealing;)V
+	public fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lorg/amqhora/Sealing;Lkotlin/jvm/functions/Function1;)V
+	public synthetic fun <init> (Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Lorg/amqhora/Sealing;Lkotlin/jvm/functions/Function1;ILkotlin/jvm/internal/DefaultConstructorMarker;)V
 	public fun equals (Ljava/lang/Object;)Z
 	public final fun getAuthor ()Ljava/lang/String;
 	public final fun getComment ()Ljava/lang/String;
-	public final fun getSealed ()Z
+	public final fun getMediaType ()Ljava/lang/String;
+	public final fun getSealing ()Lorg/amqhora/Sealing;
+	public final fun getTransaction ()Lkotlin/jvm/functions/Function1;
 	public fun hashCode ()I
 	public fun toString ()Ljava/lang/String;
 }
 
 public final class org/amqhora/WriteTx {
 	public final fun execute (Ljava/lang/String;[Ljava/lang/Object;)I
+	public final fun getFile ()Lorg/amqhora/Id;
+	public final fun getVersion ()Lorg/amqhora/Id;
 	public final fun setKeepCopies (Lorg/amqhora/Id;Ljava/lang/Long;)V
 	public fun toString ()Ljava/lang/String;
+}
+
+public final class org/amqhora/testing/Testing {
+	public static final fun dumpJson (Lorg/amqhora/Maintenance;)Ljava/lang/String;
+	public static final fun withSources (Lorg/amqhora/CreateOptions;)Lorg/amqhora/CreateOptions;
+	public static final fun withSources (Lorg/amqhora/CreateOptions;Lorg/amqhora/Clock;)Lorg/amqhora/CreateOptions;
+	public static final fun withSources (Lorg/amqhora/CreateOptions;Lorg/amqhora/Clock;Lorg/amqhora/IdSource;)Lorg/amqhora/CreateOptions;
+	public static final fun withSources (Lorg/amqhora/CreateOptions;Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;)Lorg/amqhora/CreateOptions;
+	public static final fun withSources (Lorg/amqhora/CreateOptions;Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;I)Lorg/amqhora/CreateOptions;
+	public static final fun withSources (Lorg/amqhora/CreateOptions;Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;II)Lorg/amqhora/CreateOptions;
+	public static final fun withSources (Lorg/amqhora/OpenOptions;)Lorg/amqhora/OpenOptions;
+	public static final fun withSources (Lorg/amqhora/OpenOptions;Lorg/amqhora/Clock;)Lorg/amqhora/OpenOptions;
+	public static final fun withSources (Lorg/amqhora/OpenOptions;Lorg/amqhora/Clock;Lorg/amqhora/IdSource;)Lorg/amqhora/OpenOptions;
+	public static final fun withSources (Lorg/amqhora/OpenOptions;Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;)Lorg/amqhora/OpenOptions;
+	public static final fun withSources (Lorg/amqhora/OpenOptions;Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;I)Lorg/amqhora/OpenOptions;
+	public static final fun withSources (Lorg/amqhora/OpenOptions;Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;II)Lorg/amqhora/OpenOptions;
+	public static synthetic fun withSources$default (Lorg/amqhora/CreateOptions;Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;IIILjava/lang/Object;)Lorg/amqhora/CreateOptions;
+	public static synthetic fun withSources$default (Lorg/amqhora/OpenOptions;Lorg/amqhora/Clock;Lorg/amqhora/IdSource;Lorg/amqhora/RandomSource;IIILjava/lang/Object;)Lorg/amqhora/OpenOptions;
 }
 

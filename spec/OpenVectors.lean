@@ -368,7 +368,7 @@ def damaged : List Case := [
     damage := [sql s!"UPDATE signatures SET signer = CAST(x'ff' AS TEXT) WHERE id = {idSql 201}"],
     expect := "ok", check := ["invalid_text"], dump := corrupt },
   { name := "a version tombstone not UTF-8 opens", rule := "R10",
-    setup := basic ++ [o (w 2 4 "again"), o fun _ => .gcBlobs],
+    setup := basic ++ [o (.setKeepCopies 2 (some 0)), o (w 2 4 "again"), o fun _ => .gcBlobs],
     damage := [sql s!"UPDATE tombstones SET version = '1' || CAST(x'ff' AS TEXT) WHERE id = {idSql 3}"],
     expect := "ok", check := ["invalid_text"], dump := corrupt },
   -- kdf_params (R10), reported by unlock (SPECIFICATION 2.11)

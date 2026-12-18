@@ -1,5 +1,6 @@
 package org.amqhora
 
+import org.amqhora.testing.withSources
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -54,13 +55,13 @@ class ExchangeTest {
         val docs = c.createFolder(Id.ROOT, "Docs")
         c.createFolder(docs, "Empty")
         val notes = c.createFile(docs, "notes ✓.md")
-        c.write(notes, "# Notes\n".repeat(50).toByteArray(), "text/markdown")
+        c.write(notes, "# Notes\n".repeat(50).toByteArray(), VersionOptions(mediaType = "text/markdown"))
         val bin = ByteArray(300) { it.toByte() }
         val a = c.createFile(Id.ROOT, "a.bin")
-        c.write(a, bin, "x/y")
+        c.write(a, bin, VersionOptions(mediaType = "x/y"))
         c.createFile(Id.ROOT, "no content")
         val gone = c.createFile(Id.ROOT, "gone")
-        c.write(gone, "GONEGONE".toByteArray(), "text/plain")
+        c.write(gone, "GONEGONE".toByteArray(), VersionOptions(mediaType = "text/plain"))
         c.trash.delete(gone)
     }
 
@@ -311,12 +312,12 @@ class ExchangeTest {
         // times every common file system keeps (some keep only 1901 to 2038, as 32-bit seconds)
         val times = listOf(1L, 1_714_979_290_123L, -1_000L, -631_152_000_000L, 2_000_000_000_999L)
         val clock = ScriptedClock()
-        val c = testContainer(dir.resolve("c.amqhora"), open = OpenOptions(clock = clock)).first
+        val c = testContainer(dir.resolve("c.amqhora"), open = OpenOptions().withSources(clock = clock)).first
         c.use {
             for ((k, ms) in times.withIndex()) {
                 clock.now = ms
                 val f = c.createFile(Id.ROOT, "f$k")
-                c.write(f, "x".toByteArray(), "text/plain")
+                c.write(f, "x".toByteArray(), VersionOptions(mediaType = "text/plain"))
             }
             c.export(dir.resolve("out"), Archive.FOLDER)
         }
@@ -346,10 +347,14 @@ class ExchangeTest {
     fun exportTimes() {
         val dir = tempDir()
         val ms = 1_714_979_290_000L // 2024-05-06 07:08:10 UTC
-        val c = testContainer(dir.resolve("c.amqhora"), chunkSize = 4, open = OpenOptions(clock = FixedClock(ms))).first
+        val c = testContainer(
+            dir.resolve("c.amqhora"),
+            chunkSize = 4,
+            open = OpenOptions().withSources(clock = FixedClock(ms)),
+        ).first
         c.use {
             val f = c.createFile(Id.ROOT, "f")
-            c.write(f, "x".toByteArray(), "text/plain")
+            c.write(f, "x".toByteArray(), VersionOptions(mediaType = "text/plain"))
             c.export(dir.resolve("out"), Archive.FOLDER)
             assertEquals(FileTime.fromMillis(ms), Files.getLastModifiedTime(dir.resolve("out").resolve("f")))
             c.export(dir.resolve("out.zip"), Archive.ZIP)
@@ -418,7 +423,7 @@ class ExchangeTest {
             fill(c)
             val f = c.nodeAt("a.bin").id
             c.setKeepCopies(f, null)
-            c.write(f, "second".toByteArray(), "x/y")
+            c.write(f, "second".toByteArray(), VersionOptions(mediaType = "x/y"))
             c.setDeletable(f, false)
             c.trash.purge(c.createFile(Id.ROOT, "purged"))
             val clean = dir.resolve("clean.amqhora")
@@ -457,9 +462,13 @@ class ExchangeTest {
     fun failedCleanCopyLeavesNothing() {
         val dir = tempDir()
         val ids = CountingIds()
-        testContainer(dir.resolve("c.amqhora"), chunkSize = 4, open = OpenOptions(idSource = ids)).first.use { c ->
+        testContainer(
+            dir.resolve("c.amqhora"),
+            chunkSize = 4,
+            open = OpenOptions().withSources(idSource = ids),
+        ).first.use { c ->
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, "a".toByteArray(), "text/plain")
+            c.write(f, "a".toByteArray(), VersionOptions(mediaType = "text/plain"))
             Files.writeString(dir.resolve("taken"), "mine")
             val before = ids.count.get()
             assertExists { c.maintenance.cleanCopy(dir.resolve("taken")) }
@@ -694,7 +703,7 @@ class ExchangeTest {
             val dir = tempDir()
             testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
                 val f = c.createFile(Id.ROOT, name)
-                c.write(f, "x".toByteArray(), "text/plain")
+                c.write(f, "x".toByteArray(), VersionOptions(mediaType = "text/plain"))
                 assertFailsWith<UnportableNameException>(name) { c.export(dir.resolve("out"), Archive.FOLDER) }
                 assertEquals(listOf("c.amqhora"), listDir(dir), "$name left something behind")
                 // an archive keeps any name
@@ -710,7 +719,7 @@ class ExchangeTest {
             val d = c.createFolder(Id.ROOT, "Docs")
             for (name in listOf("Read.me", "read.ME")) {
                 val f = c.createFile(d, name)
-                c.write(f, name.toByteArray(), "text/plain")
+                c.write(f, name.toByteArray(), VersionOptions(mediaType = "text/plain"))
             }
             assertFailsWith<UnportableNameException>("case clash") { c.export(dir.resolve("out"), Archive.FOLDER) }
             assertEquals(listOf("c.amqhora"), listDir(dir), "left behind")
@@ -722,7 +731,7 @@ class ExchangeTest {
         val dir = tempDir()
         testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, "a".toByteArray(), "text/plain")
+            c.write(f, "a".toByteArray(), VersionOptions(mediaType = "text/plain"))
             val out = writeFiles(dir.resolve("out"), "keep.txt" to "mine")
             val taken = dir.resolve("taken.zip")
             Files.writeString(taken, "mine")
@@ -741,7 +750,7 @@ class ExchangeTest {
         testContainer(dir.resolve("c.amqhora"), chunkSize = 4).first.use { c ->
             val d = c.createFolder(Id.ROOT, "d")
             val f = c.createFile(d, "a")
-            c.write(f, "a".toByteArray(), "text/plain")
+            c.write(f, "a".toByteArray(), VersionOptions(mediaType = "text/plain"))
             val out = dir.resolve("out")
             assertCode(Code.NOT_A_FOLDER, "from a file") { c.export(out, Archive.FOLDER, f) }
             c.trash.delete(d)
@@ -1311,7 +1320,20 @@ class ExchangeTest {
                 val inA = name.startsWith("a/")
                 val f = c.createFile(if (inA) a else Id.ROOT, name.substringAfter('/'))
                 if (data.isNotEmpty() || name == "empty") {
-                    c.write(f, data, "application/octet-stream", VersionOptions(sealed = name == "sealed.txt"))
+                    c.write(
+                        f,
+                        data,
+                        VersionOptions(
+                            mediaType = "application/octet-stream",
+                            sealing = if (name ==
+                                "sealed.txt"
+                            ) {
+                                Sealing.SEALED
+                            } else {
+                                Sealing.PLAIN
+                            },
+                        ),
+                    )
                 }
             }
             c.export(path, Archive.ZIP)

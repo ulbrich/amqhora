@@ -236,7 +236,8 @@ mod tests {
     use super::compute::{descends_from, suffixed};
     use super::*;
     use crate::content::increment_label;
-    use crate::{CheckOptions, CreateOptions, NodeOptions, OpenOptions, SigningKey, VersionOptions};
+    use crate::testing::OpenOptionsExt;
+    use crate::{CheckOptions, CreateOptions, FileOptions, OpenOptions, SigningKey, VersionOptions};
     use std::collections::BTreeSet;
     use std::path::Path;
     use std::time::Instant;
@@ -273,13 +274,13 @@ mod tests {
         let c = Container::create_in_memory(CreateOptions::new()).unwrap();
         let png = b"\x89PNG\r\n\x1a\n0123456789";
         for i in 0..5 {
-            let f = c.create_file(Id::ROOT, &format!("f{i}")).unwrap();
+            let f = c.create_file(Id::ROOT, &format!("f{i}"), FileOptions::new()).unwrap();
             for w in 0..4 {
-                c.write(f, format!("{i} {w}").as_bytes(), "text/plain", VersionOptions::new()).unwrap();
+                c.write(f, format!("{i} {w}").as_bytes(), VersionOptions::new().media_type("text/plain")).unwrap();
             }
             c.previews().set(f, png, 16).unwrap();
         }
-        c.trash().purge(c.create_file(Id::ROOT, "gone").unwrap()).unwrap();
+        c.trash().purge(c.create_file(Id::ROOT, "gone", FileOptions::new()).unwrap()).unwrap();
         c.properties().set("k", "v").unwrap();
         c.maintenance().collect_garbage().unwrap(); // a merge keeps only content a version uses
         let a = copy_of(&c, &dir.path().join("a.amqhora"), OpenOptions::new());
@@ -298,16 +299,17 @@ mod tests {
         let at = |name: &str| dir.path().join(name);
         let c = Container::create(at("base.amqhora"), CreateOptions::from(cheap())).unwrap();
         c.encryption().add_password("pw", "").unwrap();
-        let f = c.create_file_with(Id::ROOT, "notes.md", NodeOptions::new().sealed_name(true)).unwrap();
-        c.write(f, b"base", "text/markdown", VersionOptions::new().sealed(true)).unwrap();
+        let f = c.create_file(Id::ROOT, "notes.md", FileOptions::new().sealed_name(true)).unwrap();
+        c.write(f, b"base", VersionOptions::new().media_type("text/markdown").sealing(crate::Sealing::Sealed)).unwrap();
         let folder = c.create_folder(Id::ROOT, "Plain").unwrap();
         let x = copy_of(&c, &at("x.amqhora"), cheap());
         let y = copy_of(&c, &at("y.amqhora"), cheap()); // stays locked
         c.close().unwrap();
         x.encryption().unlock("pw").unwrap();
-        x.write(f, b"from X", "text/markdown", VersionOptions::new().sealed(true)).unwrap();
-        x.create_file(folder, "a.txt").unwrap();
-        y.create_file(folder, "a.txt").unwrap();
+        x.write(f, b"from X", VersionOptions::new().media_type("text/markdown").sealing(crate::Sealing::Sealed))
+            .unwrap();
+        x.create_file(folder, "a.txt", FileOptions::new()).unwrap();
+        y.create_file(folder, "a.txt", FileOptions::new()).unwrap();
 
         let conflicts = y.merge(&x).unwrap();
         assert!(
@@ -342,13 +344,10 @@ mod tests {
         let a = copy_of(&c, &dir.path().join("a.amqhora"), OpenOptions::new());
         let b_path = dir.path().join("b.amqhora");
         let b = copy_of(&c, &b_path, OpenOptions::new());
-        let f = b.create_file_with_content(
+        let f = b.create_file(
             Id::ROOT,
             "f",
-            b"only in b",
-            "text/plain",
-            NodeOptions::new(),
-            VersionOptions::new(),
+            FileOptions::new().content(b"only in b").version(VersionOptions::new().media_type("text/plain")),
         );
         let f = f.unwrap();
         AFTER_LOAD.with(|h| {
@@ -472,8 +471,8 @@ mod tests {
         ];
         for (n, (name, stmt)) in cases.iter().enumerate() {
             let c = Container::create_in_memory(CreateOptions::from(cheap())).unwrap();
-            let f = c.create_file(Id::ROOT, "f").unwrap();
-            c.write(f, b"x", "text/plain", VersionOptions::default()).unwrap();
+            let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+            c.write(f, b"x", VersionOptions::new().media_type("text/plain")).unwrap();
             // a folder for the root to hang from
             sql(
                 &c,
@@ -509,8 +508,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
-        let g = c.create_file(Id::ROOT, "g").unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+        let g = c.create_file(Id::ROOT, "g", FileOptions::new()).unwrap();
         let a = copy_of(&c, &at("a.amqhora"), OpenOptions::new());
         let b = copy_of(&c, &at("b.amqhora"), OpenOptions::new());
         let prop = |c: &Container, n: Id, k: &str, v: SqlValue| {
@@ -560,10 +559,10 @@ mod tests {
     fn merge_keeps_compression() {
         let dir = tempfile::tempdir().unwrap();
         let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
         let a = copy_of(&c, &dir.path().join("a.amqhora"), OpenOptions::new());
         let b = copy_of(&c, &dir.path().join("b.amqhora"), OpenOptions::new());
-        b.write(f, b"abc", "text/plain", VersionOptions::new()).unwrap();
+        b.write(f, b"abc", VersionOptions::new().media_type("text/plain")).unwrap();
         sql(&b, "UPDATE blobs SET compression = 'deflate'", []);
         a.merge(&b).unwrap();
         let compression: String =
@@ -614,8 +613,8 @@ mod tests {
     fn merge_drops_a_signature_whose_payload_is_not_utf8() {
         let dir = tempfile::tempdir().unwrap();
         let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
-        let v = c.write(f, b"abc", "text/plain", VersionOptions::new()).unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+        let v = c.write(f, b"abc", VersionOptions::new().media_type("text/plain")).unwrap();
         let a = copy_of(&c, &dir.path().join("a.amqhora"), OpenOptions::new());
         let b = copy_of(&c, &dir.path().join("b.amqhora"), OpenOptions::new());
         let sid = b.signatures().sign_version(f, v, &SigningKey::from_bytes(&[0; 32]), "").unwrap();
@@ -693,7 +692,7 @@ mod tests {
         let b = copy_of(&c, &dir.path().join("b.amqhora"), OpenOptions::new());
         for (k, &f) in ids.iter().enumerate() {
             let side = if k % 2 == 1 { &b } else { &a };
-            side.write(f, format!("{k} new").as_bytes(), "text/plain", VersionOptions::new()).unwrap();
+            side.write(f, format!("{k} new").as_bytes(), VersionOptions::new().media_type("text/plain")).unwrap();
         }
         let start = Instant::now();
         let conflicts = a.merge(&b).unwrap();
@@ -712,11 +711,11 @@ mod tests {
     #[test]
     fn write_after_a_huge_version_string() {
         let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
         c.set_keep_copies(f, None).unwrap();
-        c.write(f, b"1", "text/plain", VersionOptions::new()).unwrap();
+        c.write(f, b"1", VersionOptions::new().media_type("text/plain")).unwrap();
         sql(&c, "UPDATE versions SET version = '99999999999999999999'", []);
-        c.write(f, b"2", "text/plain", VersionOptions::new()).unwrap();
+        c.write(f, b"2", VersionOptions::new().media_type("text/plain")).unwrap();
         let vs = c.versions(f).unwrap();
         assert_eq!(vs.last().unwrap().label, "100000000000000000000");
     }
@@ -730,9 +729,9 @@ mod tests {
         let c = Container::create(at("base.amqhora"), CreateOptions::new()).unwrap();
         let x = copy_of(&c, &at("x.amqhora"), OpenOptions::new());
         c.close().unwrap();
-        x.create_file(Id::ROOT, "a.txt").unwrap();
+        x.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
         let y = copy_of(&x, &at("y.amqhora"), OpenOptions::new());
-        x.create_file(Id::ROOT, "b.txt").unwrap();
+        x.create_file(Id::ROOT, "b.txt", FileOptions::new()).unwrap();
         y.guard()
             .unwrap()
             .conn
@@ -750,9 +749,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         let c = Container::create(at("base.amqhora"), CreateOptions::new().chunk_size(4)).unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
         let x = copy_of(&c, &at("x.amqhora"), OpenOptions::new());
-        c.write(f, b"abcdefghij", "text/plain", VersionOptions::new()).unwrap();
+        c.write(f, b"abcdefghij", VersionOptions::new().media_type("text/plain")).unwrap();
         let cases = [
             "DELETE FROM blob_chunks WHERE seq = 1",
             "DELETE FROM blob_chunks WHERE seq = 2",
@@ -783,10 +782,11 @@ mod tests {
         let at = |name: &str| dir.path().join(name);
         let c = Container::create(at("base.amqhora"), CreateOptions::from(cheap()).chunk_size(4)).unwrap();
         c.encryption().add_password("pw", "").unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
         let x = copy_of(&c, &at("x.amqhora"), cheap());
         x.encryption().unlock("pw").unwrap();
-        c.write(f, b"abcdefghij", "text/plain", VersionOptions::new().sealed(true)).unwrap();
+        c.write(f, b"abcdefghij", VersionOptions::new().media_type("text/plain").sealing(crate::Sealing::Sealed))
+            .unwrap();
         for (n, stmts) in ["UPDATE blob_chunks SET data = substr(data, 2) WHERE seq = 1"].iter().enumerate() {
             let y = copy_of(&c, &at(&format!("y{n}.amqhora")), cheap());
             damage(&y, stmts);
@@ -807,8 +807,8 @@ mod tests {
     fn merge_keeps_the_intact_row_of_a_signature_in_both_copies() {
         let dir = tempfile::tempdir().unwrap();
         let c = Container::create_in_memory(CreateOptions::new()).unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
-        let v = c.write(f, b"abc", "text/plain", VersionOptions::new()).unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+        let v = c.write(f, b"abc", VersionOptions::new().media_type("text/plain")).unwrap();
         let sid = c.signatures().sign_version(f, v, &SigningKey::from_bytes(&[0; 32]), "signer").unwrap();
         let want = c.signatures().all().unwrap();
         for intact_into in [true, false] {
@@ -842,10 +842,10 @@ mod tests {
     fn merge_a_long_pruned_chain() {
         let dir = tempfile::tempdir().unwrap();
         let a = Container::create_in_memory(CreateOptions::new()).unwrap();
-        let f = a.create_file(Id::ROOT, "f").unwrap();
+        let f = a.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
         a.set_keep_copies(f, None).unwrap();
         for k in 0..3000 {
-            a.write(f, k.to_string().as_bytes(), "text/plain", VersionOptions::new()).unwrap();
+            a.write(f, k.to_string().as_bytes(), VersionOptions::new().media_type("text/plain")).unwrap();
         }
         let b = copy_of(&a, &dir.path().join("b.amqhora"), OpenOptions::new());
         b.set_keep_copies(f, Some(0)).unwrap();

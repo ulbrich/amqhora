@@ -11,10 +11,10 @@ import (
 // ErrCorrupt and keeps the old key and the stored name.
 func TestRekeyRejectsASealedNameThatIsNotUTF8(t *testing.T) {
 	ctx := context.Background()
-	c := get[*Container](t)(Create(ctx, Memory, WithArgon2(8, 1)))
+	c := get[*Container](t)(Create(ctx, Memory, withArgon2(8, 1)))
 	defer c.Close()
 	get[ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
-	f := get[ID](t)(c.CreateFile(ctx, RootID, "f", SealedName()))
+	f := get[ID](t)(c.CreateFile(ctx, RootID, "f", WithSealedName()))
 	bad := get[[]byte](t)(c.seal(c.random, sealContext("nodes.name", f[:]), []byte("\xff\xfename")))
 	_, err := c.conn.ExecContext(ctx, "UPDATE nodes SET name = ? WHERE id = ?", bad, f[:])
 	ok(t, err)

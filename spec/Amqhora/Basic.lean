@@ -86,10 +86,15 @@ def minInt64 : Int := -(2 ^ 63)
 smallest (two's complement) instead of failing (SPECIFICATION 2.7). -/
 def bumpChangeCount (c : Int) : Int := if c ≥ maxInt64 then minInt64 else c + 1
 
+/-- How many previous versions per branch a new file keeps (SPECIFICATION
+2.3). Folders and the root keep `0`. The schema's column default stays `0`, so
+a row inserted with plain SQL that leaves the column out keeps no copies. -/
+def defaultKeepCopies : Nat := 3
+
 /-- A new node as the operations create it. -/
 def Node.new (kind : Kind) (id : Id) (parent : Option Id) (name : String) (now : Time) : Node :=
   { id, parent, kind, name, head := none, isWritable := true, isDeletable := true,
-    keepCopies := some 0, changeCount := 0, createdAt := now, updatedAt := now, changedAt := now, deletedAt := none }
+    keepCopies := if kind = .file then some defaultKeepCopies else some 0, changeCount := 0, createdAt := now, updatedAt := now, changedAt := now, deletedAt := none }
 
 /-- The error codes every implementation reports. Messages may differ between
 languages; codes may not. -/
@@ -192,6 +197,26 @@ structure Version where
   /-- Whether content, comment and author are sealed. -/
   sealed : Bool := false
   deriving DecidableEq, Repr, Inhabited
+
+/-- How an operation that adds a version seals it. Sealing is sticky: the
+default keeps the form of the file's current version, so writing over sealed
+content without the key fails instead of storing the new content plain. -/
+inductive Sealing where
+  /-- Sealed exactly when the file's current version is; plain for a file
+  without content. -/
+  | likeCurrent
+  /-- Always sealed. -/
+  | sealed
+  /-- Always plain, also over a sealed version. -/
+  | plain
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Whether the new version is sealed, given whether the version it is like
+is. -/
+def Sealing.resolve : Sealing → Bool → Bool
+  | .likeCurrent, current => current
+  | .sealed, _ => true
+  | .plain, _ => false
 
 /-- A hard-deleted version: its ID, and its file and version string, so that
 the string is never given to another version of the file. -/

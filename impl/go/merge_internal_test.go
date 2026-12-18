@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	idump "github.com/ulbrich/amqhora/impl/go/internal/dump"
 )
 
 // Merging beyond the conformance tests: what the model does not cover
@@ -65,7 +67,7 @@ func TestMergeWithItselfOrAnIdenticalCopyWritesNothing(t *testing.T) {
 	for i := range 5 {
 		f := get[ID](t)(c.CreateFile(ctx, RootID, fmt.Sprintf("f%d", i)))
 		for w := range 4 {
-			get[ID](t)(c.Write(ctx, f, fmt.Appendf(nil, "%d %d", i, w), "text/plain"))
+			get[ID](t)(c.Write(ctx, f, Bytes(fmt.Appendf(nil, "%d %d", i, w)), WithMediaType("text/plain")))
 		}
 		ok(t, c.Previews().Set(ctx, f, png, 16))
 	}
@@ -75,7 +77,7 @@ func TestMergeWithItselfOrAnIdenticalCopyWritesNothing(t *testing.T) {
 	a := copyOf(t, ctx, c, at("a.amqhora"))
 	b := copyOf(t, ctx, c, at("b.amqhora"))
 	before := totalChanges(t, ctx, a)
-	dump := get[Dump](t)(a.Maintenance().Dump(ctx))
+	dump := get[idump.Dump](t)(a.dumpView(ctx))
 	if conflicts := get[[]Conflict](t)(a.Merge(ctx, a)); len(conflicts) != 0 {
 		t.Fatalf("merging with itself: %v", conflicts)
 	}
@@ -85,24 +87,24 @@ func TestMergeWithItselfOrAnIdenticalCopyWritesNothing(t *testing.T) {
 	if after := totalChanges(t, ctx, a); after != before {
 		t.Fatalf("%d rows written", after-before)
 	}
-	if after := get[Dump](t)(a.Maintenance().Dump(ctx)); !reflect.DeepEqual(after, dump) {
+	if after := get[idump.Dump](t)(a.dumpView(ctx)); !reflect.DeepEqual(after, dump) {
 		t.Fatal("the dump changed")
 	}
 }
 
 func TestMergeEditedCopiesAndReopen(t *testing.T) {
 	ctx, at := mergeFixture(t)
-	argon := WithArgon2(8, 1)
+	argon := withArgon2(8, 1)
 	c := get[*Container](t)(Create(ctx, at("base.amqhora"), argon))
 	get[ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
-	f := get[ID](t)(c.CreateFile(ctx, RootID, "notes.md", SealedName()))
-	get[ID](t)(c.Write(ctx, f, []byte("base"), "text/markdown", Sealed()))
+	f := get[ID](t)(c.CreateFile(ctx, RootID, "notes.md", WithSealedName()))
+	get[ID](t)(c.Write(ctx, f, Bytes([]byte("base")), WithMediaType("text/markdown"), WithSealing(SealingSealed)))
 	folder := get[ID](t)(c.CreateFolder(ctx, RootID, "Plain"))
 	x := copyOf(t, ctx, c, at("x.amqhora"), argon)
 	y := copyOf(t, ctx, c, at("y.amqhora"), argon) // stays locked
 	ok(t, c.Close())
 	ok(t, x.Encryption().Unlock(ctx, "pw"))
-	get[ID](t)(x.Write(ctx, f, []byte("from X"), "text/markdown", Sealed()))
+	get[ID](t)(x.Write(ctx, f, Bytes([]byte("from X")), WithMediaType("text/markdown"), WithSealing(SealingSealed)))
 	get[ID](t)(x.CreateFile(ctx, folder, "a.txt"))
 	get[ID](t)(y.CreateFile(ctx, folder, "a.txt"))
 
@@ -144,7 +146,7 @@ func TestMergeEditedCopiesAndReopen(t *testing.T) {
 
 func TestMergeKeyErrors(t *testing.T) {
 	ctx, at := mergeFixture(t)
-	argon := WithArgon2(8, 1)
+	argon := withArgon2(8, 1)
 	c := get[*Container](t)(Create(ctx, Memory, argon))
 	defer c.Close()
 	a := copyOf(t, ctx, c, at("a.amqhora"), argon)
@@ -194,10 +196,10 @@ func TestMergeRefusesADamagedRoot(t *testing.T) {
 	n := 0
 	for name, stmts := range cases {
 		n++
-		c := get[*Container](t)(Create(ctx, Memory, WithArgon2(8, 1)))
+		c := get[*Container](t)(Create(ctx, Memory, withArgon2(8, 1)))
 		defer c.Close()
 		f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
-		get[ID](t)(c.Write(ctx, f, []byte("x"), "text/plain"))
+		get[ID](t)(c.Write(ctx, f, Bytes([]byte("x")), WithMediaType("text/plain")))
 		if name == "not root" || name == "parent" {
 			// a folder for the root to hang from
 			get[sql.Result](t)(c.conn.ExecContext(ctx, "INSERT INTO nodes (id, parent_id, type, name, created_at, "+
@@ -206,13 +208,14 @@ func TestMergeRefusesADamagedRoot(t *testing.T) {
 		a := copyOf(t, ctx, c, at(fmt.Sprintf("a%d.amqhora", n)))
 		b := copyOf(t, ctx, c, at(fmt.Sprintf("b%d.amqhora", n)))
 		damage(t, ctx, b, stmts...)
-		dumpA, dumpB := get[Dump](t)(a.Maintenance().Dump(ctx)), get[Dump](t)(b.Maintenance().Dump(ctx))
+		dumpA, dumpB := get[idump.Dump](t)(a.dumpView(ctx)), get[idump.Dump](t)(b.dumpView(ctx))
 		for _, pair := range [][2]*Container{{a, b}, {b, a}} {
 			if _, err := pair[0].Merge(ctx, pair[1]); !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("%s: %v, want CORRUPT", name, err)
 			}
 		}
-		if !reflect.DeepEqual(get[Dump](t)(a.Maintenance().Dump(ctx)), dumpA) || !reflect.DeepEqual(get[Dump](t)(b.Maintenance().Dump(ctx)), dumpB) {
+		if !reflect.DeepEqual(get[idump.Dump](t)(a.dumpView(ctx)),
+			dumpA) || !reflect.DeepEqual(get[idump.Dump](t)(b.dumpView(ctx)), dumpB) {
 			t.Fatalf("%s: a failed merge changed a copy", name)
 		}
 		// another container comes first
@@ -290,7 +293,7 @@ func TestMergeKeepsCompression(t *testing.T) {
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
 	a := copyOf(t, ctx, c, at("a.amqhora"))
 	b := copyOf(t, ctx, c, at("b.amqhora"))
-	get[ID](t)(b.Write(ctx, f, []byte("abc"), "text/plain"))
+	get[ID](t)(b.Write(ctx, f, Bytes([]byte("abc")), WithMediaType("text/plain")))
 	_, err := b.conn.ExecContext(ctx, "UPDATE blobs SET compression = 'deflate'")
 	ok(t, err)
 	get[[]Conflict](t)(a.Merge(ctx, b))
@@ -309,7 +312,7 @@ func TestMergeDropsASignatureWhosePayloadIsNotUTF8(t *testing.T) {
 	c := get[*Container](t)(Create(ctx, Memory))
 	defer c.Close()
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
-	v := get[ID](t)(c.Write(ctx, f, []byte("abc"), "text/plain"))
+	v := get[ID](t)(c.Write(ctx, f, Bytes([]byte("abc")), WithMediaType("text/plain")))
 	a := copyOf(t, ctx, c, at("a.amqhora"))
 	b := copyOf(t, ctx, c, at("b.amqhora"))
 	sid := get[ID](t)(b.Signatures().SignVersion(ctx, f, v, ed25519.NewKeyFromSeed(make([]byte, 32)), ""))
@@ -412,7 +415,7 @@ func TestMergeSpeed(t *testing.T) {
 		if i%2 == 1 {
 			side = b
 		}
-		get[ID](t)(side.Write(ctx, f, fmt.Appendf(nil, "%d new", i), "text/plain"))
+		get[ID](t)(side.Write(ctx, f, Bytes(fmt.Appendf(nil, "%d new", i)), WithMediaType("text/plain")))
 	}
 	start := time.Now()
 	conflicts := get[[]Conflict](t)(a.Merge(ctx, b))
@@ -700,11 +703,11 @@ func TestWriteAfterAHugeVersionString(t *testing.T) {
 	defer c.Close()
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
 	ok(t, c.SetKeepCopies(ctx, f, KeepAll))
-	get[ID](t)(c.Write(ctx, f, []byte("1"), "text/plain"))
+	get[ID](t)(c.Write(ctx, f, Bytes([]byte("1")), WithMediaType("text/plain")))
 	if _, err := c.conn.ExecContext(ctx, "UPDATE versions SET version = '99999999999999999999'"); err != nil {
 		t.Fatal(err)
 	}
-	get[ID](t)(c.Write(ctx, f, []byte("2"), "text/plain"))
+	get[ID](t)(c.Write(ctx, f, Bytes([]byte("2")), WithMediaType("text/plain")))
 	vs := get[[]Version](t)(c.Versions(ctx, f))
 	if got := vs[len(vs)-1].Label; got != "100000000000000000000" {
 		t.Fatal(got)
@@ -736,7 +739,7 @@ func TestMergeKeepsTheIntactRowOfASignatureInBothCopies(t *testing.T) {
 	c := get[*Container](t)(Create(ctx, Memory))
 	defer c.Close()
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
-	v := get[ID](t)(c.Write(ctx, f, []byte("abc"), "text/plain"))
+	v := get[ID](t)(c.Write(ctx, f, Bytes([]byte("abc")), WithMediaType("text/plain")))
 	sid := get[ID](t)(c.Signatures().SignVersion(ctx, f, v, ed25519.NewKeyFromSeed(make([]byte, 32)), "signer"))
 	want := get[[]Signature](t)(c.Signatures().All(ctx))
 	for _, intactInto := range []bool{true, false} {
@@ -779,10 +782,10 @@ func rawValue(t *testing.T, ctx context.Context, c *Container, query string, arg
 // UTF-8: they arrive byte for byte, in both directions (decision G1).
 func TestMergeCopiesOpaqueValuesByteForByte(t *testing.T) {
 	ctx, at := mergeFixture(t)
-	c := get[*Container](t)(Create(ctx, Memory, WithArgon2(8, 1)))
+	c := get[*Container](t)(Create(ctx, Memory, withArgon2(8, 1)))
 	defer c.Close()
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
-	v := get[ID](t)(c.Write(ctx, f, []byte("abc"), "text/plain"))
+	v := get[ID](t)(c.Write(ctx, f, Bytes([]byte("abc")), WithMediaType("text/plain")))
 	get[ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	bad := "CAST(x'61ff' AS TEXT)"
 	for i, tc := range []struct {
@@ -819,8 +822,8 @@ func TestMergeCopiesOpaqueValuesByteForByte(t *testing.T) {
 		}, "SELECT kdf_params AS v FROM encryption_keys WHERE label = 'second'"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := copyOf(t, ctx, c, at(fmt.Sprintf("a%d.amqhora", i)), WithArgon2(8, 1))
-			b := copyOf(t, ctx, c, at(fmt.Sprintf("b%d.amqhora", i)), WithArgon2(8, 1))
+			a := copyOf(t, ctx, c, at(fmt.Sprintf("a%d.amqhora", i)), withArgon2(8, 1))
+			b := copyOf(t, ctx, c, at(fmt.Sprintf("b%d.amqhora", i)), withArgon2(8, 1))
 			ok(t, a.Encryption().Unlock(ctx, "pw"))
 			ok(t, b.Encryption().Unlock(ctx, "pw"))
 			ok(t, tc.damage(b))
@@ -830,7 +833,7 @@ func TestMergeCopiesOpaqueValuesByteForByte(t *testing.T) {
 				t.Fatalf("merged in: %s, want %s", got, want)
 			}
 			// and the other way: the damaged copy takes the intact one in
-			r := copyOf(t, ctx, c, at(fmt.Sprintf("r%d.amqhora", i)), WithArgon2(8, 1))
+			r := copyOf(t, ctx, c, at(fmt.Sprintf("r%d.amqhora", i)), withArgon2(8, 1))
 			ok(t, r.Encryption().Unlock(ctx, "pw"))
 			get[[]Conflict](t)(b.Merge(ctx, r))
 			if got := rawValue(t, ctx, b, tc.query); got != want {
@@ -844,7 +847,7 @@ func TestMergeCopiesOpaqueValuesByteForByte(t *testing.T) {
 // both directions (no label is smallest), and merging again writes nothing.
 func TestMergeKeepsTheLargerKeyLabelInBothDirections(t *testing.T) {
 	ctx, at := mergeFixture(t)
-	c := get[*Container](t)(Create(ctx, Memory, WithArgon2(8, 1)))
+	c := get[*Container](t)(Create(ctx, Memory, withArgon2(8, 1)))
 	defer c.Close()
 	get[ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	for i, tc := range []struct{ x, y, want string }{
@@ -854,8 +857,8 @@ func TestMergeKeepsTheLargerKeyLabelInBothDirections(t *testing.T) {
 		{"CAST(x'ff' AS TEXT)", "'z'", "text FF"},
 	} {
 		for _, flip := range []bool{false, true} {
-			a := copyOf(t, ctx, c, at(fmt.Sprintf("a%d%v.amqhora", i, flip)), WithArgon2(8, 1))
-			b := copyOf(t, ctx, c, at(fmt.Sprintf("b%d%v.amqhora", i, flip)), WithArgon2(8, 1))
+			a := copyOf(t, ctx, c, at(fmt.Sprintf("a%d%v.amqhora", i, flip)), withArgon2(8, 1))
+			b := copyOf(t, ctx, c, at(fmt.Sprintf("b%d%v.amqhora", i, flip)), withArgon2(8, 1))
 			ok(t, a.Encryption().Unlock(ctx, "pw"))
 			ok(t, b.Encryption().Unlock(ctx, "pw"))
 			lx, ly := tc.x, tc.y
@@ -897,7 +900,7 @@ func TestTombstoneWithAShortNodeIDIsCorrupt(t *testing.T) {
 		t.Fatalf("merging into it: %v", err)
 	}
 	// the dump shows it as stored, as every implementation does
-	if d := get[Dump](t)(b.Maintenance().Dump(ctx)); *d.Tombstones[0].Node != "0102" {
+	if d := get[idump.Dump](t)(b.dumpView(ctx)); *d.Tombstones[0].Node != "0102" {
 		t.Fatalf("dump: %v", *d.Tombstones[0].Node)
 	}
 }
@@ -979,7 +982,7 @@ func TestMergeReadsTheOtherCopyInOneSnapshot(t *testing.T) {
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
 	a := copyOf(t, ctx, c, at("a.amqhora"))
 	b := copyOf(t, ctx, c, at("b.amqhora"))
-	get[ID](t)(b.Write(ctx, f, []byte("only in b"), "text/plain"))
+	get[ID](t)(b.Write(ctx, f, Bytes([]byte("only in b")), WithMediaType("text/plain")))
 	purger := get[*Container](t)(Open(ctx, at("b.amqhora")))
 	defer purger.Close()
 	purged := make(chan error, 1)
@@ -1022,7 +1025,7 @@ func TestMergeRefusesABlobWithMissingChunks(t *testing.T) {
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
 	a := copyOf(t, ctx, c, at("a.amqhora"))
 	b := copyOf(t, ctx, c, at("b.amqhora"))
-	get[ID](t)(b.Write(ctx, f, []byte("only in b"), "text/plain"))
+	get[ID](t)(b.Write(ctx, f, Bytes([]byte("only in b")), WithMediaType("text/plain")))
 	damage(t, ctx, b, "DELETE FROM blob_chunks")
 	before := totalChanges(t, ctx, a)
 	if _, err := a.Merge(ctx, b); !errors.Is(err, ErrCorrupt) {

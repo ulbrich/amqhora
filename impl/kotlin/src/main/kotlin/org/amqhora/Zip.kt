@@ -22,7 +22,7 @@ private const val UTF8_FLAG = 1 shl 11
 private const val STORED = 0
 private const val DEFLATED = 8
 
-/** The ZIP64 markers: without ZIP64, sizes and offsets stay below [ZIP_MAX_SIZE], the entry count below 65,535. */
+/** The ZIP64 markers: without ZIP64, sizes and offsets stay below [ZIP_MAX_SIZE]; an export writes fewer entries than 65,535. */
 internal const val ZIP_MAX_SIZE = 0xffffffffL
 internal const val ZIP_MAX_ENTRIES = 0xffff
 
@@ -423,9 +423,9 @@ internal class ZipReader private constructor(
             val size = e.u32() ?: throw broken()
             val start = e.u32() ?: throw broken()
             val comment = e.u16() ?: throw broken()
-            if (count == ZIP_MAX_ENTRIES || size == ZIP_MAX_SIZE || start == ZIP_MAX_SIZE) {
-                throw damaged("ZIP64 is not supported")
-            }
+            // a count of 65,535 may also mean "see ZIP64"; taken as the count, a ZIP64 file fails below, as its ZIP64
+            // records lie between the directory and the end record
+            if (size == ZIP_MAX_SIZE || start == ZIP_MAX_SIZE) throw damaged("ZIP64 is not supported")
             // one layout only, so that every reader sees the same entries: the end record's comment reaches the end
             // of the file, the directory ends where the end record starts, and (below) the first entry starts the
             // file

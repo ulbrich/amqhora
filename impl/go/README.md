@@ -27,19 +27,24 @@ if err != nil {
 defer c.Close()
 
 docs, err := c.CreateFolder(ctx, amqhora.RootID, "Docs")
-readme, err := c.CreateFile(ctx, docs, "readme.md")
-
-err = c.SetKeepCopies(ctx, readme, amqhora.KeepAll) // the default keeps only the newest per branch
-v1, err := c.Write(ctx, readme, []byte("# Notes"), "text/markdown",
+readme, err := c.CreateFile(ctx, docs, "readme.md", // with its first version, "1"
+	amqhora.WithContent(amqhora.Bytes([]byte("# Notes"))), amqhora.WithMediaType("text/markdown"),
 	amqhora.WithComment("First draft"), amqhora.WithAuthor("Jane Doe"))
-_, err = c.Write(ctx, readme, []byte("# Notes\n\nMilk."), "text/markdown")
+node, err := c.Node(ctx, readme)
+v1 := *node.Head // the first version is the file's current one
+
+err = c.SetKeepCopies(ctx, readme, amqhora.KeepAll) // a new file keeps 3 previous versions per branch
+_, err = c.Write(ctx, readme, amqhora.Bytes([]byte("# Notes\n\nMilk."))) // "2", text/markdown like "1"
 content, err := c.Read(ctx, readme) // nil while a file has no content
 fmt.Printf("%s\n", content)
-err = c.SetHead(ctx, readme, v1)                                  // back to "1"
-_, err = c.Write(ctx, readme, []byte("# Ideas"), "text/markdown") // a branch: "1.1.1"
-versions, err := c.Versions(ctx, readme)                          // oldest first
+err = c.SetHead(ctx, readme, v1)                                // back to "1"
+_, err = c.Write(ctx, readme, amqhora.Bytes([]byte("# Ideas"))) // a branch: "1.1.1"
+draft, err := os.Open("draft.md")
+defer draft.Close()
+_, err = c.Write(ctx, readme, amqhora.Stream(draft)) // read chunk by chunk: "1.1.2"
+versions, err := c.Versions(ctx, readme)             // oldest first
 for _, v := range versions {
-	fmt.Println(v.Label, v.Comment) // 1 First draft, 2, 1.1.1
+	fmt.Println(v.Label, v.Comment) // 1 First draft, 2, 1.1.1, 1.1.2
 }
 
 err = c.Trash().Delete(ctx, docs)  // to the trash, with everything in it
@@ -56,26 +61,28 @@ _, err = c.CreateFolder(ctx, amqhora.RootID, "Docs")
 if errors.Is(err, amqhora.ErrNameTaken) { /* the same code in every language */ }
 ```
 
-`CreateFileWithContent` creates a file with its first version in one
-transaction, so a failed write leaves no empty file behind.
+Content is `amqhora.Bytes(b)` in memory or `amqhora.Stream(r)`, read from an
+`io.Reader` chunk by chunk so that it never has to fit in memory. `CreateFile`
+with `WithContent` makes a file with its first version in one transaction,
+so a failed write leaves no empty file behind; without it, the file has no
+content yet. Without `WithMediaType`, a version gets the media type of the
+file's current one (`application/octet-stream` for the first).
 
 ## API groups
 
 The tree and the content are methods of `*Container`: `CreateFolder`,
-`CreateFile`, `CreateFileWithContent`, `CreateFileFrom`, `Rename`, `Move`,
+`CreateFile`, `Rename`, `Move`,
 `MoveAs`, `Copy`, `CopyAs`, `Node`, `Role`, `Children`, `AllChildren`,
-`NodeAt`, `PathOf`, `SetWritable`, `SetDeletable`, `Write`, `WriteFrom`,
+`NodeAt`, `PathOf`, `SetWritable`, `SetDeletable`, `Write`,
 `Read`, `ReadVersion`, `OpenReader` (with
 `ByteRange`, `StartAt`, `OfVersion`; a `*ContentReader` is an
 `io.ReadCloser`, tells the size of the whole content with `ContentSize`,
 hands out whole chunks with `NextChunk`, and
 `TakeCheck` moves the hash check of a whole read to the caller, to run in
 another goroutine), `Version`, `Versions`, `SetHead`,
-`Revert`, `SetKeepCopies`, `Export`, `Import`, `Merge` and `Info`. The
-package functions `WriteFromWith` and `CreateFileFromWith` write your own
-rows in a new version's transaction and return what your callback returns
-(functions, as Go methods cannot have type parameters; see "Your own tables
-and SQL"). `PortableName` and `PortableNameKey` tell whether a name can be
+`Revert`, `SetKeepCopies`, `Export`, `Import`, `Merge` and `Info`.
+`WithTransaction` writes your own rows in a new version's transaction (see
+"Your own tables and SQL"). `PortableName` and `PortableNameKey` tell whether a name can be
 exported to a folder (the same rule in every library). The rest is
 grouped:
 
@@ -89,12 +96,16 @@ grouped:
 | `Signatures()` | `SignVersion`, `SignContainer` (any `crypto.Signer` with an Ed25519 key), `Verify`, `All`, `OfVersion` |
 | `Extensions()` | `Register`, `Get`, `All`, `Remove`: the register of `x_…` and `cache_…` tables |
 | `Search()` | `Query`, `Refresh`, `Drop` |
-| `Maintenance()` | `Check`, `Repair`, `Compact`, `CleanCopy`, `CollectGarbage`, `Dump` |
+| `Maintenance()` | `Check`, `Repair`, `Compact`, `CleanCopy`, `CollectGarbage` |
 
-Options are functional: `WithComment`, `WithAuthor` and `Sealed()` for
-versions, `SealedName()` for nodes, `ImportSealed()` for imports, and
-`WithChunkSize`, `WithDocumentType`, `WithCreatedBy`, `WithClock`,
-`WithIDSource`, `WithRandom`, `WithArgon2` and `WithFullSync` (which makes
+Options are functional: `WithMediaType`, `WithComment`, `WithAuthor`,
+`WithSealing(SealingLikeCurrent | SealingSealed | SealingPlain)` and
+`WithTransaction` for versions, of `Write` and of the first version of
+`CreateFile` (the default seals a new version like the file's current one,
+and `Revert` also like the old one; `Revert` copies the old version's media
+type and refuses `WithMediaType` and `WithTransaction`), `WithSealedName()`
+for folders and files, `WithContent` for files, `ImportSealed()` for imports, and
+`WithChunkSize`, `WithDocumentType`, `WithCreatedBy` and `WithFullSync` (which makes
 every commit reach the disk on macOS and iOS, for the package's connection
 and those of `OpenAppDB`) for `Create` and `Open`. `ReadOnly()` opens a
 file for reading only: SQLite's read-only mode and `PRAGMA query_only`, so
@@ -104,8 +115,7 @@ by `Close` switching it back from WAL. `Search` fails too, as it brings its
 index up to date first. `OpenAppDB` then opens read-only connections and
 refuses `WithWAL()`.
 
-A streamed write (`WriteFrom`, `CreateFileFrom`) returns an error of its
-reader as it is. An error of this package that the reader returns, such as
+A write of a `Stream` returns an error of its reader as it is. An error of this package that the reader returns, such as
 `ErrContentChanged` or an `*Error` from a `*ContentReader` of another
 container, keeps its identity and code, as in every library.
 
@@ -139,6 +149,13 @@ back.
 
 ## Concurrency
 
+A `Container` is safe to use from several goroutines. Its operations take
+turns on one SQLite connection, slow work (streams, imports, Argon2id,
+signing) runs without its lock, and writes that arrive together share one
+commit. Nothing below needs a setting; it explains what you may observe.
+
+### Details
+
 - Every operation takes a `context.Context`; cancelling it rolls the
   operation back. A caller waiting for another operation returns
   `ctx.Err()` as soon as its context ends.
@@ -150,9 +167,9 @@ back.
   still returns what it did.
 - Work that takes long runs without the container's lock, so other callers
   go on meanwhile:
-  - `WriteFrom` and `CreateFileFrom` draw their IDs and the time, check in a
-    read transaction, read the stream into a temporary table, then check
-    again and write in one write transaction.
+  - `Write` and `CreateFile` with a `Stream` draw their IDs and the time,
+    check in a read transaction, read the stream into a temporary table,
+    then check again and write in one write transaction.
   - `Import` checks the target folder in a read transaction, reads and
     inflates the archive into a temporary table, then checks and writes
     entry by entry in one write transaction. An error reading an entry comes
@@ -193,8 +210,9 @@ back.
   the lock commits it first, so reads see only committed state. With syncs
   of milliseconds (`WithFullSync`, or a disk without a write cache), this
   multiplies what concurrent writers get done. The writes that group are
-  those that run as one step under the lock (`Write`, `WriteFrom`,
-  `CreateFolder`, `Rename`, `Seal`, …); `CreateFileWithContent`, `Import`,
+  those that run as one step under the lock (`Write`, `CreateFolder`,
+  `CreateFile` but with content in memory, `Rename`, `Seal`, …);
+  `CreateFile` with content in memory, `Import`,
   signing, merging, and adding a password, a key or a new data key commit
   on their own.
 - A connection that holds the data key checks, in each operation, that
@@ -239,16 +257,20 @@ does. A container in memory has no file to connect to
   connections, so they cannot commit together. Create the file first, then
   the row that refers to it: if the process stops in between, a file without
   a row is left, which a clean-up at start can find; the reverse cannot
-  happen. For rows that belong to a new version, `WriteFromWith` and
-  `CreateFileFromWith` run your statements in the version's own transaction
-  (`WriteTx.Exec`), so both commit or neither does, and return what the
-  callback returned with the ID:
+  happen. For rows that belong to a new version, `WithTransaction` runs your
+  statements in the version's own transaction (`WriteTx.Exec`), with the
+  content in memory or streamed, so both commit or neither does. The
+  function learns the IDs from `tx.File()` and `tx.Version()`; a value it
+  computes leaves through its closure:
 
   ```go
-  v, rows, err := amqhora.WriteFromWith(ctx, c, file, r, "application/pdf",
-  	func(tx *amqhora.WriteTx, version amqhora.ID) (int64, error) {
-  		return tx.Exec(ctx, "INSERT INTO x_acme_reviews VALUES (?, 'pending')", version[:])
-  	})
+  var rows int64
+  v, err := c.Write(ctx, file, amqhora.Stream(r), amqhora.WithMediaType("application/pdf"),
+  	amqhora.WithTransaction(func(tx *amqhora.WriteTx) (err error) {
+  		version := tx.Version()
+  		rows, err = tx.Exec(ctx, "INSERT INTO x_acme_reviews VALUES (?, 'pending')", version[:])
+  		return err
+  	}))
   ```
 
   Every library draws the same line for these statements, which SQLite's
@@ -319,6 +341,17 @@ make go-test    # from the repository root; make go-vet for gofmt and go vet
 `conformance_test.go` runs every case in [`../../conformance/`](../../conformance/README.md);
 unit tests cover what the conformance tests cannot reach, such as damaged
 files and rollback.
+
+Package `amqhoratest` holds what tests and benchmarks need beyond the API:
+`WithClock`, `WithIDSource`, `WithRandom` and `WithArgon2` fix the clock,
+the IDs, the random bytes and the cost of new passwords, so that the same
+steps give the same bytes on every run and in every language, and `DumpOf`
+returns the canonical dump of a container that the conformance tests
+compare.
+
+```go
+c, err := amqhora.Create(ctx, path, amqhoratest.WithClock(clock), amqhoratest.WithArgon2(8, 1))
+```
 
 ## Working on this library
 

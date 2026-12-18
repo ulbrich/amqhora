@@ -406,61 +406,71 @@ private fun stagingKey(p: VersionPlan): Pair<ByteArray, ByteArray>? =
     p.key?.let { it.id.copyOf() to it.content.copyOf() }
 
 /**
- * [Container.writeFromWith], in two passes: the new ID and the time, the checks in a read transaction (or the open
- * group's), the staging without the lock, then the checks again, the version and [then] as one write of a group
- * (`Commit.kt`). Until it waits for the lock to write, the write is coming: other writes leave their group open for it.
+ * [Container.write] of a stream, and of bytes with a [VersionOptions.transaction], in two passes: the new ID and the
+ * time, the checks in a read transaction (or the open group's), the staging without the lock, then the checks again,
+ * the version and the transaction as one write of a group (`Commit.kt`). Until it waits for the lock to write, the
+ * write is coming: other writes leave their group open for it.
  */
-internal fun <T> Container.writeStaged(
-    file: Id,
-    input: InputStream,
-    mediaType: String,
-    options: VersionOptions,
-    then: (WriteTx, Id) -> T,
-): Pair<Id, T> = Coming(groups).use { coming ->
-    val (vid, now) = lockedJoining { s -> s.ids.nextId() to s.now() }
-    val key = viewJoining { s -> stagingKey(s.checkWrite(file, vid, mediaType, options)) }
-    val value =
+internal fun Container.writeStaged(file: Id, input: InputStream, options: VersionOptions): Id =
+    Coming(groups).use { coming ->
+        val (vid, now) = lockedJoining { s -> s.ids.nextId() to s.now() }
+        // the first pass resolves the sealing; the second keeps it, as the content is staged in that form. Each pass
+        // resolves a missing media type, so the version gets that of the version current when it is made
+        var pinned = options
+        val key =
+            viewJoining { s ->
+                s.checkWrite(file, vid, s.newMediaType(file, options), options).let { p ->
+                    pinned = options.pinned(p.sealed)
+                    stagingKey(p)
+                }
+            }
         staged(input, key) { source, size ->
             grouped(coming) { s ->
-                s.applyWrite(s.checkWrite(file, vid, mediaType, options, source), size, source, now)
-                callback(s, now) { then(it, vid) }
+                s.applyWrite(s.checkWrite(file, vid, s.newMediaType(file, pinned), pinned, source), size, source, now)
+                pinned.transaction?.let { callback(s, now, file, vid, it) }
             }
         }
-    vid to value
-}
+        vid
+    }
 
-/** [Container.createFileFromWith], in two passes as [writeStaged]. */
-internal fun <T> Container.createStaged(
+/** [Container.createFile] with a stream, or with bytes and a [VersionOptions.transaction], in two passes as [writeStaged]. */
+internal fun Container.createStaged(
     parent: Id,
     name: String,
     input: InputStream,
-    mediaType: String,
     nodeOptions: NodeOptions,
     versionOptions: VersionOptions,
-    then: (WriteTx, Id, Id) -> T,
-): Pair<Id, T> = Coming(groups).use { coming ->
+): Id = Coming(groups).use { coming ->
     var id = Id.ROOT
     var vid = Id.ROOT
     var now = 0L
 
+    val mediaType = versionOptions.mediaType ?: OCTET_STREAM
+    var pinned = versionOptions
+
     fun Session.check(source: ContentSource?) =
-        checkCreateFileWithContent(parent, name, mediaType, nodeOptions, versionOptions, id, vid, source)
+        checkCreateFileWithContent(parent, name, mediaType, nodeOptions, pinned, id, vid, source)
     lockedJoining { s ->
         id = s.ids.nextId()
         vid = s.ids.nextId()
         now = s.now()
     }
-    val key = viewJoining { s -> stagingKey(s.check(null).second) }
-    val value =
-        staged(input, key) { source, size ->
-            grouped(coming) { s ->
-                val (file, version) = s.check(source)
-                s.applyCreate(file, now)
-                s.applyWrite(version, size, source, now)
-                callback(s, now) { then(it, id, vid) }
+    val key =
+        viewJoining { s ->
+            s.check(null).second.let { p ->
+                pinned = versionOptions.pinned(p.sealed)
+                stagingKey(p)
             }
         }
-    id to value
+    staged(input, key) { source, size ->
+        grouped(coming) { s ->
+            val (file, version) = s.check(source)
+            s.applyCreate(file, now)
+            s.applyWrite(version, size, source, now)
+            pinned.transaction?.let { callback(s, now, id, vid, it) }
+        }
+    }
+    id
 }
 
 /**

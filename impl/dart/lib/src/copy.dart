@@ -24,9 +24,9 @@ extension _Copy on AmqhoraContainer {
   /// the node and everything below it that is not soft-deleted, a folder
   /// before what is inside it, children by ID.
   List<AmqhoraNode> _checkCopySource(NodeId node, NodeId into) {
-    final n = _need(this.node(node), AmqhoraErrorCode.notFound, 'No node $node');
+    final n = _need(_nodeOrNull(node), AmqhoraErrorCode.notFound, 'No node $node');
     _ensure(!n.isRoot, AmqhoraErrorCode.isRoot, 'The root cannot be copied');
-    final p = _need(this.node(into), AmqhoraErrorCode.notFound, 'No folder $into');
+    final p = _need(_nodeOrNull(into), AmqhoraErrorCode.notFound, 'No folder $into');
     _ensure(!p.isFile, AmqhoraErrorCode.notAFolder, 'Node $into is a file');
     return _copyPlan(node);
   }

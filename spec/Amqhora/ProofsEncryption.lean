@@ -253,13 +253,16 @@ theorem writeAs_enc {sealed file vid content mediaType comment createdBy now s s
     | exact ⟨_, fun hs => by simp_all, h.symm⟩
     | exact ⟨_, fun hs => by simp at hs, h.symm⟩
 
-theorem revert_enc {file version vid comment createdBy now s s'}
-    (h : revert file version vid comment createdBy now s = .ok s') :
-    ∃ blob mediaType, blob ∈ s.blobs ∧ s.idUsed vid = false ∧
+theorem revert_enc {file version vid comment createdBy sealing now s s'}
+    (h : revert file version vid comment createdBy sealing now s = .ok s') :
+    ∃ (blob : Blob) (mediaType : String), (blob.sealed = true → s.keys ≠ []) ∧ s.idUsed vid = false ∧
       s' = prune file (addVersion file vid blob mediaType comment createdBy now s) := by
   simp only [revert] at h
   op_cases h
-  all_goals exact ⟨_, List.mem_of_find?_eq_some (by unfold blobOf at *; assumption), _, h.symm⟩
+  all_goals first
+    | exact ⟨_, _, h.symm⟩
+    | exact ⟨_, fun hs => by simp at hs, _, h.symm⟩
+    | exact ⟨_, fun hs => by simp_all, _, h.symm⟩
 
 theorem EncInv.blobKey {s : State} (ei : EncInv s) {b : Blob} (hb : b ∈ s.blobs) : b.sealed = true → s.keys ≠ [] :=
   fun hs he => by rw [(ei.keyless he).blobs b hb] at hs; cases hs
@@ -641,12 +644,12 @@ theorem op_encInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : VersionInv 
     · unfold prune
       exact (hm (x := file) (g := fun n => { n with keepCopies := value, changedAt := now })
         fun _ => ⟨rfl, rfl, rfl⟩).removeVersions _
-  case write | writeSealed =>
+  case write =>
     obtain ⟨blob, hb, hv, rfl⟩ := writeAs_enc h
     exact ei.write hv blob hb _ _ _ _
   case revert =>
-    obtain ⟨blob, _, hbm, hv, rfl⟩ := revert_enc h
-    exact ei.write hv blob (ei.blobKey hbm) _ _ _ _
+    obtain ⟨blob, _, hb, hv, rfl⟩ := revert_enc h
+    exact ei.write hv blob hb _ _ _ _
   case createFileWithContent =>
     obtain ⟨s1, h1, h2⟩ := createFileWithContent_ok_iff.1 h
     have ei1 := ei.createNode (by decide) h1

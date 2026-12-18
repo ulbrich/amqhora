@@ -6,6 +6,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
@@ -22,7 +23,11 @@ final class StepClock implements Clock {
 Uint8List bytes(String s) => Uint8List.fromList(utf8.encode(s));
 
 AmqhoraContainer memory({Clock? clock}) {
-  final c = AmqhoraContainer.create(sqlite3.openInMemory(), ownsDatabase: true, clock: clock ?? const SystemClock());
+  final c = createContainerOnDatabaseForTesting(
+    sqlite3.openInMemory(),
+    ownsDatabase: true,
+    clock: clock ?? const SystemClock(),
+  );
   addTearDown(c.close);
   return c;
 }
@@ -54,7 +59,7 @@ void main() {
       props
         ..set(f, propertyTitle, 'A title')
         ..set(f, propertyTags, '["invoice","2026"]');
-      expect((c.node(f)!.changeCount, c.node(f)!.changedAt), (before!.changeCount, before.changedAt));
+      expect((c.node(f).changeCount, c.node(f).changedAt), (before.changeCount, before.changedAt));
       expect(props.get(f, propertyTitle), 'A title');
       expect(props.get(f, 'missing'), isNull);
       expect(props.all(f), {'tags': '["invoice","2026"]', 'title': 'A title'});
@@ -71,7 +76,7 @@ void main() {
       final copy = c.copy(f, into: NodeId.root, newName: 'b.txt');
       expect(props.all(copy)['k'], 'in the trash');
       c.trash.purge(f);
-      expect((c.maintenance.dump()['node_properties'] as List).where((e) => (e as Map)['node'] == f.hex), isEmpty);
+      expect((dumpForTesting(c)['node_properties'] as List).where((e) => (e as Map)['node'] == f.hex), isEmpty);
     });
 
     test('checks, in order', () {
@@ -104,7 +109,7 @@ void main() {
       addTearDown(c.close);
       expect(c.nodeProperties.get(f, 'n'), isNull);
       expect(c.nodeProperties.all(f), {'t': 'text'});
-      expect(c.maintenance.dump()['node_properties'], [
+      expect(dumpForTesting(c)['node_properties'], [
         {'node': f.hex, 'key': 'b', 'value': null},
         {'node': f.hex, 'key': 'n', 'value': null},
         {'node': f.hex, 'key': 't', 'value': 'text'},
@@ -195,13 +200,13 @@ void main() {
     test('merge: per name the later entry wins; a removal is not merged', () {
       final clock = StepClock(1000);
       final aPath = p.join(dir.path, 'a.amqhora'), bPath = p.join(dir.path, 'b.amqhora');
-      final a = createContainer(aPath, clock: clock);
+      final a = createContainerForTesting(aPath, clock: clock);
       addTearDown(a.close);
       a.extensions
         ..register('x_both', purpose: 'base')
         ..register('x_gone', purpose: 'removed in a');
       rawSql(aPath, "VACUUM INTO '$bPath'");
-      final b = openContainer(bPath, clock: clock);
+      final b = openContainerForTesting(bPath, clock: clock);
       addTearDown(b.close);
       clock.ms = 2000;
       a.extensions

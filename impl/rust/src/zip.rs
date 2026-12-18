@@ -21,7 +21,7 @@ const STORED: u16 = 0;
 const DEFLATED: u16 = 8;
 
 /// The ZIP64 markers: without ZIP64, sizes and offsets stay below
-/// `MAX_SIZE` and the entry count below `MAX_ENTRIES`.
+/// `MAX_SIZE`; an export writes fewer entries than `MAX_ENTRIES`.
 pub(crate) const MAX_SIZE: u64 = 0xffff_ffff;
 pub(crate) const MAX_ENTRIES: usize = 0xffff;
 
@@ -464,7 +464,10 @@ impl ZipReader {
         let size = u64::from(e.u32().ok_or_else(broken)?);
         let start = u64::from(e.u32().ok_or_else(broken)?);
         let comment = usize::from(e.u16().ok_or_else(broken)?);
-        if usize::from(count) == MAX_ENTRIES || size == MAX_SIZE || start == MAX_SIZE {
+        // a count of 65,535 may also mean "see ZIP64"; taken as the count, a
+        // ZIP64 file fails below, as its ZIP64 records lie between the
+        // directory and the end record
+        if size == MAX_SIZE || start == MAX_SIZE {
             return Err(damaged("ZIP64 is not supported"));
         }
         // one layout only, so that every reader sees the same entries: the
@@ -791,6 +794,59 @@ mod tests {
         assert_eq!(civil_from_days(0), (1970, 1, 1));
         assert_eq!(civil_from_days(-1), (1969, 12, 31));
         assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    /// A ZIP file of `count` empty stored entries named by number, and
+    /// `between` the directory and the end record.
+    fn many_entries(count: usize, between: &[u8]) -> Vec<u8> {
+        let (mut out, mut directory) = (Vec::new(), Vec::new());
+        for i in 0..count {
+            let name = i.to_string();
+            let offset = out.len() as u32;
+            out.extend(0x04034b50u32.to_le_bytes());
+            out.extend([20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]);
+            out.extend([0; 12]);
+            out.extend((name.len() as u16).to_le_bytes());
+            out.extend([0, 0]);
+            out.extend(name.as_bytes());
+            directory.extend(0x02014b50u32.to_le_bytes());
+            directory.extend([20, 3, 20, 0, 0, 0, 0, 0, 0, 0, 0x21, 0]);
+            directory.extend([0; 12]);
+            directory.extend((name.len() as u16).to_le_bytes());
+            directory.extend([0; 8]);
+            directory.extend((0o100644u32 << 16).to_le_bytes());
+            directory.extend(offset.to_le_bytes());
+            directory.extend(name.as_bytes());
+        }
+        let start = out.len() as u32;
+        out.extend(&directory);
+        out.extend(between);
+        out.extend(END.to_le_bytes());
+        out.extend([0, 0, 0, 0]);
+        out.extend((count as u16).to_le_bytes());
+        out.extend((count as u16).to_le_bytes());
+        out.extend((directory.len() as u32).to_le_bytes());
+        out.extend(start.to_le_bytes());
+        out.extend([0, 0]);
+        out
+    }
+
+    // An end record that counts 65,535 entries holds that many when no ZIP64
+    // records come before it; with them, the file is refused.
+    #[test]
+    fn sixty_five_thousand_five_hundred_thirty_five_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zip");
+        std::fs::write(&path, many_entries(MAX_ENTRIES, &[])).unwrap();
+        let r = ZipReader::open(&path).unwrap();
+        assert_eq!(r.entries.len(), MAX_ENTRIES);
+        r.check().unwrap();
+        let mut zip64 = 0x06064b50u32.to_le_bytes().to_vec();
+        zip64.extend([0; 52]);
+        zip64.extend(0x07064b50u32.to_le_bytes());
+        zip64.extend([0; 16]);
+        std::fs::write(&path, many_entries(MAX_ENTRIES, &zip64)).unwrap();
+        assert!(matches!(ZipReader::open(&path), Err(Error::DamagedArchive(_))));
     }
 
     #[test]

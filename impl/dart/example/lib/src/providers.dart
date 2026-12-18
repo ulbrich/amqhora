@@ -208,7 +208,7 @@ List<TreeRow> _treeRows(AmqhoraContainer c, bool showTrash, Set<NodeId> expanded
           depth: depth,
           hasChildren: grandchildren,
           inTrash: inTrash,
-          mediaType: n.head == null ? null : c.version(n.head!)?.mediaType,
+          mediaType: n.head == null ? null : _orNull(() => c.version(n.head!).mediaType),
         ),
       );
       if (grandchildren && expanded.contains(n.id)) visit(n.id, depth + 1, inTrash);
@@ -217,6 +217,16 @@ List<TreeRow> _treeRows(AmqhoraContainer c, bool showTrash, Set<NodeId> expanded
 
   visit(NodeId.root, 0, false);
   return rows;
+}
+
+/// What [lookup] finds, or `null` if it throws `NOT_FOUND`.
+T? _orNull<T>(T Function() lookup) {
+  try {
+    return lookup();
+  } on AmqhoraException catch (e) {
+    if (e.code == AmqhoraErrorCode.notFound) return null;
+    rethrow;
+  }
 }
 
 /// The folders of the container, for "expand all".
@@ -284,7 +294,7 @@ final selectedNodeDetailsProvider = FutureProvider<NodeDetails?>((ref) async {
 Future<NodeDetails?> loadNodeDetails(AmqhoraIsolate c, NodeId id) => c.run((container) => _nodeDetails(container, id));
 
 NodeDetails? _nodeDetails(AmqhoraContainer c, NodeId id) => c.readTransaction(() {
-  final node = c.node(id);
+  final node = _orNull(() => c.node(id));
   if (node == null) return null;
   return NodeDetails(
     node: node,
@@ -344,7 +354,6 @@ Future<Preview> loadPreview(AmqhoraIsolate c, NodeId file, VersionId version) =>
 /// A version gone in between makes the stream fail, which [Preview.error] shows.
 Future<Preview> _preview(AmqhoraContainer c, NodeId file, VersionId id) async {
   final version = c.version(id);
-  if (version == null) throw AmqhoraException(AmqhoraErrorCode.notFound, 'The version $id is not there');
   final image = contentKind(version.mediaType) == ContentKind.image;
   if (image && version.size > previewImageBytes) return Preview(version, tooLarge: true);
   final end = image ? version.size : min(version.size, previewTextBytes);

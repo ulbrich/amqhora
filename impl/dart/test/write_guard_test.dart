@@ -3,8 +3,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
-import 'package:amqhora/src/testing.dart'
-    show connectionForTesting, guardSqliteRefusal, guardSqliteSeries, sqliteVersionForTesting;
+import 'package:amqhora/testing.dart';
+import 'package:amqhora/src/testing.dart' show connectionForTesting, guardProbeNamesForTesting, guardSelfTestForTesting;
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
@@ -61,7 +61,7 @@ void main() {
 
   setUp(() {
     dir = Directory.systemTemp.createTempSync('amqhora_test_');
-    c = createContainer(p.join(dir.path, 'guard.amqhora'), chunkSize: 4, argon2MemoryKiB: 8, argon2Passes: 1);
+    c = createContainerForTesting(p.join(dir.path, 'guard.amqhora'), chunkSize: 4, argon2MemoryKiB: 8, argon2Passes: 1);
     f = c.createFile('a');
     c.write(f, Uint8List.fromList(utf8.encode('alpha')), mediaType: 'text/plain');
     app = c.openAppDatabase()
@@ -78,20 +78,20 @@ void main() {
 
   List<String?> values() => [for (final r in app.select('SELECT v FROM x_t ORDER BY k')) r['v'] as String?];
 
-  Future<VersionId> writeWith(void Function(AmqhoraWriteTransaction tx) then) async =>
-      (await c.writeStreamWith(f, Stream.value([1]), mediaType: 'text/plain', (tx, _) => then(tx))).$1;
+  Future<VersionId> writeWith(void Function(AmqhoraWriteTransaction tx) then) =>
+      c.writeFrom(f, Stream.value([1]), mediaType: 'text/plain', transaction: then);
 
   test('the guard line', () async {
     final name = app.select('SELECT name FROM nodes WHERE name IS NOT NULL LIMIT 1').first['name'] as String;
     for (final (sql, parameters) in allowed) {
       final v = await writeWith((tx) => tx.execute(sql, parameters));
-      expect(c.node(f)!.head, v, reason: sql);
+      expect(c.node(f).head, v, reason: sql);
     }
     expect(values(), [name, 'w', 'r']);
     for (final sql in refused) {
-      final head = c.node(f)!.head;
+      final head = c.node(f).head;
       await expectLater(writeWith((tx) => tx.execute(sql)), throwsArgumentError, reason: sql);
-      expect(c.node(f)!.head, head, reason: '$sql: the whole write changes nothing');
+      expect(c.node(f).head, head, reason: '$sql: the whole write changes nothing');
     }
     expect(values(), [name, 'w', 'r'], reason: 'nothing inserted');
   });
@@ -123,11 +123,11 @@ void main() {
       ..execute('CREATE TABLE x_u(v TEXT)')
       ..execute('CREATE TRIGGER x_t_fts AFTER INSERT ON x_t BEGIN INSERT INTO x_f VALUES (new.v); END')
       ..execute('CREATE TRIGGER x_u_nodes AFTER INSERT ON x_u BEGIN DELETE FROM nodes WHERE 0; END');
-    final head = c.node(f)!.head;
+    final head = c.node(f).head;
     for (final sql in ["INSERT INTO x_t(v) VALUES ('t')", "INSERT INTO x_u VALUES ('u')"]) {
       await expectLater(writeWith((tx) => tx.execute(sql)), throwsArgumentError, reason: sql);
     }
-    expect(c.node(f)!.head, head);
+    expect(c.node(f).head, head);
     app
       ..execute('DROP TRIGGER x_t_fts')
       ..execute('DROP TRIGGER x_u_nodes')
@@ -138,7 +138,7 @@ void main() {
   });
 
   test('a callback may not call the container', () async {
-    final head = c.node(f)!.head;
+    final head = c.node(f).head;
     await expectLater(
       writeWith((tx) {
         tx.execute("INSERT INTO x_t(v) VALUES ('in')");
@@ -146,7 +146,7 @@ void main() {
       }),
       throwsArgumentError,
     );
-    expect(c.node(f)!.head, head);
+    expect(c.node(f).head, head);
     expect(values(), isEmpty);
     expect([for (final n in c.children(NodeId.root)) n.name], ['a']);
     // a callback that catches the error still fails the write, with that error
@@ -161,7 +161,7 @@ void main() {
     });
     await expectLater(write, throwsA(predicate((e) => identical(e, caught))));
     expect(caught, isNotNull);
-    expect(c.node(f)!.head, head);
+    expect(c.node(f).head, head);
     expect(values(), isEmpty);
     expect([for (final n in c.children(NodeId.root)) n.name], ['a']);
     // the same for a nested streamed write, which draws nothing
@@ -175,11 +175,11 @@ void main() {
       }),
       throwsArgumentError,
     );
-    expect(c.node(f)!.head, head);
+    expect(c.node(f).head, head);
   });
 
   test('a refused statement fails the write even if the callback catches it', () async {
-    final head = c.node(f)!.head;
+    final head = c.node(f).head;
     for (final sql in refused) {
       ArgumentError? caught;
       await expectLater(
@@ -194,7 +194,7 @@ void main() {
         throwsA(predicate((e) => identical(e, caught))),
         reason: sql,
       );
-      expect(c.node(f)!.head, head, reason: sql);
+      expect(c.node(f).head, head, reason: sql);
       expect(values(), isEmpty, reason: sql);
     }
     // the first refusal is the one the write fails with
@@ -211,17 +211,18 @@ void main() {
       }),
       throwsA(predicate((e) => identical(e, first))),
     );
-    // also for createFileFromWith
-    await expectLater(
-      c.createFileFromWith('b', Stream.value([1]), mediaType: 'text/plain', (tx, _, _) {
-        try {
-          tx.execute('DELETE FROM nodes');
-        } on ArgumentError {
-          // caught, and the write fails all the same
-        }
-      }),
-      throwsArgumentError,
-    );
+    // also for createFileFrom and the writes of bytes
+    void caught(AmqhoraWriteTransaction tx) {
+      try {
+        tx.execute('DELETE FROM nodes');
+      } on ArgumentError {
+        // caught, and the write fails all the same
+      }
+    }
+
+    await expectLater(c.createFileFrom('b', Stream.value([1]), transaction: caught), throwsArgumentError);
+    expect(() => c.createFile('b', content: [1], transaction: caught), throwsArgumentError);
+    expect(() => c.write(f, [1], transaction: caught), throwsArgumentError);
     expect([for (final n in c.children(NodeId.root)) n.name], ['a']);
     // an error of SQLite that the callback catches is no refusal
     await writeWith((tx) {
@@ -299,11 +300,11 @@ void main() {
       'UPDATE sqlite_sequence SET seq = 1000',
       "UPDATE sqlite_sequence SET seq = 1000 WHERE name = 'x_auto'",
     ]) {
-      final head = c.node(f)!.head;
+      final head = c.node(f).head;
       final refuses = sql != "INSERT INTO x_auto(v) VALUES ('c')";
       if (refuses) {
         await expectLater(writeWith((tx) => tx.execute(sql)), throwsArgumentError, reason: sql);
-        expect(c.node(f)!.head, head, reason: sql);
+        expect(c.node(f).head, head, reason: sql);
       } else {
         await writeWith((tx) => tx.execute(sql));
       }
@@ -313,7 +314,7 @@ void main() {
 
   test('a rolled back transaction ends the write', () async {
     await writeWith((tx) => tx.execute("INSERT INTO x_t(v) VALUES ('dup')"));
-    final head = c.node(f)!.head;
+    final head = c.node(f).head;
     Object? swallowed;
     await expectLater(
       writeWith((tx) {
@@ -325,46 +326,40 @@ void main() {
         } catch (e) {
           swallowed = e;
         }
-        expect(() => tx.setKeepCopies(f, 3), throwsArgumentError);
+        expect(() => tx.setKeepCopies(f, 5), throwsArgumentError);
       }),
       throwsArgumentError,
     );
     expect(swallowed, isA<ArgumentError>());
-    expect(c.node(f)!.keepCopies, isNot(3));
-    expect(c.node(f)!.head, head);
+    expect(c.node(f).keepCopies, isNot(5));
+    expect(c.node(f).head, head);
     expect(values(), ['dup']);
   });
 
-  // The tests here ran on the SQLite of this run, which must be of the series
-  // the guard names as verified. Another package:sqlite3 (or the system's
-  // library) of another series fails here until someone has run the guard's
-  // tests on it, checked the opcodes it reads against SQLite's release notes,
-  // and changed guardSqliteSeries.
-  test('the SQLite of this run is the verified series', () {
-    final version = app.select('SELECT sqlite_version() AS v').first['v'] as String;
-    expect(version, startsWith('$guardSqliteSeries.'));
-    expect(guardSqliteRefusal(version), isNull);
+  // The guard reads SQLite's compiled programs, whose opcodes are SQLite
+  // internals; before its first statement it checks with probe statements
+  // that it reads this SQLite's programs right.
+  test('the guard\'s probes pass on the SQLite of this run', () {
+    expect(guardProbeNamesForTesting, isNotEmpty);
+    expect(guardSelfTestForTesting(), isNull);
   });
 
-  test('another SQLite series is refused', () async {
-    expect(guardSqliteRefusal('$guardSqliteSeries.9'), isNull);
-    expect(guardSqliteRefusal(guardSqliteSeries), isNull);
-    for (final other in ['3.49.2', '3.51.0', '3.5.0', '${guardSqliteSeries}0.1', '4.0.0']) {
-      expect(guardSqliteRefusal(other), isNotNull, reason: other);
+  test('a probe the guard misreads refuses every statement', () async {
+    addTearDown(guardSelfTestForTesting);
+    for (final name in guardProbeNamesForTesting) {
+      expect(guardSelfTestForTesting(invert: name), allOf(contains(name), contains('self-test')), reason: name);
     }
-    final head = c.node(f)!.head;
-    sqliteVersionForTesting(c, '3.99.0');
+    final probe = guardProbeNamesForTesting.last;
+    expect(guardSelfTestForTesting(invert: probe), isNotNull);
+    final head = c.node(f).head;
     await expectLater(
       writeWith((tx) => tx.execute("INSERT INTO x_t(v) VALUES ('new')")),
-      throwsA(
-        isA<ArgumentError>().having(
-          (e) => e.message,
-          'message',
-          allOf(contains('3.99.0'), contains(guardSqliteSeries)),
-        ),
-      ),
+      throwsA(isA<ArgumentError>().having((e) => e.message, 'message', contains(probe))),
     );
-    expect(c.node(f)!.head, head, reason: 'the write changes nothing');
+    expect(c.node(f).head, head, reason: 'the write changes nothing');
     expect(values(), isEmpty);
+    expect(guardSelfTestForTesting(), isNull);
+    await writeWith((tx) => tx.execute("INSERT INTO x_t(v) VALUES ('new')"));
+    expect(values(), ['new']);
   });
 }

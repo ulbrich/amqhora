@@ -2,7 +2,7 @@
 
 mod common;
 
-use amqhora::{Id, NodeOptions, VersionOptions};
+use amqhora::{FileOptions, Id, VersionOptions};
 use common::*;
 
 /// /Docs/readme.md (2 versions), /Docs/Sub/, /a b ü.txt, /Old/ (in the trash).
@@ -11,19 +11,17 @@ fn sample() -> Env {
     let c = e.container();
     let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
     let readme = c
-        .create_file_with_content(
+        .create_file(
             docs,
             "readme.md",
-            b"# Hi",
-            "text/markdown",
-            NodeOptions::new(),
-            VersionOptions::new(),
+            FileOptions::new().content(b"# Hi").version(VersionOptions::new().media_type("text/markdown")),
         )
         .unwrap();
     c.set_keep_copies(readme, None).unwrap();
-    c.write(readme, b"# Hello", "text/markdown", VersionOptions::new().comment("Second").author("Ann")).unwrap();
+    c.write(readme, b"# Hello", VersionOptions::new().media_type("text/markdown").comment("Second").author("Ann"))
+        .unwrap();
     c.create_folder(docs, "Sub").unwrap();
-    let f = c.create_file(Id::ROOT, "a b ü.txt").unwrap();
+    let f = c.create_file(Id::ROOT, "a b ü.txt", FileOptions::new()).unwrap();
     c.set_writable(f, false).unwrap();
     c.set_deletable(f, false).unwrap();
     let old = c.create_folder(Id::ROOT, "Old").unwrap();
@@ -51,7 +49,7 @@ fn mkdir_p_creates_parents_and_accepts_existing() {
     assert_eq!(created, ["/X", "/X/Y", "/X/Y/Z"]);
     e.ok(&["mkdir", "-p", "/X/Y/Z"]);
     let c = e.container();
-    c.create_file(c.node_at("X").unwrap().id, "f").unwrap();
+    c.create_file(c.node_at("X").unwrap().id, "f", FileOptions::new()).unwrap();
     drop(c);
     e.fails(&["mkdir", "-p", "/X/f/g"], "NOT_A_FOLDER");
     e.fails(&["mkdir", "-p", "/X/f"], "NOT_A_FOLDER");

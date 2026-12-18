@@ -14,19 +14,24 @@
 //!
 //! Options are builders: a type such as [`VersionOptions`] or
 //! [`OpenOptions`] starts with `new()`, each setter takes and returns it,
-//! and an operation takes it by value as its last argument. Only creating a
-//! node, whose options are seldom needed, comes in two forms:
-//! [`Container::create_file`] and [`Container::create_folder`] with the
-//! defaults, [`Container::create_file_with`] and
+//! and an operation takes it by value as its last argument. Content is
+//! written with two methods: [`Container::create_file`], whose
+//! [`FileOptions`] may carry the first content and the options of the first
+//! version, and [`Container::write`], which adds a version. Both take the
+//! content as bytes or as a [`Content::stream`] of a reader, and the
+//! version's [`VersionOptions`]: media type, comment, author, sealing, and
+//! a function that runs in the version's transaction. Only creating a
+//! folder, whose options are seldom needed, comes in two forms:
+//! [`Container::create_folder`] with the defaults and
 //! [`Container::create_folder_with`] with [`NodeOptions`].
 //!
 //! ```
-//! use amqhora::{Code, Container, CreateOptions, Id, VersionOptions};
+//! use amqhora::{Code, Container, CreateOptions, FileOptions, Id, VersionOptions};
 //!
 //! let c = Container::create_in_memory(CreateOptions::new())?;
 //! let docs = c.create_folder(Id::ROOT, "Docs")?;
-//! let readme = c.create_file(docs, "readme.md")?;
-//! c.write(readme, b"# Notes", "text/markdown", VersionOptions::new().comment("First draft"))?;
+//! let readme = c.create_file(docs, "readme.md", FileOptions::new())?;
+//! c.write(readme, b"# Notes", VersionOptions::new().media_type("text/markdown").comment("First draft"))?;
 //! assert_eq!(c.path_of(readme)?, "Docs/readme.md");
 //! assert!(c.create_folder(Id::ROOT, "Docs").unwrap_err().is(Code::NameTaken));
 //! # Ok::<(), amqhora::Error>(())
@@ -122,6 +127,8 @@ mod search;
 mod signatures;
 mod sources;
 mod streaming;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod trash;
 mod tree;
 mod validation;
@@ -131,13 +138,7 @@ mod zip;
 mod tests;
 
 pub use container::{APPLICATION_ID, Container, FORMAT_VERSION, Info};
-pub use content::{Version, VersionOptions};
-#[cfg(any(test, feature = "testing"))]
-#[doc(hidden)]
-pub use dump::{
-    Dump, DumpBlob, DumpExtension, DumpKey, DumpNode, DumpNodeProperty, DumpPreview, DumpProperty, DumpSignature,
-    DumpTombstone, DumpVersion,
-};
+pub use content::{Content, FileOptions, Sealing, Version, VersionOptions};
 pub use encryption::{DATA_KEY_SIZE, Kdf, KeyInfo, MAX_PASSWORD_BYTES};
 pub use error::{Code, Error, Result, SqliteError};
 pub use exchange::{Archive, CleanCopyOptions, ImportOptions, portable_name, portable_name_key};
@@ -165,6 +166,7 @@ pub use search::{DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SearchHit};
 pub use signatures::{Ed25519Signer, Scheme, Signature, SignatureStatus, SignerError, SigningKey};
 pub use sources::{Clock, IdSource, OsRandom, RandomSource, SystemClock, UuidV7Source};
 pub use streaming::{ContentCheck, ContentReader, ReadOptions, WriteTx};
+pub use trash::DEFAULT_KEEP_COPIES;
 pub use validation::{valid_media_type, valid_name};
 
 /// The version of this library, written to `meta.created_by` by default.

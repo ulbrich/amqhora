@@ -140,7 +140,7 @@ func (r *keepingRandom) Read(p []byte) (int, error) {
 func TestFailedKeyChangeWipesTheNewKey(t *testing.T) {
 	ctx := context.Background()
 	random := &keepingRandom{}
-	c, err := Create(ctx, Memory, WithArgon2(8, 1), WithRandom(random))
+	c, err := Create(ctx, Memory, withArgon2(8, 1), withRandom(random))
 	if err != nil {
 		t.Fatal(err)
 	}

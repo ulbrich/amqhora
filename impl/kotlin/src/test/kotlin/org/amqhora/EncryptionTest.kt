@@ -1,5 +1,6 @@
 package org.amqhora
 
+import org.amqhora.testing.withSources
 import java.nio.file.Files
 import java.sql.DriverManager
 import kotlin.concurrent.thread
@@ -18,7 +19,8 @@ import kotlin.test.fail
 /** Field encryption: keys, sealed values, sealing what is stored and a new data key. */
 class EncryptionTest {
     private val sealedName = NodeOptions(sealedName = true)
-    private val sealed = VersionOptions(sealed = true)
+    private val sealedFile = FileOptions(sealedName = true)
+    private val sealed = VersionOptions(sealing = Sealing.SEALED)
 
     @Test
     fun sealedRoundTrip() {
@@ -31,14 +33,13 @@ class EncryptionTest {
                 c.encryption.addPassword("correct horse", "main")
                 c.encryption.addKey(appKey, "keychain")
                 val folder = c.createFolder(Id.ROOT, "secret-folder", sealedName)
-                val file = c.createFile(folder, "plan.txt", sealedName)
+                val file = c.createFile(folder, "plan.txt", sealedFile)
                 c.previews.set(file, png("thumb"), 64)
                 val v =
                     c.write(
                         file,
                         "TOP SECRET CONTENT".toByteArray(),
-                        "text/plain",
-                        sealed.copy(comment = "hush comment", author = "Agent Smith"),
+                        sealed.copy(mediaType = "text/plain", comment = "hush comment", author = "Agent Smith"),
                     )
                 assertEquals("secret-folder/plan.txt", c.pathOf(file))
                 assertEquals(file, c.nodeAt("secret-folder/plan.txt").id)
@@ -119,9 +120,9 @@ class EncryptionTest {
         val (a, b) =
             Container.create(path, cheap(4 shl 20)).use { c ->
                 c.encryption.addPassword("pw")
-                val a = c.createFile(Id.ROOT, "a", sealedName)
-                val b = c.createFile(Id.ROOT, "b", sealedName)
-                c.write(a, "content".toByteArray(), "text/plain", sealed)
+                val a = c.createFile(Id.ROOT, "a", sealedFile)
+                val b = c.createFile(Id.ROOT, "b", sealedFile)
+                c.write(a, "content".toByteArray(), sealed.copy(mediaType = "text/plain"))
                 a to b
             }
 
@@ -194,7 +195,11 @@ class EncryptionTest {
             Container.create(path, cheap(4)).use { c ->
                 val folder = c.createFolder(Id.ROOT, "Plain folder")
                 val f = c.createFile(folder, "plain-name.txt")
-                c.write(f, "PLAIN CONTENT".toByteArray(), "text/plain", VersionOptions(comment = "plain comment"))
+                c.write(
+                    f,
+                    "PLAIN CONTENT".toByteArray(),
+                    VersionOptions(mediaType = "text/plain", comment = "plain comment"),
+                )
                 assertCode(Code.NOT_ENCRYPTED) { c.encryption.seal(folder) }
                 c.encryption.addPassword("pw")
                 val before = c.node(f).changeCount
@@ -227,12 +232,12 @@ class EncryptionTest {
         val c = Container.createInMemory(cheap(4))
         c.encryption.addPassword("pw")
         val f = c.createFile(Id.ROOT, "f")
-        val v = c.write(f, "plain".toByteArray(), "text/plain")
+        val v = c.write(f, "plain".toByteArray(), VersionOptions(mediaType = "text/plain"))
         c.signatures.signVersion(f, v, SigningKey.fromSeed(ByteArray(32) { 1 }))
         assertCode(Code.SIGNED) { c.encryption.seal(Id.ROOT) }
         // a signed sealed version blocks a new data key
         val g = c.createFile(Id.ROOT, "g")
-        val w = c.write(g, "sealed".toByteArray(), "text/plain", sealed)
+        val w = c.write(g, "sealed".toByteArray(), sealed.copy(mediaType = "text/plain"))
         c.encryption.rekeyWithPassword("pw2")
         c.signatures.signVersion(g, w, SigningKey.fromSeed(ByteArray(32) { 1 }))
         assertCode(Code.SIGNED) { c.encryption.rekeyWithPassword("pw3") }
@@ -243,8 +248,8 @@ class EncryptionTest {
         val c = Container.createInMemory(cheap(4))
         c.encryption.addPassword("old")
         c.encryption.addKey(ByteArray(32))
-        val f = c.createFile(Id.ROOT, "s", sealedName)
-        c.write(f, "secret".toByteArray(), "text/plain", sealed.copy(comment = "c"))
+        val f = c.createFile(Id.ROOT, "s", sealedFile)
+        c.write(f, "secret".toByteArray(), sealed.copy(mediaType = "text/plain", comment = "c"))
         c.previews.set(f, png("p"), 32)
         c.encryption.rekeyWithPassword("new", "fresh")
         val keys = c.encryption.keys()
@@ -266,8 +271,8 @@ class EncryptionTest {
     fun copyOfReadOnlyFile() {
         val c = Container.createInMemory(cheap(4))
         val f = c.createFile(Id.ROOT, "a.txt")
-        c.write(f, "one".toByteArray(), "text/plain")
-        c.write(f, "two".toByteArray(), "text/plain", VersionOptions(comment = "second"))
+        c.write(f, "one".toByteArray(), VersionOptions(mediaType = "text/plain"))
+        c.write(f, "two".toByteArray(), VersionOptions(mediaType = "text/plain", comment = "second"))
         c.setWritable(f, false)
         val cp = c.copy(f, Id.ROOT, "b.txt")
         val n = c.node(cp)
@@ -303,7 +308,7 @@ class EncryptionTest {
         val c = Container.createInMemory(cheap(4))
         c.encryption.addPassword("pw")
         val f = c.createFile(Id.ROOT, "s")
-        c.writeFrom(f, "STAGED SECRET".byteInputStream(), "text/plain", sealed)
+        c.write(f, "STAGED SECRET".byteInputStream(), sealed.copy(mediaType = "text/plain"))
         assertContentEquals("STAGED SECRET".toByteArray(), c.read(f))
         val empty = c.createFile(Id.ROOT, "empty")
         assertFailsWith<InvalidArgumentException>("an end past an empty file reads") {
@@ -317,11 +322,11 @@ class EncryptionTest {
         val c = Container.createInMemory(cheap(4))
         c.encryption.addPassword("pw")
         val secret = "TOPSECRET"
-        val f = c.createFile(Id.ROOT, "$secret.txt", sealedName)
+        val f = c.createFile(Id.ROOT, "$secret.txt", sealedFile)
         val d = c.createFolder(Id.ROOT, "$secret-dir", sealedName)
-        val g = c.createFile(d, "$secret.txt", sealedName)
-        val h = c.createFile(Id.ROOT, "$secret-other", sealedName)
-        val v = c.write(g, "x".toByteArray(), "text/plain")
+        val g = c.createFile(d, "$secret.txt", sealedFile)
+        val h = c.createFile(Id.ROOT, "$secret-other", sealedFile)
+        val v = c.write(g, "x".toByteArray(), VersionOptions(mediaType = "text/plain"))
         val errs = LinkedHashMap<String, AmqhoraException>()
 
         fun add(what: String, f: () -> Any?) {
@@ -333,7 +338,7 @@ class EncryptionTest {
             }
             fail("$what succeeded")
         }
-        add("create taken") { c.createFile(Id.ROOT, "$secret.txt", sealedName) }
+        add("create taken") { c.createFile(Id.ROOT, "$secret.txt", sealedFile) }
         add("create in file") { c.createFolder(f, "y") }
         add("create invalid") { c.createFile(Id.ROOT, "$secret/x") }
         add("rename taken") { c.rename(h, "$secret.txt") }
@@ -346,7 +351,7 @@ class EncryptionTest {
         add("read folder") { c.read(d) }
         add("version of other") { c.readVersion(f, v) }
         c.setWritable(f, false)
-        add("write read-only") { c.write(f, "x".toByteArray(), "text/plain", sealed) }
+        add("write read-only") { c.write(f, "x".toByteArray(), sealed.copy(mediaType = "text/plain")) }
         c.trash.delete(h)
         c.createFile(Id.ROOT, "$secret-other")
         add("restore taken") { c.trash.restore(h) }
@@ -364,7 +369,7 @@ class EncryptionTest {
             val f =
                 Container.create(path, cheap(4)).use { c ->
                     val f = c.createFile(Id.ROOT, "f")
-                    c.write(f, "good content".toByteArray(), "text/plain")
+                    c.write(f, "good content".toByteArray(), VersionOptions(mediaType = "text/plain"))
                     c.encryption.addPassword("pw")
                     f
                 }
@@ -385,7 +390,7 @@ class EncryptionTest {
             Container.create(path, cheap(4)).use { c ->
                 c.encryption.addPassword("pw")
                 val f = c.createFile(Id.ROOT, "f")
-                c.write(f, "pay 1000 to bob".toByteArray(), "text/plain", sealed)
+                c.write(f, "pay 1000 to bob".toByteArray(), sealed.copy(mediaType = "text/plain"))
             }
             for (sql in damage.split("; ")) rawSql(path, sql)
             openCheap(path).use { c ->
@@ -420,8 +425,7 @@ class EncryptionTest {
                     c.write(
                         marked,
                         "${bom}content".toByteArray(),
-                        "text/plain",
-                        VersionOptions(comment = "${bom}comment"),
+                        VersionOptions(mediaType = "text/plain", comment = "${bom}comment"),
                     )
                 val sid = c.signatures.signVersion(marked, v, SigningKey.fromSeed(ByteArray(32)), "${bom}signer")
                 assertEquals(SignatureStatus.VALID, c.signatures.verify(sid))
@@ -431,8 +435,8 @@ class EncryptionTest {
                 assertEquals("${bom}signer", signature.signer)
                 assertEquals("${bom}comment", c.versions(marked)[0].comment)
                 c.encryption.addPassword("pw")
-                val secret = c.createFile(Id.ROOT, "${bom}secret", sealedName)
-                c.createFile(Id.ROOT, "secret", sealedName)
+                val secret = c.createFile(Id.ROOT, "${bom}secret", sealedFile)
+                c.createFile(Id.ROOT, "secret", sealedFile)
                 c.encryption.rekeyWithPassword("pw2")
                 secret to sid
             }
@@ -453,7 +457,7 @@ class EncryptionTest {
             val f =
                 Container.create(path, cheap(4)).use { c ->
                     val f = c.createFile(Id.ROOT, "f")
-                    c.write(f, "plain content".toByteArray(), "text/plain")
+                    c.write(f, "plain content".toByteArray(), VersionOptions(mediaType = "text/plain"))
                     c.encryption.addPassword("pw")
                     f
                 }
@@ -480,7 +484,7 @@ class EncryptionTest {
             val f =
                 Container.create(path, cheap(4)).use { c ->
                     val f = c.createFile(Id.ROOT, "f")
-                    c.write(f, "plain content".toByteArray(), "text/plain")
+                    c.write(f, "plain content".toByteArray(), VersionOptions(mediaType = "text/plain"))
                     c.encryption.addPassword("pw")
                     f
                 }
@@ -514,9 +518,9 @@ class EncryptionTest {
         val (a, b) =
             Container.create(path, cheap(4)).use { c ->
                 c.encryption.addPassword("pw")
-                val a = c.createFile(Id.ROOT, "a", sealedName)
-                val b = c.createFile(Id.ROOT, "b", sealedName)
-                c.write(b, "sealed content".toByteArray(), "text/plain", sealed)
+                val a = c.createFile(Id.ROOT, "a", sealedFile)
+                val b = c.createFile(Id.ROOT, "b", sealedFile)
+                c.write(b, "sealed content".toByteArray(), sealed.copy(mediaType = "text/plain"))
                 a to b
             }
         // a's name sealed for b does not open as a's
@@ -619,7 +623,7 @@ class EncryptionTest {
         c.encryption.addPassword("pw")
         val old = keyId(c)
         val f = c.createFile(Id.ROOT, "f")
-        c.write(f, "secret".toByteArray(), "text/plain", sealed)
+        c.write(f, "secret".toByteArray(), sealed.copy(mediaType = "text/plain"))
 
         refuse(c, true)
         assertFailsWith<DatabaseException> { c.encryption.rekeyWithPassword("new") }
@@ -636,7 +640,7 @@ class EncryptionTest {
     fun rekeyRejectsASealedNameThatIsNotUtf8() {
         val c = Container.createInMemory(cheap(4 shl 20))
         c.encryption.addPassword("pw")
-        val f = c.createFile(Id.ROOT, "f", sealedName)
+        val f = c.createFile(Id.ROOT, "f", sealedFile)
         val bad =
             c.locked { s ->
                 val bad = s.seal(nameContext(f), byteArrayOf(0xff.toByte(), 0xfe.toByte()) + "name".toByteArray())
@@ -663,7 +667,11 @@ class EncryptionTest {
             val c = Container.createInMemory(cheap(4 shl 20))
             c.encryption.addPassword("pw")
             val f = c.createFile(Id.ROOT, "f")
-            val v = c.write(f, "x".toByteArray(), "text/plain", sealed.copy(comment = "note", author = "me"))
+            val v = c.write(
+                f,
+                "x".toByteArray(),
+                sealed.copy(mediaType = "text/plain", comment = "note", author = "me"),
+            )
             val bad =
                 c.locked { s ->
                     val bad = s.seal(versionContext(column, v), byteArrayOf(0xff.toByte(), 0xfe.toByte()))
@@ -695,8 +703,8 @@ class EncryptionTest {
         for (bad in listOf("../../pwned", "a/b", "..", ".", "", "a\u0000b")) {
             val c = Container.createInMemory(cheap(4 shl 20))
             c.encryption.addKey(ByteArray(32) { 7 })
-            val f = c.createFile(Id.ROOT, "x", sealedName)
-            c.write(f, "owned".toByteArray(), "text/plain")
+            val f = c.createFile(Id.ROOT, "x", sealedFile)
+            c.write(f, "owned".toByteArray(), VersionOptions(mediaType = "text/plain"))
             c.locked { s ->
                 s.execute("UPDATE nodes SET name = ? WHERE id = ?", s.seal(nameContext(f), bad.toByteArray()), f)
             }
@@ -766,7 +774,7 @@ class EncryptionTest {
         val ids = ScriptedIds()
         Container.open(
             path,
-            OpenOptions(idSource = ids, random = probe, argon2MemoryKib = 8, argon2Passes = 1),
+            OpenOptions().withSources(idSource = ids, random = probe, argon2MemoryKib = 8, argon2Passes = 1),
         ).use { c ->
             // failures before the salt draw nothing
             ids.push(Id.ROOT)
@@ -813,7 +821,7 @@ class EncryptionTest {
             assertEquals(emptyList(), probe.draws)
             c.encryption.unlock("new")
         }
-        Container.open(path, OpenOptions(argon2MemoryKib = 8, argon2Passes = 1)).use { c ->
+        Container.open(path, OpenOptions().withSources(argon2MemoryKib = 8, argon2Passes = 1)).use { c ->
             assertCode(Code.WRONG_KEY) { c.encryption.unlock("first") }
             c.encryption.unlock("new")
             assertEquals(1, c.encryption.keys().size)
@@ -829,7 +837,7 @@ class EncryptionTest {
             OsRandom.fill(buf)
             if (buf.size == SALT_SIZE) salted.countDown()
         }
-        val slow = OpenOptions(random = random, argon2MemoryKib = 1 shl 17, argon2Passes = 8)
+        val slow = OpenOptions().withSources(random = random, argon2MemoryKib = 1 shl 17, argon2Passes = 8)
         Container.createInMemory(CreateOptions(open = slow)).use { c ->
             var failure: Throwable? = null
             val adding = thread {
@@ -894,7 +902,7 @@ class EncryptionTest {
                 assertTrue(c.encryption.isUnlocked)
                 c.encryption.afterDerive = null
                 // the key it installed is the one the container has now
-                val f = other.createFile(Id.ROOT, "sealed", NodeOptions(sealedName = true))
+                val f = other.createFile(Id.ROOT, "sealed", FileOptions(sealedName = true))
                 assertEquals("sealed", c.node(f).name)
             }
         }
@@ -955,8 +963,8 @@ class EncryptionTest {
     fun toStringHidesSealedText() {
         val c = Container.createInMemory(cheap(4 shl 20))
         c.encryption.addPassword("pw")
-        val f = c.createFile(Id.ROOT, "secret-name.txt", sealedName)
-        val v = c.write(f, "x".toByteArray(), "text/plain", sealed.copy(comment = "hush", author = "Smith"))
+        val f = c.createFile(Id.ROOT, "secret-name.txt", sealedFile)
+        val v = c.write(f, "x".toByteArray(), sealed.copy(mediaType = "text/plain", comment = "hush", author = "Smith"))
         val shown = c.node(f).toString() + c.version(v).toString()
         for (secret in listOf("secret-name", "hush", "Smith")) assertFalse(secret in shown, shown)
         assertTrue("<sealed>" in shown, shown)
@@ -973,8 +981,12 @@ class EncryptionTest {
     fun aKeyAnotherConnectionReplacedIsLocked() {
         val (a, path) = testContainer()
         a.encryption.addPassword("pw0")
-        val f = a.createFile(Id.ROOT, "f", sealedName)
-        val v = a.write(f, "secret".toByteArray(), "text/plain", VersionOptions(comment = "note", sealed = true))
+        val f = a.createFile(Id.ROOT, "f", sealedFile)
+        val v = a.write(
+            f,
+            "secret".toByteArray(),
+            VersionOptions(mediaType = "text/plain", comment = "note", sealing = Sealing.SEALED),
+        )
         val plainFile = a.createFile(Id.ROOT, "plain")
         val b = openCheap(path)
         var n = 0
@@ -992,9 +1004,9 @@ class EncryptionTest {
         val copyPath = tempDir().resolve("copy.amqhora")
         val operations =
             listOf<Pair<String, () -> Any?>>(
-                "write" to { a.write(f, "more".toByteArray(), "text/plain", sealed) },
+                "write" to { a.write(f, "more".toByteArray(), sealed.copy(mediaType = "text/plain")) },
                 "read" to { a.read(f) },
-                "create with a sealed name" to { a.createFile(Id.ROOT, "g", sealedName) },
+                "create with a sealed name" to { a.createFile(Id.ROOT, "g", sealedFile) },
                 "seal" to { a.encryption.seal(plainFile) },
                 "add_password" to { a.encryption.addPassword("other") },
                 "add_key" to { a.encryption.addKey(ByteArray(32) { 1 }) },
@@ -1023,7 +1035,7 @@ class EncryptionTest {
         stale()
         assertFalse(a.encryption.isUnlocked, "the stale key counts as unlocked")
         a.encryption.unlock("pw$n")
-        a.write(f, "after".toByteArray(), "text/plain", sealed)
+        a.write(f, "after".toByteArray(), sealed.copy(mediaType = "text/plain"))
         listOf(a, b).forEach { it.close() }
         openCheap(path).use { c ->
             c.encryption.unlock("pw$n")
@@ -1056,29 +1068,47 @@ class EncryptionTest {
 
                 override fun sign(message: ByteArray): ByteArray = throw IllegalStateException("the signer failed")
             }
-        val (c, path) = testContainer(open = OpenOptions(random = random, idSource = ids))
+        val (c, path) = testContainer(open = OpenOptions().withSources(random = random, idSource = ids))
         c.use {
             val withText = sealed.copy(comment = "c", author = "a")
             c.encryption.addPassword("pw")
-            val f = c.createFile(Id.ROOT, "f", sealedName)
-            c.write(f, "v1".toByteArray(), "text/plain")
+            val f = c.createFile(Id.ROOT, "f", sealedFile)
+            c.write(f, "v1".toByteArray(), VersionOptions(mediaType = "text/plain"))
             // in the random source, while sealing in a write transaction
             failing = true
-            assertFails { c.write(f, "v2".toByteArray(), "text/plain", withText) }
+            assertFails { c.write(f, "v2".toByteArray(), withText.copy(mediaType = "text/plain")) }
             assertFails { c.encryption.seal(Id.ROOT) }
             // in the ID source, with the lock held
             assertFails { c.createFolder(Id.ROOT, "d", sealedName) }
             failing = false
             // in a reader while content is staged, after the first checks
-            assertFails { c.createFileFrom(Id.ROOT, "g", failingInput, "text/plain", sealedName, withText) }
-            assertFails { c.writeFrom(f, failingInput, "text/plain", withText) }
+            assertFails {
+                c.createFile(
+                    Id.ROOT,
+                    "g",
+                    FileOptions(
+                        sealedName = true,
+                        content = Content.of(failingInput),
+                        version = withText.copy(mediaType = "text/plain"),
+                    ),
+                )
+            }
+            assertFails { c.write(f, failingInput, withText.copy(mediaType = "text/plain")) }
             // in a signer
             assertFails { c.signatures.signVersion(f, c.node(f).head!!, failingSigner) }
 
-            val g = c.createFile(Id.ROOT, "g", sealedName)
-            c.write(g, "content".toByteArray(), "text/plain", withText)
-            c.writeFrom(f, "streamed".byteInputStream(), "text/plain", withText)
-            c.createFileFrom(Id.ROOT, "h", "streamed".byteInputStream(), "text/plain", sealedName, withText)
+            val g = c.createFile(Id.ROOT, "g", sealedFile)
+            c.write(g, "content".toByteArray(), withText.copy(mediaType = "text/plain"))
+            c.write(f, "streamed".byteInputStream(), withText.copy(mediaType = "text/plain"))
+            c.createFile(
+                Id.ROOT,
+                "h",
+                FileOptions(
+                    sealedName = true,
+                    content = Content.of("streamed".byteInputStream()),
+                    version = withText.copy(mediaType = "text/plain"),
+                ),
+            )
             c.previews.set(g, png("image"), 64)
             c.copy(g, Id.ROOT, "g2")
             c.encryption.seal(Id.ROOT)

@@ -2,6 +2,7 @@
 //! `spec/Amqhora/Content.lean` (SPECIFICATION 3.3).
 
 use std::borrow::Cow;
+use std::io::Read;
 
 use sha2::{Digest, Sha256};
 
@@ -10,8 +11,9 @@ use crate::encryption::{CIPHER, DataKey, Hasher, mac, open_with, seal_context};
 use crate::error::{Code, Db, Error, Result, fail};
 use crate::id::{ContentHash, Id, OptionSql};
 use crate::node::{Kind, Node};
-use crate::options::{MAX_CHUNK_SIZE, NodeOptions};
+use crate::options::MAX_CHUNK_SIZE;
 use crate::rows::{RowExt, VERSION_SELECT, blob, version_context};
+use crate::streaming::WriteTx;
 use crate::tree::CreatePlan;
 use crate::validation::{MAX_COMMENT_BYTES, MAX_CREATED_BY_BYTES, MAX_VERSION_BYTES, valid_media_type};
 
@@ -57,18 +59,129 @@ impl Version {
     }
 }
 
-/// Optional fields of a new version.
-#[derive(Clone, Debug, Default)]
-pub struct VersionOptions {
-    pub(crate) comment: String,
-    pub(crate) created_by: String,
-    pub(crate) sealed: bool,
+/// Whether a new version's content, comment and author are sealed
+/// (SPECIFICATION 2.11). Sealing is sticky: by default a new version is
+/// sealed like the file's current version, so writing over sealed content
+/// needs the key instead of storing the new content plain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Sealing {
+    /// Sealed if the file's current version is; plain for a file without
+    /// content. [`Container::revert`] also seals the copy of a sealed
+    /// version.
+    #[default]
+    LikeCurrent,
+    /// Always sealed, and so are the file's previews.
+    Sealed,
+    /// Always plain, also over sealed content: the way to unseal a file.
+    Plain,
 }
 
-impl VersionOptions {
-    /// No comment, no author, not sealed.
+impl Sealing {
+    /// Whether a version is sealed, given whether the version it is like
+    /// is.
+    pub(crate) fn resolve(self, current: bool) -> bool {
+        match self {
+            Sealing::LikeCurrent => current,
+            Sealing::Sealed => true,
+            Sealing::Plain => false,
+        }
+    }
+
+    /// The explicit choice of a resolved one.
+    pub(crate) fn of(sealed: bool) -> Self {
+        if sealed { Sealing::Sealed } else { Sealing::Plain }
+    }
+}
+
+/// The media type of a new version when [`VersionOptions::media_type`] gives
+/// none and the file has no current version.
+pub(crate) const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
+
+/// The content of a new version: bytes in memory, or a reader that is read
+/// to its end, chunk by chunk, so that the content never has to fit in
+/// memory. `&[u8]`, `&Vec<u8>` and `&[u8; N]` convert into it;
+/// [`Content::stream`] wraps a reader.
+pub enum Content<'a> {
+    /// Content in memory.
+    Bytes(&'a [u8]),
+    /// Content read from a reader until its end.
+    Stream(Box<dyn Read + 'a>),
+}
+
+impl<'a> Content<'a> {
+    /// Content read from `reader` until its end.
+    pub fn stream(reader: impl Read + 'a) -> Self {
+        Content::Stream(Box::new(reader))
+    }
+}
+
+impl std::fmt::Debug for Content<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Content::Bytes(b) => f.debug_tuple("Bytes").field(&b.len()).finish(),
+            Content::Stream(_) => f.debug_tuple("Stream").finish_non_exhaustive(),
+        }
+    }
+}
+
+impl<'a> From<&'a [u8]> for Content<'a> {
+    fn from(b: &'a [u8]) -> Self {
+        Content::Bytes(b)
+    }
+}
+
+impl<'a> From<&'a Vec<u8>> for Content<'a> {
+    fn from(b: &'a Vec<u8>) -> Self {
+        Content::Bytes(b)
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u8; N]> for Content<'a> {
+    fn from(b: &'a [u8; N]) -> Self {
+        Content::Bytes(b)
+    }
+}
+
+/// The function [`VersionOptions::transaction`] runs.
+pub(crate) type Transaction<'a> = Box<dyn FnOnce(&WriteTx<'_>) -> Result<()> + 'a>;
+
+/// Optional fields of a new version, and what runs in its transaction.
+#[derive(Default)]
+pub struct VersionOptions<'a> {
+    pub(crate) media_type: Option<String>,
+    pub(crate) comment: String,
+    pub(crate) created_by: String,
+    pub(crate) sealing: Sealing,
+    pub(crate) transaction: Option<Transaction<'a>>,
+}
+
+impl std::fmt::Debug for VersionOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VersionOptions")
+            .field("media_type", &self.media_type)
+            .field("comment", &self.comment)
+            .field("created_by", &self.created_by)
+            .field("sealing", &self.sealing)
+            .field("transaction", &self.transaction.is_some())
+            .finish()
+    }
+}
+
+impl<'a> VersionOptions<'a> {
+    /// The media type of the file's current version, no comment, no
+    /// author, sealed like the current version, nothing else in the
+    /// transaction.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The new version's media type, e.g. `text/plain; charset=utf-8`
+    /// (`INVALID_MEDIA_TYPE` if it is not a valid one). Without it, the new
+    /// version takes the media type of the file's current version when it
+    /// is made, and `application/octet-stream` for a file without content.
+    pub fn media_type(mut self, s: impl Into<String>) -> Self {
+        self.media_type = Some(s.into());
+        self
     }
 
     /// The new version's comment, at most 64 KiB; empty means none.
@@ -84,19 +197,74 @@ impl VersionOptions {
         self
     }
 
-    /// Seals the new version's content, comment and author, and the file's
-    /// previews (SPECIFICATION 2.11). It needs the container unlocked:
-    /// `NOT_ENCRYPTED` without any key, `LOCKED`. Only for
-    /// [`Container::write`]: [`Container::revert`] copies whether the old
-    /// version is sealed.
-    pub fn sealed(mut self, sealed: bool) -> Self {
-        self.sealed = sealed;
+    /// How the new version is sealed; [`Sealing::LikeCurrent`] by default.
+    /// A sealed version needs the container unlocked: `NOT_ENCRYPTED`
+    /// without any key, `LOCKED`.
+    pub fn sealing(mut self, sealing: Sealing) -> Self {
+        self.sealing = sealing;
+        self
+    }
+
+    /// Runs `f` in the transaction that makes the version, after it: what
+    /// `f` writes through its [`WriteTx`] commits with the version, or
+    /// neither does. [`WriteTx::file`] and [`WriteTx::version`] give the
+    /// IDs of the file and the new version. An error from `f` rolls the
+    /// version back (and a new file with it) and is returned; get a value
+    /// out through what `f` captures. `f` must not call the container,
+    /// whose lock it runs under; [`WriteTx`] offers what it can do instead.
+    /// A call on the container from `f`'s thread fails with
+    /// [`Error::InvalidArgument`], and so does the write, even if `f`
+    /// ignores the error; a call from another thread that `f` waits for
+    /// cannot be told apart from any other caller, and waits for the lock
+    /// forever.
+    pub fn transaction(mut self, f: impl FnOnce(&WriteTx<'_>) -> Result<()> + 'a) -> Self {
+        self.transaction = Some(Box::new(f));
         self
     }
 
     /// Whether the comment and author fit their limits.
     fn valid_text(&self) -> bool {
         self.comment.len() <= MAX_COMMENT_BYTES && self.created_by.len() <= MAX_CREATED_BY_BYTES
+    }
+}
+
+/// How [`Container::create_file`] creates a file: whether its name is
+/// sealed, and optionally its first content with the options of the first
+/// version.
+#[derive(Debug, Default)]
+pub struct FileOptions<'a> {
+    pub(crate) sealed_name: bool,
+    pub(crate) content: Option<Content<'a>>,
+    pub(crate) version: Option<VersionOptions<'a>>,
+}
+
+impl<'a> FileOptions<'a> {
+    /// A plain name, no content.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seals the new file's name, and every later one: it needs the
+    /// container unlocked (`NOT_ENCRYPTED` without any key, `LOCKED`).
+    pub fn sealed_name(mut self, sealed: bool) -> Self {
+        self.sealed_name = sealed;
+        self
+    }
+
+    /// The file's first content, which becomes its first version and its
+    /// current one: bytes, or a [`Content::stream`].
+    pub fn content(mut self, content: impl Into<Content<'a>>) -> Self {
+        self.content = Some(content.into());
+        self
+    }
+
+    /// The options of the first version, which need [`FileOptions::content`]:
+    /// without content, [`Container::create_file`] refuses them with
+    /// [`Error::InvalidArgument`]. Without a media type, the first version
+    /// is `application/octet-stream`.
+    pub fn version(mut self, options: VersionOptions<'a>) -> Self {
+        self.version = Some(options);
+        self
     }
 }
 
@@ -132,6 +300,13 @@ impl ContentSource for Bytes<'_> {
     }
 }
 
+/// The content of a revert: the old version's blob, or its content to be
+/// stored again in the other form.
+enum Reverted {
+    Stored(ContentHash),
+    Again(Vec<u8>),
+}
+
 /// A new version, as [`Inner::check_write`] accepts it: everything the
 /// writes need.
 pub(crate) struct WritePlan<'a> {
@@ -148,42 +323,108 @@ pub(crate) struct WritePlan<'a> {
 }
 
 impl Container {
+    /// Creates a file in `parent` and returns its ID. Without
+    /// [`FileOptions::content`] the file has no content and no version yet;
+    /// [`Container::write`] adds content. With content, the file and its
+    /// first version are made in one transaction, which also runs the first
+    /// version's [`VersionOptions::transaction`]: the checks of creating the
+    /// file, then those of writing it, in that order (SPECIFICATION 3.3,
+    /// `create_file_with_content`); if any fails, there is no new file. The
+    /// first version is the file's current one.
+    ///
+    /// Content from a [`Content::stream`] is read as [`Container::write`]
+    /// reads it: the checks run before the first byte is read and again
+    /// when the file is made, and an error of the reader leaves no file.
+    /// The IDs of the file and its version, and the time, are drawn once,
+    /// before the first check.
+    ///
+    /// [`FileOptions::version`] without content is
+    /// [`Error::InvalidArgument`], so that its transaction is never
+    /// skipped.
+    pub fn create_file(&self, parent: Id, name: &str, options: FileOptions<'_>) -> Result<Id> {
+        let FileOptions { sealed_name, content, version } = options;
+        match content {
+            None => {
+                if version.is_some() {
+                    return Err(Error::InvalidArgument("version options for a file without content".into()));
+                }
+                self.insert_new(|i, id, now| {
+                    let plan = i.check_create(Kind::File, id, parent, name, sealed_name)?;
+                    i.apply_create(&plan, now)
+                })
+            }
+            Some(Content::Bytes(content)) => {
+                self.create_file_with_bytes(parent, name, sealed_name, content, version.unwrap_or_default())
+            }
+            Some(Content::Stream(reader)) => {
+                self.create_file_from(parent, name, sealed_name, reader, version.unwrap_or_default())
+            }
+        }
+    }
+
     /// Stores new content as a new version on top of the file's current one,
-    /// which it becomes, and returns the new version's ID.
-    pub fn write(&self, file: Id, content: &[u8], media_type: &str, options: VersionOptions) -> Result<Id> {
+    /// which it becomes, and returns the new version's ID. The version's
+    /// [`VersionOptions::transaction`] runs in the transaction that makes
+    /// it.
+    ///
+    /// Content from a [`Content::stream`] is read until its end, chunk by
+    /// chunk, so it never has to fit in memory. The checks run before the
+    /// first byte is read and again when the version is made; until then
+    /// the content waits in a temporary table of this container's
+    /// connection, and other operations can run. Sealed content waits there
+    /// sealed with a throw-away key of this call from the operating system,
+    /// since temporary tables can reach the disk; the key and what it seals
+    /// are never stored, so staging draws nothing from the container's
+    /// random source. Whether it is sealed is decided by the first run of
+    /// the checks: with [`Sealing::LikeCurrent`], like the version that is
+    /// current then. The media type, if [`VersionOptions::media_type`]
+    /// gives none, is decided when the version is made. If the data key
+    /// changes meanwhile, sealed content fails with `LOCKED`. An error of
+    /// the reader is returned as [`Error::Io`], unless it holds an
+    /// [`Error`] of this library, as the errors of a
+    /// [`ContentReader`](crate::ContentReader) do: then that error is
+    /// returned, with its code. The ID of the version and the time are
+    /// drawn once, before the first check.
+    pub fn write<'c>(&self, file: Id, content: impl Into<Content<'c>>, options: VersionOptions<'_>) -> Result<Id> {
+        match content.into() {
+            Content::Bytes(content) => self.write_bytes(file, content, options),
+            Content::Stream(reader) => self.write_from(file, reader, options),
+        }
+    }
+
+    /// [`Container::write`] of content in memory.
+    fn write_bytes(&self, file: Id, content: &[u8], mut options: VersionOptions<'_>) -> Result<Id> {
+        let then = options.transaction.take();
         // outside the lock: hashing takes time (sealed content is hashed with its key under the lock)
         let sum: [u8; 32] = Sha256::digest(content).into();
         let mut source = Bytes { content, sum };
         self.insert_new(|i, vid, now| {
-            let plan = i.check_write(vid, file, media_type, &options)?;
-            i.apply_write(&plan, content.len() as u64, &mut source, now)
+            let plan = i.check_write(vid, file, options.media_type.as_deref(), &options)?;
+            i.apply_write(&plan, content.len() as u64, &mut source, now)?;
+            self.run_then(i, now, file, vid, then)
         })
     }
 
-    /// Creates a file in `parent` with `content` as its first version, in
-    /// one transaction, and returns the file's ID. It creates and writes as
-    /// [`Container::create_file_with`] and [`Container::write`] would, at the
-    /// same time, with their checks in that order: if either fails, nothing
-    /// changes.
-    pub fn create_file_with_content(
+    /// [`Container::create_file`] with content in memory.
+    fn create_file_with_bytes(
         &self,
         parent: Id,
         name: &str,
+        sealed_name: bool,
         content: &[u8],
-        media_type: &str,
-        node: NodeOptions,
-        version: VersionOptions,
+        mut version: VersionOptions<'_>,
     ) -> Result<Id> {
+        let then = version.transaction.take();
         // outside the lock: hashing takes time (sealed content is hashed with its key under the lock)
         let sum: [u8; 32] = Sha256::digest(content).into();
         let mut source = Bytes { content, sum };
         let mut inner = self.guard()?;
         let (id, vid, now) = (inner.ids.next_id(), inner.ids.next_id(), inner.now());
         inner.transaction(true, |i| {
-            let (create, write) =
-                i.check_create_file_with_content(id, vid, parent, name, node.sealed_name, media_type, &version)?;
+            let (create, write) = i.check_create_file_with_content(id, vid, parent, name, sealed_name, &version)?;
             i.apply_create(&create, now)?;
-            i.apply_write(&write, content.len() as u64, &mut source, now)
+            i.apply_write(&write, content.len() as u64, &mut source, now)?;
+            self.run_then(i, now, id, vid, then)
         })?;
         Ok(id)
     }
@@ -202,13 +443,29 @@ impl Container {
 
     /// Writes the content and media type of the old version `to` again, as a
     /// new version on top of the current one, and returns the new version's
-    /// ID. The old version may be in the trash. The copy of a sealed version
-    /// is sealed, which needs the container unlocked.
-    pub fn revert(&self, file: Id, to: Id, options: VersionOptions) -> Result<Id> {
-        self.insert_new(|i, vid, now| {
-            let (plan, hash) = i.check_revert(vid, file, to, &options)?;
-            i.add_version(&plan, &hash, now)?;
-            i.prune(file)
+    /// ID. The old version may be in the trash. With
+    /// [`Sealing::LikeCurrent`], the default, the copy is sealed if the
+    /// current or the old version is. Reading a sealed version and sealing
+    /// the copy need the container unlocked. A copy in the other form than
+    /// the old version's stores its content again, plain or sealed.
+    ///
+    /// The copy's media type is the old version's: options with a
+    /// [`VersionOptions::media_type`] or a [`VersionOptions::transaction`]
+    /// are [`Error::InvalidArgument`].
+    pub fn revert(&self, file: Id, to: Id, options: VersionOptions<'_>) -> Result<Id> {
+        if options.media_type.is_some() || options.transaction.is_some() {
+            return Err(Error::InvalidArgument("revert takes no media type and no transaction".into()));
+        }
+        self.insert_new(|i, vid, now| match i.check_revert(vid, file, to, &options)? {
+            (plan, Reverted::Stored(hash)) => {
+                i.add_version(&plan, &hash, now)?;
+                i.prune(file)
+            }
+            (plan, Reverted::Again(content)) => {
+                let sum: [u8; 32] = Sha256::digest(&content).into();
+                let mut source = Bytes { content: &content, sum };
+                i.apply_write(&plan, content.len() as u64, &mut source, now)
+            }
         })
     }
 
@@ -256,8 +513,8 @@ impl Inner {
         &'a self,
         vid: Id,
         file: Id,
-        media_type: &'a str,
-        note: &'a VersionOptions,
+        media_type: Option<&'a str>,
+        note: &'a VersionOptions<'_>,
     ) -> Result<WritePlan<'a>> {
         self.check_write_keyed(vid, file, media_type, note, |_| Ok(()))
     }
@@ -270,31 +527,38 @@ impl Inner {
         &'a self,
         vid: Id,
         file: Id,
-        media_type: &'a str,
-        note: &'a VersionOptions,
+        media_type: Option<&'a str>,
+        note: &'a VersionOptions<'_>,
         check_key: impl FnOnce(Option<&DataKey>) -> Result<()>,
     ) -> Result<WritePlan<'a>> {
         self.check_new_id(vid)?; // ID_TAKEN, HARD_DELETED
-        ensure!(valid_media_type(media_type), Code::InvalidMediaType, "invalid media type");
+        if let Some(m) = media_type {
+            ensure!(valid_media_type(m), Code::InvalidMediaType, "invalid media type");
+        }
         ensure!(note.valid_text(), Code::InvalidText, "comment or author too long");
         let n = self.file(file)?; // NOT_FOUND, NOT_A_FILE
         self.check_file_writable(&n)?; // IN_TRASH, NOT_WRITABLE
-        let key = if note.sealed { Some(self.require_key()?) } else { None }; // NOT_ENCRYPTED, LOCKED
+        let sealed = note.sealing.resolve(self.head_sealed(&n)?);
+        let key = if sealed { Some(self.require_key()?) } else { None }; // NOT_ENCRYPTED, LOCKED
         check_key(key)?; // LOCKED
         let label = self.check_next_label(&n)?; // VERSION_TOO_LONG
+        let media_type = match media_type {
+            Some(m) => Cow::Borrowed(m),
+            None => Cow::Owned(self.head_media_type(&n)?),
+        };
         Ok(WritePlan {
             file,
             head: n.head,
             vid,
             label,
-            media_type: Cow::Borrowed(media_type),
+            media_type,
             comment: &note.comment,
             created_by: &note.created_by,
             key,
         })
     }
 
-    /// The checks of [`Container::create_file_with_content`]: those of
+    /// The checks of [`Container::create_file`] with content: those of
     /// creating the file, then those of writing it, in the order of
     /// SPECIFICATION 3.3, `create_file_with_content`. Of the checks of the
     /// file itself, none can fail: it is new, a file, writable, and its
@@ -307,15 +571,16 @@ impl Inner {
         parent: Id,
         name: &'a str,
         sealed_name: bool,
-        media_type: &'a str,
-        note: &'a VersionOptions,
+        note: &'a VersionOptions<'_>,
     ) -> Result<(CreatePlan<'a>, WritePlan<'a>)> {
         let create = self.check_create(Kind::File, id, parent, name, sealed_name)?;
         ensure!(vid != id, Code::IdTaken, @vid, "ID {vid} is the new file's");
         self.check_new_id(vid)?; // ID_TAKEN, HARD_DELETED
+        let media_type = note.media_type.as_deref().unwrap_or(DEFAULT_MEDIA_TYPE);
         ensure!(valid_media_type(media_type), Code::InvalidMediaType, "invalid media type");
         ensure!(note.valid_text(), Code::InvalidText, "comment or author too long");
-        let key = if note.sealed { Some(self.require_key()?) } else { None }; // NOT_ENCRYPTED, LOCKED
+        // a new file has no current version: like it is plain
+        let key = if note.sealing.resolve(false) { Some(self.require_key()?) } else { None }; // NOT_ENCRYPTED, LOCKED
         let write = WritePlan {
             file: id,
             head: None,
@@ -355,6 +620,25 @@ impl Inner {
         Ok(n.head != Some(to))
     }
 
+    /// The media type of the file `n`'s current version;
+    /// `application/octet-stream` for a file without content.
+    fn head_media_type(&self, n: &Node) -> Result<String> {
+        let Some(head) = n.head else { return Ok(DEFAULT_MEDIA_TYPE.into()) };
+        let found = self.row("SELECT media_type FROM versions WHERE id = ?", [head.sql()], |r| r.col(0))?;
+        Ok(found.unwrap_or_else(|| DEFAULT_MEDIA_TYPE.into()))
+    }
+
+    /// Whether the current version of the file `n` is sealed; `false` for
+    /// a file without content.
+    fn head_sealed(&self, n: &Node) -> Result<bool> {
+        let Some(head) = n.head else { return Ok(false) };
+        self.flag(
+            "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash \
+             WHERE v.id = ? AND b.encryption IS NOT NULL)",
+            [head.sql()],
+        )
+    }
+
     /// The checks of [`Container::revert`], in the order of SPECIFICATION
     /// 3.3, `revert`; returns the new version and the content it takes.
     fn check_revert<'a>(
@@ -362,16 +646,21 @@ impl Inner {
         vid: Id,
         file: Id,
         to: Id,
-        note: &'a VersionOptions,
-    ) -> Result<(WritePlan<'a>, ContentHash)> {
+        note: &'a VersionOptions<'_>,
+    ) -> Result<(WritePlan<'a>, Reverted)> {
         self.check_new_id(vid)?; // ID_TAKEN, HARD_DELETED
         ensure!(note.valid_text(), Code::InvalidText, "comment or author too long");
         let n = self.file(file)?; // NOT_FOUND, NOT_A_FILE
         let old =
             need!(self.find_version(to)?.filter(|v| v.file == file), Code::NotFound, @to, "no version {to} of {file}");
         self.check_file_writable(&n)?; // IN_TRASH, NOT_WRITABLE
-        let key = if old.sealed { Some(self.require_key()?) } else { None }; // NOT_ENCRYPTED, LOCKED
+        let sealed = note.sealing.resolve(self.head_sealed(&n)? || old.sealed);
+        let key = if old.sealed || sealed { Some(self.require_key()?) } else { None }; // NOT_ENCRYPTED, LOCKED
         let label = self.check_next_label(&n)?; // VERSION_TOO_LONG
+        // the content in the other form is stored again, as a write stores it
+        let content =
+            if sealed == old.sealed { Reverted::Stored(old.hash) } else { Reverted::Again(self.read_blob(&old)?) };
+        let key = if sealed { key } else { None };
         let plan = WritePlan {
             file,
             head: n.head,
@@ -382,7 +671,7 @@ impl Inner {
             created_by: &note.created_by,
             key,
         };
-        Ok((plan, old.hash))
+        Ok((plan, content))
     }
 
     /// The checks of a change of the file `n`'s content: outside the trash

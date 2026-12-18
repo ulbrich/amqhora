@@ -174,6 +174,12 @@ def cmsRowSql (sid : Id) (version : Option Id) (signer : Option String) (payload
     s!"VALUES ({blob (uuid sid)}, {scope}, {vid}, 'cms', {signerSql}, NULL, " ++
     s!"{blob (hexBytes payload.toUTF8.toList)}, x'3000', {now})"))]
 
+/-- How a step that adds a version seals it (`Sealing`). -/
+def sealingJson : Sealing → Json
+  | .likeCurrent => toJson "like_current"
+  | .sealed => toJson "sealed"
+  | .plain => toJson "plain"
+
 /-- A step's fields, in state `s`. `data_key` and `key_id` only where the step
 would create the data key: the random source must then give exactly these
 bytes first. A signature of scheme `cms` is not a library operation: it
@@ -207,17 +213,18 @@ def opJson (s : State) : Op → List (String × Json)
   | .setWritable id value now =>
     [("op", toJson "set_writable"), ("id", toJson (uuid id)), ("value", toJson value),
      ("now", toJson now)]
-  | .write file vid content mediaType comment createdBy now =>
+  | .write file vid content mediaType comment createdBy sealing now =>
     [("op", toJson "write"), ("id", toJson (uuid file)), ("new_version_id", toJson (uuid vid)),
      ("content", toJson content), ("media_type", toJson mediaType),
-     ("comment", optStr comment), ("created_by", optStr createdBy), ("now", toJson now)]
+     ("comment", optStr comment), ("created_by", optStr createdBy), ("sealing", sealingJson sealing),
+     ("now", toJson now)]
   | .setHead file version now =>
     [("op", toJson "set_head"), ("id", toJson (uuid file)), ("version_id", toJson (uuid version)),
      ("now", toJson now)]
-  | .revert file version vid comment createdBy now =>
+  | .revert file version vid comment createdBy sealing now =>
     [("op", toJson "revert"), ("id", toJson (uuid file)), ("version_id", toJson (uuid version)),
      ("new_version_id", toJson (uuid vid)), ("comment", optStr comment),
-     ("created_by", optStr createdBy), ("now", toJson now)]
+     ("created_by", optStr createdBy), ("sealing", sealingJson sealing), ("now", toJson now)]
   | .setProperty key value =>
     [("op", toJson "set_property"), ("key", toJson key), ("value", toJson value)]
   | .removeProperty key =>
@@ -259,21 +266,16 @@ def opJson (s : State) : Op → List (String × Json)
   | .createSealed kind id parent name now =>
     [("op", toJson (if kind == .file then "create_file" else "create_folder")), ("id", toJson (uuid id)),
      ("parent", toJson (uuid parent)), ("name", toJson name), ("sealed", toJson true), ("now", toJson now)]
-  | .writeSealed file vid content mediaType comment createdBy now =>
-    [("op", toJson "write"), ("id", toJson (uuid file)), ("new_version_id", toJson (uuid vid)),
-     ("content", toJson content), ("media_type", toJson mediaType),
-     ("comment", optStr comment), ("created_by", optStr createdBy), ("sealed", toJson true),
-     ("now", toJson now)]
   | .copy id parent name ids now =>
     [("op", toJson "copy"), ("id", toJson (uuid id)), ("parent", toJson (uuid parent)),
      ("name", optStr name), ("new_ids", Json.arr (ids.map (toJson ∘ uuid)).toArray), ("now", toJson now)]
   | .sealNode id => [("op", toJson "seal"), ("id", toJson (uuid id))]
-  | .createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now =>
+  | .createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealing now =>
     [("op", toJson "create_file_with_content"), ("id", toJson (uuid id)), ("parent", toJson (uuid parent)),
      ("name", toJson name), ("new_version_id", toJson (uuid vid)), ("content", toJson content),
      ("media_type", toJson mediaType), ("comment", optStr comment), ("created_by", optStr createdBy)] ++
     (if nameSealed then [("sealed_name", toJson true)] else []) ++
-    (if sealed then [("sealed", toJson true)] else []) ++ [("now", toJson now)]
+    [("sealing", sealingJson sealing), ("now", toJson now)]
   | .setNodeProperty id key value =>
     [("op", toJson "set_node_property"), ("id", toJson (uuid id)), ("key", toJson key), ("value", toJson value)]
   | .removeNodeProperty id key =>

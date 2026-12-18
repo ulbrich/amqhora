@@ -20,21 +20,21 @@ format needs (3.38) is always met; a C compiler is needed to build it.
 ## Quick start
 
 ```rust
-use amqhora::{Code, Container, CreateOptions, Id, PROPERTY_PURPOSE, VersionOptions};
+use amqhora::{Code, Container, CreateOptions, FileOptions, Id, PROPERTY_PURPOSE, VersionOptions};
 
 fn main() -> amqhora::Result<()> {
     let c = Container::create("notes.amqhora", CreateOptions::new())?; // Container::open for an existing file
 
     let docs = c.create_folder(Id::ROOT, "Docs")?;
-    let readme = c.create_file(docs, "readme.md")?;
+    let readme = c.create_file(docs, "readme.md", FileOptions::new())?;
 
-    c.set_keep_copies(readme, None)?; // keep every version; the default keeps only the newest per branch
-    let v1 = c.write(readme, b"# Notes", "text/markdown", VersionOptions::new().comment("First draft"))?;
-    c.write(readme, b"# Notes\n\nMilk.", "text/markdown", VersionOptions::new())?;
+    c.set_keep_copies(readme, None)?; // keep every version; a new file keeps 3 per branch
+    let v1 = c.write(readme, b"# Notes", VersionOptions::new().media_type("text/markdown").comment("First draft"))?;
+    c.write(readme, b"# Notes\n\nMilk.", VersionOptions::new())?; // the media type of the current version
     let content = c.read(readme)?; // None while a file has no content
     assert_eq!(content.as_deref(), Some(&b"# Notes\n\nMilk."[..]));
     c.set_head(readme, v1)?; // back to "1"
-    c.write(readme, b"# Ideas", "text/markdown", VersionOptions::new())?; // a branch: "1.1.1"
+    c.write(readme, b"# Ideas", VersionOptions::new())?; // a branch: "1.1.1"
     let labels: Vec<String> = c.versions(readme)?.into_iter().map(|v| v.label).collect();
     assert_eq!(labels, ["1", "2", "1.1.1"]);
 
@@ -51,24 +51,42 @@ fn main() -> amqhora::Result<()> {
 }
 ```
 
-`create_file_with_content` creates a file with its first version in one
-transaction, so a failed write leaves no empty file behind;
-`create_file_from` does the same with content streamed from a reader, as
-`write_from` writes it. Both return the file's ID; the version is its head.
+Content goes in through two methods. `create_file(parent, name,
+FileOptions)` makes a file: without `FileOptions::content` an empty one with
+no version; with content, the file and its first version in one
+transaction, so a failed write leaves no empty file behind. It returns the
+file's ID; the first version is its head. `write(file, content,
+VersionOptions)` adds a version and returns its ID. Content is
+`impl Into<Content>`: bytes (`&[u8]`, `&Vec<u8>`, `&[u8; N]`) or
+`Content::stream(reader)`, read chunk by chunk without the container's lock,
+so it never has to fit in memory.
+
+```rust
+use amqhora::{Content, FileOptions, VersionOptions};
+
+let pdf = VersionOptions::new().media_type("application/pdf").author("Jane Doe <jane@example.com>");
+let report = c.create_file(docs, "report.pdf", FileOptions::new().content(Content::stream(file)).version(pdf))?;
+c.write(report, &bytes, VersionOptions::new().comment("Signed copy"))?;
+```
+
+`VersionOptions` holds the new version's media type (by default the current
+version's; `application/octet-stream` for a file's first), comment, author,
+sealing, and `transaction`, a function that runs in the transaction that
+makes the version (see "Your own tables and SQL"). `FileOptions::version`
+without content, and `revert` with a media type or a transaction (its copy
+takes the old version's media type), are `Error::InvalidArgument`.
 
 ## API groups
 
 The tree and the content are methods of `Container`: `create_folder`,
-`create_file` (and `…_with` variants that take `NodeOptions`),
-`create_file_with_content`, `create_file_from`, `rename`, `move_node`, `move_as`
+`create_folder_with` (with `NodeOptions`), `create_file` (with `FileOptions`),
+`rename`, `move_node`, `move_as`
 (a move under a new name, in one transaction), `copy`, `root`, `node`, `role` (the app's role of a node, if any), `children`, `all_children`, `node_at`,
 `path_of`, `set_writable`,
-`set_deletable`, `write`, `write_from` (and `write_from_with`,
-`create_file_from_with`, which write your own rows in the version's
-transaction), `read`, `read_version`, `open_reader` (with `ReadOptions`; a
-`ContentReader` is a `Read` and also hands out whole chunks with
-`next_chunk`, and `take_check` moves the hash check of a whole read to the
-caller, to run on another thread), `version`, `versions`, `set_head`, `revert`,
+`set_deletable`, `write`, `read`, `read_version`, `open_reader` (with `ReadOptions`; a
+`ContentReader` is a `Read`; for streaming to a server it also hands out
+whole chunks with `next_chunk`, and `take_check` moves the hash check of a
+whole read to the caller, to run on another thread), `version`, `versions`, `set_head`, `revert`,
 `set_keep_copies`, `export`, `import`, `merge` and `info`. The rest is
 grouped:
 
@@ -82,14 +100,20 @@ grouped:
 | `signatures()` | `sign_version`, `sign_container` (any `Ed25519Signer`, such as the crate's `SigningKey`), `verify`, `all`, `of_version` |
 | `extensions()` | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables |
 | `search()` | `query`, `refresh`, `drop` |
-| `maintenance()` | `check`, `repair`, `compact`, `clean_copy`, `collect_garbage`; `dump` with the `testing` feature |
+| `maintenance()` | `check`, `repair`, `compact`, `clean_copy`, `collect_garbage` |
 
 Options are builders passed by value as the last argument: `VersionOptions`,
-`NodeOptions`, `ImportOptions`, `CleanCopyOptions`, `CreateOptions` and
-`OpenOptions` (clock, ID source, random source, Argon2id cost,
-`full_sync`, which makes every commit reach the disk on macOS and iOS, and
-`read_only`). `CreateOptions::from` takes the `OpenOptions` of a new
-container.
+`FileOptions`, `NodeOptions`, `ImportOptions`, `CleanCopyOptions`, `CreateOptions` and
+`OpenOptions` (`full_sync`, which makes every commit reach the disk on
+macOS and iOS, and `read_only`). `CreateOptions::from` takes the
+`OpenOptions` of a new container.
+
+`VersionOptions::sealing` chooses how a new version is sealed:
+`Sealing::LikeCurrent` (the default) seals it if the file's current version
+is sealed, and for `revert` also if the old version is; `Sealing::Sealed`
+always seals it; `Sealing::Plain` never does, which is how a file is
+unsealed. A write over sealed content therefore needs the key unless it is
+plain on purpose.
 
 `OpenOptions::new().read_only(true)` opens a container for reading only, as
 for a file from elsewhere or a server that must not change it: SQLite opens
@@ -102,15 +126,31 @@ connections of such a container are read-only too and refuse WAL mode
 (`Error::InvalidArgument`); `create` refuses the option.
 `Container::create_in_memory` makes a container in memory.
 
-The public API uses no types or traits of its dependencies: `SigningKey`,
+Apart from your own SQL (`open_app_connection` returns a
+`rusqlite::Connection`, `WriteTx::execute` takes `rusqlite::Params`, and the
+crate re-exports `rusqlite` for both), the public API uses no types or
+traits of its dependencies: `SigningKey`,
 `SignerError` and `SqliteError` are the crate's own, and `Id`,
 `ContentHash`, `Scheme` and `Kdf` implement no trait of `rusqlite` (the
 conversions to and from SQL are crate-private). Result structs (`Node`,
 `Version`, `Info`, `Signature`, …) and the enums `Error`, `Code`,
 `ConflictKind`, `SignatureStatus`, `Scheme`, `Kdf` and `Archive` are
 `#[non_exhaustive]`, so fields and variants can be added without a
-breaking change. The `testing` feature adds `maintenance().dump()` and
-`Dump::to_json`, the canonical state the conformance tests compare.
+breaking change.
+
+The `testing` feature holds what tests and benchmarks need and apps do not,
+outside the stable API. Its module `amqhora::testing` has the extension
+trait `OpenOptionsExt`, which fixes the clock, the ID source, the random
+source and the Argon2id cost of `OpenOptions` and `CreateOptions`, so that
+the same steps give the same bytes in every language; and the types of
+`maintenance().dump()`, the canonical state the conformance tests compare
+(`Dump::to_json`).
+
+```rust
+use amqhora::testing::OpenOptionsExt;
+
+let options = OpenOptions::new().clock(clock).argon2(8, 1);
+```
 
 ## Errors
 
@@ -132,7 +172,7 @@ breaking change. The `testing` feature adds `maintenance().dump()` and
   new data key, `gc_blobs`) fails with `Error::ContentChanged`; open a new
   reader. A reader's errors arrive inside an `io::Error`; `Error::from`
   takes the library's error out again. A streamed write
-  (`write_from`, `create_file_from`) does so with its source's error: a
+  (`write` or `create_file` with a `Content::stream`) does so with its source's error: a
   `ContentReader` of another file as the source fails the write with the
   reader's error, such as `CORRUPT` or `ContentChanged`.
 - `portable_name` and `portable_name_key` are the rules an export to a
@@ -148,6 +188,13 @@ breaking change. The `testing` feature adds `maintenance().dump()` and
 
 ## Concurrency
 
+A `Container` is `Send` and `Sync`. Its operations take turns on one
+SQLite connection, slow work (streams, imports, Argon2id, signing) runs
+without its lock, and writes that arrive together share one commit.
+Nothing below needs a setting; it explains what you may observe.
+
+### Details
+
 - The API is synchronous. A `Container` is `Send` and `Sync`; its operations
   run one at a time on one SQLite connection.
 - Every changing operation checks first and then applies: the checks read,
@@ -155,7 +202,7 @@ breaking change. The `testing` feature adds `maintenance().dump()` and
 - The clock and the ID and random sources are called while the container's
   lock is held: they must not call that container.
 - Slow work runs without the container's lock and outside any transaction:
-  an `Ed25519Signer`, the reader of `create_file_from` and `write_from`,
+  an `Ed25519Signer`, the reader of a `Content::stream`,
   reading and inflating an archive in `import`, and Argon2id in `unlock`,
   `add_password` and `rekey_with_password`. The operation checks in a read
   transaction, does the slow work, then checks again and stores in one
@@ -232,7 +279,7 @@ db.execute_batch(
        owner   TEXT NOT NULL
      ) STRICT;",
 )?;
-let file = c.create_file(Id::ROOT, "report.pdf")?;
+let file = c.create_file(Id::ROOT, "report.pdf", FileOptions::new())?;
 db.execute("INSERT INTO x_acme_uploads VALUES (?, ?)", (&file.as_bytes()[..], "jane"))?;
 ```
 
@@ -245,9 +292,11 @@ connect to (`Error::InvalidArgument`).
   connections, so they cannot commit together. Create the file first, then
   the row that refers to it: if the process stops in between, a file without
   a row is left, which a clean-up at start can find; the reverse cannot
-  happen. For rows that belong to a new version, `write_from_with` and
-  `create_file_from_with` run your statements in the version's own
-  transaction (`WriteTx::execute`), so both commit or neither does. Every
+  happen. For rows that belong to a new version, `VersionOptions::transaction` runs
+  your function in the version's own transaction, with a `WriteTx` whose
+  `file` and `version` give the IDs and whose `execute` runs your statements,
+  so both commit or neither does. It returns `Result<()>`; get a value out
+  through what the function captures. Every
   library draws the same line for these statements, which SQLite's
   authorizer enforces as each is compiled: one statement per call; reads of
   ordinary tables other than the search index (`cache_search` and
@@ -256,12 +305,12 @@ connect to (`Error::InvalidArgument`).
   other table-valued functions), no `WITH RECURSIVE`, `PRAGMA`, `ATTACH`,
   transaction, savepoint, schema change, `EXPLAIN` or `VACUUM`. A refused statement fails with
   `Error::InvalidArgument`, and the whole write fails with it even if the
-  callback ignores it. So does a statement after one that made SQLite roll
+  function ignores it. So does a statement after one that made SQLite roll
   back the whole transaction, which would otherwise commit alone. The
-  callback must not call the container, whose lock it holds: a call from
-  the callback's thread fails with `Error::InvalidArgument` (and so does
+  function must not call the container, whose lock it holds: a call from
+  the function's thread fails with `Error::InvalidArgument` (and so does
   the write; `Encryption::lock` does nothing and `is_unlocked` returns
-  false there), but a call from another thread that the callback waits for
+  false there), but a call from another thread that the function waits for
   cannot be told apart from any other caller, and deadlocks.
 - **One writer at a time.** Reads on both sides run in parallel; a write
   waits for the other side's write, up to the busy timeout. A streamed write

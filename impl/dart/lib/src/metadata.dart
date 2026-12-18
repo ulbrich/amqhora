@@ -477,7 +477,7 @@ extension _Metadata on AmqhoraContainer {
     d.content = '';
     final id = d.version;
     if (id == null) return;
-    final v = version(_id(id));
+    final v = _versionOrNull(_id(id));
     if (v == null || v.isSealed || v.size > _maxIndexedContent || !_textualMediaType(v.mediaType)) return;
     try {
       d.content = decodeUtf8(_readBlob(v));

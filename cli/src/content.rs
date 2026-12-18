@@ -1,14 +1,14 @@
 //! Content between the host and the container: `cat`, and `cp` from and to
 //! `host:`. Content is streamed in both directions: into the container
-//! through the library's `create_file_from` and `write_from`, out through
-//! its `open_reader`.
+//! through the library's `create_file` and `write` with a
+//! `Content::stream`, out through its `open_reader`.
 
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use amqhora::{Code, Container, Node, NodeOptions, ReadOptions};
+use amqhora::{Code, Container, Content, FileOptions, Node, ReadOptions};
 use serde::Serialize;
 
 use crate::args::*;
@@ -142,9 +142,6 @@ struct PutFile {
     same_content: bool,
     /// Whether the new version is sealed.
     sealed: bool,
-    /// Whether it is plain though the version before is sealed: no key was
-    /// at hand.
-    unsealed: bool,
 }
 
 /// What `cp` to the host reports.
@@ -336,7 +333,7 @@ impl Put<'_> {
         if seal_name {
             crate::unlock::need(c, "sealing a name needs the key").map_err(|f| f.at(path))?;
         }
-        let options = version_options(self.a, sealing.sealed);
+        let options = version_options(self.a, sealing);
         let reader: Box<dyn Read> = match source {
             Source::Stdin => Box::new(io::stdin().lock()),
             Source::Local(p) | Source::Dir(p, _) => Box::new(fs::File::open(p).map_err(|e| Failure::from(e).local(p))?),
@@ -346,15 +343,17 @@ impl Put<'_> {
             _ => Failure::from(e).at(path),
         };
         let (id, version) = match &existing {
-            Some(n) => (n.id, Some(c.write_from(n.id, reader, &media_type, options).map_err(fail)?)),
+            Some(n) => {
+                (n.id, Some(c.write(n.id, Content::stream(reader), options.media_type(&media_type)).map_err(fail)?))
+            }
             None => (
-                c.create_file_from(
+                c.create_file(
                     parent,
                     name,
-                    reader,
-                    &media_type,
-                    NodeOptions::new().sealed_name(seal_name),
-                    options,
+                    FileOptions::new()
+                        .sealed_name(seal_name)
+                        .content(Content::stream(reader))
+                        .version(options.media_type(&media_type)),
                 )
                 .map_err(fail)?,
                 None,
@@ -379,10 +378,6 @@ impl Put<'_> {
             }
             (Some(_), None) => format!("updated {path}: version {}, {} bytes\n", v.label, v.size),
         });
-        if sealing.unsealed {
-            // the line above ends in a newline: the note goes before it
-            self.text.insert_str(self.text.len() - 1, " (not sealed)");
-        }
         self.files.push(PutFile {
             local: source.shown(),
             path: path.to_string(),
@@ -393,44 +388,15 @@ impl Put<'_> {
             media_type: v.media_type.clone(),
             same_content: same.is_some(),
             sealed: v.sealed,
-            unsealed: sealing.unsealed,
         });
         Ok(())
     }
 }
 
-/// The media type of a name by its extension, from a small table;
-/// `application/octet-stream` for anything else.
-pub fn guess_media_type(name: &str) -> &'static str {
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    match ext.as_str() {
-        "txt" | "text" | "log" => "text/plain",
-        "md" | "markdown" => "text/markdown",
-        "html" | "htm" => "text/html",
-        "css" => "text/css",
-        "csv" => "text/csv",
-        "tsv" => "text/tab-separated-values",
-        "js" | "mjs" => "text/javascript",
-        "json" => "application/json",
-        "xml" => "application/xml",
-        "yaml" | "yml" => "application/yaml",
-        "toml" => "application/toml",
-        "pdf" => "application/pdf",
-        "zip" => "application/zip",
-        "gz" => "application/gzip",
-        "tar" => "application/x-tar",
-        "sqlite" | "db" => "application/vnd.sqlite3",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "mp4" => "video/mp4",
-        _ => "application/octet-stream",
-    }
-}
+/// The media type of a new file by its name's extension, or
+/// `application/octet-stream`: the guess the command line shares with
+/// amqhorad.
+pub use amqhora_media_types::guess as guess_media_type;
 
 /// `cp SRC... host:DEST`: files and folders out of the container; `-` is
 /// stdout. `file`, the container's own file, is never a target.

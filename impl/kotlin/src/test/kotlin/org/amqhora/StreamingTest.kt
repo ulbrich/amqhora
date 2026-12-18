@@ -33,7 +33,7 @@ class StreamingTest {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, text, "text/plain")
+            c.write(f, text, VersionOptions(mediaType = "text/plain"))
             assertContentEquals(text, readAll(c, f))
             // one read per chunk
             c.openReader(f).use { r ->
@@ -72,7 +72,7 @@ class StreamingTest {
     fun readAfterCloseIsAContentReadException() {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         val f = c.createFile(Id.ROOT, "f")
-        c.write(f, text, "text/plain")
+        c.write(f, text, VersionOptions(mediaType = "text/plain"))
         val r = c.openReader(f)
         assertEquals('0'.code, r.read())
         c.close()
@@ -99,11 +99,18 @@ class StreamingTest {
             val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
             val f = c.createFile(Id.ROOT, "f")
             assertFailsWith<ContainerClosedException>("after $after") {
-                c.writeFrom(f, closing(c, after), "text/plain")
+                c.write(f, closing(c, after), VersionOptions(mediaType = "text/plain"))
             }
             val (d, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
             assertFailsWith<ContainerClosedException>("after $after") {
-                d.createFileFrom(Id.ROOT, "g", closing(d, after), "text/plain")
+                d.createFile(
+                    Id.ROOT,
+                    "g",
+                    FileOptions(
+                        content = Content.of(closing(d, after)),
+                        version = VersionOptions(mediaType = "text/plain"),
+                    ),
+                )
             }
         }
     }
@@ -113,7 +120,7 @@ class StreamingTest {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, text, "text/plain")
+            c.write(f, text, VersionOptions(mediaType = "text/plain"))
             c.openReader(f).use { r ->
                 assertEquals('0'.code, r.read())
                 assertEquals(3, r.skip(3))
@@ -131,8 +138,8 @@ class StreamingTest {
         c.use {
             val f = c.createFile(Id.ROOT, "a")
             c.setKeepCopies(f, null)
-            val v1 = c.write(f, "first".toByteArray(), "text/plain")
-            c.write(f, "second".toByteArray(), "text/plain")
+            val v1 = c.write(f, "first".toByteArray(), VersionOptions(mediaType = "text/plain"))
+            c.write(f, "second".toByteArray(), VersionOptions(mediaType = "text/plain"))
             assertEquals("irst", String(readAll(c, f, ReadOptions(version = v1, start = 1))))
         }
     }
@@ -142,7 +149,7 @@ class StreamingTest {
         val (c, path) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, text, "text/plain")
+            c.write(f, text, VersionOptions(mediaType = "text/plain"))
             rawSql(path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0")
             assertCode(Code.CORRUPT) { readAll(c, f) }
             // a part is not checked against the hash
@@ -182,15 +189,15 @@ class StreamingTest {
         c.use {
             val a = c.createFile(Id.ROOT, "a")
             val b = c.createFile(Id.ROOT, "b")
-            val va = c.write(a, text, "text/plain", VersionOptions(comment = "c"))
+            val va = c.write(a, text, VersionOptions(mediaType = "text/plain", comment = "c"))
             val source =
                 Pieces(listOf(text.copyOfRange(0, 1), text.copyOfRange(1, 10), text.copyOfRange(10, 21)))
-            val vb = c.writeFrom(b, source, "text/plain", VersionOptions(comment = "c"))
+            val vb = c.write(b, source, VersionOptions(mediaType = "text/plain", comment = "c"))
             assertEquals(c.version(va).hash, c.version(vb).hash)
             assertContentEquals(text, c.read(b))
             assertEquals(1, c.maintenance.dump().blobs.size)
             // new content in its own blob, with chunks like write's
-            val other = c.writeFrom(a, "streamed content".byteInputStream(), "text/plain")
+            val other = c.write(a, "streamed content".byteInputStream(), VersionOptions(mediaType = "text/plain"))
             assertContentEquals("streamed content".toByteArray(), c.readVersion(a, other))
             assertEquals(
                 listOf(4L, 4L, 4L, 4L),
@@ -201,10 +208,10 @@ class StreamingTest {
                     .chunks,
             )
             val e = c.createFile(Id.ROOT, "e")
-            val empty = c.writeFrom(e, ByteArrayInputStream(ByteArray(0)), "text/plain")
+            val empty = c.write(e, ByteArrayInputStream(ByteArray(0)), VersionOptions(mediaType = "text/plain"))
             assertEquals(0, c.version(empty).size)
             // the reader's error is passed on and nothing is written
-            val err = assertFailsWith<StorageException> { c.writeFrom(e, Broken, "text/plain") }
+            val err = assertFailsWith<StorageException> { c.write(e, Broken, VersionOptions(mediaType = "text/plain")) }
             assertEquals("broken", err.cause?.message)
             assertEquals(1, c.versions(e).size)
             c.locked { s ->
@@ -224,12 +231,12 @@ class StreamingTest {
         c.use {
             val f = c.createFile(Id.ROOT, "a")
             c.setWritable(f, false)
-            val sealed = VersionOptions(sealed = true)
-            assertCode(Code.NOT_WRITABLE) { c.writeFrom(f, Unreadable, "text/plain") }
-            assertCode(Code.INVALID_MEDIA_TYPE) { c.writeFrom(f, Unreadable, "nope") }
-            assertCode(Code.NOT_WRITABLE) { c.writeFrom(f, Unreadable, "text/plain", sealed) }
+            val sealed = VersionOptions(sealing = Sealing.SEALED)
+            assertCode(Code.NOT_WRITABLE) { c.write(f, Unreadable, VersionOptions(mediaType = "text/plain")) }
+            assertCode(Code.INVALID_MEDIA_TYPE) { c.write(f, Unreadable, VersionOptions(mediaType = "nope")) }
+            assertCode(Code.NOT_WRITABLE) { c.write(f, Unreadable, sealed.copy(mediaType = "text/plain")) }
             val g = c.createFile(Id.ROOT, "g")
-            assertCode(Code.NOT_ENCRYPTED) { c.writeFrom(g, Unreadable, "text/plain", sealed) }
+            assertCode(Code.NOT_ENCRYPTED) { c.write(g, Unreadable, sealed.copy(mediaType = "text/plain")) }
         }
     }
 
@@ -253,7 +260,7 @@ class StreamingTest {
         c.use {
             val f = c.createFile(Id.ROOT, "a")
             val source = Meddler(text.inputStream()) { c.setWritable(f, false) }
-            assertCode(Code.NOT_WRITABLE) { c.writeFrom(f, source, "text/plain") }
+            assertCode(Code.NOT_WRITABLE) { c.write(f, source, VersionOptions(mediaType = "text/plain")) }
             assertTrue(c.versions(f).isEmpty())
             assertTrue(c.maintenance.dump().blobs.isEmpty())
         }
@@ -265,18 +272,18 @@ class StreamingTest {
         c.use {
             c.encryption.addPassword("pw")
             val f = c.createFile(Id.ROOT, "a")
-            val sealed = VersionOptions(sealed = true)
-            c.writeFrom(f, text.inputStream(), "text/plain", sealed)
+            val sealed = VersionOptions(sealing = Sealing.SEALED)
+            c.write(f, text.inputStream(), sealed.copy(mediaType = "text/plain"))
             assertContentEquals(text.copyOfRange(2, 6), readAll(c, f, ReadOptions(start = 2, end = 6)))
             assertContentEquals(text, readAll(c, f))
             assertContentEquals(text, c.read(f))
             c.encryption.lock()
             assertCode(Code.LOCKED) { c.openReader(f) }
-            assertCode(Code.LOCKED) { c.writeFrom(f, Unreadable, "text/plain", sealed) }
+            assertCode(Code.LOCKED) { c.write(f, Unreadable, sealed.copy(mediaType = "text/plain")) }
             // locked while streaming
             c.encryption.unlock("pw")
             val source = Meddler(text.inputStream()) { c.encryption.lock() }
-            assertCode(Code.LOCKED) { c.writeFrom(f, source, "text/plain", sealed) }
+            assertCode(Code.LOCKED) { c.write(f, source, sealed.copy(mediaType = "text/plain")) }
         }
     }
 
@@ -301,16 +308,15 @@ class StreamingTest {
                 c.encryption.addPassword("pw")
                 val f = c.createFile(Id.ROOT, "a")
                 val before = random.drawn.get()
-                val sealed = VersionOptions(sealed = true)
+                val sealed = VersionOptions(sealing = Sealing.SEALED)
                 if (stream) {
-                    c.writeFrom(
+                    c.write(
                         f,
                         text.inputStream(),
-                        "text/plain",
-                        sealed,
+                        sealed.copy(mediaType = "text/plain"),
                     )
                 } else {
-                    c.write(f, text, "text/plain", sealed)
+                    c.write(f, text, sealed.copy(mediaType = "text/plain"))
                 }
                 drawn[i] = random.drawn.get() - before
                 assertContentEquals(text, c.read(f), "stream $stream")
@@ -323,10 +329,21 @@ class StreamingTest {
     fun createFileFromStoresWhatCreateFileWithContentStores() {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
-            val a = c.createFileWithContent(Id.ROOT, "a", text, "text/plain")
+            val a = c.createFile(
+                Id.ROOT,
+                "a",
+                FileOptions(content = Content.of(text), version = VersionOptions(mediaType = "text/plain")),
+            )
             val source =
                 Pieces(listOf(text.copyOfRange(0, 1), text.copyOfRange(1, 10), text.copyOfRange(10, 21)))
-            val b = c.createFileFrom(Id.ROOT, "b", source, "text/plain", versionOptions = VersionOptions(comment = "c"))
+            val b = c.createFile(
+                Id.ROOT,
+                "b",
+                FileOptions(
+                    content = Content.of(source),
+                    version = VersionOptions(mediaType = "text/plain", comment = "c"),
+                ),
+            )
             val vb = c.version(c.node(b).head!!)
             assertEquals("1", vb.label)
             assertEquals("c", vb.comment)
@@ -334,11 +351,36 @@ class StreamingTest {
             assertEquals(1, c.maintenance.dump().blobs.size)
             assertEquals(c.version(c.node(a).head!!).hash, vb.hash)
             // the checks of createFileWithContent run before the first byte is read
-            assertCode(Code.NAME_TAKEN) { c.createFileFrom(Id.ROOT, "a", Unreadable, "text/plain") }
-            assertCode(Code.INVALID_NAME) { c.createFileFrom(Id.ROOT, "", Unreadable, "nope") }
-            assertCode(Code.INVALID_MEDIA_TYPE) { c.createFileFrom(Id.ROOT, "c", Unreadable, "nope") }
+            assertCode(Code.NAME_TAKEN) {
+                c.createFile(
+                    Id.ROOT,
+                    "a",
+                    FileOptions(content = Content.of(Unreadable), version = VersionOptions(mediaType = "text/plain")),
+                )
+            }
+            assertCode(Code.INVALID_NAME) {
+                c.createFile(
+                    Id.ROOT,
+                    "",
+                    FileOptions(content = Content.of(Unreadable), version = VersionOptions(mediaType = "nope")),
+                )
+            }
+            assertCode(Code.INVALID_MEDIA_TYPE) {
+                c.createFile(
+                    Id.ROOT,
+                    "c",
+                    FileOptions(content = Content.of(Unreadable), version = VersionOptions(mediaType = "nope")),
+                )
+            }
             assertCode(Code.NOT_ENCRYPTED) {
-                c.createFileFrom(Id.ROOT, "c", Unreadable, "text/plain", versionOptions = VersionOptions(sealed = true))
+                c.createFile(
+                    Id.ROOT,
+                    "c",
+                    FileOptions(
+                        content = Content.of(Unreadable),
+                        version = VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED),
+                    ),
+                )
             }
             assertEquals(2, c.children(Id.ROOT).size)
         }
@@ -349,7 +391,14 @@ class StreamingTest {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
             val source = java.io.SequenceInputStream(text.inputStream(), Broken)
-            val err = assertFailsWith<StorageException> { c.createFileFrom(Id.ROOT, "a", source, "text/plain") }
+            val err =
+                assertFailsWith<StorageException> {
+                    c.createFile(
+                        Id.ROOT,
+                        "a",
+                        FileOptions(content = Content.of(source), version = VersionOptions(mediaType = "text/plain")),
+                    )
+                }
             assertEquals("broken", err.cause?.message)
             val d = c.maintenance.dump()
             assertEquals(1, d.nodes.size)
@@ -358,7 +407,14 @@ class StreamingTest {
                 assertEquals(0L, s.long("SELECT count(*) FROM temp.sqlite_schema"), "a staging table is left")
             }
             // the name is still free
-            c.createFileFrom(Id.ROOT, "a", text.inputStream(), "text/plain")
+            c.createFile(
+                Id.ROOT,
+                "a",
+                FileOptions(
+                    content = Content.of(text.inputStream()),
+                    version = VersionOptions(mediaType = "text/plain"),
+                ),
+            )
         }
     }
 
@@ -367,7 +423,13 @@ class StreamingTest {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
             val source = Meddler(text.inputStream()) { c.createFile(Id.ROOT, "a") }
-            assertCode(Code.NAME_TAKEN) { c.createFileFrom(Id.ROOT, "a", source, "text/plain") }
+            assertCode(Code.NAME_TAKEN) {
+                c.createFile(
+                    Id.ROOT,
+                    "a",
+                    FileOptions(content = Content.of(source), version = VersionOptions(mediaType = "text/plain")),
+                )
+            }
             assertTrue(c.maintenance.dump().blobs.isEmpty())
             assertEquals(1, c.children(Id.ROOT).size)
         }
@@ -384,12 +446,28 @@ class StreamingTest {
                 c.encryption.addPassword("pw")
                 val before = random.drawn.get()
                 val node = NodeOptions(sealedName = true)
-                val version = VersionOptions(sealed = true)
+                val version = VersionOptions(sealing = Sealing.SEALED)
                 val f =
                     if (stream) {
-                        c.createFileFrom(Id.ROOT, "s", text.inputStream(), "text/plain", node, version)
+                        c.createFile(
+                            Id.ROOT,
+                            "s",
+                            FileOptions(
+                                sealedName = true,
+                                content = Content.of(text.inputStream()),
+                                version = version.copy(mediaType = "text/plain"),
+                            ),
+                        )
                     } else {
-                        c.createFileWithContent(Id.ROOT, "s", text, "text/plain", node, version)
+                        c.createFile(
+                            Id.ROOT,
+                            "s",
+                            FileOptions(
+                                sealedName = true,
+                                content = Content.of(text),
+                                version = version.copy(mediaType = "text/plain"),
+                            ),
+                        )
                     }
                 drawn[i] = random.drawn.get() - before
                 assertContentEquals(text, c.read(f), "stream $stream")
@@ -426,10 +504,10 @@ class StreamingTest {
                 val source = Locking(text.inputStream(), c, unlock)
                 if (!unlock) {
                     assertCode(Code.LOCKED, "locked during writeFrom") {
-                        c.writeFrom(f, source, "text/plain", VersionOptions(sealed = true))
+                        c.write(f, source, VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED))
                     }
                 } else {
-                    c.writeFrom(f, source, "text/plain", VersionOptions(sealed = true))
+                    c.write(f, source, VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED))
                     assertContentEquals(text, c.read(f))
                 }
             }
@@ -444,7 +522,9 @@ class StreamingTest {
             c.encryption.addPassword("pw")
             val f = c.createFile(Id.ROOT, "a")
             val source = Meddler(text.inputStream()) { c.encryption.rekeyWithPassword("pw2") }
-            assertCode(Code.LOCKED) { c.writeFrom(f, source, "text/plain", VersionOptions(sealed = true)) }
+            assertCode(Code.LOCKED) {
+                c.write(f, source, VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED))
+            }
         }
     }
 
@@ -458,23 +538,25 @@ class StreamingTest {
             val f = c.createFile(Id.ROOT, "a")
             c.setKeepCopies(f, null)
             // a head whose string has 253 bytes: the next one, …1.2, fits; a branch from it, …1.1.1, does not
-            var head = c.write(f, "v".toByteArray(), "text/plain")
+            var head = c.write(f, "v".toByteArray(), VersionOptions(mediaType = "text/plain"))
             while (c.version(head).label.length < 253) {
-                c.write(f, "w".toByteArray(), "text/plain")
+                c.write(f, "w".toByteArray(), VersionOptions(mediaType = "text/plain"))
                 c.setHead(f, head)
-                head = c.write(f, "b".toByteArray(), "text/plain")
+                head = c.write(f, "b".toByteArray(), VersionOptions(mediaType = "text/plain"))
             }
             assertEquals(253, c.version(head).label.length)
             val source =
                 Meddler(text.inputStream()) {
-                    c.write(f, "x".toByteArray(), "text/plain")
+                    c.write(f, "x".toByteArray(), VersionOptions(mediaType = "text/plain"))
                     c.setHead(f, head)
                     c.encryption.rekeyWithPassword("pw2")
                 }
-            assertCode(Code.LOCKED) { c.writeFrom(f, source, "text/plain", VersionOptions(sealed = true)) }
+            assertCode(Code.LOCKED) {
+                c.write(f, source, VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED))
+            }
             // the string alone is too long now
             assertCode(Code.VERSION_TOO_LONG) {
-                c.writeFrom(f, text.inputStream(), "text/plain", VersionOptions(sealed = true))
+                c.write(f, text.inputStream(), VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED))
             }
         }
     }
@@ -495,16 +577,35 @@ class StreamingTest {
                         override fun read(): Int = throw ContentReadException(error)
                     },
                 )
-                assertEquals(error, assertFails { c.writeFrom(f, failing(), "text/plain") }, "writeFrom")
-                assertEquals(error, assertFails { c.createFileFrom(Id.ROOT, "b", failing(), "text/plain") }, "create")
+                assertEquals(
+                    error,
+                    assertFails {
+                        c.write(f, failing(), VersionOptions(mediaType = "text/plain"))
+                    },
+                    "writeFrom",
+                )
+                assertEquals(
+                    error,
+                    assertFails {
+                        c.createFile(
+                            Id.ROOT,
+                            "b",
+                            FileOptions(
+                                content = Content.of(failing()),
+                                version = VersionOptions(mediaType = "text/plain"),
+                            ),
+                        )
+                    },
+                    "create",
+                )
             }
             // a reader of this library whose content went
             val g = c.createFile(Id.ROOT, "c")
-            c.write(g, text, "text/plain")
+            c.write(g, text, VersionOptions(mediaType = "text/plain"))
             c.openReader(g).use { r ->
                 c.encryption.addPassword("pw")
                 c.encryption.seal(g)
-                assertFailsWith<ContentChangedException> { c.writeFrom(f, r, "text/plain") }
+                assertFailsWith<ContentChangedException> { c.write(f, r, VersionOptions(mediaType = "text/plain")) }
             }
             assertTrue(c.versions(f).isEmpty())
             assertEquals(listOf("a", "c"), c.children(Id.ROOT).map { it.name })
@@ -526,9 +627,17 @@ class StreamingTest {
                     return -1
                 }
             }
-            assertFailsWith<DatabaseException> { r.writeFrom(f, input(), "text/plain") }
-            assertFailsWith<DatabaseException> { r.createFileFrom(Id.ROOT, "b", input(), "text/plain") }
-            assertFailsWith<DatabaseException> { r.writeFromWith(f, input(), "text/plain") { _, _ -> } }
+            assertFailsWith<DatabaseException> { r.write(f, input(), VersionOptions(mediaType = "text/plain")) }
+            assertFailsWith<DatabaseException> {
+                r.createFile(
+                    Id.ROOT,
+                    "b",
+                    FileOptions(content = Content.of(input()), version = VersionOptions(mediaType = "text/plain")),
+                )
+            }
+            assertFailsWith<DatabaseException> {
+                r.write(f, input(), VersionOptions(mediaType = "text/plain") { _ -> })
+            }
             assertEquals(0, reads)
         }
     }
@@ -540,7 +649,7 @@ class StreamingTest {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, text, "text/plain")
+            c.write(f, text, VersionOptions(mediaType = "text/plain"))
             c.openReader(f).use { r ->
                 assertEquals(4, r.readNBytes(4).size)
                 c.encryption.addPassword("pw")
@@ -558,7 +667,7 @@ class StreamingTest {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, text, "text/plain")
+            c.write(f, text, VersionOptions(mediaType = "text/plain"))
             c.openReader(f).use { r ->
                 assertEquals('0'.code, r.read())
                 thread { c.createFolder(Id.ROOT, "x") }.join(10_000)
@@ -576,7 +685,7 @@ class StreamingTest {
         val (c, path) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, text, "text/plain")
+            c.write(f, text, VersionOptions(mediaType = "text/plain"))
             rawSql(path, "UPDATE blob_chunks SET data = X'00' WHERE seq = 1")
             c.openReader(f).use { r ->
                 repeat(3) { attempt ->
@@ -607,7 +716,7 @@ class StreamingTest {
         val (c, path) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, text, "text/plain")
+            c.write(f, text, VersionOptions(mediaType = "text/plain"))
             c.openReader(f).use { r ->
                 val parts = chunks(r)
                 assertEquals(listOf(4, 4, 4, 4, 4, 1), parts.map { it.size })
@@ -637,7 +746,7 @@ class StreamingTest {
         val (c, path) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, text, "text/plain")
+            c.write(f, text, VersionOptions(mediaType = "text/plain"))
             c.openReader(f).use { r ->
                 val check = r.takeCheck()!!
                 assertEquals(null, r.takeCheck(), "taken once")
@@ -674,7 +783,7 @@ class StreamingTest {
         c.use {
             c.encryption.addPassword("pw")
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, text, "text/plain", VersionOptions(sealed = true))
+            c.write(f, text, VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED))
             c.openReader(f).use { r ->
                 val check = r.takeCheck()!!
                 val parts = chunks(r)
@@ -693,7 +802,7 @@ class StreamingTest {
     }
 
     @Test
-    fun writeFromWithCommitsAppRowsWithTheVersion() {
+    fun transactionCommitsAppRowsWithTheVersion() {
         val (c, _) = testContainer(tempPath("s.amqhora"), chunkSize = 4)
         c.use {
             c.openAppConnection().use { app ->
@@ -703,38 +812,58 @@ class StreamingTest {
                             "ON DELETE CASCADE, tag TEXT)",
                     )
                 }
-                val (f, v) =
-                    c.createFileFromWith(Id.ROOT, "a", ByteArrayInputStream(text), "text/plain") { tx, f, v ->
-                        tx.setKeepCopies(f, null)
-                        tx.execute("INSERT INTO x_test_tags VALUES (?, 'first')", v)
-                        v
+                var v: Id? = null
+                val first =
+                    VersionOptions(mediaType = "text/plain") { tx ->
+                        tx.setKeepCopies(tx.file, null)
+                        tx.execute("INSERT INTO x_test_tags VALUES (?, 'first')", tx.version)
+                        v = tx.version
                     }
+                val f = c.createFile(
+                    Id.ROOT,
+                    "a",
+                    FileOptions(content = Content.of(ByteArrayInputStream(text)), version = first),
+                )
                 assertEquals(v, c.node(f).head)
                 assertEquals(null, c.node(f).keepCopies)
-                val (v2, n) =
-                    c.writeFromWith(f, ByteArrayInputStream("more".toByteArray()), "text/plain") { tx, v ->
-                        tx.execute("INSERT INTO x_test_tags VALUES (?, 'second')", v.toBytes())
-                    }
+                var n = 0
+                val v2 =
+                    c.write(
+                        f,
+                        ByteArrayInputStream("more".toByteArray()),
+                        VersionOptions { tx ->
+                            n = tx.execute("INSERT INTO x_test_tags VALUES (?, 'second')", tx.version.toBytes())
+                        },
+                    )
                 assertEquals(v2, c.node(f).head)
                 assertEquals(1, n)
+                assertEquals("text/plain", c.version(v2).mediaType)
                 assertEquals(listOf("first", "second"), app.tags())
 
                 // an exception in the callback rolls the version back too, and comes out as it is
                 class No : RuntimeException("no")
                 assertFailsWith<No> {
-                    c.writeFromWith(f, ByteArrayInputStream("gone".toByteArray()), "text/plain") { tx, v ->
-                        tx.execute("INSERT INTO x_test_tags VALUES (?, 'third')", v)
-                        throw No()
-                    }
+                    c.write(
+                        f,
+                        "gone".toByteArray(),
+                        VersionOptions { tx ->
+                            tx.execute("INSERT INTO x_test_tags VALUES (?, 'third')", tx.version)
+                            throw No()
+                        },
+                    )
                 }
                 assertEquals(v2, c.node(f).head)
                 assertEquals(listOf("first", "second"), app.tags())
                 // the checks of setKeepCopies, and only the app's tables
                 val other = c.createFolder(Id.ROOT, "folder")
                 assertCode(Code.NOT_A_FILE) {
-                    c.writeFromWith(f, ByteArrayInputStream("x".toByteArray()), "text/plain") { tx, _ ->
-                        tx.setKeepCopies(other, null)
-                    }
+                    c.write(
+                        f,
+                        ByteArrayInputStream("x".toByteArray()),
+                        VersionOptions(mediaType = "text/plain") { tx ->
+                            tx.setKeepCopies(other, null)
+                        },
+                    )
                 }
                 for (sql in listOf(
                     "UPDATE nodes SET name = 'b'",
@@ -754,49 +883,102 @@ class StreamingTest {
                     "not even SQL",
                 )) {
                     assertFailsWith<InvalidArgumentException>(sql) {
-                        c.writeFromWith(f, ByteArrayInputStream("x".toByteArray()), "text/plain") { tx, _ ->
-                            tx.execute(sql)
-                        }
+                        c.write(
+                            f,
+                            ByteArrayInputStream("x".toByteArray()),
+                            VersionOptions(mediaType = "text/plain") { tx ->
+                                tx.execute(sql)
+                            },
+                        )
                     }
                 }
                 // what writes only the app's tables passes, also emptying one
                 assertFailsWith<No> {
-                    c.writeFromWith(f, ByteArrayInputStream("x".toByteArray()), "text/plain") { tx, _ ->
-                        for (sql in listOf(
-                            "DELETE FROM x_test_tags WHERE tag = 'none'",
-                            "INSERT INTO x_test_tags SELECT id, 'x' FROM versions WHERE 0",
-                            "WITH t(a) AS (SELECT 1) UPDATE x_test_tags SET tag = tag WHERE tag IN (SELECT a FROM t)",
-                            "REPLACE INTO x_test_tags SELECT version_id, tag FROM x_test_tags WHERE 0",
-                        )) {
-                            assertEquals(0, tx.execute(sql), sql)
-                        }
-                        assertEquals(2, tx.execute("DELETE FROM x_test_tags"))
-                        throw No()
-                    }
+                    c.write(
+                        f,
+                        ByteArrayInputStream("x".toByteArray()),
+                        VersionOptions(mediaType = "text/plain") { tx ->
+                            for (sql in listOf(
+                                "DELETE FROM x_test_tags WHERE tag = 'none'",
+                                "INSERT INTO x_test_tags SELECT id, 'x' FROM versions WHERE 0",
+                                "WITH t(a) AS (SELECT 1) UPDATE x_test_tags SET tag = tag WHERE tag IN (SELECT a FROM t)",
+                                "REPLACE INTO x_test_tags SELECT version_id, tag FROM x_test_tags WHERE 0",
+                            )) {
+                                assertEquals(0, tx.execute(sql), sql)
+                            }
+                            assertEquals(2, tx.execute("DELETE FROM x_test_tags"))
+                            throw No()
+                        },
+                    )
                 }
                 assertEquals(v2, c.node(f).head)
                 assertEquals("a", c.node(f).name)
                 assertEquals("1", c.locked { s -> s.long("PRAGMA foreign_keys").toString() })
                 assertEquals("0", c.locked { s -> s.long("PRAGMA trusted_schema").toString() })
                 // reading any table, and the library's own statements afterwards
-                val (_, changed) =
-                    c.writeFromWith(f, ByteArrayInputStream("y".toByteArray()), "text/plain") { tx, _ ->
-                        tx.execute(
+                var changed = 0
+                c.write(
+                    f,
+                    ByteArrayInputStream("y".toByteArray()),
+                    VersionOptions(mediaType = "text/plain") { tx ->
+                        changed = tx.execute(
                             "-- every tag\nUPDATE x_test_tags SET tag = tag || ';' " +
                                 "WHERE version_id IN (SELECT id FROM versions)",
                         )
-                    }
+                    },
+                )
                 assertEquals(2, changed)
                 assertEquals(listOf("first;", "second;"), app.tags())
                 c.rename(f, "b")
                 // the transaction ends with the callback; the container may not be called inside it
                 var kept: WriteTx? = null
-                c.writeFromWith(f, ByteArrayInputStream("z".toByteArray()), "text/plain") { tx, _ -> kept = tx }
+                c.write(
+                    f,
+                    ByteArrayInputStream("z".toByteArray()),
+                    VersionOptions(mediaType = "text/plain") { tx ->
+                        kept =
+                            tx
+                    },
+                )
                 assertFailsWith<IllegalStateException> { kept!!.execute("DELETE FROM x_test_tags") }
                 assertFailsWith<InvalidArgumentException> {
-                    c.writeFromWith(f, ByteArrayInputStream("z".toByteArray()), "text/plain") { _, _ -> c.node(f) }
+                    c.write(
+                        f,
+                        ByteArrayInputStream("z".toByteArray()),
+                        VersionOptions(mediaType = "text/plain") { _ ->
+                            c.node(f)
+                        },
+                    )
                 }
-                assertEquals(listOf("first;", "second;"), app.tags())
+                // bytes with a transaction: the same transaction, also for a new file
+                assertFailsWith<InvalidArgumentException> {
+                    c.write(f, "z".toByteArray(), VersionOptions { _ -> c.node(f) })
+                }
+                var tagged: Id? = null
+                val g =
+                    c.createFile(
+                        Id.ROOT,
+                        "g",
+                        FileOptions(
+                            content = Content.of("g".toByteArray()),
+                            version = VersionOptions { tx ->
+                                tx.execute("INSERT INTO x_test_tags VALUES (?, 'g')", tx.version)
+                                tagged = tx.file
+                            },
+                        ),
+                    )
+                assertEquals(g, tagged)
+                assertEquals("application/octet-stream", c.version(c.node(g).head!!).mediaType)
+                assertEquals(listOf("first;", "g", "second;"), app.tags())
+                assertFailsWith<No> {
+                    c.createFile(
+                        Id.ROOT,
+                        "h",
+                        FileOptions(content = Content.of("h".toByteArray()), version = VersionOptions { throw No() }),
+                    )
+                }
+                assertEquals(listOf("first;", "g", "second;"), app.tags())
+                assertEquals(listOf("b", "folder", "g"), c.children(Id.ROOT).map { it.name })
             }
         }
     }

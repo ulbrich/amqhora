@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
+	"github.com/ulbrich/amqhora/impl/go/amqhoratest"
 )
 
 // damage is one thing another program does to the closed file: exactly one
@@ -66,8 +67,8 @@ func runOpenCase(t *testing.T, tc openCase) {
 	ids := &scriptedIDs{queue: []amqhora.ID{amqhora.MustParseID("ffffffffffffffffffffffffffffffff")}}
 	random := &scriptedRandom{}
 	path := filepath.Join(t.TempDir(), "case.amqhora")
-	c, err := amqhora.Create(ctx, path, amqhora.WithClock(clock), amqhora.WithIDSource(ids),
-		amqhora.WithChunkSize(tc.ChunkSize), amqhora.WithRandom(random), amqhora.WithArgon2(8, 1))
+	c, err := amqhora.Create(ctx, path, amqhoratest.WithClock(clock), amqhoratest.WithIDSource(ids),
+		amqhora.WithChunkSize(tc.ChunkSize), amqhoratest.WithRandom(random), amqhoratest.WithArgon2(8, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,8 +85,8 @@ func runOpenCase(t *testing.T, tc openCase) {
 	check(t, c.Close())
 	damageFile(t, path, tc.Damage)
 
-	c, err = amqhora.Open(ctx, path, amqhora.WithClock(clock), amqhora.WithIDSource(ids),
-		amqhora.WithRandom(random), amqhora.WithArgon2(8, 1))
+	c, err = amqhora.Open(ctx, path, amqhoratest.WithClock(clock), amqhoratest.WithIDSource(ids),
+		amqhoratest.WithRandom(random), amqhoratest.WithArgon2(8, 1))
 	t.Logf("open: %v", err)
 	if got := errorCode(err); got != tc.Expect {
 		t.Fatalf("open: got %s, want %s", got, tc.Expect)
@@ -110,20 +111,20 @@ func runOpenCase(t *testing.T, tc openCase) {
 			clock.ms = *s.Now
 		}
 		random.startStep(len(tc.Setup) + i + 1)
-		var before amqhora.Dump
+		var before amqhoratest.Dump
 		if s.Expect != "ok" {
-			before = must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
+			before = must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c))
 		}
 		if got := run(ctx, c, ids, random, s, nil); got != s.Expect {
 			t.Fatalf("step %d after opening (%s %s): got %s, want %s", i+1, s.Op, s.ID, got, s.Expect)
 		}
 		if s.Expect != "ok" {
-			if after := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)); !reflect.DeepEqual(after, before) {
+			if after := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c)); !reflect.DeepEqual(after, before) {
 				t.Fatalf("step %d after opening (%s %s) failed but changed the state", i+1, s.Op, s.ID)
 			}
 		}
 	}
-	dump, err := c.Maintenance().Dump(ctx)
+	dump, err := amqhoratest.DumpOf(ctx, c)
 	if tc.Dump != "" {
 		// text that is not UTF-8 where the dump reads it strictly makes it fail
 		if got := errorCode(err); got != tc.Dump {

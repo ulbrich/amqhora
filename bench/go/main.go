@@ -20,6 +20,7 @@ import (
 	"time"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
+	"github.com/ulbrich/amqhora/impl/go/amqhoratest"
 )
 
 // ---------------------------------------------------------------------------
@@ -106,7 +107,8 @@ func newSources(stream uint64, ms int64) sources {
 }
 
 func (s sources) options() []amqhora.Option {
-	return []amqhora.Option{amqhora.WithClock(s.clock), amqhora.WithIDSource(s.ids), amqhora.WithRandom(s.rng)}
+	return []amqhora.Option{amqhoratest.WithClock(s.clock), amqhoratest.WithIDSource(s.ids),
+		amqhoratest.WithRandom(s.rng)}
 }
 
 func (s sources) create(path string) *amqhora.Container {
@@ -186,7 +188,7 @@ func takeDump(name string, c *amqhora.Container) {
 	if dump == "" {
 		return
 	}
-	d := must(c.Maintenance().Dump(ctx))
+	d := must(amqhoratest.DumpOf(ctx, c))
 	dumps[name] = must(json.Marshal(d))
 }
 
@@ -224,7 +226,8 @@ func fillFiles(c *amqhora.Container, n int, folders bool) (files, versions []amq
 		}
 		f := must(c.CreateFile(ctx, parent, fileName(i)))
 		files = append(files, f)
-		versions = append(versions, must(c.Write(ctx, f, content(1, uint64(i), 4096), mediaType)))
+		versions = append(versions, must(c.Write(ctx, f, amqhora.Bytes(content(1, uint64(i), 4096)),
+			amqhora.WithMediaType(mediaType))))
 	}
 	return files, versions
 }
@@ -260,7 +263,7 @@ func workloadSmallWrites() {
 	}
 	timed("write", n, int64(n)*4096, func() {
 		for i := range n {
-			must(c.Write(ctx, files[i], data[i], mediaType))
+			must(c.Write(ctx, files[i], amqhora.Bytes(data[i]), amqhora.WithMediaType(mediaType)))
 		}
 	})
 	takeDump("small", c)
@@ -281,7 +284,7 @@ func workloadHistory() {
 	}
 	timed("write", n, int64(n)*16384, func() {
 		for i := range n {
-			must(c.Write(ctx, f, data[i], mediaType))
+			must(c.Write(ctx, f, amqhora.Bytes(data[i]), amqhora.WithMediaType(mediaType)))
 		}
 	})
 	check("versions=%d", len(must(c.Versions(ctx, f))))
@@ -319,7 +322,7 @@ func workloadLarge() {
 	total := int64(mib) << 20
 	f := must(c.CreateFile(ctx, amqhora.RootID, "large.bin"))
 	timed("write", 1, total, func() {
-		must(c.WriteFrom(ctx, f, &repeated{block: block, left: mib}, mediaType))
+		must(c.Write(ctx, f, amqhora.Stream(&repeated{block: block, left: mib}), amqhora.WithMediaType(mediaType)))
 	})
 	var read int64
 	timed("read", 1, total, func() {
@@ -377,8 +380,9 @@ func workloadEncryption() {
 	files := make([]amqhora.ID, n)
 	timed("write", n, int64(n)*4096, func() {
 		for i := range n {
-			files[i] = must(c.CreateFile(ctx, amqhora.RootID, fileName(i), amqhora.SealedName()))
-			must(c.Write(ctx, files[i], data[i], mediaType, amqhora.Sealed()))
+			files[i] = must(c.CreateFile(ctx, amqhora.RootID, fileName(i), amqhora.WithSealedName()))
+			must(c.Write(ctx, files[i], amqhora.Bytes(data[i]), amqhora.WithMediaType(mediaType),
+				amqhora.WithSealing(amqhora.SealingSealed)))
 		}
 	})
 	got := make([][]byte, 0, n)
@@ -504,7 +508,7 @@ func workloadMerge() {
 		s := newSources(stream, ms)
 		c := s.open(path)
 		for i := from; i < from+changed; i++ {
-			must(c.Write(ctx, files[i], content(2, uint64(i), 4096), mediaType))
+			must(c.Write(ctx, files[i], amqhora.Bytes(content(2, uint64(i), 4096)), amqhora.WithMediaType(mediaType)))
 		}
 		start := 2*changed + (from/changed)*renamed
 		for i := start; i < start+renamed; i++ {
@@ -535,7 +539,8 @@ func workloadOpen() {
 		for j := 0; j < 99; j++ {
 			file := must(c.CreateFile(ctx, id, fileName(j)))
 			if written < versions {
-				must(c.Write(ctx, file, content(1, uint64(written), 4096), mediaType))
+				must(c.Write(ctx, file, amqhora.Bytes(content(1, uint64(written), 4096)),
+					amqhora.WithMediaType(mediaType)))
 				written++
 			}
 		}

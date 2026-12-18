@@ -39,12 +39,12 @@ Container.create(Path.of("notes.amqhora")).use { c -> // Container.open for an e
     val docs = c.createFolder(Id.ROOT, "Docs")
     val readme = c.createFile(docs, "readme.md")
 
-    c.setKeepCopies(readme, null) // keep every version; the default keeps only the newest per branch
-    val v1 = c.write(readme, "# Notes".toByteArray(), "text/markdown", VersionOptions(comment = "First draft"))
-    c.write(readme, "# Notes\n\nMilk.".toByteArray(), "text/markdown")
+    c.setKeepCopies(readme, null) // keep every version; a new file keeps 3 per branch
+    val v1 = c.write(readme, "# Notes".toByteArray(), VersionOptions(mediaType = "text/markdown", comment = "First draft"))
+    c.write(readme, "# Notes\n\nMilk.".toByteArray()) // the media type stays that of the current version
     val content = c.read(readme) // null while a file has no content
     c.setHead(readme, v1) // back to "1"
-    c.write(readme, "# Ideas".toByteArray(), "text/markdown") // a branch: "1.1.1"
+    c.write(readme, "# Ideas".byteInputStream()) // a stream works too; a branch: "1.1.1"
     check(c.versions(readme).map { it.label } == listOf("1", "2", "1.1.1"))
 
     c.trash.delete(docs) // to the trash, with everything in it
@@ -61,20 +61,25 @@ Container.create(Path.of("notes.amqhora")).use { c -> // Container.open for an e
 }
 ```
 
-`createFileWithContent` creates a file with its first version in one
-transaction, so a failed write leaves no empty file behind;
-`createFileFrom` does the same with content streamed from an `InputStream`, as
-`writeFrom` writes it.
+Two methods write: `createFile` and `write`. `createFile(parent, name,
+FileOptions(content = Content.of(bytes)))` creates a file with its first
+version in one transaction, so a failed write leaves no empty file behind;
+`Content.of(inputStream)` streams the content instead, and
+`FileOptions(version = VersionOptions(…))` sets the first version's options.
+`write(file, content, options)` takes a `ByteArray` or an `InputStream`. A
+stream is read chunk by chunk, outside the container's lock, so it never has
+to fit in memory; the checks run before the first byte is read and again
+when the version is made. `VersionOptions` holds `mediaType` (by default
+that of the file's current version, `application/octet-stream` for a file
+without content), `comment`, `author`, `sealing` and `transaction`.
 
 ## API groups
 
 The tree and the content are methods of `Container`: `createFolder`,
-`createFile`, `createFileWithContent`, `createFileFrom`, `rename`, `move`
+`createFile`, `rename`, `move`
 (with a `name`, a move under a new name in one transaction), `copy`, `root`,
 `node`, `role` (the app's role of a node, if any), `children`, `allChildren`, `nodeAt`, `pathOf`, `setWritable`,
-`setDeletable`, `write`, `writeFrom` (and `writeFromWith`,
-`createFileFromWith`, which write your own rows in the version's
-transaction), `read`, `readVersion`, `openReader` (with `ReadOptions`; a
+`setDeletable`, `write`, `read`, `readVersion`, `openReader` (with `ReadOptions`; a
 `ContentReader` is an `InputStream` and also hands out whole chunks with
 `nextChunk`, without copying them, and `takeCheck` moves the hash check of a
 whole read to the caller, to run on another thread), `version`, `versions`,
@@ -91,21 +96,30 @@ whole read to the caller, to run on another thread), `version`, `versions`,
 | `signatures` | `signVersion`, `signContainer` (any `Ed25519Signer`, such as `SigningKey`), `verify`, `all`, `ofVersion` |
 | `extensions` | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables |
 | `search` | `query`, `refresh`, `drop` |
-| `maintenance` | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage`, `dumpJson` (the canonical dump of the conformance tests) |
+| `maintenance` | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage` |
 
 Options are classes with defaults, passed as the last argument:
 `createFile(parent, name)` uses the defaults, `createFile(parent, name,
-NodeOptions(sealedName = true))` does not. `CreateOptions(open = …)` takes the
-`OpenOptions` (clock, ID source, random source, Argon2id cost, and
-`fullSync`, which makes every commit reach the disk on macOS and iOS; app
-connections get it too) of a new container. `Container.createInMemory` makes a container in memory.
+FileOptions(sealedName = true))` does not. `CreateOptions(open = …)` takes the
+`OpenOptions` (`fullSync`, which makes every commit reach the disk on macOS
+and iOS; app connections get it too) of a new container. `Container.createInMemory` makes a container in memory.
 `Container.open(path, OpenOptions(readOnly = true))` opens the file read-only
 (and sets `PRAGMA query_only`), as `isReadOnly` tells: every change fails with
 a `DatabaseException` holding SQLite's error, a streamed write before it reads
 its input, and the file is never written, not even its journal mode on
 close (rule R6). Its app connections are read-only too, and
 `openAppConnection(wal = true)` is an `InvalidArgumentException`; creating a
-container with `readOnly` is one as well. Java gets
+container with `readOnly` is one as well.
+
+`VersionOptions(sealing = …)` chooses whether a new version is sealed, for
+`write`, the first version of `createFile` and `revert` (which keeps the old
+version's media type and takes no `transaction`). Sealing is sticky: the default, `Sealing.LIKE_CURRENT`, seals the
+new version if the file's current version is sealed, so writing over sealed
+content needs the key (`LOCKED`) rather than storing it plain. A new file gets
+a plain version, and a revert is also sealed if the old version is.
+`Sealing.SEALED` always seals; `Sealing.PLAIN` always stores plain content,
+also over sealed content, and is the way to unseal a file. A streamed write
+decides when its checks first run, before it reads its input. Java gets
 an overload of each options constructor for every number of leading
 arguments. The top-level constants and functions (`MAX_CHUNK_SIZE`,
 `PACKAGE_VERSION`, `isValidName`, …) are static members of the class
@@ -119,6 +133,14 @@ is added. `toString` shows a sealed name, comment or author as `<sealed>`, so
 logs do not hold what sealing hides. The public API is recorded in `api/amqhora.api` and checked by the
 binary-compatibility validator (`./gradlew apiCheck`, part of `make
 kotlin-lint`); after an intended change, `./gradlew apiDump` writes it again.
+
+Tests and benchmarks use the package `org.amqhora.testing` (the class
+`Testing` in Java), which apps do not need. `OpenOptions().withSources(clock =
+…, idSource = …, random = …, argon2MemoryKib = 8, argon2Passes = 1)`, also on
+`CreateOptions`, fixes the clock, the ID source, the random source and the
+Argon2id cost of new passwords, so that the same steps give the same bytes;
+lower the cost only in tests. `container.maintenance.dumpJson()` gives the
+canonical dump that the conformance tests compare.
 
 An `Id` is a UUID: `Id.of(uuid)` and `id.toUuid()` convert between the two.
 
@@ -137,10 +159,10 @@ An `Id` is a UUID: `Id.of(uuid)` and `id.toUuid()` convert between the two.
   streamed write, an import, an unlock, signing), and `merge` when either
   container is closed, also `c.merge(c)`. A `ContentReader` whose
   container was closed fails with a `ContentReadException` holding one.
-  A streamed write (`writeFrom`, `createFileFrom`) whose input throws a
-  `ContentReadException`, as a `ContentReader` of another file does, fails
-  with the `AmqhoraException` inside, such as `CORRUPT` or
-  `ContentChangedException`; any other `IOException` of the input is a
+  A streamed write (`write` or `createFile` with an `InputStream`) whose
+  input throws a `ContentReadException`, as a `ContentReader` of another
+  file does, fails with the `AmqhoraException` inside, such as `CORRUPT`
+  or `ContentChangedException`; any other `IOException` of the input is a
   `StorageException`.
 - `isPortableName` and `portableNameKey` are the rules an export to a folder
   applies to each name, on every platform: a name it accepts, and the key two
@@ -181,7 +203,8 @@ Operations that run long or call the caller's code check twice: in a read
 transaction first, then again in the write transaction that applies them. In
 between they hold no lock of the container:
 
-- `writeFrom` and `createFileFrom` stage the stream in a temporary table;
+- `write` and `createFile` with an `InputStream` stage the stream in a
+  temporary table;
 - `signVersion` and `signContainer` call the signer;
 - `addPassword`, `rekeyWithPassword` and `unlock` run Argon2id. The salt is
   drawn before it, the nonce of the wrapping after it, in the write
@@ -219,12 +242,19 @@ containers keep the key they had.
 
 ## Concurrency
 
+A `Container` can be shared between threads. Its operations take turns on
+one SQLite connection, slow work (streams, imports, Argon2id, signing) runs
+without its lock, and writes that arrive together share one commit.
+Nothing below needs a setting; it explains what you may observe.
+
+### Details
+
 - The API is synchronous and blocking. A `Container` is `Closeable` and can be
   shared between threads; its operations run one at a time on one SQLite
   connection.
 - The clock and the ID and random sources are called while the container's
   lock is held: they must not call that container. Inside a write's
-  transaction (the callback of `writeFromWith`, or a source) a call fails with
+  transaction (a `VersionOptions.transaction`, or a source) a call fails with
   `InvalidArgumentException`, since the lock is reentrant and would not wait;
   a callback's call fails its write as well, also if the callback catches
   the error.
@@ -291,15 +321,20 @@ A container in memory has no file to connect to
   connections, so they cannot commit together. Create the file first, then
   the row that refers to it: if the process stops in between, a file without
   a row is left, which a clean-up at start can find; the reverse cannot
-  happen. For rows that belong to a new version, `writeFromWith` and
-  `createFileFromWith` run your statements in the version's own
-  transaction, so both commit or neither does:
+  happen. For rows that belong to a new version, `VersionOptions.transaction`
+  runs your statements in the version's own transaction, with bytes or a
+  stream, for `write` and for the first version of `createFile`, so both
+  commit or neither does:
 
   ```kotlin
-  val (version, _) = c.writeFromWith(file, input, "application/pdf") { tx, v ->
-      tx.execute("INSERT INTO x_acme_scans VALUES (?, ?)", v, "jane")
-  }
+  val version = c.write(file, input, VersionOptions(mediaType = "application/pdf") { tx ->
+      tx.execute("INSERT INTO x_acme_scans VALUES (?, ?)", tx.version, "jane")
+  })
   ```
+
+  `WriteTx.version` is the new version's ID and `WriteTx.file` its file
+  (the new one for `createFile`); the callback returns nothing, so a value
+  leaves it through the closure.
 
   `WriteTx.execute` runs one statement, on the same line in all four
   libraries. It may read any ordinary table of `main` except `cache_search`
@@ -333,15 +368,21 @@ A container in memory has no file to connect to
   it would commit on its own.
 
   Opcode names, flag bits and the shape of a recursive query in `EXPLAIN`
-  are SQLite internals that a release may change, so the guard runs only on
-  the SQLite release series its tests passed on: 3.50, which sqlite-jdbc
-  3.50.3.0 bundles (`GUARD_SQLITE_SERIES` in `WriteTx.kt`; any 3.50.x will
-  do). If an app pins another sqlite-jdbc whose SQLite is of another series,
-  every `execute` fails with `InvalidArgumentException` naming both versions,
-  and the write changes nothing. A test fails when the build's SQLite is of
-  another series: after an upgrade, run the guard's tests
-  (`WriteGuardTest`) on it, check the opcodes against SQLite's release notes,
-  then change the constant.
+  are SQLite internals that a release may change, and an app may pin
+  another sqlite-jdbc than the 3.50.3.0 this library is tested with. So on
+  its first statement in the process the guard checks itself: it
+  classifies a fixed set of probe statements on a private database in
+  memory, at least one for each rule it reads from a program and for the
+  cases it lets through (a recursive query with and without `RECURSIVE`,
+  each use of a virtual table, the search index, a view, `temp`, a
+  trigger's own write of `sqlite_sequence`, a write of a core table,
+  foreign key actions; reads and writes of `x_…` tables, an `AUTOINCREMENT`
+  key, a plain `WITH`, window functions). If it classifies every probe as
+  expected, it trusts what it reads from this SQLite, whatever its version.
+  If not, every `execute` fails with `InvalidArgumentException` naming the
+  probe it misread, and the write changes nothing. The probes are
+  `GUARD_PROBES` in `WriteTx.kt`; `WriteGuardTest` runs them, and also
+  turns each one's expectation around to see the self-test fail.
 - **One writer at a time.** Reads on both sides run in parallel; a write
   waits for the other side's write, up to the busy timeout. A streamed write
   stores its content in one transaction at the end, and your writes wait for

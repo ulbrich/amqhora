@@ -10,10 +10,16 @@ use crate::groups::{Maintenance, Trash};
 use crate::id::{Id, OptionSql};
 use crate::rows::RowExt;
 
+/// The `keep_copies` of a new file: three previous versions per branch.
+/// Folders and the root keep 0. The schema's column default is 0, so a file
+/// inserted with plain SQL that leaves `keep_copies` out keeps none.
+pub const DEFAULT_KEEP_COPIES: u64 = 3;
+
 impl Container {
     /// Sets how many previous versions per branch a file keeps (`None`: every
-    /// version) and prunes the others at once. A new file keeps 0: only the
-    /// current version and the tip of every branch. Every write and revert
+    /// version) and prunes the others at once. A new file keeps
+    /// [`DEFAULT_KEEP_COPIES`]; 0 keeps only the current version and the tip
+    /// of every branch. Every write and revert
     /// prunes too. The current version, the branch tips, signed versions and
     /// versions in the trash are never pruned. Like a content change, it
     /// needs a writable file outside the trash.

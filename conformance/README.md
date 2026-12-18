@@ -66,6 +66,11 @@ To run a case:
    random bytes (salts, nonces) come from the step's deterministic stream
    ([Random bytes](#random-bytes)); they never show in the dump, but in the
    raw dump. Passwords cost 8 KiB and 1 pass of Argon2id in the tests.
+   Each library takes the clock, the ID and random sources, the Argon2id
+   cost and the dump from its testing entry point, not from its ordinary
+   options: Rust `amqhora::testing` (the `testing` feature), Go
+   `amqhoratest`, Dart `package:amqhora/testing.dart`, Kotlin
+   `org.amqhora.testing`.
 3. Compare the result with `expect`: `"ok"`, or the error code
    (`NOT_FOUND`, `ID_TAKEN`, `HARD_DELETED`, `INVALID_NAME`, `NOT_A_FOLDER`,
    `IS_ROOT`, `NAME_TAKEN`, `CYCLE`, `IN_TRASH`, `NOT_IN_TRASH`,
@@ -92,11 +97,11 @@ To run a case:
 | `restore` | `id`, `name` (new name or `null`), `now` |
 | `purge` | `id` |
 | `set_deletable`, `set_writable` | `id`, `value` (`true` or `false`), `now` |
-| `write` | `id` (the file), `new_version_id`, `content`, `media_type`, `comment`, `created_by` (both may be `null`), `now`; `sealed: true` for sealed content; with `pieces` (a list of texts whose concatenation is `content`), write through the streaming write, one piece per read of its source, if it fits (such steps always succeed) |
+| `write` | `id` (the file), `new_version_id`, `content`, `media_type`, `comment`, `created_by` (both may be `null`), `sealing` (`like_current`, `sealed` or `plain`: how the new version is sealed, SPECIFICATION 2.11), `now`; with `pieces` (a list of texts whose concatenation is `content`), write through the streaming write, one piece per read of its source, if it fits (such steps always succeed) |
 | `read_range` | `id` (the file), `version_id` (`null` for the current version), `start`, `end` (`null` for the end of the content); read through the streaming read. A successful step also has `bytes` (hex), what the read must give |
-| `create_file_with_content` | `id`, `parent`, `name` as for `create_file`, then `new_version_id`, `content`, `media_type`, `comment`, `created_by` as for `write`, and `now`; `sealed_name: true` for a sealed name, `sealed: true` for sealed content; with `pieces` (a list of texts whose concatenation is `content`), create through the streamed creation, one piece per read of its source, if it fits. Unlike `write`'s, such a step may fail: it fails as `create_file_with_content` does, and leaves no file |
+| `create_file_with_content` | `id`, `parent`, `name` as for `create_file`, then `new_version_id`, `content`, `media_type`, `comment`, `created_by` as for `write`, and `now`; `sealed_name: true` for a sealed name, `sealing` as for `write`; with `pieces` (a list of texts whose concatenation is `content`), create through the streamed creation, one piece per read of its source, if it fits. Unlike `write`'s, such a step may fail: it fails as `create_file_with_content` does, and leaves no file |
 | `set_head` | `id` (the file), `version_id`, `now` |
-| `revert` | `id` (the file), `version_id` (the one to copy), `new_version_id`, `comment`, `created_by`, `now` |
+| `revert` | `id` (the file), `version_id` (the one to copy), `new_version_id`, `comment`, `created_by`, `sealing` as for `write`, `now` |
 | `set_property` | `key`, `value` (text); no `now`: app properties carry no timestamps |
 | `remove_property` | `key`; removing a key that is not set succeeds and changes nothing |
 | `soft_delete_version` | `id` (the file), `version_id`, `now` |
@@ -203,8 +208,8 @@ operation on plain values.
 | `rekey` | The data key, its `key_id`; a password: the salt; the nonce of `wrapped_key`. Then, sealed again: the names of `nodes` by ID; `comment`, then `created_by`, of `versions` by ID (only those sealed); the chunks of the sealed blobs by their stored hash, each by `seq` (none if the new hash is the old one); `previews` by node ID and `max_px` |
 | `seal` | Of the node and everything below it, trash included: `comment`, then `created_by`, of the plain versions by ID (only those that are not null); the plain names by node ID (never the root's); the chunks of the plain blobs of those versions by their plain hash, each by `seq` (none if the sealed blob exists already); the plain previews by node ID and `max_px` |
 | `write`, sealed | The chunks by `seq` (none if the sealed blob exists already); `comment`; `created_by` (each only if not empty); then the file's plain previews by `max_px` |
-| `revert` to a sealed version | `comment`; `created_by` (each only if not empty); the file's plain previews by `max_px` |
-| `create_file_with_content` | The name if `sealed_name`; then, if `sealed`, as `write`, sealed: the chunks by `seq` (none if the sealed blob exists already), `comment`, `created_by` (each only if not empty). A new file has no previews |
+| `revert` to a sealed copy | As `write`, sealed: the chunks by `seq` only if the old version is plain (none if the sealed blob exists already); `comment`; `created_by` (each only if not empty); then the file's plain previews by `max_px` |
+| `create_file_with_content` | The name if `sealed_name`; then, if `sealing` is `sealed`, as `write`, sealed: the chunks by `seq` (none if the sealed blob exists already), `comment`, `created_by` (each only if not empty). A new file has no previews |
 | `create_folder`, `create_file` with `sealed: true`; `rename` and `move_as` of a sealed name to another name (a `move_as` that keeps the name keeps its stored name and draws nothing); `restore` of a sealed name with a new name (also the same one) | The name |
 | `set_preview` of a file with a sealed version | The image (none if the same preview is stored already) |
 | `use_as_container_preview` | The node's sealed previews by `max_px` |

@@ -389,8 +389,8 @@ theorem writeAs_shape {sealed file vid content mediaType comment createdBy now s
   op_cases h
   all_goals exact ⟨_, h.symm⟩
 
-theorem revert_shape {file version vid comment createdBy now s s'}
-    (h : revert file version vid comment createdBy now s = .ok s') :
+theorem revert_shape {file version vid comment createdBy sealing now s s'}
+    (h : revert file version vid comment createdBy sealing now s = .ok s') :
     ∃ n blob mediaType, s.find? file = some n ∧ n.kind = .file ∧ s.idUsed vid = false ∧
       s.idBuried vid = false ∧
       s' = prune file (addVersion file vid blob mediaType comment createdBy now s) := by
@@ -807,9 +807,6 @@ theorem op_versionInv {op : Op} {s s' : State} (inv : TreeInv s) (vinv : Version
       exact ⟨m, (List.mem_filter.1 hm).1, rfl⟩
     exact v1.removeVersions _ v1.trashed_no_head
   case createSealed => exact createNode_versions vinv h
-  case writeSealed =>
-    obtain ⟨n, blob, hn, hk, hu, hb, rfl⟩ := writeAs_shape h
-    exact (vinv.addVersion hn hk hu hb blob _ _ _ _).prune _
   case copy => exact copy_versions inv vinv h
   case sealNode =>
     obtain ⟨f, hf, hn⟩ := sealNode_nodes h

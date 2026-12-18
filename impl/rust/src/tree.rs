@@ -11,6 +11,7 @@ use crate::id::Id;
 use crate::node::{Kind, Node};
 use crate::options::NodeOptions;
 use crate::rows::{COUNT_CHANGE, NODE_SELECT, RowExt};
+use crate::trash::DEFAULT_KEEP_COPIES;
 use crate::validation::{MAX_DEPTH, valid_name};
 
 impl Container {
@@ -128,20 +129,6 @@ impl Container {
     pub fn create_folder_with(&self, parent: Id, name: &str, options: NodeOptions) -> Result<Id> {
         self.insert_new(|i, id, now| {
             let plan = i.check_create(Kind::Folder, id, parent, name, options.sealed_name)?;
-            i.apply_create(&plan, now)
-        })
-    }
-
-    /// Creates a file without content in `parent` and returns its ID;
-    /// [`Container::write`] adds content.
-    pub fn create_file(&self, parent: Id, name: &str) -> Result<Id> {
-        self.create_file_with(parent, name, NodeOptions::default())
-    }
-
-    /// [`Container::create_file`] with options.
-    pub fn create_file_with(&self, parent: Id, name: &str, options: NodeOptions) -> Result<Id> {
-        self.insert_new(|i, id, now| {
-            let plan = i.check_create(Kind::File, id, parent, name, options.sealed_name)?;
             i.apply_create(&plan, now)
         })
     }
@@ -331,13 +318,15 @@ impl Inner {
     /// sealed name.
     pub(crate) fn apply_create(&self, p: &CreatePlan<'_>, now: i64) -> Result<()> {
         let (value, mac) = self.stored_name(p.id, p.name, p.key)?;
+        // the schema requires 0 for folders
+        let keep = if p.kind == Kind::File { DEFAULT_KEEP_COPIES as i64 } else { 0 };
         self.conn
             .prepare_cached(
-                "INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO nodes (id, parent_id, type, name, name_mac, keep_copies, created_at, updated_at, changed_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .db()?
-            .execute(params![p.id, p.parent, p.kind.as_str(), value, mac, now, now, now])
+            .execute(params![p.id, p.parent, p.kind.as_str(), value, mac, keep, now, now, now])
             .db()?;
         Ok(())
     }

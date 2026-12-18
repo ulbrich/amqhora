@@ -19,11 +19,15 @@ class GroupCommitTest {
         val results = arrayOfNulls<Result<Id>>(others)
         val slow =
             thread {
-                c.writeFromWith(f, ByteArrayInputStream("x".toByteArray()), "text/plain") { _, _ ->
-                    start.await()
-                    // the others now wait for the lock
-                    Thread.sleep(holdMs)
-                }
+                c.write(
+                    f,
+                    ByteArrayInputStream("x".toByteArray()),
+                    VersionOptions(mediaType = "text/plain") { _ ->
+                        start.await()
+                        // the others now wait for the lock
+                        Thread.sleep(holdMs)
+                    },
+                )
             }
         val threads =
             (0 until others).map { n ->
@@ -82,11 +86,15 @@ class GroupCommitTest {
                 thread {
                     thrown =
                         runCatching {
-                            c.writeFromWith(f, ByteArrayInputStream("x".toByteArray()), "text/plain") { _, _ ->
-                                start.await()
-                                Thread.sleep(50)
-                                throw IllegalStateException("in the transaction")
-                            }
+                            c.write(
+                                f,
+                                ByteArrayInputStream("x".toByteArray()),
+                                VersionOptions(mediaType = "text/plain") { _ ->
+                                    start.await()
+                                    Thread.sleep(50)
+                                    throw IllegalStateException("in the transaction")
+                                },
+                            )
                         }.exceptionOrNull()
                 }
             val results = arrayOfNulls<Result<Id>>(4)
@@ -103,7 +111,7 @@ class GroupCommitTest {
             for (r in results) c.node(r!!.getOrThrow())
             assertEquals(null, c.node(f).head, "the throwing write left nothing")
             // and the container works on
-            c.write(f, "after".toByteArray(), "text/plain")
+            c.write(f, "after".toByteArray(), VersionOptions(mediaType = "text/plain"))
         }
     }
 
@@ -137,14 +145,15 @@ class GroupCommitTest {
                     thread {
                         slow =
                             runCatching {
-                                c.writeFromWith(slowFile, ByteArrayInputStream("x".toByteArray()), "text/plain") {
-                                    _,
-                                    _,
-                                    ->
-                                    start.await()
-                                    // the others now wait for the lock
-                                    Thread.sleep(100)
-                                }.first
+                                c.write(
+                                    slowFile,
+                                    ByteArrayInputStream("x".toByteArray()),
+                                    VersionOptions(mediaType = "text/plain") { _ ->
+                                        start.await()
+                                        // the others now wait for the lock
+                                        Thread.sleep(100)
+                                    },
+                                )
                             }
                     },
                     thread {
@@ -156,15 +165,18 @@ class GroupCommitTest {
                         Thread.sleep(30)
                         breaking =
                             runCatching {
-                                c.writeFromWith(breakingFile, ByteArrayInputStream("y".toByteArray()), "text/plain") {
-                                    tx,
-                                    _,
-                                    ->
-                                    runCatching { tx.execute("INSERT OR ROLLBACK INTO x_t VALUES ('dup')") }
-                                    // the transaction is gone: what the callback runs next must not commit alone
-                                    swallowed =
-                                        runCatching { tx.execute("INSERT INTO x_t VALUES ('alone')") }.exceptionOrNull()
-                                }.first
+                                c.write(
+                                    breakingFile,
+                                    ByteArrayInputStream("y".toByteArray()),
+                                    VersionOptions(mediaType = "text/plain") { tx ->
+                                        runCatching { tx.execute("INSERT OR ROLLBACK INTO x_t VALUES ('dup')") }
+                                        // the transaction is gone: what the callback runs next must not commit alone
+                                        swallowed =
+                                            runCatching {
+                                                tx.execute("INSERT INTO x_t VALUES ('alone')")
+                                            }.exceptionOrNull()
+                                    },
+                                )
                             }
                     },
                 )
@@ -214,29 +226,36 @@ class GroupCommitTest {
                 var waiting: Thread? = null
                 val first =
                     runCatching {
-                        c.createFileFromWith(Id.ROOT, "foo", ByteArrayInputStream("x".toByteArray()), "text/plain") {
-                            tx,
-                            _,
-                            _,
-                            ->
-                            tx.execute("INSERT INTO x_c VALUES (1)")
-                            waiting =
-                                queued {
-                                    second =
-                                        runCatching {
-                                            if (streamed) {
-                                                c.createFileFrom(
-                                                    Id.ROOT,
-                                                    "foo",
-                                                    ByteArrayInputStream("y".toByteArray()),
-                                                    "text/plain",
-                                                )
-                                            } else {
-                                                c.createFolder(Id.ROOT, "foo")
-                                            }
+                        c.createFile(
+                            Id.ROOT,
+                            "foo",
+                            FileOptions(
+                                content = Content.of(ByteArrayInputStream("x".toByteArray())),
+                                version = VersionOptions(mediaType = "text/plain") { tx ->
+                                    tx.execute("INSERT INTO x_c VALUES (1)")
+                                    waiting =
+                                        queued {
+                                            second =
+                                                runCatching {
+                                                    if (streamed) {
+                                                        c.createFile(
+                                                            Id.ROOT,
+                                                            "foo",
+                                                            FileOptions(
+                                                                content = Content.of(
+                                                                    ByteArrayInputStream("y".toByteArray()),
+                                                                ),
+                                                                version = VersionOptions(mediaType = "text/plain"),
+                                                            ),
+                                                        )
+                                                    } else {
+                                                        c.createFolder(Id.ROOT, "foo")
+                                                    }
+                                                }
                                         }
-                                }
-                        }
+                                },
+                            ),
+                        )
                     }
                 waiting!!.join()
                 assertTrue(first.isFailure, "streamed=$streamed: the group committed")

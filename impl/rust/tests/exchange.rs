@@ -12,9 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
+use amqhora::testing::OpenOptionsExt;
 use amqhora::{
-    Archive, CheckOptions, CleanCopyOptions, Code, Container, CreateOptions, Error, Id, IdSource, ImportOptions, Node,
-    OpenOptions, SystemClock, UuidV7Source, VersionOptions,
+    Archive, CheckOptions, CleanCopyOptions, Code, Container, CreateOptions, Error, FileOptions, Id, IdSource,
+    ImportOptions, Node, OpenOptions, SystemClock, UuidV7Source, VersionOptions,
 };
 use common::{FixedClock, code};
 use flate2::Compression;
@@ -46,14 +47,14 @@ fn is_damaged<T: std::fmt::Debug>(r: &amqhora::Result<T>) -> bool {
 fn fill(c: &Container) {
     let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
     c.create_folder(docs, "Empty").unwrap();
-    let notes = c.create_file(docs, "notes ✓.md").unwrap();
-    c.write(notes, "# Notes\n".repeat(50).as_bytes(), "text/markdown", VersionOptions::new()).unwrap();
+    let notes = c.create_file(docs, "notes ✓.md", FileOptions::new()).unwrap();
+    c.write(notes, "# Notes\n".repeat(50).as_bytes(), VersionOptions::new().media_type("text/markdown")).unwrap();
     let bin: Vec<u8> = (0..300).map(|i| (i % 256) as u8).collect();
-    let a = c.create_file(Id::ROOT, "a.bin").unwrap();
-    c.write(a, &bin, "x/y", VersionOptions::new()).unwrap();
-    c.create_file(Id::ROOT, "no content").unwrap();
-    let gone = c.create_file(Id::ROOT, "gone").unwrap();
-    c.write(gone, b"GONEGONE", "text/plain", VersionOptions::new()).unwrap();
+    let a = c.create_file(Id::ROOT, "a.bin", FileOptions::new()).unwrap();
+    c.write(a, &bin, VersionOptions::new().media_type("x/y")).unwrap();
+    c.create_file(Id::ROOT, "no content", FileOptions::new()).unwrap();
+    let gone = c.create_file(Id::ROOT, "gone", FileOptions::new()).unwrap();
+    c.write(gone, b"GONEGONE", VersionOptions::new().media_type("text/plain")).unwrap();
     c.trash().delete(gone).unwrap();
 }
 
@@ -274,8 +275,8 @@ fn export_times() {
     let dir = tempfile::tempdir().unwrap();
     let ms = 1_714_979_290_000; // 2024-05-06 07:08:10 UTC
     let c = exchange_container(dir.path(), "c.amqhora", options().clock(Arc::new(FixedClock(ms))));
-    let f = c.create_file(Id::ROOT, "f").unwrap();
-    c.write(f, b"x", "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+    c.write(f, b"x", VersionOptions::new().media_type("text/plain")).unwrap();
     c.export(dir.path().join("out"), Archive::Folder, Id::ROOT).unwrap();
     let modified = fs::metadata(dir.path().join("out").join("f")).unwrap().modified().unwrap();
     assert_eq!(modified, UNIX_EPOCH + Duration::from_millis(ms as u64));
@@ -339,9 +340,9 @@ fn export_clean_copy() {
     fill(&c);
     let f = c.node_at("a.bin").unwrap().id;
     c.set_keep_copies(f, None).unwrap();
-    c.write(f, b"second", "x/y", VersionOptions::new()).unwrap();
+    c.write(f, b"second", VersionOptions::new().media_type("x/y")).unwrap();
     c.set_deletable(f, false).unwrap();
-    c.trash().purge(c.create_file(Id::ROOT, "purged").unwrap()).unwrap();
+    c.trash().purge(c.create_file(Id::ROOT, "purged", FileOptions::new()).unwrap()).unwrap();
     let clean = dir.path().join("clean.amqhora");
     c.maintenance().clean_copy(&clean, CleanCopyOptions::new()).unwrap();
     assert_eq!(io_kind(c.maintenance().clean_copy(&clean, CleanCopyOptions::new())), io::ErrorKind::AlreadyExists);
@@ -386,8 +387,8 @@ fn failed_clean_copy_leaves_nothing() {
         panics: AtomicBool::new(false),
     });
     let c = exchange_container(dir.path(), "c.amqhora", options().id_source(ids.clone()));
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, b"a", "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, b"a", VersionOptions::new().media_type("text/plain")).unwrap();
     fs::write(dir.path().join("taken"), "mine").unwrap();
     let before = ids.count.load(Ordering::SeqCst);
     assert_eq!(
@@ -631,8 +632,8 @@ fn export_unportable_names() {
     for name in ["a:b", "a\\b", "what?", "star*", "q\"", "<", ">", "pipe|", "dot.", "space ", "CON", "nul.txt"] {
         let dir = tempfile::tempdir().unwrap();
         let c = exchange_container(dir.path(), "c.amqhora", options());
-        let f = c.create_file(Id::ROOT, name).unwrap();
-        c.write(f, b"x", "text/plain", VersionOptions::new()).unwrap();
+        let f = c.create_file(Id::ROOT, name, FileOptions::new()).unwrap();
+        c.write(f, b"x", VersionOptions::new().media_type("text/plain")).unwrap();
         let r = c.export(dir.path().join("out"), Archive::Folder, Id::ROOT);
         assert!(matches!(r, Err(Error::UnportableName(_))), "{name:?}: {r:?}");
         assert_eq!(list_dir(dir.path()), ["c.amqhora"], "{name:?} left something behind");
@@ -647,8 +648,8 @@ fn export_names_differing_in_case() {
     let c = exchange_container(dir.path(), "c.amqhora", options());
     let d = c.create_folder(Id::ROOT, "Docs").unwrap();
     for name in ["Read.me", "read.ME"] {
-        let f = c.create_file(d, name).unwrap();
-        c.write(f, name.as_bytes(), "text/plain", VersionOptions::new()).unwrap();
+        let f = c.create_file(d, name, FileOptions::new()).unwrap();
+        c.write(f, name.as_bytes(), VersionOptions::new().media_type("text/plain")).unwrap();
     }
     let r = c.export(dir.path().join("out"), Archive::Folder, Id::ROOT);
     assert!(matches!(r, Err(Error::UnportableName(_))), "case clash: {r:?}");
@@ -659,8 +660,8 @@ fn export_names_differing_in_case() {
 fn export_target_survives() {
     let dir = tempfile::tempdir().unwrap();
     let c = exchange_container(dir.path(), "c.amqhora", options());
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, b"a", "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, b"a", VersionOptions::new().media_type("text/plain")).unwrap();
     let out = write_files(&dir.path().join("out"), &[("keep.txt", "mine")]);
     let taken = dir.path().join("taken.zip");
     fs::write(&taken, "mine").unwrap();
@@ -680,8 +681,8 @@ fn export_from_trash_or_file() {
     let dir = tempfile::tempdir().unwrap();
     let c = exchange_container(dir.path(), "c.amqhora", options());
     let d = c.create_folder(Id::ROOT, "d").unwrap();
-    let f = c.create_file(d, "a").unwrap();
-    c.write(f, b"a", "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(d, "a", FileOptions::new()).unwrap();
+    c.write(f, b"a", VersionOptions::new().media_type("text/plain")).unwrap();
     let out = dir.path().join("out");
     assert_eq!(code(c.export(&out, Archive::Folder, f)), Code::NotAFolder, "from a file");
     c.trash().delete(d).unwrap();
@@ -879,7 +880,7 @@ fn export_zip_utf8_flag() {
     let c = exchange_container(dir.path(), "c.amqhora", options());
     let d = c.create_folder(Id::ROOT, "Dokumente").unwrap();
     for name in ["plain.txt", "Grüße.txt"] {
-        c.create_file(d, name).unwrap();
+        c.create_file(d, name, FileOptions::new()).unwrap();
     }
     let path = dir.path().join("out.zip");
     c.export(&path, Archive::Zip, Id::ROOT).unwrap();
@@ -939,7 +940,7 @@ fn import_zip_checks_the_target_first() {
     damaged.push(("overlap", z));
     for (what, zip) in damaged {
         let c = exchange_container(dir.path(), &format!("{what}.amqhora"), options());
-        let f = c.create_file(Id::ROOT, "f").unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
         let path = dir.path().join("a.zip");
         fs::write(&path, zip).unwrap();
         let before = c.maintenance().dump().unwrap();
@@ -990,7 +991,7 @@ fn export_names_differing_in_simple_case() {
         let dir = tempfile::tempdir().unwrap();
         let c = exchange_container(dir.path(), "c.amqhora", options());
         for name in pair {
-            c.create_file(Id::ROOT, name).unwrap();
+            c.create_file(Id::ROOT, name, FileOptions::new()).unwrap();
         }
         let r = c.export(dir.path().join("out"), Archive::Folder, Id::ROOT);
         assert!(matches!(r, Err(Error::UnportableName(_))), "{pair:?}: {r:?}");
@@ -1006,7 +1007,7 @@ fn import_name_that_is_not_utf8() {
     use V::*;
     let dir = tempfile::tempdir().unwrap();
     let c = exchange_container(dir.path(), "c.amqhora", options());
-    let file = c.create_file(Id::ROOT, "zz").unwrap();
+    let file = c.create_file(Id::ROOT, "zz", FileOptions::new()).unwrap();
     let missing: Id = "7f000000000000000000000000000009".parse().unwrap();
     let path = dir.path().join("bad.sqlar");
     // in the order of names: "A\xff", "zz" (taken), "\xff"
@@ -1091,10 +1092,10 @@ fn zip_export_bytes_are_stable() {
         (Id::ROOT, "long.txt", text),
         (Id::ROOT, "long noise.bin", noise(300_000)),
     ] {
-        let f = c.create_file(parent, name).unwrap();
-        c.write(f, &content, "x/y", VersionOptions::new()).unwrap();
+        let f = c.create_file(parent, name, FileOptions::new()).unwrap();
+        c.write(f, &content, VersionOptions::new().media_type("x/y")).unwrap();
     }
-    c.create_file(Id::ROOT, "no content").unwrap();
+    c.create_file(Id::ROOT, "no content", FileOptions::new()).unwrap();
     let out = dir.path().join("out.zip");
     c.export(&out, Archive::Zip, Id::ROOT).unwrap();
     let digest = Sha256::digest(fs::read(&out).unwrap());
@@ -1109,8 +1110,8 @@ fn zip_export_of_damaged_content() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("c.amqhora");
     let c = exchange_container(dir.path(), "c.amqhora", options());
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, "abcd".repeat(100).as_bytes(), "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, "abcd".repeat(100).as_bytes(), VersionOptions::new().media_type("text/plain")).unwrap();
     c.close().unwrap();
     common::raw_sql(&path, "UPDATE blob_chunks SET data = CAST('abce' AS BLOB) WHERE seq = 99");
     let c = Container::open(&path, options()).unwrap();

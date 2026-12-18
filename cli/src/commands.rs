@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use amqhora::{Code, Container, CreateOptions, Id, Info, Node, Version, VersionOptions};
+use amqhora::{Code, Container, Content, CreateOptions, Id, Info, Node, Version, VersionOptions};
 use serde::Serialize;
 
 use crate::args::*;
@@ -430,9 +430,9 @@ fn moved(c: &Container, source: String, id: Id) -> Result<Report, Failure> {
 }
 
 /// The options of a new version: the comment and author from `-m` and
-/// `--author` (else `AMQHORA_AUTHOR`), sealed if `sealed`.
-pub fn version_options(a: &CpArgs, sealed: bool) -> VersionOptions {
-    let mut options = VersionOptions::new().sealed(sealed);
+/// `--author` (else `AMQHORA_AUTHOR`), sealed as `sealing` says.
+pub fn version_options(a: &CpArgs, sealing: amqhora::Sealing) -> VersionOptions<'static> {
+    let mut options = VersionOptions::new().sealing(sealing);
     if let Some(m) = &a.message {
         options = options.comment(m.clone());
     }
@@ -708,8 +708,10 @@ fn cp_located(c: &Container, file: &Path, a: CpArgs, locations: Vec<paths::Locat
                 .collect();
             match dest {
                 Location::Host(local) => {
-                    if a.message.is_some() || a.author.is_some() {
-                        return Err(Failure::usage("-m and --author apply only when copying into the container"));
+                    if a.message.is_some() || a.author.is_some() || a.allow_plain {
+                        return Err(Failure::usage(
+                            "-m, --author and --allow-plain apply only when copying into the container",
+                        ));
                     }
                     content::get(c, file, &a, &sources, local)
                 }
@@ -747,7 +749,7 @@ struct Copied {
 #[serde(tag = "action", rename_all = "lowercase")]
 enum CopyAction {
     Copied,
-    Updated { version: String, size: u64, media_type: String, same_content: bool, sealed: bool, unsealed: bool },
+    Updated { version: String, size: u64, media_type: String, same_content: bool, sealed: bool },
     Unchanged,
 }
 
@@ -756,10 +758,9 @@ impl Copied {
     fn text(&self) -> Option<String> {
         match &self.action {
             CopyAction::Copied => None,
-            CopyAction::Updated { version, size, same_content, unsealed, .. } => {
+            CopyAction::Updated { version, size, same_content, .. } => {
                 let same = if *same_content { " (same content as before)" } else { "" };
-                let plain = if *unsealed { " (not sealed)" } else { "" };
-                Some(format!("updated {}: version {version}, {size} bytes{same}{plain}\n", self.path))
+                Some(format!("updated {}: version {version}, {size} bytes{same}\n", self.path))
             }
             CopyAction::Unchanged => Some(format!("unchanged {}: neither file has content\n", self.path)),
         }
@@ -834,10 +835,12 @@ fn replace(c: &Container, a: &CpArgs, src: &Node, source: &str, target: &Node, p
         (None, None) => return Ok(copied(CopyAction::Unchanged)),
     };
     let sealing = seal_version(c, a, previous.as_ref(), from.as_ref(), path)?;
-    let options = version_options(a, sealing.sealed);
+    let options = version_options(a, sealing);
     // without a head the reader is empty
     let reader = c.open_reader(src.id, amqhora::ReadOptions::new()).map_err(|e| Failure::from(e).at(source))?;
-    let version = c.write_from(target.id, reader, &media_type, options).map_err(|e| Failure::from(e).at(path))?;
+    let version = c
+        .write(target.id, Content::stream(reader), options.media_type(&media_type))
+        .map_err(|e| Failure::from(e).at(path))?;
     let v = c.version(version)?;
     let same_content = previous.as_ref().is_some_and(|p| p.hash == v.hash);
     Ok(copied(CopyAction::Updated {
@@ -846,59 +849,60 @@ fn replace(c: &Container, a: &CpArgs, src: &Node, source: &str, target: &Node, p
         media_type: v.media_type,
         same_content,
         sealed: v.sealed,
-        unsealed: sealing.unsealed,
     }))
 }
 
-/// How a new version is written.
-#[derive(Clone, Copy)]
-pub struct Sealing {
-    /// Whether it is sealed.
-    pub sealed: bool,
-    /// Whether it is plain though the version it follows is sealed: no key
-    /// was at hand.
-    pub unsealed: bool,
-}
-
-/// Whether a new version is sealed ("seal if unlocked, else plain"): with
-/// `--seal` or `--seal-content` always, which needs the key; if the content
-/// it copies (`from`) is sealed, which needs the key to be read at all; and
-/// if the version it follows is sealed and the key is at hand (the
-/// container is unlocked, or unlocks with the secret given or at a prompt).
-/// Without the key it is plain, and a warning on stderr says so. `path`
-/// names the file in messages.
+/// How `cp` seals a new version: [`sealing`] with `--seal` or
+/// `--seal-content` and `--allow-plain`.
 pub fn seal_version(
     c: &Container,
     a: &CpArgs,
     previous: Option<&Version>,
     from: Option<&Version>,
     path: &str,
-) -> Result<Sealing, Failure> {
+) -> Result<amqhora::Sealing, Failure> {
+    sealing(c, a.seal || a.seal_content, a.allow_plain, previous, from, path)
+}
+
+/// How a new version is sealed (SPECIFICATION 2.11; sealing is sticky):
+/// with `seal` always, which needs the key; with `allow_plain` never; else
+/// if the content it copies (`from`) is sealed, and otherwise like the
+/// version it follows (`previous`). Reading sealed content (`from`) and
+/// sealing need the key: unlocked here as [`crate::unlock::need`] does, so
+/// that a sealed current version without a way to unlock fails with
+/// `LOCKED` before anything is read. `path` names the file in messages.
+pub fn sealing(
+    c: &Container,
+    seal: bool,
+    allow_plain: bool,
+    previous: Option<&Version>,
+    from: Option<&Version>,
+    path: &str,
+) -> Result<amqhora::Sealing, Failure> {
+    use amqhora::Sealing;
     let need = |reason| crate::unlock::need(c, reason).map_err(|f| f.at(path));
-    if a.seal || a.seal_content {
-        need("sealing needs the key")?;
-    } else if from.is_some_and(|v| v.sealed) {
+    if from.is_some_and(|v| v.sealed) {
         need("the content to copy is sealed, which needs the key")?;
-    } else if previous.is_some_and(|v| v.sealed) {
-        let reason = "the content is sealed; a new version is sealed too if the key is at hand";
-        if !crate::unlock::at_hand(c, reason).map_err(|f| f.at(path))? {
-            warn_unsealed(path);
-            return Ok(Sealing { sealed: false, unsealed: true });
-        }
-    } else {
-        return Ok(Sealing { sealed: false, unsealed: false });
     }
-    Ok(Sealing { sealed: true, unsealed: false })
+    if seal {
+        need("sealing needs the key")?;
+        return Ok(Sealing::Sealed);
+    }
+    if allow_plain {
+        return Ok(Sealing::Plain);
+    }
+    if from.is_some_and(|v| v.sealed) {
+        return Ok(Sealing::Sealed);
+    }
+    if previous.is_some_and(|v| v.sealed) {
+        need(SEALED_CURRENT)?;
+    }
+    Ok(Sealing::LikeCurrent)
 }
 
-/// The warning of a version written plain after a sealed one.
-pub const UNSEALED: &str = "the version before is sealed, but no key is at hand: this version is not sealed; \
-                            give --password-file or --unlock-key-file to seal it";
-
-/// Says on stderr that the new version of `path` is not sealed.
-pub fn warn_unsealed(path: &str) {
-    eprintln!("amqhora: warning: {}: {UNSEALED}", crate::output::shown(path));
-}
+/// Why a new version of sealed content needs the key.
+pub const SEALED_CURRENT: &str = "the current version is sealed, and so is a new one, which needs the key \
+                                  (--allow-plain writes it plain)";
 
 pub fn mv(c: &Container, file: &Path, a: MvArgs) -> Result<Report, Failure> {
     use paths::Location;
@@ -972,6 +976,7 @@ fn mv_across(
         parents: false,
         seal: false,
         seal_content: false,
+        allow_plain: false,
     };
     let (text, copied) = match cp(c, file, args, vec![from.clone(), to])? {
         Report::Done { text, json } => (text, json),

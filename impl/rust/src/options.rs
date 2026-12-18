@@ -24,7 +24,9 @@ pub(crate) const MAX_ARGON2_MEMORY_KIB: u32 = 1 << 20;
 pub(crate) const MAX_ARGON2_PASSES: u32 = 16;
 
 /// Options of [`Container::open`](crate::Container::open); also part of
-/// [`CreateOptions`].
+/// [`CreateOptions`]. Tests and benchmarks fix the clock, the ID source, the
+/// random source and the Argon2id cost through `amqhora::testing` (the
+/// `testing` feature).
 #[derive(Clone, Default)]
 pub struct OpenOptions {
     pub(crate) clock: Option<Arc<dyn Clock>>,
@@ -49,40 +51,10 @@ impl fmt::Debug for OpenOptions {
 }
 
 impl OpenOptions {
-    /// The defaults: the system clock, UUIDv7 IDs, the system's random numbers.
+    /// The defaults: the system clock, UUIDv7 IDs, the system's random
+    /// numbers, the default Argon2id cost; neither full sync nor read-only.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Sets the clock (default: [`SystemClock`]).
-    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
-        self.clock = Some(clock);
-        self
-    }
-
-    /// Sets the source of new IDs (default: [`UuidV7Source`] with the
-    /// container's clock). Creating a container takes its first ID for the
-    /// container's.
-    pub fn id_source(mut self, ids: Arc<dyn IdSource>) -> Self {
-        self.ids = Some(ids);
-        self
-    }
-
-    /// Sets the source of random bytes: data keys, salts and nonces (default:
-    /// [`OsRandom`]).
-    pub fn random(mut self, random: Arc<dyn RandomSource>) -> Self {
-        self.random = Some(random);
-        self
-    }
-
-    /// Sets the cost of new passwords: memory in KiB (8 to 1,048,576) and
-    /// passes (1 to 16), the range every reader accepts (rule R10). Lower it
-    /// only for tests; the cost is stored with each password, so any reader
-    /// can unlock. A value out of range makes creating or opening fail with
-    /// [`Error::InvalidArgument`].
-    pub fn argon2(mut self, memory_kib: u32, passes: u32) -> Self {
-        self.argon2 = Some((memory_kib, passes));
-        self
     }
 
     /// Makes every commit reach the disk itself on macOS and iOS, not only
@@ -160,7 +132,7 @@ impl Default for CreateOptions {
 }
 
 impl From<OpenOptions> for CreateOptions {
-    /// The defaults with the clock, sources and Argon2id cost of `open`.
+    /// The defaults with the settings of `open`.
     fn from(open: OpenOptions) -> Self {
         CreateOptions {
             open,
@@ -200,8 +172,7 @@ impl CreateOptions {
 }
 
 /// How [`Container::create_folder_with`](crate::Container::create_folder_with)
-/// and [`Container::create_file_with`](crate::Container::create_file_with)
-/// create a node.
+/// creates a folder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NodeOptions {
     pub(crate) sealed_name: bool,
@@ -213,7 +184,7 @@ impl NodeOptions {
         Self::default()
     }
 
-    /// Seals the new node's name, and every later one: it needs the
+    /// Seals the new folder's name, and every later one: it needs the
     /// container unlocked (`NOT_ENCRYPTED` without any key, `LOCKED`).
     pub fn sealed_name(mut self, sealed: bool) -> Self {
         self.sealed_name = sealed;

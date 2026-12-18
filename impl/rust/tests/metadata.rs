@@ -7,14 +7,15 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use amqhora::testing::OpenOptionsExt;
 use amqhora::{
-    CheckOptions, CleanCopyOptions, Code, Container, CreateOptions, DEFAULT_SEARCH_LIMIT, Id, MAX_SEARCH_LIMIT,
-    OpenOptions, PROPERTY_PURPOSE, PROPERTY_TAGS, PROPERTY_TITLE, VersionOptions,
+    CheckOptions, CleanCopyOptions, Code, Container, CreateOptions, DEFAULT_SEARCH_LIMIT, FileOptions, Id,
+    MAX_SEARCH_LIMIT, OpenOptions, PROPERTY_PURPOSE, PROPERTY_TAGS, PROPERTY_TITLE, VersionOptions,
 };
 use common::{ScriptedClock, code, new_container, open, raw_sql, temp_path};
 
 fn write(c: &Container, file: Id, content: &[u8], media_type: &str) -> Id {
-    c.write(file, content, media_type, VersionOptions::new()).unwrap()
+    c.write(file, content, VersionOptions::new().media_type(media_type)).unwrap()
 }
 
 /// The paths of a query's hits.
@@ -31,7 +32,7 @@ fn sorted(mut v: Vec<String>) -> Vec<String> {
 fn node_properties_change_no_node() {
     let (c, _t) = new_container();
     let props = c.node_properties();
-    let f = c.create_file(Id::ROOT, "a.txt").unwrap();
+    let f = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
     let before = c.node(f).unwrap();
     props.set(f, PROPERTY_TITLE, "A title").unwrap();
     props.set(f, PROPERTY_TAGS, r#"["invoice","2026"]"#).unwrap();
@@ -63,7 +64,7 @@ fn node_properties_change_no_node() {
 fn node_property_checks() {
     let (c, _t) = new_container();
     let props = c.node_properties();
-    let f = c.create_file(Id::ROOT, "a.txt").unwrap();
+    let f = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
     let missing = Id::parse("0000000000000000000000000000ffff").unwrap();
     let (k255, k256) = ("k".repeat(255), "k".repeat(256));
     let (v64k, v64k1) = ("v".repeat(65536), "v".repeat(65537));
@@ -90,7 +91,7 @@ fn node_property_checks() {
 fn node_properties_that_are_not_text() {
     let t = temp_path("p.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-    let f = c.create_file(Id::ROOT, "a.txt").unwrap();
+    let f = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
     c.close().unwrap();
     let n = f.hex();
     raw_sql(
@@ -218,7 +219,7 @@ const CHECK_FINDS: [&str; 4] = [
 fn search() {
     let (c, _t) = new_container();
     let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
-    let f = c.create_file(docs, "notes.md").unwrap();
+    let f = c.create_file(docs, "notes.md", FileOptions::new()).unwrap();
     let v = write(&c, f, b"Meeting about the invoice", "text/markdown; charset=utf-8");
     c.node_properties().set(docs, PROPERTY_PURPOSE, "Where Café Über keeps its papers").unwrap();
     let hits = c.search().query("invoice", 10).unwrap();
@@ -260,7 +261,7 @@ fn search() {
 fn search_indexes_only_plain_text_content() {
     let (c, _t) = new_container();
     let add = |name: &str, media_type: &str, content: &[u8]| {
-        let f = c.create_file(Id::ROOT, name).unwrap();
+        let f = c.create_file(Id::ROOT, name, FileOptions::new()).unwrap();
         write(&c, f, content, media_type);
     };
     add("json", "application/ld+json", br#"{"word": "needle"}"#);
@@ -280,7 +281,7 @@ fn search_indexes_only_plain_text_content() {
 fn damaged_search_index_is_rebuilt() {
     let t = temp_path("s.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-    let f = c.create_file(Id::ROOT, "report.txt").unwrap();
+    let f = c.create_file(Id::ROOT, "report.txt", FileOptions::new()).unwrap();
     write(&c, f, b"quarterly figures", "text/plain");
     assert_eq!(search_paths(&c, "figures").len(), 1);
     c.close().unwrap();
@@ -305,7 +306,7 @@ fn damaged_search_index_is_rebuilt() {
 #[test]
 fn search_index_written_by_another_connection_is_rebuilt() {
     let (c, t) = new_container();
-    c.create_file(Id::ROOT, "report.txt").unwrap();
+    c.create_file(Id::ROOT, "report.txt", FileOptions::new()).unwrap();
     c.search().refresh().unwrap();
     raw_sql(&t.path, "INSERT INTO cache_search (name, node_id) VALUES ('ghost', x'0000000000000000000000000000dead')");
     assert!(search_paths(&c, "ghost").is_empty());
@@ -315,7 +316,7 @@ fn search_index_written_by_another_connection_is_rebuilt() {
 #[test]
 fn clean_copy_leaves_the_search_index_out() {
     let (c, t) = new_container();
-    let f = c.create_file(Id::ROOT, "secret.txt").unwrap();
+    let f = c.create_file(Id::ROOT, "secret.txt", FileOptions::new()).unwrap();
     write(&c, f, b"password hunter2", "text/plain");
     c.search().refresh().unwrap();
     raw_sql(&t.path, "CREATE TABLE cache_thumbs (k TEXT); CREATE INDEX cache_thumbs_k ON cache_thumbs(k)");
@@ -335,7 +336,7 @@ fn clean_copy_leaves_the_search_index_out() {
 fn quick_check_with_a_virtual_table_still_finds_damage() {
     let t = temp_path("s.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-    c.create_file(Id::ROOT, "a.txt").unwrap();
+    c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
     c.search().refresh().unwrap();
     c.close().unwrap();
     raw_sql(&t.path, "PRAGMA ignore_check_constraints = ON; UPDATE nodes SET is_writable = 5 WHERE type = 'file'");
@@ -377,7 +378,7 @@ fn merge_the_extension_register() {
 #[test]
 fn search_index_damaged_by_another_connection_is_rebuilt() {
     let (c, t) = new_container();
-    let f = c.create_file(Id::ROOT, "report.txt").unwrap();
+    let f = c.create_file(Id::ROOT, "report.txt", FileOptions::new()).unwrap();
     write(&c, f, b"quarterly figures", "text/plain");
     assert_eq!(search_paths(&c, "figures"), ["report.txt"]);
     raw_sql(&t.path, "UPDATE cache_search_data SET block = x'ffffffffffffffff' WHERE id > 1");
@@ -395,7 +396,7 @@ fn search_index_damaged_by_another_connection_is_rebuilt() {
 fn check_does_not_read_an_untrusted_index() {
     let t = temp_path("s.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-    let f = c.create_file(Id::ROOT, "report.txt").unwrap();
+    let f = c.create_file(Id::ROOT, "report.txt", FileOptions::new()).unwrap();
     write(&c, f, b"quarterly figures", "text/plain");
     c.search().refresh().unwrap();
     c.close().unwrap();

@@ -22,7 +22,7 @@ type openOptions struct {
 	ids                      IDSource
 	random                   io.Reader
 	argonMemory, argonPasses uint32
-	argonSet                 bool // by WithArgon2, checked by check
+	argonSet                 bool // by withArgon2, checked by check
 	fullSync                 bool
 	readOnly                 bool // ReadOnly; Open only
 }
@@ -57,25 +57,6 @@ func (f openOnly) applyOpen(o *openOptions) { f(o) }
 // too, and WithWAL is refused.
 func ReadOnly() OpenOption { return openOnly(func(o *openOptions) { o.readOnly = true }) }
 
-// WithClock sets the clock (default: SystemClock).
-func WithClock(c Clock) Option {
-	return sharedOption(func(o *openOptions) {
-		if c != nil {
-			o.clock = c
-		}
-	})
-}
-
-// WithIDSource sets the source of new IDs (default: UUIDv7Source with the
-// container's clock).
-func WithIDSource(s IDSource) Option {
-	return sharedOption(func(o *openOptions) {
-		if s != nil {
-			o.ids = s
-		}
-	})
-}
-
 // WithCreatedBy sets meta.created_by of a new container (default:
 // "amqhora-go <PackageVersion>").
 func WithCreatedBy(s string) CreateOption {
@@ -93,27 +74,6 @@ func WithDocumentType(s string) CreateOption {
 	return createOnly(func(o *createOptions) { o.documentType = s })
 }
 
-// WithRandom sets the source of random bytes: data keys, salts and nonces
-// (default: crypto/rand). Replaceable so tests can expect exact results.
-func WithRandom(r io.Reader) Option {
-	return sharedOption(func(o *openOptions) {
-		if r != nil {
-			o.random = r
-		}
-	})
-}
-
-// WithArgon2 sets the cost of new passwords: memory in KiB, 8 to 1,048,576
-// (1 GiB), and passes, 1 to 16 (default DefaultArgon2MemoryKiB,
-// DefaultArgon2Passes): what every reader accepts. Create and Open return a
-// plain error for values outside. Lower it only for tests; the cost is stored
-// with each password, so any reader can unlock.
-func WithArgon2(memoryKiB, passes uint32) Option {
-	return sharedOption(func(o *openOptions) {
-		o.argonMemory, o.argonPasses, o.argonSet = memoryKiB, passes, true
-	})
-}
-
 // WithFullSync makes every commit reach the disk itself on macOS and iOS,
 // not only the drive's cache (PRAGMA fullfsync and checkpoint_fullfsync):
 // there a plain fsync leaves the data in the drive's cache, where a power
@@ -122,6 +82,51 @@ func WithArgon2(memoryKiB, passes uint32) Option {
 // as in SQLite. The connections of OpenAppDB get the same setting.
 func WithFullSync(on bool) Option {
 	return sharedOption(func(o *openOptions) { o.fullSync = on })
+}
+
+// withClock, withIDSource, withRandom and withArgon2 fix what a container
+// otherwise takes from the system, so that tests and benchmarks get the same
+// bytes on every run. Package amqhoratest exports them (hooks.go); apps keep
+// the defaults.
+
+// withClock sets the clock (default: SystemClock).
+func withClock(c Clock) Option {
+	return sharedOption(func(o *openOptions) {
+		if c != nil {
+			o.clock = c
+		}
+	})
+}
+
+// withIDSource sets the source of new IDs (default: UUIDv7Source with the
+// container's clock).
+func withIDSource(s IDSource) Option {
+	return sharedOption(func(o *openOptions) {
+		if s != nil {
+			o.ids = s
+		}
+	})
+}
+
+// withRandom sets the source of random bytes: data keys, salts and nonces
+// (default: crypto/rand).
+func withRandom(r io.Reader) Option {
+	return sharedOption(func(o *openOptions) {
+		if r != nil {
+			o.random = r
+		}
+	})
+}
+
+// withArgon2 sets the cost of new passwords: memory in KiB, 8 to 1,048,576
+// (1 GiB), and passes, 1 to 16 (default DefaultArgon2MemoryKiB,
+// DefaultArgon2Passes): what every reader accepts. Create and Open return a
+// plain error for values outside. The cost is stored with each password, so
+// any reader can unlock.
+func withArgon2(memoryKiB, passes uint32) Option {
+	return sharedOption(func(o *openOptions) {
+		o.argonMemory, o.argonPasses, o.argonSet = memoryKiB, passes, true
+	})
 }
 
 // check returns an error matching ErrInvalidArgument for an option out of

@@ -20,7 +20,7 @@ func TestSearchUnderTheR10Settings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Write(ctx, f, []byte("hello world"), "text/plain"); err != nil {
+	if _, err := c.Write(ctx, f, Bytes([]byte("hello world")), WithMediaType("text/plain")); err != nil {
 		t.Fatal(err)
 	}
 	var trusted int

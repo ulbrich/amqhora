@@ -19,14 +19,14 @@ import (
 // that no wrapping holds, nor reports a sealed value as CORRUPT.
 func TestStaleDataKeyIsLocked(t *testing.T) {
 	ctx, at := mergeFixture(t)
-	argon := WithArgon2(8, 1)
+	argon := withArgon2(8, 1)
 	path := at("x.amqhora")
 	keyOf := func(b byte) []byte { return bytes.Repeat([]byte{b}, DataKeySize) }
 	a := get[*Container](t)(Create(ctx, path, argon))
 	defer a.Close()
 	get[ID](t)(a.Encryption().AddKey(ctx, keyOf(1), ""))
 	f := get[ID](t)(a.CreateFile(ctx, RootID, "f"))
-	sealedName := get[ID](t)(a.CreateFile(ctx, RootID, "hidden", SealedName()))
+	sealedName := get[ID](t)(a.CreateFile(ctx, RootID, "hidden", WithSealedName()))
 	b := get[*Container](t)(Open(ctx, path, argon))
 	defer b.Close()
 	ok(t, b.Encryption().UnlockWithKey(ctx, keyOf(1)))
@@ -34,7 +34,8 @@ func TestStaleDataKeyIsLocked(t *testing.T) {
 	// rekey on b, then a writes sealed content
 	get[ID](t)(b.Encryption().RekeyWithKey(ctx, keyOf(2), ""))
 	before := totalChanges(t, ctx, a)
-	if _, err := a.Write(ctx, f, []byte("secret"), "text/plain", Sealed()); !errors.Is(err, ErrLocked) {
+	if _, err := a.Write(ctx, f, Bytes([]byte("secret")), WithMediaType("text/plain"),
+		WithSealing(SealingSealed)); !errors.Is(err, ErrLocked) {
 		t.Fatalf("write with a stale key: %v", err)
 	}
 	if a.Encryption().IsUnlocked() {
@@ -94,14 +95,15 @@ func TestStaleDataKeyIsLocked(t *testing.T) {
 // read the values as while locked, never as CORRUPT.
 func TestStaleKeyBetweenLockAndRead(t *testing.T) {
 	ctx, at := mergeFixture(t)
-	argon := WithArgon2(8, 1)
+	argon := withArgon2(8, 1)
 	path := at("x.amqhora")
 	keyOf := func(b byte) []byte { return bytes.Repeat([]byte{b}, DataKeySize) }
 	a := get[*Container](t)(Create(ctx, path, argon))
 	defer a.Close()
 	get[ID](t)(a.Encryption().AddKey(ctx, keyOf(1), ""))
-	hidden := get[ID](t)(a.CreateFile(ctx, RootID, "hidden", SealedName()))
-	v := get[ID](t)(a.Write(ctx, hidden, []byte("secret"), "text/plain", Sealed(),
+	hidden := get[ID](t)(a.CreateFile(ctx, RootID, "hidden", WithSealedName()))
+	v := get[ID](t)(a.Write(ctx, hidden, Bytes([]byte("secret")), WithMediaType("text/plain"),
+		WithSealing(SealingSealed),
 		WithComment("a comment"), WithAuthor("Jane")))
 	b := get[*Container](t)(Open(ctx, path, argon))
 	defer b.Close()
@@ -162,7 +164,7 @@ func TestMergeRefusesAChunkOfTheWrongLength(t *testing.T) {
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
 	a := copyOf(t, ctx, c, at("a.amqhora"))
 	b := copyOf(t, ctx, c, at("b.amqhora"))
-	get[ID](t)(b.Write(ctx, f, []byte("only in b, stored raw"), "text/plain"))
+	get[ID](t)(b.Write(ctx, f, Bytes([]byte("only in b, stored raw")), WithMediaType("text/plain")))
 	damage(t, ctx, b, "UPDATE blob_chunks SET data = substr(data, 1, 3)")
 	before := totalChanges(t, ctx, a)
 	if _, err := a.Merge(ctx, b); !errors.Is(err, ErrCorrupt) {
@@ -214,7 +216,7 @@ func TestPanicWipesANewDataKey(t *testing.T) {
 
 	// the data key and its ID, then the nonce of the wrapping panics
 	random := &panickingRandom{reads: 2}
-	c := get[*Container](t)(Create(ctx, Memory, WithRandom(io.Reader(random))))
+	c := get[*Container](t)(Create(ctx, Memory, withRandom(io.Reader(random))))
 	defer c.Close()
 	expectPanic(func() { _, _ = c.Encryption().AddKey(ctx, bytes.Repeat([]byte{1}, DataKeySize), "") })
 	if len(made) != 1 || !wiped(made[0]) || c.Encryption().IsUnlocked() {
@@ -237,7 +239,7 @@ func TestMissingBlobRowIsCorrupt(t *testing.T) {
 	c := get[*Container](t)(Create(ctx, Memory))
 	defer c.Close()
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
-	get[ID](t)(c.Write(ctx, f, []byte("content"), "text/plain"))
+	get[ID](t)(c.Write(ctx, f, Bytes([]byte("content")), WithMediaType("text/plain")))
 	damage(t, ctx, c, "DELETE FROM blob_chunks", "DELETE FROM blobs")
 	if _, err := c.Read(ctx, f); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("read: %v", err)
@@ -314,13 +316,15 @@ func TestNoZeroNonceAfterAPanic(t *testing.T) {
 	ctx := context.Background()
 	random := &panicSwitch{ids: NewUUIDv7Source(SystemClock{})}
 	ids := &panicSwitch{ids: NewUUIDv7Source(SystemClock{})}
-	c := get[*Container](t)(Create(ctx, Memory, WithArgon2(8, 1), WithRandom(random), WithIDSource(ids)))
+	c := get[*Container](t)(Create(ctx, Memory, withArgon2(8, 1), withRandom(random), withIDSource(ids)))
 	defer c.Close()
 	get[ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
-	sealed := []VersionOption{Sealed(), WithComment("c"), WithAuthor("a")}
-	fileOpts := []FileOption{SealedName(), Sealed(), WithComment("c"), WithAuthor("a")}
-	f := get[ID](t)(c.CreateFile(ctx, RootID, "f", SealedName()))
-	get[ID](t)(c.Write(ctx, f, []byte("v1"), "text/plain"))
+	sealed := []VersionOption{WithSealing(SealingSealed), WithComment("c"), WithAuthor("a"),
+		WithMediaType("text/plain")}
+	fileOpts := []FileOption{WithSealedName(), WithSealing(SealingSealed), WithComment("c"), WithAuthor("a"),
+		WithMediaType("text/plain")}
+	f := get[ID](t)(c.CreateFile(ctx, RootID, "f", WithSealedName()))
+	get[ID](t)(c.Write(ctx, f, Bytes([]byte("v1")), WithMediaType("text/plain")))
 	expectPanic := func(what string, f func()) {
 		t.Helper()
 		defer func() {
@@ -332,25 +336,28 @@ func TestNoZeroNonceAfterAPanic(t *testing.T) {
 	}
 	// in the random source, while sealing in a write transaction
 	random.on.Store(true)
-	expectPanic("seal", func() { _, _ = c.Write(ctx, f, []byte("v2"), "text/plain", sealed...) })
+	expectPanic("seal", func() { _, _ = c.Write(ctx, f, Bytes([]byte("v2")), sealed...) })
 	expectPanic("seal a container", func() { _ = c.Encryption().Seal(ctx, RootID) })
 	random.on.Store(false)
 	// in the ID source, with the lock held
 	ids.on.Store(true)
-	expectPanic("ids", func() { _, _ = c.CreateFolder(ctx, RootID, "d", SealedName()) })
+	expectPanic("ids", func() { _, _ = c.CreateFolder(ctx, RootID, "d", WithSealedName()) })
 	ids.on.Store(false)
 	// in a reader while content is staged, after the first checks
-	expectPanic("CreateFileFrom", func() { _, _ = c.CreateFileFrom(ctx, RootID, "g", panicReader{}, "text/plain", fileOpts...) })
-	expectPanic("WriteFrom", func() { _, _ = c.WriteFrom(ctx, f, panicReader{}, "text/plain", sealed...) })
+	expectPanic("streamed CreateFile", func() {
+		_, _ = c.CreateFile(ctx, RootID, "g", append([]FileOption{WithContent(Stream(panicReader{}))}, fileOpts...)...)
+	})
+	expectPanic("streamed Write", func() { _, _ = c.Write(ctx, f, Stream(panicReader{}), sealed...) })
 	// in a signer
 	_, key, _ := ed25519.GenerateKey(bytes.NewReader(bytes.Repeat([]byte{1}, 64)))
 	head := get[Node](t)(c.Node(ctx, f)).Head
 	expectPanic("sign", func() { _, _ = c.Signatures().SignVersion(ctx, f, *head, panicSigner{key}, "") })
 
-	g := get[ID](t)(c.CreateFile(ctx, RootID, "g", SealedName()))
-	get[ID](t)(c.Write(ctx, g, []byte("content"), "text/plain", sealed...))
-	get[ID](t)(c.WriteFrom(ctx, f, bytes.NewReader([]byte("streamed")), "text/plain", sealed...))
-	get[ID](t)(c.CreateFileFrom(ctx, RootID, "h", bytes.NewReader([]byte("streamed")), "text/plain", fileOpts...))
+	g := get[ID](t)(c.CreateFile(ctx, RootID, "g", WithSealedName()))
+	get[ID](t)(c.Write(ctx, g, Bytes([]byte("content")), sealed...))
+	get[ID](t)(c.Write(ctx, f, Stream(bytes.NewReader([]byte("streamed"))), sealed...))
+	get[ID](t)(c.CreateFile(ctx, RootID, "h",
+		append([]FileOption{WithContent(Stream(bytes.NewReader([]byte("streamed"))))}, fileOpts...)...))
 	if err := c.Previews().Set(ctx, g, []byte("\x89PNG\r\n\x1a\nimage"), 64); err != nil {
 		t.Fatal(err)
 	}

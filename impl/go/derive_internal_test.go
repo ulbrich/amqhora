@@ -43,7 +43,7 @@ func TestPasswordIsDerivedOnceWithoutTheLock(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "c.amqhora")
 	random := &streamRandom{}
-	c, err := Create(ctx, path, WithArgon2(8, 1), WithRandom(random))
+	c, err := Create(ctx, path, withArgon2(8, 1), withRandom(random))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,8 @@ func TestPasswordIsDerivedOnceWithoutTheLock(t *testing.T) {
 
 	// sealed: a name, content of one chunk, a comment, an author, a preview
 	file := must[ID](t)(c.CreateFile(ctx, RootID, "f"))
-	must[ID](t)(c.Write(ctx, file, []byte("content"), "text/plain", WithComment("c"), WithAuthor("b")))
+	must[ID](t)(c.Write(ctx, file, Bytes([]byte("content")), WithMediaType("text/plain"), WithComment("c"),
+		WithAuthor("b")))
 	png := append([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"), make([]byte, 40)...)
 	if err := c.Previews().Set(ctx, file, png, 64); err != nil {
 		t.Fatal(err)
@@ -170,7 +171,7 @@ func TestPasswordIsDerivedOnceWithoutTheLock(t *testing.T) {
 func TestAddPasswordRereadsTheDataKey(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "c.amqhora")
-	argon := WithArgon2(8, 1)
+	argon := withArgon2(8, 1)
 	c := must[*Container](t)(Create(ctx, path, argon))
 	defer c.Close()
 	must[ID](t)(c.Encryption().AddPassword(ctx, "one", ""))

@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use amqhora::{Code, Container, CreateOptions, Id, IdSource, OpenOptions, VersionOptions};
+use amqhora::testing::OpenOptionsExt;
+use amqhora::{Code, Container, CreateOptions, FileOptions, Id, IdSource, OpenOptions, VersionOptions};
 use common::*;
 
 #[test]
@@ -43,12 +44,12 @@ fn failed_create_leaves_nothing() {
 fn failure_after_a_write_rolls_back() {
     let t = temp_path("r.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-    let f = c.create_file(Id::ROOT, "f").unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
     // Write stores the blob first, then the version fails. (Open would refuse
     // the foreign trigger, so it comes after.)
     raw_sql(&t.path, "CREATE TRIGGER fail BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT, 'boom'); END");
     let before = c.maintenance().dump().unwrap();
-    let err = c.write(f, b"content", "text/plain", VersionOptions::new()).unwrap_err();
+    let err = c.write(f, b"content", VersionOptions::new().media_type("text/plain")).unwrap_err();
     assert!(err.code().is_none(), "{err}");
     assert_eq!(c.maintenance().dump().unwrap(), before, "a failed write left changes");
     c.create_folder(Id::ROOT, "still works").unwrap();
@@ -219,8 +220,8 @@ fn damaged_file_is_corrupt() {
 fn broken_check_constraint_is_corrupt() {
     let t = temp_path("c.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-    let file = c.create_file(Id::ROOT, "a.txt").unwrap();
-    c.write(file, &[1], "text/plain", VersionOptions::new()).unwrap();
+    let file = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
+    c.write(file, &[1], VersionOptions::new().media_type("text/plain")).unwrap();
     c.close().unwrap();
     let trigger: String = rusqlite::Connection::open(&t.path)
         .unwrap()
@@ -243,7 +244,7 @@ fn broken_check_constraint_is_corrupt() {
 fn stored_text_that_is_not_utf8_is_corrupt() {
     let t = temp_path("u.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
     c.close().unwrap();
     raw_sql(&t.path, "UPDATE nodes SET name = CAST(x'ff' AS TEXT) WHERE type = 'file'");
     let c = open(&t.path).unwrap();
@@ -256,7 +257,7 @@ fn stored_text_that_is_not_utf8_is_corrupt() {
 fn a_sealed_name_reads_as_empty_while_locked() {
     let t = temp_path("s.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
     c.close().unwrap();
     raw_sql(
         &t.path,
@@ -269,7 +270,7 @@ fn a_sealed_name_reads_as_empty_while_locked() {
     assert!(n.name_sealed && n.name.is_none());
     assert_eq!(code(c.path_of(f)), Code::Locked);
     assert_eq!(code(c.node_at("a")), Code::Locked);
-    assert_eq!(code(c.create_file(Id::ROOT, "b")), Code::Locked);
+    assert_eq!(code(c.create_file(Id::ROOT, "b", FileOptions::new())), Code::Locked);
     assert_eq!(code(c.rename(f, "b")), Code::Locked);
     let dump = c.maintenance().dump().unwrap();
     assert!(dump.nodes.iter().any(|n| n.name_sealed && n.name.is_none() && n.name_mac.is_some()));
@@ -348,11 +349,11 @@ fn pruning_a_version_that_is_its_own_parent() {
     for keep in ["NULL", "9223372036854775807"] {
         let t = temp_path("p.amqhora");
         let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
         c.set_keep_copies(f, None).unwrap();
         let mut v = Vec::new();
         for k in 0..4 {
-            v.push(c.write(f, format!("v{k}").as_bytes(), "text/plain", VersionOptions::new()).unwrap());
+            v.push(c.write(f, format!("v{k}").as_bytes(), VersionOptions::new().media_type("text/plain")).unwrap());
         }
         c.close().unwrap();
         raw_sql(
@@ -364,7 +365,7 @@ fn pruning_a_version_that_is_its_own_parent() {
             ),
         );
         let c = open(&t.path).unwrap();
-        c.write(f, b"new", "text/plain", VersionOptions::new()).unwrap();
+        c.write(f, b"new", VersionOptions::new().media_type("text/plain")).unwrap();
         // which of the four versions stay
         let now: Vec<Id> = c.versions(f).unwrap().into_iter().map(|v| v.id).collect();
         kept.push(v.iter().map(|id| now.contains(id)).collect::<Vec<bool>>());
@@ -377,7 +378,7 @@ fn pruning_a_version_that_is_its_own_parent() {
 fn change_count_wraps() {
     let t = temp_path("w.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
     c.close().unwrap();
     raw_sql(&t.path, &format!("UPDATE nodes SET change_count = 9223372036854775807 WHERE id = X'{}'", f.hex()));
     let c = open(&t.path).unwrap();

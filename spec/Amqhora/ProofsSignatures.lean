@@ -263,7 +263,7 @@ theorem op_sigInv {op : Op} {s s' : State} (si : SigInv s) (h : op.apply s = .ok
     · exact si
     · unfold prune
       exact (hm (x := file) (g := fun n => { n with keepCopies := value, changedAt := now }) fun _ => rfl).removeVersions _
-  case write | writeSealed =>
+  case write =>
     obtain ⟨_, _, _, _, hv, _, rfl⟩ := writeAs_shape h
     exact si.write hv _ _ _ _ _
   case revert =>

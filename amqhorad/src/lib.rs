@@ -59,11 +59,16 @@ pub struct Config {
     /// drive's cache (`amqhora::OpenOptions::full_sync`); other systems
     /// ignore it.
     pub full_sync: bool,
+    /// Whether a new version over sealed content in a bucket without a
+    /// password is written plain, with a warning in the log; otherwise it
+    /// is refused (403), since the server cannot seal it.
+    pub allow_plain: bool,
 }
 
 impl Config {
     /// Serves `data` without keys and without SQL, in WAL mode, with four
-    /// read connections per bucket, and with full syncs on macOS.
+    /// read connections per bucket, with full syncs on macOS, and never
+    /// writing plain over sealed content.
     pub fn new(data: impl Into<PathBuf>) -> Config {
         Config {
             data: data.into(),
@@ -75,6 +80,7 @@ impl Config {
             readers: 4,
             sql_limits: SqlLimits::default(),
             full_sync: cfg!(target_vendor = "apple"),
+            allow_plain: false,
         }
     }
 }
@@ -106,6 +112,7 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
         store::Store::new(&config.data, config.wal)?
             .readers(config.readers)
             .full_sync(config.full_sync)
+            .allow_plain(config.allow_plain)
             .sql_tasks(config.sql_limits.bucket_tasks)
             .passwords(config.passwords.clone()),
     );
@@ -182,6 +189,9 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
             let res = dav.handle_with(config.filesystem(Box::new(fs)), req).await;
             if request.precondition_failed.load(std::sync::atomic::Ordering::Relaxed) {
                 return dav::status(http::StatusCode::PRECONDITION_FAILED);
+            }
+            if request.sealed.load(std::sync::atomic::Ordering::Relaxed) {
+                return dav::status(http::StatusCode::FORBIDDEN);
             }
             res.map(axum::body::Body::new)
         }

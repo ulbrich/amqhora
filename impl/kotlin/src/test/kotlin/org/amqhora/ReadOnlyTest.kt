@@ -27,7 +27,16 @@ class ReadOnlyTest {
     @Test
     fun aReadOnlyContainerReadsAndRefusesEveryChange() {
         val (c, path) = testContainer(tempPath("r.amqhora"), chunkSize = 4)
-        val f = c.use { it.createFileWithContent(Id.ROOT, "a", "text".toByteArray(), "text/plain") }
+        val f = c.use {
+            it.createFile(
+                Id.ROOT,
+                "a",
+                FileOptions(
+                    content = Content.of("text".toByteArray()),
+                    version = VersionOptions(mediaType = "text/plain"),
+                ),
+            )
+        }
         val before = Files.readAllBytes(path)
         Container.open(path, readOnly).use { r ->
             assertTrue(r.isReadOnly)
@@ -35,7 +44,9 @@ class ReadOnlyTest {
             assertEquals(listOf("a"), r.children(Id.ROOT).map { it.name })
             assertFailsWith<DatabaseException> { r.rename(f, "b") }
             assertFailsWith<DatabaseException> { r.createFolder(Id.ROOT, "x") }
-            assertFailsWith<DatabaseException> { r.write(f, "new".toByteArray(), "text/plain") }
+            assertFailsWith<DatabaseException> {
+                r.write(f, "new".toByteArray(), VersionOptions(mediaType = "text/plain"))
+            }
             assertFailsWith<DatabaseException> { r.properties.set("k", "v") }
             assertContentEquals("text".toByteArray(), r.read(f))
             assertEquals(r.maintenance.dump(), r.maintenance.dump())

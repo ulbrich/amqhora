@@ -52,6 +52,20 @@ pub struct Request {
     pub conditions: Conditions,
     /// Set when that second check fails: the answer is 412.
     pub precondition_failed: AtomicBool,
+    /// Set when a COPY or MOVE would read sealed content or a sealed name
+    /// without the bucket's password: the answer is 403 for the whole
+    /// request, not a multistatus that names the destination.
+    pub sealed: AtomicBool,
+}
+
+impl Request {
+    /// `e` as WebDAV reports it, noting a refusal of what is sealed.
+    fn copy_error(&self, e: ObjectError) -> FsError {
+        if matches!(e, ObjectError::Sealed(_)) {
+            self.sealed.store(true, Ordering::Relaxed);
+        }
+        e.into()
+    }
 }
 
 /// A COPY: dav-server makes each folder and copies each file itself; the
@@ -124,6 +138,8 @@ impl From<ObjectError> for FsError {
             ObjectError::Io(e) => io_error(&e),
             // WebDAV sends no headers to keep
             ObjectError::HeadersInSealedBucket => FsError::Forbidden,
+            ObjectError::Sealed(_) => FsError::Forbidden,
+            ObjectError::TooDeep => code_error(Some(amqhora::Code::NestedTooDeep)),
         }
     }
 }
@@ -147,17 +163,27 @@ impl From<StoreError> for FsError {
 }
 
 fn library_error(e: &amqhora::Error) -> FsError {
-    use amqhora::Code;
     if let amqhora::Error::Io(io) = e {
         return io_error(io);
     }
-    match e.code() {
+    code_error(e.code())
+}
+
+/// A broken rule of the format with `code` as WebDAV reports it; `None`
+/// for an error of the library that is not one. `Exists` is 409 for the
+/// destination of PUT, MKCOL, COPY and MOVE (dav-server's mapping).
+fn code_error(code: Option<amqhora::Code>) -> FsError {
+    use amqhora::Code;
+    match code {
         // a path through a file leads nowhere
         Some(Code::NotFound | Code::NotAFolder) => FsError::NotFound,
         Some(Code::NameTaken) => FsError::Exists,
-        Some(Code::InvalidName | Code::NotWritable | Code::NotDeletable | Code::Locked) => FsError::Forbidden,
-        Some(Code::NestedTooDeep) => FsError::PathTooLong,
+        // a path deeper than the format allows: a name it refuses
+        Some(Code::InvalidName | Code::NestedTooDeep) => FsError::Forbidden,
+        Some(Code::NotWritable | Code::NotDeletable | Code::Locked) => FsError::Forbidden,
         Some(Code::Cycle) => FsError::Forbidden,
+        // another request changed the node meanwhile: a conflict
+        Some(Code::InTrash | Code::IsHead) => FsError::Exists,
         _ => FsError::GeneralFailure,
     }
 }
@@ -680,14 +706,25 @@ impl DavFileSystem for AmqhoraFs {
                 let request = self.request.clone();
                 let path = path.clone();
                 return blocking(move || {
+                    // a copy that cannot be made makes no bucket either
+                    let folder = match &source {
+                        Some((src, from)) => {
+                            let folder = node_at(src, from)?;
+                            if deep {
+                                copies::readable(src, &folder).map_err(|e| request.copy_error(e))?;
+                            }
+                            Some(folder)
+                        }
+                        None => None,
+                    };
                     let made = store.create(&name)?;
-                    if let Some((src, from)) = source {
-                        let folder = node_at(&src, &from)?;
+                    if let (Some((src, _)), Some(folder)) = (source, folder) {
                         copies::carry(&src, &folder, &made, Id::ROOT)?;
                         if deep {
                             for child in src.reader().container.children(folder.id).map_err(|e| library_error(&e))? {
                                 let name = child.name.clone().ok_or(FsError::Forbidden)?;
-                                copies::copy_node(&src, &child, &made, Id::ROOT, &name)?;
+                                copies::copy_node(&src, &child, &made, Id::ROOT, &name)
+                                    .map_err(|e| request.copy_error(e))?;
                             }
                             if let Some(c) = &request.copying {
                                 c.mark_done(&path);
@@ -713,7 +750,7 @@ impl DavFileSystem for AmqhoraFs {
                 if let (Some((src, from)), true) = (&source, deep) {
                     // the whole folder, as one copy within a bucket
                     let folder = node_at(src, from)?;
-                    copies::copy_node(src, &folder, &b, parent.id, name)?;
+                    copies::copy_node(src, &folder, &b, parent.id, name).map_err(|e| request.copy_error(e))?;
                     if let Some(c) = &request.copying {
                         c.mark_done(&path);
                     }
@@ -779,6 +816,7 @@ impl DavFileSystem for AmqhoraFs {
             if from_key.is_empty() || to_key.is_empty() {
                 return Err(FsError::Forbidden);
             }
+            let request = self.request.clone();
             blocking(move || {
                 let parsed = objects::parse_key(&to_key)?;
                 let name = parsed.name.ok_or(FsError::Forbidden)?;
@@ -787,7 +825,7 @@ impl DavFileSystem for AmqhoraFs {
                 let parent = node_at(&dst, &parsed.folders.join("/"))?;
                 if !Arc::ptr_eq(&src, &dst) {
                     // across containers: a copy, then the source to the trash
-                    copies::move_across(&src, &node, &dst, parent.id, name)?;
+                    copies::move_across(&src, &node, &dst, parent.id, name).map_err(|e| request.copy_error(e))?;
                     return Ok(());
                 }
                 src.container.move_as(node.id, parent.id, name).map_err(|e| library_error(&e))?;
@@ -806,12 +844,14 @@ impl DavFileSystem for AmqhoraFs {
             let (Place::In(src, from_key), Place::In(dst, to_key)) = (self.place(from)?, self.place(to)?) else {
                 return Err(FsError::Forbidden);
             };
+            let request = self.request.clone();
             blocking(move || {
                 let node = node_at(&src, &from_key)?;
                 if node.kind != Kind::File {
                     return Err(FsError::Forbidden);
                 }
-                copies::copy_file(&src, &node, None, &dst, &to_key, &Replace::default(), &Conditions::default())?;
+                copies::copy_file(&src, &node, None, &dst, &to_key, &Replace::default(), &Conditions::default())
+                    .map_err(|e| request.copy_error(e))?;
                 Ok(())
             })
             .await
@@ -989,5 +1029,20 @@ mod tests {
         assert!(!under(b"ab", b"a"));
         assert_eq!(trim(b"/a/b/"), b"a/b");
         assert_eq!(trim(b"//"), b"");
+    }
+
+    // A race (a node gone to the trash, a version become the current one)
+    // is a conflict as for S3; a folder too deep is refused as a name the
+    // format refuses.
+    #[test]
+    fn codes_as_webdav_reports_them() {
+        use amqhora::Code;
+        assert_eq!(code_error(Some(Code::InTrash)), FsError::Exists);
+        assert_eq!(code_error(Some(Code::IsHead)), FsError::Exists);
+        assert_eq!(code_error(Some(Code::NestedTooDeep)), FsError::Forbidden);
+        assert_eq!(code_error(Some(Code::InvalidName)), FsError::Forbidden);
+        assert_eq!(code_error(None), FsError::GeneralFailure);
+        assert_eq!(FsError::from(ObjectError::TooDeep), FsError::Forbidden);
+        assert_eq!(FsError::from(ObjectError::Sealed("a".into())), FsError::Forbidden);
     }
 }

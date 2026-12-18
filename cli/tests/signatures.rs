@@ -6,7 +6,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use amqhora::{Ed25519Signer, Id, NodeOptions, SigningKey, VersionOptions};
+use amqhora::{Ed25519Signer, FileOptions, Id, SigningKey, VersionOptions};
 use common::{Env, host};
 use serde_json::Value;
 
@@ -230,7 +230,7 @@ fn keys_with_a_passphrase() {
 fn sign_needs_files_with_content() {
     let e = with_file();
     e.ok(&["mkdir", "/D"]);
-    e.container().create_file(Id::ROOT, "empty").unwrap();
+    e.container().create_file(Id::ROOT, "empty", FileOptions::new()).unwrap();
     let k = key("ed25519");
     e.fails(&["sign", "--key", &k, "/D"], "NOT_A_FILE");
     e.fails(&["sign", "--key", &k, "/empty"], "NOT_FOUND");
@@ -384,10 +384,11 @@ fn sealed_versions() {
     let c = e.container();
     c.encryption().add_key(&[7; 32], "test").unwrap();
     let sealed = |name: &str, options: VersionOptions| {
-        c.create_file_with_content(Id::ROOT, name, b"hidden", "text/plain", NodeOptions::new(), options).unwrap()
+        c.create_file(Id::ROOT, name, FileOptions::new().content(b"hidden").version(options.media_type("text/plain")))
+            .unwrap()
     };
-    sealed("bare", VersionOptions::new().sealed(true));
-    let f = sealed("authored", VersionOptions::new().sealed(true).author("Jane"));
+    sealed("bare", VersionOptions::new().sealing(amqhora::Sealing::Sealed));
+    let f = sealed("authored", VersionOptions::new().sealing(amqhora::Sealing::Sealed).author("Jane"));
     let head = c.node(f).unwrap().head.unwrap();
     c.signatures().sign_version(f, head, &SigningKey::from_bytes(&[9; 32]), "unlocked").unwrap();
     drop(c);

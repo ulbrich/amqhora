@@ -87,15 +87,13 @@ theorem writeAs_blob {sealed file vid content mediaType comment createdBy now s 
   op_cases h
   all_goals (refine ⟨_, ?_, h.symm⟩; rfl)
 
-theorem revert_blob {file version vid comment createdBy now s s'}
-    (h : revert file version vid comment createdBy now s = .ok s') :
-    ∃ blob mediaType, blob ∈ s.blobs ∧
+theorem revert_blob {file version vid comment createdBy sealing now s s'}
+    (h : revert file version vid comment createdBy sealing now s = .ok s') :
+    ∃ (blob : Blob) (mediaType : String), blob.chunks = chunkSizes s.chunkSize blob.size ∧
       s' = prune file (addVersion file vid blob mediaType comment createdBy now s) := by
   simp only [revert] at h
   op_cases h
-  all_goals first
-    | exact ⟨_, List.mem_of_find?_eq_some ‹_›, _, h.symm⟩
-    | exact ⟨_, _, List.mem_of_find?_eq_some ‹_›, h.symm⟩
+  all_goals exact ⟨_, rfl, _, h.symm⟩
 
 theorem gcBlobs_eq {s s'} (h : gcBlobs s = .ok s') :
     s' = { s with blobs := s.blobs.filter fun b => s.versions.any (·.blob == b.hash) } := by
@@ -203,12 +201,12 @@ theorem BlobInv.rekey {wid secret label dataKey keyId now s s'} (bi : BlobInv s)
 theorem op_blobInv {op : Op} {s s' : State} (bi : BlobInv s) (h : op.apply s = .ok s') : BlobInv s' := by
   cases op
   case purge => obtain ⟨-, rfl⟩ := purge_ok h; exact bi.removeNodes _
-  case write | writeSealed =>
+  case write =>
     obtain ⟨blob, hb, rfl⟩ := writeAs_blob h
     exact (bi.addVersion _ _ blob _ _ _ _ hb).removeVersions _
   case revert =>
     obtain ⟨blob, _, hb, rfl⟩ := revert_blob h
-    exact (bi.addVersion _ _ blob _ _ _ _ (bi.chunks blob hb)).removeVersions _
+    exact (bi.addVersion _ _ blob _ _ _ _ hb).removeVersions _
   case softDeleteVersion =>
     obtain ⟨_, _, _, _, _, _, rfl⟩ := softDeleteVersion_shape h
     exact bi.setVersionDeleted _ _

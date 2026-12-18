@@ -1,5 +1,6 @@
 package org.amqhora
 
+import org.amqhora.testing.withSources
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -83,7 +84,7 @@ class MetadataTest {
     @Test
     fun extensionRegister() {
         val clock = ScriptedClock(1000)
-        val (c, _) = testContainer(open = OpenOptions(clock = clock))
+        val (c, _) = testContainer(open = OpenOptions().withSources(clock = clock))
         c.use {
             val ext = c.extensions
             val cases =
@@ -162,7 +163,11 @@ class MetadataTest {
         c.use {
             val docs = c.createFolder(Id.ROOT, "Docs")
             val f = c.createFile(docs, "notes.md")
-            val v = c.write(f, "Meeting about the invoice".toByteArray(), "text/markdown; charset=utf-8")
+            val v = c.write(
+                f,
+                "Meeting about the invoice".toByteArray(),
+                VersionOptions(mediaType = "text/markdown; charset=utf-8"),
+            )
             c.nodeProperties.set(docs, PROPERTY_PURPOSE, "Where Café Über keeps its papers")
             val hits = c.search.query("invoice", 10)
             assertEquals(1, hits.size)
@@ -171,7 +176,7 @@ class MetadataTest {
             assertEquals(listOf("Docs"), paths(c, "cafe uber"), "diacritics")
             // a rename, a new version and the trash show at once
             c.rename(f, "minutes.md")
-            c.write(f, "nothing to pay".toByteArray(), "text/plain")
+            c.write(f, "nothing to pay".toByteArray(), VersionOptions(mediaType = "text/plain"))
             assertEquals(emptyList(), paths(c, "invoice"))
             assertEquals(listOf("Docs/minutes.md"), paths(c, "minutes pay"))
             c.trash.delete(docs)
@@ -206,7 +211,7 @@ class MetadataTest {
         val (c, path) = testContainer()
         c.use {
             fun write(name: String, mediaType: String, content: ByteArray) {
-                c.write(c.createFile(Id.ROOT, name), content, mediaType)
+                c.write(c.createFile(Id.ROOT, name), content, VersionOptions(mediaType = mediaType))
             }
             write("json", "application/ld+json", """{"word": "needle"}""".toByteArray())
             write("toml", "Application/TOML", """word = "needle"""".toByteArray())
@@ -236,7 +241,7 @@ class MetadataTest {
         val (c0, path) = testContainer()
         c0.use { c ->
             val f = c.createFile(Id.ROOT, "report.txt")
-            c.write(f, "quarterly figures".toByteArray(), "text/plain")
+            c.write(f, "quarterly figures".toByteArray(), VersionOptions(mediaType = "text/plain"))
             assertEquals(listOf("report.txt"), paths(c, "figures"))
         }
         for (damage in listOf(
@@ -281,7 +286,7 @@ class MetadataTest {
         val (c, _) = testContainer()
         c.use {
             val f = c.createFile(Id.ROOT, "a.txt")
-            c.write(f, "hello world".toByteArray(), "text/plain")
+            c.write(f, "hello world".toByteArray(), VersionOptions(mediaType = "text/plain"))
             assertEquals(0L, c.locked { it.long("PRAGMA trusted_schema") })
             assertEquals(listOf(f), c.search.query("world").map { it.node })
         }
@@ -292,7 +297,7 @@ class MetadataTest {
         val (c, _) = testContainer()
         c.use {
             val f = c.createFile(Id.ROOT, "secret.txt")
-            c.write(f, "password hunter2".toByteArray(), "text/plain")
+            c.write(f, "password hunter2".toByteArray(), VersionOptions(mediaType = "text/plain"))
             c.search.refresh()
             c.sql("CREATE TABLE cache_thumbs (x)")
             val path = tempPath("clean.amqhora")
@@ -326,7 +331,7 @@ class MetadataTest {
         val (c0, path) = testContainer()
         c0.use { c ->
             val f = c.createFile(Id.ROOT, "report.txt")
-            c.write(f, "quarterly figures".toByteArray(), "text/plain")
+            c.write(f, "quarterly figures".toByteArray(), VersionOptions(mediaType = "text/plain"))
             c.search.refresh()
         }
         rawSql(path, "UPDATE cache_search_data SET block = x'ffffffffffffffff' WHERE id > 1")
@@ -343,13 +348,13 @@ class MetadataTest {
     @Test
     fun mergeTheExtensionRegister() {
         val clock = ScriptedClock(1000)
-        val (a, aPath) = testContainer(open = OpenOptions(clock = clock))
+        val (a, aPath) = testContainer(open = OpenOptions().withSources(clock = clock))
         a.use {
             a.extensions.register("x_both", "base")
             a.extensions.register("x_gone", "removed in a")
             val bPath = tempPath("b.amqhora")
             rawSql(aPath, "VACUUM INTO '$bPath'")
-            Container.open(bPath, OpenOptions(clock = clock)).use { b ->
+            Container.open(bPath, OpenOptions().withSources(clock = clock)).use { b ->
                 clock.now = 2000
                 a.extensions.register("x_both", "from a", "A")
                 a.extensions.remove("x_gone")

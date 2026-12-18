@@ -267,7 +267,7 @@ theorem op_previewInv {op : Op} {s s' : State} (inv : TreeInv s) (pi : PreviewIn
     rcases setKeepCopies_shape h with rfl | rfl
     · exact pi
     · exact pi.of_eq rfl (ids_mem_of_map (modify_ids fun _ => rfl))
-  case write | writeSealed =>
+  case write =>
     obtain ⟨_, _, _, _, _, _, rfl⟩ := writeAs_shape h
     exact pi.write _ _ _ _ _ _ _
   case revert =>

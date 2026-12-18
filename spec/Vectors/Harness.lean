@@ -221,7 +221,7 @@ def moveAsTwin (s : State) : Op → Option Op
   | .removeProperty .. | .softDeleteVersion .. | .restoreVersion .. | .setKeepCopies .. | .emptyTrash ..
   | .gcBlobs .. | .setPreview .. | .useAsContainerPreview .. | .removePreviews .. | .signVersion ..
   | .signContainer .. | .verify .. | .addKey .. | .unlock .. | .lock .. | .removeKey .. | .createSealed ..
-  | .writeSealed .. | .copy .. | .sealNode .. | .rekey .. | .createFileWithContent .. | .setNodeProperty ..
+  | .copy .. | .sealNode .. | .rekey .. | .createFileWithContent .. | .setNodeProperty ..
   | .removeNodeProperty .. | .registerExtension .. | .removeExtension .. => none
 
 /-- What a successful step reports besides `expect`: a query its result. -/
@@ -234,7 +234,7 @@ def resultJson (s : State) : Op → List (String × Json)
   | .purge .. | .setDeletable .. | .setWritable .. | .write .. | .setHead .. | .revert .. | .setProperty ..
   | .removeProperty .. | .softDeleteVersion .. | .restoreVersion .. | .setKeepCopies .. | .emptyTrash ..
   | .gcBlobs .. | .setPreview .. | .useAsContainerPreview .. | .removePreviews .. | .signVersion ..
-  | .signContainer .. | .addKey .. | .unlock .. | .lock .. | .removeKey .. | .createSealed .. | .writeSealed ..
+  | .signContainer .. | .addKey .. | .unlock .. | .lock .. | .removeKey .. | .createSealed ..
   | .copy .. | .sealNode .. | .rekey .. | .createFileWithContent .. | .setNodeProperty ..
   | .removeNodeProperty .. | .registerExtension .. | .removeExtension .. => []
 
@@ -296,13 +296,13 @@ inductive Step where
   /-- Bytes `start` up to `stop` (`none`: the end) of the file's current
   version or of `version` (`State.readRange`). -/
   | readRange (file : Id) (version : Option Id) (start : Int) (stop : Option Int)
-  /-- `write` (`writeSealed` if `sealed`) of the pieces' concatenation, with
+  /-- `write` of the pieces' concatenation, sealed as `sealing` says, with
   no comment and no author. -/
-  | writePieces (sealed : Bool) (file vid : Id) (pieces : List String) (now : Time)
+  | writePieces (sealing : Sealing) (file vid : Id) (pieces : List String) (now : Time)
   /-- `createFileWithContent` of the pieces' concatenation, with no comment
   and no author: the streamed creation. -/
   | createPieces (id parent : Id) (name : String) (nameSealed : Bool) (vid : Id) (pieces : List String)
-      (mediaType : String) (sealed : Bool) (now : Time)
+      (mediaType : String) (sealing : Sealing) (now : Time)
   /-- A full-text search (`search`): the hits as a set, by ID. -/
   | search (query : String) (limit : Nat)
   /-- A statement another program runs on the container. Only statements that
@@ -325,22 +325,21 @@ before and partly after the pieces (the library documentation says which), so
 the order of the first failing check is not that of `write`. -/
 def Run.runStep (r : Run) (caseName : String) : Step → Except String Run
   | .op op => r.step caseName op
-  | .writePieces sealed file vid pieces now => do
+  | .writePieces sealing file vid pieces now => do
     let content := String.join pieces
-    let op := if sealed then Op.writeSealed file vid content txt none none now
-      else Op.write file vid content txt none none now
+    let op := Op.write file vid content txt none none sealing now
     let r' ← r.step caseName op
     unless r'.errors.length == r.errors.length do
       throw s!"a write in pieces fails in case '{caseName}'"
     let last := Json.mkObj (opJson r.state op ++
       [("pieces", Json.arr (pieces.map toJson).toArray), ("expect", toJson "ok")])
     return { r' with steps := r'.steps.pop.push last }
-  | .createPieces id parent name nameSealed vid pieces mediaType sealed now => do
+  | .createPieces id parent name nameSealed vid pieces mediaType sealing now => do
     -- all checks run before the first piece is read, in the order of
     -- `createFileWithContent`, and none depends on the content: a failing
     -- case fails as `createFileWithContent` does
     let op := Op.createFileWithContent id parent name nameSealed vid (String.join pieces) mediaType none none
-      sealed now
+      sealing now
     let r' ← r.step caseName op
     let expect := if r'.errors.length == r.errors.length then "ok" else r'.errors.headD ""
     let last := Json.mkObj (opJson r.state op ++

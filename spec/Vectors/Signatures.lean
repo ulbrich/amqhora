@@ -16,12 +16,12 @@ def awkward : String := "say \"hi\" \\ back\x08\t\n\x0C\r \x01\x1F\x7F / é ✓ 
 def signatureScenarios : List (String × List (Time → Op)) := [
   ("sign a version", [
     .createFile 1 0 "a.txt", keepAll 1, w 1 101 "hello", .write 1 102 "hello, world" md
-      (some "Second draft") (some "Jane Doe <jane@example.com>"),
+      (some "Second draft") (some "Jane Doe <jane@example.com>") .likeCurrent,
     .signVersion 1 101 201 (some "Jane") (pk 0), .signVersion 1 102 202 none (pk 1), verifyAt 201,
     verifyAt 202, .signVersion 1 102 203 (some "") (pk 2), verifyAt 203, .rename 1 "b.txt",
     w 1 103 "more", verifyAt 201, verifyAt 999]),
   ("payloads are canonical JSON", [
-    .createFile 1 0 "a.txt", .write 1 101 awkward txt (some awkward) (some awkward),
+    .createFile 1 0 "a.txt", .write 1 101 awkward txt (some awkward) (some awkward) .likeCurrent,
     .signVersion 1 101 201 (some awkward) (pk 0), .signContainer 202 (some awkward) (pk 1),
     verifyAt 201, verifyAt 202]),
   ("sign the container", [
@@ -44,7 +44,8 @@ def signatureScenarios : List (String × List (Time → Op)) := [
     .signContainer 201 (some tooLongAuthor) (pk 0), .softDelete 2, .signVersion 2 102 201 none (pk 0),
     .setWritable 3 false, .signVersion 3 103 202 none (pk 0)]),
   ("signed versions are never pruned", [
-    .createFile 1 0 "a.txt", w 1 101 "one", .signVersion 1 101 201 none (pk 0), w 1 102 "two",
+    .createFile 1 0 "a.txt", .setKeepCopies 1 (some 0), w 1 101 "one", .signVersion 1 101 201 none (pk 0),
+    w 1 102 "two",
     w 1 103 "three", verifyAt 201, .setKeepCopies 1 none, .setKeepCopies 1 (some 0),
     .softDeleteVersion 1 101, verifyAt 201, emptyTrashAt, verifyAt 201, w 1 104 "four",
     .signVersion 1 104 202 none (pk 0), purgeAt 1, verifyAt 202]),

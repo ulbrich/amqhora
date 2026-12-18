@@ -6,6 +6,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/testing.dart';
 import 'package:amqhora/src/encryption.dart' show DataKey, openWith, sealContext, sealWith;
 import 'package:amqhora/src/modified.dart';
 import 'package:amqhora/src/zip.dart';
@@ -70,12 +71,13 @@ void main() {
   setUp(() => dir = Directory.systemTemp.createTempSync('amqhora_damage_'));
   tearDown(() => dir.deleteSync(recursive: true));
 
-  AmqhoraContainer create(String name) => createContainer(at(name), chunkSize: 4, argon2MemoryKiB: 8, argon2Passes: 1);
+  AmqhoraContainer create(String name) =>
+      createContainerForTesting(at(name), chunkSize: 4, argon2MemoryKiB: 8, argon2Passes: 1);
 
   /// The container [name] opened again, on a database the test can change.
   (Database, AmqhoraContainer) reopen(String name) {
     final db = sqlite3.open(at(name));
-    return (db, AmqhoraContainer.open(db, ownsDatabase: true, argon2MemoryKiB: 8, argon2Passes: 1));
+    return (db, openContainerOnDatabaseForTesting(db, ownsDatabase: true, argon2MemoryKiB: 8, argon2Passes: 1));
   }
 
   /// The data key of a container with one raw key [raw].
@@ -106,7 +108,7 @@ void main() {
       addTearDown(d.close);
       db.execute("UPDATE nodes SET name = CAST(x'ff' AS TEXT) WHERE id = ?", [f.bytes]);
       expect(() => d.node(f), throwsAmqhora(AmqhoraErrorCode.corrupt));
-      expect(d.maintenance.dump, throwsAmqhora(AmqhoraErrorCode.corrupt));
+      expect(() => dumpForTesting(d), throwsAmqhora(AmqhoraErrorCode.corrupt));
       expect(() => d.children(NodeId.root), throwsAmqhora(AmqhoraErrorCode.corrupt));
     });
 
@@ -126,7 +128,7 @@ void main() {
       final (db, b) = reopen('b.amqhora');
       addTearDown(b.close);
       db.execute("UPDATE nodes SET role = CAST(x'ff' AS TEXT), change_count = 5 WHERE id = ?", [f.bytes]);
-      expect(b.node(f)!.changeCount, 5);
+      expect(b.node(f).changeCount, 5);
       final (adb, a) = reopen('a.amqhora');
       addTearDown(a.close);
       a.merge(b);
@@ -145,7 +147,7 @@ void main() {
       final (db, d) = reopen('c.amqhora');
       addTearDown(d.close);
       db.execute("UPDATE signatures SET payload = x'7bff7d' WHERE id = ?", [sid.bytes]);
-      final payload = ((d.maintenance.dump()['signatures'] as List).single as Map)['payload'];
+      final payload = ((dumpForTesting(d)['signatures'] as List).single as Map)['payload'];
       expect(payload, '{\u{fffd}}');
       expect(d.signatures.verify(sid), SignatureStatus.invalid);
     });
@@ -171,7 +173,7 @@ void main() {
       addTearDown(c.close);
       c.encryption.addKey(raw);
       final f = c.createFile('f');
-      final v = c.write(f, bytes('x'), mediaType: 'text/plain', createdBy: 'me', sealed: true);
+      final v = c.write(f, bytes('x'), mediaType: 'text/plain', author: 'me', sealing: Sealing.sealed);
       db.execute('UPDATE versions SET created_by = ? WHERE id = ?', [
         seal(dataKey(db, raw), sealContext('versions.created_by', [v.bytes]), [0xff]),
         v.bytes,
@@ -230,9 +232,9 @@ void main() {
         f.bytes,
       ]);
       withoutTriggers(db, ['versions_immutable'], ['UPDATE versions SET created_at = $min']);
-      expect(d.node(f)!.createdAt, max);
-      expect(d.version(v)!.createdAt, min);
-      expect(((d.maintenance.dump()['nodes'] as List)[1] as Map)['changed_at'], min);
+      expect(d.node(f).createdAt, max);
+      expect(d.version(v).createdAt, min);
+      expect(((dumpForTesting(d)['nodes'] as List)[1] as Map)['changed_at'], min);
       expect(d.read(f), bytes('x'));
     });
 
@@ -248,7 +250,7 @@ void main() {
     });
 
     test('a time before 1970 that is not a whole second: ZIP and folder export round down', () {
-      final c = createContainer(at('c.amqhora'), clock: _FixedClock(-1001));
+      final c = createContainerForTesting(at('c.amqhora'), clock: _FixedClock(-1001));
       addTearDown(c.close);
       c.write(c.createFile('f'), bytes('x'), mediaType: 'text/plain');
       c.exchange.exportTo(at('out.zip'), format: AmqhoraArchive.zip);
@@ -293,7 +295,7 @@ void main() {
       c.close();
       final (db, d) = reopen('c.amqhora');
       addTearDown(d.close);
-      final head = d.node(f)!.head!;
+      final head = d.node(f).head!;
       db.execute('UPDATE versions SET parent_id = id WHERE id = ?', [head.bytes]);
       final before = d.versions(f).map((v) => v.id).toList();
       d.setKeepCopies(f, 9223372036854775807);
@@ -308,7 +310,7 @@ void main() {
       addTearDown(d.close);
       db.execute('UPDATE nodes SET change_count = 9223372036854775807 WHERE id = ?', [f.bytes]);
       d.rename(f, 'g');
-      expect(d.node(f)!.changeCount, -9223372036854775808);
+      expect(d.node(f).changeCount, -9223372036854775808);
     });
 
     test('an empty plain comment counts as none: the signature stays valid', () {
@@ -320,7 +322,7 @@ void main() {
       final (db, d) = reopen('c.amqhora');
       addTearDown(d.close);
       withoutTriggers(db, ['versions_immutable'], ["UPDATE versions SET comment = ''"]);
-      expect(d.version(v)!.comment, isNull);
+      expect(d.version(v).comment, isNull);
       expect(d.signatures.verify(sid), SignatureStatus.valid);
     });
 
@@ -342,13 +344,14 @@ void main() {
     test('a tombstone whose node ID is not 16 bytes dumps as stored', () {
       final c = create('c.amqhora');
       final f = c.createFile('f');
+      c.setKeepCopies(f, 0);
       c.write(f, bytes('a'), mediaType: 'text/plain');
       c.write(f, bytes('b'), mediaType: 'text/plain');
       c.close();
       final (db, d) = reopen('c.amqhora');
       addTearDown(d.close);
       db.execute("UPDATE tombstones SET node_id = x'01' WHERE node_id IS NOT NULL");
-      expect(((d.maintenance.dump()['tombstones'] as List).single as Map)['node'], '01');
+      expect(((dumpForTesting(d)['tombstones'] as List).single as Map)['node'], '01');
     });
 
     test('a hard-deleted version string that is not UTF-8 is compared as bytes, never decoded', () {
@@ -367,7 +370,7 @@ void main() {
           [f.bytes],
         );
       final v = d.write(f, bytes('c'), mediaType: 'text/plain');
-      expect(d.version(v)!.label, '2.1.1');
+      expect(d.version(v).label, '2.1.1');
     });
   });
 
@@ -375,13 +378,17 @@ void main() {
     test('Argon2id costs outside what every reader accepts are refused', () {
       for (final (memory, passes) in [(7, 1), ((1 << 20) + 1, 1), (8, 0), (8, 17)]) {
         expect(
-          () => createContainer(at('c.amqhora'), argon2MemoryKiB: memory, argon2Passes: passes),
+          () => createContainerForTesting(at('c.amqhora'), argon2MemoryKiB: memory, argon2Passes: passes),
           throwsRangeError,
           reason: '$memory $passes',
         );
         create('o.amqhora').close();
         expect(
-          () => AmqhoraContainer.open(sqlite3.open(at('o.amqhora')), argon2MemoryKiB: memory, argon2Passes: passes),
+          () => openContainerOnDatabaseForTesting(
+            sqlite3.open(at('o.amqhora')),
+            argon2MemoryKiB: memory,
+            argon2Passes: passes,
+          ),
           throwsRangeError,
         );
         File(at('o.amqhora')).deleteSync();

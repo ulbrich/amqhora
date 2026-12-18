@@ -66,7 +66,7 @@ type Container struct {
 	group  *openGroup // the group of writes whose transaction is open; guarded by sem
 
 	// guard, while on, holds the statements compiled on conn to what a
-	// callback of WriteFromWith may do (WriteTx.Exec)
+	// function of WithTransaction may do (WriteTx.Exec)
 	guard *appGuard
 	// then is the WriteTx whose callback runs, if one does; a call on the
 	// container from its goroutine fails instead of waiting for the lock

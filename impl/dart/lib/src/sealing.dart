@@ -34,7 +34,7 @@ extension _Sealing on AmqhoraContainer {
   /// meet (`CORRUPT`), before anything is written: the content, sealed
   /// comments and authors, sealed names.
   _SealPlan _checkSeal(NodeId node) {
-    _need(this.node(node), AmqhoraErrorCode.notFound, 'No node $node');
+    _need(_nodeOrNull(node), AmqhoraErrorCode.notFound, 'No node $node');
     _ensure(_hasKey, AmqhoraErrorCode.notEncrypted, AmqhoraContainer._noKeys);
     _ensure(_key != null, AmqhoraErrorCode.locked, AmqhoraContainer._locked);
     // the order of the random draws (conformance/README.md): comments and
@@ -63,7 +63,7 @@ extension _Sealing on AmqhoraContainer {
       _openText(sealContext('versions.created_by', [v.id.bytes]), row['created_by']);
       versions.add((id: v.id, node: v.node, hash: v.hash, comment: row['comment'], createdBy: row['created_by']));
     }
-    final names = [for (final id in sub) this.node(id)!];
+    final names = [for (final id in sub) _nodeOrNull(id)!];
     return (
       subtree: sub,
       versions: versions,

@@ -145,6 +145,7 @@ fn check_locations(command: &Cmd) -> Result<Vec<paths::Location>, Failure> {
         Cmd::Diff(a) => only("diff", &[&a.path])?,
         Cmd::Revert(a) => only("revert", &[&a.path])?,
         Cmd::Checkout(a) => only("checkout", &[&a.path])?,
+        Cmd::Keep(a) => only("keep", &[&a.path])?,
         Cmd::Tables(_) | Cmd::Search(_) | Cmd::Mcp(_) => {}
         Cmd::Export(a) => {
             exchange::host_path("export", a.args.last().map_or("", String::as_str))?;
@@ -210,6 +211,7 @@ fn run(
         Cmd::Diff(a) => history::diff(c, a),
         Cmd::Revert(a) => history::revert(c, a),
         Cmd::Checkout(a) => history::checkout(c, a),
+        Cmd::Keep(a) => history::keep(c, a),
         Cmd::Trash(a) => trash::trash(c, a),
         Cmd::Prop(a) => metadata::prop(c, a),
         Cmd::Describe(a) => metadata::describe(c, a),

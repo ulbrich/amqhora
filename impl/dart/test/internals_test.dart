@@ -7,6 +7,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/testing.dart';
 import 'package:amqhora/src/testing.dart';
 import 'package:amqhora/src/hashing.dart';
 import 'package:crypto/crypto.dart' as dart_crypto;
@@ -208,18 +209,23 @@ void main() {
     test('a container written with one reads with the other', () {
       final dir = Directory.systemTemp.createTempSync('amqhora_internals_');
       addTearDown(() => dir.deleteSync(recursive: true));
-      final c = createContainer(p.join(dir.path, 'x.amqhora'), chunkSize: 1000, argon2MemoryKiB: 8, argon2Passes: 1);
+      final c = createContainerForTesting(
+        p.join(dir.path, 'x.amqhora'),
+        chunkSize: 1000,
+        argon2MemoryKiB: 8,
+        argon2Passes: 1,
+      );
       addTearDown(c.close);
       c.encryption.addPassword('pw');
       final plain = c.createFile('plain'), sealed = c.createFile('sealed', sealedName: true);
       c.write(plain, pattern(4321), mediaType: 'application/octet-stream');
-      c.write(sealed, pattern(2500), mediaType: 'application/octet-stream', sealed: true);
-      final dump = c.maintenance.dump();
+      c.write(sealed, pattern(2500), mediaType: 'application/octet-stream', sealing: Sealing.sealed);
+      final dump = dumpForTesting(c);
       useHashBackendForTesting(HashBackend.dart);
       expect(c.read(plain), pattern(4321));
       expect(c.read(sealed), pattern(2500));
       expect(c.maintenance.check(), isEmpty);
-      expect(jsonEncode(c.maintenance.dump()), jsonEncode(dump));
+      expect(jsonEncode(dumpForTesting(c)), jsonEncode(dump));
     });
   });
 
@@ -284,7 +290,12 @@ void main() {
     tearDown(() => dir.deleteSync(recursive: true));
 
     test('seal checks each blob once, however many versions use it', () {
-      final c = createContainer(p.join(dir.path, 's.amqhora'), chunkSize: 100, argon2MemoryKiB: 8, argon2Passes: 1);
+      final c = createContainerForTesting(
+        p.join(dir.path, 's.amqhora'),
+        chunkSize: 100,
+        argon2MemoryKiB: 8,
+        argon2Passes: 1,
+      );
       addTearDown(c.close);
       c.encryption.addPassword('pw');
       for (var i = 0; i < 40; i++) {

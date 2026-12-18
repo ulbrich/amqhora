@@ -1,0 +1,62 @@
+# The configuration file of amqhorad, given with --config FILE (or
+# AMQHORAD_CONFIG). Every key is optional: one left out keeps the default
+# shown here. An unknown key, or a value of the wrong type, stops the server
+# at start-up with the key's name. See amqhorad/README.md, "Options".
+
+# Serve without keys: anyone who reaches the address may read and write
+# every bucket. Needed when neither AMQHORAD_ACCESS_KEY and
+# AMQHORAD_SECRET_KEY nor accounts are given, so that this is never an
+# accident; not together with them.
+anonymous = false
+
+# More accounts beside the keys from the environment, each limited to some
+# buckets or to reading. File names are relative to this file's folder.
+#
+# [[accounts]]
+# access_key = "app"
+# secret_key_file = "app.secret"   # or secret_key = "…"
+# buckets = ["docs", "team-*"]     # default: every bucket ("*")
+# read_only = false
+
+# The password of an encrypted bucket, by bucket name.
+#
+# [buckets.docs]
+# password_file = "docs.password"  # or password = "…"
+
+[containers]
+# WAL mode while the server runs, so that readers and the one writer do not
+# wait for each other; each container goes back to the rollback journal
+# when the server stops (R6). With false, uploads next to SQL writes wait.
+wal = true
+# Whether each commit waits until it is on the disk itself, not only in
+# the drive's cache. Only macOS tells the two apart; there the default is
+# true, elsewhere false, and other systems ignore it.
+# full_sync = true
+# More connections each bucket opens for reads.
+readers = 4
+# Sealing is sticky: a new version over sealed content is sealed too. A
+# bucket with a password seals every new version; one without cannot seal,
+# so a write over sealed content is refused (403). With true it is written
+# plain instead, with a warning in the log, which lowers that file's
+# protection from then on.
+allow_plain = false
+
+# The limits of SQL (served with --sql); each is at least 1.
+[sql]
+# A stream's transaction waits this long for the next request before it is
+# rolled back; an HTTP stream ends then. A bucket may lower it.
+idle_seconds = 10
+# A transaction holds the bucket's writer this long at most.
+transaction_seconds = 60
+# Blocking SQL tasks a bucket runs at once.
+tasks_per_bucket = 8
+# Open cursors per account, over WebSocket and HTTP together.
+cursors_per_account = 64
+# WebSockets per account.
+sockets_per_account = 64
+# A WebSocket that sends nothing this long is closed.
+socket_idle_seconds = 300
+# Streams per WebSocket.
+streams_per_socket = 16
+# Open cursors per WebSocket.
+cursors_per_socket = 4

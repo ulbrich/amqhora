@@ -1,0 +1,15 @@
+[package]
+name = "amqhora-media-types"
+version = "0.1.0-dev.1"
+edition = "2024"
+rust-version = "1.88"
+description = "The media type the amqhora command line and amqhorad give a new file, guessed from its name"
+authors = ["Jan Ulbrich <jan@ulbrich.net>"]
+license = "MIT OR Apache-2.0"
+homepage = "https://amqhora.org"
+repository = "https://github.com/ulbrich/amqhora"
+publish = false
+
+[dependencies]
+amqhora = { path = "../impl/rust" }
+mime_guess = "2"

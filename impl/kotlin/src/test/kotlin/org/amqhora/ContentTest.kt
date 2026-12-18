@@ -17,7 +17,7 @@ class ContentTest {
         val data = ByteArray(2500) { it.toByte() }
         val file = c.createFile(Id.ROOT, "data.bin")
         assertNull(c.read(file), "a new file has content")
-        val v = c.write(file, data, "application/octet-stream")
+        val v = c.write(file, data, VersionOptions(mediaType = "application/octet-stream"))
         assertContentEquals(data, c.read(file))
         assertEquals(
             listOf(DumpBlob(c.version(v).hash.hex(), 2500, listOf(1000, 1000, 500), false)),
@@ -31,10 +31,10 @@ class ContentTest {
         c.use {
             val file = c.createFile(Id.ROOT, "a.txt")
             c.setKeepCopies(file, null)
-            val v1 = c.write(file, text("one"), "text/plain", VersionOptions(author = "Jane"))
-            val v2 = c.write(file, text("two"), "text/plain", VersionOptions(comment = ""))
+            val v1 = c.write(file, text("one"), VersionOptions(mediaType = "text/plain", author = "Jane"))
+            val v2 = c.write(file, text("two"), VersionOptions(mediaType = "text/plain", comment = ""))
             c.setHead(file, v1)
-            val v3 = c.write(file, text("branch"), "text/plain")
+            val v3 = c.write(file, text("branch"), VersionOptions(mediaType = "text/plain"))
 
             assertEquals(listOf("1", "2", "1.1.1"), c.versions(file).map { it.label })
             assertEquals(v3, c.node(file).head)
@@ -56,10 +56,17 @@ class ContentTest {
         val (c, _) = testContainer()
         c.use {
             val file = c.createFile(Id.ROOT, "a.txt")
-            assertEquals(0L, c.node(file).keepCopies)
-            val v1 = c.write(file, text("one"), "text/plain")
-            c.write(file, text("two"), "text/plain")
-            assertCode(Code.NOT_FOUND, "the first version was not pruned") { c.version(v1) }
+            assertEquals(DEFAULT_KEEP_COPIES, c.node(file).keepCopies)
+            assertEquals(0L, c.node(c.createFolder(Id.ROOT, "F")).keepCopies)
+            // the head and three previous versions stay; the fifth write prunes the first
+            val ids = listOf("one", "two", "three", "four").map {
+                c.write(file, text(it), VersionOptions(mediaType = "text/plain"))
+            }
+            c.version(ids[0])
+            c.write(file, text("five"), VersionOptions(mediaType = "text/plain"))
+            assertCode(Code.NOT_FOUND, "five versions: the first was not pruned") { c.version(ids[0]) }
+            c.setKeepCopies(file, 0)
+            assertCode(Code.NOT_FOUND, "keeping 0: the fourth was not pruned") { c.version(ids[3]) }
             c.setKeepCopies(file, null)
             assertNull(c.node(file).keepCopies)
             assertFailsWith<InvalidArgumentException> { c.setKeepCopies(file, -1) }
@@ -73,8 +80,8 @@ class ContentTest {
         c.use {
             val file = c.createFile(Id.ROOT, "a.txt")
             c.setKeepCopies(file, null)
-            val v1 = c.write(file, text("one"), "text/plain")
-            val v2 = c.write(file, text("two"), "text/plain")
+            val v1 = c.write(file, text("one"), VersionOptions(mediaType = "text/plain"))
+            val v2 = c.write(file, text("two"), VersionOptions(mediaType = "text/plain"))
             assertCode(Code.IS_HEAD) { c.trash.deleteVersion(file, v2) }
             c.trash.deleteVersion(file, v1)
             assertTrue(c.version(v1).isDeleted)
@@ -92,7 +99,9 @@ class ContentTest {
         val path = tempPath("x.amqhora")
         val file =
             Container.create(path).use { c ->
-                c.createFile(Id.ROOT, "a.txt").also { c.write(it, text("hello"), "text/plain") }
+                c.createFile(Id.ROOT, "a.txt").also {
+                    c.write(it, text("hello"), VersionOptions(mediaType = "text/plain"))
+                }
             }
         rawSql(path, "UPDATE blob_chunks SET data = CAST('jello' AS BLOB)")
         open(path).use { c -> assertCode(Code.CORRUPT) { c.read(file) } }
@@ -113,8 +122,8 @@ class ContentTest {
         c.use {
             val a = c.createFile(Id.ROOT, "a")
             val b = c.createFile(Id.ROOT, "b")
-            c.write(a, text("A"), "text/plain")
-            val vb = c.write(b, text("B"), "text/plain")
+            c.write(a, text("A"), VersionOptions(mediaType = "text/plain"))
+            val vb = c.write(b, text("B"), VersionOptions(mediaType = "text/plain"))
             assertCode(Code.NOT_FOUND) { c.setHead(a, vb) }
             assertCode(Code.NOT_FOUND) { c.readVersion(a, vb) }
             assertCode(Code.NOT_FOUND) { c.revert(a, vb) }
@@ -127,7 +136,7 @@ class ContentTest {
         c.use {
             val f = c.createFile(Id.ROOT, "f")
             assertNull(c.read(f))
-            c.write(f, ByteArray(0), "text/plain")
+            c.write(f, ByteArray(0), VersionOptions(mediaType = "text/plain"))
             assertContentEquals(ByteArray(0), c.read(f))
         }
     }
@@ -138,14 +147,14 @@ class ContentTest {
         c.use {
             val dir = c.createFolder(Id.ROOT, "d")
             val f = c.createFile(dir, "f")
-            val v = c.write(f, text("x"), "text/plain")
+            val v = c.write(f, text("x"), VersionOptions(mediaType = "text/plain"))
             val before = c.node(f)
             c.rename(f, "f")
             c.move(f, dir)
             c.setDeletable(f, true)
             c.setWritable(f, true)
             c.setHead(f, v)
-            c.setKeepCopies(f, 0)
+            c.setKeepCopies(f, DEFAULT_KEEP_COPIES)
             assertEquals(before, c.node(f))
             assertCode(Code.NOT_A_FILE) { c.setWritable(dir, false) }
         }
@@ -156,7 +165,7 @@ class ContentTest {
         val path = tempPath("c.amqhora")
         Container.create(path).use { c ->
             val f = c.createFile(Id.ROOT, "f")
-            c.write(f, text("x"), "text/plain")
+            c.write(f, text("x"), VersionOptions(mediaType = "text/plain"))
             rawSql(path, "UPDATE blobs SET compression = 'deflate'")
             assertCode(Code.UNSUPPORTED_VERSION) { c.read(f) }
         }
@@ -167,12 +176,18 @@ class ContentTest {
         val (c, _) = testContainer()
         c.use {
             val f = c.createFile(Id.ROOT, "f")
-            assertCode(Code.INVALID_TEXT) { c.write(f, text("x"), "text/plain", VersionOptions(comment = "\uD800")) }
-            assertCode(Code.INVALID_TEXT) { c.write(f, text("x"), "text/plain", VersionOptions(author = "a\uDC00")) }
-            assertCode(Code.INVALID_TEXT) { c.write(f, text("x"), "text/plain", VersionOptions("x".repeat(65537))) }
+            assertCode(Code.INVALID_TEXT) {
+                c.write(f, text("x"), VersionOptions(mediaType = "text/plain", comment = "\uD800"))
+            }
+            assertCode(Code.INVALID_TEXT) {
+                c.write(f, text("x"), VersionOptions(mediaType = "text/plain", author = "a\uDC00"))
+            }
+            assertCode(Code.INVALID_TEXT) {
+                c.write(f, text("x"), VersionOptions(mediaType = "text/plain", "x".repeat(65537)))
+            }
             assertCode(Code.INVALID_NAME) { c.createFile(Id.ROOT, "\uD800") }
             assertCode(Code.INVALID_NAME) { c.rename(f, "\uDFFF") }
-            assertCode(Code.INVALID_MEDIA_TYPE) { c.write(f, text("x"), "text/pl\u00e4in") }
+            assertCode(Code.INVALID_MEDIA_TYPE) { c.write(f, text("x"), VersionOptions(mediaType = "text/pl\u00e4in")) }
         }
     }
 
@@ -254,7 +269,7 @@ class ContentTest {
                 else -> {}
             }
             val expected = labelFromEverything(c, f)
-            val v = c.write(f, "step $step".toByteArray(), "text/plain")
+            val v = c.write(f, "step $step".toByteArray(), VersionOptions(mediaType = "text/plain"))
             labels.add(c.version(v).label)
             assertEquals(expected, labels.last(), "step $step")
         }
@@ -267,8 +282,8 @@ class ContentTest {
     fun versionStringOfATombstoneThatIsNotUtf8() {
         val c = Container.createInMemory()
         val f = c.createFile(Id.ROOT, "f")
-        c.write(f, "a".toByteArray(), "text/plain")
-        c.write(f, "b".toByteArray(), "text/plain")
+        c.write(f, "a".toByteArray(), VersionOptions(mediaType = "text/plain"))
+        c.write(f, "b".toByteArray(), VersionOptions(mediaType = "text/plain"))
         // "3" is taken, so the next string branches; "2.1\xff.1" starts with "2." but not with "2.1."
         c.sql("INSERT INTO tombstones VALUES (?, 'version', ?, '3')", Id.of(0x7e00_0000_0000_0000L, 1), f)
         c.sql(
@@ -276,7 +291,37 @@ class ContentTest {
             Id.of(0x7e00_0000_0000_0000L, 2),
             f,
         )
-        val v = c.write(f, "c".toByteArray(), "text/plain")
+        val v = c.write(f, "c".toByteArray(), VersionOptions(mediaType = "text/plain"))
         assertEquals("2.1.1", c.version(v).label)
+    }
+
+    @Test
+    fun mediaTypeDefaultsToTheCurrentVersions() {
+        val c = Container.createInMemory()
+        val f = c.createFile(Id.ROOT, "f")
+        val first = c.write(f, text("a"))
+        assertEquals("application/octet-stream", c.version(first).mediaType)
+        c.write(f, text("b"), VersionOptions(mediaType = "text/markdown"))
+        val third = c.write(f, text("c").inputStream(), VersionOptions(comment = "c"))
+        assertEquals("text/markdown", c.version(third).mediaType)
+        val g = c.createFile(Id.ROOT, "g", FileOptions(content = Content.of(text("g"))))
+        assertEquals("application/octet-stream", c.version(c.node(g).head!!).mediaType)
+        // a missing file is reported by the checks, not by the default
+        assertCode(Code.NOT_FOUND) { c.write(Id.of(0, 99), text("x")) }
+    }
+
+    @Test
+    fun optionsThatDoNotApply() {
+        val c = Container.createInMemory()
+        val f = c.createFile(Id.ROOT, "f")
+        val v = c.write(f, text("a"), VersionOptions(mediaType = "text/plain"))
+        // a first version's options without content, a revert with a media type or a transaction
+        assertFailsWith<InvalidArgumentException> {
+            c.createFile(Id.ROOT, "g", FileOptions(version = VersionOptions(comment = "lost")))
+        }
+        assertFailsWith<InvalidArgumentException> { c.revert(f, v, VersionOptions(mediaType = "text/html")) }
+        assertFailsWith<InvalidArgumentException> { c.revert(f, v, VersionOptions { }) }
+        assertEquals(listOf("f"), c.children(Id.ROOT).map { it.name })
+        assertEquals(1, c.versions(f).size)
     }
 }

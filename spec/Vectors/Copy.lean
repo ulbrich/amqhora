@@ -12,7 +12,7 @@ def copyAt (id parent : Id) (name : Option String) (ids : List Id) : Time → Op
 
 def copyScenarios : List (String × List (Time → Op)) := [
   ("copy a file", [
-    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "one", .write 1 102 "two" txt (some "c") (some "Jane"),
+    .createFile 1 0 "a.txt", keepAll 1, w 1 101 "one", .write 1 102 "two" txt (some "c") (some "Jane") .likeCurrent,
     .setPreview 1 (png 1) 64, .setKeepCopies 1 (some 3), copyAt 1 0 (some "b.txt") [2, 103],
     copyAt 1 0 none [3, 104], .createFolder 4 0 "F", copyAt 1 4 none [5, 105], .setWritable 1 false,
     .setDeletable 1 false, copyAt 1 4 (some "c") [6, 106], w 6 107 "three", .createFile 7 0 "empty",

@@ -1,7 +1,11 @@
-//! The configuration file (`--config`): accounts and the passwords of
-//! encrypted buckets, in TOML.
+//! The configuration file (`--config`), in TOML: whether to serve without
+//! keys, accounts, the passwords of encrypted buckets, how containers are
+//! kept open, and the limits of SQL. `amqhorad.example.toml` lists every
+//! key with its default.
 //!
 //! ```toml
+//! anonymous = false                # default
+//!
 //! [[accounts]]
 //! access_key = "app"
 //! secret_key_file = "app.secret"   # or secret_key = "…"
@@ -10,25 +14,66 @@
 //!
 //! [buckets.docs]
 //! password_file = "docs.password"  # or password = "…"
+//!
+//! [containers]
+//! wal = true
+//! allow_plain = false
+//!
+//! [sql]
+//! idle_seconds = 10
 //! ```
 //!
-//! Files named in it are read relative to its folder; a trailing line break
-//! is not part of a secret.
+//! Every key is optional; one left out keeps its default. An unknown key
+//! or a value of the wrong type is an error that names it. Files named in
+//! it are read relative to its folder; a trailing line break is not part of
+//! a secret.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::Account;
+use crate::{Account, Config, SqlLimits};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     #[serde(default)]
+    anonymous: bool,
+    #[serde(default)]
     accounts: Vec<AccountEntry>,
     #[serde(default)]
     buckets: HashMap<String, BucketEntry>,
+    #[serde(default)]
+    containers: ContainersEntry,
+    #[serde(default)]
+    sql: SqlEntry,
+}
+
+/// `[containers]`: how the server keeps the containers open.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ContainersEntry {
+    wal: Option<bool>,
+    full_sync: Option<bool>,
+    readers: Option<usize>,
+    allow_plain: Option<bool>,
+}
+
+/// `[sql]`: the limits of SQL; each at least 1.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SqlEntry {
+    idle_seconds: Option<NonZeroU64>,
+    transaction_seconds: Option<NonZeroU64>,
+    tasks_per_bucket: Option<NonZeroU64>,
+    cursors_per_account: Option<NonZeroU64>,
+    sockets_per_account: Option<NonZeroU64>,
+    socket_idle_seconds: Option<NonZeroU64>,
+    streams_per_socket: Option<NonZeroU64>,
+    cursors_per_socket: Option<NonZeroU64>,
 }
 
 #[derive(Deserialize)]
@@ -49,11 +94,53 @@ struct BucketEntry {
     password_file: Option<String>,
 }
 
-/// What a configuration file gives.
-#[derive(Debug, Default)]
+/// What a configuration file gives; the defaults without one.
+#[derive(Debug)]
 pub struct Settings {
+    /// Whether to serve without keys (`anonymous = true`), which must be
+    /// asked for so that it is never an accident.
+    pub anonymous: bool,
     pub accounts: Vec<Account>,
     pub passwords: HashMap<String, String>,
+    /// `[containers]`: as [`Config::wal`], [`Config::full_sync`],
+    /// [`Config::readers`], [`Config::allow_plain`].
+    pub wal: bool,
+    pub full_sync: bool,
+    pub readers: usize,
+    pub allow_plain: bool,
+    /// `[sql]`.
+    pub sql_limits: SqlLimits,
+}
+
+impl Default for Settings {
+    /// The defaults of [`Config::new`].
+    fn default() -> Settings {
+        let c = Config::new("");
+        Settings {
+            anonymous: false,
+            accounts: Vec::new(),
+            passwords: HashMap::new(),
+            wal: c.wal,
+            full_sync: c.full_sync,
+            readers: c.readers,
+            allow_plain: c.allow_plain,
+            sql_limits: c.sql_limits,
+        }
+    }
+}
+
+impl Settings {
+    /// Puts the settings into `config`; `anonymous` stays with the caller,
+    /// which weighs it against the keys it has.
+    pub fn apply(self, config: &mut Config) {
+        config.accounts = self.accounts;
+        config.passwords = self.passwords;
+        config.wal = self.wal;
+        config.full_sync = self.full_sync;
+        config.readers = self.readers;
+        config.allow_plain = self.allow_plain;
+        config.sql_limits = self.sql_limits;
+    }
 }
 
 /// Reads the configuration file at `path`.
@@ -81,7 +168,23 @@ pub fn parse(text: &str, dir: &Path) -> Result<Settings, String> {
         }
         Ok(s)
     };
-    let mut settings = Settings::default();
+    let mut settings = Settings { anonymous: file.anonymous, ..Settings::default() };
+    let c = file.containers;
+    settings.wal = c.wal.unwrap_or(settings.wal);
+    settings.full_sync = c.full_sync.unwrap_or(settings.full_sync);
+    settings.readers = c.readers.unwrap_or(settings.readers);
+    settings.allow_plain = c.allow_plain.unwrap_or(settings.allow_plain);
+    let (q, l) = (file.sql, &mut settings.sql_limits);
+    let secs = |v: Option<NonZeroU64>, d: Duration| v.map_or(d, |v| Duration::from_secs(v.get()));
+    let n = |v: Option<NonZeroU64>, d: usize| v.map_or(d, |v| usize::try_from(v.get()).unwrap_or(usize::MAX));
+    l.idle = secs(q.idle_seconds, l.idle);
+    l.tx_max = secs(q.transaction_seconds, l.tx_max);
+    l.bucket_tasks = n(q.tasks_per_bucket, l.bucket_tasks);
+    l.account_cursors = n(q.cursors_per_account, l.account_cursors);
+    l.account_sockets = n(q.sockets_per_account, l.account_sockets);
+    l.socket_idle = secs(q.socket_idle_seconds, l.socket_idle);
+    l.socket_streams = n(q.streams_per_socket, l.socket_streams);
+    l.socket_cursors = n(q.cursors_per_socket, l.socket_cursors);
     for a in file.accounts {
         let what = format!("account {}", a.access_key);
         if a.access_key.is_empty() {
@@ -111,6 +214,111 @@ pub fn parse(text: &str, dir: &Path) -> Result<Settings, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed(text: &str) -> Settings {
+        parse(text, Path::new(".")).unwrap()
+    }
+
+    fn error(text: &str) -> String {
+        match parse(text, Path::new(".")) {
+            Ok(_) => panic!("{text} parsed"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn defaults() {
+        let s = parsed("");
+        assert!(!s.anonymous && s.accounts.is_empty() && s.passwords.is_empty());
+        assert!(s.wal);
+        assert_eq!(s.full_sync, cfg!(target_vendor = "apple"));
+        assert_eq!(s.readers, 4);
+        assert_eq!(format!("{:?}", s.sql_limits), format!("{:?}", SqlLimits::default()));
+        let mut c = Config::new("d");
+        parsed("").apply(&mut c);
+        assert!(c.wal && c.readers == 4 && c.accounts.is_empty());
+    }
+
+    #[test]
+    fn the_example_file_holds_the_defaults() {
+        let s = parsed(include_str!("../amqhorad.example.toml"));
+        let d = Settings::default();
+        assert_eq!((s.anonymous, s.wal, s.readers, s.allow_plain), (d.anonymous, d.wal, d.readers, d.allow_plain));
+        assert!(s.accounts.is_empty() && s.passwords.is_empty());
+        assert_eq!(format!("{:?}", s.sql_limits), format!("{:?}", d.sql_limits));
+    }
+
+    #[test]
+    fn anonymous() {
+        assert!(parsed("anonymous = true").anonymous);
+        assert!(!parsed("anonymous = false").anonymous);
+    }
+
+    #[test]
+    fn containers() {
+        let s = parsed("[containers]\nwal = false\nfull_sync = true\nreaders = 0");
+        assert!(!s.wal && s.full_sync && s.readers == 0);
+        let s = parsed("[containers]\nreaders = 9");
+        assert!(s.wal && s.readers == 9 && !s.allow_plain, "the others keep their defaults");
+        let s = parsed("[containers]\nallow_plain = true");
+        assert!(s.allow_plain);
+        let mut c = Config::new("d");
+        parsed("[containers]\nwal = false\nreaders = 2\nallow_plain = true").apply(&mut c);
+        assert!(!c.wal && c.readers == 2 && c.allow_plain);
+    }
+
+    #[test]
+    fn sql() {
+        let s = parsed(
+            "[sql]\nidle_seconds = 1\ntransaction_seconds = 2\ntasks_per_bucket = 3\ncursors_per_account = 4\n\
+             sockets_per_account = 5\nsocket_idle_seconds = 6\nstreams_per_socket = 7\ncursors_per_socket = 8",
+        );
+        let l = &s.sql_limits;
+        assert_eq!(
+            (l.idle, l.tx_max, l.socket_idle),
+            (Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(6))
+        );
+        assert_eq!(
+            (l.bucket_tasks, l.account_cursors, l.account_sockets, l.socket_streams, l.socket_cursors),
+            (3, 4, 5, 7, 8)
+        );
+        assert_eq!(l.cursor_wait, SqlLimits::default().cursor_wait);
+        let s = parsed("[sql]\nstreams_per_socket = 2");
+        assert_eq!(s.sql_limits.idle, SqlLimits::default().idle, "the others keep their defaults");
+        let mut c = Config::new("d");
+        parsed("[sql]\nidle_seconds = 3").apply(&mut c);
+        assert_eq!(c.sql_limits.idle, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn unknown_keys_are_named() {
+        for (text, key) in [
+            ("readers = 4", "readers"),
+            ("[containers]\nwall = true", "wall"),
+            ("[sql]\nidle = 10", "idle"),
+            ("[s3]\nx = 1", "s3"),
+            ("[[accounts]]\naccess_key = \"a\"\nsecret_key = \"s\"\nreadonly = true", "readonly"),
+        ] {
+            let e = error(text);
+            assert!(e.contains(&format!("unknown field `{key}`")), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn wrong_types_are_named() {
+        for (text, key) in [
+            ("anonymous = \"yes\"", "anonymous"),
+            ("[containers]\nwal = 1", "wal"),
+            ("[containers]\nreaders = -1", "readers"),
+            ("[sql]\nidle_seconds = \"10 s\"", "idle_seconds"),
+            ("[sql]\ntasks_per_bucket = 0", "tasks_per_bucket"),
+            ("[sql]\ncursors_per_socket = 1.5", "cursors_per_socket"),
+            ("sql = 1", "sql"),
+        ] {
+            let e = error(text);
+            assert!(e.contains(key), "{text}: {e}");
+        }
+    }
 
     #[test]
     fn parses() {

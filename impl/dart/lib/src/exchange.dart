@@ -202,7 +202,8 @@ extension _Exchange on AmqhoraContainer {
         if (all.length > size) changed();
       }
       if (all.length != size) changed();
-      return write(file, all.takeBytes(), mediaType: mediaType, sealed: sealed);
+      // plain or sealed as the import says
+      return write(file, all.takeBytes(), mediaType: mediaType, sealing: _sealingOf(sealed));
     }
     // the hash of what passes through, checked against the declared size
     (Iterable<Uint8List>, Uint8List Function()) hashed() {
@@ -231,7 +232,7 @@ extension _Exchange on AmqhoraContainer {
     return _writeVersion(
       file,
       size,
-      () {
+      (_) {
         final (pass, result) = hashed();
         for (final _ in pass) {}
         return hash = result();
@@ -257,8 +258,8 @@ extension _Exchange on AmqhoraContainer {
       },
       mediaType: mediaType,
       comment: null,
-      createdBy: null,
-      sealed: sealed,
+      author: null,
+      sealing: _sealingOf(sealed),
     );
   }
 
@@ -290,7 +291,7 @@ extension _Exchange on AmqhoraContainer {
       final path = '$prefix${n.name}';
       final head = n.head == null
           ? null
-          : version(n.head!) ?? _fail(AmqhoraErrorCode.notFound, 'No version ${n.head} of ${n.id}');
+          : _versionOrNull(n.head!) ?? _fail(AmqhoraErrorCode.notFound, 'No version ${n.head} of ${n.id}');
       items.add((
         id: n.id,
         path: path,
@@ -635,11 +636,12 @@ _ImportSource _sqlarSource(String path) {
       final type = archive.select("SELECT type FROM sqlite_schema WHERE name = 'sqlar' COLLATE NOCASE").firstOrNull;
       if (type?['type'] != 'table') throw const DamagedArchiveException('Not an SQLite Archive: no table sqlar');
       final rowid = _sqlarRowid(archive);
+      // in the order of the names' bytes, whatever collation the archive declares: the IDs are drawn in this order
       return [
         for (final row in archive.select(
           "SELECT CASE typeof(name) WHEN 'text' THEN CAST(name AS BLOB) ELSE name END AS name, "
           "typeof(name) = 'text' AS name_is_text, mode, mtime, sz, typeof(data) AS data_type, "
-          "${rowid ?? 'NULL'} AS row_key FROM sqlar ORDER BY name",
+          "${rowid ?? 'NULL'} AS row_key FROM sqlar ORDER BY name COLLATE BINARY",
         ))
           ?_sqlarItem(archive, row, rowid, guarded),
       ];

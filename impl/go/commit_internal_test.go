@@ -44,13 +44,14 @@ func crowd(t *testing.T, c *Container, others int, hold time.Duration, name func
 			_, errs[n] = c.CreateFolder(ctx, RootID, name(n))
 		}()
 	}
-	_, err := c.writeFrom(ctx, f, strings.NewReader("x"), "text/plain", func(*WriteTx, ID) error {
-		start.Done()
-		start.Wait()
-		// the others now wait for the lock
-		time.Sleep(hold)
-		return nil
-	})
+	_, err := c.Write(ctx, f, Stream(strings.NewReader("x")), WithMediaType("text/plain"),
+		WithTransaction(func(tx *WriteTx) error {
+			start.Done()
+			start.Wait()
+			// the others now wait for the lock
+			time.Sleep(hold)
+			return nil
+		}))
 	ok(t, err)
 	wg.Wait()
 	return errs
@@ -127,12 +128,13 @@ func TestAPanicInAWriteLeavesTheOthersOfItsGroup(t *testing.T) {
 	panicked := make(chan any, 1)
 	go func() {
 		defer func() { panicked <- recover() }()
-		_, _ = c.writeFrom(ctx, f, strings.NewReader("x"), "text/plain", func(*WriteTx, ID) error {
-			start.Done()
-			start.Wait()
-			time.Sleep(50 * time.Millisecond)
-			panic("in the transaction")
-		})
+		_, _ = c.Write(ctx, f, Stream(strings.NewReader("x")), WithMediaType("text/plain"),
+			WithTransaction(func(tx *WriteTx) error {
+				start.Done()
+				start.Wait()
+				time.Sleep(50 * time.Millisecond)
+				panic("in the transaction")
+			}))
 	}()
 	var wg sync.WaitGroup
 	ids := make([]ID, 4)
@@ -158,7 +160,7 @@ func TestAPanicInAWriteLeavesTheOthersOfItsGroup(t *testing.T) {
 		t.Fatal("the panicking write left a version")
 	}
 	// and the container works on
-	get[ID](t)(c.Write(ctx, f, []byte("after"), "text/plain"))
+	get[ID](t)(c.Write(ctx, f, Bytes([]byte("after")), WithMediaType("text/plain")))
 }
 
 // cancelInStatement, if set, is called by the SQL function
@@ -209,17 +211,19 @@ func TestACancelledWriteFailsAloneInItsGroup(t *testing.T) {
 	defer cancelInStatement.Store(nil)
 	var folderErr, cancelledErr error
 	var wait func()
-	_, err := c.writeFrom(ctx, f, strings.NewReader("x"), "text/plain", func(*WriteTx, ID) error {
-		wait = queued(func() {
-			_, folderErr = c.CreateFolder(ctx, RootID, "d")
-		}, func() {
-			_, cancelledErr = c.writeFrom(cctx, g, strings.NewReader("y"), "text/plain", func(tx *WriteTx, _ ID) error {
-				_, err := tx.Exec(cctx, "UPDATE x_t SET v = x_test_cancel(v)")
-				return err
+	_, err := c.Write(ctx, f, Stream(strings.NewReader("x")), WithMediaType("text/plain"),
+		WithTransaction(func(tx *WriteTx) error {
+			wait = queued(func() {
+				_, folderErr = c.CreateFolder(ctx, RootID, "d")
+			}, func() {
+				_, cancelledErr = c.Write(cctx, g, Stream(strings.NewReader("y")), WithMediaType("text/plain"),
+					WithTransaction(func(tx *WriteTx) error {
+						_, err := tx.Exec(cctx, "UPDATE x_t SET v = x_test_cancel(v)")
+						return err
+					}))
 			})
-		})
-		return nil
-	})
+			return nil
+		}))
 	wait()
 	if err != nil || folderErr != nil {
 		t.Fatalf("the others of the group failed: %v, %v", err, folderErr)
@@ -252,20 +256,22 @@ func TestAFailedCheckHoldsOnlyIfTheGroupCommits(t *testing.T) {
 			var second ID
 			var secondErr error
 			var wait func()
-			_, err := c.createFileFrom(ctx, RootID, "foo", strings.NewReader("x"), "text/plain",
-				func(tx *WriteTx, _, _ ID) error {
+			_, err := c.CreateFile(ctx, RootID, "foo", WithContent(Stream(strings.NewReader("x"))),
+				WithMediaType("text/plain"),
+				WithTransaction(func(tx *WriteTx) error {
 					if _, err := tx.Exec(ctx, "INSERT INTO x_c VALUES (1)"); err != nil {
 						return err
 					}
 					wait = queued(func() {
 						if streamed {
-							second, secondErr = c.CreateFileFrom(ctx, RootID, "foo", strings.NewReader("y"), "text/plain")
+							second, secondErr = c.CreateFile(ctx, RootID, "foo",
+								WithContent(Stream(strings.NewReader("y"))), WithMediaType("text/plain"))
 						} else {
 							second, secondErr = c.CreateFolder(ctx, RootID, "foo")
 						}
 					})
 					return nil
-				})
+				}))
 			wait()
 			if err == nil {
 				t.Fatal("the group committed")
@@ -304,11 +310,12 @@ func TestNoStatementAfterTheTransactionIsGone(t *testing.T) {
 	cancelInStatement.Store(&cancel)
 	defer cancelInStatement.Store(nil)
 	var interrupted, after error
-	_, err := c.writeFrom(ctx, f, strings.NewReader("x"), "text/plain", func(tx *WriteTx, _ ID) error {
-		_, interrupted = tx.Exec(cctx, "UPDATE x_t SET v = x_test_cancel(v)")
-		_, after = tx.Exec(ctx, "INSERT INTO x_t VALUES ('z')")
-		return nil
-	})
+	_, err := c.Write(ctx, f, Stream(strings.NewReader("x")), WithMediaType("text/plain"),
+		WithTransaction(func(tx *WriteTx) error {
+			_, interrupted = tx.Exec(cctx, "UPDATE x_t SET v = x_test_cancel(v)")
+			_, after = tx.Exec(ctx, "INSERT INTO x_t VALUES ('z')")
+			return nil
+		}))
 	if interrupted == nil {
 		t.Skip("the statement was not interrupted")
 	}
@@ -323,5 +330,5 @@ func TestNoStatementAfterTheTransactionIsGone(t *testing.T) {
 	if node := get[Node](t)(c.Node(ctx, f)); node.Head != nil {
 		t.Fatal("the write left a version")
 	}
-	get[ID](t)(c.Write(ctx, f, []byte("after"), "text/plain"))
+	get[ID](t)(c.Write(ctx, f, Bytes([]byte("after")), WithMediaType("text/plain")))
 }

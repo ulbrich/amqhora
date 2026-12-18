@@ -6,12 +6,12 @@ import Vectors.Copy
 open Lean (Json ToJson toJson)
 open Amqhora
 
-def wp (file vid : Id) (pieces : List String) (sealed := false) : Time → Step :=
-  .writePieces sealed file vid pieces
+def wp (file vid : Id) (pieces : List String) (sealing := Sealing.likeCurrent) : Time → Step :=
+  .writePieces sealing file vid pieces
 
 def cp (id parent : Id) (name : String) (vid : Id) (pieces : List String) (mediaType := txt)
-    (sealed := false) (nameSealed := false) : Time → Step :=
-  .createPieces id parent name nameSealed vid pieces mediaType sealed
+    (sealing := Sealing.likeCurrent) (nameSealed := false) : Time → Step :=
+  .createPieces id parent name nameSealed vid pieces mediaType sealing
 
 /-- Byte ranges and writes in pieces, with their chunk size. -/
 def rangeScenarios : List (String × Nat × List (Time → Step)) := [
@@ -62,9 +62,12 @@ def rangeScenarios : List (String × Nat × List (Time → Step)) := [
     wp 2 109 ["ä", "öü ✓"], rr 2 0 none]),
   ("write sealed content in pieces", 4, [
     o (pw 10 "pw"), o (.createFile 1 0 "a.txt"), o (keepAll 1),
-    wp 1 101 ["ab", "cdefg", "", "hij"] true, rr 1 0 none, rr 1 3 (some 9),
-    wp 1 102 ["abcd", "efgh"] true, wp 1 103 [] true, o (w 1 104 "abcdefghij"),
-    wp 1 105 ["abcdefghij"] true, o lockAt, rr 1 0 none, rr 1 0 none (some 104)]),
+    wp 1 101 ["ab", "cdefg", "", "hij"] .sealed, rr 1 0 none, rr 1 3 (some 9),
+    wp 1 102 ["abcd", "efgh"] .sealed, wp 1 103 [] .sealed, wp 1 104 ["abcde", "fghij"] .plain,
+    wp 1 105 ["abcdefghij"] .sealed,
+    -- by default like the current version: sealed over sealed content, plain over plain
+    wp 1 106 ["xy", "z"], o (.setHead 1 104), wp 1 107 ["uv", "w"], o lockAt, rr 1 0 none,
+    rr 1 0 none (some 104), rr 1 0 none (some 106)]),
   ("create a file in pieces", 4, [
     cp 1 0 "a.txt" 101 ["ab", "cdefg", "", "hij"], rr 1 0 none, rr 1 3 (some 9),
     cp 2 0 "b.txt" 102 [], rr 2 0 none, cp 3 0 "c.txt" 103 ["abcd", "efgh"],
@@ -74,12 +77,15 @@ def rangeScenarios : List (String × Nat × List (Time → Step)) := [
     o (.createFolder 6 0 "F"), o (.softDelete 6), o (purgeAt 3),
     cp 1 9 "" 101 ["a"], cp 3 9 "" 101 ["a"], cp 7 9 "" 101 ["a"], cp 7 9 "x" 101 ["a"],
     cp 7 1 "x" 101 ["a"], cp 7 6 "x" 101 ["a"], cp 7 0 "a.txt" 101 ["a"], cp 7 0 "x" 101 ["a"],
-    cp 7 0 "x" 103 ["a"], cp 7 0 "x" 107 ["a"] "bad", cp 7 0 "x" 107 ["a", "b"] txt true,
-    cp 7 0 "x" 107 ["a", "b"] txt false true, cp 7 0 "x" 107 ["a", "b"], rr 7 0 none]),
+    cp 7 0 "x" 103 ["a"], cp 7 0 "x" 107 ["a"] "bad", cp 7 0 "x" 107 ["a", "b"] txt .sealed,
+    cp 7 0 "x" 107 ["a", "b"] txt .likeCurrent true, cp 7 0 "x" 107 ["a", "b"], rr 7 0 none]),
   ("create a sealed file in pieces", 4, [
-    o (pw 10 "pw"), cp 1 0 "s.txt" 101 ["ab", "cdefg", "", "hij"] txt true true, rr 1 0 none,
-    cp 2 0 "t.txt" 102 ["abcdefghij"] txt true, cp 3 0 "u.txt" 103 [] txt false true,
-    o lockAt, rr 1 2 (some 7), cp 4 0 "v.txt" 104 ["x"] txt true, cp 4 0 "v.txt" 104 ["x"] txt false true,
-    cp 4 0 "v.txt" 104 ["x"] "bad" true, o (unlockPw "pw"), cp 4 0 "v.txt" 104 ["x", "y"] txt true true]),
+    o (pw 10 "pw"), cp 1 0 "s.txt" 101 ["ab", "cdefg", "", "hij"] txt .sealed true, rr 1 0 none,
+    cp 2 0 "t.txt" 102 ["abcdefghij"] txt .sealed, cp 3 0 "u.txt" 103 [] txt .likeCurrent true,
+    -- a new file has no current version: like it is plain
+    cp 5 0 "w.txt" 105 ["p", "q"] txt .plain true,
+    o lockAt, rr 1 2 (some 7), rr 5 0 none, cp 4 0 "v.txt" 104 ["x"] txt .sealed,
+    cp 4 0 "v.txt" 104 ["x"] txt .likeCurrent true,
+    cp 4 0 "v.txt" 104 ["x"] "bad" .sealed, o (unlockPw "pw"), cp 4 0 "v.txt" 104 ["x", "y"] txt .sealed true]),
   ("read a version of a folder", defaultChunkSize, [o (.createFolder 1 0 "F"), rr 1 0 none (some 999)])
 ]

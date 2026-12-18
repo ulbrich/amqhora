@@ -109,6 +109,12 @@ impl From<ObjectError> for S3Error {
                 NotImplemented,
                 "an encrypted bucket keeps no headers or user metadata: they would be stored in plain text"
             ),
+            ObjectError::Sealed(what) => {
+                s3_error!(AccessDenied, "{what} is sealed, and the server has not the bucket's password")
+            }
+            ObjectError::TooDeep => {
+                code_error(Some(amqhora::Code::NestedTooDeep), "the folder nests too deep to copy".into())
+            }
             ObjectError::Library(e) => library_error(e),
             ObjectError::Io(e) => io_error(&e),
         }
@@ -155,12 +161,16 @@ fn etag(info: &ObjectInfo) -> ETag {
 
 /// An error of the library as S3 reports it.
 pub(crate) fn library_error(e: amqhora::Error) -> S3Error {
-    use amqhora::Code;
     if let amqhora::Error::Io(io) = &e {
         return io_error(io);
     }
-    let code = e.code();
-    let message = e.to_string();
+    code_error(e.code(), e.to_string())
+}
+
+/// A broken rule of the format with `code` as S3 reports it; `None` for an
+/// error of the library that is not one.
+fn code_error(code: Option<amqhora::Code>, message: String) -> S3Error {
+    use amqhora::Code;
     let s3 = match code {
         Some(Code::NotFound) => S3ErrorCode::NoSuchKey,
         Some(Code::InvalidName | Code::NestedTooDeep) => S3ErrorCode::Custom("InvalidObjectName".into()),
@@ -168,6 +178,9 @@ pub(crate) fn library_error(e: amqhora::Error) -> S3Error {
         Some(Code::NameTaken | Code::NotAFolder | Code::NotAFile) => S3ErrorCode::Custom("ObjectConflict".into()),
         Some(Code::NotWritable | Code::NotDeletable) => S3ErrorCode::AccessDenied,
         Some(Code::Locked) => S3ErrorCode::AccessDenied,
+        // another request changed the node meanwhile: it went to the
+        // trash, or its version became the current one; try again
+        Some(Code::InTrash | Code::IsHead) => S3ErrorCode::OperationAborted,
         _ => S3ErrorCode::InternalError,
     };
     let mut err = S3Error::with_message(s3, message);
@@ -491,9 +504,6 @@ impl S3 for AmqhoraS3 {
             Err(e) if *e.code() == S3ErrorCode::NotModified => return Err(s3_error!(PreconditionFailed)),
             r => r?,
         };
-        if info.sealed && !source.sealed {
-            return Err(sealed_content(src_key));
-        }
         let changes = if replace {
             let headers = headers_from(
                 i.cache_control,
@@ -1015,5 +1025,37 @@ impl S3 for AmqhoraS3 {
             common_prefixes: Some(prefixes),
             ..Default::default()
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use amqhora::Code;
+
+    // What a race leaves (a node gone to the trash, a version become the
+    // current one) is a conflict to try again, not a fault of the server;
+    // a folder too deep is a key the format refuses.
+    #[test]
+    fn codes_as_s3_reports_them() {
+        for (code, s3, status) in [
+            (Code::InTrash, S3ErrorCode::OperationAborted, 409),
+            (Code::IsHead, S3ErrorCode::OperationAborted, 409),
+            (Code::NestedTooDeep, S3ErrorCode::Custom("InvalidObjectName".into()), 400),
+            (Code::InvalidName, S3ErrorCode::Custom("InvalidObjectName".into()), 400),
+            (Code::NameTaken, S3ErrorCode::Custom("ObjectConflict".into()), 409),
+            (Code::NotWritable, S3ErrorCode::AccessDenied, 403),
+        ] {
+            let e = code_error(Some(code), String::new());
+            assert_eq!(*e.code(), s3, "{code:?}");
+            assert_eq!(
+                e.status_code().or_else(|| e.code().status_code()).map(|s| s.as_u16()),
+                Some(status),
+                "{code:?}"
+            );
+        }
+        let e = S3Error::from(ObjectError::TooDeep);
+        assert_eq!(*e.code(), S3ErrorCode::Custom("InvalidObjectName".into()));
+        assert_eq!(*S3Error::from(ObjectError::Sealed("a.txt".into())).code(), S3ErrorCode::AccessDenied);
     }
 }

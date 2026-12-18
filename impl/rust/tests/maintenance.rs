@@ -2,7 +2,8 @@
 
 mod common;
 
-use amqhora::{CheckOptions, Container, CreateOptions, Id, OpenOptions, Problem, VersionOptions};
+use amqhora::testing::OpenOptionsExt;
+use amqhora::{CheckOptions, Container, CreateOptions, FileOptions, Id, OpenOptions, Problem, VersionOptions};
 use common::{TempPath, raw_sql, temp_path};
 
 fn new_maintenance_container(options: CreateOptions) -> (Container, TempPath) {
@@ -22,8 +23,8 @@ fn expect_problems(problems: &[Problem], want: &[&str]) {
 #[test]
 fn healthy_container_has_no_problems() {
     let (c, _t) = new_maintenance_container(CreateOptions::new());
-    let f = c.create_file(Id::ROOT, "a.txt").unwrap();
-    c.write(f, b"hello world", "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
+    c.write(f, b"hello world", VersionOptions::new().media_type("text/plain")).unwrap();
     expect_problems(&c.maintenance().check(CheckOptions::new().content(true)).unwrap(), &[]);
 }
 
@@ -32,7 +33,7 @@ fn healthy_container_has_no_problems() {
 #[test]
 fn text_not_utf8_is_found() {
     let (c, t) = new_maintenance_container(CreateOptions::new());
-    let f = c.create_file(Id::ROOT, "\u{FEFF}é ✓ 😀.txt").unwrap();
+    let f = c.create_file(Id::ROOT, "\u{FEFF}é ✓ 😀.txt", FileOptions::new()).unwrap();
     c.node_properties().set(f, "title", "naïve").unwrap();
     expect_problems(&c.maintenance().check(CheckOptions::new()).unwrap(), &[]);
     raw_sql(&t.path, "UPDATE node_properties SET value = CAST(x'eda080' AS TEXT)");
@@ -110,8 +111,8 @@ fn missing_indexes_are_found_and_created() {
 #[test]
 fn damaged_content_is_found_and_stays() {
     let (c, t) = new_maintenance_container(CreateOptions::new());
-    let f = c.create_file(Id::ROOT, "a.txt").unwrap();
-    c.write(f, b"hello world", "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
+    c.write(f, b"hello world", VersionOptions::new().media_type("text/plain")).unwrap();
     raw_sql(&t.path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0");
     let problems = c.maintenance().check(CheckOptions::new().content(true)).unwrap();
     expect_problems(&problems, &["damaged_content"]);
@@ -142,8 +143,8 @@ fn node_outside_the_tree_is_found() {
 #[test]
 fn compact_gives_space_back() {
     let (c, _t) = new_maintenance_container(CreateOptions::new());
-    let f = c.create_file(Id::ROOT, "big.bin").unwrap();
-    c.write(f, &vec![0u8; 200_000], "application/octet-stream", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "big.bin", FileOptions::new()).unwrap();
+    c.write(f, &vec![0u8; 200_000], VersionOptions::new().media_type("application/octet-stream")).unwrap();
     c.trash().purge(f).unwrap();
     c.maintenance().collect_garbage().unwrap();
     let n = c.maintenance().compact().unwrap();
@@ -156,8 +157,8 @@ fn compact_gives_space_back() {
 fn sealed_content_is_checked_while_unlocked() {
     let (c, t) = new_maintenance_container(CreateOptions::from(OpenOptions::new().argon2(8, 1)));
     c.encryption().add_password("pw", "").unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, b"secret!!", "text/plain", VersionOptions::new().sealed(true)).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, b"secret!!", VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed)).unwrap();
     expect_problems(&c.maintenance().check(CheckOptions::new().content(true)).unwrap(), &[]);
     // change the last byte of the tag
     raw_sql(

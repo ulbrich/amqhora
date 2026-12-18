@@ -793,8 +793,8 @@ theorem writeAs_checks {sealed file vid content mediaType comment createdBy now 
   op_cases h
   all_goals (subst h; first | rfl | simp_all)
 
-theorem revert_checks {file version vid comment createdBy now s s'}
-    (h : revert file version vid comment createdBy now s = .ok s') :
+theorem revert_checks {file version vid comment createdBy sealing now s s'}
+    (h : revert file version vid comment createdBy sealing now s = .ok s') :
     ∃ n, s.find? file = some n ∧ n.kind = .file ∧
       s'.nodes = (s.modify file (fun n => { n with head := some vid, updatedAt := now })).nodes := by
   simp only [revert] at h
@@ -907,8 +907,8 @@ theorem writeAs_tree {sealed file vid content mediaType comment createdBy now s 
   obtain ⟨n, hn, hk, hs⟩ := writeAs_checks h
   exact TreeInv.of_nodes hs (inv.modify_same hn (file_not_root hk) _ rfl rfl rfl rfl rfl)
 
-theorem revert_tree {file version vid comment createdBy now s s'} (inv : TreeInv s)
-    (h : revert file version vid comment createdBy now s = .ok s') : TreeInv s' := by
+theorem revert_tree {file version vid comment createdBy sealing now s s'} (inv : TreeInv s)
+    (h : revert file version vid comment createdBy sealing now s = .ok s') : TreeInv s' := by
   obtain ⟨n, hn, hk, hs⟩ := revert_checks h
   exact TreeInv.of_nodes hs (inv.modify_same hn (file_not_root hk) _ rfl rfl rfl rfl rfl)
 
@@ -1391,7 +1391,6 @@ theorem op_treeInv {op : Op} {s s' : State} (inv : TreeInv s) (h : op.apply s = 
   case setKeepCopies => exact setKeepCopies_tree inv h
   case emptyTrash => exact emptyTrash_tree inv h
   case createSealed kind _ _ _ _ => exact createNode_tree (by cases kind <;> decide) inv h
-  case writeSealed => exact writeAs_tree inv h
   case copy => exact copy_tree inv h
   case sealNode => exact sealNode_tree inv h
   case createFileWithContent =>

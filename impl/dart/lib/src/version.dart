@@ -3,6 +3,23 @@ import 'node_id.dart';
 /// The ID of a version: a UUID like node IDs, unique across nodes and versions.
 typedef VersionId = NodeId;
 
+/// Whether a new version's content, comment and author are sealed
+/// (SPECIFICATION 2.11). Sealing is sticky: by default a new version is
+/// sealed like the file's current version, so writing over sealed content
+/// needs the key instead of storing the new content plain.
+enum Sealing {
+  /// The default: sealed if the file's current version is; a file without
+  /// content gets a plain version. A revert is also sealed if the old
+  /// version is.
+  likeCurrent,
+
+  /// Always sealed, and so are the file's previews.
+  sealed,
+
+  /// Always plain, also over sealed content: the way to unseal a file.
+  plain,
+}
+
 /// One version of a file. Its content and description never change; only its
 /// [parent] (when pruning removes a version above it) and [deletedAt] can.
 final class AmqhoraVersion {

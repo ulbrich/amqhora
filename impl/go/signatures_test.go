@@ -17,6 +17,7 @@ import (
 	"time"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
+	"github.com/ulbrich/amqhora/impl/go/amqhoratest"
 )
 
 func TestSignAndVerify(t *testing.T) {
@@ -25,7 +26,7 @@ func TestSignAndVerify(t *testing.T) {
 	check(t, err)
 	c := newContainer(t)
 	file := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
-	v := must[amqhora.ID](t)(c.Write(ctx, file, []byte("hello"), "text/plain"))
+	v := must[amqhora.ID](t)(c.Write(ctx, file, amqhora.Bytes([]byte("hello")), amqhora.WithMediaType("text/plain")))
 	sig := must[amqhora.ID](t)(c.Signatures().SignVersion(ctx, file, v, key, "Jane"))
 	whole := must[amqhora.ID](t)(c.Signatures().SignContainer(ctx, key, ""))
 	for _, id := range []amqhora.ID{sig, whole} {
@@ -40,7 +41,7 @@ func TestSignAndVerify(t *testing.T) {
 	if got := must[[]amqhora.Signature](t)(c.Signatures().OfVersion(ctx, v)); len(got) != 1 || got[0].ID != sig {
 		t.Fatalf("got %+v", got)
 	}
-	must[amqhora.ID](t)(c.Write(ctx, file, []byte("changed"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, file, amqhora.Bytes([]byte("changed")), amqhora.WithMediaType("text/plain")))
 	if s := must[amqhora.SignatureStatus](t)(c.Signatures().Verify(ctx, whole)); s != amqhora.SignatureChanged {
 		t.Fatalf("got %s", s)
 	}
@@ -71,7 +72,7 @@ func TestTamperedSignatures(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "x.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
 	file := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
-	v := must[amqhora.ID](t)(c.Write(ctx, file, []byte("hello"), "text/plain"))
+	v := must[amqhora.ID](t)(c.Write(ctx, file, amqhora.Bytes([]byte("hello")), amqhora.WithMediaType("text/plain")))
 	sig := must[amqhora.ID](t)(c.Signatures().SignVersion(ctx, file, v, key, ""))
 	whole := must[amqhora.ID](t)(c.Signatures().SignContainer(ctx, key, ""))
 	check(t, c.Close())
@@ -103,7 +104,7 @@ func TestDumpOfASignatureWithoutPublicKey(t *testing.T) {
 		"VALUES (x'0190000000007000800000000000000a', 'container', 'cms', x'7b7d', x'00', 0)")
 	c = must[*amqhora.Container](t)(amqhora.Open(ctx, path))
 	defer c.Close()
-	d := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
+	d := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c))
 	text := string(must[[]byte](t)(json.Marshal(d.Signatures)))
 	if len(d.Signatures) != 1 || !strings.Contains(text, `"public_key":null`) {
 		t.Fatalf("got %s", text)
@@ -134,17 +135,18 @@ func TestSignerFailureChangesNothing(t *testing.T) {
 	_, priv := must2[ed25519.PublicKey, ed25519.PrivateKey](t)(ed25519.GenerateKey(rand.Reader))
 	c := newContainer(t)
 	file := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
-	version := must[amqhora.ID](t)(c.Write(ctx, file, []byte("hello"), "text/plain"))
+	version := must[amqhora.ID](t)(c.Write(ctx, file, amqhora.Bytes([]byte("hello")),
+		amqhora.WithMediaType("text/plain")))
 	refused := errors.New("the card was removed")
 	key := slowKey{PrivateKey: priv, err: refused}
-	before := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
+	before := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c))
 	if _, err := c.Signatures().SignVersion(ctx, file, version, key, ""); !errors.Is(err, refused) {
 		t.Fatalf("signing a version: %v", err)
 	}
 	if _, err := c.Signatures().SignContainer(ctx, key, ""); !errors.Is(err, refused) {
 		t.Fatalf("signing the container: %v", err)
 	}
-	if after := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)); !reflect.DeepEqual(after, before) {
+	if after := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c)); !reflect.DeepEqual(after, before) {
 		t.Fatal("a failed signing changed the container")
 	}
 }
@@ -157,7 +159,8 @@ func TestSignerRunsWithoutWriteLock(t *testing.T) {
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
 	defer c.Close()
 	file := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
-	version := must[amqhora.ID](t)(c.Write(ctx, file, []byte("hello"), "text/plain"))
+	version := must[amqhora.ID](t)(c.Write(ctx, file, amqhora.Bytes([]byte("hello")),
+		amqhora.WithMediaType("text/plain")))
 	check(t, c.SetKeepCopies(ctx, file, amqhora.KeepAll))
 	other := must[*amqhora.Container](t)(amqhora.Open(ctx, path))
 	defer other.Close()
@@ -178,7 +181,8 @@ func TestSignerRunsWithoutWriteLock(t *testing.T) {
 	}
 	// the version goes to the trash while the key signs: the second pass fails
 	key.during = write(func(ctx context.Context) error {
-		if _, err := other.Write(ctx, file, []byte("newer"), "text/plain"); err != nil {
+		if _, err := other.Write(ctx, file, amqhora.Bytes([]byte("newer")),
+			amqhora.WithMediaType("text/plain")); err != nil {
 			return err
 		}
 		return other.Trash().DeleteVersion(ctx, file, version)

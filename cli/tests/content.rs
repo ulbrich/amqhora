@@ -4,7 +4,7 @@ mod common;
 
 use std::fs;
 
-use amqhora::{Id, NodeOptions, ReadOptions, VersionOptions};
+use amqhora::{FileOptions, Id, ReadOptions, VersionOptions};
 use common::*;
 
 #[test]
@@ -65,7 +65,7 @@ fn cp_from_host_guesses_media_types_or_takes_type() {
 fn cp_from_host_to_an_existing_file_writes_versions() {
     let e = Env::init();
     let c = e.container();
-    let f = c.create_file(Id::ROOT, "log.txt").unwrap();
+    let f = c.create_file(Id::ROOT, "log.txt", FileOptions::new()).unwrap();
     c.set_keep_copies(f, None).unwrap();
     drop(c);
     for (i, text) in ["one", "two", "three"].iter().enumerate() {
@@ -178,7 +178,7 @@ fn cp_from_host_errors() {
     assert_eq!(e.ok(&["cat", "/a.txt"]), "A");
     e.fails(&["cp", &l, "/bad\u{1}name"], "INVALID_NAME");
     let c = e.container();
-    let f = c.create_file(Id::ROOT, "ro").unwrap();
+    let f = c.create_file(Id::ROOT, "ro", FileOptions::new()).unwrap();
     c.set_writable(f, false).unwrap();
     drop(c);
     e.fails(&["cp", &l, "/ro"], "NOT_WRITABLE");
@@ -206,7 +206,7 @@ fn options_of_the_other_direction_are_usage_errors() {
 #[test]
 fn cat_edge_cases() {
     let e = Env::init();
-    e.container().create_file(Id::ROOT, "empty").unwrap();
+    e.container().create_file(Id::ROOT, "empty", FileOptions::new()).unwrap();
     e.ok(&["mkdir", "/D"]);
     assert_eq!(e.ok(&["cat", "/empty"]), "");
     e.fails(&["cat", "/D"], "NOT_A_FILE");
@@ -220,13 +220,12 @@ fn sealed_content_is_locked() {
     let c = e.container();
     c.encryption().add_key(&[7; 32], "test").unwrap();
     let f = c
-        .create_file_with_content(
+        .create_file(
             Id::ROOT,
             "secret",
-            b"hidden",
-            "text/plain",
-            NodeOptions::new(),
-            VersionOptions::new().sealed(true),
+            FileOptions::new()
+                .content(b"hidden")
+                .version(VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed)),
         )
         .unwrap();
     assert_eq!(c.read(f).unwrap().unwrap(), b"hidden");
@@ -238,36 +237,38 @@ fn sealed_content_is_locked() {
     assert_eq!(v["entries"][0]["sealed"], true);
 }
 
-// A file whose head is sealed stays sealed: every write onto it asks the
-// library to seal, which refuses while the container is locked, and the
-// file keeps its versions.
-// Seal if unlocked, else plain: without a way to unlock, each write onto
-// sealed content succeeds with a plain version and a warning that names
-// the file. With the key it is sealed (tests/encryption.rs).
+// A file whose head is sealed stays sealed: without a way to unlock, every
+// write onto it fails with LOCKED and the file keeps its versions; with
+// --allow-plain each writes a plain version. With the key it is sealed
+// (tests/encryption.rs).
 #[test]
-fn writes_onto_sealed_content_without_the_key_are_plain() {
+fn writes_onto_sealed_content_without_the_key_are_locked_unless_allow_plain() {
     let e = Env::init();
     let c = e.container();
     c.encryption().add_key(&[7; 32], "test").unwrap();
     let f = c
-        .create_file_with_content(
+        .create_file(
             Id::ROOT,
             "secret",
-            b"hidden",
-            "text/plain",
-            NodeOptions::new(),
-            VersionOptions::new().sealed(true),
+            FileOptions::new()
+                .content(b"hidden")
+                .version(VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed)),
         )
         .unwrap();
-    c.create_file_with_content(Id::ROOT, "plain", b"open", "text/plain", NodeOptions::new(), VersionOptions::new())
-        .unwrap();
-    c.create_file(Id::ROOT, "empty").unwrap();
+    c.create_file(
+        Id::ROOT,
+        "plain",
+        FileOptions::new().content(b"open").version(VersionOptions::new().media_type("text/plain")),
+    )
+    .unwrap();
+    c.create_file(Id::ROOT, "empty", FileOptions::new()).unwrap();
     drop(c);
     // makes the current version of /secret sealed again
     let reseal = || {
         let c = e.container();
         c.encryption().unlock_with_key(&[7; 32]).unwrap();
-        c.write(f, b"hidden", "text/plain", VersionOptions::new().sealed(true)).unwrap();
+        c.write(f, b"hidden", VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed))
+            .unwrap();
     };
     let zero = host(e.local("zero", b""));
     let x = host(e.local("x", b"new"));
@@ -284,12 +285,17 @@ fn writes_onto_sealed_content_without_the_key_are_plain() {
     ];
     for (args, stdin) in writes {
         reseal();
+        let versions = || e.json(&["log", "/secret"])["versions"].as_array().unwrap().len();
+        let before = versions();
         let out = e.run_in(args, stdin);
-        assert_ok(&out, args);
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.starts_with("amqhora: warning: /secret: ") && err.contains("not sealed"), "{args:?}: {err}");
+        assert_fails(&out, "LOCKED", args);
+        assert_eq!(versions(), before, "{args:?}");
+        let plain: Vec<&str> = [&args[..1], &["--allow-plain"], &args[1..]].concat();
+        let out = e.run_in(&plain, stdin);
+        assert_ok(&out, &plain);
+        assert!(out.stderr.is_empty(), "{plain:?}: {}", String::from_utf8_lossy(&out.stderr));
         let stat = e.json(&["stat", "/secret"]);
-        assert_eq!(stat["head"]["sealed"], false, "{args:?}");
+        assert_eq!(stat["head"]["sealed"], false, "{plain:?}");
         e.ok(&["cat", "/secret"]);
     }
 }
@@ -481,7 +487,12 @@ fn cp_to_host_refuses_unportable_names() {
     let e = Env::init();
     let c = e.container();
     let file = |parent: Id, name: &str| {
-        c.create_file_with_content(parent, name, b"x", "text/plain", NodeOptions::new(), VersionOptions::new()).unwrap()
+        c.create_file(
+            parent,
+            name,
+            FileOptions::new().content(b"x").version(VersionOptions::new().media_type("text/plain")),
+        )
+        .unwrap()
     };
     let names = ["a\\b", "c:d", "C:", "CON", "nul.txt", "com1", "dot.", "space ", "q?", "..\\up"];
     for name in names {
@@ -517,8 +528,8 @@ fn cp_to_host_refuses_unportable_names() {
     // a sealed name needs the key, which unseals it into a local name
     let hidden = c.create_folder(Id::ROOT, "hidden").unwrap();
     c.encryption().add_key(&[7; 32], "test").unwrap();
-    c.create_file_with(hidden, "secret name", NodeOptions::new().sealed_name(true)).unwrap();
-    c.create_file_with(hidden, "CON", NodeOptions::new().sealed_name(true)).unwrap();
+    c.create_file(hidden, "secret name", FileOptions::new().sealed_name(true)).unwrap();
+    c.create_file(hidden, "CON", FileOptions::new().sealed_name(true)).unwrap();
     drop(c);
     let out = e.path("hidden-out");
     e.fails(&["cp", "-r", "/hidden", &host(&out)], "LOCKED");
@@ -740,8 +751,8 @@ fn empty_content_in_every_direction() {
     e.ok(&["mkdir", "/D"]);
     let c = e.container();
     let d = c.node_at("D").unwrap().id;
-    c.create_file(d, "none").unwrap();
-    c.create_file(Id::ROOT, "none").unwrap();
+    c.create_file(d, "none", FileOptions::new()).unwrap();
+    c.create_file(Id::ROOT, "none", FileOptions::new()).unwrap();
     drop(c);
     e.ok(&["cp", &host(e.local("a.txt", b"a")), "/D/a.txt"]);
     // out: a 0-byte file, and with -f over an existing one

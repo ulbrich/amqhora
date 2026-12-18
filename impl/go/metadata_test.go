@@ -12,6 +12,7 @@ import (
 	"time"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
+	"github.com/ulbrich/amqhora/impl/go/amqhoratest"
 )
 
 type stepClock struct{ ms int64 }
@@ -58,7 +59,7 @@ func TestNodePropertiesChangeNoNode(t *testing.T) {
 		t.Fatalf("copy has %v", all)
 	}
 	check(t, c.Trash().Purge(ctx, f))
-	d := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
+	d := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c))
 	for _, p := range d.NodeProperties {
 		if p.Node == f.Hex() {
 			t.Fatalf("a purged node keeps %v", p)
@@ -114,7 +115,7 @@ func TestNodePropertiesThatAreNotText(t *testing.T) {
 	if all := must[map[string]string](t)(c.NodeProperties().All(ctx, f)); !reflect.DeepEqual(all, map[string]string{"t": "text"}) {
 		t.Fatalf("got %v", all)
 	}
-	d := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
+	d := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c))
 	if len(d.NodeProperties) != 4 || d.NodeProperties[0].Key != "b" || d.NodeProperties[0].Value != nil ||
 		d.NodeProperties[2].Value == nil || *d.NodeProperties[2].Value != "text" || d.NodeProperties[3].Value != nil {
 		t.Fatalf("dump: %+v", d.NodeProperties)
@@ -129,7 +130,7 @@ func TestNodePropertiesThatAreNotText(t *testing.T) {
 func TestExtensionRegister(t *testing.T) {
 	ctx := context.Background()
 	clock := &stepClock{ms: 1000}
-	c := must[*amqhora.Container](t)(amqhora.Create(ctx, amqhora.Memory, amqhora.WithClock(clock)))
+	c := must[*amqhora.Container](t)(amqhora.Create(ctx, amqhora.Memory, amqhoratest.WithClock(clock)))
 	defer c.Close()
 	ext := c.Extensions()
 	for _, tc := range []struct {
@@ -257,7 +258,8 @@ func TestSearch(t *testing.T) {
 	c := newContainer(t)
 	docs := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "Docs"))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, docs, "notes.md"))
-	v := must[amqhora.ID](t)(c.Write(ctx, f, []byte("Meeting about the invoice"), "text/markdown; charset=utf-8"))
+	v := must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("Meeting about the invoice")),
+		amqhora.WithMediaType("text/markdown; charset=utf-8")))
 	check(t, c.NodeProperties().Set(ctx, docs, amqhora.PropertyPurpose, "Where Café Über keeps its papers"))
 	hits := must[[]amqhora.SearchHit](t)(c.Search().Query(ctx, "invoice", 10))
 	if len(hits) != 1 || hits[0].Node != f || hits[0].Version != v || hits[0].Path != "Docs/notes.md" ||
@@ -269,7 +271,7 @@ func TestSearch(t *testing.T) {
 	}
 	// a rename, a new version and the trash show at once
 	check(t, c.Rename(ctx, f, "minutes.md"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("nothing to pay"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("nothing to pay")), amqhora.WithMediaType("text/plain")))
 	if got := searchPaths(t, c, "invoice"); len(got) != 0 {
 		t.Fatalf("old content found: %v", got)
 	}
@@ -308,7 +310,7 @@ func TestSearchIndexesOnlyPlainTextContent(t *testing.T) {
 	c := newContainer(t)
 	write := func(name, mediaType string, content []byte) {
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, name))
-		must[amqhora.ID](t)(c.Write(ctx, f, content, mediaType))
+		must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes(content), amqhora.WithMediaType(mediaType)))
 	}
 	write("json", "application/ld+json", []byte(`{"word": "needle"}`))
 	write("toml", "Application/TOML", []byte(`word = "needle"`))
@@ -347,7 +349,8 @@ func TestDamagedSearchIndexIsRebuilt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "report.txt"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("quarterly figures"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("quarterly figures")),
+		amqhora.WithMediaType("text/plain")))
 	if got := searchPaths(t, c, "figures"); len(got) != 1 {
 		t.Fatalf("got %v", got)
 	}
@@ -406,7 +409,8 @@ func TestSearchIndexDamagedDuringTheWaitIsRebuilt(t *testing.T) {
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
 	defer c.Close()
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "report.txt"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("quarterly figures"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("quarterly figures")),
+		amqhora.WithMediaType("text/plain")))
 	check(t, c.Search().Refresh(ctx))
 	db, err := sql.Open("sqlite", path)
 	check(t, err)
@@ -439,7 +443,8 @@ func TestCheckDoesNotReachADamagedSearchIndex(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "report.txt"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("quarterly figures"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("quarterly figures")),
+		amqhora.WithMediaType("text/plain")))
 	check(t, c.Search().Refresh(ctx))
 	check(t, c.Close())
 	rawSQL(t, path, "UPDATE cache_search_data SET block = x'ffffffffffffffff' WHERE id > 1")
@@ -467,7 +472,7 @@ func TestCleanCopyLeavesTheSearchIndexOut(t *testing.T) {
 	ctx := context.Background()
 	c := newContainer(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "secret.txt"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("password hunter2"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("password hunter2")), amqhora.WithMediaType("text/plain")))
 	check(t, c.Search().Refresh(ctx))
 	path := filepath.Join(t.TempDir(), "clean.amqhora")
 	check(t, c.Maintenance().CleanCopy(ctx, path, false))
@@ -507,13 +512,13 @@ func TestMergeTheExtensionRegister(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	clock := &stepClock{ms: 1000}
-	a := must[*amqhora.Container](t)(amqhora.Create(ctx, filepath.Join(dir, "a.amqhora"), amqhora.WithClock(clock)))
+	a := must[*amqhora.Container](t)(amqhora.Create(ctx, filepath.Join(dir, "a.amqhora"), amqhoratest.WithClock(clock)))
 	defer a.Close()
 	check(t, a.Extensions().Register(ctx, "x_both", "base", ""))
 	check(t, a.Extensions().Register(ctx, "x_gone", "removed in a", ""))
 	bPath := filepath.Join(dir, "b.amqhora")
 	rawSQL(t, filepath.Join(dir, "a.amqhora"), "VACUUM INTO '"+bPath+"'")
-	b := must[*amqhora.Container](t)(amqhora.Open(ctx, bPath, amqhora.WithClock(clock)))
+	b := must[*amqhora.Container](t)(amqhora.Open(ctx, bPath, amqhoratest.WithClock(clock)))
 	defer b.Close()
 	clock.ms = 2000
 	check(t, a.Extensions().Register(ctx, "x_both", "from a", "A"))

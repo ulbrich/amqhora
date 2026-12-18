@@ -237,8 +237,7 @@ async fn versions_of_sealed_names() {
 
 // Without the bucket's password the server cannot read sealed content: a
 // GET of it is refused with 403 before the answer begins, over S3 and
-// WebDAV. A write is plain, as the command line writes without a key, and
-// can be read at once.
+// WebDAV.
 #[tokio::test]
 async fn sealed_content_without_the_password() {
     let s = Server::start_with(|c| with_password(c, "box", "correct horse")).await;
@@ -264,8 +263,13 @@ async fn sealed_content_without_the_password() {
     {
         let ct = amqhora::Container::create(&path, amqhora::CreateOptions::new()).unwrap();
         ct.encryption().add_password("pw", "").unwrap();
-        let f = ct.create_file(amqhora::Id::ROOT, "doc.txt").unwrap();
-        ct.write(f, SECRET_TEXT, "text/plain", amqhora::VersionOptions::new().sealed(true)).unwrap();
+        let f = ct.create_file(amqhora::Id::ROOT, "doc.txt", amqhora::FileOptions::new()).unwrap();
+        ct.write(
+            f,
+            SECRET_TEXT,
+            amqhora::VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed),
+        )
+        .unwrap();
         ct.close().unwrap();
     }
     let r = c.get_object().bucket("plain").key("doc.txt").send().await;
@@ -277,7 +281,211 @@ async fn sealed_content_without_the_password() {
         .await
         .unwrap();
     assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
-    c.put_object().bucket("plain").key("doc.txt").body(ByteStream::from_static(b"new and plain")).send().await.unwrap();
-    assert_eq!(get(&c, "plain", "doc.txt").await.0, b"new and plain");
     let _ = first;
+}
+
+/// Writes the container of bucket `plain` into `data`, as the command line
+/// writes with a key: plain names, `doc.txt` with sealed content (every
+/// version kept), and `plain.txt` with plain content.
+fn plain_names_sealed_content(data: &std::path::Path) {
+    let ct = amqhora::Container::create(data.join("plain.amqhora"), amqhora::CreateOptions::new()).unwrap();
+    ct.encryption().add_password("pw", "").unwrap();
+    let f = ct.create_file(amqhora::Id::ROOT, "doc.txt", amqhora::FileOptions::new()).unwrap();
+    ct.write(f, SECRET_TEXT, amqhora::VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed))
+        .unwrap();
+    // every version kept, as the server keeps those of the files it makes
+    ct.set_keep_copies(f, None).unwrap();
+    let f = ct.create_file(amqhora::Id::ROOT, "plain.txt", amqhora::FileOptions::new()).unwrap();
+    ct.write(f, b"plain", amqhora::VersionOptions::new().media_type("text/plain")).unwrap();
+    ct.close().unwrap();
+}
+
+/// The versions of `doc.txt` in bucket `plain`: whether each is sealed,
+/// oldest first.
+fn doc_versions(s: &Server) -> Vec<bool> {
+    let ct = amqhora::Container::open(s.data().join("plain.amqhora"), amqhora::OpenOptions::new()).unwrap();
+    let f = ct.children(amqhora::Id::ROOT).unwrap().into_iter().find(|n| n.name.as_deref() == Some("doc.txt")).unwrap();
+    ct.versions(f.id).unwrap().iter().map(|v| v.sealed).collect()
+}
+
+/// "ok", or the S3 error code of a failed call.
+fn status<T: std::fmt::Debug, E>(r: Result<T, aws_sdk_s3::error::SdkError<E>>) -> String
+where
+    E: aws_sdk_s3::error::ProvideErrorMetadata + std::fmt::Debug,
+{
+    if r.is_ok() { "ok".into() } else { code(r) }
+}
+
+/// Every way of writing a new version of `doc.txt` in bucket `plain`: S3
+/// PUT, multipart upload, CopyObject onto it, WebDAV PUT; the status of
+/// each, by name.
+async fn writes_over_doc(s: &Server) -> Vec<(&'static str, String)> {
+    let c = s.client();
+    let mut got = Vec::new();
+    let r = c.put_object().bucket("plain").key("doc.txt").body(ByteStream::from_static(b"put")).send().await;
+    got.push(("PUT", status(r)));
+    let id = c.create_multipart_upload().bucket("plain").key("doc.txt").send().await.unwrap();
+    let id = id.upload_id().unwrap().to_string();
+    let part = c
+        .upload_part()
+        .bucket("plain")
+        .key("doc.txt")
+        .upload_id(&id)
+        .part_number(1)
+        .body(ByteStream::from_static(b"multipart"))
+        .send()
+        .await
+        .unwrap();
+    let parts = aws_sdk_s3::types::CompletedMultipartUpload::builder()
+        .parts(aws_sdk_s3::types::CompletedPart::builder().part_number(1).e_tag(part.e_tag().unwrap()).build())
+        .build();
+    let r = c
+        .complete_multipart_upload()
+        .bucket("plain")
+        .key("doc.txt")
+        .upload_id(&id)
+        .multipart_upload(parts)
+        .send()
+        .await;
+    got.push(("multipart", status(r)));
+    let r = c.copy_object().bucket("plain").key("doc.txt").copy_source("plain/plain.txt").send().await;
+    got.push(("CopyObject", status(r)));
+    let dav = |method: &str, path: &str| {
+        reqwest::Client::new()
+            .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), format!("{}/dav{path}", s.url()))
+            .basic_auth(ACCESS_KEY, Some(SECRET_KEY))
+    };
+    let r = dav("PUT", "/plain/doc.txt").body("dav put").send().await.unwrap();
+    got.push(("WebDAV PUT", r.status().as_u16().to_string()));
+    got
+}
+
+// Sealing is sticky: without the bucket's password the server cannot seal,
+// so a new version over sealed content is refused, 403 over S3 and WebDAV,
+// and the file keeps its versions. A partial PUT would read the sealed
+// content first, which is refused too.
+#[tokio::test]
+async fn writes_over_sealed_content_without_the_password_are_refused() {
+    let s = Server::start().await;
+    plain_names_sealed_content(&s.data());
+    let got = writes_over_doc(&s).await;
+    let want: Vec<(&str, String)> = vec![
+        ("PUT", "AccessDenied".into()),
+        ("multipart", "AccessDenied".into()),
+        ("CopyObject", "AccessDenied".into()),
+        ("WebDAV PUT", "403".into()),
+    ];
+    assert_eq!(got, want);
+    let r = reqwest::Client::new()
+        .put(format!("{}/dav/plain/doc.txt", s.url()))
+        .basic_auth(ACCESS_KEY, Some(SECRET_KEY))
+        .header("Content-Range", "bytes 0-1/*")
+        .body("xy")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(doc_versions(&s), [true]);
+    // a file whose content is plain takes new versions as before
+    s.client()
+        .put_object()
+        .bucket("plain")
+        .key("plain.txt")
+        .body(ByteStream::from_static(b"two"))
+        .send()
+        .await
+        .unwrap();
+    // a WebDAV COPY with Overwrite: T writes no version: the file there
+    // goes to the trash, sealed as it is, and the copy takes its place
+    let r = reqwest::Client::new()
+        .request(reqwest::Method::from_bytes(b"COPY").unwrap(), format!("{}/dav/plain/plain.txt", s.url()))
+        .header("Destination", format!("{}/dav/plain/doc.txt", s.url()))
+        .header("Overwrite", "T")
+        .basic_auth(ACCESS_KEY, Some(SECRET_KEY))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(doc_versions(&s), [false]);
+    assert_eq!(get(&s.client(), "plain", "doc.txt").await.0, b"two");
+}
+
+// With `allow_plain` each of those writes is plain instead, and can be
+// read at once.
+#[tokio::test]
+async fn allow_plain_writes_plain_over_sealed_content() {
+    let s = Server::start_with(|c| c.allow_plain = true).await;
+    plain_names_sealed_content(&s.data());
+    let got = writes_over_doc(&s).await;
+    assert!(got.iter().all(|(_, status)| ["ok", "201", "204"].contains(&status.as_str())), "{got:?}");
+    assert_eq!(doc_versions(&s), [true, false, false, false, false]);
+    assert_eq!(get(&s.client(), "plain", "doc.txt").await.0, b"dav put");
+}
+
+/// Sends a WebDAV COPY or MOVE; its status.
+async fn dav_copy(s: &Server, method: &str, from: &str, to: &str) -> reqwest::StatusCode {
+    reqwest::Client::new()
+        .request(reqwest::Method::from_bytes(method.as_bytes()).unwrap(), format!("{}/dav{from}", s.url()))
+        .header("Destination", format!("{}/dav{to}", s.url()))
+        .header("Overwrite", "F")
+        .basic_auth(ACCESS_KEY, Some(SECRET_KEY))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+// A copy of sealed content, or of a folder that holds sealed content or a
+// sealed name at any depth, needs the source bucket's password: over S3
+// and WebDAV, within a bucket and between buckets, 403 where the server has
+// not got it. A MOVE within a bucket reads nothing and moves.
+#[tokio::test]
+async fn copies_of_sealed_content_need_the_password() {
+    let s = Server::start().await;
+    s.client().create_bucket().bucket("other").send().await.unwrap();
+    // plain names, sealed content and a sealed name further down, as the
+    // command line writes with a key
+    let path = s.data().join("plain.amqhora");
+    {
+        let ct = amqhora::Container::create(&path, amqhora::CreateOptions::new()).unwrap();
+        ct.encryption().add_password("pw", "").unwrap();
+        let sealed = || amqhora::VersionOptions::new().sealing(amqhora::Sealing::Sealed);
+        let f = ct.create_file(amqhora::Id::ROOT, "doc.txt", amqhora::FileOptions::new()).unwrap();
+        ct.write(f, SECRET_TEXT, sealed().media_type("text/plain")).unwrap();
+        let dir = ct.create_folder(amqhora::Id::ROOT, "dir").unwrap();
+        let f = ct.create_file(dir, "in.txt", amqhora::FileOptions::new()).unwrap();
+        ct.write(f, SECRET_TEXT, sealed().media_type("text/plain")).unwrap();
+        let deep = ct.create_folder(amqhora::Id::ROOT, "deep").unwrap();
+        let sub = ct.create_folder(deep, "sub").unwrap();
+        ct.create_file(sub, "secret name.txt", amqhora::FileOptions::new().sealed_name(true)).unwrap();
+        ct.close().unwrap();
+    }
+    let s = s.another().await;
+    let c = s.client();
+    let r = c.copy_object().bucket("plain").key("copy.txt").copy_source("plain/doc.txt").send().await;
+    assert_eq!(code(r), "AccessDenied");
+    let r = c.copy_object().bucket("other").key("copy.txt").copy_source("plain/doc.txt").send().await;
+    assert_eq!(code(r), "AccessDenied");
+    let forbidden = reqwest::StatusCode::FORBIDDEN;
+    for (from, to) in [
+        ("/plain/doc.txt", "/plain/copy.txt"),
+        ("/plain/doc.txt", "/other/copy.txt"),
+        ("/plain/dir/", "/plain/dir2/"),
+        ("/plain/dir/", "/other/dir/"),
+        ("/plain/deep/", "/plain/deep2/"),
+        ("/plain/deep/", "/other/deep/"),
+        ("/plain/dir/", "/new-bucket/"),
+    ] {
+        assert_eq!(dav_copy(&s, "COPY", from, to).await, forbidden, "COPY {from} {to}");
+    }
+    assert_eq!(dav_copy(&s, "MOVE", "/plain/dir/", "/other/dir/").await, forbidden);
+    assert_eq!(dav_copy(&s, "MOVE", "/plain/deep/", "/other/deep/").await, forbidden);
+    // nothing was made on the way
+    let listed = c.list_objects_v2().bucket("other").send().await.unwrap();
+    assert!(listed.contents().is_empty(), "{listed:?}");
+    assert_eq!(code(c.head_bucket().bucket("new-bucket").send().await), "NotFound");
+    let plain = c.list_objects_v2().bucket("plain").send().await.unwrap();
+    let keys: Vec<&str> = plain.contents().iter().filter_map(|o| o.key()).collect();
+    assert!(!keys.iter().any(|k| k.contains("copy") || k.contains('2')), "{keys:?}");
+    assert_eq!(dav_copy(&s, "MOVE", "/plain/dir/", "/plain/moved/").await, reqwest::StatusCode::CREATED);
 }

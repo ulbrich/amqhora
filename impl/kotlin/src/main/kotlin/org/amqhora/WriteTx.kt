@@ -1,16 +1,25 @@
 package org.amqhora
 
 import org.sqlite.SQLiteConnection
+import java.sql.Connection
 import java.sql.PreparedStatement
 import java.sql.SQLException
 import java.sql.Types
 
 /**
- * The transaction of [Container.writeFromWith] and [Container.createFileFromWith], for what an app writes with a
- * version: its own rows, and settings of the file. Everything commits with the version, or nothing does. It is valid
- * only while the callback that gets it runs, on that thread; afterwards every call throws [IllegalStateException].
+ * The transaction of a write's [VersionOptions.transaction], for what an app writes with a version: its own rows, and
+ * settings of the file. Everything commits with the version, or nothing does. It is valid only while the callback that
+ * gets it runs, on that thread; afterwards every call throws [IllegalStateException].
+ *
+ * @property file The file the version belongs to; for [Container.createFile], the new file.
+ * @property version The new version's ID.
  */
-public class WriteTx internal constructor(private val session: Session, private val now: Long) {
+public class WriteTx internal constructor(
+    private val session: Session,
+    private val now: Long,
+    public val file: Id,
+    public val version: Id,
+) {
     private var open = true
 
     /** [Session.rollbacks] when the callback began: once it changes, SQLite rolled back the write's transaction. */
@@ -165,23 +174,211 @@ private fun PreparedStatement.bindApp(params: Array<out Any?>) {
 // The transaction is the library's own write transaction, so the schema cannot change between the check and the run.
 //
 // Opcode names, the OPFLAG_P2ISREG bit and the shape of a recursive CTE's queue are SQLite internals, which a release
-// may change. The guard therefore runs only on the release series its tests passed on (GUARD_SQLITE_SERIES) and
-// refuses every statement on another; an app can override the sqlite-jdbc dependency, so this is checked at run time.
+// may change, and an app can override the sqlite-jdbc dependency. So before its first statement in the process the
+// guard classifies a fixed set of probe statements (GUARD_PROBES) on a private database in memory; if it misreads
+// one, this SQLite's programs are not the ones it knows, and every statement is refused with the name of that probe.
 
 /**
- * The SQLite release series (major.minor) the guard was verified on: [WriteGuardTest] passed on it. Patch releases of
- * the series pass; any other version refuses every statement of a callback. After upgrading sqlite-jdbc to another
- * series, run the guard's tests on it, check the opcodes above against SQLite's release notes, then change this.
+ * A probe of the guard's self-test: a statement on [GUARD_PROBE_SCHEMA], and `null` if the guard lets it through, else
+ * the start of the reason it gives, which names the rule that refuses it.
  */
-internal const val GUARD_SQLITE_SERIES = "3.50"
+internal class GuardProbe(val name: String, val sql: String, val refusal: String?)
 
-/** Why the guard refuses to run on SQLite [version], or `null` if [version] is of [GUARD_SQLITE_SERIES]. */
-internal fun guardSqliteRefusal(version: String): String? =
-    if (version == GUARD_SQLITE_SERIES || version.startsWith("$GUARD_SQLITE_SERIES.")) {
-        null
-    } else {
-        "the guard of app SQL was verified on SQLite $GUARD_SQLITE_SERIES.x only, this connection runs SQLite $version"
+/** The schema of the database the guard's probes run on: what each of [GUARD_PROBES] needs, named as in a container. */
+private val GUARD_PROBE_SCHEMA =
+    listOf(
+        "CREATE TABLE nodes(id INTEGER PRIMARY KEY, name TEXT)",
+        "CREATE TABLE owned(k INTEGER PRIMARY KEY, owner INTEGER REFERENCES x_owner(k) ON DELETE SET NULL)",
+        "CREATE TABLE x_a(k INTEGER PRIMARY KEY, v TEXT UNIQUE)",
+        "CREATE TABLE x_auto(k INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)",
+        "CREATE TABLE x_copy(v TEXT)",
+        "CREATE TRIGGER x_copy_auto AFTER INSERT ON x_copy BEGIN INSERT INTO x_auto(v) VALUES (new.v); END",
+        "CREATE TABLE x_log(v TEXT)",
+        "CREATE TRIGGER x_log_seq AFTER INSERT ON x_log BEGIN " +
+            "UPDATE sqlite_sequence SET seq = 0 WHERE name = 'x_auto'; END",
+        "CREATE TABLE x_bad(v TEXT)",
+        "CREATE TRIGGER x_bad_nodes AFTER INSERT ON x_bad BEGIN DELETE FROM nodes WHERE id = new.v; END",
+        "CREATE VIRTUAL TABLE x_fts USING fts5(a)",
+        "CREATE TABLE x_fed(v TEXT)",
+        "CREATE TRIGGER x_fed_fts AFTER INSERT ON x_fed BEGIN INSERT INTO x_fts VALUES (new.v); END",
+        "CREATE VIRTUAL TABLE cache_search USING fts5(content)",
+        "CREATE TABLE cache_thumbs(k INTEGER PRIMARY KEY, v BLOB)",
+        "CREATE TABLE x_parent(k INTEGER PRIMARY KEY)",
+        "CREATE TABLE x_child(k INTEGER PRIMARY KEY, parent INTEGER REFERENCES x_parent(k) ON DELETE CASCADE)",
+        "CREATE TABLE x_owner(k INTEGER PRIMARY KEY)",
+        "CREATE VIEW x_view AS SELECT v FROM x_a",
+        "CREATE TABLE x_viewer(v TEXT)",
+        "CREATE TRIGGER x_viewer_view AFTER INSERT ON x_viewer BEGIN INSERT INTO x_a(v) SELECT v FROM x_view; END",
+        "CREATE TEMP TABLE x_tmp(v TEXT)",
+    )
+
+/**
+ * The probes of the guard's self-test. They cover every rule of the guard that reads SQLite's program, and both sides
+ * of each: the opcodes of virtual tables, the queue of a recursive CTE, the root pages of tables read and written,
+ * the database of a table, the subprograms of triggers and foreign key actions and the Init naming a trigger.
+ */
+internal val GUARD_PROBES: List<GuardProbe> =
+    listOf(
+        GuardProbe("read of an app table", "SELECT v FROM x_a WHERE k > 0", null),
+        GuardProbe("insert into an app table", "INSERT INTO x_a(v) VALUES ('a') RETURNING k", null),
+        GuardProbe("update of an app table", "UPDATE x_a SET v = 'b' WHERE v = 'a'", null),
+        GuardProbe("delete from an app table", "DELETE FROM x_a WHERE v = 'b'", null),
+        GuardProbe("delete of all rows of an app table", "DELETE FROM x_a", null),
+        GuardProbe("write of a cache table", "INSERT OR REPLACE INTO cache_thumbs(k, v) VALUES (1, x'00')", null),
+        GuardProbe("insert with AUTOINCREMENT", "INSERT INTO x_auto(v) VALUES ('a')", null),
+        GuardProbe("trigger insert with AUTOINCREMENT", "INSERT INTO x_copy(v) VALUES ('a')", null),
+        GuardProbe("foreign key action on an app table", "DELETE FROM x_parent WHERE k = 1", null),
+        GuardProbe("read of a core table", "SELECT name FROM nodes WHERE id = 1", null),
+        GuardProbe("read of sqlite_schema", "SELECT name FROM sqlite_schema WHERE type = 'table'", null),
+        GuardProbe(
+            "common table expression",
+            "WITH c(n) AS (SELECT v FROM x_a) INSERT INTO x_a(v) SELECT n FROM c",
+            null,
+        ),
+        GuardProbe(
+            "materialised common table expression",
+            "WITH c AS MATERIALIZED (SELECT v FROM x_a) SELECT * FROM c, c AS d ORDER BY 1",
+            null,
+        ),
+        GuardProbe("sorted read", "SELECT v FROM nodes, x_a ORDER BY v DESC, name LIMIT 2", null),
+        GuardProbe("window function", "SELECT v, row_number() OVER (ORDER BY v) FROM x_a ORDER BY 2 DESC", null),
+        GuardProbe(
+            "window frame",
+            "SELECT sum(k) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM x_a",
+            null,
+        ),
+        GuardProbe(
+            "recursive common table expression",
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) SELECT n FROM c",
+            "has a recursive",
+        ),
+        GuardProbe(
+            "recursive common table expression without the keyword",
+            "WITH c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) INSERT INTO x_a(v) SELECT n FROM c",
+            "has a recursive",
+        ),
+        GuardProbe(
+            "recursive common table expression with ORDER BY",
+            "INSERT INTO x_a(v) WITH c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c ORDER BY 1 LIMIT 3) SELECT n FROM c",
+            "has a recursive",
+        ),
+        GuardProbe(
+            "recursive common table expression with UNION",
+            "SELECT (WITH c(n) AS (SELECT 1 UNION SELECT n+1 FROM c WHERE n<3) SELECT max(n) FROM c)",
+            "has a recursive",
+        ),
+        GuardProbe("read of a virtual table", "SELECT * FROM x_fts", "runs V"),
+        GuardProbe("match of a virtual table", "SELECT rowid FROM x_fts WHERE x_fts MATCH 'a'", "runs V"),
+        GuardProbe("write of a virtual table", "INSERT INTO x_fts VALUES ('a')", "runs V"),
+        GuardProbe("command of a virtual table", "INSERT INTO x_fts(x_fts) VALUES ('rebuild')", "runs V"),
+        GuardProbe("trigger write of a virtual table", "INSERT INTO x_fed(v) VALUES ('a')", "runs V"),
+        GuardProbe("pragma table function", "SELECT * FROM pragma_table_info('nodes')", "runs V"),
+        GuardProbe("read of cache_search", "SELECT rowid FROM cache_search WHERE cache_search MATCH 'a'", "runs V"),
+        GuardProbe("write of cache_search", "INSERT INTO cache_search VALUES ('a')", "runs V"),
+        GuardProbe("read of a shadow table of cache_search", "SELECT * FROM cache_search_data", "reads cache_search_"),
+        GuardProbe(
+            "write of a shadow table of cache_search",
+            "DELETE FROM cache_search_docsize",
+            "writes cache_search_",
+        ),
+        GuardProbe("read of a view", "SELECT * FROM x_view", "reads the view"),
+        GuardProbe("trigger read of a view", "INSERT INTO x_viewer(v) VALUES ('a')", "runs the trigger"),
+        GuardProbe("read of temp", "SELECT * FROM temp.x_tmp", "reads a table of another database"),
+        GuardProbe("write of temp", "INSERT INTO temp.x_tmp(v) VALUES ('a')", "writes a table of another database"),
+        GuardProbe(
+            "read of the schema of temp",
+            "SELECT * FROM temp.sqlite_schema",
+            "reads a table of another database",
+        ),
+        GuardProbe("write of a core table", "UPDATE nodes SET name = 'b' WHERE id = 1", "writes nodes"),
+        GuardProbe("delete of all rows of a core table", "DELETE FROM nodes", "writes nodes"),
+        GuardProbe("write of sqlite_sequence", "UPDATE sqlite_sequence SET seq = 1000", "writes sqlite_sequence"),
+        GuardProbe("trigger write of sqlite_sequence", "INSERT INTO x_log(v) VALUES ('a')", "a trigger writes"),
+        GuardProbe("trigger write of a core table", "INSERT INTO x_bad(v) VALUES (1)", "a trigger writes"),
+        GuardProbe("foreign key action on a core table", "DELETE FROM x_owner WHERE k = 1", "a trigger writes"),
+        GuardProbe("two statements", "SELECT 1; SELECT 2", "more than one statement"),
+        GuardProbe("pragma", "PRAGMA user_version", "not a statement"),
+        GuardProbe("change of the schema", "CREATE TABLE x_new(a)", "not a statement"),
+        GuardProbe("transaction", "BEGIN", "not a statement"),
+    )
+
+/** The outcome of the guard's self-test in this process, once run: [failure] is `null` if every probe passed. */
+private class GuardSelfTest(val failure: String?) {
+    companion object {
+        @Volatile
+        var outcome: GuardSelfTest? = null
     }
+}
+
+/** Why the guard must refuse every statement, from its self-test (run once per process), or `null`. */
+private fun guardSelfTest(): String? {
+    GuardSelfTest.outcome?.let { return it.failure }
+    synchronized(GuardSelfTest) {
+        GuardSelfTest.outcome?.let { return it.failure }
+        return runGuardSelfTest(null).also { GuardSelfTest.outcome = GuardSelfTest(it) }
+    }
+}
+
+/**
+ * Runs the guard's self-test again, with the probe named [invert] expected the other way if given, and makes the
+ * guard use its outcome; returns it (`null`: passed). Call it without [invert] to restore the guard.
+ */
+internal fun guardSelfTestForTesting(invert: String? = null): String? = synchronized(GuardSelfTest) {
+    runGuardSelfTest(invert).also { GuardSelfTest.outcome = GuardSelfTest(it) }
+}
+
+/**
+ * Classifies each of [GUARD_PROBES] on a new database in memory with [GUARD_PROBE_SCHEMA] and returns why the guard
+ * must refuse every statement, naming the first probe it classified otherwise than expected, or `null` if it read
+ * them all right. The probe named [invert] is expected the other way.
+ */
+private fun runGuardSelfTest(invert: String?): String? {
+    val conn =
+        try {
+            openSqlite(null, OpenMode.READ_WRITE)
+        } catch (e: Exception) {
+            return "the guard of app SQL failed its self-test: no database for its probes (${e.message})"
+        }
+    return conn.use {
+        val version: String
+        try {
+            version = conn.createStatement().use { st ->
+                st.executeQuery("SELECT sqlite_version()").use { rs ->
+                    rs.next()
+                    rs.getString(1)
+                }
+            }
+            conn.exec("PRAGMA foreign_keys = ON")
+            for (statement in GUARD_PROBE_SCHEMA) conn.exec(statement)
+        } catch (e: Exception) {
+            return@use "the guard of app SQL failed its self-test: its probes could not be set up (${e.message})"
+        }
+        for (probe in GUARD_PROBES) {
+            val refusal =
+                try {
+                    conn.checkAppStatement(probe.sql)
+                    null
+                } catch (e: InvalidArgumentException) {
+                    e.message.orEmpty().substringAfter("${probe.sql}: ")
+                } catch (e: Exception) {
+                    return@use "the guard of app SQL failed its self-test on SQLite $version: the probe " +
+                        "\"${probe.name}\" (${probe.sql}) failed (${e.message})"
+                }
+            val expected = probe.refusal
+            val passed =
+                when {
+                    probe.name == invert -> (expected == null) != (refusal == null)
+                    expected == null -> refusal == null
+                    else -> refusal != null && refusal.startsWith(expected)
+                }
+            if (!passed) {
+                return@use "the guard of app SQL failed its self-test on SQLite $version: the probe " +
+                    "\"${probe.name}\" (${probe.sql}) was " + if (refusal == null) "allowed" else "refused ($refusal)"
+            }
+        }
+        null
+    }
+}
 
 /** The first words of the statements [WriteTx.execute] runs. */
 private val APP_STATEMENTS = setOf("SELECT", "INSERT", "REPLACE", "UPDATE", "DELETE", "WITH", "VALUES")
@@ -234,16 +431,13 @@ internal fun isSearchTable(name: String): Boolean = name == "cache_search" || na
  * writes rows.
  */
 internal fun Session.checkAppSql(sql: String): Boolean {
+    guardSelfTest()?.let { throw InvalidArgumentException("$sql: $it") }
+    return conn.checkAppStatement(sql)
+}
+
+/** [checkAppSql] on [this] connection, without the self-test: also how the self-test classifies its probes. */
+private fun Connection.checkAppStatement(sql: String): Boolean {
     fun refuse(why: String): Nothing = throw InvalidArgumentException("$sql: $why")
-    val version =
-        sqliteVersion ?: conn.createStatement().use { st ->
-            st.executeQuery("SELECT sqlite_version()").use { rs ->
-                rs.next()
-                rs.getString(1)
-            }
-        }
-    sqliteVersion = version
-    guardSqliteRefusal(version)?.let(::refuse)
     val first = firstWord(sql)?.uppercase()
     if (first == null || first !in APP_STATEMENTS) refuse("not a statement that reads or writes rows")
     if (moreThanOneStatement(sql)) refuse("more than one statement")
@@ -255,7 +449,7 @@ internal fun Session.checkAppSql(sql: String): Boolean {
         }
     // the tables and indexes of main by root page, each named by its table
     val tables = HashMap<Int, String>()
-    conn.prepareStatement("SELECT rootpage, tbl_name FROM main.sqlite_schema WHERE type IN ('table', 'index')").use {
+    prepareStatement("SELECT rootpage, tbl_name FROM main.sqlite_schema WHERE type IN ('table', 'index')").use {
         it.executeQuery().use { rs -> while (rs.next()) tables[rs.getInt(1)] = rs.getString(2) }
     }
     val reads = HashSet<String>()
@@ -304,7 +498,7 @@ internal fun Session.checkAppSql(sql: String): Boolean {
 }
 
 /** The program of [sql] as `EXPLAIN` lists it, its parameters bound as `NULL`. */
-private fun Session.explain(sql: String): List<Step> = conn.prepareStatement("EXPLAIN $sql").use { st ->
+private fun Connection.explain(sql: String): List<Step> = prepareStatement("EXPLAIN $sql").use { st ->
     for (i in 1..st.parameterMetaData.parameterCount) st.setNull(i, Types.NULL)
     st.executeQuery().use { rs ->
         val steps = ArrayList<Step>()
@@ -329,10 +523,10 @@ private fun Session.explain(sql: String): List<Step> = conn.prepareStatement("EX
  * Calls [refuse] if [sql], or the text of one of the [triggers] its program runs, reads a view of main or temp: step
  * 3 of the guard (above).
  */
-private fun Session.checkNoView(sql: String, triggers: Set<String>, refuse: (String) -> Nothing) {
+private fun Connection.checkNoView(sql: String, triggers: Set<String>, refuse: (String) -> Nothing) {
     val views = HashSet<String>()
     for (schema in listOf("main", "temp")) {
-        conn.prepareStatement("SELECT name FROM $schema.sqlite_schema WHERE type = 'view'").use {
+        prepareStatement("SELECT name FROM $schema.sqlite_schema WHERE type = 'view'").use {
             it.executeQuery().use { rs -> while (rs.next()) views.add(foldAscii(rs.getString(1))) }
         }
     }
@@ -342,12 +536,12 @@ private fun Session.checkNoView(sql: String, triggers: Set<String>, refuse: (Str
         if (!token.literal) refuse("reads the view ${token.text}")
         // a value, unless it is a name: then the statement does not compile without it
         val other = sql.substring(0, token.start) + "'amqhora guard: no such table'" + sql.substring(token.end)
-        val compiles = runCatching { conn.prepareStatement(other).close() }.isSuccess
+        val compiles = runCatching { prepareStatement(other).close() }.isSuccess
         if (!compiles) refuse("reads the view ${token.text}")
     }
     for (trigger in triggers) {
         for (schema in listOf("main", "temp")) {
-            conn.prepareStatement("SELECT sql FROM $schema.sqlite_schema WHERE type = 'trigger' AND name = ?").use {
+            prepareStatement("SELECT sql FROM $schema.sqlite_schema WHERE type = 'trigger' AND name = ?").use {
                 it.setString(1, trigger)
                 it.executeQuery().use { rs ->
                     while (rs.next()) {

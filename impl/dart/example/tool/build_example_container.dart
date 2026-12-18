@@ -8,14 +8,14 @@ library;
 
 import 'dart:io';
 
-import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/testing.dart';
 import 'package:amqhora_example/src/example_content.dart';
 
 void main() {
   const path = 'assets/example.amqhora';
   if (File(path).existsSync()) File(path).deleteSync();
   final clock = ExampleClock();
-  final container = createContainer(
+  final container = createContainerForTesting(
     path,
     clock: clock,
     ids: exampleIds(clock),

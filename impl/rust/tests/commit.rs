@@ -6,7 +6,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use amqhora::{Code, Container, Id, NodeOptions, VersionOptions};
+use amqhora::{Code, Container, Content, FileOptions, Id, VersionOptions};
 use common::*;
 
 /// A container whose first write holds the lock for `hold`, inside its
@@ -18,17 +18,17 @@ fn crowd(
     hold: Duration,
     name: impl Fn(usize) -> String + Sync,
 ) -> Vec<amqhora::Result<Id>> {
-    let f = c.create_file(Id::ROOT, "slow").unwrap();
+    let f = c.create_file(Id::ROOT, "slow", FileOptions::new()).unwrap();
     let start = Barrier::new(others + 1);
     thread::scope(|s| {
         let slow = s.spawn(|| {
-            c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |_, _| {
+            let options = VersionOptions::new().media_type("text/plain").transaction(|_| {
                 start.wait();
                 // the others now wait for the lock
                 thread::sleep(hold);
                 Ok(())
-            })
-            .unwrap();
+            });
+            c.write(f, Content::stream(&b"x"[..]), options).unwrap();
         });
         let handles: Vec<_> = (0..others)
             .map(|n| {
@@ -85,17 +85,17 @@ fn a_failed_write_leaves_the_others_of_its_group() {
 fn a_panic_in_a_write_leaves_the_others_of_its_group() {
     let t = temp_path("p.amqhora");
     let c = Arc::new(Container::create(&t.path, cheap(4)).unwrap());
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
     let start = Arc::new(Barrier::new(5));
     let panicking = {
         let (c, start) = (c.clone(), start.clone());
         thread::spawn(move || {
-            let _ =
-                c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |_, _| -> amqhora::Result<()> {
-                    start.wait();
-                    thread::sleep(Duration::from_millis(50));
-                    panic!("in the transaction");
-                });
+            let options = VersionOptions::new().media_type("text/plain").transaction(|_| {
+                start.wait();
+                thread::sleep(Duration::from_millis(50));
+                panic!("in the transaction");
+            });
+            let _ = c.write(f, Content::stream(&b"x"[..]), options);
         })
     };
     let others: Vec<_> = (0..4)
@@ -114,7 +114,7 @@ fn a_panic_in_a_write_leaves_the_others_of_its_group() {
     }
     assert_eq!(c.node(f).unwrap().head, None, "the panicking write left nothing");
     // and the container works on
-    c.write(f, b"after", "text/plain", VersionOptions::new()).unwrap();
+    c.write(f, b"after", VersionOptions::new().media_type("text/plain")).unwrap();
 }
 
 /// A write whose checks fail on the uncommitted changes of its group
@@ -133,35 +133,28 @@ fn a_failed_check_holds_only_if_the_group_commits() {
         .unwrap();
         let (first, second) = thread::scope(|s| {
             let mut second = None;
-            let first = c.create_file_from_with(
-                Id::ROOT,
-                "foo",
-                &b"x"[..],
-                "text/plain",
-                NodeOptions::new(),
-                VersionOptions::new(),
-                |tx, _, _| {
-                    tx.execute("INSERT INTO x_c VALUES (1)", [])?;
-                    let c = &c;
-                    second = Some(s.spawn(move || {
-                        if streamed {
-                            c.create_file_from(
-                                Id::ROOT,
-                                "foo",
-                                &b"y"[..],
-                                "text/plain",
-                                NodeOptions::new(),
-                                VersionOptions::new(),
-                            )
-                        } else {
-                            c.create_folder(Id::ROOT, "foo")
-                        }
-                    }));
-                    // the second now waits for the lock
-                    thread::sleep(Duration::from_millis(30));
-                    Ok(())
-                },
-            );
+            let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+                tx.execute("INSERT INTO x_c VALUES (1)", [])?;
+                let c = &c;
+                second = Some(s.spawn(move || {
+                    if streamed {
+                        c.create_file(
+                            Id::ROOT,
+                            "foo",
+                            FileOptions::new()
+                                .content(Content::stream(&b"y"[..]))
+                                .version(VersionOptions::new().media_type("text/plain")),
+                        )
+                    } else {
+                        c.create_folder(Id::ROOT, "foo")
+                    }
+                }));
+                // the second now waits for the lock
+                thread::sleep(Duration::from_millis(30));
+                Ok(())
+            });
+            let first =
+                c.create_file(Id::ROOT, "foo", FileOptions::new().content(Content::stream(&b"x"[..])).version(options));
             (first, second.unwrap().join().unwrap())
         });
         assert!(first.is_err(), "the group committed");

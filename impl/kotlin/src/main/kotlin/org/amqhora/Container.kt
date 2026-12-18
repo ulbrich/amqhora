@@ -213,7 +213,7 @@ public class Container internal constructor(
     /** Signing versions and the container, and checking signatures. */
     public val signatures: Signatures = Signatures(this)
 
-    /** Checking, repairing and compacting the file, clean copies, unused content and the canonical dump. */
+    /** Checking, repairing and compacting the file, clean copies and unused content. */
     public val maintenance: Maintenance = Maintenance(this)
 
     // -------------------------------------------------------------------------------------------------------------
@@ -274,7 +274,7 @@ public class Container internal constructor(
 
     /**
      * Fails with [InvalidArgumentException] if the thread runs a write's body ([grouped]), such as the callback of
-     * [writeFromWith], and so holds the lock inside the write's savepoint: an operation would commit or nest a
+     * a write's [VersionOptions.transaction], and so holds the lock inside the write's savepoint: an operation would commit or nest a
      * transaction there. The lock is reentrant, so it would not wait. A callback's call fails its write, also if the
      * callback catches the error.
      */
@@ -414,23 +414,21 @@ public class Container internal constructor(
      * the write still fails with the first statement the guard refused or call of the callback on its container
      * ([InvalidArgumentException]), or with the error after which SQLite rolled back the whole transaction.
      */
-    internal fun <T> callback(session: Session, now: Long, callback: (WriteTx) -> T): T {
-        val tx = WriteTx(session, now)
+    internal fun callback(session: Session, now: Long, file: Id, version: Id, callback: (WriteTx) -> Unit) {
+        val tx = WriteTx(session, now, file, version)
         runningTx = tx
-        val value =
-            try {
-                callback(tx)
-            } catch (e: Throwable) {
-                throw CallbackException(e)
-            } finally {
-                tx.end()
-                runningTx = null
-            }
+        try {
+            callback(tx)
+        } catch (e: Throwable) {
+            throw CallbackException(e)
+        } finally {
+            tx.end()
+            runningTx = null
+        }
         // a refusal, a call of the container, or a transaction SQLite rolled back fails the write even if the
         // callback caught the error
         tx.refused?.let { throw it }
         tx.gone?.let { throw it }
-        return value
     }
 
     // -------------------------------------------------------------------------------------------------------------
@@ -473,10 +471,35 @@ public class Container internal constructor(
     public fun createFolder(parent: Id, name: String, options: NodeOptions = NodeOptions()): Id =
         insertNew { s, id, now -> s.createBody(Kind.FOLDER, parent, name, options.sealedName, id, now) }
 
-    /** Creates a file without content in [parent] and returns its ID; [write] adds content. */
+    /**
+     * Creates a file in [parent] and returns its ID. Without [FileOptions.content] the file has no content, and
+     * [write] adds it. With content, it creates the file with its first version, which becomes the file's current
+     * one, in one transaction, with the checks of creating a file and then those of [write] on the new file: if any
+     * fails, nothing changes. Bytes are written in one step; a stream is read as [write] reads one, with the checks
+     * run before the first byte is read and again when the file is made, and the IDs of the file and its version and
+     * the time drawn once, before the first check. A [VersionOptions.transaction] runs after the file is made, with
+     * [WriteTx.file] the new file. A new file has no current version, so [Sealing.LIKE_CURRENT] writes it plain.
+     */
     @JvmOverloads
-    public fun createFile(parent: Id, name: String, options: NodeOptions = NodeOptions()): Id =
-        insertNew { s, id, now -> s.createBody(Kind.FILE, parent, name, options.sealedName, id, now) }
+    public fun createFile(parent: Id, name: String, options: FileOptions = FileOptions()): Id {
+        val nodeOptions = NodeOptions(options.sealedName)
+        val version = options.version
+        return when (val content = options.content) {
+            null -> {
+                if (version != VersionOptions()) {
+                    throw InvalidArgumentException("the options of a first version need content")
+                }
+                insertNew { s, id, now -> s.createBody(Kind.FILE, parent, name, options.sealedName, id, now) }
+            }
+            is Content.Bytes ->
+                if (version.transaction == null) {
+                    createWithBytes(parent, name, content.bytes, nodeOptions, version)
+                } else {
+                    createStaged(parent, name, content.bytes.inputStream(), nodeOptions, version)
+                }
+            is Content.Stream -> createStaged(parent, name, content.input, nodeOptions, version)
+        }
+    }
 
     /** Renames a node. A soft-deleted node may take a name that is in use. */
     public fun rename(id: Id, name: String): Unit =
@@ -519,11 +542,12 @@ public class Container internal constructor(
     // Content and versions
 
     /**
-     * Stores new content as a new version on top of the file's current one, which it becomes, and returns the new
-     * version's ID.
+     * Stores [content] as a new version on top of the file's current one, which it becomes, and returns the new
+     * version's ID. [VersionOptions.mediaType] defaults to the media type of the current version.
      */
     @JvmOverloads
-    public fun write(file: Id, content: ByteArray, mediaType: String, options: VersionOptions = VersionOptions()): Id {
+    public fun write(file: Id, content: ByteArray, options: VersionOptions = VersionOptions()): Id {
+        if (options.transaction != null) return writeStaged(file, content.inputStream(), options)
         val sum = MessageDigest.getInstance("SHA-256").digest(content) // outside the lock: hashing takes time
         val source = BytesSource(content, sum)
         return insertNew {
@@ -531,26 +555,38 @@ public class Container internal constructor(
             vid,
             now,
             ->
-            s.writeBody(file, content.size.toLong(), mediaType, options, source, vid, now)
+            s.writeBody(file, content.size.toLong(), s.newMediaType(file, options), options, source, vid, now)
         }
     }
 
     /**
-     * Creates a file in [parent] with [content] as its first version, in one transaction, and returns the file's ID.
-     * It creates and writes as [createFile] and [write] would, at the same time, with their checks in that order: if
-     * either fails, nothing changes.
+     * [write] with content read from [input] until its end, chunk by chunk, so it never has to fit in memory; [input]
+     * is not closed. The checks of [write] run before the first byte is read and again when the version is made;
+     * until then the content waits in a temporary table of this container's connection, and other operations can
+     * run. Whether the content is sealed is decided by the first run of the checks: with [Sealing.LIKE_CURRENT], like
+     * the version that is current then. A missing media type is that of the version current when the new one is
+     * made. Sealed content waits there sealed with a
+     * throw-away key of this call, since temporary tables can reach the disk; staging draws nothing from the
+     * container's random source. If the data key changes meanwhile, sealed content fails with `LOCKED`. An
+     * [IOException] of [input] is a [StorageException]; a [ContentReadException], as a [ContentReader] of another file
+     * throws it, fails the write with the [AmqhoraException] inside, such as `CORRUPT` or a
+     * [ContentChangedException].
      */
     @JvmOverloads
-    public fun createFileWithContent(
+    public fun write(file: Id, input: java.io.InputStream, options: VersionOptions = VersionOptions()): Id =
+        writeStaged(file, input, options)
+
+    /** [createFile] with [content] in memory and no transaction: one write, as the model's `create_file_with_content`. */
+    private fun createWithBytes(
         parent: Id,
         name: String,
         content: ByteArray,
-        mediaType: String,
-        nodeOptions: NodeOptions = NodeOptions(),
-        versionOptions: VersionOptions = VersionOptions(),
+        nodeOptions: NodeOptions,
+        versionOptions: VersionOptions,
     ): Id {
         val sum = MessageDigest.getInstance("SHA-256").digest(content) // outside the lock: hashing takes time
         val source = BytesSource(content, sum)
+        val mediaType = versionOptions.mediaType ?: OCTET_STREAM
         return locked { s ->
             val id = s.ids.nextId()
             val vid = s.ids.nextId()
@@ -582,12 +618,19 @@ public class Container internal constructor(
 
     /**
      * Writes the content and media type of the old version [to] again, as a new version on top of the current one,
-     * and returns the new version's ID. The old version may be in the trash. The copy of a sealed version is sealed,
-     * which needs the container unlocked; [VersionOptions.sealed] is ignored.
+     * and returns the new version's ID. The old version may be in the trash. With [Sealing.LIKE_CURRENT], the default,
+     * the copy is sealed if the current or the old version is; [VersionOptions.sealing] chooses otherwise. Reading a
+     * sealed version and sealing the copy need the container unlocked. A copy in the other form than the old
+     * version's stores its content again, plain or sealed. The copy keeps the old version's media type, and a revert
+     * runs no callback: [VersionOptions.mediaType] or [VersionOptions.transaction] is an [InvalidArgumentException].
      */
     @JvmOverloads
-    public fun revert(file: Id, to: Id, options: VersionOptions = VersionOptions()): Id =
-        insertNew { s, vid, now -> s.applyRevert(s.checkRevert(file, to, options, vid), now) }
+    public fun revert(file: Id, to: Id, options: VersionOptions = VersionOptions()): Id {
+        if (options.mediaType != null || options.transaction != null) {
+            throw InvalidArgumentException("a revert keeps the old media type and takes no transaction")
+        }
+        return insertNew { s, vid, now -> s.applyRevert(s.checkRevert(file, to, options, vid), now) }
+    }
 
     /** The content of a file's current version; `null` if the file has no content yet. */
     public fun read(file: Id): ByteArray? = view { s ->
@@ -610,7 +653,8 @@ public class Container internal constructor(
 
     /**
      * Sets how many previous versions per branch a file keeps (`null`: every version) and prunes the others at once.
-     * A new file keeps 0: only the current version and the tip of every branch. Every write and revert prunes too.
+     * A new file keeps [DEFAULT_KEEP_COPIES]; 0 keeps only the current version and the tip of every branch. Every
+     * write and revert prunes too.
      * The current version, the branch tips, signed versions and versions in the trash are never pruned. Like a
      * content change, it needs a writable file outside the trash. A negative count is an [InvalidArgumentException].
      */
@@ -634,74 +678,6 @@ public class Container internal constructor(
     @JvmOverloads
     public fun openReader(file: Id, options: ReadOptions = ReadOptions()): ContentReader =
         newContentReader(file, options)
-
-    /**
-     * [write] with content read from [input] until its end, chunk by chunk, so it never has to fit in memory; [input]
-     * is not closed. The checks of [write] run before the first byte is read and again when the version is made;
-     * until then the content waits in a temporary table of this container's connection, and other operations can
-     * run. Sealed content waits there sealed with a throw-away key of this call, since temporary tables can reach the
-     * disk; staging draws nothing from the container's random source. If the data key changes meanwhile, sealed
-     * content fails with `LOCKED`. An [IOException] of [input] is a [StorageException]; a [ContentReadException], as
-     * a [ContentReader] of another file throws it, fails the write with the [AmqhoraException] inside, such as
-     * `CORRUPT` or a [ContentChangedException].
-     */
-    @JvmOverloads
-    public fun writeFrom(
-        file: Id,
-        input: java.io.InputStream,
-        mediaType: String,
-        options: VersionOptions = VersionOptions(),
-    ): Id = writeStaged(file, input, mediaType, options) { _, _ -> }.first
-
-    /**
-     * [writeFrom] that also runs [then] in the transaction that makes the version, after it, with the version's ID,
-     * and returns that ID and what [then] returned: what [then] writes commits with the version, or neither does. An
-     * exception from [then] rolls the version back and comes out of the call unchanged. [then] runs holding the
-     * container's lock and must not call the container: such a call fails with [InvalidArgumentException], and so
-     * does the write, also if [then] catches it. The [WriteTx] it gets offers what it can do instead: the app's own
-     * rows and [WriteTx.setKeepCopies]; a statement it refuses fails the write in the same way.
-     */
-    @JvmOverloads
-    public fun <T> writeFromWith(
-        file: Id,
-        input: java.io.InputStream,
-        mediaType: String,
-        options: VersionOptions = VersionOptions(),
-        then: (WriteTx, Id) -> T,
-    ): Pair<Id, T> = writeStaged(file, input, mediaType, options, then)
-
-    /**
-     * [createFileWithContent] with content read from [input] until its end, chunk by chunk, as [writeFrom] reads it;
-     * [input] is not closed. The IDs of the file and its version and the time are drawn once, before the first check.
-     * The checks of [createFileWithContent] run, in their order, before the first byte is read and again when the file
-     * is made; none of them depends on the content, and the first run draws nothing from the random source. If either
-     * run fails, or [input] does, there is no new file. An [IOException] of [input] is a [StorageException], a
-     * [ContentReadException] the [AmqhoraException] inside, as for [writeFrom].
-     */
-    @JvmOverloads
-    public fun createFileFrom(
-        parent: Id,
-        name: String,
-        input: java.io.InputStream,
-        mediaType: String,
-        nodeOptions: NodeOptions = NodeOptions(),
-        versionOptions: VersionOptions = VersionOptions(),
-    ): Id = createStaged(parent, name, input, mediaType, nodeOptions, versionOptions) { _, _, _ -> }.first
-
-    /**
-     * [createFileFrom] that also runs [then] in the transaction that makes the file, after it, with the IDs of the
-     * file and its version, as [writeFromWith] does; it returns the file's ID and what [then] returned.
-     */
-    @JvmOverloads
-    public fun <T> createFileFromWith(
-        parent: Id,
-        name: String,
-        input: java.io.InputStream,
-        mediaType: String,
-        nodeOptions: NodeOptions = NodeOptions(),
-        versionOptions: VersionOptions = VersionOptions(),
-        then: (WriteTx, Id, Id) -> T,
-    ): Pair<Id, T> = createStaged(parent, name, input, mediaType, nodeOptions, versionOptions, then)
 
     // -------------------------------------------------------------------------------------------------------------
     // Copies, export and import

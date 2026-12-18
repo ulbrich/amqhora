@@ -5,9 +5,10 @@ mod common;
 
 use std::collections::HashMap;
 
+use amqhora::testing::OpenOptionsExt;
 use amqhora::{
-    Archive, CheckOptions, Code, Container, CreateOptions, Error, Id, ImportOptions, NodeOptions, OpenOptions,
-    ReadOptions, SigningKey, VersionOptions,
+    Archive, CheckOptions, Code, Container, Content, CreateOptions, Error, FileOptions, Id, ImportOptions, NodeOptions,
+    OpenOptions, ReadOptions, SigningKey, VersionOptions,
 };
 use common::*;
 
@@ -15,8 +16,8 @@ fn sealed_name() -> NodeOptions {
     NodeOptions::new().sealed_name(true)
 }
 
-fn sealed() -> VersionOptions {
-    VersionOptions::new().sealed(true)
+fn sealed() -> VersionOptions<'static> {
+    VersionOptions::new().sealing(amqhora::Sealing::Sealed)
 }
 
 #[test]
@@ -28,10 +29,14 @@ fn sealed_round_trip() {
     let app_key = [7u8; 32];
     c.encryption().add_key(&app_key, "keychain").unwrap();
     let folder = c.create_folder_with(Id::ROOT, "secret-folder", sealed_name()).unwrap();
-    let file = c.create_file_with(folder, "plan.txt", sealed_name()).unwrap();
+    let file = c.create_file(folder, "plan.txt", FileOptions::new().sealed_name(true)).unwrap();
     c.previews().set(file, &png("thumb"), 64).unwrap();
     let v = c
-        .write(file, b"TOP SECRET CONTENT", "text/plain", sealed().comment("hush comment").author("Agent Smith"))
+        .write(
+            file,
+            b"TOP SECRET CONTENT",
+            sealed().comment("hush comment").author("Agent Smith").media_type("text/plain"),
+        )
         .unwrap();
     assert_eq!(c.path_of(file).unwrap(), "secret-folder/plan.txt");
     assert_eq!(c.node_at("secret-folder/plan.txt").unwrap().id, file);
@@ -100,9 +105,9 @@ fn sealed_values_are_bound() {
     let t = temp_path("x.amqhora");
     let c = Container::create(&t.path, cheap(4 << 20)).unwrap();
     c.encryption().add_password("pw", "").unwrap();
-    let a = c.create_file_with(Id::ROOT, "a", sealed_name()).unwrap();
-    let b = c.create_file_with(Id::ROOT, "b", sealed_name()).unwrap();
-    c.write(a, b"content", "text/plain", sealed()).unwrap();
+    let a = c.create_file(Id::ROOT, "a", FileOptions::new().sealed_name(true)).unwrap();
+    let b = c.create_file(Id::ROOT, "b", FileOptions::new().sealed_name(true)).unwrap();
+    c.write(a, b"content", sealed().media_type("text/plain")).unwrap();
     c.close().unwrap();
     let unlocked = || {
         let c = open_cheap(&t.path);
@@ -186,8 +191,8 @@ fn sealing_removes_plain_text_from_the_file() {
     let t = temp_path("c.amqhora");
     let c = Container::create(&t.path, cheap(4)).unwrap();
     let folder = c.create_folder(Id::ROOT, "Plain folder").unwrap();
-    let f = c.create_file(folder, "plain-name.txt").unwrap();
-    c.write(f, b"PLAIN CONTENT", "text/plain", VersionOptions::new().comment("plain comment")).unwrap();
+    let f = c.create_file(folder, "plain-name.txt", FileOptions::new()).unwrap();
+    c.write(f, b"PLAIN CONTENT", VersionOptions::new().media_type("text/plain").comment("plain comment")).unwrap();
     assert_eq!(code(c.encryption().seal(folder)), Code::NotEncrypted);
     c.encryption().add_password("pw", "").unwrap();
     let before = c.node(f).unwrap().change_count;
@@ -217,13 +222,13 @@ fn sealing_removes_plain_text_from_the_file() {
 fn a_signed_plain_version_blocks_sealing() {
     let c = Container::create_in_memory(cheap(4)).unwrap();
     c.encryption().add_password("pw", "").unwrap();
-    let f = c.create_file(Id::ROOT, "f").unwrap();
-    let v = c.write(f, b"plain", "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+    let v = c.write(f, b"plain", VersionOptions::new().media_type("text/plain")).unwrap();
     c.signatures().sign_version(f, v, &SigningKey::from_bytes(&[1; 32]), "").unwrap();
     assert_eq!(code(c.encryption().seal(Id::ROOT)), Code::Signed);
     // a signed sealed version blocks a new data key
-    let g = c.create_file(Id::ROOT, "g").unwrap();
-    let w = c.write(g, b"sealed", "text/plain", sealed()).unwrap();
+    let g = c.create_file(Id::ROOT, "g", FileOptions::new()).unwrap();
+    let w = c.write(g, b"sealed", sealed().media_type("text/plain")).unwrap();
     c.encryption().rekey_with_password("pw2", "").unwrap();
     c.signatures().sign_version(g, w, &SigningKey::from_bytes(&[1; 32]), "").unwrap();
     assert_eq!(code(c.encryption().rekey_with_password("pw3", "")), Code::Signed);
@@ -234,8 +239,8 @@ fn new_data_key_locks_out_old_secrets() {
     let c = Container::create_in_memory(cheap(4)).unwrap();
     c.encryption().add_password("old", "").unwrap();
     c.encryption().add_key(&[0; 32], "").unwrap();
-    let f = c.create_file_with(Id::ROOT, "s", sealed_name()).unwrap();
-    c.write(f, b"secret", "text/plain", sealed().comment("c")).unwrap();
+    let f = c.create_file(Id::ROOT, "s", FileOptions::new().sealed_name(true)).unwrap();
+    c.write(f, b"secret", sealed().comment("c").media_type("text/plain")).unwrap();
     c.previews().set(f, &png("p"), 32).unwrap();
     c.encryption().rekey_with_password("new", "fresh").unwrap();
     let keys = c.encryption().keys().unwrap();
@@ -256,9 +261,9 @@ fn new_data_key_locks_out_old_secrets() {
 #[test]
 fn copy_of_read_only_file() {
     let c = Container::create_in_memory(cheap(4)).unwrap();
-    let f = c.create_file(Id::ROOT, "a.txt").unwrap();
-    c.write(f, b"one", "text/plain", VersionOptions::new()).unwrap();
-    c.write(f, b"two", "text/plain", VersionOptions::new().comment("second")).unwrap();
+    let f = c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
+    c.write(f, b"one", VersionOptions::new().media_type("text/plain")).unwrap();
+    c.write(f, b"two", VersionOptions::new().media_type("text/plain").comment("second")).unwrap();
     c.set_writable(f, false).unwrap();
     let cp = c.copy_as(f, Id::ROOT, "b.txt").unwrap();
     let n = c.node(cp).unwrap();
@@ -295,10 +300,10 @@ fn copy_height_ignores_trash() {
 fn sealed_stream_round_trip() {
     let c = Container::create_in_memory(cheap(4)).unwrap();
     c.encryption().add_password("pw", "").unwrap();
-    let f = c.create_file(Id::ROOT, "s").unwrap();
-    c.write_from(f, &b"STAGED SECRET"[..], "text/plain", sealed()).unwrap();
+    let f = c.create_file(Id::ROOT, "s", FileOptions::new()).unwrap();
+    c.write(f, Content::stream(&b"STAGED SECRET"[..]), sealed().media_type("text/plain")).unwrap();
     assert_eq!(c.read(f).unwrap().unwrap(), b"STAGED SECRET");
-    let empty = c.create_file(Id::ROOT, "empty").unwrap();
+    let empty = c.create_file(Id::ROOT, "empty", FileOptions::new()).unwrap();
     assert!(c.open_reader(empty, ReadOptions::new().range(0, 1)).is_err(), "an end past an empty file reads");
 }
 
@@ -308,18 +313,21 @@ fn errors_do_not_show_names() {
     let c = Container::create_in_memory(cheap(4)).unwrap();
     c.encryption().add_password("pw", "").unwrap();
     const SECRET: &str = "TOPSECRET";
-    let f = c.create_file_with(Id::ROOT, &format!("{SECRET}.txt"), sealed_name()).unwrap();
+    let f = c.create_file(Id::ROOT, &format!("{SECRET}.txt"), FileOptions::new().sealed_name(true)).unwrap();
     let d = c.create_folder_with(Id::ROOT, &format!("{SECRET}-dir"), sealed_name()).unwrap();
-    let g = c.create_file_with(d, &format!("{SECRET}.txt"), sealed_name()).unwrap();
-    let h = c.create_file_with(Id::ROOT, &format!("{SECRET}-other"), sealed_name()).unwrap();
-    let v = c.write(g, b"x", "text/plain", VersionOptions::new()).unwrap();
+    let g = c.create_file(d, &format!("{SECRET}.txt"), FileOptions::new().sealed_name(true)).unwrap();
+    let h = c.create_file(Id::ROOT, &format!("{SECRET}-other"), FileOptions::new().sealed_name(true)).unwrap();
+    let v = c.write(g, b"x", VersionOptions::new().media_type("text/plain")).unwrap();
     let mut errs: HashMap<&str, amqhora::Error> = HashMap::new();
     let mut add = |what, r: amqhora::Result<()>| {
         errs.insert(what, r.expect_err(what));
     };
-    add("create taken", c.create_file_with(Id::ROOT, &format!("{SECRET}.txt"), sealed_name()).map(drop));
+    add(
+        "create taken",
+        c.create_file(Id::ROOT, &format!("{SECRET}.txt"), FileOptions::new().sealed_name(true)).map(drop),
+    );
     add("create in file", c.create_folder(f, "y").map(drop));
-    add("create invalid", c.create_file(Id::ROOT, &format!("{SECRET}/x")).map(drop));
+    add("create invalid", c.create_file(Id::ROOT, &format!("{SECRET}/x"), FileOptions::new()).map(drop));
     add("rename taken", c.rename(h, &format!("{SECRET}.txt")));
     add("rename invalid", c.rename(h, &format!("{SECRET}/x")));
     add("move taken", c.move_node(g, Id::ROOT));
@@ -332,9 +340,9 @@ fn errors_do_not_show_names() {
     add("read folder", c.read(d).map(drop));
     add("version of other", c.read_version(f, v).map(drop));
     c.set_writable(f, false).unwrap();
-    add("write read-only", c.write(f, b"x", "text/plain", sealed()).map(drop));
+    add("write read-only", c.write(f, b"x", sealed().media_type("text/plain")).map(drop));
     c.trash().delete(h).unwrap();
-    c.create_file(Id::ROOT, &format!("{SECRET}-other")).unwrap();
+    c.create_file(Id::ROOT, &format!("{SECRET}-other"), FileOptions::new()).unwrap();
     add("restore taken", c.trash().restore(h));
     for (what, e) in errs {
         assert!(!e.to_string().contains(SECRET), "{what}: the name in the message: {e}");
@@ -349,8 +357,8 @@ fn resealing_damaged_content_is_corrupt() {
     {
         let t = temp_path("c.amqhora");
         let c = Container::create(&t.path, cheap(4)).unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
-        c.write(f, b"good content", "text/plain", VersionOptions::new()).unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+        c.write(f, b"good content", VersionOptions::new().media_type("text/plain")).unwrap();
         c.encryption().add_password("pw", "").unwrap();
         c.close().unwrap();
         raw_sql(&t.path, "UPDATE blob_chunks SET data = CAST('EVL!' AS BLOB) WHERE seq = 1");
@@ -368,8 +376,8 @@ fn resealing_damaged_content_is_corrupt() {
         let t = temp_path("c.amqhora");
         let c = Container::create(&t.path, cheap(4)).unwrap();
         c.encryption().add_password("pw", "").unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
-        c.write(f, b"pay 1000 to bob", "text/plain", sealed()).unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+        c.write(f, b"pay 1000 to bob", sealed().media_type("text/plain")).unwrap();
         c.close().unwrap();
         raw_sql(&t.path, damage);
         let c = open_cheap(&t.path);
@@ -389,8 +397,8 @@ fn leading_byte_order_mark_is_kept() {
     const BOM: &str = "\u{feff}";
     let t = temp_path("c.amqhora");
     let c = Container::create(&t.path, cheap(4)).unwrap();
-    let marked = c.create_file(Id::ROOT, &format!("{BOM}plain")).unwrap();
-    let plain = c.create_file(Id::ROOT, "plain").unwrap();
+    let marked = c.create_file(Id::ROOT, &format!("{BOM}plain"), FileOptions::new()).unwrap();
+    let plain = c.create_file(Id::ROOT, "plain", FileOptions::new()).unwrap();
     for (name, id) in [(format!("{BOM}plain"), marked), ("plain".to_owned(), plain)] {
         let got = c.node_at(&name).unwrap();
         assert!(got.id == id && got.name_or_empty() == name, "node at {name:?}: {got:?}");
@@ -403,8 +411,7 @@ fn leading_byte_order_mark_is_kept() {
         .write(
             marked,
             format!("{BOM}content").as_bytes(),
-            "text/plain",
-            VersionOptions::new().comment(format!("{BOM}comment")),
+            VersionOptions::new().media_type("text/plain").comment(format!("{BOM}comment")),
         )
         .unwrap();
     let sid =
@@ -427,8 +434,8 @@ fn leading_byte_order_mark_is_kept() {
     }
 
     c.encryption().add_password("pw", "").unwrap();
-    let secret = c.create_file_with(Id::ROOT, &format!("{BOM}secret"), sealed_name()).unwrap();
-    c.create_file_with(Id::ROOT, "secret", sealed_name()).unwrap();
+    let secret = c.create_file(Id::ROOT, &format!("{BOM}secret"), FileOptions::new().sealed_name(true)).unwrap();
+    c.create_file(Id::ROOT, "secret", FileOptions::new().sealed_name(true)).unwrap();
     c.encryption().rekey_with_password("pw2", "").unwrap();
     c.close().unwrap();
     let c = open_cheap(&t.path);
@@ -447,8 +454,8 @@ fn sealing_a_plain_version_with_a_damaged_sealed_text_is_corrupt() {
     for column in ["comment", "created_by"] {
         let t = temp_path("c.amqhora");
         let c = Container::create(&t.path, cheap(4)).unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
-        c.write(f, b"plain content", "text/plain", VersionOptions::new()).unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+        c.write(f, b"plain content", VersionOptions::new().media_type("text/plain")).unwrap();
         c.encryption().add_password("pw", "").unwrap();
         c.close().unwrap();
         raw_sql(
@@ -473,8 +480,8 @@ fn sealing_a_plain_text_that_is_not_utf8_is_corrupt() {
     for column in ["comment", "created_by"] {
         let t = temp_path("c.amqhora");
         let c = Container::create(&t.path, cheap(4)).unwrap();
-        let f = c.create_file(Id::ROOT, "f").unwrap();
-        let v = c.write(f, b"plain content", "text/plain", VersionOptions::new().comment("ok")).unwrap();
+        let f = c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+        let v = c.write(f, b"plain content", VersionOptions::new().media_type("text/plain").comment("ok")).unwrap();
         c.encryption().add_password("pw", "").unwrap();
         c.close().unwrap();
         // versions are immutable: a second one holds the damaged text
@@ -506,9 +513,9 @@ fn rekey_checks_blobs_before_names() {
     let t = temp_path("c.amqhora");
     let c = Container::create(&t.path, cheap(4)).unwrap();
     c.encryption().add_password("pw", "").unwrap();
-    let a = c.create_file_with(Id::ROOT, "a", sealed_name()).unwrap();
-    let b = c.create_file_with(Id::ROOT, "b", sealed_name()).unwrap();
-    c.write(b, b"sealed content", "text/plain", sealed()).unwrap();
+    let a = c.create_file(Id::ROOT, "a", FileOptions::new().sealed_name(true)).unwrap();
+    let b = c.create_file(Id::ROOT, "b", FileOptions::new().sealed_name(true)).unwrap();
+    c.write(b, b"sealed content", sealed().media_type("text/plain")).unwrap();
     c.close().unwrap();
     // a's name sealed for b does not open as a's
     raw_sql(
@@ -630,7 +637,7 @@ fn argon2id_runs_outside_the_write_lock() {
     assert_eq!(drawn(), [true, true, true, false], "data key, key ID, salt, nonce");
     c.encryption().add_password("second", "").unwrap();
     assert_eq!(drawn(), [true, false], "salt, nonce");
-    let f = c.create_file_with(Id::ROOT, "s", sealed_name()).unwrap();
+    let f = c.create_file(Id::ROOT, "s", FileOptions::new().sealed_name(true)).unwrap();
     drawn();
     c.encryption().rekey_with_password("third", "").unwrap();
     let d = drawn();
@@ -652,7 +659,7 @@ fn a_key_another_connection_replaced_is_locked() {
     let t = temp_path("x.amqhora");
     let a = Container::create(&t.path, CreateOptions::from(cheap_open())).unwrap();
     a.encryption().add_password("old", "").unwrap();
-    let f = a.create_file(Id::ROOT, "f").unwrap();
+    let f = a.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
     let hidden = a.create_folder_with(Id::ROOT, "hidden", sealed_name()).unwrap();
     let b = open_cheap(&t.path);
     b.encryption().unlock("old").unwrap();
@@ -664,12 +671,12 @@ fn a_key_another_connection_replaced_is_locked() {
     a.encryption().unlock("new").unwrap();
     b.encryption().rekey_with_password("newer", "").unwrap();
     let before = db_snapshot(&t.path);
-    assert_eq!(code(a.write(f, b"secret", "text/plain", sealed())), Code::Locked);
+    assert_eq!(code(a.write(f, b"secret", sealed().media_type("text/plain"))), Code::Locked);
     assert_eq!(db_snapshot(&t.path), before, "a failed write changed the file");
     assert!(!a.encryption().is_unlocked(), "the stale key is still held");
     assert_eq!(code(a.create_folder_with(Id::ROOT, "s", sealed_name())), Code::Locked);
     a.encryption().unlock("newer").unwrap();
-    a.write(f, b"secret", "text/plain", sealed()).unwrap();
+    a.write(f, b"secret", sealed().media_type("text/plain")).unwrap();
     drop(a);
     let c = open_cheap(&t.path);
     c.encryption().unlock("newer").unwrap();

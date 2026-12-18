@@ -479,7 +479,7 @@ theorem op_depthInv {op : Op} {s s' : State} (inv : TreeInv s) (di : DepthInv s)
     rcases setWritable_checks h with rfl | ⟨_, _, _, rfl⟩
     · exact di
     · exact di.modify inv inv' rfl (fun _ => ⟨rfl, rfl⟩)
-  case write | writeSealed =>
+  case write =>
     obtain ⟨_, _, _, hn⟩ := writeAs_checks h
     exact di.modify inv inv' hn (fun _ => ⟨rfl, rfl⟩)
   case revert =>

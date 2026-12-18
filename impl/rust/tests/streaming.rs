@@ -2,12 +2,15 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use amqhora::testing::OpenOptionsExt;
 use amqhora::{
-    Code, Container, ContentReader, CreateOptions, Error, Id, NodeOptions, RandomSource, ReadOptions, VersionOptions,
+    Code, Container, Content, ContentReader, CreateOptions, Error, FileOptions, Id, RandomSource, ReadOptions,
+    VersionOptions,
 };
 use common::*;
 
@@ -45,8 +48,8 @@ impl Read for Counting<'_> {
 #[test]
 fn read_all_or_part_across_chunks() {
     let (c, _t) = streaming_container();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, TEXT, VersionOptions::new().media_type("text/plain")).unwrap();
     assert_eq!(read_all(&c, f, ReadOptions::new()).unwrap(), TEXT);
     // one read per chunk
     let mut counter = Counting { r: c.open_reader(f, ReadOptions::new()).unwrap(), reads: 0 };
@@ -66,7 +69,7 @@ fn read_all_or_part_across_chunks() {
         let err = c.open_reader(f, options).unwrap_err();
         assert!(matches!(err, Error::InvalidArgument(_)), "out of range: {err}");
     }
-    let empty = c.create_file(Id::ROOT, "empty").unwrap();
+    let empty = c.create_file(Id::ROOT, "empty", FileOptions::new()).unwrap();
     assert!(read_all(&c, empty, ReadOptions::new()).unwrap().is_empty());
     let folder = c.create_folder(Id::ROOT, "folder").unwrap();
     assert_eq!(code(c.open_reader(folder, ReadOptions::new())), Code::NotAFile);
@@ -76,18 +79,18 @@ fn read_all_or_part_across_chunks() {
 #[test]
 fn reader_of_an_older_version() {
     let (c, _t) = streaming_container();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
     c.set_keep_copies(f, None).unwrap();
-    let v1 = c.write(f, b"first", "text/plain", VersionOptions::new()).unwrap();
-    c.write(f, b"second", "text/plain", VersionOptions::new()).unwrap();
+    let v1 = c.write(f, b"first", VersionOptions::new().media_type("text/plain")).unwrap();
+    c.write(f, b"second", VersionOptions::new().media_type("text/plain")).unwrap();
     assert_eq!(read_all(&c, f, ReadOptions::new().version(v1).start_at(1)).unwrap(), b"irst");
 }
 
 #[test]
 fn whole_read_checks_the_hash() {
     let (c, t) = streaming_container();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, TEXT, VersionOptions::new().media_type("text/plain")).unwrap();
     raw_sql(&t.path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0");
     assert_eq!(code(read_all(&c, f, ReadOptions::new())), Code::Corrupt);
     // a part is not checked against the hash
@@ -109,8 +112,8 @@ fn chunks(r: &mut ContentReader<'_>) -> io::Result<Vec<Vec<u8>>> {
 #[test]
 fn next_chunk_gives_the_chunks_within_the_range() {
     let (c, t) = streaming_container();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, TEXT, VersionOptions::new().media_type("text/plain")).unwrap();
     let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
     let parts = chunks(&mut r).unwrap();
     assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [4, 4, 4, 4, 4, 1]);
@@ -137,8 +140,8 @@ fn next_chunk_gives_the_chunks_within_the_range() {
 #[test]
 fn take_check_moves_the_hash_check_to_the_caller() {
     let (c, t) = streaming_container();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, TEXT, VersionOptions::new().media_type("text/plain")).unwrap();
     let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
     let mut check = r.take_check().unwrap();
     assert!(r.take_check().is_none(), "taken once");
@@ -151,7 +154,7 @@ fn take_check_moves_the_hash_check_to_the_caller() {
     r.next_chunk().unwrap();
     assert!(r.take_check().is_none(), "after a read");
     assert!(c.open_reader(f, ReadOptions::new().range(0, 4)).unwrap().take_check().is_none(), "a range");
-    let empty = c.create_file(Id::ROOT, "empty").unwrap();
+    let empty = c.create_file(Id::ROOT, "empty", FileOptions::new()).unwrap();
     assert!(c.open_reader(empty, ReadOptions::new()).unwrap().take_check().is_none(), "no content");
     // too little, or other bytes, is CORRUPT
     let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
@@ -172,8 +175,8 @@ fn take_check_moves_the_hash_check_to_the_caller() {
 fn take_check_of_sealed_content() {
     let (c, _t) = streaming_container();
     c.encryption().add_password("pw", "").unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, TEXT, "text/plain", VersionOptions::new().sealed(true)).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, TEXT, VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed)).unwrap();
     let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
     let mut check = r.take_check().unwrap();
     let parts = chunks(&mut r).unwrap();
@@ -215,23 +218,24 @@ impl Read for Broken {
 #[test]
 fn write_from_stores_what_write_stores() {
     let (c, _t) = streaming_container();
-    let a = c.create_file(Id::ROOT, "a").unwrap();
-    let b = c.create_file(Id::ROOT, "b").unwrap();
-    let va = c.write(a, TEXT, "text/plain", VersionOptions::new().comment("c")).unwrap();
+    let a = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    let b = c.create_file(Id::ROOT, "b", FileOptions::new()).unwrap();
+    let va = c.write(a, TEXT, VersionOptions::new().media_type("text/plain").comment("c")).unwrap();
     // (a read of 0 bytes is the end in Rust: no empty piece)
     let source = Pieces(vec![TEXT[..1].to_vec(), TEXT[1..10].to_vec(), TEXT[10..].to_vec()]);
-    let vb = c.write_from(b, source, "text/plain", VersionOptions::new().comment("c")).unwrap();
+    let vb = c.write(b, Content::stream(source), VersionOptions::new().media_type("text/plain").comment("c")).unwrap();
     assert_eq!(c.version(vb).unwrap().hash, c.version(va).unwrap().hash);
     assert_eq!(c.read(b).unwrap().unwrap(), TEXT);
     assert_eq!(c.maintenance().dump().unwrap().blobs.len(), 1);
     // new content in its own blob, with chunks like write's
-    let other = c.write_from(a, &b"streamed content"[..], "text/plain", VersionOptions::new()).unwrap();
+    let other =
+        c.write(a, Content::stream(&b"streamed content"[..]), VersionOptions::new().media_type("text/plain")).unwrap();
     assert_eq!(c.read_version(a, other).unwrap(), b"streamed content");
-    let e = c.create_file(Id::ROOT, "e").unwrap();
-    let empty = c.write_from(e, io::empty(), "text/plain", VersionOptions::new()).unwrap();
+    let e = c.create_file(Id::ROOT, "e", FileOptions::new()).unwrap();
+    let empty = c.write(e, Content::stream(io::empty()), VersionOptions::new().media_type("text/plain")).unwrap();
     assert_eq!(c.version(empty).unwrap().size, 0);
     // the reader's error is returned and nothing is written
-    let err = c.write_from(e, Broken, "text/plain", VersionOptions::new()).unwrap_err();
+    let err = c.write(e, Content::stream(Broken), VersionOptions::new().media_type("text/plain")).unwrap_err();
     assert!(matches!(&err, Error::Io(e) if e.to_string() == "broken"), "{err}");
     assert_eq!(c.versions(e).unwrap().len(), 1);
 }
@@ -248,14 +252,20 @@ impl Read for Unreadable {
 #[test]
 fn write_from_fails_before_reading() {
     let (c, _t) = streaming_container();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
     c.set_writable(f, false).unwrap();
-    let sealed = VersionOptions::new().sealed(true);
-    assert_eq!(code(c.write_from(f, Unreadable, "text/plain", VersionOptions::new())), Code::NotWritable);
-    assert_eq!(code(c.write_from(f, Unreadable, "nope", VersionOptions::new())), Code::InvalidMediaType);
-    assert_eq!(code(c.write_from(f, Unreadable, "text/plain", sealed.clone())), Code::NotWritable);
-    let g = c.create_file(Id::ROOT, "g").unwrap();
-    assert_eq!(code(c.write_from(g, Unreadable, "text/plain", sealed)), Code::NotEncrypted);
+    let sealed = || VersionOptions::new().sealing(amqhora::Sealing::Sealed);
+    assert_eq!(
+        code(c.write(f, Content::stream(Unreadable), VersionOptions::new().media_type("text/plain"))),
+        Code::NotWritable
+    );
+    assert_eq!(
+        code(c.write(f, Content::stream(Unreadable), VersionOptions::new().media_type("nope"))),
+        Code::InvalidMediaType
+    );
+    assert_eq!(code(c.write(f, Content::stream(Unreadable), sealed().media_type("text/plain"))), Code::NotWritable);
+    let g = c.create_file(Id::ROOT, "g", FileOptions::new()).unwrap();
+    assert_eq!(code(c.write(g, Content::stream(Unreadable), sealed().media_type("text/plain"))), Code::NotEncrypted);
 }
 
 /// Calls `change` after its first read.
@@ -277,9 +287,12 @@ impl<R: Read, F: FnMut()> Read for Meddler<R, F> {
 #[test]
 fn write_from_checks_again_at_the_end() {
     let (c, _t) = streaming_container();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
     let source = Meddler { r: TEXT, change: Some(|| c.set_writable(f, false).unwrap()) };
-    assert_eq!(code(c.write_from(f, source, "text/plain", VersionOptions::new())), Code::NotWritable);
+    assert_eq!(
+        code(c.write(f, Content::stream(source), VersionOptions::new().media_type("text/plain"))),
+        Code::NotWritable
+    );
     assert!(c.versions(f).unwrap().is_empty());
     assert!(c.maintenance().dump().unwrap().blobs.is_empty());
 }
@@ -288,19 +301,19 @@ fn write_from_checks_again_at_the_end() {
 fn sealed_content_streams_both_ways() {
     let (c, _t) = streaming_container();
     c.encryption().add_password("pw", "").unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    let sealed = VersionOptions::new().sealed(true);
-    c.write_from(f, TEXT, "text/plain", sealed.clone()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    let sealed = || VersionOptions::new().sealing(amqhora::Sealing::Sealed);
+    c.write(f, Content::stream(TEXT), sealed().media_type("text/plain")).unwrap();
     assert_eq!(read_all(&c, f, ReadOptions::new().range(2, 6)).unwrap(), &TEXT[2..6]);
     assert_eq!(read_all(&c, f, ReadOptions::new()).unwrap(), TEXT);
     assert_eq!(c.read(f).unwrap().unwrap(), TEXT);
     c.encryption().lock();
     assert_eq!(code(c.open_reader(f, ReadOptions::new())), Code::Locked);
-    assert_eq!(code(c.write_from(f, Unreadable, "text/plain", sealed.clone())), Code::Locked);
+    assert_eq!(code(c.write(f, Content::stream(Unreadable), sealed().media_type("text/plain"))), Code::Locked);
     // locked while streaming
     c.encryption().unlock("pw").unwrap();
     let source = Meddler { r: TEXT, change: Some(|| c.encryption().lock()) };
-    assert_eq!(code(c.write_from(f, source, "text/plain", sealed)), Code::Locked);
+    assert_eq!(code(c.write(f, Content::stream(source), sealed().media_type("text/plain"))), Code::Locked);
 }
 
 /// Gives 0, 1, 2, … and counts what it gave.
@@ -326,13 +339,13 @@ fn write_from_draws_what_write_draws() {
         let c = Container::create_in_memory(CreateOptions::from(cheap_open().random(random.clone())).chunk_size(4))
             .unwrap();
         c.encryption().add_password("pw", "").unwrap();
-        let f = c.create_file(Id::ROOT, "a").unwrap();
+        let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
         let before = random.0.load(Ordering::SeqCst);
-        let sealed = VersionOptions::new().sealed(true);
+        let sealed = VersionOptions::new().sealing(amqhora::Sealing::Sealed);
         if stream {
-            c.write_from(f, TEXT, "text/plain", sealed).unwrap();
+            c.write(f, Content::stream(TEXT), sealed.media_type("text/plain")).unwrap();
         } else {
-            c.write(f, TEXT, "text/plain", sealed).unwrap();
+            c.write(f, TEXT, sealed.media_type("text/plain")).unwrap();
         }
         drawn[i] = random.0.load(Ordering::SeqCst) - before;
         assert_eq!(c.read(f).unwrap().unwrap(), TEXT, "stream {stream}");
@@ -351,13 +364,10 @@ fn create_file_from_draws_what_create_file_with_content_draws() {
             .unwrap();
         c.encryption().add_password("pw", "").unwrap();
         let before = random.0.load(Ordering::SeqCst);
-        let node = NodeOptions::new().sealed_name(true);
-        let sealed = VersionOptions::new().sealed(true);
-        let f = if stream {
-            c.create_file_from(Id::ROOT, "a", TEXT, "text/plain", node, sealed).unwrap()
-        } else {
-            c.create_file_with_content(Id::ROOT, "a", TEXT, "text/plain", node, sealed).unwrap()
-        };
+        let node = FileOptions::new().sealed_name(true);
+        let sealed = VersionOptions::new().sealing(amqhora::Sealing::Sealed).media_type("text/plain");
+        let node = if stream { node.content(Content::stream(TEXT)) } else { node.content(TEXT) };
+        let f = c.create_file(Id::ROOT, "a", node.version(sealed)).unwrap();
         drawn[i] = random.0.load(Ordering::SeqCst) - before;
         assert_eq!(c.read(f).unwrap().unwrap(), TEXT, "stream {stream}");
     }
@@ -391,9 +401,13 @@ fn lock_during_write_from() {
     for unlock in [false, true] {
         let (c, _t) = streaming_container();
         c.encryption().add_password("pw", "").unwrap();
-        let f = c.create_file(Id::ROOT, "a").unwrap();
+        let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
         let source = Locking { r: TEXT, c: &c, n: 0, unlock };
-        let result = c.write_from(f, source, "text/plain", VersionOptions::new().sealed(true));
+        let result = c.write(
+            f,
+            Content::stream(source),
+            VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed),
+        );
         if !unlock {
             assert_eq!(code(result), Code::Locked, "locked during write_from");
             continue;
@@ -409,14 +423,21 @@ fn lock_during_write_from() {
 fn rekey_during_write_from() {
     let (c, _t) = streaming_container();
     c.encryption().add_password("pw", "").unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
     let source = Meddler {
         r: TEXT,
         change: Some(|| {
             c.encryption().rekey_with_password("pw2", "").unwrap();
         }),
     };
-    assert_eq!(code(c.write_from(f, source, "text/plain", VersionOptions::new().sealed(true))), Code::Locked);
+    assert_eq!(
+        code(c.write(
+            f,
+            Content::stream(source),
+            VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed)
+        )),
+        Code::Locked
+    );
 }
 
 // The data key changed while staging is a LOCKED check right after the key
@@ -425,8 +446,8 @@ fn rekey_during_write_from() {
 fn rekey_during_write_from_comes_before_version_too_long() {
     let (c, t) = streaming_container();
     c.encryption().add_password("pw", "").unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, TEXT, VersionOptions::new().media_type("text/plain")).unwrap();
     // while staging: a new data key, and the next version string would be
     // 256 bytes long
     let long = format!("UPDATE versions SET version = '{}'", "9".repeat(255));
@@ -437,9 +458,20 @@ fn rekey_during_write_from_comes_before_version_too_long() {
             raw_sql(&t.path, &long);
         }),
     };
-    assert_eq!(code(c.write_from(f, source, "text/plain", VersionOptions::new().sealed(true))), Code::Locked);
     assert_eq!(
-        code(c.write_from(f, TEXT, "text/plain", VersionOptions::new().sealed(true))),
+        code(c.write(
+            f,
+            Content::stream(source),
+            VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed)
+        )),
+        Code::Locked
+    );
+    assert_eq!(
+        code(c.write(
+            f,
+            Content::stream(TEXT),
+            VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed)
+        )),
         Code::VersionTooLong,
         "without a new data key"
     );
@@ -450,8 +482,8 @@ fn rekey_during_write_from_comes_before_version_too_long() {
 #[test]
 fn reader_of_content_that_goes() {
     let (c, _t) = streaming_container();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, TEXT, VersionOptions::new().media_type("text/plain")).unwrap();
     let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
     let mut first = [0u8; 4];
     r.read_exact(&mut first).unwrap();
@@ -468,25 +500,29 @@ fn reader_of_content_that_goes() {
 fn write_from_returns_the_library_error_of_its_source() {
     let (a, ta) = streaming_container();
     let (b, _tb) = streaming_container();
-    let damaged = a.create_file(Id::ROOT, "damaged").unwrap();
-    a.write(damaged, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let damaged = a.create_file(Id::ROOT, "damaged", FileOptions::new()).unwrap();
+    a.write(damaged, TEXT, VersionOptions::new().media_type("text/plain")).unwrap();
     raw_sql(&ta.path, "UPDATE blob_chunks SET data = X'00' WHERE seq = 1");
-    let g = b.create_file(Id::ROOT, "g").unwrap();
+    let g = b.create_file(Id::ROOT, "g", FileOptions::new()).unwrap();
     let r = a.open_reader(damaged, ReadOptions::new()).unwrap();
-    assert_eq!(code(b.write_from(g, r, "text/plain", VersionOptions::new())), Code::Corrupt);
+    assert_eq!(code(b.write(g, Content::stream(r), VersionOptions::new().media_type("text/plain"))), Code::Corrupt);
     let r = a.open_reader(damaged, ReadOptions::new()).unwrap();
-    let created = b.create_file_from(Id::ROOT, "h", r, "text/plain", NodeOptions::new(), VersionOptions::new());
+    let created = b.create_file(
+        Id::ROOT,
+        "h",
+        FileOptions::new().content(Content::stream(r)).version(VersionOptions::new().media_type("text/plain")),
+    );
     assert_eq!(code(created), Code::Corrupt);
 
     // the content goes while it is read: sealing replaces it
-    let going = a.create_file(Id::ROOT, "going").unwrap();
-    a.write(going, b"other content of a few chunks", "text/plain", VersionOptions::new()).unwrap();
+    let going = a.create_file(Id::ROOT, "going", FileOptions::new()).unwrap();
+    a.write(going, b"other content of a few chunks", VersionOptions::new().media_type("text/plain")).unwrap();
     a.encryption().add_password("pw", "").unwrap();
     let source = Meddler {
         r: a.open_reader(going, ReadOptions::new()).unwrap(),
         change: Some(|| a.encryption().seal(going).unwrap()),
     };
-    let r = b.write_from(g, source, "text/plain", VersionOptions::new());
+    let r = b.write(g, Content::stream(source), VersionOptions::new().media_type("text/plain"));
     assert!(matches!(r, Err(Error::ContentChanged)), "{r:?}");
     assert!(b.versions(g).unwrap().is_empty());
 }
@@ -495,8 +531,8 @@ fn write_from_returns_the_library_error_of_its_source() {
 #[test]
 fn readers_do_not_hold_the_lock() {
     let (c, _t) = streaming_container();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, TEXT, VersionOptions::new().media_type("text/plain")).unwrap();
     let r = Mutex::new(c.open_reader(f, ReadOptions::new()).unwrap());
     std::thread::scope(|s| {
         s.spawn(|| c.create_folder(Id::ROOT, "x").unwrap()).join().unwrap();
@@ -510,8 +546,8 @@ fn readers_do_not_hold_the_lock() {
 #[test]
 fn failed_read_repeats_its_error() {
     let (c, t) = streaming_container();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, TEXT, "text/plain", VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, TEXT, VersionOptions::new().media_type("text/plain")).unwrap();
     raw_sql(&t.path, "UPDATE blob_chunks SET data = X'00' WHERE seq = 1");
     let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
     let mut buf = Vec::new();
@@ -526,7 +562,13 @@ fn failed_read_repeats_its_error() {
 fn create_file_from_creates_a_file_with_streamed_content() {
     let (c, _t) = streaming_container();
     let f = c
-        .create_file_from(Id::ROOT, "a b ü", TEXT, "text/plain", NodeOptions::new(), VersionOptions::new().comment("c"))
+        .create_file(
+            Id::ROOT,
+            "a b ü",
+            FileOptions::new()
+                .content(Content::stream(TEXT))
+                .version(VersionOptions::new().media_type("text/plain").comment("c")),
+        )
         .unwrap();
     assert_eq!(c.node_at("a b ü").unwrap().id, f);
     assert_eq!(c.read(f).unwrap().unwrap(), TEXT);
@@ -534,7 +576,11 @@ fn create_file_from_creates_a_file_with_streamed_content() {
     assert_eq!(c.node(f).unwrap().head, Some(v[0].id));
     assert_eq!((v.len(), v[0].label.as_str(), v[0].comment.as_deref()), (1, "1", Some("c")));
     // a failed read leaves no file behind
-    let err = c.create_file_from(Id::ROOT, "b", Broken, "text/plain", NodeOptions::new(), VersionOptions::new());
+    let err = c.create_file(
+        Id::ROOT,
+        "b",
+        FileOptions::new().content(Content::stream(Broken)).version(VersionOptions::new().media_type("text/plain")),
+    );
     assert!(matches!(&err, Err(Error::Io(e)) if e.to_string() == "broken"), "{err:?}");
     assert_eq!(code(c.node_at("b")), Code::NotFound);
     assert!(c.maintenance().dump().unwrap().blobs.len() == 1);
@@ -543,15 +589,49 @@ fn create_file_from_creates_a_file_with_streamed_content() {
 #[test]
 fn create_file_from_checks_in_the_order_of_create_file_with_content_before_reading() {
     let (c, _t) = streaming_container();
-    let none = NodeOptions::new;
     let plain = VersionOptions::new;
-    let file = c.create_file(Id::ROOT, "taken").unwrap();
-    assert_eq!(code(c.create_file_from(Id::ROOT, "x/y", Unreadable, "nope", none(), plain())), Code::InvalidName);
-    assert_eq!(code(c.create_file_from(file, "y", Unreadable, "nope", none(), plain())), Code::NotAFolder);
-    assert_eq!(code(c.create_file_from(Id::ROOT, "taken", Unreadable, "nope", none(), plain())), Code::NameTaken);
-    assert_eq!(code(c.create_file_from(Id::ROOT, "new", Unreadable, "nope", none(), plain())), Code::InvalidMediaType);
-    let sealed = plain().sealed(true);
-    assert_eq!(code(c.create_file_from(Id::ROOT, "new", Unreadable, "text/plain", none(), sealed)), Code::NotEncrypted);
+    let file = c.create_file(Id::ROOT, "taken", FileOptions::new()).unwrap();
+    assert_eq!(
+        code(c.create_file(
+            Id::ROOT,
+            "x/y",
+            FileOptions::new().content(Content::stream(Unreadable)).version(plain().media_type("nope"))
+        )),
+        Code::InvalidName
+    );
+    assert_eq!(
+        code(c.create_file(
+            file,
+            "y",
+            FileOptions::new().content(Content::stream(Unreadable)).version(plain().media_type("nope"))
+        )),
+        Code::NotAFolder
+    );
+    assert_eq!(
+        code(c.create_file(
+            Id::ROOT,
+            "taken",
+            FileOptions::new().content(Content::stream(Unreadable)).version(plain().media_type("nope"))
+        )),
+        Code::NameTaken
+    );
+    assert_eq!(
+        code(c.create_file(
+            Id::ROOT,
+            "new",
+            FileOptions::new().content(Content::stream(Unreadable)).version(plain().media_type("nope"))
+        )),
+        Code::InvalidMediaType
+    );
+    let sealed = plain().sealing(amqhora::Sealing::Sealed);
+    assert_eq!(
+        code(c.create_file(
+            Id::ROOT,
+            "new",
+            FileOptions::new().content(Content::stream(Unreadable)).version(sealed.media_type("text/plain"))
+        )),
+        Code::NotEncrypted
+    );
     assert_eq!(c.children(Id::ROOT).unwrap().len(), 1);
 }
 
@@ -564,7 +644,11 @@ fn create_file_from_checks_again_at_the_end() {
             c.create_folder(Id::ROOT, "a").unwrap();
         }),
     };
-    let r = c.create_file_from(Id::ROOT, "a", source, "text/plain", NodeOptions::new(), VersionOptions::new());
+    let r = c.create_file(
+        Id::ROOT,
+        "a",
+        FileOptions::new().content(Content::stream(source)).version(VersionOptions::new().media_type("text/plain")),
+    );
     assert_eq!(code(r), Code::NameTaken);
     assert!(c.maintenance().dump().unwrap().blobs.is_empty());
 }
@@ -581,42 +665,39 @@ fn write_from_with_commits_app_rows_with_the_version() {
         let mut s = app.prepare("SELECT tag FROM x_test_tags ORDER BY tag").unwrap();
         s.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
     };
-    let (f, v) = c
-        .create_file_from_with(
-            Id::ROOT,
-            "a",
-            TEXT,
-            "text/plain",
-            NodeOptions::new(),
-            VersionOptions::new(),
-            |tx, f, v| {
-                tx.set_keep_copies(f, None)?;
-                tx.execute("INSERT INTO x_test_tags VALUES (?, 'first')", [v.as_bytes().to_vec()])?;
-                Ok(v)
-            },
-        )
-        .unwrap();
+    let seen = Cell::new(None);
+    let first = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+        tx.set_keep_copies(tx.file(), None)?;
+        tx.execute("INSERT INTO x_test_tags VALUES (?, 'first')", [tx.version().as_bytes().to_vec()])?;
+        seen.set(Some((tx.file(), tx.version())));
+        Ok(())
+    });
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new().content(Content::stream(TEXT)).version(first)).unwrap();
+    let (file, v) = seen.take().unwrap();
+    assert_eq!(file, f);
     assert_eq!(c.node(f).unwrap().head, Some(v));
     assert_eq!(c.node(f).unwrap().keep_copies, None);
-    let (v2, n) = c
-        .write_from_with(f, &b"more"[..], "text/plain", VersionOptions::new(), |tx, v| {
-            tx.execute("INSERT INTO x_test_tags VALUES (?, 'second')", [v.as_bytes().to_vec()])
-        })
-        .unwrap();
-    assert_eq!((c.node(f).unwrap().head, n), (Some(v2), 1));
-    assert_eq!(tags(), ["first", "second"]);
-    // an error in `then` rolls the version back too
-    let failed = c.write_from_with(f, &b"gone"[..], "text/plain", VersionOptions::new(), |tx, v| {
-        tx.execute("INSERT INTO x_test_tags VALUES (?, 'third')", [v.as_bytes().to_vec()])?;
-        Err::<(), _>(Error::InvalidArgument("no".into()))
+    let n = Cell::new(0);
+    let second = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+        n.set(tx.execute("INSERT INTO x_test_tags VALUES (?, 'second')", [tx.version().as_bytes().to_vec()])?);
+        Ok(())
     });
+    let v2 = c.write(f, Content::stream(&b"more"[..]), second).unwrap();
+    assert_eq!((c.node(f).unwrap().head, n.get()), (Some(v2), 1));
+    assert_eq!(tags(), ["first", "second"]);
+    // an error in the transaction function rolls the version back too
+    let third = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+        tx.execute("INSERT INTO x_test_tags VALUES (?, 'third')", [tx.version().as_bytes().to_vec()])?;
+        Err(Error::InvalidArgument("no".into()))
+    });
+    let failed = c.write(f, Content::stream(&b"gone"[..]), third);
     assert!(matches!(failed, Err(Error::InvalidArgument(_))));
     assert_eq!(c.node(f).unwrap().head, Some(v2));
     assert_eq!(tags(), ["first", "second"]);
     // the checks of set_keep_copies, and only the app's tables
     let other = c.create_folder(Id::ROOT, "folder").unwrap();
-    let failed =
-        c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |tx, _| tx.set_keep_copies(other, None));
+    let options = VersionOptions::new().media_type("text/plain").transaction(|tx| tx.set_keep_copies(other, None));
+    let failed = c.write(f, Content::stream(&b"x"[..]), options);
     assert_eq!(code(failed), Code::NotAFile);
     for sql in [
         "UPDATE nodes SET name = 'b'",
@@ -626,22 +707,24 @@ fn write_from_with_commits_app_rows_with_the_version() {
         "DROP TABLE x_test_tags",
         "PRAGMA foreign_keys = OFF",
     ] {
-        let failed = c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |tx, _| tx.execute(sql, []));
+        let options = VersionOptions::new().media_type("text/plain").transaction(|tx| tx.execute(sql, []).map(drop));
+        let failed = c.write(f, Content::stream(&b"x"[..]), options);
         assert!(matches!(failed, Err(Error::InvalidArgument(_))), "{sql}: {failed:?}");
     }
     assert_eq!(c.node(f).unwrap().head, Some(v2));
     assert_eq!(c.node(f).unwrap().name.as_deref(), Some("a"));
     // reading any table, and the library's own statements afterwards
-    let (_, n) = c
-        .write_from_with(f, &b"y"[..], "text/plain", VersionOptions::new(), |tx, _| {
-            tx.execute("UPDATE x_test_tags SET tag = tag || '!' WHERE version_id IN (SELECT id FROM versions)", [])
-        })
-        .unwrap();
-    assert_eq!(n, 2);
+    let n = Cell::new(0);
+    let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+        n.set(tx.execute("UPDATE x_test_tags SET tag = tag || '!' WHERE version_id IN (SELECT id FROM versions)", [])?);
+        Ok(())
+    });
+    c.write(f, Content::stream(&b"y"[..]), options).unwrap();
+    assert_eq!(n.get(), 2);
     c.rename(f, "b").unwrap();
 }
 
-/// The statements of a `write_from_with` callback, as all four libraries
+/// The statements of a transaction function (`VersionOptions::transaction`), as all four libraries
 /// draw the line: reads of ordinary tables other than `cache_search*`,
 /// writes of `x_…` and `cache_…` tables other than `cache_search*`, no
 /// virtual table, one statement. A refused statement fails the whole write,
@@ -654,7 +737,8 @@ fn write_tx_guards_the_statements_of_the_callback() {
         "CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT UNIQUE); CREATE VIRTUAL TABLE x_f USING fts5(a);",
     )
     .unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.set_keep_copies(f, Some(0)).unwrap(); // one version after every write
     c.search().query("a", 10).unwrap();
     let state = || -> String {
         let (rows, values): (i64, Option<String>) = app
@@ -667,10 +751,11 @@ fn write_tx_guards_the_statements_of_the_callback() {
         format!("{rows} rows {:?}, {versions} versions, {nodes} nodes", values.unwrap_or_default())
     };
     let run = |sql: &str, params: &[&str], ignore: bool| {
-        c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |tx, _| {
+        let options = VersionOptions::new().media_type("text/plain").transaction(move |tx| {
             let r = tx.execute(sql, rusqlite::params_from_iter(params));
             if ignore { Ok(()) } else { r.map(|_| ()) }
-        })
+        });
+        c.write(f, Content::stream(&b"x"[..]), options)
     };
     for (sql, params) in [
         ("INSERT INTO x_t(v) VALUES (?)", &["p"][..]),
@@ -716,7 +801,7 @@ fn write_tx_guards_the_statements_of_the_callback() {
         }
     }
     // the container goes on as before
-    c.write(f, b"after", "text/plain", VersionOptions::new()).unwrap();
+    c.write(f, b"after", VersionOptions::new().media_type("text/plain")).unwrap();
 }
 
 /// A callback that calls its own container fails instead of waiting for
@@ -724,18 +809,19 @@ fn write_tx_guards_the_statements_of_the_callback() {
 #[test]
 fn write_tx_callback_must_not_call_the_container() {
     let (c, _t) = streaming_container();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
     let calls: [(&str, &dyn Fn() -> amqhora::Result<()>); 3] = [
         ("node", &|| c.node(f).map(|_| ())),
         ("create_folder", &|| c.create_folder(Id::ROOT, "b").map(|_| ())),
-        ("write", &|| c.write(f, b"y", "text/plain", VersionOptions::new()).map(|_| ())),
+        ("write", &|| c.write(f, b"y", VersionOptions::new().media_type("text/plain")).map(|_| ())),
     ];
     for (name, call) in calls {
-        let r = c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |_, _| {
+        let options = VersionOptions::new().media_type("text/plain").transaction(|_| {
             let inside = call();
             assert!(matches!(inside, Err(Error::InvalidArgument(_))), "{name} inside the callback: {inside:?}");
             Ok(())
         });
+        let r = c.write(f, Content::stream(&b"x"[..]), options);
         assert!(matches!(r, Err(Error::InvalidArgument(_))), "{name}: the write returned {r:?}");
     }
     assert!(c.versions(f).unwrap().is_empty());
@@ -747,16 +833,17 @@ fn write_tx_refuses_everything_after_sqlite_rolled_back() {
     let (c, _t) = streaming_container();
     let app = c.open_app_connection().unwrap();
     app.execute_batch("CREATE TABLE x_t (v TEXT UNIQUE); INSERT INTO x_t VALUES ('a')").unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
     let versions = || -> i64 { app.query_row("SELECT count(*) FROM versions", [], |r| r.get(0)).unwrap() };
     let before = versions();
     let keep = c.node(f).unwrap().keep_copies;
-    let r = c.write_from_with(f, &b"x"[..], "text/plain", VersionOptions::new(), |tx, _| {
+    let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
         assert!(tx.execute("INSERT OR ROLLBACK INTO x_t VALUES ('a')", []).is_err());
         assert!(matches!(tx.set_keep_copies(f, Some(3)), Err(Error::InvalidArgument(_))));
         assert!(matches!(tx.execute("INSERT INTO x_t VALUES ('after')", []), Err(Error::InvalidArgument(_))));
         Ok(())
     });
+    let r = c.write(f, Content::stream(&b"x"[..]), options);
     assert!(r.is_err());
     assert_eq!(versions(), before);
     let rows: i64 = app.query_row("SELECT count(*) FROM x_t", [], |r| r.get(0)).unwrap();

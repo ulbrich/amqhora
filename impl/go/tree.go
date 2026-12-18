@@ -185,31 +185,25 @@ func (c *Container) PathOf(ctx context.Context, id ID) (path string, err error) 
 // ---------------------------------------------------------------------------
 // Changing the tree
 
-// NodeOption sets how a node is created.
+// NodeOption sets how a folder or a file is created.
 type NodeOption func(*nodeOptions)
 
 type nodeOptions struct{ sealed bool }
 
-// SealedName seals the new node's name, and every later one: it needs the
-// container unlocked (ErrNotEncrypted without any key, ErrLocked).
-func SealedName() NodeOption { return func(o *nodeOptions) { o.sealed = true } }
+// WithSealedName seals the new node's name, and every later one: it needs
+// the container unlocked (ErrNotEncrypted without any key, ErrLocked).
+func WithSealedName() NodeOption { return func(o *nodeOptions) { o.sealed = true } }
 
 // CreateFolder creates a folder in parent and returns its ID.
 func (c *Container) CreateFolder(ctx context.Context, parent ID, name string, opts ...NodeOption) (ID, error) {
-	return c.create(ctx, KindFolder, parent, name, opts)
-}
-
-// CreateFile creates a file without content in parent and returns its ID;
-// Write adds content.
-func (c *Container) CreateFile(ctx context.Context, parent ID, name string, opts ...NodeOption) (ID, error) {
-	return c.create(ctx, KindFile, parent, name, opts)
-}
-
-func (c *Container) create(ctx context.Context, kind Kind, parent ID, name string, opts []NodeOption) (ID, error) {
 	var o nodeOptions
 	for _, opt := range opts {
 		opt(&o)
 	}
+	return c.create(ctx, KindFolder, parent, name, o)
+}
+
+func (c *Container) create(ctx context.Context, kind Kind, parent ID, name string, o nodeOptions) (ID, error) {
 	return c.insertNew(ctx, func(id ID, now int64) error {
 		p, err := c.checkCreate(ctx, id, kind, parent, name, o.sealed, now)
 		if err != nil {
@@ -219,7 +213,7 @@ func (c *Container) create(ctx context.Context, kind Kind, parent ID, name strin
 	})
 }
 
-// createPlan is a checked CreateFolder or CreateFile.
+// createPlan is a checked CreateFolder or CreateFile without content.
 type createPlan struct {
 	id, parent ID
 	kind       Kind
@@ -267,9 +261,14 @@ func (c *Container) applyCreate(ctx context.Context, p createPlan) error {
 	if err != nil {
 		return err
 	}
+	keep := 0 // the schema requires 0 for folders
+	if p.kind == KindFile {
+		keep = DefaultKeepCopies
+	}
 	_, err = c.conn.ExecContext(ctx,
-		"INSERT INTO nodes (id, parent_id, type, name, name_mac, created_at, updated_at, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		p.id[:], p.parent[:], string(p.kind), value, nameMac, p.now, p.now, p.now)
+		"INSERT INTO nodes (id, parent_id, type, name, name_mac, keep_copies, created_at, updated_at, changed_at) "+
+			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		p.id[:], p.parent[:], string(p.kind), value, nameMac, keep, p.now, p.now, p.now)
 	return err
 }
 

@@ -48,8 +48,8 @@ void fillExampleContainer(AmqhoraContainer c) {
 
   // A README with a short history.
   final readme = c.createFile('README.md');
-  c.setKeepCopies(readme, null); // keep every version, not only the branch tips
-  c.write(readme, text('# Example container\n'), mediaType: markdown, comment: 'First draft', createdBy: jane);
+  c.setKeepCopies(readme, null); // keep every version, not only three per branch
+  c.write(readme, text('# Example container\n'), mediaType: markdown, comment: 'First draft', author: jane);
   c.write(
     readme,
     text(
@@ -62,7 +62,7 @@ void fillExampleContainer(AmqhoraContainer c) {
     ),
     mediaType: markdown,
     comment: 'Describe the folders',
-    createdBy: jane,
+    author: jane,
   );
 
   // Docs: a version tree with branches and a revert.
@@ -74,26 +74,26 @@ void fillExampleContainer(AmqhoraContainer c) {
     'Notes on the design of the container format, one file per topic. Edit them freely; keep old versions.',
   );
   final design = c.createFile('Design notes.md', into: docs);
-  c.setKeepCopies(design, null); // keep every version, not only the branch tips
+  c.setKeepCopies(design, null); // keep every version, not only three per branch
   final v1 = c.write(
     design,
     text('# Design notes\n\nOne table for files and folders.\n'),
     mediaType: markdown,
     comment: 'Start',
-    createdBy: jane,
+    author: jane,
   );
   c.write(
     design,
     text('# Design notes\n\nOne table for files and folders.\nAn explicit root.\n'),
     mediaType: markdown,
-    createdBy: jane,
+    author: jane,
   );
   final v3 = c.write(
     design,
     text('# Design notes\n\nOne table for files and folders.\nAn explicit root.\nVersions form a tree.\n'),
     mediaType: markdown,
     comment: 'Versions',
-    createdBy: jane,
+    author: jane,
   );
   c.setHead(design, v1); // back to "1": the next write starts branch 1.1
   c.write(
@@ -101,16 +101,16 @@ void fillExampleContainer(AmqhoraContainer c) {
     text('# Design notes\n\nA ZIP archive instead?\n'),
     mediaType: markdown,
     comment: 'Try another idea',
-    createdBy: sam,
+    author: sam,
   );
   c.write(
     design,
     text('# Design notes\n\nA ZIP archive instead? No: edits rewrite everything.\n'),
     mediaType: markdown,
     comment: 'Idea rejected',
-    createdBy: sam,
+    author: sam,
   );
-  c.revert(design, v3, comment: 'Back to the version tree', createdBy: sam);
+  c.revert(design, v3, comment: 'Back to the version tree', author: sam);
 
   final specs = c.createFolder('Specs', into: docs);
   final year = c.createFolder('2026', into: specs);
@@ -119,7 +119,7 @@ void fillExampleContainer(AmqhoraContainer c) {
     meeting,
     text('Present: Jane, Sam\n\n1. Limits are fixed by the format.\n2. Tombstones stay.\n'),
     mediaType: plain,
-    createdBy: sam,
+    author: sam,
   );
 
   // Data: CSV, and JSON frozen as read-only.
@@ -129,10 +129,10 @@ void fillExampleContainer(AmqhoraContainer c) {
     csv,
     text('time,temperature,humidity\n09:00,18.5,61\n10:00,19.2,58\n11:00,20.4,55\n12:00,21.1,52\n'),
     mediaType: 'text/csv',
-    createdBy: sam,
+    author: sam,
   );
   final config = c.createFile('config.json', into: data);
-  c.setKeepCopies(config, null); // keep every version, not only the branch tips
+  c.setKeepCopies(config, null); // keep every version, not only three per branch
   c.write(config, text('{\n  "units": "metric",\n  "interval": 3600\n}\n'), mediaType: 'application/json');
   c.write(
     config,
@@ -151,7 +151,7 @@ void fillExampleContainer(AmqhoraContainer c) {
   // Images: a picture that went from an SVG drawing to a PNG.
   final images = c.createFolder('Images');
   final logo = c.createFile('logo', into: images);
-  c.setKeepCopies(logo, null); // keep every version, not only the branch tips
+  c.setKeepCopies(logo, null); // keep every version, not only three per branch
   c.write(
     logo,
     text(
@@ -161,7 +161,7 @@ void fillExampleContainer(AmqhoraContainer c) {
     mediaType: 'image/svg+xml',
     comment: 'Drawing',
   );
-  c.write(logo, gradientPng(64, 64), mediaType: 'image/png', comment: 'Rendered as PNG', createdBy: jane);
+  c.write(logo, gradientPng(64, 64), mediaType: 'image/png', comment: 'Rendered as PNG', author: jane);
   final photo = c.createFile('banner.png', into: images);
   c.write(photo, gradientPng(240, 80, warm: true), mediaType: 'image/png');
 

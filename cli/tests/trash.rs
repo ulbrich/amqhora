@@ -2,7 +2,7 @@
 
 mod common;
 
-use amqhora::{Id, NodeOptions, VersionOptions};
+use amqhora::{FileOptions, Id, VersionOptions};
 use common::*;
 use serde_json::Value;
 
@@ -11,14 +11,16 @@ use serde_json::Value;
 fn sample() -> Env {
     let e = Env::init();
     let c = e.container();
-    let (n, v) = (NodeOptions::new, VersionOptions::new);
+    let v = VersionOptions::new;
     let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
-    let a = c.create_file_with_content(docs, "a.txt", b"a1", "text/plain", n(), v()).unwrap();
+    let a =
+        c.create_file(docs, "a.txt", FileOptions::new().content(b"a1").version(v().media_type("text/plain"))).unwrap();
     c.set_keep_copies(a, None).unwrap();
-    c.write(a, b"a2", "text/plain", v()).unwrap();
-    let b = c.create_file_with_content(docs, "b.txt", b"b", "text/plain", n(), v()).unwrap();
+    c.write(a, b"a2", v().media_type("text/plain")).unwrap();
+    let b =
+        c.create_file(docs, "b.txt", FileOptions::new().content(b"b").version(v().media_type("text/plain"))).unwrap();
     let old = c.create_folder(Id::ROOT, "Old").unwrap();
-    c.create_file_with_content(old, "inner.txt", b"i", "text/plain", n(), v()).unwrap();
+    c.create_file(old, "inner.txt", FileOptions::new().content(b"i").version(v().media_type("text/plain"))).unwrap();
     c.trash().delete(old).unwrap();
     c.trash().delete(b).unwrap();
     e

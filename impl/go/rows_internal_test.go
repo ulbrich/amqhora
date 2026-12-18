@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"testing"
 	"unicode/utf8"
+
+	idump "github.com/ulbrich/amqhora/impl/go/internal/dump"
 )
 
 // Text that is not UTF-8 shows one U+FFFD for each maximal subpart of an
@@ -47,11 +49,11 @@ func TestDumpShowsAPayloadThatIsNotUTF8ByMaximalSubparts(t *testing.T) {
 	c := get[*Container](t)(Create(ctx, Memory))
 	defer c.Close()
 	f := get[ID](t)(c.CreateFile(ctx, RootID, "f"))
-	v := get[ID](t)(c.Write(ctx, f, []byte("abc"), "text/plain"))
+	v := get[ID](t)(c.Write(ctx, f, Bytes([]byte("abc")), WithMediaType("text/plain")))
 	get[ID](t)(c.Signatures().SignVersion(ctx, f, v, ed25519.NewKeyFromSeed(make([]byte, 32)), ""))
 	_, err := c.conn.ExecContext(ctx, "UPDATE signatures SET payload = x'e28241eda080'")
 	ok(t, err)
-	d := get[Dump](t)(c.Maintenance().Dump(ctx))
+	d := get[idump.Dump](t)(c.dumpView(ctx))
 	if got := d.Signatures[0].Payload; got != "�A���" {
 		t.Fatalf("payload %q", got)
 	}

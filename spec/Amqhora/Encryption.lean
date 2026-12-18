@@ -12,8 +12,8 @@ container leaves it locked. Adding the first secret creates the data key and
 unlocks it; every later change of the keys needs it.
 
 What is sealed: names (`createSealed`, then every rename), and content with
-comment and author (`writeSealed`, and `revert` of a sealed version), with the
-file's previews. A sealed blob is keyed by `contentMac`, a sealed name has a
+comment and author (`write` and `revert`, as their `Sealing` says: by default
+like the file's current version), with the file's previews. A sealed blob is keyed by `contentMac`, a sealed name has a
 `nameMac`, both from keys HKDF derives from the data key.
 -/
 import Amqhora.Signatures
@@ -69,11 +69,6 @@ def removeKey (wid : Id) (s : State) : Except Error State :=
 def createSealed (kind : NewKind) (id parent : Id) (name : String) (now : Time) (s : State) :
     Except Error State :=
   createNode kind.toKind id parent name true now s
-
-/-- Write sealed content, comment and author. -/
-def writeSealed (file vid : Id) (content : String) (mediaType : String)
-    (comment createdBy : Option String) (now : Time) (s : State) : Except Error State :=
-  writeAs true file vid content mediaType comment createdBy now s
 
 /-- A blob sealed with `dataKey`: keyed by the MAC of its plain content. -/
 def Blob.sealWith (dataKey : List UInt8) (b : Blob) : Blob :=

@@ -20,9 +20,9 @@ inductive Op where
   | setDeletable (id : Id) (value : Bool) (now : Time)
   | setWritable (id : Id) (value : Bool) (now : Time)
   | write (file vid : Id) (content mediaType : String) (comment createdBy : Option String)
-      (now : Time)
+      (sealing : Sealing) (now : Time)
   | setHead (file version : Id) (now : Time)
-  | revert (file version vid : Id) (comment createdBy : Option String) (now : Time)
+  | revert (file version vid : Id) (comment createdBy : Option String) (sealing : Sealing) (now : Time)
   | setProperty (key value : String)
   | removeProperty (key : String)
   | softDeleteVersion (file version : Id) (now : Time)
@@ -42,14 +42,12 @@ inductive Op where
   | lock
   | removeKey (wid : Id)
   | createSealed (kind : NewKind) (id parent : Id) (name : String) (now : Time)
-  | writeSealed (file vid : Id) (content mediaType : String) (comment createdBy : Option String)
-      (now : Time)
   | copy (id parent : Id) (name : Option String) (ids : List Id) (now : Time)
   | sealNode (id : Id)
   | rekey (wid : Id) (secret : Secret) (label : Option String) (dataKey : DataKey) (keyId : Id)
       (now : Time)
   | createFileWithContent (id parent : Id) (name : String) (nameSealed : Bool) (vid : Id)
-      (content mediaType : String) (comment createdBy : Option String) (sealed : Bool) (now : Time)
+      (content mediaType : String) (comment createdBy : Option String) (sealing : Sealing) (now : Time)
   | setNodeProperty (id : Id) (key value : String)
   | removeNodeProperty (id : Id) (key : String)
   | registerExtension (name purpose : String) (owner : Option String) (now : Time)
@@ -67,11 +65,11 @@ def Op.apply : Op → State → Except Error State
   | .purge id => Amqhora.purge id
   | .setDeletable id value now => Amqhora.setDeletable id value now
   | .setWritable id value now => Amqhora.setWritable id value now
-  | .write file vid content mediaType comment createdBy now =>
-    Amqhora.write file vid content mediaType comment createdBy now
+  | .write file vid content mediaType comment createdBy sealing now =>
+    Amqhora.write file vid content mediaType comment createdBy sealing now
   | .setHead file version now => Amqhora.setHead file version now
-  | .revert file version vid comment createdBy now =>
-    Amqhora.revert file version vid comment createdBy now
+  | .revert file version vid comment createdBy sealing now =>
+    Amqhora.revert file version vid comment createdBy sealing now
   | .setProperty key value => Amqhora.setProperty key value
   | .removeProperty key => Amqhora.removeProperty key
   | .softDeleteVersion file version now => Amqhora.softDeleteVersion file version now
@@ -91,13 +89,12 @@ def Op.apply : Op → State → Except Error State
   | .lock => Amqhora.lock
   | .removeKey wid => Amqhora.removeKey wid
   | .createSealed kind id parent name now => Amqhora.createSealed kind id parent name now
-  | .writeSealed file vid content mediaType comment createdBy now =>
-    Amqhora.writeSealed file vid content mediaType comment createdBy now
   | .copy id parent name ids now => Amqhora.copy id parent name ids now
   | .sealNode id => Amqhora.sealNode id
   | .rekey wid secret label dataKey keyId now => Amqhora.rekey wid secret label dataKey keyId now
-  | .createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now =>
-    Amqhora.createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealed now
+  | .createFileWithContent id parent name nameSealed vid content mediaType comment createdBy sealing now =>
+    Amqhora.createFileWithContent id parent name nameSealed vid content mediaType comment createdBy
+      (sealing.resolve false) now
   | .setNodeProperty id key value => Amqhora.setNodeProperty id key value
   | .removeNodeProperty id key => Amqhora.removeNodeProperty id key
   | .registerExtension name purpose owner now => Amqhora.registerExtension name purpose owner now
@@ -117,10 +114,11 @@ def Op.checks : Op → State → List Check
   | .purge id, s => purge.checks id s
   | .setDeletable id _ _, s => setDeletable.checks id s
   | .setWritable id _ _, s => setWritable.checks id s
-  | .write file vid _ mediaType comment createdBy _, s =>
-    writeAs.checks false file vid mediaType comment createdBy s
+  | .write file vid _ mediaType comment createdBy sealing _, s =>
+    writeAs.checks (sealing.resolve (s.headSealed file)) file vid mediaType comment createdBy s
   | .setHead file version _, s => setHead.checks file version s
-  | .revert file version vid comment createdBy _, s => revert.checks file version vid comment createdBy s
+  | .revert file version vid comment createdBy sealing _, s =>
+    revert.checks file version vid comment createdBy sealing s
   | .setProperty key value, _ => setProperty.checks key value
   | .removeProperty _, _ => []
   | .softDeleteVersion file version _, s => softDeleteVersion.checks file version s
@@ -139,13 +137,12 @@ def Op.checks : Op → State → List Check
   | .lock, _ => []
   | .removeKey wid, s => removeKey.checks wid s
   | .createSealed _ id parent name _, s => createNode.checks id parent name true s
-  | .writeSealed file vid _ mediaType comment createdBy _, s =>
-    writeAs.checks true file vid mediaType comment createdBy s
   | .copy id parent name ids _, s => copy.checks id parent name ids s
   | .sealNode id, s => sealNode.checks id s
   | .rekey wid secret label _ _ _, s => rekey.checks wid secret label s
-  | .createFileWithContent id parent name nameSealed vid _ mediaType comment createdBy sealed now, s =>
-    createFileWithContent.checks id parent name nameSealed vid mediaType comment createdBy sealed now s
+  | .createFileWithContent id parent name nameSealed vid _ mediaType comment createdBy sealing now, s =>
+    createFileWithContent.checks id parent name nameSealed vid mediaType comment createdBy (sealing.resolve false)
+      now s
   | .setNodeProperty id key value, s => setNodeProperty.checks id key value s
   | .removeNodeProperty id _, s => removeNodeProperty.checks id s
   | .registerExtension name purpose owner _, _ => registerExtension.checks name purpose owner
@@ -179,8 +176,7 @@ needs a name, and `Op.mem_names` then needs it in `Op.names`. The conformance
 generator fails unless a step of every name ran (`Coverage.ran`). The
 check-order table of SPECIFICATION 3.3 has a row per test name, not per
 constructor: `createSealed` shares `create_folder` and `create_file` with
-`createFolder` and `createFile`, and `writeSealed` shares `write` with
-`write`. One run of `createSealed`, of either kind, counts for it. -/
+`createFolder` and `createFile`. One run of `createSealed`, of either kind, counts for it. -/
 def Op.name : Op → String
   | .createFolder .. => "createFolder"
   | .createFile .. => "createFile"
@@ -213,7 +209,6 @@ def Op.name : Op → String
   | .lock .. => "lock"
   | .removeKey .. => "removeKey"
   | .createSealed .. => "createSealed"
-  | .writeSealed .. => "writeSealed"
   | .copy .. => "copy"
   | .sealNode .. => "sealNode"
   | .rekey .. => "rekey"
@@ -229,7 +224,7 @@ def Op.names : List String :=
    "setWritable", "write", "setHead", "revert", "setProperty", "removeProperty", "softDeleteVersion",
    "restoreVersion", "setKeepCopies", "emptyTrash", "gcBlobs", "setPreview", "useAsContainerPreview",
    "removePreviews", "signVersion", "signContainer", "verify", "addKey", "unlock", "lock", "removeKey",
-   "createSealed", "writeSealed", "copy", "sealNode", "rekey", "createFileWithContent", "setNodeProperty",
+   "createSealed", "copy", "sealNode", "rekey", "createFileWithContent", "setNodeProperty",
    "removeNodeProperty", "registerExtension", "removeExtension"]
 
 /-- `Op.names` is complete: a new constructor breaks the build until it is listed. -/

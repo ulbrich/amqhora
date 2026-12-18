@@ -73,7 +73,7 @@ func TestClosedContainer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f, err := c.CreateFileWithContent(ctx, RootID, "f", []byte("x"), "text/plain")
+	f, err := c.CreateFile(ctx, RootID, "f", WithContent(Bytes([]byte("x"))), WithMediaType("text/plain"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,9 +93,13 @@ func TestClosedContainer(t *testing.T) {
 		"Children":   func() error { _, err := c.Children(ctx, RootID); return err },
 		"CreateFile": func() error { _, err := c.CreateFile(ctx, RootID, "g"); return err },
 		"Rename":     func() error { return c.Rename(ctx, f, "h") },
-		"Write":      func() error { _, err := c.Write(ctx, f, []byte("y"), "text/plain"); return err },
-		"WriteFrom": func() error {
-			_, err := c.WriteFrom(ctx, f, errReader{}, "text/plain")
+		"Write": func() error {
+			_, err := c.Write(ctx, f, Bytes([]byte("y")),
+				WithMediaType("text/plain"))
+			return err
+		},
+		"streamed Write": func() error {
+			_, err := c.Write(ctx, f, Stream(errReader{}), WithMediaType("text/plain"))
 			return err
 		},
 		"Read":        func() error { _, err := c.Read(ctx, f); return err },
@@ -105,7 +109,7 @@ func TestClosedContainer(t *testing.T) {
 		"AddPassword": func() error { _, err := c.Encryption().AddPassword(ctx, "pw", ""); return err },
 		"Unlock":      func() error { return c.Encryption().Unlock(ctx, "pw") },
 		"Keys":        func() error { _, err := c.Encryption().Keys(ctx); return err },
-		"Dump":        func() error { _, err := c.Maintenance().Dump(ctx); return err },
+		"Dump":        func() error { _, err := c.dumpView(ctx); return err },
 		"Search":      func() error { _, err := c.Search().Query(ctx, "x", 1); return err },
 		"Reader":      func() error { _, err := r.Read(make([]byte, 1)); return err },
 	}
@@ -124,7 +128,7 @@ func (errReader) Read([]byte) (int, error) { return 0, errors.New("never read") 
 // meanwhile, for Unlock, AddPassword and RekeyWithPassword alike.
 func TestDerivationDoesNotHoldTheLock(t *testing.T) {
 	ctx := context.Background()
-	c, err := Create(ctx, Memory, WithArgon2(8, 1))
+	c, err := Create(ctx, Memory, withArgon2(8, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +178,7 @@ func TestDerivationDoesNotHoldTheLock(t *testing.T) {
 // with ctx.Err(), and they change nothing.
 func TestDerivationIsCancellable(t *testing.T) {
 	ctx := context.Background()
-	c, err := Create(ctx, Memory, WithArgon2(8, 1))
+	c, err := Create(ctx, Memory, withArgon2(8, 1))
 	if err != nil {
 		t.Fatal(err)
 	}

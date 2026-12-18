@@ -16,6 +16,26 @@ import 'sources.dart';
 /// See [AmqhoraContainer.create] for the parameters.
 AmqhoraContainer createContainer(
   String path, {
+  String? createdBy,
+  String? documentType,
+  int chunkSize = defaultChunkSize,
+  Sodium? sodium,
+  bool fullSync = false,
+}) => createContainerForTesting(
+  path,
+  createdBy: createdBy,
+  documentType: documentType,
+  chunkSize: chunkSize,
+  sodium: sodium,
+  fullSync: fullSync,
+);
+
+/// [createContainer] with the clock, the ID source, the random source and
+/// the Argon2id cost of new passwords fixed, for tests and benchmarks (see
+/// `createContainerOnDatabaseForTesting`). Exported by
+/// `package:amqhora/testing.dart` only.
+AmqhoraContainer createContainerForTesting(
+  String path, {
   Clock clock = const SystemClock(),
   IdSource? ids,
   String? createdBy,
@@ -37,7 +57,7 @@ AmqhoraContainer createContainer(
   Database? db;
   try {
     db = sqlite3.open(path);
-    return AmqhoraContainer.create(
+    return createContainerOnDatabaseForTesting(
       db,
       clock: clock,
       ids: ids,
@@ -68,7 +88,7 @@ AmqhoraContainer createContainer(
 /// versions and metadata, that covers `search.query` (it builds and
 /// refreshes its index, `cache_search`), `maintenance.repair`,
 /// `collectGarbage` and `compact`; a streamed write fails before it reads
-/// its stream. Reading, `maintenance.check` and `dump`, and
+/// its stream. Reading, `maintenance.check`, and
 /// `encryption.unlock` and `lock` work: the data key is held in memory
 /// only. [AmqhoraContainer.openAppDatabase] gives a read-only database too,
 /// and a [StateError] with `wal: true`. The database file itself is never
@@ -80,6 +100,19 @@ AmqhoraContainer createContainer(
 /// ([ContainerInfo.limitsEnforced]); use it for files from elsewhere. See
 /// [AmqhoraContainer.open] for the other parameters.
 AmqhoraContainer openContainer(
+  String path, {
+  Sodium? sodium,
+  bool readOnly = false,
+  bool requireLimits = false,
+  bool fullSync = false,
+}) =>
+    openContainerForTesting(path, sodium: sodium, readOnly: readOnly, requireLimits: requireLimits, fullSync: fullSync);
+
+/// [openContainer] with the clock, the ID source, the random source and the
+/// Argon2id cost of new passwords fixed, for tests and benchmarks (see
+/// `createContainerOnDatabaseForTesting`). Exported by
+/// `package:amqhora/testing.dart` only.
+AmqhoraContainer openContainerForTesting(
   String path, {
   Clock clock = const SystemClock(),
   IdSource? ids,
@@ -101,7 +134,7 @@ AmqhoraContainer openContainer(
   try {
     // also query_only: streamed writes then fail before they read the stream
     if (readOnly) db.execute('PRAGMA query_only = ON');
-    return AmqhoraContainer.open(
+    return openContainerOnDatabaseForTesting(
       db,
       clock: clock,
       ids: ids,

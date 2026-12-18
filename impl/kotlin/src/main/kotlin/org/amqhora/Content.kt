@@ -98,10 +98,22 @@ internal fun Session.checkWrite(
     note.check() // INVALID_TEXT
     val n = created?.let { newFile(it) } ?: file(file) // NOT_FOUND, NOT_A_FILE
     if (created == null) checkWritable(n) // IN_TRASH, NOT_WRITABLE
-    val key = if (note.sealed) requireKey() else null // NOT_ENCRYPTED, LOCKED
+    // a new file has no current version
+    val sealed = note.sealing.resolve(created == null && headSealed(n))
+    val key = if (sealed) requireKey() else null // NOT_ENCRYPTED, LOCKED
     source?.check(key) // LOCKED: the data key changed while the content was staged
     val label = checkedLabel(n) // VERSION_TOO_LONG
     return VersionPlan(n, vid, label, mediaType, note.comment, note.author, key, unsealedPreviews(n, key), pruneOf(n))
+}
+
+/** Whether the current version of the file [n] is sealed; `false` for a file without content. */
+internal fun Session.headSealed(n: Node): Boolean {
+    val head = n.head ?: return false
+    return flag(
+        "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash " +
+            "WHERE v.id = ? AND b.encryption IS NOT NULL)",
+        head,
+    )
 }
 
 /** The previews of [n] that a version sealed with [key] seals: those not sealed yet; none for a plain version. */
@@ -139,7 +151,7 @@ private fun newFile(p: CreatePlan): Node = Node(
     head = null,
     isWritable = true,
     isDeletable = true,
-    keepCopies = 0,
+    keepCopies = DEFAULT_KEEP_COPIES,
     changeCount = 0,
     createdAt = 0,
     updatedAt = 0,
@@ -153,6 +165,29 @@ internal fun Session.applyWrite(p: VersionPlan, size: Long, source: ContentSourc
     storeBlob(hash, size, source, p.key)
     addVersion(p, hash, now)
     applyPrune(p.file.id, p.prune.withNewHead(p.vid))
+}
+
+/**
+ * The media type of a new version of [file] under [options]: [VersionOptions.mediaType], else that of the file's
+ * current version, else `application/octet-stream` (also for a new file, [file] `null`). It checks nothing: a file
+ * that is not there, or a stored media type that cannot be read, is left to the checks of the write.
+ */
+internal fun Session.newMediaType(file: Id?, options: VersionOptions): String {
+    options.mediaType?.let { return it }
+    if (file == null) return OCTET_STREAM
+    val current =
+        try {
+            row(
+                listOf("v.media_type"),
+                "FROM nodes n JOIN versions v ON v.id = n.head_version_id WHERE n.id = ?",
+                file,
+            ) {
+                it.text(0)
+            }
+        } catch (_: FormatException) {
+            null
+        }
+    return current ?: OCTET_STREAM
 }
 
 /** A write inside the caller's write transaction: [checkWrite], then [applyWrite]. */
@@ -181,8 +216,11 @@ internal fun Session.applySetHead(file: Id, to: Id, now: Long) {
     modify(file, "head_version_id = ?, updated_at = ?", to, now)
 }
 
-/** A revert, checked by [checkRevert]: a new version with the content of [old]. */
-internal class RevertPlan(val version: VersionPlan, val old: Version)
+/**
+ * A revert, checked by [checkRevert]: a new version with the content of [old]; [content] is that content when the copy
+ * is stored in the other form, plain or sealed.
+ */
+internal class RevertPlan(val version: VersionPlan, val old: Version, val content: ByteArray?)
 
 /** The checks of `revert`, in the order of SPECIFICATION 3.3. */
 internal fun Session.checkRevert(file: Id, to: Id, options: VersionOptions, vid: Id): RevertPlan {
@@ -191,9 +229,13 @@ internal fun Session.checkRevert(file: Id, to: Id, options: VersionOptions, vid:
     val n = file(file) // NOT_FOUND, NOT_A_FILE
     val old = versionOf(n, to) // NOT_FOUND
     checkWritable(n) // IN_TRASH, NOT_WRITABLE
-    // the copy of a sealed version is sealed
-    val key = if (old.sealed) requireKey() else null // NOT_ENCRYPTED, LOCKED
+    // like the current version: sealed if the head or the old version is
+    val sealed = options.sealing.resolve(headSealed(n) || old.sealed)
+    val key = if (sealed || old.sealed) requireKey() else null // NOT_ENCRYPTED, LOCKED
     val label = checkedLabel(n) // VERSION_TOO_LONG
+    // the content in the other form is stored again, as a write stores it
+    val content = if (sealed != old.sealed) readBlob(old) else null
+    val versionKey = if (sealed) key else null
     val version =
         VersionPlan(
             n,
@@ -202,15 +244,22 @@ internal fun Session.checkRevert(file: Id, to: Id, options: VersionOptions, vid:
             old.mediaType,
             options.comment,
             options.author,
-            key,
-            unsealedPreviews(n, key),
+            versionKey,
+            unsealedPreviews(n, versionKey),
             pruneOf(n),
         )
-    return RevertPlan(version, old)
+    return RevertPlan(version, old, content)
 }
 
 internal fun Session.applyRevert(p: RevertPlan, now: Long) {
-    addVersion(p.version, p.old.hash, now)
+    val hash =
+        if (p.content == null) {
+            p.old.hash
+        } else {
+            val source = BytesSource(p.content, MessageDigest.getInstance("SHA-256").digest(p.content))
+            source.hash(this, p.version.key).also { storeBlob(it, p.content.size.toLong(), source, p.version.key) }
+        }
+    addVersion(p.version, hash, now)
     applyPrune(p.version.file.id, p.version.prune.withNewHead(p.version.vid))
 }
 

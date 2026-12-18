@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
+	"github.com/ulbrich/amqhora/impl/go/amqhoratest"
 )
 
 func newMaintenanceContainer(t *testing.T, opts ...amqhora.CreateOption) (*amqhora.Container, string) {
@@ -43,7 +44,7 @@ func TestHealthyContainerHasNoProblems(t *testing.T) {
 	ctx := context.Background()
 	c, _ := newMaintenanceContainer(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("hello world"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("hello world")), amqhora.WithMediaType("text/plain")))
 	problems, err := c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err)
 }
@@ -90,7 +91,7 @@ func TestDamagedContentIsFoundAndStays(t *testing.T) {
 	ctx := context.Background()
 	c, path := newMaintenanceContainer(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("hello world"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("hello world")), amqhora.WithMediaType("text/plain")))
 	rawSQL(t, path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0")
 	problems, err := c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err, "damaged_content")
@@ -136,7 +137,8 @@ func TestCompactGivesSpaceBack(t *testing.T) {
 	ctx := context.Background()
 	c, _ := newMaintenanceContainer(t)
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "big.bin"))
-	must[amqhora.ID](t)(c.Write(ctx, f, make([]byte, 200000), "application/octet-stream"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes(make([]byte, 200000)),
+		amqhora.WithMediaType("application/octet-stream")))
 	check(t, c.Trash().Purge(ctx, f))
 	check(t, c.Maintenance().CollectGarbage(ctx))
 	if n := must[int64](t)(c.Maintenance().Compact(ctx)); n <= 100000 {
@@ -151,10 +153,11 @@ func TestCompactGivesSpaceBack(t *testing.T) {
 
 func TestSealedContentIsCheckedWhileUnlocked(t *testing.T) {
 	ctx := context.Background()
-	c, path := newMaintenanceContainer(t, amqhora.WithArgon2(8, 1))
+	c, path := newMaintenanceContainer(t, amqhoratest.WithArgon2(8, 1))
 	must[amqhora.ID](t)(c.Encryption().AddPassword(ctx, "pw", ""))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("secret!!"), "text/plain", amqhora.Sealed()))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("secret!!")), amqhora.WithMediaType("text/plain"),
+		amqhora.WithSealing(amqhora.SealingSealed)))
 	problems, err := c.Maintenance().Check(ctx, true)
 	expectProblems(t, problems, err)
 	// change the last byte of the tag
@@ -195,7 +198,7 @@ func TestMissingOptimisationIndexesAreAcceptedAndRepaired(t *testing.T) {
 	for _, dropped := range [][]string{{"nodes_parent"}, {"nodes_head"}, {"nodes_parent", "nodes_head"}} {
 		c, path := newMaintenanceContainer(t)
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
-		must[amqhora.ID](t)(c.Write(ctx, f, []byte("hello"), "text/plain"))
+		must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("hello")), amqhora.WithMediaType("text/plain")))
 		check(t, c.Close())
 		fresh := schemaSQL(t, path)
 		for _, name := range dropped {
@@ -214,7 +217,7 @@ func TestMissingOptimisationIndexesAreAcceptedAndRepaired(t *testing.T) {
 			}
 		}
 		// the file works without them
-		must[amqhora.ID](t)(c.Write(ctx, f, []byte("again"), "text/plain"))
+		must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("again")), amqhora.WithMediaType("text/plain")))
 		check(t, c.Trash().Purge(ctx, f))
 		problems, err = c.Maintenance().Repair(ctx, true)
 		expectProblems(t, problems, err)

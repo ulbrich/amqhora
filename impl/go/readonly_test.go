@@ -29,7 +29,7 @@ func TestReadOnlyOpenNeverWritesTheFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "r.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("hello words"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("hello words")), amqhora.WithMediaType("text/plain")))
 	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
 	must[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_t (v TEXT)"))
 	check(t, db.Close())
@@ -44,14 +44,16 @@ func TestReadOnlyOpenNeverWritesTheFile(t *testing.T) {
 	if _, err := r.CreateFolder(ctx, amqhora.RootID, "b"); !readOnlyError(err) {
 		t.Fatalf("CreateFolder: %v", err)
 	}
-	if _, err := r.Write(ctx, f, []byte("x"), "text/plain"); !readOnlyError(err) {
+	if _, err := r.Write(ctx, f, amqhora.Bytes([]byte("x")), amqhora.WithMediaType("text/plain")); !readOnlyError(err) {
 		t.Fatalf("Write: %v", err)
 	}
-	if _, err := r.WriteFrom(ctx, f, unreadable{t}, "text/plain"); !readOnlyError(err) {
-		t.Fatalf("WriteFrom: %v", err)
+	if _, err := r.Write(ctx, f, amqhora.Stream(unreadable{t}),
+		amqhora.WithMediaType("text/plain")); !readOnlyError(err) {
+		t.Fatalf("streamed Write: %v", err)
 	}
-	if _, err := r.CreateFileFrom(ctx, amqhora.RootID, "c", unreadable{t}, "text/plain"); !readOnlyError(err) {
-		t.Fatalf("CreateFileFrom: %v", err)
+	if _, err := r.CreateFile(ctx, amqhora.RootID, "c", amqhora.WithContent(amqhora.Stream(unreadable{t})),
+		amqhora.WithMediaType("text/plain")); !readOnlyError(err) {
+		t.Fatalf("streamed CreateFile: %v", err)
 	}
 	// the app's handle is read-only too, and cannot switch to WAL
 	app := must[*sql.DB](t)(r.OpenAppDB(ctx))

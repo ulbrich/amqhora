@@ -2,7 +2,7 @@
 
 mod common;
 
-use amqhora::{Id, NodeOptions, VersionOptions};
+use amqhora::{FileOptions, Id, VersionOptions};
 use common::*;
 
 /// /Docs/, /Docs/Sub/x.txt, /a.txt (two versions), /Other/.
@@ -11,12 +11,13 @@ fn sample() -> Env {
     let c = e.container();
     let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
     let sub = c.create_folder(docs, "Sub").unwrap();
-    let n = NodeOptions::new;
     let v = VersionOptions::new;
-    c.create_file_with_content(sub, "x.txt", b"x", "text/plain", n(), v()).unwrap();
-    let a = c.create_file_with_content(Id::ROOT, "a.txt", b"a1", "text/plain", n(), v()).unwrap();
+    c.create_file(sub, "x.txt", FileOptions::new().content(b"x").version(v().media_type("text/plain"))).unwrap();
+    let a = c
+        .create_file(Id::ROOT, "a.txt", FileOptions::new().content(b"a1").version(v().media_type("text/plain")))
+        .unwrap();
     c.set_keep_copies(a, None).unwrap();
-    c.write(a, b"a2", "text/plain", v()).unwrap();
+    c.write(a, b"a2", v().media_type("text/plain")).unwrap();
     c.create_folder(Id::ROOT, "Other").unwrap();
     e
 }
@@ -303,8 +304,8 @@ fn cp_of_a_file_without_content_onto_a_file() {
     let local = e.local("f.txt", b"text");
     e.ok(&["cp", &host(&local), "/f.txt"]);
     let c = e.container();
-    c.create_file(amqhora::Id::ROOT, "empty").unwrap();
-    c.create_file(amqhora::Id::ROOT, "other").unwrap();
+    c.create_file(amqhora::Id::ROOT, "empty", FileOptions::new()).unwrap();
+    c.create_file(amqhora::Id::ROOT, "other", FileOptions::new()).unwrap();
     drop(c);
     let out = e.ok(&["cp", "-m", "cleared", "--author", "Ann", "/empty", "/f.txt"]);
     assert_eq!(out, "updated /f.txt: version 2, 0 bytes\n");

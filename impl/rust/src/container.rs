@@ -85,8 +85,8 @@ pub(crate) struct Inner {
     pub(crate) full_sync: bool,
     /// [`OpenOptions::read_only`].
     read_only: bool,
-    /// While on, holds the statements compiled on `conn` to what a callback
-    /// of `write_from_with` may do ([`crate::WriteTx::execute`]).
+    /// While on, holds the statements compiled on `conn` to what a transaction
+    /// function of a write may do ([`crate::WriteTx::execute`]).
     pub(crate) guard: Arc<AppGuard>,
     pub(crate) chunk_size: usize,
     /// The data key; `None` while locked.

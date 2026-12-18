@@ -25,9 +25,9 @@ def Amqhora.Op.mapIds (f : Id → Id) (key : DataKey × Id → DataKey × Id := 
   | .purge id => .purge (f id)
   | .setDeletable id v t => .setDeletable (f id) v t
   | .setWritable id v t => .setWritable (f id) v t
-  | .write fl v c m a b t => .write (f fl) (f v) c m a b t
+  | .write fl v c m a b sg t => .write (f fl) (f v) c m a b sg t
   | .setHead fl v t => .setHead (f fl) (f v) t
-  | .revert fl v nv a b t => .revert (f fl) (f v) (f nv) a b t
+  | .revert fl v nv a b sg t => .revert (f fl) (f v) (f nv) a b sg t
   | .setProperty k v => .setProperty k v
   | .removeProperty k => .removeProperty k
   | .softDeleteVersion fl v t => .softDeleteVersion (f fl) (f v) t
@@ -46,7 +46,6 @@ def Amqhora.Op.mapIds (f : Id → Id) (key : DataKey × Id → DataKey × Id := 
   | .lock => .lock
   | .removeKey wid => .removeKey (f wid)
   | .createSealed k id p n t => .createSealed k (f id) (f p) n t
-  | .writeSealed fl v c m a b t => .writeSealed (f fl) (f v) c m a b t
   | .copy id p n ids t => .copy (f id) (f p) n (ids.map f) t
   | .sealNode id => .sealNode (f id)
   | .rekey wid sec l d k t => let (d', k') := key (d, k); .rekey (f wid) sec l d' k' t
@@ -239,7 +238,7 @@ def mergeScenarios : List MergeCase := [
     a := [w 1 102 "A"],
     b := [w 1 103 "B", w 1 104 "B again"] },
   { name := "one edits, the other only reads",
-    base := [.createFile 1 0 "a", w 1 101 "base"],
+    base := [.createFile 1 0 "a", .setKeepCopies 1 (some 0), w 1 101 "base"],
     a := [w 1 102 "A"] },
   { name := "the later rename wins",
     base := [.createFile 1 0 "a"],
@@ -287,7 +286,7 @@ def mergeScenarios : List MergeCase := [
     a := [.setHead 1 101, .softDeleteVersion 1 102],
     b := [.softDeleteVersion 1 101] },
   { name := "read-only on one side, written on the other",
-    base := [.createFile 1 0 "a", w 1 101 "1"],
+    base := [.createFile 1 0 "a", .setKeepCopies 1 (some 0), w 1 101 "1"],
     a := [.setWritable 1 false],
     b := [w 1 102 "2"] },
   { name := "previews and app properties",
@@ -341,7 +340,8 @@ def mergeScenarios : List MergeCase := [
     b := [.createFile 20 0 ("a." ++ chars 252 'x')] },
   { name := "clocks that disagree",
     base := [.createFile 1 0 "a", keepAll 1, w 1 101 "1"],
-    a := [fun t => .write 1 102 "late" txt none none (t + 9000), fun t => .write 1 104 "early" txt none none (t - 1500)],
+    a := [fun t => .write 1 102 "late" txt none none .likeCurrent (t + 9000),
+      fun t => .write 1 104 "early" txt none none .likeCurrent (t - 1500)],
     b := [w 1 103 "B"] },
   { name := "long histories on both sides are renumbered",
     base := [.createFile 1 0 "a", keepAll 1, w 1 101 "1", w 1 102 "2"],
@@ -471,7 +471,8 @@ def threeCopyScenarios : List MergeCase := [
     a := [w 1 140 "A"] },
   { name := "three copies: B merges A after A merged C",
     base := [.createFolder 1 0 "F", .createFile 2 1 "a", keepAll 2, w 2 102 "1"],
-    between := [onC (.createFile (ofC 30) 1 "c.txt"), onC (w (ofC 30) (ofC 131) "c"), onA (w 2 110 "A"), .mergeInto 0 2,
+    between := [onC (.createFile (ofC 30) 1 "c.txt"),
+     onC (.setKeepCopies (ofC 30) (some 0)), onC (w (ofC 30) (ofC 131) "c"), onA (w 2 110 "A"), .mergeInto 0 2,
      .mergeInto 1 0, onB (w 2 (ofB 120) "B"), onB (w (ofC 30) (ofB 121) "B on C's file")],
     a := [w 2 111 "A2"],
     b := [.rename 2 "b"] },

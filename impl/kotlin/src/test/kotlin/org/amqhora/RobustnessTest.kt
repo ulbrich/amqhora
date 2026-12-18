@@ -1,5 +1,6 @@
 package org.amqhora
 
+import org.amqhora.testing.withSources
 import org.sqlite.ProgressHandler
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -24,7 +25,7 @@ class RobustnessTest {
         val (c, path) = testContainer()
         c.use {
             val f = c.createFile(Id.ROOT, "f")
-            c.write(f, "x".toByteArray(), "text/plain")
+            c.write(f, "x".toByteArray(), VersionOptions(mediaType = "text/plain"))
             c.locked { s ->
                 s.execute("INSERT INTO container_properties (key, value) VALUES (?, ?)", "k", "v")
                 s.conn.exec("VACUUM")
@@ -54,7 +55,7 @@ class RobustnessTest {
         // fails after the file exists: the ID source throws while writing meta
         val throws = IdSource { throw IllegalStateException("no IDs") }
         assertFailsWith<IllegalStateException> {
-            Container.create(path, CreateOptions(open = OpenOptions(idSource = throws)))
+            Container.create(path, CreateOptions(open = OpenOptions().withSources(idSource = throws)))
         }
         Files.list(path.parent).use { assertEquals(0, it.count(), "a failed create left files") }
     }
@@ -67,7 +68,10 @@ class RobustnessTest {
             // Write stores the blob first, then the version fails. (Open would refuse the foreign trigger.)
             rawSql(path, "CREATE TRIGGER fail BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT, 'boom'); END")
             val before = c.maintenance.dump()
-            val e = assertFailsWith<DatabaseException> { c.write(f, "content".toByteArray(), "text/plain") }
+            val e =
+                assertFailsWith<DatabaseException> {
+                    c.write(f, "content".toByteArray(), VersionOptions(mediaType = "text/plain"))
+                }
             assertNull(e.code)
             assertEquals(before, c.maintenance.dump(), "a failed write left changes")
             c.createFolder(Id.ROOT, "still works")
@@ -79,7 +83,7 @@ class RobustnessTest {
     fun anExceptionUnlocks() {
         var throws = false
         val clock = Clock { if (throws) throw IllegalStateException("clock") else 1L }
-        val c = Container.createInMemory(CreateOptions(open = OpenOptions(clock = clock)))
+        val c = Container.createInMemory(CreateOptions(open = OpenOptions().withSources(clock = clock)))
         throws = true
         assertFailsWith<IllegalStateException> { c.createFolder(Id.ROOT, "x") }
         throws = false
@@ -124,7 +128,7 @@ class RobustnessTest {
     fun damagedSizeDoesNotExhaustMemory() {
         val c = Container.createInMemory()
         val f = c.createFile(Id.ROOT, "f")
-        c.write(f, "x".toByteArray(), "text/plain")
+        c.write(f, "x".toByteArray(), VersionOptions(mediaType = "text/plain"))
         c.locked { it.execute("UPDATE blobs SET size = 1 << 50") }
         assertCode(Code.CORRUPT) { c.read(f) }
         c.locked { it.execute("UPDATE blobs SET size = 1 << 20") }
@@ -135,7 +139,7 @@ class RobustnessTest {
     fun aMissingBlobIsCorrupt() {
         val c = Container.createInMemory()
         val f = c.createFile(Id.ROOT, "f")
-        c.write(f, "x".toByteArray(), "text/plain")
+        c.write(f, "x".toByteArray(), VersionOptions(mediaType = "text/plain"))
         c.locked {
             it.conn.exec("PRAGMA foreign_keys = OFF")
             it.conn.exec("DELETE FROM blobs")
@@ -198,7 +202,7 @@ class RobustnessTest {
         val path = tempPath("l.amqhora")
         Container.create(path).use { c ->
             val f = c.createFile(Id.ROOT, "f")
-            c.write(f, "x".toByteArray(), "text/plain")
+            c.write(f, "x".toByteArray(), VersionOptions(mediaType = "text/plain"))
             c.properties.set("k", "v")
             c.node(f)
             c.version(c.node(f).head!!)
@@ -333,7 +337,7 @@ class RobustnessTest {
         val path = tempPath("c.amqhora")
         Container.create(path).use { c ->
             val file = c.createFile(Id.ROOT, "a.txt")
-            c.write(file, byteArrayOf(1), "text/plain")
+            c.write(file, byteArrayOf(1), VersionOptions(mediaType = "text/plain"))
         }
         val trigger = rawQuery(path, "SELECT sql FROM sqlite_schema WHERE name = 'versions_immutable'")
         // one batch, so that the pragma holds on the connection that updates
@@ -386,7 +390,7 @@ class RobustnessTest {
                     ProgressHandler.clearHandler(s.conn)
                 }
             }
-            val f = c.createFile(Id.ROOT, "after", NodeOptions(sealedName = true))
+            val f = c.createFile(Id.ROOT, "after", FileOptions(sealedName = true))
             assertEquals("after", c.node(f).name)
         }
     }
@@ -436,7 +440,7 @@ class RobustnessTest {
             assertCode(Code.LOCKED) { c.nodeAt("a") }
             assertCode(Code.LOCKED) { c.createFile(Id.ROOT, "b") }
             assertCode(Code.LOCKED) { c.rename(f, "b") }
-            assertCode(Code.LOCKED) { c.createFile(Id.ROOT, "c", NodeOptions(sealedName = true)) }
+            assertCode(Code.LOCKED) { c.createFile(Id.ROOT, "c", FileOptions(sealedName = true)) }
             val dump = c.maintenance.dump()
             assertTrue(dump.nodes.any { it.nameSealed && it.name == null && it.nameMac != null })
             assertEquals(1, dump.keys.size)
@@ -448,7 +452,9 @@ class RobustnessTest {
         val c = Container.createInMemory()
         assertCode(Code.NOT_ENCRYPTED) { c.createFolder(Id.ROOT, "a", NodeOptions(sealedName = true)) }
         val f = c.createFile(Id.ROOT, "f")
-        assertCode(Code.NOT_ENCRYPTED) { c.write(f, byteArrayOf(1), "text/plain", VersionOptions(sealed = true)) }
+        assertCode(Code.NOT_ENCRYPTED) {
+            c.write(f, byteArrayOf(1), VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED))
+        }
     }
 
     // -------------------------------------------------------------------------------------------------------------
@@ -481,7 +487,10 @@ class RobustnessTest {
                 Container.create(path).use { c ->
                     val f = c.createFile(Id.ROOT, "f")
                     c.setKeepCopies(f, null)
-                    f to (0 until 4).map { k -> c.write(f, "v$k".toByteArray(), "text/plain") }
+                    f to
+                        (0 until 4).map { k ->
+                            c.write(f, "v$k".toByteArray(), VersionOptions(mediaType = "text/plain"))
+                        }
                 }
             rawSql(
                 path,
@@ -489,7 +498,7 @@ class RobustnessTest {
                     "UPDATE nodes SET keep_copies = $keep WHERE id = X'${f.hex()}'",
             )
             open(path).use { c ->
-                c.write(f, "new".toByteArray(), "text/plain")
+                c.write(f, "new".toByteArray(), VersionOptions(mediaType = "text/plain"))
                 val now = c.versions(f).map { it.id }
                 kept.add(v.map { it in now })
             }
@@ -731,12 +740,13 @@ class RobustnessTest {
         val c = Container.createInMemory()
         c.use {
             val create = { mediaType: String ->
-                c.createFileWithContent(
+                c.createFile(
                     Id.ROOT,
                     "a.txt",
-                    "x".toByteArray(),
-                    mediaType,
-                    versionOptions = VersionOptions(comment = "first"),
+                    FileOptions(
+                        content = Content.of("x".toByteArray()),
+                        version = VersionOptions(mediaType = mediaType, comment = "first"),
+                    ),
                 )
             }
             val before = c.maintenance.dump()

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
+	"github.com/ulbrich/amqhora/impl/go/amqhoratest"
 )
 
 func TestCreateTurnsOnIncrementalAutoVacuum(t *testing.T) {
@@ -53,11 +54,11 @@ func TestFailureAfterAWriteRollsBack(t *testing.T) {
 	// Write stores the blob first, then the version fails. (Open would refuse
 	// the foreign trigger, so it comes after.)
 	rawSQL(t, path, "CREATE TRIGGER fail BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT, 'boom'); END")
-	before := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx))
-	if _, err := c.Write(ctx, f, []byte("content"), "text/plain"); err == nil {
+	before := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c))
+	if _, err := c.Write(ctx, f, amqhora.Bytes([]byte("content")), amqhora.WithMediaType("text/plain")); err == nil {
 		t.Fatal("the trigger did not fire")
 	}
-	if after := must[amqhora.Dump](t)(c.Maintenance().Dump(ctx)); !reflect.DeepEqual(after, before) {
+	if after := must[amqhoratest.Dump](t)(amqhoratest.DumpOf(ctx, c)); !reflect.DeepEqual(after, before) {
 		t.Fatalf("a failed Write left changes:\n%+v", after)
 	}
 	if _, err := c.CreateFolder(ctx, amqhora.RootID, "still works"); err != nil {
@@ -70,7 +71,7 @@ func TestFailureAfterAWriteRollsBack(t *testing.T) {
 func TestPanicUnlocks(t *testing.T) {
 	ctx := context.Background()
 	clock := &panicClock{}
-	c := must[*amqhora.Container](t)(amqhora.Create(ctx, amqhora.Memory, amqhora.WithClock(clock)))
+	c := must[*amqhora.Container](t)(amqhora.Create(ctx, amqhora.Memory, amqhoratest.WithClock(clock)))
 	defer c.Close()
 	clock.panics = true
 	func() {
@@ -153,8 +154,8 @@ func TestVersionOfAnotherFile(t *testing.T) {
 	c := newContainer(t)
 	a := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
 	b := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "b"))
-	must[amqhora.ID](t)(c.Write(ctx, a, []byte("A"), "text/plain"))
-	vb := must[amqhora.ID](t)(c.Write(ctx, b, []byte("B"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, a, amqhora.Bytes([]byte("A")), amqhora.WithMediaType("text/plain")))
+	vb := must[amqhora.ID](t)(c.Write(ctx, b, amqhora.Bytes([]byte("B")), amqhora.WithMediaType("text/plain")))
 	if err := c.SetHead(ctx, a, vb); !errors.Is(err, amqhora.ErrNotFound) {
 		t.Fatalf("SetHead: got %v", err)
 	}
@@ -173,7 +174,7 @@ func TestReadWithoutAndWithEmptyContent(t *testing.T) {
 	if got := must[[]byte](t)(c.Read(ctx, f)); got != nil {
 		t.Fatalf("no content: got %q, want nil", got)
 	}
-	must[amqhora.ID](t)(c.Write(ctx, f, nil, "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes(nil), amqhora.WithMediaType("text/plain")))
 	if got := must[[]byte](t)(c.Read(ctx, f)); got == nil || len(got) != 0 {
 		t.Fatalf("empty content: got %#v, want an empty slice", got)
 	}
@@ -184,7 +185,7 @@ func TestOperationsThatChangeNothingCountNothing(t *testing.T) {
 	c := newContainer(t)
 	dir := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "d"))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, dir, "f"))
-	v := must[amqhora.ID](t)(c.Write(ctx, f, []byte("x"), "text/plain"))
+	v := must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("x")), amqhora.WithMediaType("text/plain")))
 	before := must[amqhora.Node](t)(c.Node(ctx, f))
 	check(t, c.Rename(ctx, f, "f"))
 	check(t, c.Move(ctx, f, dir))
@@ -222,7 +223,7 @@ func TestOtherHeadersAndUnsupportedContent(t *testing.T) {
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
 	defer c.Close()
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("x"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("x")), amqhora.WithMediaType("text/plain")))
 	rawSQL(t, path, "UPDATE blobs SET compression = 'deflate'")
 	if _, err := c.Read(ctx, f); !errors.Is(err, amqhora.ErrUnsupportedVersion) {
 		t.Errorf("compressed: got %v", err)
@@ -300,7 +301,7 @@ func TestBrokenCheckConstraintIsCorrupt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
 	file := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
-	must[amqhora.ID](t)(c.Write(ctx, file, []byte{1}, "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, file, amqhora.Bytes([]byte{1}), amqhora.WithMediaType("text/plain")))
 	check(t, c.Close())
 	db := must[*sql.DB](t)(sql.Open("sqlite", path))
 	var trigger string

@@ -95,11 +95,12 @@ func TestPanicInFirstPassReleasesTheLock(t *testing.T) {
 			_, _ = c.Signatures().SignVersion(ctx, file, version, priv, "")
 		},
 		"SignContainer": func(c *Container, _, _ ID) { _, _ = c.Signatures().SignContainer(ctx, priv, "") },
-		"CreateFileFrom": func(c *Container, _, _ ID) {
-			_, _ = c.CreateFileFrom(ctx, RootID, "g", strings.NewReader("x"), "text/plain")
+		"streamed CreateFile": func(c *Container, _, _ ID) {
+			_, _ = c.CreateFile(ctx, RootID, "g", WithContent(Stream(strings.NewReader("x"))),
+				WithMediaType("text/plain"))
 		},
-		"WriteFrom": func(c *Container, file, _ ID) {
-			_, _ = c.WriteFrom(ctx, file, strings.NewReader("y"), "text/plain")
+		"streamed Write": func(c *Container, file, _ ID) {
+			_, _ = c.Write(ctx, file, Stream(strings.NewReader("y")), WithMediaType("text/plain"))
 		},
 	}
 	for name, op := range ops {
@@ -109,7 +110,7 @@ func TestPanicInFirstPassReleasesTheLock(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer c.Close()
-			file, err := c.CreateFileWithContent(ctx, RootID, "f", []byte("x"), "text/plain")
+			file, err := c.CreateFile(ctx, RootID, "f", WithContent(Bytes([]byte("x"))), WithMediaType("text/plain"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -136,7 +137,7 @@ func TestPanicWhileDerivingReleasesTheLockOnce(t *testing.T) {
 	}
 	for name, op := range ops {
 		t.Run(name, func(t *testing.T) {
-			c, err := Create(ctx, Memory, WithArgon2(8, 1))
+			c, err := Create(ctx, Memory, withArgon2(8, 1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -203,7 +204,7 @@ func (r *failingRandom) Read(p []byte) (int, error) {
 func TestSaltDrawErrorIsReturned(t *testing.T) {
 	ctx := context.Background()
 	random := &failingRandom{n: DataKeySize + keyIDSize} // the salt fails
-	c, err := Create(ctx, Memory, WithArgon2(8, 1), WithRandom(random))
+	c, err := Create(ctx, Memory, withArgon2(8, 1), withRandom(random))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +231,7 @@ func TestSaltDrawErrorIsReturned(t *testing.T) {
 func TestUnlockDerivesHoldingTheLockWhenWrappingsKeepChanging(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "c.amqhora")
-	c, err := Create(ctx, path, WithArgon2(8, 1))
+	c, err := Create(ctx, path, withArgon2(8, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +239,7 @@ func TestUnlockDerivesHoldingTheLockWhenWrappingsKeepChanging(t *testing.T) {
 	if _, err := c.Encryption().AddPassword(ctx, "one", ""); err != nil {
 		t.Fatal(err)
 	}
-	other, err := Open(ctx, path, WithArgon2(8, 1))
+	other, err := Open(ctx, path, withArgon2(8, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +283,7 @@ func TestUnlockDerivesHoldingTheLockWhenWrappingsKeepChanging(t *testing.T) {
 	if !c.Encryption().IsUnlocked() {
 		t.Fatal("not unlocked")
 	}
-	f, err := other.CreateFileWithContent(ctx, RootID, "f", []byte("x"), "text/plain")
+	f, err := other.CreateFile(ctx, RootID, "f", WithContent(Bytes([]byte("x"))), WithMediaType("text/plain"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,29 +332,31 @@ type countingIDs struct {
 
 func (s *countingIDs) NextID() ID { s.n++; return s.src.NextID() }
 
-// WriteFrom draws its ID where CreateFileFrom draws its IDs: before the first
+// A streamed Write draws its ID where a streamed CreateFile draws its IDs: before the first
 // check, also if a check fails.
-func TestWriteFromDrawsItsIDBeforeTheChecks(t *testing.T) {
+func TestStreamedWriteDrawsItsIDBeforeTheChecks(t *testing.T) {
 	ctx := context.Background()
 	ids := &countingIDs{}
-	c, err := Create(ctx, Memory, WithIDSource(ids))
+	c, err := Create(ctx, Memory, withIDSource(ids))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
 	before := ids.n
-	if _, err := c.CreateFileFrom(ctx, (&UUIDv7Source{}).NextID(), "f", strings.NewReader("x"), "text/plain"); !errors.Is(err, ErrNotFound) {
+	if _, err := c.CreateFile(ctx, (&UUIDv7Source{}).NextID(), "f", WithContent(Stream(strings.NewReader("x"))),
+		WithMediaType("text/plain")); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
 	if ids.n-before != 2 {
-		t.Fatalf("CreateFileFrom drew %d IDs", ids.n-before)
+		t.Fatalf("streamed CreateFile drew %d IDs", ids.n-before)
 	}
 	before = ids.n
-	if _, err := c.WriteFrom(ctx, (&UUIDv7Source{}).NextID(), strings.NewReader("x"), "text/plain"); !errors.Is(err, ErrNotFound) {
+	if _, err := c.Write(ctx, (&UUIDv7Source{}).NextID(), Stream(strings.NewReader("x")),
+		WithMediaType("text/plain")); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
 	if ids.n-before != 1 {
-		t.Fatalf("WriteFrom drew %d IDs, want 1", ids.n-before)
+		t.Fatalf("streamed Write drew %d IDs, want 1", ids.n-before)
 	}
 }
 
@@ -405,7 +408,7 @@ func stagingTablesOf(t *testing.T, c *Container) int {
 	return n
 }
 
-// A reader that panics leaves no staging table behind, in WriteFrom and in
+// A reader that panics leaves no staging table behind, in a streamed Write and in
 // Import's staging.
 func TestPanickingReaderDropsTheStagingTable(t *testing.T) {
 	ctx := context.Background()
@@ -427,7 +430,7 @@ func TestPanickingReaderDropsTheStagingTable(t *testing.T) {
 		}()
 		f()
 	}
-	panics("WriteFrom", func() { _, _ = c.WriteFrom(ctx, f, panicReader{}, "text/plain") })
+	panics("streamed Write", func() { _, _ = c.Write(ctx, f, Stream(panicReader{}), WithMediaType("text/plain")) })
 	items := []importItem{{path: "f", size: 3, open: func() (io.ReadCloser, error) { return io.NopCloser(panicReader{}), nil }}}
 	panics("stageImport", func() { _, _ = c.stageImport(ctx, items, stagingKey{}, true) })
 	if n := stagingTablesOf(t, c); n != 0 {
@@ -439,7 +442,7 @@ func TestPanickingReaderDropsTheStagingTable(t *testing.T) {
 func TestMergePanicRestoresTheKey(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	c, err := Create(ctx, filepath.Join(dir, "c.amqhora"), WithArgon2(8, 1))
+	c, err := Create(ctx, filepath.Join(dir, "c.amqhora"), withArgon2(8, 1))
 	if err != nil {
 		t.Fatal(err)
 	}

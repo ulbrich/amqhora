@@ -17,7 +17,6 @@ import 'node_id.dart';
 import 'preview.dart';
 import 'signature.dart';
 import 'sodium.dart';
-import 'sources.dart';
 import 'version.dart';
 
 /// A container owned by one long-lived isolate of its own: the operations of
@@ -32,15 +31,14 @@ import 'version.dart';
 ///
 /// Calls start in the order they are made, each in its own transaction as
 /// on [AmqhoraContainer]. A synchronous call runs to its end before the next
-/// starts. An asynchronous one ([writeStream], [createFileFrom], [openRead],
+/// starts. An asynchronous one ([writeFrom], [createFileFrom], [openRead],
 /// an asynchronous [run] action) gives way while it waits, and later calls
 /// run in between; await a call before making the next where the order
 /// matters. Results and arguments are copied between the isolates. A
 /// failure comes back as the same exception: an [AmqhoraException] with the
 /// same code, a `SqliteException`, an [ArgumentError], a
-/// [ContainerClosedException]. Clock, ID and random sources are set when the
-/// container is opened ([open], [create], [spawn]) and live on the
-/// container's isolate.
+/// [ContainerClosedException]. The container lives on its isolate with
+/// what it was opened with ([open], [create], [spawn]).
 ///
 /// [AmqhoraIsolate.inline] runs the same API on the calling isolate, for
 /// tests (Flutter widget tests, whose fake clock does not wait for other
@@ -75,55 +73,29 @@ final class AmqhoraIsolate {
   /// [openContainer], [readOnly] and [requireLimits] included.
   static Future<AmqhoraIsolate> open(
     String path, {
-    Clock clock = const SystemClock(),
-    IdSource? ids,
     Sodium? sodium,
-    RandomSource? random,
-    int argon2MemoryKiB = defaultArgon2MemoryKiB,
-    int argon2Passes = defaultArgon2Passes,
     bool readOnly = false,
     bool requireLimits = false,
     bool fullSync = false,
   }) => spawn(
-    () => openContainer(
-      path,
-      clock: clock,
-      ids: ids,
-      sodium: sodium,
-      random: random,
-      argon2MemoryKiB: argon2MemoryKiB,
-      argon2Passes: argon2Passes,
-      readOnly: readOnly,
-      requireLimits: requireLimits,
-      fullSync: fullSync,
-    ),
+    () => openContainer(path, sodium: sodium, readOnly: readOnly, requireLimits: requireLimits, fullSync: fullSync),
   );
 
   /// [createContainer] on an isolate of its own, with its parameters.
   static Future<AmqhoraIsolate> create(
     String path, {
-    Clock clock = const SystemClock(),
-    IdSource? ids,
     String? createdBy,
     String? documentType,
     int chunkSize = defaultChunkSize,
     Sodium? sodium,
-    RandomSource? random,
-    int argon2MemoryKiB = defaultArgon2MemoryKiB,
-    int argon2Passes = defaultArgon2Passes,
     bool fullSync = false,
   }) => spawn(
     () => createContainer(
       path,
-      clock: clock,
-      ids: ids,
       createdBy: createdBy,
       documentType: documentType,
       chunkSize: chunkSize,
       sodium: sodium,
-      random: random,
-      argon2MemoryKiB: argon2MemoryKiB,
-      argon2Passes: argon2Passes,
       fullSync: fullSync,
     ),
   );
@@ -145,7 +117,7 @@ final class AmqhoraIsolate {
 
   /// Closes the container and ends its isolate. Calls made before it that
   /// are synchronous finish first. Calls still running then (an
-  /// asynchronous [run], a [writeStream] still reading, an [openRead] stream
+  /// asynchronous [run], a [writeFrom] still reading, an [openRead] stream
   /// not read to its end) fail with a [ContainerClosedException], and the
   /// transactions of writes among them are rolled back. Calls made after it
   /// fail with a [ContainerClosedException]. Calling it again, also while it
@@ -199,7 +171,7 @@ final class AmqhoraIsolate {
   Future<AmqhoraNode> get root => run(_root);
 
   /// [AmqhoraContainer.node].
-  Future<AmqhoraNode?> node(NodeId id) => run((c) => c.node(id));
+  Future<AmqhoraNode> node(NodeId id) => run((c) => c.node(id));
 
   /// [AmqhoraContainer.role].
   Future<String?> role(NodeId id) => run((c) => c.role(id));
@@ -209,7 +181,7 @@ final class AmqhoraIsolate {
       run((c) => c.children(parent, includeDeleted: includeDeleted));
 
   /// [AmqhoraContainer.nodeAt].
-  Future<AmqhoraNode?> nodeAt(String path) => run((c) => c.nodeAt(path));
+  Future<AmqhoraNode> nodeAt(String path) => run((c) => c.nodeAt(path));
 
   /// [AmqhoraContainer.pathOf].
   Future<String> pathOf(NodeId id) => run((c) => c.pathOf(id));
@@ -218,9 +190,30 @@ final class AmqhoraIsolate {
   Future<NodeId> createFolder(String name, {NodeId? into, bool sealedName = false}) =>
       run((c) => c.createFolder(name, into: into, sealedName: sealedName));
 
-  /// [AmqhoraContainer.createFile].
-  Future<NodeId> createFile(String name, {NodeId? into, bool sealedName = false}) =>
-      run((c) => c.createFile(name, into: into, sealedName: sealedName));
+  /// [AmqhoraContainer.createFile], with [transaction] as for [write].
+  Future<NodeId> createFile(
+    String name, {
+    NodeId? into,
+    bool sealedName = false,
+    List<int>? content,
+    String? mediaType,
+    String? comment,
+    String? author,
+    Sealing sealing = Sealing.likeCurrent,
+    void Function(AmqhoraWriteTransaction tx)? transaction,
+  }) => run(
+    (c) => c.createFile(
+      name,
+      into: into,
+      sealedName: sealedName,
+      content: content,
+      mediaType: mediaType,
+      comment: comment,
+      author: author,
+      sealing: sealing,
+      transaction: transaction,
+    ),
+  );
 
   /// [AmqhoraContainer.rename].
   Future<void> rename(NodeId id, String name) => run((c) => c.rename(id, name));
@@ -264,65 +257,66 @@ final class AmqhoraIsolate {
   // ---------------------------------------------------------------------------
   // Content and versions
 
-  /// [AmqhoraContainer.write].
+  /// [AmqhoraContainer.write]. [transaction] runs on the container's
+  /// isolate, so it is copied there as the action of [run] is; what it
+  /// stores in a variable it captures stays there, so an app records what it
+  /// needs in its tables.
   Future<VersionId> write(
     NodeId file,
-    Uint8List content, {
-    required String mediaType,
+    List<int> content, {
+    String? mediaType,
     String? comment,
-    String? createdBy,
-    bool sealed = false,
-  }) =>
-      run((c) => c.write(file, content, mediaType: mediaType, comment: comment, createdBy: createdBy, sealed: sealed));
-
-  /// [AmqhoraContainer.createFileWithContent].
-  Future<NodeId> createFileWithContent(
-    String name,
-    Uint8List content, {
-    NodeId? into,
-    bool sealedName = false,
-    required String mediaType,
-    String? comment,
-    String? createdBy,
-    bool sealed = false,
+    String? author,
+    Sealing sealing = Sealing.likeCurrent,
+    void Function(AmqhoraWriteTransaction tx)? transaction,
   }) => run(
-    (c) => c.createFileWithContent(
-      name,
+    (c) => c.write(
+      file,
       content,
-      into: into,
-      sealedName: sealedName,
       mediaType: mediaType,
       comment: comment,
-      createdBy: createdBy,
-      sealed: sealed,
+      author: author,
+      sealing: sealing,
+      transaction: transaction,
     ),
   );
 
-  /// [AmqhoraContainer.writeStream]: [content] is read on this isolate, one
-  /// piece at a time as the container's isolate asks for it.
-  Future<VersionId> writeStream(
+  /// [AmqhoraContainer.writeFrom]: [content] is read on this isolate, one
+  /// piece at a time as the container's isolate asks for it. [transaction]
+  /// as for [write].
+  Future<VersionId> writeFrom(
     NodeId file,
     Stream<List<int>> content, {
-    required String mediaType,
+    String? mediaType,
     String? comment,
-    String? createdBy,
-    bool sealed = false,
+    String? author,
+    Sealing sealing = Sealing.likeCurrent,
+    void Function(AmqhoraWriteTransaction tx)? transaction,
   }) => _runner.withInput(
     content,
-    (c, input) =>
-        c.writeStream(file, input, mediaType: mediaType, comment: comment, createdBy: createdBy, sealed: sealed),
+    (c, input) => c.writeFrom(
+      file,
+      input,
+      mediaType: mediaType,
+      comment: comment,
+      author: author,
+      sealing: sealing,
+      transaction: transaction,
+    ),
   );
 
-  /// [AmqhoraContainer.createFileFrom], with [content] as for [writeStream].
+  /// [AmqhoraContainer.createFileFrom], with [content] as for [writeFrom]
+  /// and [transaction] as for [write].
   Future<NodeId> createFileFrom(
     String name,
     Stream<List<int>> content, {
     NodeId? into,
     bool sealedName = false,
-    required String mediaType,
+    String? mediaType,
     String? comment,
-    String? createdBy,
-    bool sealed = false,
+    String? author,
+    Sealing sealing = Sealing.likeCurrent,
+    void Function(AmqhoraWriteTransaction tx)? transaction,
   }) => _runner.withInput(
     content,
     (c, input) => c.createFileFrom(
@@ -332,59 +326,9 @@ final class AmqhoraIsolate {
       sealedName: sealedName,
       mediaType: mediaType,
       comment: comment,
-      createdBy: createdBy,
-      sealed: sealed,
-    ),
-  );
-
-  /// [AmqhoraContainer.writeStreamWith], with [content] as for
-  /// [writeStream]. [then] runs on the container's isolate, so it is copied
-  /// there as the action of [run] is, and its result is copied back.
-  Future<(VersionId, T)> writeStreamWith<T>(
-    NodeId file,
-    Stream<List<int>> content,
-    T Function(AmqhoraWriteTransaction tx, VersionId version) then, {
-    required String mediaType,
-    String? comment,
-    String? createdBy,
-    bool sealed = false,
-  }) => _runner.withInput(
-    content,
-    (c, input) => c.writeStreamWith(
-      file,
-      input,
-      then,
-      mediaType: mediaType,
-      comment: comment,
-      createdBy: createdBy,
-      sealed: sealed,
-    ),
-  );
-
-  /// [AmqhoraContainer.createFileFromWith], with [content] and [then] as for
-  /// [writeStreamWith].
-  Future<(NodeId, T)> createFileFromWith<T>(
-    String name,
-    Stream<List<int>> content,
-    T Function(AmqhoraWriteTransaction tx, NodeId file, VersionId version) then, {
-    NodeId? into,
-    bool sealedName = false,
-    required String mediaType,
-    String? comment,
-    String? createdBy,
-    bool sealed = false,
-  }) => _runner.withInput(
-    content,
-    (c, input) => c.createFileFromWith(
-      name,
-      input,
-      then,
-      into: into,
-      sealedName: sealedName,
-      mediaType: mediaType,
-      comment: comment,
-      createdBy: createdBy,
-      sealed: sealed,
+      author: author,
+      sealing: sealing,
+      transaction: transaction,
     ),
   );
 
@@ -392,8 +336,13 @@ final class AmqhoraIsolate {
   Future<void> setHead(NodeId file, VersionId version) => run((c) => c.setHead(file, version));
 
   /// [AmqhoraContainer.revert].
-  Future<VersionId> revert(NodeId file, VersionId version, {String? comment, String? createdBy}) =>
-      run((c) => c.revert(file, version, comment: comment, createdBy: createdBy));
+  Future<VersionId> revert(
+    NodeId file,
+    VersionId version, {
+    String? comment,
+    String? author,
+    Sealing sealing = Sealing.likeCurrent,
+  }) => run((c) => c.revert(file, version, comment: comment, author: author, sealing: sealing));
 
   /// [AmqhoraContainer.read].
   Future<Uint8List?> read(NodeId file, {VersionId? version}) => run((c) => c.read(file, version: version));
@@ -404,7 +353,7 @@ final class AmqhoraIsolate {
       _runner.output((c) => c.openRead(file, version: version, start: start, end: end));
 
   /// [AmqhoraContainer.version].
-  Future<AmqhoraVersion?> version(VersionId id) => run((c) => c.version(id));
+  Future<AmqhoraVersion> version(VersionId id) => run((c) => c.version(id));
 
   /// [AmqhoraContainer.versions].
   Future<List<AmqhoraVersion>> versions(NodeId file) => run((c) => c.versions(file));
@@ -636,10 +585,10 @@ final class AmqhoraIsolateMaintenance {
   final AmqhoraIsolate _i;
 
   /// [AmqhoraMaintenance.check].
-  Future<List<AmqhoraProblem>> check({bool content = true}) => _i.run((c) => c.maintenance.check(content: content));
+  Future<List<AmqhoraProblem>> check({bool content = false}) => _i.run((c) => c.maintenance.check(content: content));
 
   /// [AmqhoraMaintenance.repair].
-  Future<List<AmqhoraProblem>> repair({bool content = true}) => _i.run((c) => c.maintenance.repair(content: content));
+  Future<List<AmqhoraProblem>> repair({bool content = false}) => _i.run((c) => c.maintenance.repair(content: content));
 
   /// [AmqhoraMaintenance.compact].
   Future<int> compact() => _i.run((c) => c.maintenance.compact());
@@ -650,9 +599,6 @@ final class AmqhoraIsolateMaintenance {
 
   /// [AmqhoraMaintenance.collectGarbage].
   Future<void> collectGarbage() => _i.run((c) => c.maintenance.collectGarbage());
-
-  /// [AmqhoraMaintenance.dump].
-  Future<Map<String, Object?>> dump() => _i.run((c) => c.maintenance.dump());
 }
 
 /// [AmqhoraContainer.exchange] of an [AmqhoraIsolate].

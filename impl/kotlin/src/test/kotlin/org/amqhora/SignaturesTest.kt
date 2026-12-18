@@ -18,7 +18,7 @@ class SignaturesTest {
         val (c, _) = testContainer()
         c.use {
             val file = c.createFile(Id.ROOT, "a.txt")
-            val v = c.write(file, "hello".toByteArray(), "text/plain")
+            val v = c.write(file, "hello".toByteArray(), VersionOptions(mediaType = "text/plain"))
             val sig = c.signatures.signVersion(file, v, key, "Jane")
             val whole = c.signatures.signContainer(key)
             for (id in listOf(sig, whole)) assertEquals(SignatureStatus.VALID, c.signatures.verify(id), "$id")
@@ -31,7 +31,7 @@ class SignaturesTest {
             val ofV = c.signatures.ofVersion(v)
             assertTrue(ofV.size == 1 && ofV[0].id == sig, "$ofV")
             assertCode(Code.NOT_FOUND) { c.signatures.ofVersion(Id.ROOT) }
-            c.write(file, "changed".toByteArray(), "text/plain")
+            c.write(file, "changed".toByteArray(), VersionOptions(mediaType = "text/plain"))
             assertEquals(SignatureStatus.CHANGED, c.signatures.verify(whole))
             assertEquals(SignatureStatus.VALID, c.signatures.verify(sig))
             assertEquals("1", c.version(v).label, "a signed version is never pruned")
@@ -45,14 +45,14 @@ class SignaturesTest {
         val (c, _) = testContainer()
         c.use {
             val file = c.createFile(Id.ROOT, "a.txt")
-            val v = c.write(file, "hello".toByteArray(), "text/plain")
+            val v = c.write(file, "hello".toByteArray(), VersionOptions(mediaType = "text/plain"))
             assertCode(Code.INVALID_TEXT) { c.signatures.signVersion(file, v, key, "x".repeat(1025)) }
             assertCode(Code.INVALID_TEXT) { c.signatures.signContainer(key, "x".repeat(1025)) }
             assertCode(Code.INVALID_TEXT) { c.signatures.signContainer(key, "\ud800") }
             assertCode(Code.NOT_A_FILE) { c.signatures.signVersion(Id.ROOT, v, key) }
             assertCode(Code.NOT_FOUND) { c.signatures.signVersion(file, Id.ROOT, key) }
             c.setKeepCopies(file, null)
-            c.write(file, "two".toByteArray(), "text/plain")
+            c.write(file, "two".toByteArray(), VersionOptions(mediaType = "text/plain"))
             c.trash.deleteVersion(file, v)
             assertCode(Code.IN_TRASH) { c.signatures.signVersion(file, v, key) }
             assertCode(Code.IN_TRASH) { c.signatures.signVersion(file, v, key, "x".repeat(1024)) }
@@ -92,7 +92,7 @@ class SignaturesTest {
         val (c, _) = testContainer()
         c.use {
             val file = c.createFile(Id.ROOT, "a.txt")
-            val v = c.write(file, "hello".toByteArray(), "text/plain")
+            val v = c.write(file, "hello".toByteArray(), VersionOptions(mediaType = "text/plain"))
             val before = c.maintenance.dump()
             assertFailsWith<InvalidArgumentException> { c.signatures.signContainer(mixed) }
             assertFailsWith<InvalidArgumentException> { c.signatures.signVersion(file, v, mixed) }
@@ -109,7 +109,7 @@ class SignaturesTest {
         val (sig, whole) =
             Container.create(path).use { c ->
                 val file = c.createFile(Id.ROOT, "a.txt")
-                val v = c.write(file, "hello".toByteArray(), "text/plain")
+                val v = c.write(file, "hello".toByteArray(), VersionOptions(mediaType = "text/plain"))
                 c.signatures.signVersion(file, v, key) to c.signatures.signContainer(key)
             }
         rawSql(path, "UPDATE signatures SET signature = zeroblob(64) WHERE scope = 'container'")
@@ -148,7 +148,11 @@ class SignaturesTest {
         val c = Container.createInMemory(cheap(4 shl 20))
         c.encryption.addPassword("pw")
         val f = c.createFile(Id.ROOT, "f")
-        val v = c.write(f, "x".toByteArray(), "text/plain", VersionOptions(sealed = true, comment = "secret note"))
+        val v = c.write(
+            f,
+            "x".toByteArray(),
+            VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED, comment = "secret note"),
+        )
         val sig = c.signatures.signVersion(f, v, key)
         val payload = String(c.signatures.all()[0].payload, Charsets.UTF_8)
         assertTrue(payload.contains("\"comment_mac\":\"") && !payload.contains("secret note"), payload)
@@ -157,7 +161,7 @@ class SignaturesTest {
         assertCode(Code.LOCKED) { c.signatures.signVersion(f, v, key) }
         // without a comment or author, no key is needed
         c.encryption.unlock("pw")
-        val w = c.write(f, "y".toByteArray(), "text/plain", VersionOptions(sealed = true))
+        val w = c.write(f, "y".toByteArray(), VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED))
         c.encryption.lock()
         val sig2 = c.signatures.signVersion(f, w, key)
         assertEquals(SignatureStatus.VALID, c.signatures.verify(sig2))
@@ -169,7 +173,7 @@ class SignaturesTest {
     fun dumpShowsAPayloadThatIsNotUtf8WithReplacementCharacters() {
         val c = Container.createInMemory()
         val f = c.createFile(Id.ROOT, "f")
-        val v = c.write(f, "x".toByteArray(), "text/plain")
+        val v = c.write(f, "x".toByteArray(), VersionOptions(mediaType = "text/plain"))
         val sig = c.signatures.signVersion(f, v, SigningKey.fromSeed(ByteArray(32) { 5 }))
         val good = c.maintenance.dump().signatures[0].payload
         assertEquals('{'.code.toByte(), good[0])
@@ -272,7 +276,7 @@ class SignaturesTest {
         val f = c.createFile(Id.ROOT, "f")
         c.previews.set(f, png("before"), 64)
         assertTrue(!c.previews.all(f)[0].sealed)
-        c.write(f, "x".toByteArray(), "text/plain", VersionOptions(sealed = true))
+        c.write(f, "x".toByteArray(), VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED))
         c.previews.set(f, png("after"), 128)
         val all = c.previews.all(f)
         assertTrue(all.all { it.sealed }, "$all")

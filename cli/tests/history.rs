@@ -2,7 +2,7 @@
 
 mod common;
 
-use amqhora::{Id, NodeOptions, VersionOptions};
+use amqhora::{FileOptions, Id, VersionOptions};
 use common::*;
 use serde_json::Value;
 
@@ -12,16 +12,24 @@ use serde_json::Value;
 fn sample() -> (Env, Id) {
     let e = Env::init();
     let c = e.container();
-    let (n, v) = (NodeOptions::new, VersionOptions::new);
-    let a = c.create_file_with_content(Id::ROOT, "a.txt", b"one\ntwo\n", "text/plain", n(), v()).unwrap();
+    let v = VersionOptions::new;
+    let a = c
+        .create_file(Id::ROOT, "a.txt", FileOptions::new().content(b"one\ntwo\n").version(v().media_type("text/plain")))
+        .unwrap();
     c.set_keep_copies(a, None).unwrap();
-    c.write(a, b"one\n2\nthree\n", "text/plain", v().comment("second").author("ann")).unwrap();
+    c.write(a, b"one\n2\nthree\n", v().comment("second").author("ann").media_type("text/plain")).unwrap();
     let first = c.versions(a).unwrap()[0].id;
     c.set_head(a, first).unwrap();
-    c.write(a, b"branch\n", "text/plain", v()).unwrap();
-    let b = c.create_file_with_content(Id::ROOT, "bin", b"\x00\x01", "application/octet-stream", n(), v()).unwrap();
+    c.write(a, b"branch\n", v().media_type("text/plain")).unwrap();
+    let b = c
+        .create_file(
+            Id::ROOT,
+            "bin",
+            FileOptions::new().content(b"\x00\x01").version(v().media_type("application/octet-stream")),
+        )
+        .unwrap();
     c.set_keep_copies(b, None).unwrap();
-    c.write(b, b"\x00\x02", "application/octet-stream", v()).unwrap();
+    c.write(b, b"\x00\x02", v().media_type("application/octet-stream")).unwrap();
     c.create_folder(Id::ROOT, "Docs").unwrap();
     (e, a)
 }
@@ -118,4 +126,62 @@ fn checkout_and_revert() {
     assert_eq!(last["comment"], "back to one");
     assert_eq!(last["author"], "bob");
     e.fails(&["checkout", "/a.txt", "7"], "NOT_FOUND");
+}
+
+/// /s.txt keeping every version: 1 "plain" written plain, then a password
+/// (the file `pw`) and 2 "sealed", sealed.
+fn sealed_on_plain() -> (Env, String) {
+    let e = Env::init();
+    let pw = e.local("pw", b"correct horse battery staple\n").display().to_string();
+    e.ok(&["cp", &host(e.local("one", b"plain")), "/s.txt"]);
+    e.ok(&["keep", "/s.txt", "all"]);
+    e.ok(&["keys", "add", "--new-password-file", &pw]);
+    e.ok(&["--password-file", &pw, "cp", "--seal-content", &host(e.local("two", b"sealed")), "/s.txt"]);
+    (e, pw)
+}
+
+// Sealing is sticky, as in cp: a revert over a sealed current version is
+// sealed, also to a plain old version, which needs the key.
+#[test]
+fn revert_over_a_sealed_version_is_sealed_with_the_key() {
+    let (e, pw) = sealed_on_plain();
+    let r = e.json(&["--password-file", &pw, "revert", "/s.txt", "1"]);
+    assert_eq!(r["sealed"], true, "{r}");
+    assert!(r.get("unsealed").is_none(), "{r}");
+    assert_eq!(r["label"], "3");
+    assert_eq!(e.json(&["show", "/s.txt", "3"])["sealed"], true);
+    assert_eq!(e.ok(&["--password-file", &pw, "cat", "/s.txt"]), "plain");
+    let log = e.json(&["log", "/s.txt"]);
+    assert_eq!(log["versions"][2]["media_type"], log["versions"][0]["media_type"]);
+}
+
+// Without the key it fails with LOCKED and changes nothing; --allow-plain
+// writes the plain old version plain without the key.
+#[test]
+fn revert_over_a_sealed_version_without_the_key_is_locked_unless_allow_plain() {
+    let (e, pw) = sealed_on_plain();
+    let err = e.fails(&["revert", "/s.txt", "1"], "LOCKED");
+    assert!(err.contains("--allow-plain"), "{err}");
+    let out = e.run(&["--json", "revert", "/s.txt", "1"]);
+    assert_eq!(out.status.code(), Some(1));
+    let j: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(j["error"]["code"], "LOCKED", "{j}");
+    assert_eq!(e.json(&["log", "/s.txt"])["versions"].as_array().unwrap().len(), 2);
+    let r = e.json(&["revert", "--allow-plain", "/s.txt", "1"]);
+    assert_eq!(r["sealed"], false, "{r}");
+    assert_eq!(e.ok(&["cat", "/s.txt"]), "plain");
+    // a plain revert over a plain version needs nothing
+    let r = e.json(&["revert", "/s.txt", "1"]);
+    assert_eq!(r["sealed"], false, "{r}");
+    // a sealed old version needs the key to be read, also with --allow-plain
+    e.fails(&["revert", "/s.txt", "2"], "LOCKED");
+    e.fails(&["revert", "--allow-plain", "/s.txt", "2"], "LOCKED");
+    let r = e.json(&["--password-file", &pw, "revert", "--allow-plain", "/s.txt", "2"]);
+    assert_eq!(r["sealed"], false, "{r}");
+    assert_eq!(e.ok(&["cat", "/s.txt"]), "sealed");
+    // --seal seals the copy of a plain version over a plain one
+    e.fails(&["revert", "--seal", "/s.txt", "1"], "LOCKED");
+    let r = e.json(&["--password-file", &pw, "revert", "--seal", "/s.txt", "1"]);
+    assert_eq!(r["sealed"], true, "{r}");
+    assert_eq!(e.run(&["revert", "--seal", "--allow-plain", "/s.txt", "1"]).status.code(), Some(2));
 }

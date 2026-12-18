@@ -118,12 +118,37 @@ Example:
     Diff(DiffArgs),
 
     /// Write the content of an old version again, as a new version on top of the current one
-    #[command(after_help = "Example:\n  amqhora revert /Docs/readme.md 2 -m \"back to 2\"")]
+    #[command(after_help = "\
+The new version is sealed if the current or the old one is, and with --seal;
+sealing needs the key, and without a way to unlock (--password-file,
+--unlock-key-file, a prompt) revert fails with LOCKED. --allow-plain writes
+it plain instead (reading a sealed old version still needs the key). Earlier
+versions beyond what the file keeps (see keep) are deleted for good.
+
+Example:
+  amqhora revert /Docs/readme.md 2 -m \"back to 2\"")]
     Revert(RevertArgs),
 
     /// Make an older version the current one; the next write starts a branch from it
     #[command(after_help = "Example:\n  amqhora checkout /Docs/readme.md 1")]
     Checkout(CheckoutArgs),
+
+    /// Show or set how many earlier versions files keep: one file, or every file below a folder
+    #[command(after_help = "\
+Without COPIES, shows the value of the file, or of every file below the
+folder. With COPIES, sets it: a number N keeps the current version, the tip
+of every branch, and up to N earlier versions per branch; all keeps every
+version. A folder applies it to every file below it, at any depth, but not to
+what is in the trash; files added later get the default. New files keep 3.
+
+Lowering the value deletes the earlier versions it no longer keeps for good,
+at once. Signed versions and versions in the trash are never deleted. Every
+file below a folder must be writable (NOT_WRITABLE); else nothing changes.
+
+Example:
+  amqhora keep /Docs/contract.md all
+  amqhora keep /Scratch 0")]
+    Keep(KeepArgs),
 
     /// List the trash, or restore, purge or empty it; without a subcommand, list
     #[command(after_help = "\
@@ -226,7 +251,9 @@ Reads JSON-RPC requests on stdin, one per line, and answers on stdout. The
 tools are the commands that read and change the tree, its versions and its
 metadata, plus read and write for text; each answers with the command's --json
 report. Only paths in the container are allowed (no host:), and nothing that
-deletes for good or touches keys is offered. --read-only offers only reading.
+deletes nodes for good or touches keys is offered; write, revert and keep may
+delete earlier versions, as the file's keep value says. --read-only offers only
+reading.
 
 Example, in an MCP client's configuration:
   {\"command\": \"amqhora\", \"args\": [\"-f\", \"/path/notes.amqhora\", \"mcp\"]}")]
@@ -256,12 +283,14 @@ or its -journal, -wal or -shm file, nor from it (SAME_FILE).
 DEST must be a folder or directory if there are several SRCs. Folders and
 directories need -r.
 
---seal (from host: only) seals the content, comment and author of every version
-written and the names of new files and folders; --seal-content seals only the
-content, comment and author. Both need the container unlocked. A new version
-of a file whose content is sealed is sealed if the key is at hand (the
-container unlocks with --password-file, --unlock-key-file or at a prompt);
-otherwise it is written plain, with a warning on stderr.
+Sealing is sticky: a new version of a file whose current content is sealed is
+sealed too, and so is a copy of sealed content within the container. That
+needs the key (the container unlocks with --password-file, --unlock-key-file
+or at a prompt); without it cp fails with LOCKED. --allow-plain writes new
+versions plain instead, without the key. --seal (from host: only) seals the
+content, comment and author of every version written and the names of new
+files and folders; --seal-content seals only the content, comment and author.
+Both need the key.
 
 Example:
   amqhora cp -m \"Second draft\" host:draft.md /Docs/readme.md
@@ -287,7 +316,8 @@ Example:
     /// Move empty folders to the trash
     #[command(after_help = "\
 A folder counts as empty if everything in it is in the trash already.
-Nothing is deleted for good; trash commands are planned.
+Nothing is deleted for good: trash restore takes a folder back, trash purge
+and trash empty delete for good.
 
 Example:
   amqhora rmdir /Old")]
@@ -295,8 +325,8 @@ Example:
 
     /// Move files (with -r also folders) to the trash
     #[command(after_help = "\
-Nothing is deleted for good: rm moves nodes to the trash, from where they can be
-restored. Trash commands (list, restore, purge, empty) are planned.
+Nothing is deleted for good: rm moves nodes to the trash, from where trash
+restore takes them back; trash purge and trash empty delete for good.
 
 Example:
   amqhora rm -r /Docs/old")]
@@ -707,6 +737,41 @@ pub struct RevertArgs {
     /// The author of the new version
     #[arg(long, value_name = "TEXT", env = "AMQHORA_AUTHOR")]
     pub author: Option<String>,
+    /// Seal the new version, which needs the key
+    #[arg(long)]
+    pub seal: bool,
+    /// Write the new version plain, also over sealed content (a sealed old version still needs the key)
+    #[arg(long, conflicts_with = "seal")]
+    pub allow_plain: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct KeepArgs {
+    /// The file, or a folder: every file below it
+    pub path: String,
+    /// How many earlier versions per branch to keep (0, 1, …), or all
+    #[arg(value_name = "COPIES")]
+    pub copies: Option<KeepCopies>,
+}
+
+/// The value of `keep`: a number of earlier versions per branch, or every
+/// version (`None`, which the format stores as NULL).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeepCopies(pub Option<u64>);
+
+impl std::str::FromStr for KeepCopies {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "all" => Ok(KeepCopies(None)),
+            // digits only: no sign, no space
+            _ if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse().map(|n| KeepCopies(Some(n))).map_err(|_| format!("{s} is too large"))
+            }
+            _ => Err(format!("{s:?} is neither a whole number (0, 1, …) nor all")),
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -926,6 +991,9 @@ pub struct CpArgs {
     /// From host: seal the content, comment and author only; new names stay plain
     #[arg(long, conflicts_with = "seal")]
     pub seal_content: bool,
+    /// Write new versions plain, also over sealed content, without needing the key
+    #[arg(long, conflicts_with_all = ["seal", "seal_content"])]
+    pub allow_plain: bool,
 }
 
 #[derive(Args, Debug)]

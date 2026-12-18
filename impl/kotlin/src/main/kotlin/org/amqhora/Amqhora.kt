@@ -38,6 +38,12 @@ public const val PROPERTY_SOURCE: String = "source"
 /** An SPDX expression, e.g. `CC-BY-4.0`. */
 public const val PROPERTY_LICENSE: String = "license"
 
+/**
+ * The [Node.keepCopies] of a new file: three previous versions per branch. Folders and the root keep 0. The schema's
+ * column default is 0, so a file inserted with plain SQL that leaves `keep_copies` out keeps none.
+ */
+public const val DEFAULT_KEEP_COPIES: Long = 3
+
 /** The smallest size of a preview's longest side, in pixels. */
 public const val MIN_PREVIEW_PX: Int = 16
 

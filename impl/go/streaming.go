@@ -333,71 +333,28 @@ func (k *ContentCheck) Finish() error {
 
 var stagingTables atomic.Int64
 
-// WriteFrom is Write with content read from r until io.EOF, chunk by chunk,
-// so it never has to fit in memory. The ID of the new version and the time
-// are drawn once, before the first check, as in Write. The checks of Write
-// run before the first byte is read, and again when the version is made.
-// Meanwhile the content waits in a temporary
-// table of this container's connection, and other operations can run.
-// Sealed content waits there sealed with a throw-away key of this call,
-// since temporary tables can reach the disk; staging draws nothing from the
-// container's random source, so WriteFrom draws what Write draws for the
-// same content. If the data key changes meanwhile, sealed content fails with
-// ErrLocked, at the key check of the second run. An error from r is returned
-// as it is, also one of this package (an *Error, ErrContentChanged), which
-// keeps its code: r may be a ContentReader.
-func (c *Container) WriteFrom(ctx context.Context, file ID, r io.Reader, mediaType string, opts ...VersionOption) (ID, error) {
-	return c.writeFrom(ctx, file, r, mediaType, nil, opts...)
-}
-
-// WriteFromWith is c.WriteFrom that also runs then in the transaction that
-// makes the version, after it, with the version's ID, and returns that ID
-// and what then returned: what then writes commits with the version, or
-// neither does. An error from then rolls the version back and is returned;
-// so does a panic, which goes on. then must not call the container, whose
-// lock it runs under; tx offers what it can do instead. A call on the
-// container from then's goroutine returns an error matching
-// ErrInvalidArgument, and the write fails with it even if then ignores it; a
-// call from another goroutine that then waits for cannot be told apart from
-// any other caller, and waits for the lock forever. A nil then is WriteFrom.
-//
-// It is a function rather than a method of Container because Go methods
-// cannot have type parameters.
-func WriteFromWith[T any](ctx context.Context, c *Container, file ID, r io.Reader, mediaType string,
-	then func(tx *WriteTx, version ID) (T, error), opts ...VersionOption) (ID, T, error) {
-	var value, zero T
-	var run func(*WriteTx, ID) error
-	if then != nil {
-		run = func(tx *WriteTx, version ID) (err error) {
-			value, err = then(tx, version)
-			return err
-		}
-	}
-	vid, err := c.writeFrom(ctx, file, r, mediaType, run, opts...)
-	if err != nil {
-		return ID{}, zero, err
-	}
-	return vid, value, nil
-}
-
-// writeFrom is WriteFrom with then, as WriteFromWith runs it.
-func (c *Container) writeFrom(ctx context.Context, file ID, r io.Reader, mediaType string,
-	then func(tx *WriteTx, version ID) error, opts ...VersionOption) (ID, error) {
-	note := buildNote(opts)
+// writeFrom is Write with a Stream: the IDs and the time are drawn once,
+// before the first check; the checks run before the first byte is read and
+// again when the version is made (Stream tells the rest).
+func (c *Container) writeFrom(ctx context.Context, file ID, r io.Reader, o versionOptions) (ID, error) {
+	note := o.note
 	var vid ID
 	var now int64
 	drawn := false
-	err := c.stream(ctx, r, note, func(src *contentSource) (func() error, error) {
+	err := c.stream(ctx, r, &note, func(src *contentSource) (func() error, error) {
 		if !drawn {
 			drawn = true
 			vid, now = c.ids.NextID(), c.now()
 		}
-		p, err := c.checkWrite(ctx, vid, file, nil, mediaType, note, src, now)
+		p, err := c.checkWrite(ctx, vid, file, nil, o.mediaType, note, src, now)
+		if err == nil && src == nil {
+			note.pin(p.note.sealed)
+		}
 		return func() error {
-			if err := c.applyWrite(ctx, p); err != nil || then == nil {
+			if err := c.applyWrite(ctx, p); err != nil {
 				return err
 			}
-			return c.runThen(ctx, now, func(tx *WriteTx) error { return then(tx, vid) })
+			return c.runThen(ctx, now, file, vid, o.then)
 		}, err
 	})
 	if err != nil {
@@ -406,61 +363,31 @@ func (c *Container) writeFrom(ctx context.Context, file ID, r io.Reader, mediaTy
 	return vid, nil
 }
 
-// CreateFileFrom is CreateFileWithContent with content read from r until
-// io.EOF, chunk by chunk, as WriteFrom reads it. The IDs of the file and its
-// version and the time are drawn once, before the first check. The checks of
-// CreateFileWithContent run, in their order, before the first byte is read
-// and again when the file is made; none of them depends on the content. If
-// either run fails, or r does, or ctx ends, there is no new file. An error
-// from r is returned as it is, as by WriteFrom.
-func (c *Container) CreateFileFrom(ctx context.Context, parent ID, name string, r io.Reader, mediaType string,
-	opts ...FileOption) (ID, error) {
-	return c.createFileFrom(ctx, parent, name, r, mediaType, nil, opts...)
-}
-
-// CreateFileFromWith is c.CreateFileFrom that also runs then in the
-// transaction that makes the file, after it, with the IDs of the file and
-// its version, as WriteFromWith does; it returns the file's ID and what then
-// returned.
-func CreateFileFromWith[T any](ctx context.Context, c *Container, parent ID, name string, r io.Reader,
-	mediaType string, then func(tx *WriteTx, file, version ID) (T, error), opts ...FileOption) (ID, T, error) {
-	var value, zero T
-	var run func(*WriteTx, ID, ID) error
-	if then != nil {
-		run = func(tx *WriteTx, file, version ID) (err error) {
-			value, err = then(tx, file, version)
-			return err
-		}
-	}
-	id, err := c.createFileFrom(ctx, parent, name, r, mediaType, run, opts...)
-	if err != nil {
-		return ID{}, zero, err
-	}
-	return id, value, nil
-}
-
-// createFileFrom is CreateFileFrom with then, as CreateFileFromWith runs it.
-func (c *Container) createFileFrom(ctx context.Context, parent ID, name string, r io.Reader, mediaType string,
-	then func(tx *WriteTx, file, version ID) error, opts ...FileOption) (ID, error) {
-	var o nodeOptions
-	var note versionNote
-	for _, opt := range opts {
-		opt.applyFile(&o, &note)
-	}
+// createFileFrom is CreateFile with a Stream: the IDs of the file and its
+// version and the time are drawn once, before the first check. The checks
+// run, in their order, before the first byte is read and again when the
+// file is made; none of them depends on the content. If either run fails,
+// or r does, or ctx ends, there is no new file.
+func (c *Container) createFileFrom(ctx context.Context, parent ID, name string, r io.Reader, node nodeOptions,
+	o versionOptions) (ID, error) {
+	note := o.note
 	var id, vid ID
 	var now int64
 	drawn := false
-	err := c.stream(ctx, r, note, func(src *contentSource) (func() error, error) {
+	err := c.stream(ctx, r, &note, func(src *contentSource) (func() error, error) {
 		if !drawn {
 			drawn = true
 			id, vid, now = c.ids.NextID(), c.ids.NextID(), c.now()
 		}
-		p, err := c.checkCreateWithContent(ctx, id, vid, parent, name, o.sealed, mediaType, note, src, now)
+		p, err := c.checkCreateWithContent(ctx, id, vid, parent, name, node.sealed, o.mediaType, note, src, now)
+		if err == nil && src == nil {
+			note.pin(p.write.note.sealed)
+		}
 		return func() error {
-			if err := c.applyCreateWithContent(ctx, p); err != nil || then == nil {
+			if err := c.applyCreateWithContent(ctx, p); err != nil {
 				return err
 			}
-			return c.runThen(ctx, now, func(tx *WriteTx) error { return then(tx, id, vid) })
+			return c.runThen(ctx, now, id, vid, o.then)
 		}, err
 	})
 	if err != nil {
@@ -469,13 +396,14 @@ func (c *Container) createFileFrom(ctx context.Context, parent ID, name string, 
 	return id, nil
 }
 
-// WriteTx is the transaction of WriteFromWith and CreateFileFromWith, for
-// what an app writes with a version: its own rows, and settings of the file.
-// Everything commits with the version, or nothing does. It is valid only
-// while the function it is passed to runs.
+// WriteTx is the transaction of a version's WithTransaction, for what an
+// app writes with the version: its own rows, and settings of the file.
+// Everything commits with the version, or nothing does. Exec and
+// SetKeepCopies are valid only while the function it is passed to runs.
 type WriteTx struct {
 	c         *Container // nil once the function returned
 	now       int64
+	file, ver ID
 	goroutine uint64          // the goroutine the function runs on
 	tables    map[string]bool // the ordinary tables, once Exec has read them
 	refused   error           // the first statement or call refused; fails the write
@@ -485,12 +413,21 @@ type WriteTx struct {
 
 var errWriteTxDone = errors.New("amqhora: the write transaction is over")
 
-// runThen runs then with a WriteTx of the write transaction; the caller
-// holds the lock. A statement refused, a call on the container from then,
-// or a transaction that SQLite rolled back fails the write even if then
-// returns nil.
-func (c *Container) runThen(ctx context.Context, now int64, then func(tx *WriteTx) error) error {
-	tx := &WriteTx{c: c, now: now, goroutine: goroutineID(), rollbacks: c.guard.rollbacks.Load()}
+// File is the ID of the file the version belongs to.
+func (tx *WriteTx) File() ID { return tx.file }
+
+// Version is the ID of the new version.
+func (tx *WriteTx) Version() ID { return tx.ver }
+
+// runThen runs then, if not nil, with a WriteTx of the write transaction
+// that made the version vid of file; the caller holds the lock. A statement
+// refused, a call on the container from then, or a transaction that SQLite
+// rolled back fails the write even if then returns nil.
+func (c *Container) runThen(ctx context.Context, now int64, file, vid ID, then func(tx *WriteTx) error) error {
+	if then == nil {
+		return nil
+	}
+	tx := &WriteTx{c: c, now: now, file: file, ver: vid, goroutine: goroutineID(), rollbacks: c.guard.rollbacks.Load()}
 	c.then.Store(tx)
 	defer func() {
 		c.then.Store(nil)
@@ -529,15 +466,15 @@ func (tx *WriteTx) refuse(err error) error {
 	return err
 }
 
-// notFromThen returns an error if the caller is the callback of a
-// WriteFromWith or CreateFileFromWith on c: it runs under c's lock, so its
-// call would wait for itself.
+// notFromThen returns an error if the caller is the function of a
+// WithTransaction on c: it runs under c's lock, so its call would wait for
+// itself.
 func (c *Container) notFromThen() error {
 	tx := c.then.Load()
 	if tx == nil || tx.goroutine != goroutineID() {
 		return nil
 	}
-	return tx.refuse(invalidArgument("the function of WriteFromWith or CreateFileFromWith called its container, " +
+	return tx.refuse(invalidArgument("the function of WithTransaction called its container, " +
 		"whose lock it runs under"))
 }
 
@@ -599,7 +536,8 @@ func oneStatement(query string) bool {
 // firstKeyword returns the first word of query in upper case (ASCII), after
 // spaces, comments and semicolons. Exec refuses EXPLAIN and VACUUM by it:
 // EXPLAIN shows a program instead of running it, and VACUUM cannot run in a
-// transaction; every library refuses both before they are compiled.
+// transaction; every library refuses both before they are compiled. An
+// empty result means no statement, which every library refuses too.
 func firstKeyword(query string) string {
 	for i := 0; i < len(query); i++ {
 		switch ch := query[i]; {
@@ -634,7 +572,8 @@ func firstKeyword(query string) string {
 // column of such a table on its own. It must not use a virtual
 // table (FTS5, or a table-valued function such as pragma_table_info), WITH
 // RECURSIVE, PRAGMA, ATTACH or DETACH, BEGIN, COMMIT, SAVEPOINT or a change
-// to the schema, EXPLAIN or VACUUM, and query must be one statement.
+// to the schema, EXPLAIN or VACUUM, and query must be exactly one statement
+// (not only spaces and comments).
 // Anything else returns an error matching ErrInvalidArgument before any of
 // it runs, and the write fails with it even if the function ignores it: it
 // would skip the package's checks, or let the package trust a search index
@@ -654,7 +593,11 @@ func (tx *WriteTx) Exec(ctx context.Context, query string, args ...any) (int64, 
 	if !oneStatement(query) {
 		return 0, tx.refuse(invalidArgument("%s: more than one statement", query))
 	}
-	if kw := firstKeyword(query); kw == "EXPLAIN" || kw == "VACUUM" {
+	switch kw := firstKeyword(query); kw {
+	case "":
+		// only spaces, comments and semicolons: SQLite compiles no statement
+		return 0, tx.refuse(invalidArgument("%q: no statement", query))
+	case "EXPLAIN", "VACUUM":
 		return 0, tx.refuse(invalidArgument("%s: %s is not allowed", query, kw))
 	}
 	if tx.tables == nil {
@@ -745,14 +688,16 @@ func (tx *WriteTx) SetKeepCopies(ctx context.Context, file ID, copies int) error
 	return tx.c.setKeepCopies(ctx, file, copies, tx.now)
 }
 
-// stream is the two passes of WriteFromWith and CreateFileFromWith. check
-// runs the operation's checks; without a source (src nil) it is the first
+// stream is the two passes of a write of a Stream. check runs the
+// operation's checks; without a source (src nil) it is the first
 // pass, in a read transaction or inside an open group of writes, and draws
 // the IDs and the time. Then r is staged without the lock, and in one write
 // (grouped) check runs again with the staged content and the function it
 // returns makes the change. Meanwhile the write counts as coming, so that
-// writes before it leave their group open for it.
-func (c *Container) stream(ctx context.Context, r io.Reader, note versionNote,
+// writes before it leave their group open for it. The first pass pins the
+// sealing it resolved in note (versionNote.pin), and the content is staged
+// in that form.
+func (c *Container) stream(ctx context.Context, r io.Reader, note *versionNote,
 	check func(src *contentSource) (apply func() error, err error)) error {
 	coming := c.groups.come()
 	defer coming.arrive()
@@ -762,7 +707,7 @@ func (c *Container) stream(ctx context.Context, r io.Reader, note versionNote,
 		if _, err := check(nil); err != nil {
 			return err
 		}
-		key = c.stagingKey(note)
+		key = c.stagingKey(*note)
 		return nil
 	})
 	if err != nil {
@@ -957,8 +902,12 @@ func (st *staged) source(ctx context.Context) contentSource {
 }
 
 // hash is the hash of the staged content, checked right after the key:
-// ErrLocked if the data key changed since it was staged.
-func (st *staged) hash() ([]byte, error) {
+// ErrLocked if the data key changed since it was staged. sealed is how the
+// version is stored, which the staging chose when the checks first ran.
+func (st *staged) hash(sealed bool) ([]byte, error) {
+	if sealed != st.sealed {
+		return nil, errors.New("amqhora: internal error: content staged in the other form")
+	}
 	if st.sealed && (st.t.c.key == nil || st.t.c.key.id != st.keyID) {
 		return nil, fail(CodeLocked, "the data key changed")
 	}

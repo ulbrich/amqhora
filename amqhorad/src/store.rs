@@ -77,6 +77,9 @@ pub struct Bucket {
     /// Whether the container is unlocked with the bucket's password: new
     /// names and content are then sealed.
     pub sealed: bool,
+    /// Without the password, whether a new version over sealed content is
+    /// written plain ([`Store::allow_plain`]).
+    pub allow_plain: bool,
     /// The connection writes go through (and reads until the readers are
     /// open).
     pub container: Container,
@@ -182,9 +185,23 @@ impl Bucket {
         amqhora::NodeOptions::new().sealed_name(self.sealed)
     }
 
-    /// The options of a new version: sealed content in an encrypted bucket.
-    pub fn version_options(&self) -> amqhora::VersionOptions {
-        amqhora::VersionOptions::new().sealed(self.sealed)
+    /// The options of a new file: its name sealed as
+    /// [`Bucket::node_options`] seals a folder's.
+    pub fn file_options(&self) -> amqhora::FileOptions<'static> {
+        amqhora::FileOptions::new().sealed_name(self.sealed)
+    }
+
+    /// The options of a new version: sealed content in an encrypted
+    /// bucket; otherwise sealed like the file's current version, which
+    /// without the password fails with `LOCKED`, or plain if the bucket
+    /// allows it.
+    pub fn version_options(&self) -> amqhora::VersionOptions<'static> {
+        let sealing = match (self.sealed, self.allow_plain) {
+            (true, _) => amqhora::Sealing::Sealed,
+            (false, true) => amqhora::Sealing::Plain,
+            (false, false) => amqhora::Sealing::LikeCurrent,
+        };
+        amqhora::VersionOptions::new().sealing(sealing)
     }
 
     /// Waits until no other write holds `key`, then holds it. A key that
@@ -260,6 +277,8 @@ pub struct Store {
     readers: usize,
     /// Whether commits reach the disk itself on macOS ([`OpenOptions::full_sync`]).
     full_sync: bool,
+    /// Whether buckets without a password write plain over sealed content.
+    allow_plain: bool,
     /// The passwords of encrypted buckets, by name.
     passwords: HashMap<String, String>,
     /// How many blocking tasks SQL may run on a bucket at once.
@@ -281,6 +300,7 @@ impl Store {
             wal,
             readers: 0,
             full_sync: false,
+            allow_plain: false,
             passwords: HashMap::new(),
             sql_tasks: 8,
             open: Mutex::new(HashMap::new()),
@@ -298,6 +318,14 @@ impl Store {
     /// ([`OpenOptions::full_sync`]).
     pub fn full_sync(mut self, on: bool) -> Store {
         self.full_sync = on;
+        self
+    }
+
+    /// A bucket without a password writes a new version over sealed content
+    /// plain, with a warning in the log, instead of refusing it with
+    /// `LOCKED`: the server cannot seal without the password.
+    pub fn allow_plain(mut self, on: bool) -> Store {
+        self.allow_plain = on;
         self
     }
 
@@ -507,6 +535,7 @@ fn prepare(name: &str, container: Container, path: &Path, store: &Store, sealed:
         sql_tasks: Arc::new(tokio::sync::Semaphore::new(store.sql_tasks)),
         spool,
         sealed,
+        allow_plain: store.allow_plain,
     })
 }
 
@@ -565,7 +594,7 @@ mod tests {
         assert!(matches!(s.create("No"), Err(StoreError::InvalidName)));
         let b = s.create("box").unwrap();
         assert!(matches!(s.create("box"), Err(StoreError::Exists)));
-        let f = b.container.create_file(amqhora::Id::ROOT, "a.txt").unwrap();
+        let f = b.container.create_file(amqhora::Id::ROOT, "a.txt", amqhora::FileOptions::new()).unwrap();
         assert!(matches!(s.delete("box"), Err(StoreError::NotEmpty)));
         b.container.trash().delete(f).unwrap();
         drop(b);
@@ -596,7 +625,7 @@ mod tests {
         wait_for_readers(&b);
         let mut used = HashSet::new();
         for n in 0..9 {
-            let f = b.container.create_file(amqhora::Id::ROOT, &format!("f{n}")).unwrap();
+            let f = b.container.create_file(amqhora::Id::ROOT, &format!("f{n}"), amqhora::FileOptions::new()).unwrap();
             let view = b.reader();
             used.insert(view.container as *const Container);
             assert_eq!(view.container.node(f).unwrap().id, f);

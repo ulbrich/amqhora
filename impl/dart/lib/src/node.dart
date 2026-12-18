@@ -17,6 +17,11 @@ enum NodeKind {
       values.firstWhere((k) => k.value == value, orElse: () => throw FormatException('Unknown node type', value));
 }
 
+/// The [AmqhoraNode.keepCopies] of a new file: three previous versions per
+/// branch. Folders and the root keep 0. The schema's column default is 0, so a
+/// file inserted with plain SQL that leaves `keep_copies` out keeps none.
+const defaultKeepCopies = 3;
+
 /// A file, a folder or the root of a container.
 ///
 /// A snapshot: it does not change when the container changes.
@@ -58,8 +63,8 @@ final class AmqhoraNode {
   final bool isDeletable;
 
   /// Files only: how many previous versions per branch pruning keeps; `null`
-  /// keeps every version. A new file keeps 0, only the current version and
-  /// the tip of every branch. Always 0 for folders.
+  /// keeps every version. A new file keeps [defaultKeepCopies]; 0 keeps only
+  /// the current version and the tip of every branch. Always 0 for folders.
   final int? keepCopies;
 
   /// Increases with every change to this node; compare it to detect changes

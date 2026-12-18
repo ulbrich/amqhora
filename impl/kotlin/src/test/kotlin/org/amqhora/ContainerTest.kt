@@ -1,5 +1,6 @@
 package org.amqhora
 
+import org.amqhora.testing.withSources
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
@@ -249,7 +250,7 @@ class ContainerTest {
         val c =
             Container.createInMemory(
                 CreateOptions(
-                    open = OpenOptions(clock = FixedClock(created)),
+                    open = OpenOptions().withSources(clock = FixedClock(created)),
                     createdBy = "ExampleApp 2.3.0",
                     documentType = "application/vnd.example.project",
                 ),
@@ -281,14 +282,16 @@ class ContainerTest {
             CreateOptions(createdBy = "x".repeat(1025)),
             CreateOptions(createdBy = "\uDC00"),
             CreateOptions(documentType = "not a media type"),
-            CreateOptions(open = OpenOptions(argon2MemoryKib = 7)),
-            CreateOptions(open = OpenOptions(argon2MemoryKib = (1 shl 20) + 1)),
-            CreateOptions(open = OpenOptions(argon2Passes = 0)),
-            CreateOptions(open = OpenOptions(argon2Passes = 17)),
+            CreateOptions(open = OpenOptions().withSources(argon2MemoryKib = 7)),
+            CreateOptions(open = OpenOptions().withSources(argon2MemoryKib = (1 shl 20) + 1)),
+            CreateOptions(open = OpenOptions().withSources(argon2Passes = 0)),
+            CreateOptions(open = OpenOptions().withSources(argon2Passes = 17)),
         )) {
             assertFailsWith<InvalidArgumentException>(options.toString()) { Container.createInMemory(options) }
         }
-        Container.createInMemory(CreateOptions(open = OpenOptions(argon2MemoryKib = 1 shl 20, argon2Passes = 16)))
+        Container.createInMemory(
+            CreateOptions(open = OpenOptions().withSources(argon2MemoryKib = 1 shl 20, argon2Passes = 16)),
+        )
     }
 
     @Test
@@ -376,7 +379,9 @@ class ContainerTest {
             c.properties.set("${bom}key", "${bom}value")
             assertEquals("${bom}value", c.properties.get("${bom}key"))
             assertNull(c.properties.get("key"))
-            val v = c.version(c.write(marked, byteArrayOf(1), "text/plain", VersionOptions("${bom}note", bom)))
+            val v = c.version(
+                c.write(marked, byteArrayOf(1), VersionOptions(mediaType = "text/plain", "${bom}note", bom)),
+            )
             assertEquals("${bom}note", v.comment)
             assertEquals(bom, v.createdBy)
         }
@@ -409,7 +414,7 @@ class ContainerTest {
     @Test
     fun idsAreUsedOnce() {
         val same = IdSource { Id.parse("0190f5e27b1c7d3e8f000123456789ab") }
-        val c = Container.createInMemory(CreateOptions(open = OpenOptions(idSource = same)))
+        val c = Container.createInMemory(CreateOptions(open = OpenOptions().withSources(idSource = same)))
         // the container's own ID is no node's
         val f = c.createFolder(Id.ROOT, "a")
         assertCode(Code.ID_TAKEN) { c.createFolder(Id.ROOT, "b") }

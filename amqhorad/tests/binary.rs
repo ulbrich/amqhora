@@ -5,7 +5,9 @@ use std::process::{Command, Stdio};
 
 fn amqhorad() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_amqhorad"));
-    c.env_remove("AMQHORAD_ACCESS_KEY").env_remove("AMQHORAD_SECRET_KEY");
+    for name in ["AMQHORAD_ACCESS_KEY", "AMQHORAD_SECRET_KEY", "AMQHORAD_CONFIG", "AMQHORAD_SQL"] {
+        c.env_remove(name);
+    }
     c
 }
 
@@ -28,24 +30,76 @@ fn serves_and_says_where() {
     assert_eq!(status, 403, "unsigned requests are refused");
 }
 
+/// A configuration file in `dir` with `text`; its path.
+fn config(dir: &tempfile::TempDir, text: &str) -> String {
+    let path = dir.path().join("amqhorad.toml");
+    std::fs::write(&path, text).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
 #[test]
 fn needs_keys_or_anonymous() {
     let dir = tempfile::tempdir().unwrap();
     let out = amqhorad().args(["--data", dir.path().to_str().unwrap()]).output().unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("--anonymous"), "{err}");
+    assert!(err.contains("anonymous = true") && err.contains("AMQHORAD_ACCESS_KEY"), "{err}");
     // a key without its secret
     let out =
         amqhorad().args(["--data", dir.path().to_str().unwrap()]).env("AMQHORAD_ACCESS_KEY", "AK").output().unwrap();
     assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs AMQHORAD_SECRET_KEY"));
+    // anonymous, and keys all the same
+    let file = config(&dir, "anonymous = true");
+    let out = amqhorad()
+        .args(["--data", dir.path().to_str().unwrap(), "--config", &file])
+        .env("AMQHORAD_ACCESS_KEY", "AK")
+        .env("AMQHORAD_SECRET_KEY", "SK")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("excludes"));
+}
+
+#[test]
+fn a_bad_configuration_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    for (text, says) in [
+        ("[containers]\nreaders = 4\nwall = false\n", "unknown field `wall`"),
+        ("[sql]\nidle_seconds = \"10 s\"\n", "idle_seconds"),
+        ("[sql]\ntasks_per_bucket = 0\n", "tasks_per_bucket"),
+    ] {
+        let file = config(&dir, text);
+        let out = amqhorad().args(["--data", data.to_str().unwrap(), "--config", &file]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{text}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(says) && err.contains("amqhorad.toml"), "{text}: {err}");
+    }
+    let missing = dir.path().join("missing.toml");
+    let out =
+        amqhorad().args(["--data", data.to_str().unwrap(), "--config", missing.to_str().unwrap()]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing.toml"));
+    assert!(!data.exists(), "nothing is made before the configuration is read");
+}
+
+#[test]
+fn options_that_live_in_the_configuration_file() {
+    let dir = tempfile::tempdir().unwrap();
+    for option in ["--anonymous", "--no-wal", "--readers", "--sql-idle", "--access-key"] {
+        let out = amqhorad().args(["--data", dir.path().to_str().unwrap(), option]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{option}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected argument"), "{option}");
+    }
 }
 
 #[test]
 fn anonymous_on_purpose() {
     let dir = tempfile::tempdir().unwrap();
+    let file = config(&dir, "anonymous = true\n[containers]\nwal = false\n");
     let mut child = amqhorad()
-        .args(["--data", dir.path().to_str().unwrap(), "--listen", "127.0.0.1:0", "--anonymous"])
+        .args(["--data", dir.path().to_str().unwrap(), "--listen", "127.0.0.1:0", "--config", &file])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -64,7 +118,7 @@ fn version_and_help() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("amqhorad "));
     let out = amqhorad().arg("--help").output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
-    for option in ["--data", "--listen", "--anonymous", "AMQHORAD_SECRET_KEY"] {
+    for option in ["--data", "--listen", "--sql", "--config", "AMQHORAD_ACCESS_KEY", "AMQHORAD_SECRET_KEY"] {
         assert!(help.contains(option), "{option} in {help}");
     }
 }
@@ -74,7 +128,8 @@ fn a_data_folder_that_cannot_be_made() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("file");
     std::fs::write(&file, "x").unwrap();
-    let out = amqhorad().args(["--data", file.join("sub").to_str().unwrap(), "--anonymous"]).output().unwrap();
+    let anonymous = config(&dir, "anonymous = true");
+    let out = amqhorad().args(["--data", file.join("sub").to_str().unwrap(), "--config", &anonymous]).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("data folder"));
 }
@@ -91,8 +146,11 @@ fn an_address_in_use() {
     let dir = tempfile::tempdir().unwrap();
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap().to_string();
-    let out =
-        amqhorad().args(["--data", dir.path().to_str().unwrap(), "--listen", &addr, "--anonymous"]).output().unwrap();
+    let anonymous = config(&dir, "anonymous = true");
+    let out = amqhorad()
+        .args(["--data", dir.path().to_str().unwrap(), "--listen", &addr, "--config", &anonymous])
+        .output()
+        .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("cannot listen"));
 }

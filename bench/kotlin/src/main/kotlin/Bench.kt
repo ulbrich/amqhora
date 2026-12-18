@@ -10,15 +10,18 @@ import org.amqhora.Clock
 import org.amqhora.Conflict
 import org.amqhora.Container
 import org.amqhora.CreateOptions
+import org.amqhora.FileOptions
 import org.amqhora.Id
 import org.amqhora.IdSource
-import org.amqhora.NodeOptions
 import org.amqhora.OpenOptions
 import org.amqhora.Problem
 import org.amqhora.RandomSource
+import org.amqhora.Sealing
 import org.amqhora.SignatureStatus
 import org.amqhora.SigningKey
 import org.amqhora.VersionOptions
+import org.amqhora.testing.dumpJson
+import org.amqhora.testing.withSources
 import java.io.File
 import java.io.InputStream
 import java.nio.file.Files
@@ -37,6 +40,9 @@ const val SEED: Long = 0x416d71686f7261L // "Amqhora"
 const val T0: Long = 1_700_000_000_000L
 const val MEDIA_TYPE = "application/octet-stream"
 const val PASSWORD = "correct horse battery staple"
+
+/** The options of every plain write: the media type given, as in the other languages' benchmarks. */
+val AS_MEDIA_TYPE = VersionOptions(mediaType = MEDIA_TYPE)
 
 /** SplitMix64 on the JVM's 64-bit integers, which wrap like Go's and Rust's. */
 class SplitMix(var state: Long) {
@@ -99,7 +105,7 @@ class Ids(private val stream: Long) : IdSource {
 
 /** What a container is created and opened with. */
 class Sources(stream: Long, ms: Long) {
-    val options = OpenOptions(clock = Clock { ms }, idSource = Ids(stream), random = Rng())
+    val options = OpenOptions().withSources(clock = Clock { ms }, idSource = Ids(stream), random = Rng())
 
     fun create(path: Path): Container = Container.create(path, CreateOptions(open = options))
 
@@ -165,7 +171,7 @@ fun fillFiles(c: Container, n: Int, folders: Boolean): Pair<List<Id>, List<Id>> 
         if (folders && i % 100 == 0) parent = c.createFolder(Id.ROOT, folderName(i / 100))
         val f = c.createFile(parent, fileName(i))
         files.add(f)
-        versions.add(c.write(f, content(1, i.toLong(), 4096), MEDIA_TYPE))
+        versions.add(c.write(f, content(1, i.toLong(), 4096), AS_MEDIA_TYPE))
     }
     return files to versions
 }
@@ -192,7 +198,7 @@ fun smallWrites() {
     val files = List(n) { c.createFile(Id.ROOT, fileName(it)) }
     val data = List(n) { content(1, it.toLong(), 4096) }
     timed("write", n, n * 4096L) {
-        for (i in 0 until n) c.write(files[i], data[i], MEDIA_TYPE)
+        for (i in 0 until n) c.write(files[i], data[i], AS_MEDIA_TYPE)
     }
     takeDump("small", c)
     c.close()
@@ -207,7 +213,7 @@ fun history() {
     val n = scaled(500, 12)
     val data = List(n) { content(3, it.toLong(), 16384) }
     timed("write", n, n * 16384L) {
-        for (d in data) c.write(f, d, MEDIA_TYPE)
+        for (d in data) c.write(f, d, AS_MEDIA_TYPE)
     }
     checks.add("versions=${c.versions(f).size}")
     takeDump("history", c)
@@ -245,7 +251,7 @@ fun large() {
     val block = content(4, 0, 1 shl 20)
     val total = mib.toLong() shl 20
     val f = c.createFile(Id.ROOT, "large.bin")
-    timed("write", 1, total) { c.writeFrom(f, Repeated(block, mib), MEDIA_TYPE) }
+    timed("write", 1, total) { c.write(f, Repeated(block, mib), AS_MEDIA_TYPE) }
     val read = timed("read", 1, total) {
         var read = 0L
         c.openReader(f).use { r ->
@@ -289,8 +295,8 @@ fun encryption() {
     val data = List(n) { content(1, it.toLong(), 4096) }
     val files = timed("write", n, n * 4096L) {
         List(n) { i ->
-            val f = c.createFile(Id.ROOT, fileName(i), NodeOptions(sealedName = true))
-            c.write(f, data[i], MEDIA_TYPE, VersionOptions(sealed = true))
+            val f = c.createFile(Id.ROOT, fileName(i), FileOptions(sealedName = true))
+            c.write(f, data[i], VersionOptions(mediaType = MEDIA_TYPE, sealing = Sealing.SEALED))
             f
         }
     }
@@ -378,7 +384,7 @@ fun merge() {
 
     fun edit(p: Path, stream: Long, ms: Long, from: Int, suffix: String): Container {
         val e = Sources(stream, ms).open(p)
-        for (i in from until from + changed) e.write(files[i], content(2, i.toLong(), 4096), MEDIA_TYPE)
+        for (i in from until from + changed) e.write(files[i], content(2, i.toLong(), 4096), AS_MEDIA_TYPE)
         val start = 2 * changed + (from / changed) * renamed
         for (i in start until start + renamed) e.rename(files[i], "file-%04d-%s.bin".format(i, suffix))
         return e
@@ -406,7 +412,7 @@ fun open() {
         for (j in 0 until 99) {
             val file = c.createFile(id, fileName(j))
             if (written < versions) {
-                c.write(file, content(1, written.toLong(), 4096), MEDIA_TYPE)
+                c.write(file, content(1, written.toLong(), 4096), AS_MEDIA_TYPE)
                 written++
             }
         }

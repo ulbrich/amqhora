@@ -11,12 +11,11 @@ use chacha20poly1305::{AeadInOut, KeyInit, XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
 use crate::container::{Container, Inner};
-use crate::content::{ContentSource, VersionOptions, open_chunk};
+use crate::content::{ContentSource, Sealing, Transaction, VersionOptions, open_chunk};
 use crate::encryption::{DataKey, Hasher, KEY_ID_SIZE};
 use crate::error::{Code, Db, Error, Result, fail};
 use crate::exchange::fill;
 use crate::id::{ContentHash, Id};
-use crate::options::NodeOptions;
 use crate::rows::{RowExt, unsigned};
 use crate::zip::damaged;
 
@@ -124,133 +123,86 @@ impl Container {
         })
     }
 
-    /// [`Container::write`] with content read from `reader` until its end,
-    /// chunk by chunk, so it never has to fit in memory. The checks of
-    /// `write` run before the first byte is read and again when the version
-    /// is made; until then the content waits in a temporary table of this
-    /// container's connection, and other operations can run. Sealed content
-    /// waits there sealed with a throw-away key of this call from the
-    /// operating system, since temporary tables can reach the disk; the key
-    /// and what it seals are never stored, so staging draws nothing from
-    /// the container's random source. If the data key changes
-    /// meanwhile, sealed content fails with `LOCKED`. An error of `reader` is
-    /// returned as [`Error::Io`], unless it holds an [`Error`] of this
-    /// library, as the errors of a [`ContentReader`] do: then that error is
-    /// returned, with its code. The ID of the version and the time are
-    /// drawn once, before the first check.
-    pub fn write_from(&self, file: Id, reader: impl Read, media_type: &str, options: VersionOptions) -> Result<Id> {
-        self.write_from_with(file, reader, media_type, options, |_, _| Ok(())).map(|(vid, ())| vid)
-    }
-
-    /// [`Container::write_from`] that also runs `then` in the transaction
-    /// that makes the version, after it, with the version's ID: what `then`
-    /// writes commits with the version, or neither does. An error from
-    /// `then` rolls the version back and is returned. `then` must not call
-    /// the container, whose lock it runs under; [`WriteTx`] offers what it
-    /// can do instead. A call on the container from `then`'s thread fails
-    /// with [`Error::InvalidArgument`], and so does the write, even if
-    /// `then` ignores the error; a call from another thread that `then`
-    /// waits for cannot be told apart from any other caller, and waits for
-    /// the lock forever.
-    pub fn write_from_with<T>(
+    /// [`Container::write`] with content read from `reader`.
+    pub(crate) fn write_from(
         &self,
         file: Id,
-        reader: impl Read,
-        media_type: &str,
-        options: VersionOptions,
-        then: impl FnOnce(&WriteTx<'_>, Id) -> Result<T>,
-    ) -> Result<(Id, T)> {
+        reader: Box<dyn Read + '_>,
+        mut options: VersionOptions<'_>,
+    ) -> Result<Id> {
+        let then = options.transaction.take();
         let coming = self.groups.coming();
         let (vid, now) = {
             let inner = self.guard_joining()?;
             (inner.ids.next_id(), inner.now())
         };
         // the chunk size the container checked when it was opened
-        let (key, chunk_size) = self.view_joining(|i| {
-            let plan = i.check_write(vid, file, media_type, &options)?;
-            Ok((staging_key(plan.key), i.chunk_size))
+        let (key, sealed, chunk_size) = self.view_joining(|i| {
+            let plan = i.check_write(vid, file, options.media_type.as_deref(), &options)?;
+            Ok((staging_key(plan.key), plan.key.is_some(), i.chunk_size))
         })?;
+        // the content is staged in the form the first checks chose
+        let options = options.sealing(Sealing::of(sealed));
         let staging = Staging::create(self, key, chunk_size)?;
         let mut source = staging.stage(reader, None).map_err(|e| e.into_error(Error::from))?;
         let size = source.size;
         let written = self.grouped_after(Some(coming), |i| {
-            let plan = i.check_write_keyed(vid, file, media_type, &options, |key| staging.check_key(key))?;
+            let plan =
+                i.check_write_keyed(vid, file, options.media_type.as_deref(), &options, |key| staging.check_key(key))?;
             i.apply_write(&plan, size, &mut source, now)?;
-            self.run_then(i, now, |tx| then(tx, vid))
+            self.run_then(i, now, file, vid, then)
         });
         // dropping the table takes the lock, which the transaction released
         drop(staging);
-        Ok((vid, written?))
+        written.map(|()| vid)
     }
 
-    /// [`Container::create_file_with_content`] with content read from
-    /// `reader` until its end, chunk by chunk, as [`Container::write_from`]
-    /// reads it. The checks of `create_file_with_content` run, in their
-    /// order, before the first byte is read and again when the file is made;
-    /// if either fails, or `reader` does, there is no new file. The IDs of
-    /// the file and its version, and the time, are drawn once, before the
-    /// first check. It returns the file's ID, as `create_file_with_content`
-    /// does; the version is the file's head.
-    pub fn create_file_from(
+    /// [`Container::create_file`] with content read from `reader`.
+    pub(crate) fn create_file_from(
         &self,
         parent: Id,
         name: &str,
-        reader: impl Read,
-        media_type: &str,
-        node: NodeOptions,
-        version: VersionOptions,
+        sealed_name: bool,
+        reader: Box<dyn Read + '_>,
+        mut version: VersionOptions<'_>,
     ) -> Result<Id> {
-        self.create_file_from_with(parent, name, reader, media_type, node, version, |_, _, _| Ok(())).map(|(id, ())| id)
-    }
-
-    /// [`Container::create_file_from`] that also runs `then` in the
-    /// transaction that makes the file, after it, with the IDs of the file
-    /// and its version, as [`Container::write_from_with`] does.
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_file_from_with<T>(
-        &self,
-        parent: Id,
-        name: &str,
-        reader: impl Read,
-        media_type: &str,
-        node: NodeOptions,
-        version: VersionOptions,
-        then: impl FnOnce(&WriteTx<'_>, Id, Id) -> Result<T>,
-    ) -> Result<(Id, T)> {
+        let then = version.transaction.take();
         let coming = self.groups.coming();
         let (id, vid, now) = {
             let inner = self.guard_joining()?;
             (inner.ids.next_id(), inner.ids.next_id(), inner.now())
         };
         let check = |i: &Inner| {
-            i.check_create_file_with_content(id, vid, parent, name, node.sealed_name, media_type, &version)
+            i.check_create_file_with_content(id, vid, parent, name, sealed_name, &version)
                 .map(|(_, write)| (staging_key(write.key), i.chunk_size))
         };
+        // a new file: whether it is sealed does not depend on the container
         let (key, chunk_size) = self.view_joining(check)?;
         let staging = Staging::create(self, key, chunk_size)?;
         let mut source = staging.stage(reader, None).map_err(|e| e.into_error(Error::from))?;
         let size = source.size;
         let created = self.grouped_after(Some(coming), |i| {
-            let (create, write) =
-                i.check_create_file_with_content(id, vid, parent, name, node.sealed_name, media_type, &version)?;
+            let (create, write) = i.check_create_file_with_content(id, vid, parent, name, sealed_name, &version)?;
             staging.check_key(write.key)?;
             i.apply_create(&create, now)?;
             i.apply_write(&write, size, &mut source, now)?;
-            self.run_then(i, now, |tx| then(tx, id, vid))
+            self.run_then(i, now, id, vid, then)
         });
         // dropping the table takes the lock, which the transaction released
         drop(staging);
-        Ok((id, created?))
+        created.map(|()| id)
     }
 }
 
-/// The transaction of [`Container::write_from_with`] and
-/// [`Container::create_file_from_with`], for what an app writes with a
-/// version: its own rows, and settings of the file. Everything commits with
-/// the version, or nothing does.
+/// The transaction of a new version, which
+/// [`VersionOptions::transaction`] gives its function, for what an app
+/// writes with the version: its own rows, and settings of the file.
+/// Everything commits with the version, or nothing does.
 pub struct WriteTx<'a> {
     i: &'a Inner,
     now: i64,
+    file: Id,
+    version: Id,
     /// The ordinary tables, once `execute` has read them.
     tables: RefCell<Option<Arc<HashSet<String>>>>,
     /// Why the first statement refused was refused; fails the write.
@@ -278,29 +230,43 @@ impl Drop for ThenRuns<'_> {
 }
 
 impl Container {
-    /// Runs `then` with a [`WriteTx`] of the write transaction, which `i`
-    /// holds. A statement refused, a call on the container from `then`, or
-    /// a transaction that SQLite rolled back fails the write even if `then`
-    /// returns `Ok`.
-    fn run_then<T>(&self, i: &Inner, now: i64, then: impl FnOnce(&WriteTx<'_>) -> Result<T>) -> Result<T> {
-        let tx = WriteTx { i, now, tables: RefCell::new(None), refused: RefCell::new(None), gone: RefCell::new(None) };
+    /// Runs `then`, if given, with a [`WriteTx`] of the write transaction,
+    /// which `i` holds, for the new version `version` of `file`. A statement
+    /// refused, a call on the container from `then`, or a transaction that
+    /// SQLite rolled back fails the write even if `then` returns `Ok`.
+    pub(crate) fn run_then(
+        &self,
+        i: &Inner,
+        now: i64,
+        file: Id,
+        version: Id,
+        then: Option<Transaction<'_>>,
+    ) -> Result<()> {
+        let Some(then) = then else { return Ok(()) };
+        let tx = WriteTx {
+            i,
+            now,
+            file,
+            version,
+            tables: RefCell::new(None),
+            refused: RefCell::new(None),
+            gone: RefCell::new(None),
+        };
         self.groups.then_thread.store(crate::commit::thread_number(), Ordering::SeqCst);
         let runs = ThenRuns(self);
-        let value = then(&tx)?;
+        then(&tx)?;
         let called = self.groups.then_called.load(Ordering::SeqCst);
         drop(runs);
         if let Some(why) = tx.refused.take() {
             return Err(Error::InvalidArgument(why));
         }
         if called {
-            return Err(Error::InvalidArgument(
-                "the function of write_from_with or create_file_from_with called its container".into(),
-            ));
+            return Err(Error::InvalidArgument("the transaction function of a write called its container".into()));
         }
         if let Some(e) = tx.gone.take() {
             return Err(e);
         }
-        Ok(value)
+        Ok(())
     }
 }
 
@@ -314,6 +280,17 @@ impl Drop for GuardOn<'_> {
 }
 
 impl WriteTx<'_> {
+    /// The ID of the file the new version belongs to; for
+    /// [`Container::create_file`], the new file's.
+    pub fn file(&self) -> Id {
+        self.file
+    }
+
+    /// The ID of the new version.
+    pub fn version(&self) -> Id {
+        self.version
+    }
+
     /// Runs one SQL statement in the transaction and returns the number of
     /// rows it changed. Every library draws the same line (rule R12): the
     /// statement may read the ordinary tables other than the search index
@@ -325,7 +302,7 @@ impl WriteTx<'_> {
     /// `EXPLAIN` (also `EXPLAIN QUERY PLAN`) or `VACUUM`, and `sql` must be
     /// one statement. Anything else fails with
     /// [`Error::InvalidArgument`] before any of it runs, and the write fails
-    /// with it even if `then` ignores it: it would skip the library's
+    /// with it even if the function ignores it: it would skip the library's
     /// checks, or let the library trust a search index it did not write.
     /// SQLite's authorizer enforces most of this while the statement is
     /// compiled. After a statement that made SQLite roll back the whole transaction,
@@ -684,6 +661,8 @@ impl ContentReader<'_> {
     /// instead, in order. Hashing costs about as much as reading, so a
     /// caller can run it on another thread while it sends the content.
     /// `None` for a range, for empty content, and once the reader has read.
+    /// For streaming to a server or a hasher of its own; an ordinary read
+    /// keeps the check in the reader.
     pub fn take_check(&mut self) -> Option<ContentCheck> {
         if self.seq != 0 || !matches!(self.state, State::Reading) {
             return None;
@@ -790,7 +769,8 @@ impl ContentReader<'_> {
     /// the end. Unlike [`Read::read`], it hands over the buffer the chunk was
     /// read into instead of copying it, so a server can send it as it is.
     /// The two can be mixed; the checks, errors and the hash check at the end
-    /// are the same.
+    /// are the same. For streaming to a server; an ordinary read uses
+    /// [`Read`].
     pub fn next_chunk(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
             if self.pos < self.buf.len() {

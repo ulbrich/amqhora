@@ -2,20 +2,27 @@
 
 mod common;
 
-use amqhora::{Id, NodeOptions, VersionOptions};
+use amqhora::{FileOptions, Id, VersionOptions};
 use common::*;
 use serde_json::Value;
 
 fn sample() -> Env {
     let e = Env::init();
     let c = e.container();
-    let (n, v) = (NodeOptions::new, VersionOptions::new);
+    let v = VersionOptions::new;
     let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
-    c.create_file_with_content(docs, "minutes.txt", b"The board agreed on the budget.", "text/plain", n(), v())
+    c.create_file(
+        docs,
+        "minutes.txt",
+        FileOptions::new().content(b"The board agreed on the budget.").version(v().media_type("text/plain")),
+    )
+    .unwrap();
+    let r = c
+        .create_file(docs, "report.pdf", FileOptions::new().content(b"%PDF").version(v().media_type("application/pdf")))
         .unwrap();
-    let r = c.create_file_with_content(docs, "report.pdf", b"%PDF", "application/pdf", n(), v()).unwrap();
     c.node_properties().set(r, "title", "Annual budget report").unwrap();
-    c.create_file_with_content(Id::ROOT, "budget.csv", b"a,b", "text/csv", n(), v()).unwrap();
+    c.create_file(Id::ROOT, "budget.csv", FileOptions::new().content(b"a,b").version(v().media_type("text/csv")))
+        .unwrap();
     e
 }
 

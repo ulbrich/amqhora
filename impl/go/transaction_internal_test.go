@@ -24,7 +24,7 @@ func TestPanicInsideATransactionRollsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	before, _ := c.Maintenance().Dump(ctx)
+	before, _ := c.dumpView(ctx)
 	func() {
 		defer func() {
 			if recover() == nil {
@@ -39,7 +39,7 @@ func TestPanicInsideATransactionRollsBack(t *testing.T) {
 			panic("inside")
 		})
 	}()
-	if after, _ := c.Maintenance().Dump(ctx); !reflect.DeepEqual(after, before) {
+	if after, _ := c.dumpView(ctx); !reflect.DeepEqual(after, before) {
 		t.Fatalf("the panic left changes: %+v", after)
 	}
 	if _, err := c.CreateFolder(ctx, RootID, "x"); err != nil {
@@ -58,12 +58,12 @@ func TestCancelDuringAWriteRollsBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, _ := c.Maintenance().Dump(ctx)
+	before, _ := c.dumpView(ctx)
 	content := make([]byte, 200_000)
 	cancelled := 0
 	for _, d := range []time.Duration{time.Millisecond, 5 * time.Millisecond, 20 * time.Millisecond} {
 		cctx, cancel := context.WithTimeout(ctx, d)
-		_, err := c.Write(cctx, f, content, "application/octet-stream")
+		_, err := c.Write(cctx, f, Bytes(content), WithMediaType("application/octet-stream"))
 		cancel()
 		if err == nil {
 			break // the machine was faster than the timeout
@@ -72,14 +72,14 @@ func TestCancelDuringAWriteRollsBack(t *testing.T) {
 			t.Fatalf("got %v", err)
 		}
 		cancelled++
-		if after, _ := c.Maintenance().Dump(ctx); !reflect.DeepEqual(after, before) {
+		if after, _ := c.dumpView(ctx); !reflect.DeepEqual(after, before) {
 			t.Fatal("a cancelled Write left changes")
 		}
 	}
 	if cancelled == 0 {
 		t.Skip("every write finished before its timeout")
 	}
-	if _, err := c.Write(ctx, f, []byte("after"), "text/plain"); err != nil {
+	if _, err := c.Write(ctx, f, Bytes([]byte("after")), WithMediaType("text/plain")); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -92,7 +92,7 @@ func TestDamagedSizeDoesNotExhaustMemory(t *testing.T) {
 	}
 	defer c.Close()
 	f, _ := c.CreateFile(ctx, RootID, "f")
-	if _, err := c.Write(ctx, f, []byte("x"), "text/plain"); err != nil {
+	if _, err := c.Write(ctx, f, Bytes([]byte("x")), WithMediaType("text/plain")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.conn.ExecContext(ctx, "UPDATE blobs SET size = 1 << 50"); err != nil {
@@ -128,7 +128,7 @@ func TestImportedContentShorterThanDeclaredFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, _ := c.Maintenance().Dump(ctx)
+	before, _ := c.dumpView(ctx)
 	opened := 0
 	items := []importItem{{path: "f", size: 10, open: func() (io.ReadCloser, error) {
 		opened++
@@ -146,7 +146,7 @@ func TestImportedContentShorterThanDeclaredFails(t *testing.T) {
 	if opened != 1 {
 		t.Fatalf("the entry was read %d times", opened)
 	}
-	if after, _ := c.Maintenance().Dump(ctx); !reflect.DeepEqual(after, before) {
+	if after, _ := c.dumpView(ctx); !reflect.DeepEqual(after, before) {
 		t.Fatal("the failed import left changes")
 	}
 }
@@ -175,37 +175,40 @@ func TestExportTooLargeForZIP(t *testing.T) {
 	}
 }
 
-// A failed CreateFileWithContent leaves no file behind: neither when the
+// A failed CreateFile with bytes leaves no file behind: neither when the
 // write checks fail after the node is inserted, nor on a failure injected
 // after the node and the blob are stored.
-func TestFailedCreateFileWithContentLeavesNothing(t *testing.T) {
+func TestFailedCreateFileWithBytesLeavesNothing(t *testing.T) {
 	ctx := context.Background()
 	c, err := Create(ctx, Memory)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	before, _ := c.Maintenance().Dump(ctx)
-	if _, err := c.CreateFileWithContent(ctx, RootID, "a.txt", []byte("x"), "bad"); !errors.Is(err, ErrInvalidMediaType) {
+	before, _ := c.dumpView(ctx)
+	if _, err := c.CreateFile(ctx, RootID, "a.txt", WithContent(Bytes([]byte("x"))),
+		WithMediaType("bad")); !errors.Is(err, ErrInvalidMediaType) {
 		t.Fatalf("got %v, want ErrInvalidMediaType", err)
 	}
-	if after, _ := c.Maintenance().Dump(ctx); !reflect.DeepEqual(after, before) {
+	if after, _ := c.dumpView(ctx); !reflect.DeepEqual(after, before) {
 		t.Fatalf("the failed write checks left changes: %+v", after)
 	}
 	trigger := "CREATE TEMP TRIGGER fail BEFORE INSERT ON main.versions BEGIN SELECT RAISE(ABORT, 'boom'); END"
 	if _, err := c.conn.ExecContext(ctx, trigger); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.CreateFileWithContent(ctx, RootID, "a.txt", []byte("x"), "text/plain"); err == nil {
-		t.Fatal("CreateFileWithContent succeeded")
+	if _, err := c.CreateFile(ctx, RootID, "a.txt", WithContent(Bytes([]byte("x"))),
+		WithMediaType("text/plain")); err == nil {
+		t.Fatal("CreateFile with bytes succeeded")
 	}
-	if after, _ := c.Maintenance().Dump(ctx); !reflect.DeepEqual(after, before) {
+	if after, _ := c.dumpView(ctx); !reflect.DeepEqual(after, before) {
 		t.Fatalf("the injected failure left changes: %+v", after)
 	}
 	if _, err := c.conn.ExecContext(ctx, "DROP TRIGGER temp.fail"); err != nil {
 		t.Fatal(err)
 	}
-	f, err := c.CreateFileWithContent(ctx, RootID, "a.txt", []byte("x"), "text/plain", WithComment("first"))
+	f, err := c.CreateFile(ctx, RootID, "a.txt", WithContent(Bytes([]byte("x"))), WithMediaType("text/plain"),
+		WithComment("first"))
 	if err != nil {
 		t.Fatal(err)
 	}

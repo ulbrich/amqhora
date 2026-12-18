@@ -65,8 +65,8 @@ pub(crate) struct Groups {
     commit_ns: AtomicU64,
     /// The number of the last group begun.
     begun: AtomicU64,
-    /// The thread (`thread_number`) that runs the callback of a
-    /// `write_from_with` or `create_file_from_with`, 0 if none does.
+    /// The thread (`thread_number`) that runs the transaction function of
+    /// a write (`VersionOptions::transaction`), 0 if none does.
     pub(crate) then_thread: AtomicU64,
     /// Whether that callback called the container.
     pub(crate) then_called: AtomicBool,
@@ -166,7 +166,7 @@ impl Container {
     /// reads its content, and the temporary tables it stages content in.
     ///
     /// Fails with [`Error::InvalidArgument`] on the thread that runs the
-    /// callback of a `write_from_with`: the callback runs under the lock,
+    /// transaction function of a write: the callback runs under the lock,
     /// so it would wait for itself. A group whose transaction SQLite rolled
     /// back (on `SQLITE_FULL`, `IOERR`, `BUSY`, `NOMEM` or `INTERRUPT` it may)
     /// fails at once: the next write would otherwise run outside a
@@ -176,9 +176,7 @@ impl Container {
         if then != 0 && then == thread_number() {
             self.groups.then_called.store(true, Ordering::SeqCst);
             return Err(Error::InvalidArgument(
-                "the function of write_from_with or create_file_from_with called its container, whose lock it runs \
-                 under"
-                    .into(),
+                "the transaction function of a write called its container, whose lock it runs under".into(),
             ));
         }
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);

@@ -5,6 +5,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/testing.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqlite3/sqlite3.dart';
 import 'package:test/test.dart';
@@ -36,7 +37,7 @@ void _runOpenCase(Map<String, dynamic> c) {
   final unused = sqlite3.openInMemory();
   addTearDown(unused.close);
 
-  var container = createContainer(
+  var container = createContainerForTesting(
     path,
     clock: clock,
     ids: ids,
@@ -58,7 +59,7 @@ void _runOpenCase(Map<String, dynamic> c) {
   String outcome;
   AmqhoraContainer? opened;
   try {
-    opened = openContainer(
+    opened = openContainerForTesting(
       path,
       clock: clock,
       ids: ids,
@@ -83,17 +84,17 @@ void _runOpenCase(Map<String, dynamic> c) {
   for (final (i, step) in after.indexed) {
     if (step['now'] != null) clock.ms = step['now'] as int;
     random.startStep(setup.length + i + 1);
-    final before = step['expect'] == 'ok' ? null : container.maintenance.dump();
+    final before = step['expect'] == 'ok' ? null : dumpForTesting(container);
     expect(runner.runStep(container, ids, random, step, unused), step['expect'], reason: 'step ${i + 1} after opening');
     if (before != null) {
-      expect(container.maintenance.dump(), before, reason: 'step ${i + 1} after opening failed but changed the state');
+      expect(dumpForTesting(container), before, reason: 'step ${i + 1} after opening failed but changed the state');
     }
   }
   // text that is not UTF-8 where the dump reads it strictly makes it fail
   if (c['dump'] case final String want) {
     String got;
     try {
-      container.maintenance.dump();
+      dumpForTesting(container);
       got = 'ok';
     } on AmqhoraException catch (e) {
       got = e.code.value;
@@ -101,7 +102,7 @@ void _runOpenCase(Map<String, dynamic> c) {
     expect(got, want, reason: 'dump');
     return;
   }
-  expect(container.maintenance.dump(), c['final']);
+  expect(dumpForTesting(container), c['final']);
 }
 
 /// Does to the closed file what the case's damage says: its SQL statements

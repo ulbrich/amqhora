@@ -22,13 +22,14 @@ import (
 	"time"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
+	"github.com/ulbrich/amqhora/impl/go/amqhoratest"
 )
 
 var archives = []amqhora.Archive{amqhora.ArchiveFolder, amqhora.ArchiveZIP, amqhora.ArchiveSQLar}
 
 func exchangeContainer(t *testing.T, dir, name string, opts ...amqhora.CreateOption) *amqhora.Container {
 	t.Helper()
-	opts = append([]amqhora.CreateOption{amqhora.WithChunkSize(4), amqhora.WithArgon2(8, 1)}, opts...)
+	opts = append([]amqhora.CreateOption{amqhora.WithChunkSize(4), amqhoratest.WithArgon2(8, 1)}, opts...)
 	c := must[*amqhora.Container](t)(amqhora.Create(context.Background(), filepath.Join(dir, name), opts...))
 	t.Cleanup(func() { c.Close() })
 	return c
@@ -42,16 +43,17 @@ func fill(t *testing.T, c *amqhora.Container) {
 	docs := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "Docs"))
 	must[amqhora.ID](t)(c.CreateFolder(ctx, docs, "Empty"))
 	notes := must[amqhora.ID](t)(c.CreateFile(ctx, docs, "notes ✓.md"))
-	must[amqhora.ID](t)(c.Write(ctx, notes, []byte(strings.Repeat("# Notes\n", 50)), "text/markdown"))
+	must[amqhora.ID](t)(c.Write(ctx, notes, amqhora.Bytes([]byte(strings.Repeat("# Notes\n", 50))),
+		amqhora.WithMediaType("text/markdown")))
 	bin := make([]byte, 300)
 	for i := range bin {
 		bin[i] = byte(i % 256)
 	}
 	a := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.bin"))
-	must[amqhora.ID](t)(c.Write(ctx, a, bin, "x/y"))
+	must[amqhora.ID](t)(c.Write(ctx, a, amqhora.Bytes(bin), amqhora.WithMediaType("x/y")))
 	must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "no content"))
 	gone := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "gone"))
-	must[amqhora.ID](t)(c.Write(ctx, gone, []byte("GONEGONE"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, gone, amqhora.Bytes([]byte("GONEGONE")), amqhora.WithMediaType("text/plain")))
 	check(t, c.Trash().Delete(ctx, gone))
 }
 
@@ -175,9 +177,9 @@ func TestExportTimes(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	clock := time.Date(2024, 5, 6, 7, 8, 10, 0, time.UTC)
-	c := exchangeContainer(t, dir, "c.amqhora", amqhora.WithClock(fixedClock(clock)))
+	c := exchangeContainer(t, dir, "c.amqhora", amqhoratest.WithClock(fixedClock(clock)))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "f"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("x"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("x")), amqhora.WithMediaType("text/plain")))
 	must[int](t)(c.Export(ctx, filepath.Join(dir, "out"), amqhora.ArchiveFolder, amqhora.RootID))
 	info := must[os.FileInfo](t)(os.Stat(filepath.Join(dir, "out", "f")))
 	if !info.ModTime().Equal(clock) {
@@ -253,7 +255,7 @@ func TestCleanCopy(t *testing.T) {
 	fill(t, c)
 	f := must[amqhora.Node](t)(c.NodeAt(ctx, "a.bin")).ID
 	check(t, c.SetKeepCopies(ctx, f, amqhora.KeepAll))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("second"), "x/y"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("second")), amqhora.WithMediaType("x/y")))
 	check(t, c.SetDeletable(ctx, f, false))
 	check(t, c.Trash().Purge(ctx, must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "purged"))))
 	clean := filepath.Join(dir, "clean.amqhora")
@@ -305,9 +307,9 @@ func TestFailedCleanCopyLeavesNothing(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	ids := &countingIDs{inner: amqhora.NewUUIDv7Source(amqhora.SystemClock{})}
-	c := exchangeContainer(t, dir, "c.amqhora", amqhora.WithIDSource(ids))
+	c := exchangeContainer(t, dir, "c.amqhora", amqhoratest.WithIDSource(ids))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("a"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("a")), amqhora.WithMediaType("text/plain")))
 	check(t, os.WriteFile(filepath.Join(dir, "taken"), []byte("mine"), 0o644))
 	before := ids.count
 	if err := c.Maintenance().CleanCopy(ctx, filepath.Join(dir, "taken"), false); !errors.Is(err, fs.ErrExist) {
@@ -563,7 +565,7 @@ func TestExportUnportableNames(t *testing.T) {
 		dir := t.TempDir()
 		c := exchangeContainer(t, dir, "c.amqhora")
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, name))
-		must[amqhora.ID](t)(c.Write(ctx, f, []byte("x"), "text/plain"))
+		must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("x")), amqhora.WithMediaType("text/plain")))
 		out := filepath.Join(dir, "out")
 		if _, err := c.Export(ctx, out, amqhora.ArchiveFolder, amqhora.RootID); !errors.Is(err, amqhora.ErrUnportableName) {
 			t.Fatalf("%q: %v", name, err)
@@ -583,7 +585,7 @@ func TestExportNamesDifferingInCase(t *testing.T) {
 	d := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "Docs"))
 	for _, name := range []string{"Read.me", "read.ME"} {
 		f := must[amqhora.ID](t)(c.CreateFile(ctx, d, name))
-		must[amqhora.ID](t)(c.Write(ctx, f, []byte(name), "text/plain"))
+		must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte(name)), amqhora.WithMediaType("text/plain")))
 	}
 	if _, err := c.Export(ctx, filepath.Join(dir, "out"), amqhora.ArchiveFolder, amqhora.RootID); !errors.Is(err, amqhora.ErrUnportableName) {
 		t.Fatalf("case clash: %v", err)
@@ -598,7 +600,7 @@ func TestExportTargetSurvives(t *testing.T) {
 	dir := t.TempDir()
 	c := exchangeContainer(t, dir, "c.amqhora")
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("a"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("a")), amqhora.WithMediaType("text/plain")))
 	out := writeFiles(t, filepath.Join(dir, "out"), map[string]string{"keep.txt": "mine"})
 	check(t, os.WriteFile(filepath.Join(dir, "taken.zip"), []byte("mine"), 0o644))
 	for _, format := range archives {
@@ -625,7 +627,7 @@ func TestExportFromTrashOrFile(t *testing.T) {
 	c := exchangeContainer(t, dir, "c.amqhora")
 	d := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "d"))
 	f := must[amqhora.ID](t)(c.CreateFile(ctx, d, "a"))
-	must[amqhora.ID](t)(c.Write(ctx, f, []byte("a"), "text/plain"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("a")), amqhora.WithMediaType("text/plain")))
 	out := filepath.Join(dir, "out")
 	if _, err := c.Export(ctx, out, amqhora.ArchiveFolder, f); !errors.Is(err, amqhora.ErrNotAFolder) {
 		t.Fatalf("from a file: %v", err)

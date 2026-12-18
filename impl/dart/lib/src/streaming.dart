@@ -58,25 +58,30 @@ extension _Streaming on AmqhoraContainer {
     return sealed ? _open(sealContext('blob_chunks.data', [hash, be64(seq)]), stored) : stored;
   });
 
-  /// Runs [then] of [AmqhoraContainer.writeStreamWith] in the transaction
-  /// that made a version at [now]. Its handle works only while [then] runs.
-  /// A `Future` as result would run on after the commit, outside the
-  /// transaction, so it is refused, which rolls everything back. While it
-  /// runs, a call of the container is an [ArgumentError] ([_enter]). That
-  /// call, or a statement the guard refused ([_executeAppSql]), fails the
-  /// write with its error even if [then] caught it and returned.
-  T _runThen<T>(int now, T Function(AmqhoraWriteTransaction tx) then) {
-    final tx = AmqhoraWriteTransaction._(this, now);
+  /// Runs the [transaction] callback of a write in the transaction that made
+  /// the version [version] of [file] at [now]. Its handle works only while
+  /// the callback runs. A callback that returns a `Future` would run on
+  /// after the commit, outside the transaction, so it is refused, which rolls
+  /// everything back. While it runs, a call of the container is an
+  /// [ArgumentError] ([_enter]). That call, or a statement the guard refused
+  /// ([_executeAppSql]), fails the write with its error even if the callback
+  /// caught it and returned.
+  void _runThen(int now, NodeId file, VersionId version, void Function(AmqhoraWriteTransaction tx) transaction) {
+    final tx = AmqhoraWriteTransaction._(this, now, file, version);
     _callbackTx = tx;
     _inCallback = true;
     try {
-      final result = then(tx);
+      // a void function may still return a Future
+      final result = (transaction as Object? Function(AmqhoraWriteTransaction))(tx);
       if (result is Future) {
         result.ignore();
-        throw ArgumentError.value(then, 'then', 'Must not be asynchronous: it runs inside the transaction');
+        throw ArgumentError.value(
+          transaction,
+          'transaction',
+          'Must not be asynchronous: it runs inside the transaction',
+        );
       }
       if (tx._refused case (final e, final s)) Error.throwWithStackTrace(e, s);
-      return result;
     } finally {
       _inCallback = false;
       _callbackTx = null;
@@ -133,9 +138,11 @@ extension _Streaming on AmqhoraContainer {
   /// Opcode names, the `OPFLAG_P2ISREG` bit and the shape of a recursive
   /// CTE's queue are SQLite internals, which a release may change, and an
   /// app may run this on another SQLite than the tests did (another
-  /// `package:sqlite3`, or `source: system`). So the guard runs only on the
-  /// release series of [guardSqliteSeries] and refuses every statement on
-  /// another.
+  /// `package:sqlite3`, or `source: system`). So before its first statement
+  /// the guard classifies a fixed set of probe statements on a private
+  /// database in memory ([_guardSelfTest]); if it misreads one, this SQLite's
+  /// programs are not the ones it knows, and every statement is refused with
+  /// the name of that probe.
   ///
   /// If SQLite rolled back the whole transaction after an error (`OR
   /// ROLLBACK`, a full disk), the statement is refused, as it would commit on
@@ -144,9 +151,27 @@ extension _Streaming on AmqhoraContainer {
     final db = _db;
     Never refuse(String why) => _refuseInCallback(ArgumentError.value(sql, 'sql', why));
     if (db.autocommit) refuse('SQLite rolled back the transaction of the write after an error');
-    final version = _sqliteVersion ??= db.select('SELECT sqlite_version() AS v').first['v'] as String;
-    final wrongSqlite = guardSqliteRefusal(version);
-    if (wrongSqlite != null) refuse(wrongSqlite);
+    final selfTest = (_guardSelfTestResult ??= (failure: _guardSelfTest()));
+    if (selfTest.failure case final failure?) refuse(failure);
+    final statement = _prepareAppSql(db, sql, parameters, refuse);
+    try {
+      statement.execute(parameters);
+      // sqlite3_changes keeps the count of the last change, also for a query
+      return statement.isReadOnly ? 0 : db.updatedRows;
+    } finally {
+      statement.close();
+    }
+  }
+
+  /// The steps of [_executeAppSql] that look at [sql] on [db]: [refuse]
+  /// unless it stays on the guard's line, else its prepared statement, not
+  /// run yet.
+  static CommonPreparedStatement _prepareAppSql(
+    CommonDatabase db,
+    String sql,
+    List<Object?> parameters,
+    Never Function(String why) refuse,
+  ) {
     if (!_appStatementKeywords.contains(_firstKeyword(sql))) refuse('Only a query or a change of rows may run here');
     final CommonPreparedStatement statement;
     try {
@@ -159,11 +184,10 @@ extension _Streaming on AmqhoraContainer {
     }
     try {
       _checkAppProgram(db, sql, parameters, refuse);
-      statement.execute(parameters);
-      // sqlite3_changes keeps the count of the last change, also for a query
-      return statement.isReadOnly ? 0 : db.updatedRows;
-    } finally {
+      return statement;
+    } catch (_) {
       statement.close();
+      rethrow;
     }
   }
 
@@ -206,7 +230,12 @@ extension _Streaming on AmqhoraContainer {
 
   /// The second step of [_executeAppSql]: [refuse] unless the program of
   /// [sql] stays on the guard's line.
-  void _checkAppProgram(CommonDatabase db, String sql, List<Object?> parameters, Never Function(String why) refuse) {
+  static void _checkAppProgram(
+    CommonDatabase db,
+    String sql,
+    List<Object?> parameters,
+    Never Function(String why) refuse,
+  ) {
     final program = [
       for (final op in db.select('EXPLAIN $sql', parameters))
         (
@@ -410,62 +439,35 @@ extension _Streaming on AmqhoraContainer {
     return word.toLowerCase();
   }
 
-  /// [AmqhoraContainer.writeStream].
-  Future<VersionId> _writeStream(
+  /// [AmqhoraContainer.writeFrom].
+  Future<VersionId> _writeFrom(
     NodeId file,
     Stream<List<int>> content, {
-    required String mediaType,
-    String? comment,
-    String? createdBy,
-    bool sealed = false,
-  }) async => (await _writeStreamWith<void>(
-    file,
-    content,
-    null,
-    mediaType: mediaType,
-    comment: comment,
-    createdBy: createdBy,
-    sealed: sealed,
-  )).$1;
-
-  /// [AmqhoraContainer.writeStreamWith]; without [then], the result is
-  /// `null`.
-  Future<(VersionId, T)> _writeStreamWith<T>(
-    NodeId file,
-    Stream<List<int>> content,
-    T Function(AmqhoraWriteTransaction tx, VersionId version)? then, {
-    required String mediaType,
-    String? comment,
-    String? createdBy,
-    bool sealed = false,
+    required String? mediaType,
+    required String? comment,
+    required String? author,
+    required Sealing sealing,
+    required void Function(AmqhoraWriteTransaction tx)? transaction,
   }) async {
     // closed (or called from a callback) before anything is drawn
     _enter();
     final vid = _ids.next();
     final now = _now();
     final key = _transaction(write: _queryOnly, () {
-      _checkWrite(file, vid, mediaType, comment, createdBy, sealed);
-      return _stagingKey(sealed);
+      final plan = _checkWrite(file, vid, mediaType, comment, author, sealing);
+      // the content is staged and stored in the form the first checks chose;
+      // a default media type is that of the head when the version is made
+      sealing = _sealingOf(plan.sealed);
+      return _stagingKey(plan.sealed);
     });
     final staged = await _stage(content, key);
     try {
-      final result = _transaction(() {
-        final plan = _checkWrite(file, vid, mediaType, comment, createdBy, sealed, stagedWith: key?.id);
-        _applyWrite(
-          plan,
-          vid,
-          now,
-          staged.size,
-          () => staged.hash,
-          staged.chunks,
-          mediaType: mediaType,
-          comment: comment,
-          createdBy: createdBy,
-          sealed: sealed,
-        );
-        return then == null ? null as T : _runThen(now, (tx) => then(tx, vid));
+      _transaction(() {
+        final plan = _checkWrite(file, vid, mediaType, comment, author, sealing, stagedWith: key?.id);
+        _applyWrite(plan, vid, now, staged.size, (_) => staged.hash, staged.chunks, comment: comment, author: author);
+        if (transaction != null) _runThen(now, file, vid, transaction);
       });
-      return (vid, result);
+      return vid;
     } finally {
       staged.drop();
     }
@@ -475,36 +477,13 @@ extension _Streaming on AmqhoraContainer {
   Future<NodeId> _createFileFrom(
     String name,
     Stream<List<int>> content, {
-    NodeId? into,
-    bool sealedName = false,
-    required String mediaType,
-    String? comment,
-    String? createdBy,
-    bool sealed = false,
-  }) async => (await _createFileFromWith<void>(
-    name,
-    content,
-    null,
-    into: into,
-    sealedName: sealedName,
-    mediaType: mediaType,
-    comment: comment,
-    createdBy: createdBy,
-    sealed: sealed,
-  )).$1;
-
-  /// [AmqhoraContainer.createFileFromWith]; without [then], the result is
-  /// `null`.
-  Future<(NodeId, T)> _createFileFromWith<T>(
-    String name,
-    Stream<List<int>> content,
-    T Function(AmqhoraWriteTransaction tx, NodeId file, VersionId version)? then, {
-    NodeId? into,
-    bool sealedName = false,
-    required String mediaType,
-    String? comment,
-    String? createdBy,
-    bool sealed = false,
+    required NodeId? into,
+    required bool sealedName,
+    required String? mediaType,
+    required String? comment,
+    required String? author,
+    required Sealing sealing,
+    required void Function(AmqhoraWriteTransaction tx)? transaction,
   }) async {
     // closed (or called from a callback) before anything is drawn
     _enter();
@@ -512,7 +491,7 @@ extension _Streaming on AmqhoraContainer {
     final vid = _ids.next();
     final now = _now();
     final folder = into ?? NodeId.root;
-    void check({Uint8List? stagedWith}) => _checkCreateFileWithContent(
+    _WritePlan check({Uint8List? stagedWith}) => _checkCreateFileWithContent(
       id,
       folder,
       name,
@@ -520,35 +499,21 @@ extension _Streaming on AmqhoraContainer {
       vid,
       mediaType,
       comment,
-      createdBy,
-      sealed,
+      author,
+      sealing,
       stagedWith: stagedWith,
     );
 
-    final key = _transaction(write: _queryOnly, () {
-      check();
-      return _stagingKey(sealed);
-    });
+    final key = _transaction(write: _queryOnly, () => _stagingKey(check().sealed));
     final staged = await _stage(content, key);
     try {
-      final result = _transaction(() {
-        check(stagedWith: key?.id);
+      _transaction(() {
+        final plan = check(stagedWith: key?.id);
         _applyCreate(NodeKind.file, id, folder, name, sealedName, now);
-        _applyWrite(
-          (file: id, head: null, label: '1'),
-          vid,
-          now,
-          staged.size,
-          () => staged.hash,
-          staged.chunks,
-          mediaType: mediaType,
-          comment: comment,
-          createdBy: createdBy,
-          sealed: sealed,
-        );
-        return then == null ? null as T : _runThen(now, (tx) => then(tx, id, vid));
+        _applyWrite(plan, vid, now, staged.size, (_) => staged.hash, staged.chunks, comment: comment, author: author);
+        if (transaction != null) _runThen(now, id, vid, transaction);
       });
-      return (id, result);
+      return id;
     } finally {
       staged.drop();
     }
@@ -845,32 +810,216 @@ final class AmqhoraContentCheck {
   }
 }
 
-/// The SQLite release series (major.minor) the guard of app SQL
-/// ([AmqhoraWriteTransaction.execute]) was verified on: its tests passed on
-/// it. Patch releases of the series pass; on any other version every
-/// statement of a callback is refused. After moving to another series (a new
-/// `package:sqlite3`, or the system's library), run the guard's tests on it,
-/// check the opcodes it reads against SQLite's release notes, then change
-/// this.
-@visibleForTesting
-const guardSqliteSeries = '3.54';
+/// The outcome of [_guardSelfTest] in this isolate, once the guard of app
+/// SQL has run it: `failure` is `null` if every probe passed. Every
+/// connection of the package uses the one SQLite library of `package:sqlite3`.
+({String? failure})? _guardSelfTestResult;
 
-/// Why the guard of app SQL refuses to run on SQLite [version], or `null` if
-/// [version] is of [guardSqliteSeries].
-@visibleForTesting
-String? guardSqliteRefusal(String version) => version == guardSqliteSeries || version.startsWith('$guardSqliteSeries.')
-    ? null
-    : 'The guard of app SQL was verified on SQLite $guardSqliteSeries.x only; this connection runs SQLite $version';
+/// The schema of the database the guard's probes run on: what each probe of
+/// [_guardProbes] needs, in tables named as in a container.
+const _guardProbeSchema = [
+  'CREATE TABLE nodes(id INTEGER PRIMARY KEY, name TEXT)',
+  'CREATE TABLE owned(k INTEGER PRIMARY KEY, owner INTEGER REFERENCES x_owner(k) ON DELETE SET NULL)',
+  'CREATE TABLE x_a(k INTEGER PRIMARY KEY, v TEXT UNIQUE)',
+  'CREATE TABLE x_auto(k INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)',
+  'CREATE TABLE x_copy(v TEXT)',
+  'CREATE TRIGGER x_copy_auto AFTER INSERT ON x_copy BEGIN INSERT INTO x_auto(v) VALUES (new.v); END',
+  'CREATE TABLE x_log(v TEXT)',
+  "CREATE TRIGGER x_log_seq AFTER INSERT ON x_log BEGIN UPDATE sqlite_sequence SET seq = 0 WHERE name = 'x_auto'; END",
+  'CREATE TABLE x_bad(v TEXT)',
+  'CREATE TRIGGER x_bad_nodes AFTER INSERT ON x_bad BEGIN DELETE FROM nodes WHERE id = new.v; END',
+  'CREATE VIRTUAL TABLE x_fts USING fts5(a)',
+  'CREATE TABLE x_fed(v TEXT)',
+  'CREATE TRIGGER x_fed_fts AFTER INSERT ON x_fed BEGIN INSERT INTO x_fts VALUES (new.v); END',
+  'CREATE VIRTUAL TABLE cache_search USING fts5(content)',
+  'CREATE TABLE cache_thumbs(k INTEGER PRIMARY KEY, v BLOB)',
+  'CREATE TABLE x_parent(k INTEGER PRIMARY KEY)',
+  'CREATE TABLE x_child(k INTEGER PRIMARY KEY, parent INTEGER REFERENCES x_parent(k) ON DELETE CASCADE)',
+  'CREATE TABLE x_owner(k INTEGER PRIMARY KEY)',
+  'CREATE VIEW x_view AS SELECT v FROM x_a',
+  'CREATE TABLE x_viewer(v TEXT)',
+  'CREATE TRIGGER x_viewer_view AFTER INSERT ON x_viewer BEGIN INSERT INTO x_a(v) SELECT v FROM x_view; END',
+  'CREATE TEMP TABLE x_tmp(v TEXT)',
+];
 
-/// The transaction of [AmqhoraContainer.writeStreamWith] and
-/// [AmqhoraContainer.createFileFromWith], for what an app writes with a
+/// The probes of [_guardSelfTest]: a name, a statement on
+/// [_guardProbeSchema], and `null` if the guard lets it through, else a part
+/// of the reason it gives, which names the rule that refuses it. They cover
+/// every rule of the guard that reads SQLite's program, and both sides of
+/// each: the opcodes of virtual tables, the queue of a recursive CTE, the
+/// root pages of tables read and written, the database of a table, the
+/// subprograms of triggers and foreign key actions and the `Init` naming a
+/// trigger.
+const _guardProbes = <({String name, String sql, String? refusal})>[
+  (name: 'read of an app table', sql: 'SELECT v FROM x_a WHERE k > 0', refusal: null),
+  (name: 'insert into an app table', sql: "INSERT INTO x_a(v) VALUES ('a') RETURNING k", refusal: null),
+  (name: 'update of an app table', sql: "UPDATE x_a SET v = 'b' WHERE v = 'a'", refusal: null),
+  (name: 'delete from an app table', sql: "DELETE FROM x_a WHERE v = 'b'", refusal: null),
+  (name: 'delete of all rows of an app table', sql: 'DELETE FROM x_a', refusal: null),
+  (name: 'write of a cache table', sql: "INSERT OR REPLACE INTO cache_thumbs(k, v) VALUES (1, x'00')", refusal: null),
+  (name: 'insert with AUTOINCREMENT', sql: "INSERT INTO x_auto(v) VALUES ('a')", refusal: null),
+  (name: 'trigger insert with AUTOINCREMENT', sql: "INSERT INTO x_copy(v) VALUES ('a')", refusal: null),
+  (name: 'foreign key action on an app table', sql: 'DELETE FROM x_parent WHERE k = 1', refusal: null),
+  (name: 'read of a core table', sql: 'SELECT name FROM nodes WHERE id = 1', refusal: null),
+  (name: 'read of sqlite_schema', sql: "SELECT name FROM sqlite_schema WHERE type = 'table'", refusal: null),
+  (
+    name: 'common table expression',
+    sql: 'WITH c(n) AS (SELECT v FROM x_a) INSERT INTO x_a(v) SELECT n FROM c',
+    refusal: null,
+  ),
+  (
+    name: 'materialised common table expression',
+    sql: 'WITH c AS MATERIALIZED (SELECT v FROM x_a) SELECT * FROM c, c AS d ORDER BY 1',
+    refusal: null,
+  ),
+  (name: 'sorted read', sql: 'SELECT v FROM nodes, x_a ORDER BY v DESC, name LIMIT 2', refusal: null),
+  (name: 'window function', sql: 'SELECT v, row_number() OVER (ORDER BY v) FROM x_a ORDER BY 2 DESC', refusal: null),
+  (
+    name: 'window frame',
+    sql: 'SELECT sum(k) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM x_a',
+    refusal: null,
+  ),
+  (
+    name: 'recursive common table expression',
+    sql: 'WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) SELECT n FROM c',
+    refusal: 'recursive',
+  ),
+  (
+    name: 'recursive common table expression without the keyword',
+    sql: 'WITH c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) INSERT INTO x_a(v) SELECT n FROM c',
+    refusal: 'recursive',
+  ),
+  (
+    name: 'recursive common table expression with ORDER BY',
+    sql: 'INSERT INTO x_a(v) WITH c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c ORDER BY 1 LIMIT 3) SELECT n FROM c',
+    refusal: 'recursive',
+  ),
+  (
+    name: 'recursive common table expression with UNION',
+    sql: 'SELECT (WITH c(n) AS (SELECT 1 UNION SELECT n+1 FROM c WHERE n<3) SELECT max(n) FROM c)',
+    refusal: 'recursive',
+  ),
+  (name: 'read of a virtual table', sql: 'SELECT * FROM x_fts', refusal: 'virtual table'),
+  (name: 'match of a virtual table', sql: "SELECT rowid FROM x_fts WHERE x_fts MATCH 'a'", refusal: 'virtual table'),
+  (name: 'write of a virtual table', sql: "INSERT INTO x_fts VALUES ('a')", refusal: 'virtual table'),
+  (name: 'command of a virtual table', sql: "INSERT INTO x_fts(x_fts) VALUES ('rebuild')", refusal: 'virtual table'),
+  (name: 'trigger write of a virtual table', sql: "INSERT INTO x_fed(v) VALUES ('a')", refusal: 'virtual table'),
+  (name: 'pragma table function', sql: "SELECT * FROM pragma_table_info('nodes')", refusal: 'virtual table'),
+  (
+    name: 'read of cache_search',
+    sql: "SELECT rowid FROM cache_search WHERE cache_search MATCH 'a'",
+    refusal: 'virtual table',
+  ),
+  (name: 'write of cache_search', sql: "INSERT INTO cache_search VALUES ('a')", refusal: 'virtual table'),
+  (name: 'read of a shadow table of cache_search', sql: 'SELECT * FROM cache_search_data', refusal: 'search index'),
+  (
+    name: 'write of a shadow table of cache_search',
+    sql: 'DELETE FROM cache_search_docsize',
+    refusal: 'not an app table',
+  ),
+  (name: 'read of a view', sql: 'SELECT * FROM x_view', refusal: 'the view'),
+  (name: 'trigger read of a view', sql: "INSERT INTO x_viewer(v) VALUES ('a')", refusal: 'the view'),
+  (name: 'read of temp', sql: 'SELECT * FROM temp.x_tmp', refusal: 'another database'),
+  (name: 'write of temp', sql: "INSERT INTO temp.x_tmp(v) VALUES ('a')", refusal: 'another database'),
+  (name: 'read of the schema of temp', sql: 'SELECT * FROM temp.sqlite_schema', refusal: 'another database'),
+  (name: 'write of a core table', sql: "UPDATE nodes SET name = 'b' WHERE id = 1", refusal: 'not an app table'),
+  (name: 'delete of all rows of a core table', sql: 'DELETE FROM nodes', refusal: 'not an app table'),
+  (name: 'write of sqlite_sequence', sql: 'UPDATE sqlite_sequence SET seq = 1000', refusal: 'not an app table'),
+  (name: 'trigger write of sqlite_sequence', sql: "INSERT INTO x_log(v) VALUES ('a')", refusal: 'subprogram writes'),
+  (name: 'trigger write of a core table', sql: 'INSERT INTO x_bad(v) VALUES (1)', refusal: 'subprogram writes'),
+  (name: 'foreign key action on a core table', sql: 'DELETE FROM x_owner WHERE k = 1', refusal: 'subprogram writes'),
+  (name: 'two statements', sql: 'SELECT 1; SELECT 2', refusal: ''),
+  (name: 'pragma', sql: 'PRAGMA user_version', refusal: 'Only a query'),
+  (name: 'change of the schema', sql: 'CREATE TABLE x_new(a)', refusal: 'Only a query'),
+  (name: 'transaction', sql: 'BEGIN', refusal: 'Only a query'),
+];
+
+/// Thrown by the guard's `refuse` while [_guardSelfTest] classifies a probe.
+final class _ProbeRefused implements Exception {
+  const _ProbeRefused(this.why);
+  final String why;
+}
+
+/// The self-test of the guard of app SQL ([AmqhoraContainer._executeAppSql]):
+/// classifies each of [_guardProbes] on a new database in memory with
+/// [_guardProbeSchema], and returns why the guard must refuse every
+/// statement, naming the first probe it classified otherwise than expected,
+/// or `null` if it read them all right. With [invert], the probe of that name
+/// is expected the other way, for this package's tests.
+String? _guardSelfTest({String? invert}) {
+  final CommonDatabase db;
+  try {
+    db = sqlite3.openInMemory();
+  } on Object catch (e) {
+    return 'The guard of app SQL failed its self-test: no database for its probes ($e)';
+  }
+  try {
+    final version = db.select('SELECT sqlite_version() AS v').first['v'] as String;
+    db.execute('PRAGMA foreign_keys = ON');
+    for (final statement in _guardProbeSchema) {
+      db.execute(statement);
+    }
+    for (final probe in _guardProbes) {
+      String? refusal;
+      try {
+        _Streaming._prepareAppSql(db, probe.sql, const [], (why) => throw _ProbeRefused(why)).close();
+      } on _ProbeRefused catch (e) {
+        refusal = e.why;
+      } on Object catch (e) {
+        return 'The guard of app SQL failed its self-test on SQLite $version: '
+            'the probe "${probe.name}" (${probe.sql}) failed ($e)';
+      }
+      final expected = probe.refusal;
+      final passed = probe.name == invert
+          ? (expected == null) != (refusal == null)
+          : expected == null
+          ? refusal == null
+          : refusal != null && refusal.toLowerCase().contains(expected.toLowerCase());
+      if (!passed) {
+        return 'The guard of app SQL failed its self-test on SQLite $version: '
+            'the probe "${probe.name}" (${probe.sql}) was ${refusal == null ? 'allowed' : 'refused ($refusal)'}';
+      }
+    }
+    return null;
+  } on Object catch (e) {
+    return 'The guard of app SQL failed its self-test: its probes could not be set up ($e)';
+  } finally {
+    db.close();
+  }
+}
+
+/// The names of the guard's probes, for this package's tests.
+@visibleForTesting
+List<String> get guardProbeNamesForTesting => [for (final probe in _guardProbes) probe.name];
+
+/// Runs the guard's self-test again, with the probe named [invert] expected
+/// the other way if given, and makes the guard use its outcome; returns it
+/// (`null`: passed). Call it without [invert] to restore the guard.
+@visibleForTesting
+String? guardSelfTestForTesting({String? invert}) {
+  final failure = _guardSelfTest(invert: invert);
+  _guardSelfTestResult = (failure: failure);
+  return failure;
+}
+
+/// The transaction of a write's `transaction` callback
+/// ([AmqhoraContainer.write], [AmqhoraContainer.writeFrom],
+/// [AmqhoraContainer.createFile] with content,
+/// [AmqhoraContainer.createFileFrom]), for what an app writes with a
 /// version: its own rows, and settings of the file. Everything commits with
 /// the version, or nothing does. It works only while the callback runs
 /// ([StateError] afterwards).
 final class AmqhoraWriteTransaction {
-  AmqhoraWriteTransaction._(this._c, this._now);
+  AmqhoraWriteTransaction._(this._c, this._now, this.file, this.version);
 
   final AmqhoraContainer _c;
+
+  /// The file the version belongs to; for a file created with its content,
+  /// the new file.
+  final NodeId file;
+
+  /// The new version, made in this transaction.
+  final VersionId version;
 
   /// The first refused statement or call of the container, with where it
   /// was refused; the write fails with it ([AmqhoraContainer._runThen]).

@@ -176,7 +176,7 @@ theorem IdsApart.addVersion {s : State} (ap : IdsApart s) {file vid : Id} (hu : 
     · exact ap.kv w hw v hv
     · exact fun e => hk w hw e.symm
 
-/-- `write`, `writeSealed`, `revert`: a version with a fresh ID, then pruning. -/
+/-- `write`, `revert`: a version with a fresh ID, then pruning. -/
 theorem BuriedInv.write {s : State} (bi : BuriedInv s) (ap : IdsApart s) {file vid : Id} (hu : s.idUsed vid = false)
     (blob : Blob) (mediaType : String) (comment createdBy : Option String) (now : Time) :
     BuriedInv (prune file (Amqhora.addVersion file vid blob mediaType comment createdBy now s)) :=
@@ -261,7 +261,7 @@ theorem op_buriedInv {op : Op} {s s' : State} (bi : BuriedInv s) (ap : IdsApart 
     · exact bi
     · exact (hm (x := file) (g := fun n => { n with keepCopies := value, changedAt := now }) fun _ => rfl).removeVersions
         (ap.modify fun _ => rfl) _
-  case write | writeSealed =>
+  case write =>
     obtain ⟨_, _, _, _, hv, _, rfl⟩ := writeAs_shape h
     exact bi.write ap hv _ _ _ _ _
   case revert =>

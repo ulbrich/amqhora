@@ -127,7 +127,7 @@ Going back has two forms:
 | Operation | Effect | In the diagram |
 |---|---|---|
 | `set_head(file, version)` | Moves the head; the next write starts a branch from there | `set_head(1)`, then a write gives `1.1.1` |
-| `revert(file, version)` | Writes the old version's content and media type again, as a new child of the head | `revert(2)` from head `3` gives `4` with the content of `2` |
+| `revert(file, version)` | Writes the old version's content and media type again, as a new child of the head; sealed as 2.11 says | `revert(2)` from head `3` gives `4` with the content of `2` |
 
 Each version has its own `media_type` (an avatar may change from JPEG to PNG),
 an optional `comment` (at most 64 KiB) and an optional `created_by` (at most
@@ -160,15 +160,25 @@ fails with `VERSION_TOO_LONG`; a merge instead takes a shorter free string
 
 #### Pruning and the version trash
 
-Most files need no history, so by default a file keeps only its newest
-versions: `nodes.keep_copies` says how many **previous versions are kept per
-branch**.
+Most files need little history, so a file keeps only its newest versions:
+`nodes.keep_copies` says how many **previous versions are kept per branch**.
 
 | `keep_copies` | Kept |
 |---|---|
-| `0` (default) | The head and the tip of every branch |
+| `0` | The head and the tip of every branch |
 | `n` | The head and every tip, each with up to `n` versions above it |
 | `NULL` | Every version |
+
+- **A new file keeps 3** (`create_file`, `create_file_with_content` and
+  imports set it): the fourth write still keeps every version, the fifth
+  prunes the first. Three are enough to undo a few mistakes without letting
+  a file that is saved often grow without bound. Folders and the root always
+  keep `0` (a CHECK constraint). A copy and a merge carry the value of the
+  file they come from.
+- The schema's column default is `0`, not `3`: changing it would change the
+  schema and so the format version (R9). A file inserted with plain SQL that
+  leaves `keep_copies` out therefore keeps no copies; such a writer should
+  set the column to `3` to behave like the libraries.
 
 - **Pruning** runs in the same transaction as every `write` and `revert`, and
   when `set_keep_copies(file, n)` changes the value. It hard-deletes the
@@ -241,7 +251,9 @@ flowchart LR
   and again when the file is made. None of them depends on the content, so it
   fails as `create_file_with_content` would. A failure, also of the source of
   the pieces, leaves no file. Both run their checks before the first piece
-  is read and again at the end. Sealed content is read while the data key
+  is read and again at the end. The first run decides whether the content
+  is sealed (2.11), and the second keeps that choice, also if the current
+  version changed meanwhile. Sealed content is read while the data key
   may change (a new data key, or a lock and an unlock); if the key at the
   end is not the one the content was read with, the second run fails with
   `LOCKED` at the key check, right before `VERSION_TOO_LONG`. An error of
@@ -525,10 +537,27 @@ readable:
 | `versions.comment`, `versions.created_by` | `BLOB`, sealed with the content |
 | Previews of a file with sealed content | `previews.encryption` |
 
-The app chooses per node and per write what to seal: `create_folder` and
-`create_file` with a sealed name (every later rename seals the new name too),
-and `write` with sealed content. `revert` to a sealed version makes a sealed
-copy. Sealing a file's content seals its previews, now and later.
+The app chooses per node what to seal, and per new version: `create_folder`
+and `create_file` with a sealed name (every later rename seals the new name
+too), and the content, comment and author of every new version. Each
+operation that adds a version (`write`, a streamed write,
+`create_file_with_content`, `revert`) takes a **sealing**:
+
+| Sealing | The new version is sealed |
+|---|---|
+| Like the current version (the default) | If the file's current version is; `revert` also if the old version is. A new file is plain |
+| Sealed | Always |
+| Plain | Never, also over sealed content |
+
+Sealing is sticky, so that a file stays sealed unless the app unseals it on
+purpose: without the key, a default write over sealed content fails with
+`LOCKED` instead of storing the new content plain. `revert` needs the key to
+read a sealed version and to seal the copy. A copy in the other form than
+the old version's stores the content again, plain under its SHA-256 or
+sealed under its HMAC, as `write` does; otherwise the copy shares the old
+version's blob. A streamed write decides when its checks first run, before
+it reads the content (2.4). Sealing a file's content seals its previews, now
+and later.
 
 ```mermaid
 flowchart LR
@@ -736,7 +765,9 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   data in front, as in self-extracting archives), the directory ends where
   the end record starts, and the end record's comment reaches the end of the
   file. The directory holds exactly the entries the end record counts, one
-  after the other, and nothing else. Each local header repeats its directory
+  after the other, and nothing else. A count of 65,535, which can also mark
+  ZIP64, is read as the count: a ZIP64 file then breaks the layout, as its
+  ZIP64 records lie between the directory and the end record. Each local header repeats its directory
   entry: the name's bytes, the method, the flags for encryption (bit 0), a
   data descriptor (bit 3) and UTF-8 (bit 11), and, without bit 3, the CRC-32
   and both sizes. With bit 3 the local header's CRC-32 and sizes are not
@@ -749,6 +780,9 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   header), whose CRC-32 is 0 for content that is not empty, or whose content
   does not inflate to exactly its declared size and CRC-32. No reader may fail in any other way on huge
   declared sizes, and an import holds one chunk at a time in memory.
+- An SQLite Archive's rows are imported in the order of their names' bytes
+  (`ORDER BY name COLLATE BINARY`), whatever collation the archive declares
+  for `name`, since IDs are drawn in that order.
 - In an SQLite Archive or a folder, a name that is not valid UTF-8 fails
   with `INVALID_NAME` at its entry, like any other invalid name; an `mtime`
   outside ±8.64 × 10^12 seconds makes the archive damaged.
@@ -921,6 +955,7 @@ the row says so, by unit tests); 📐 designed in this document, not implemented
 | Trash | `empty_trash`, `gc_blobs` | ✅ |
 | Flags | `set_writable`, `set_deletable` | ✅ |
 | Content | `write`, `read` (head or any version), `version`, `versions` | ✅ |
+| Content | Sealing of a new version: like the current version (the default), sealed or plain, for `write`, streamed writes, `create_file_with_content` and `revert` (2.11) | ✅ |
 | Content | `create_file_with_content`: `create_file` and its first `write` in one transaction | ✅ |
 | Content | Streaming reads (a byte range) and writes (2.4) | ✅ |
 | Content | Streamed creation: `create_file_with_content` with the content in pieces (2.4) | ✅ |
@@ -970,7 +1005,7 @@ every language (messages may differ):
 | `INVALID_TABLE` | Not a name for an extension table: `x_` or `cache_`, then lowercase ASCII letters, digits and `_`, at most 255 bytes (2.14) | `register_extension` |
 | `INVALID_QUERY` | A search query that is empty or blank, over 4,096 bytes or refused by FTS5, or a limit outside 1–1,000 (2.14) | `search` |
 | `NOT_A_CONTAINER` | Not an Amqhora container, or its schema was changed | `open` |
-| `NOT_ENCRYPTED` | Sealing, or unlocking, needs a password or key first | `create_*`, `write`, `seal`, `rekey`, `unlock` |
+| `NOT_ENCRYPTED` | Sealing, or unlocking, needs a password or key first | `create_*`, `write`, `revert`, `seal`, `rekey`, `unlock` |
 | `LOCKED` | The data key is needed: to seal, to read something sealed, to compare a name with a sealed one, or to change the keys | `create_*`, `write`, `revert`, `rename`, `move`, `move_as`, `restore`, `copy`, `seal`, `rekey`, previews, `sign_version`, `verify`, `add_*`, `remove_key`, `read`, `path_of`, `node_at`, `merge` |
 | `WRONG_KEY` | The password or key unlocks nothing, or the copy to merge has another data key | `unlock`, `merge` |
 | `LAST_KEY` | The last password or key cannot be removed | `remove_key` |
@@ -1421,9 +1456,10 @@ others), so the app keeps the rules itself:
   connection that holds the data key forgets it when another one rekeys
   (2.11).
 
-**Rows that belong to a new version.** `write_from_with` and
-`create_file_from_with` (`writeStreamWith` in Dart) run a callback of the
-app in the transaction that makes a version, after it, so that the app's
+**Rows that belong to a new version.** A write or a file's creation with
+content may take a callback of the app (the `transaction` option of `write`
+and `create_file` in every library), which runs in the transaction that
+makes the version, after it, so that the app's
 rows and the version commit together or not at all. The callback's
 statements bypass the library's checks, so each library holds them to one
 line, the same in all four:
@@ -1461,9 +1497,13 @@ library can tell is from the callback (Go and Rust only on the callback's
 own goroutine or thread, where it would otherwise wait forever) is the
 language's invalid-argument error, and so is the whole write, even if the
 callback catches the error. What the callback returns, the write returns
-with the new version's or file's ID. Go and Rust enforce the line with
-SQLite's authorizer; Kotlin and Dart, whose drivers have none, check the
-program `EXPLAIN` gives, trigger programs included.
+with the new version's or file's ID. Go and Rust enforce the line by
+asking SQLite's authorizer while the statement is compiled. Kotlin and Dart,
+whose SQLite bindings offer no authorizer, check the compiled program as
+`EXPLAIN` gives it, trigger programs included. Its opcodes are SQLite
+internals, so on first use they verify with a fixed set of probe statements,
+on a private database in memory, that they read this SQLite's programs
+correctly; if they misread one, they refuse every statement of a callback.
 
 ### Limits
 
@@ -1786,16 +1826,16 @@ implementation before the next.
 | Slice | Lean model | Proofs | Conformance tests | Dart | Go | Rust | Kotlin |
 |---|---|---|---|---|---|---|---|
 | Folder tree and app properties | ✅ | Partly | 276 cases, 11,025 steps | ✅ (not `move_as`) | ✅ | ✅ (not `move_as`) | ✅ (not `move_as`) |
-| Versions and content | ✅ | Partly | 232 cases, 9,107 steps | ✅ | ✅ | ✅ | ✅ |
-| Version trash, pruning, emptying the trash | ✅ | Partly | 215 cases, 8,255 steps | ✅ | ✅ | ✅ | ✅ |
-| Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 162 cases, 8,490 steps (6 of them on metadata) | ✅ | ✅ | ✅ | ✅ |
+| Versions and content | ✅ | Partly | 232 cases, 9,114 steps | ✅ | ✅ | ✅ | ✅ |
+| Version trash, pruning, emptying the trash | ✅ | Partly | 216 cases, 8,270 steps | ✅ | ✅ | ✅ | ✅ |
+| Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 162 cases, 8,493 steps (6 of them on metadata) | ✅ | ✅ | ✅ | ✅ |
 | Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ | ✅ | ✅ |
-| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 117 cases, 4,530 steps | ✅ | ✅ | ✅ | ✅ |
+| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 118 cases, 4,572 steps | ✅ | ✅ | ✅ | ✅ |
 | Copies | ✅ | Partly | 107 cases, 4,595 steps | ✅ | ✅ | ✅ | ✅ |
-| Signatures (Ed25519) | ✅ | Partly | 108 cases, 4,118 steps | ✅ | ✅ | ✅ | ✅ |
+| Signatures (Ed25519) | ✅ | Partly | 108 cases, 4,119 steps | ✅ | ✅ | ✅ | ✅ |
 | Metadata: node properties, extension tables, search (2.8, 2.14) | ✅ | Partly | 115 cases, 4,270 steps | ✅ | ✅ | ✅ | ✅ |
-| Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 214 cases, 611 steps (127 ZIP imports, 49 SQLite Archive imports, 9 folder imports, 29 exports) | ✅ | ✅ | ✅ | ✅ |
-| Opening damaged and foreign files (R8–R10, R12) | Setup as model operations | | 104 cases, 356 steps (51 `NOT_A_CONTAINER`, 8 `CORRUPT`, 5 `UNSUPPORTED_VERSION`, 40 that open) | ✅ | ✅ | ✅ | ✅ |
+| Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 215 cases, 612 steps (127 ZIP imports, 50 SQLite Archive imports, 9 folder imports, 29 exports) | ✅ | ✅ | ✅ | ✅ |
+| Opening damaged and foreign files (R8–R10, R12) | Setup as model operations | | 104 cases, 357 steps (51 `NOT_A_CONTAINER`, 8 `CORRUPT`, 5 `UNSUPPORTED_VERSION`, 40 that open) | ✅ | ✅ | ✅ | ✅ |
 | Cryptographic vectors (`crypto.json`) | | | 3 Ed25519, 27 Ed25519 verification, 2 HMAC, 1 HKDF, 1 XChaCha20-Poly1305, 2 Argon2id | ✅ | ✅ | ✅ | ✅ |
 
 The web is not supported: a browser cannot edit a user's file in place, and

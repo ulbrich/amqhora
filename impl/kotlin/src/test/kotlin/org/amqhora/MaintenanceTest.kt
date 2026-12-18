@@ -19,7 +19,7 @@ class MaintenanceTest {
         val (c, _) = testContainer(tempPath("m.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "a.txt")
-            c.write(f, "hello world".toByteArray(), "text/plain")
+            c.write(f, "hello world".toByteArray(), VersionOptions(mediaType = "text/plain"))
             expectProblems(c.maintenance.check(withContent))
         }
     }
@@ -68,7 +68,7 @@ class MaintenanceTest {
         val (c, path) = testContainer(tempPath("m.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "a.txt")
-            c.write(f, "hello world".toByteArray(), "text/plain")
+            c.write(f, "hello world".toByteArray(), VersionOptions(mediaType = "text/plain"))
             rawSql(path, "UPDATE blob_chunks SET data = CAST('HELL' AS BLOB) WHERE seq = 0")
             var problems = c.maintenance.check(withContent)
             expectProblems(problems, "damaged_content")
@@ -112,7 +112,7 @@ class MaintenanceTest {
         val (c, _) = testContainer(tempPath("m.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "big.bin")
-            c.write(f, ByteArray(200_000), "application/octet-stream")
+            c.write(f, ByteArray(200_000), VersionOptions(mediaType = "application/octet-stream"))
             c.trash.purge(f)
             c.maintenance.collectGarbage()
             val n = c.maintenance.compact()
@@ -128,7 +128,7 @@ class MaintenanceTest {
         c.use {
             c.encryption.addPassword("pw")
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, "secret!!".toByteArray(), "text/plain", VersionOptions(sealed = true))
+            c.write(f, "secret!!".toByteArray(), VersionOptions(mediaType = "text/plain", sealing = Sealing.SEALED))
             expectProblems(c.maintenance.check(withContent))
             // change the last byte of the tag
             rawSql(

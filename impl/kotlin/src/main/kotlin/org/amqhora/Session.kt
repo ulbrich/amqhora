@@ -88,12 +88,6 @@ internal class Session(
     /** `PRAGMA data_version` when cache_search was last made or refreshed: another connection's commit changes it. */
     var searchDataVersion: Long = 0
 
-    /**
-     * The version of the SQLite this connection runs, as `sqlite_version()` gives it; read on the first statement the
-     * guard of app SQL looks at ([checkAppSql]). Tests set it to see the guard refuse another release series.
-     */
-    var sqliteVersion: String? = null
-
     /** The prepared statements, by SQL; see [withStatement]. */
     val statements = HashMap<String, PreparedStatement>()
 

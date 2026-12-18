@@ -468,7 +468,7 @@ theorem op_vstrInv {op : Op} {s s' : State} (vinv : VersionInv s) (vi : VStrInv 
     · unfold prune
       exact (hm (x := file) (g := fun n => { n with keepCopies := value, changedAt := now })
         fun _ => ⟨rfl, rfl⟩).removeVersions (vinv.modify file _ fun _ => ⟨rfl, rfl, rfl⟩) _
-  case write | writeSealed =>
+  case write =>
     obtain ⟨n, blob, hn, hk, hu, hb, rfl⟩ := writeAs_shape h
     unfold prune
     exact (vi.write vinv hn blob _ _ _ _).removeVersions (vinv.addVersion hn hk hu hb blob _ _ _ _) _

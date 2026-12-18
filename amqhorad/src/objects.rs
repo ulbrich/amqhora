@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::rc::Rc;
 
-use amqhora::{Container, Id, Kind, Node, NodeOptions, ReadOptions, WriteTx};
+use amqhora::{Container, Content, Id, Kind, Node, NodeOptions, ReadOptions, WriteTx};
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize};
 
@@ -20,7 +20,7 @@ use crate::store::Bucket;
 pub const IMPLICIT: &str = "amqhorad.implicit";
 
 /// The media type of content without a valid one.
-pub const DEFAULT_MEDIA_TYPE: &str = "application/octet-stream";
+pub const DEFAULT_MEDIA_TYPE: &str = amqhora_media_types::OCTET_STREAM;
 
 /// The ETag of empty content: the MD5 of no bytes.
 pub const EMPTY_ETAG: &str = "d41d8cd98f00b204e9800998ecf8427e";
@@ -111,6 +111,13 @@ pub enum ObjectError {
     /// Headers or user metadata for an encrypted bucket, where they would be
     /// stored in plain text.
     HeadersInSealedBucket,
+    /// A copy of sealed content or a sealed name, which the server reads
+    /// only with the bucket's password, or a new version over sealed
+    /// content, which it seals only with it: what is sealed.
+    Sealed(String),
+    /// A folder nests deeper than the format allows (SPECIFICATION R13), as
+    /// the library's `NESTED_TOO_DEEP`.
+    TooDeep,
     /// The library failed.
     Library(amqhora::Error),
     /// Reading the content failed.
@@ -379,13 +386,10 @@ pub fn media_type(given: Option<&str>) -> Option<&str> {
 }
 
 /// The media type of a new file named `name`, from its extension;
-/// `application/octet-stream` if none is known.
+/// `application/octet-stream` if none is known. The command line guesses
+/// the same ([`amqhora_media_types`]).
 pub fn guess_media_type(name: &str) -> String {
-    mime_guess::from_path(name)
-        .first()
-        .map(|m| m.essence_str().to_string())
-        .filter(|t| amqhora::valid_media_type(t))
-        .unwrap_or_else(|| DEFAULT_MEDIA_TYPE.to_string())
+    amqhora_media_types::guess(name).to_string()
 }
 
 /// The media type of a new version, as the command line chooses it: the
@@ -406,8 +410,8 @@ fn choose_media_type(given: Option<&str>, current: Option<&amqhora::Version>, na
 }
 
 /// Logs that a new version of `key` is written plain after a sealed one:
-/// the bucket has no password, so the server cannot seal (as the command
-/// line writes without a key, with a warning).
+/// the bucket has no password, so the server cannot seal, and the
+/// configuration allows plain versions (`allow_plain`).
 pub fn warn_unsealed(b: &Bucket, key: &str) {
     tracing::warn!(
         bucket = %b.name,
@@ -513,27 +517,26 @@ pub fn write(
                 None => None,
             };
             let media_type = choose_media_type(media_type, current.as_ref(), name);
+            // sealing is sticky: without the password the server cannot
+            // seal, so the version is refused unless plain ones are allowed
             if !b.sealed && current.as_ref().is_some_and(|v| v.sealed) {
+                if !b.allow_plain {
+                    return Err(ObjectError::Sealed(format!("the current version of {}", key.path())));
+                }
                 warn_unsealed(b, &key.path());
             }
-            c.write_from_with(n.id, reader, &media_type, b.version_options(), etag_row)?.0
+            let options = b.version_options().media_type(media_type).transaction(|tx| etag_row(tx, tx.version()));
+            c.write(n.id, Content::stream(reader), options)?
         }
         None => {
             let media_type = choose_media_type(media_type, None, name);
-            let then = |tx: &WriteTx<'_>, file, version| {
+            let then = |tx: &WriteTx<'_>| {
                 // every version is kept, as S3 keeps them with versioning on
-                tx.set_keep_copies(file, None)?;
-                etag_row(tx, version)
+                tx.set_keep_copies(tx.file(), None)?;
+                etag_row(tx, tx.version())
             };
-            let (id, ()) = c.create_file_from_with(
-                parent,
-                name,
-                reader,
-                &media_type,
-                b.node_options(),
-                b.version_options(),
-                then,
-            )?;
+            let version = b.version_options().media_type(media_type).transaction(then);
+            let id = c.create_file(parent, name, b.file_options().content(Content::stream(reader)).version(version))?;
             view.container
                 .node(id)?
                 .head
@@ -773,6 +776,10 @@ mod tests {
         assert_eq!(guess_media_type("a/b.txt"), "text/plain");
         assert_eq!(guess_media_type("x.pdf"), "application/pdf");
         assert_eq!(guess_media_type("noext"), DEFAULT_MEDIA_TYPE);
+        // the command line's choices, where mime_guess names others
+        assert_eq!(guess_media_type("a/b.xml"), "application/xml");
+        assert_eq!(guess_media_type("c.yaml"), "application/yaml");
+        assert_eq!(guess_media_type("app.db"), "application/vnd.sqlite3");
         assert_eq!(choose_media_type(Some("nonsense"), None, "a.md"), "text/markdown");
         assert_eq!(choose_media_type(Some("application/octet-stream"), None, "a.md"), "text/markdown");
         assert_eq!(choose_media_type(Some("text/csv"), None, "a.md"), "text/csv");

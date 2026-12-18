@@ -987,7 +987,7 @@ impl Encryption<'_> {
     /// Forgets the data key, which is wiped. Sealed names, comments and
     /// authors read as empty until the next unlock; reading sealed content
     /// fails with `LOCKED`.
-    /// Called from the callback of a `write_from_with`, it does nothing,
+    /// Called from the transaction function of a write, it does nothing,
     /// and the write fails.
     pub fn lock(&self) {
         if let Ok(mut inner) = self.c.guard() {
@@ -999,7 +999,7 @@ impl Encryption<'_> {
     /// container's: a key another connection replaced (`rekey_*`) is wiped
     /// and forgotten here, and the container reads as locked. If the file
     /// cannot be read, it answers from the key held. Called from the
-    /// callback of a `write_from_with`, it returns false, and the write
+    /// transaction function of a write, it returns false, and the write
     /// fails.
     pub fn is_unlocked(&self) -> bool {
         let Ok(mut inner) = self.c.guard() else { return false };

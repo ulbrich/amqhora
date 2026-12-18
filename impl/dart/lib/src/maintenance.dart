@@ -141,7 +141,7 @@ final class AmqhoraProblem {
 /// specification's operations always keep valid, but which a crash of the
 /// storage, a bug elsewhere or a hand edit can break.
 extension _Maintenance on AmqhoraContainer {
-  List<AmqhoraProblem> _check({bool content = true}) => _transaction(write: false, () {
+  List<AmqhoraProblem> _check({required bool content}) => _transaction(write: false, () {
     final problems = <AmqhoraProblem>[
       // table by table if a virtual table could run its module's check on the file's data
       for (final check in AmqhoraContainer._integrityChecks(_db, 'integrity_check'))
@@ -216,7 +216,7 @@ extension _Maintenance on AmqhoraContainer {
     }
   }
 
-  List<AmqhoraProblem> _repair({bool content = true}) {
+  List<AmqhoraProblem> _repair({required bool content}) {
     _transaction(() {
       // the time of the change, as every write reads it once, though repair
       // records none: a clock sees the same reads in all four libraries

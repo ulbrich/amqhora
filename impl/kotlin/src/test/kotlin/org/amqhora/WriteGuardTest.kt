@@ -58,7 +58,7 @@ class WriteGuardTest {
         val (c, _) = testContainer(tempPath("guard.amqhora"), chunkSize = 4)
         c.use {
             val f = c.createFile(Id.ROOT, "a")
-            c.write(f, "alpha".toByteArray(), "text/plain")
+            c.write(f, "alpha".toByteArray(), VersionOptions(mediaType = "text/plain"))
             c.openAppConnection().use { app ->
                 app.createStatement().use {
                     it.execute("CREATE TABLE x_t(k INTEGER PRIMARY KEY, v TEXT UNIQUE)")
@@ -82,7 +82,7 @@ class WriteGuardTest {
     }
 
     private fun Container.writeWith(f: Id, then: (WriteTx) -> Unit): Id =
-        writeFromWith(f, ByteArrayInputStream("x".toByteArray()), "text/plain") { tx, _ -> then(tx) }.first
+        write(f, ByteArrayInputStream("x".toByteArray()), VersionOptions(mediaType = "text/plain") { tx -> then(tx) })
 
     @Test
     fun theGuardLine() {
@@ -304,7 +304,7 @@ class WriteGuardTest {
                             c.writeWith(f) { tx ->
                                 first = runCatching { tx.execute(rollback) }.exceptionOrNull()
                                 if (goOn) {
-                                    keep = runCatching { tx.setKeepCopies(f, 3) }.exceptionOrNull()
+                                    keep = runCatching { tx.setKeepCopies(f, 5) }.exceptionOrNull()
                                     later =
                                         runCatching { tx.execute("INSERT INTO x_t(v) VALUES ('after')") }
                                             .exceptionOrNull()
@@ -321,52 +321,47 @@ class WriteGuardTest {
                     }
                     assertEquals(listOf("taken"), app.values(), rollback)
                     assertEquals(versions, c.versions(f).size, rollback)
-                    assertEquals(0L, c.node(f).keepCopies, rollback)
+                    assertEquals(DEFAULT_KEEP_COPIES, c.node(f).keepCopies, rollback)
                 }
             }
-            c.write(f, "after".toByteArray(), "text/plain")
+            c.write(f, "after".toByteArray(), VersionOptions(mediaType = "text/plain"))
         }
     }
 
     /**
-     * The tests here ran on the SQLite of this build, which must be of the series the guard names as verified. An
-     * upgrade of sqlite-jdbc to another series fails here until someone has run the guard's tests on it, checked the
-     * opcodes it reads against SQLite's release notes, and changed [GUARD_SQLITE_SERIES].
+     * The guard reads SQLite's compiled programs, whose opcodes are SQLite internals; before its first statement it
+     * checks with probe statements that it reads this SQLite's programs right.
      */
     @Test
-    fun theSqliteOfThisBuildIsTheVerifiedSeries() {
-        withTables { c, _, _ ->
-            val version =
-                c.locked { s ->
-                    s.conn.createStatement().use { st ->
-                        st.executeQuery("SELECT sqlite_version()").use { rs ->
-                            rs.next()
-                            rs.getString(1)
-                        }
-                    }
-                }
-            assertTrue(version.startsWith("$GUARD_SQLITE_SERIES."), "SQLite $version, verified $GUARD_SQLITE_SERIES")
-            assertEquals(null, guardSqliteRefusal(version))
-        }
+    fun theGuardsProbesPassOnTheSqliteOfThisBuild() {
+        assertTrue(GUARD_PROBES.isNotEmpty())
+        assertEquals(null, guardSelfTestForTesting())
     }
 
     @Test
-    fun anotherSqliteSeriesIsRefused() {
-        assertEquals(null, guardSqliteRefusal("$GUARD_SQLITE_SERIES.9"))
-        assertEquals(null, guardSqliteRefusal(GUARD_SQLITE_SERIES))
-        for (other in listOf("3.49.2", "3.51.0", "3.5.0", "${GUARD_SQLITE_SERIES}0.1", "4.0.0")) {
-            assertTrue(guardSqliteRefusal(other) != null, other)
-        }
-        withTables { c, f, app ->
-            val head = c.node(f).head
-            c.locked { s -> s.sqliteVersion = "3.99.0" }
-            val e =
-                assertFailsWith<InvalidArgumentException> {
-                    c.writeWith(f) { tx -> tx.execute("INSERT INTO x_t(v) VALUES ('new')") }
-                }
-            assertTrue("3.99.0" in e.message.orEmpty() && GUARD_SQLITE_SERIES in e.message.orEmpty(), e.message)
-            assertEquals(head, c.node(f).head, "the write changes nothing")
-            assertEquals(emptyList(), app.values())
+    fun aProbeTheGuardMisreadsRefusesEveryStatement() {
+        try {
+            for (probe in GUARD_PROBES) {
+                val failure = guardSelfTestForTesting(invert = probe.name).orEmpty()
+                assertTrue(probe.name in failure && "self-test" in failure, "${probe.name}: $failure")
+            }
+            val probe = GUARD_PROBES.last().name
+            assertTrue(guardSelfTestForTesting(invert = probe) != null)
+            withTables { c, f, app ->
+                val head = c.node(f).head
+                val e =
+                    assertFailsWith<InvalidArgumentException> {
+                        c.writeWith(f) { tx -> tx.execute("INSERT INTO x_t(v) VALUES ('new')") }
+                    }
+                assertTrue(probe in e.message.orEmpty(), e.message)
+                assertEquals(head, c.node(f).head, "the write changes nothing")
+                assertEquals(emptyList(), app.values())
+                assertEquals(null, guardSelfTestForTesting())
+                c.writeWith(f) { tx -> tx.execute("INSERT INTO x_t(v) VALUES ('new')") }
+                assertEquals(listOf("new"), app.values())
+            }
+        } finally {
+            guardSelfTestForTesting()
         }
     }
 

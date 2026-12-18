@@ -33,7 +33,7 @@ commit can be.
 |---|---|
 | `all` (`sql`, `s3`, `mixed`) | A new Hrana stream for every request, as HTTP clients send single statements |
 | `fair` | One stream per worker, kept open: spares sqld the cost of a new connection per request |
-| `native` | amqhorad alone, on the host, with the SQL client of `fair` and the S3 cases of `all`. In Docker a sync reaches only the VM's cache; on the host amqhorad syncs as in production (on macOS a full sync, `--full-sync`) |
+| `native` | amqhorad alone, on the host, with the SQL client of `fair` and the S3 cases of `all`. In Docker a sync reaches only the VM's cache; on the host amqhorad syncs as in production (on macOS a full sync, `full_sync` in `[containers]`) |
 
 ## Read the numbers with care
 
@@ -86,8 +86,9 @@ amqhorad in WAL mode, its default.
 Against sqld with streams kept open, amqhorad reads 1.4 times as fast with
 one client and 3.7–6.7 times with 16 and 64. Its writes look 2–25 times
 faster, but most of that gap is the cheap sync above and sqld's lock waits.
-With `--no-wal`, amqhorad's writes reach 2,100–2,800 per second, with a p99
-of at most 35 ms.
+Without WAL (`wal = false` in `[containers]`, [no-wal.toml](no-wal.toml)),
+amqhorad's writes reach 2,100–2,800 per second, with a p99 of at most
+35 ms.
 
 ## S3: amqhorad against MinIO
 
@@ -120,7 +121,7 @@ through a channel to the HTTP body ("What is left").
 
 sqld and MinIO as two servers, against amqhorad with both on one file.
 
-| Clients each | | sqld + MinIO | amqhorad | amqhorad, `--no-wal` |
+| Clients each | | sqld + MinIO | amqhorad | amqhorad, `wal = false` |
 |---|---|---|---|---|
 | 1 | SQL insert | 1,392 · 0.64 · 1.45 | 4,009 · 0.19 · 1.10 | 1,574 · 0.52 · 2.13 |
 | 1 | S3 PUT | 212 · 4.59 · 7.59 | 240 · 4.08 · 6.19 | 127 · 5.41 · 35.9 |
@@ -155,8 +156,8 @@ counted `fsync` calls.
    | Read 4 KiB, 16 containers on one file | 11,400/s | 270,800/s |
 
    The Go and Kotlin drivers offer no call for it (TODO.md).
-2. **Read connections per bucket** (`--readers`, default 4). A container
-   has one connection behind one lock. With only that, every S3 and WebDAV
+2. **Read connections per bucket** (`readers` in `[containers]`, default
+   4). A container has one connection behind one lock. With only that, every S3 and WebDAV
    read of a bucket waited for it, and the server used 2.3 of 14 cores, its
    threads waiting on locks, not on the disk.
 3. **`TCP_NODELAY`.** Without it, a GET of 4 KiB outside Docker took 44 ms:
@@ -174,8 +175,8 @@ counted `fsync` calls.
    pipelines needs no turn, so the two never wait for each other. The queue
    raises writes with many clients by 16–52 % and cuts their p99 to between
    a fifth and a tenth; p50 rises, since every writer waits its turn.
-6. **WAL by default** (`--no-wal` to turn it off): see the mixed table. The
-   server closes the library's connection last, so that the file goes back
+6. **WAL by default** (`wal = false` in `[containers]` to turn it off): see
+   the mixed table. The server closes the library's connection last, so that the file goes back
    to `DELETE` when it stops, as R6 requires of a file at rest.
 7. **The ETag in the version's transaction** (`write_from_with`): one
    commit per PUT, and no version without its ETag.

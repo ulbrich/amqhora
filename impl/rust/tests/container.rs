@@ -5,9 +5,10 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use amqhora::testing::OpenOptionsExt;
 use amqhora::{
-    AppConnectionOptions, Code, Container, CreateOptions, Error, FORMAT_VERSION, Id, IdSource, OpenOptions,
-    UuidV7Source, valid_name,
+    AppConnectionOptions, Code, Container, Content, CreateOptions, Error, FORMAT_VERSION, FileOptions, Id, IdSource,
+    OpenOptions, UuidV7Source, valid_name,
 };
 use common::*;
 
@@ -16,7 +17,7 @@ fn reopen_keeps_the_tree() {
     let t = temp_path("notes.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
     let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
-    c.create_file(docs, "readme.md").unwrap();
+    c.create_file(docs, "readme.md", FileOptions::new()).unwrap();
     c.close().unwrap();
 
     let c = open(&t.path).unwrap();
@@ -135,7 +136,7 @@ fn id_forms() {
 fn paths() {
     let (c, _t) = new_container();
     let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
-    let readme = c.create_file(docs, "readme.md").unwrap();
+    let readme = c.create_file(docs, "readme.md", FileOptions::new()).unwrap();
     for path in ["Docs/readme.md", "/Docs/readme.md/", "Docs//readme.md"] {
         assert_eq!(c.node_at(path).unwrap().id, readme, "{path}");
     }
@@ -271,8 +272,8 @@ fn valid_names() {
 fn leading_byte_order_mark_is_kept() {
     let (c, _t) = new_container();
     let bom = "\u{feff}";
-    let marked = c.create_file(Id::ROOT, &format!("{bom}plain")).unwrap();
-    let plain = c.create_file(Id::ROOT, "plain").unwrap();
+    let marked = c.create_file(Id::ROOT, &format!("{bom}plain"), FileOptions::new()).unwrap();
+    let plain = c.create_file(Id::ROOT, "plain", FileOptions::new()).unwrap();
     assert_eq!(c.node(marked).unwrap().name_or_empty(), format!("{bom}plain"));
     assert_eq!(c.node_at(&format!("{bom}plain")).unwrap().id, marked);
     assert_eq!(c.node_at("plain").unwrap().id, plain);
@@ -284,7 +285,11 @@ fn leading_byte_order_mark_is_kept() {
     assert_eq!(c.properties().get(&format!("{bom}key")).unwrap(), Some(format!("{bom}value")));
     assert_eq!(c.properties().get("key").unwrap(), None);
     let v = c
-        .write(marked, b"x", "text/plain", amqhora::VersionOptions::new().comment(format!("{bom}note")).author(bom))
+        .write(
+            marked,
+            b"x",
+            amqhora::VersionOptions::new().media_type("text/plain").comment(format!("{bom}note")).author(bom),
+        )
         .unwrap();
     let v = c.version(v).unwrap();
     assert_eq!(v.comment, Some(format!("{bom}note")));
@@ -322,7 +327,7 @@ fn ids_are_used_once() {
 #[test]
 fn role_reads_the_nodes_role() {
     let (c, t) = new_container();
-    let f = c.create_file(Id::ROOT, "main").unwrap();
+    let f = c.create_file(Id::ROOT, "main", FileOptions::new()).unwrap();
     assert_eq!(c.role(f).unwrap(), None);
     assert_eq!(c.role(Id::ROOT).unwrap(), None);
     c.close().unwrap();
@@ -344,8 +349,8 @@ fn role_reads_the_nodes_role() {
 fn errors_name_their_subject() {
     let c = Container::create_in_memory(CreateOptions::new()).unwrap();
     let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
-    c.create_file(docs, "a").unwrap();
-    let e = c.create_file(docs, "a").unwrap_err();
+    c.create_file(docs, "a", FileOptions::new()).unwrap();
+    let e = c.create_file(docs, "a", FileOptions::new()).unwrap_err();
     assert!(e.is(Code::NameTaken));
     assert_eq!(e.subject(), Some(docs));
     assert!(e.to_string().starts_with("NAME_TAKEN"), "{e}");
@@ -354,9 +359,9 @@ fn errors_name_their_subject() {
     assert_eq!((e.code(), e.subject()), (Some(Code::NotFound), Some(missing)));
     let e = c.move_node(docs, missing).unwrap_err();
     assert_eq!((e.code(), e.subject()), (Some(Code::NotFound), Some(missing)));
-    let e = c.write(docs, b"x", "text/plain", amqhora::VersionOptions::new()).unwrap_err();
+    let e = c.write(docs, b"x", amqhora::VersionOptions::new().media_type("text/plain")).unwrap_err();
     assert_eq!((e.code(), e.subject()), (Some(Code::NotAFile), Some(docs)));
-    let e = c.create_file(Id::ROOT, "a/b").unwrap_err();
+    let e = c.create_file(Id::ROOT, "a/b", FileOptions::new()).unwrap_err();
     assert_eq!((e.code(), e.subject()), (Some(Code::InvalidName), None));
 }
 
@@ -375,7 +380,7 @@ fn app_connection_shares_the_file() {
          ) STRICT;",
     )
     .unwrap();
-    let file = c.create_file(Id::ROOT, "report.pdf").unwrap();
+    let file = c.create_file(Id::ROOT, "report.pdf", FileOptions::new()).unwrap();
     db.execute("INSERT INTO x_acme_uploads VALUES (?, ?)", (&file.as_bytes()[..], "jane")).unwrap();
     c.close().unwrap();
 
@@ -394,13 +399,10 @@ fn app_connection_cannot_break_the_limits_of_core_tables() {
     let t = temp_path("limits.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
     let f = c
-        .create_file_with_content(
+        .create_file(
             Id::ROOT,
             "a.txt",
-            b"a",
-            "text/plain",
-            amqhora::NodeOptions::new(),
-            amqhora::VersionOptions::new(),
+            FileOptions::new().content(b"a").version(amqhora::VersionOptions::new().media_type("text/plain")),
         )
         .unwrap();
     let hash: Vec<u8> = {
@@ -480,7 +482,7 @@ fn close_leaves_wal_when_it_is_the_last() {
     let db = c.open_app_connection().unwrap();
     let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
     assert_eq!(mode, "wal");
-    c.create_file(Id::ROOT, "a.txt").unwrap();
+    c.create_file(Id::ROOT, "a.txt", FileOptions::new()).unwrap();
 
     // another connection still has the file: closing leaves it as it is
     c.close().unwrap();
@@ -511,11 +513,16 @@ fn refused_read_only<T: std::fmt::Debug>(r: amqhora::Result<T>) -> bool {
 fn read_only_container_reads_and_refuses_changes() {
     let t = temp_path("r.amqhora");
     let c = Container::create(&t.path, cheap(4)).unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
-    c.write(f, b"text", "text/plain", amqhora::VersionOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, b"text", amqhora::VersionOptions::new().media_type("text/plain")).unwrap();
     c.encryption().add_password("pw", "").unwrap();
-    let s = c.create_file(Id::ROOT, "s").unwrap();
-    c.write(s, b"sealed text", "text/plain", amqhora::VersionOptions::new().sealed(true)).unwrap();
+    let s = c.create_file(Id::ROOT, "s", FileOptions::new()).unwrap();
+    c.write(
+        s,
+        b"sealed text",
+        amqhora::VersionOptions::new().media_type("text/plain").sealing(amqhora::Sealing::Sealed),
+    )
+    .unwrap();
     assert!(!c.is_read_only());
     c.close().unwrap();
     let before = std::fs::read(&t.path).unwrap();
@@ -527,7 +534,7 @@ fn read_only_container_reads_and_refuses_changes() {
     assert!(refused_read_only(r.rename(f, "b")));
     assert!(refused_read_only(r.create_folder(Id::ROOT, "x")));
     assert!(refused_read_only(r.properties().set("k", "v")));
-    assert!(refused_read_only(r.write(f, b"new", "text/plain", amqhora::VersionOptions::new())));
+    assert!(refused_read_only(r.write(f, b"new", amqhora::VersionOptions::new().media_type("text/plain"))));
     r.encryption().unlock("pw").unwrap();
     assert_eq!(r.read(s).unwrap().unwrap(), b"sealed text");
     assert_eq!(r.read(f).unwrap().unwrap(), b"text");
@@ -547,13 +554,13 @@ fn read_only_streamed_writes_fail_before_reading() {
     }
     let t = temp_path("r.amqhora");
     let c = Container::create(&t.path, CreateOptions::new()).unwrap();
-    let f = c.create_file(Id::ROOT, "a").unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
     c.close().unwrap();
     let r = Container::open(&t.path, OpenOptions::new().read_only(true)).unwrap();
-    let options = amqhora::VersionOptions::new();
-    assert!(refused_read_only(r.write_from(f, Untouched, "text/plain", options.clone())));
-    let node = amqhora::NodeOptions::new();
-    assert!(refused_read_only(r.create_file_from(Id::ROOT, "b", Untouched, "text/plain", node, options)));
+    let options = || amqhora::VersionOptions::new().media_type("text/plain");
+    assert!(refused_read_only(r.write(f, Content::stream(Untouched), options())));
+    let new = FileOptions::new().content(Content::stream(Untouched)).version(options());
+    assert!(refused_read_only(r.create_file(Id::ROOT, "b", new)));
 }
 
 // A file in WAL mode stays in WAL mode when a read-only container closes:

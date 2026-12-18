@@ -32,8 +32,10 @@ zeroize = "1"
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 
 [features]
-# The canonical dump of a container's state (Maintenance::dump), which the
-# conformance tests compare; not part of the stable API.
+# Hooks for tests and benchmarks (the module amqhora::testing): a fixed clock,
+# ID source, random source and Argon2id cost, and the canonical dump of a
+# container's state (Maintenance::dump), which the conformance tests compare;
+# not part of the stable API.
 testing = []
 
 [dev-dependencies]

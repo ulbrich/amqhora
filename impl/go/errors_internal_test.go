@@ -23,7 +23,7 @@ func TestInvalidArgumentErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	f, err := c.CreateFileWithContent(ctx, RootID, "f", []byte("abc"), "text/plain")
+	f, err := c.CreateFile(ctx, RootID, "f", WithContent(Bytes([]byte("abc"))), WithMediaType("text/plain"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,8 +40,8 @@ func TestInvalidArgumentErrors(t *testing.T) {
 		"chunk size":    func() error { _, err := Create(ctx, Memory, WithChunkSize(0)); return err },
 		"created by":    func() error { _, err := Create(ctx, Memory, WithCreatedBy("\xff")); return err },
 		"document type": func() error { _, err := Create(ctx, Memory, WithDocumentType("no type")); return err },
-		"argon2":        func() error { _, err := Create(ctx, path, WithArgon2(1, 1)); return err },
-		"argon2 open":   func() error { _, err := Open(ctx, path, WithArgon2(8, 0)); return err },
+		"argon2":        func() error { _, err := Create(ctx, path, withArgon2(1, 1)); return err },
+		"argon2 open":   func() error { _, err := Open(ctx, path, withArgon2(8, 0)); return err },
 		"keep copies":   func() error { return c.SetKeepCopies(ctx, f, -2) },
 		"start":         func() error { _, err := c.OpenReader(ctx, f, StartAt(4)); return err },
 		"end":           func() error { _, err := c.OpenReader(ctx, f, ByteRange(1, 4)); return err },

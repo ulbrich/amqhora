@@ -1,4 +1,5 @@
-//! The versions of a file: `log`, `show`, `diff`, `revert` and `checkout`.
+//! The versions of a file: `log`, `show`, `diff`, `revert`, `checkout`,
+//! and `keep`, how many of them files keep.
 //!
 //! A version is named by its label (`1.1.2`) or its ID. Labels are unique
 //! within a file (SPECIFICATION 2.3), so a label names one version; an ID
@@ -10,7 +11,7 @@ use std::io::{self, Write};
 use amqhora::{Container, Id, Node, ReadOptions, Version, VersionOptions};
 use serde::Serialize;
 
-use crate::args::{CheckoutArgs, DiffArgs, LogArgs, RevertArgs, ShowArgs};
+use crate::args::{CheckoutArgs, DiffArgs, KeepArgs, LogArgs, RevertArgs, ShowArgs};
 use crate::output::{ErrorCode, Failure, Report, iso};
 use crate::paths;
 
@@ -261,14 +262,27 @@ pub fn checkout(c: &Container, a: CheckoutArgs) -> Result<Report, Failure> {
     Report::new(text, &report)
 }
 
+#[derive(Serialize)]
+struct RevertReport {
+    path: String,
+    from: String,
+    id: String,
+    label: String,
+    changed: bool,
+    /// Whether the new version is sealed.
+    sealed: bool,
+}
+
+/// `revert`: the library's revert, sealed as `cp` seals
+/// ([`crate::commands::sealing`]): like the current version, and sealed if
+/// the old one is, unless `--seal` or `--allow-plain` says otherwise.
 pub fn revert(c: &Container, a: RevertArgs) -> Result<Report, Failure> {
     let n = file(c, &a.path)?;
     let path = paths::path_of(c, n.id)?;
     let v = named(c, &n, &a.path, &a.version)?;
-    if v.sealed {
-        crate::unlock::need(c, "the content is sealed, which needs the key").map_err(|f| f.at(&a.path))?;
-    }
-    let mut options = VersionOptions::new();
+    let current = n.head.map(|h| c.version(h)).transpose()?;
+    let sealing = crate::commands::sealing(c, a.seal, a.allow_plain, current.as_ref(), Some(&v), &a.path)?;
+    let mut options = VersionOptions::new().sealing(sealing);
     if let Some(m) = &a.message {
         options = options.comment(m);
     }
@@ -278,6 +292,94 @@ pub fn revert(c: &Container, a: RevertArgs) -> Result<Report, Failure> {
     let id = c.revert(n.id, v.id, options).map_err(|e| Failure::from(e).at(&a.path))?;
     let new = c.version(id)?;
     let text = format!("{path}: version {} has the content of version {}\n", new.label, v.label);
-    let report = ChangedReport { path, from: v.label, id: id.to_string(), label: new.label, changed: true };
+    let report =
+        RevertReport { path, from: v.label, id: id.to_string(), label: new.label, changed: true, sealed: new.sealed };
     Report::new(text, &report)
+}
+
+#[derive(Serialize)]
+struct KeepFile {
+    path: String,
+    keep_copies: Option<u64>,
+    /// Whether `keep` changed it; not in what it shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct KeepReport {
+    path: String,
+    /// The value set; missing when `keep` only shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_copies: Option<Option<u64>>,
+    /// How many files changed, and how many versions were deleted for good.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changed: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pruned: Option<usize>,
+    files: Vec<KeepFile>,
+}
+
+/// The value as `keep` prints it.
+fn copies(k: Option<u64>) -> String {
+    k.map_or("all".to_string(), |k| k.to_string())
+}
+
+/// The files at and below `n`, outside the trash, by path. The walk keeps
+/// a set of the folders seen: a container may come from anyone.
+fn files_below(c: &Container, n: Node) -> Result<Vec<(String, Node)>, Failure> {
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        if n.is_file() {
+            files.push((paths::path_of(c, n.id)?, n));
+        } else if seen.insert(n.id) {
+            for child in c.children(n.id)? {
+                stack.push(paths::reveal(c, child, false)?);
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    Ok(files)
+}
+
+pub fn keep(c: &Container, a: KeepArgs) -> Result<Report, Failure> {
+    let n = paths::reveal(c, paths::lookup(c, &a.path)?, false)?;
+    let path = paths::path_of(c, n.id)?;
+    let files = files_below(c, n)?;
+    let Some(crate::args::KeepCopies(value)) = a.copies else {
+        let text: String = files.iter().map(|(p, f)| format!("{:>4}  {p}\n", copies(f.keep_copies))).collect();
+        let files =
+            files.into_iter().map(|(path, f)| KeepFile { path, keep_copies: f.keep_copies, changed: None }).collect();
+        return Report::new(text, &KeepReport { path, keep_copies: None, changed: None, pruned: None, files });
+    };
+    // every file is checked before the first changes, so that a refusal
+    // changes nothing; the library checks each again
+    if let Some((p, _)) = files.iter().find(|(_, f)| !f.is_writable) {
+        return Err(Failure::new(amqhora::Code::NotWritable, "read-only file").at(p));
+    }
+    let (mut changed, mut pruned, mut report) = (0, 0, Vec::with_capacity(files.len()));
+    for (p, f) in files {
+        let differs = f.keep_copies != value;
+        if differs {
+            let before = c.versions(f.id).map_err(|e| Failure::from(e).at(&p))?.len();
+            c.set_keep_copies(f.id, value).map_err(|e| Failure::from(e).at(&p))?;
+            let after = c.versions(f.id).map_err(|e| Failure::from(e).at(&p))?.len();
+            changed += 1;
+            pruned += before.saturating_sub(after);
+        }
+        report.push(KeepFile { path: p, keep_copies: value, changed: Some(differs) });
+    }
+    let kept = match value {
+        None => "every version".to_string(),
+        Some(1) => "1 earlier version per branch".to_string(),
+        Some(k) => format!("{k} earlier versions per branch"),
+    };
+    let gone = if pruned > 0 { format!("; {pruned} versions deleted") } else { String::new() };
+    let text = format!("{path}: {changed} of {} files changed to keep {kept}{gone}\n", report.len());
+    Report::new(
+        text,
+        &KeepReport { path, keep_copies: Some(value), changed: Some(changed), pruned: Some(pruned), files: report },
+    )
 }

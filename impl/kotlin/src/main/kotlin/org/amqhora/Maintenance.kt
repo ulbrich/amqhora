@@ -341,7 +341,7 @@ private fun lossy(b: ByteArray?): String = if (b == null) "null" else decodeUtf8
 
 /**
  * The upkeep of a container's file, reached through [Container.maintenance]: checking and repairing it, giving space
- * back, clean copies, deleting unused content and the canonical dump. It holds no state of its own.
+ * back, clean copies and deleting unused content. It holds no state of its own.
  */
 public class Maintenance internal constructor(private val container: Container) {
     /**
@@ -391,13 +391,6 @@ public class Maintenance internal constructor(private val container: Container) 
     /** Deletes the content that no version uses any more, also no version in the trash. */
     public fun collectGarbage(): Unit = container.change { s, _ -> s.gcBlobs() }
 
-    /**
-     * The container's state as JSON text, in the canonical form of the conformance tests (I4, `conformance/README.md`):
-     * IDs as 32 hex digits, times as Unix milliseconds, every table sorted. Meant for tests and tools that compare
-     * containers, also across implementations.
-     */
-    public fun dumpJson(): String = dump().toJson()
-
-    /** The canonical dump as values, for this library's tests. */
+    /** The canonical dump as values, for this library's tests and `org.amqhora.testing.dumpJson`. */
     internal fun dump(): Dump = container.view { it.dump() }
 }

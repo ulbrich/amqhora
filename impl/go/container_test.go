@@ -16,6 +16,7 @@ import (
 	"time"
 
 	amqhora "github.com/ulbrich/amqhora/impl/go"
+	"github.com/ulbrich/amqhora/impl/go/amqhoratest"
 )
 
 func newContainer(t *testing.T) *amqhora.Container {
@@ -264,7 +265,7 @@ func TestConcurrentUse(t *testing.T) {
 func TestInfo(t *testing.T) {
 	ctx := context.Background()
 	created := time.Date(2026, 12, 8, 10, 30, 0, 0, time.UTC)
-	c := must[*amqhora.Container](t)(amqhora.Create(ctx, amqhora.Memory, amqhora.WithClock(fixedClock(created)),
+	c := must[*amqhora.Container](t)(amqhora.Create(ctx, amqhora.Memory, amqhoratest.WithClock(fixedClock(created)),
 		amqhora.WithCreatedBy("ExampleApp 2.3.0"), amqhora.WithDocumentType("application/vnd.example.project")))
 	defer c.Close()
 	info := c.Info()

@@ -42,6 +42,7 @@ flowchart LR
 | `impl/rust/` | Rust crate (`rusqlite` with bundled SQLite, synchronous API) | Yes |
 | `impl/kotlin/` | Kotlin/JVM library (`sqlite-jdbc` with bundled SQLite, synchronous API) | Yes |
 | `cli/` | The `amqhora` command line (Rust, `clap`), on `impl/rust`; integration tests run the binary. `cli/tests/fixtures/keys/`: fixed test keys, never real ones | Yes |
+| `media-types/` | Rust crate `amqhora-media-types`: the media type that `cli/` and `amqhorad/` guess for a new file from its name, one function for both; tested and linted by `make cli-test` and `make cli-lint`, built into `cli/target` | Yes |
 | `amqhorad/` | Server for the containers of a folder over S3 (`s3s`), WebDAV (`dav-server`) and SQL (Hrana, guarded by SQLite's authorizer), on `impl/rust`; tests use the AWS SDK and plain HTTP. `amqhorad/bench/`: load test against sqld and MinIO, outside `make check` | Yes |
 | `bench/` | The same workloads timed on all four libraries (`make bench`), outside `make check`; `results.md` is the last full run | Yes, except `results.*` (`make bench`) |
 | `scripts/` | `schema-sync.sh` and `conformance-cross.sh`, called by `make` | Yes |
@@ -74,7 +75,12 @@ change together.
   and the tests can compare results exactly.
 - **Replaceable clock, ID source and random source.** With them fixed, the
   same steps give the same bytes in every language, which is what lets
-  `make conformance-cross` compare salts, nonces and ciphertexts.
+  `make conformance-cross` compare salts, nonces and ciphertexts. Tests and
+  benchmarks fix them, the Argon2id cost and get the canonical dump through
+  each library's testing entry point (`amqhora::testing` with the `testing`
+  feature, `amqhoratest`, `package:amqhora/testing.dart`,
+  `org.amqhora.testing`), so the ordinary options carry only what an app
+  needs.
 - **Checks in the library, triggers in the schema.** The libraries check
   first, so callers get an error code. The triggers and CHECK constraints
   still hold when someone writes with plain SQL: an app's own connection,
@@ -299,7 +305,7 @@ miss):
   public API usually needs a look at the app.
 - **Go:** `gofmt`, `go vet`; sentinel errors (`ErrNameTaken`) compared with
   `errors.Is`.
-- **Rust** (`impl/rust`, `cli`, `amqhorad`): `cargo fmt` (`rustfmt.toml`),
+- **Rust** (`impl/rust`, `cli`, `amqhorad`, `media-types`): `cargo fmt` (`rustfmt.toml`),
   `cargo clippy -D warnings`; a broken rule of the format is
   `Error::Format`, whose `code()` is a `Code`.
 - **Kotlin:** ktlint (`ktlint_official`, 120 columns, `.editorconfig`); run

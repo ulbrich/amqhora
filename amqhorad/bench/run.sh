@@ -17,7 +17,7 @@
 # `native` runs amqhorad on the host instead, on the host's disk, with the
 # cases of both benchmarks (SQL with streams kept open). In Docker, a sync
 # reaches only the VM's disk cache; on the host, amqhorad syncs as it would
-# in production (on macOS a full sync, --full-sync).
+# in production (on macOS a full sync, full_sync in [containers]).
 #
 # Needs Docker and cargo. It builds amqhorad and the generator (release) for
 # the host first; on a host other than Linux also for Linux, in a Rust
@@ -57,6 +57,8 @@ secs=${SECS:-10}
 limits=(--cpus 4 --memory 4g)
 key=bench
 secret=benchsecret
+# amqhorad's configuration for the runs without WAL
+no_wal=$here/no-wal.toml
 
 SQLD_IMAGE=${SQLD_IMAGE:-ghcr.io/tursodatabase/libsql-server:latest}
 MINIO_IMAGE=${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
@@ -96,21 +98,27 @@ start_minio() {
   wait_for http://127.0.0.1:19001/minio/health/live
 }
 
-start_amqhorad() { # extra flags
+start_amqhorad() { # [configuration file]
   stop
+  local mount=() config=()
+  if [ $# -gt 0 ]; then
+    mount=(-v "$1":/amqhorad.toml:ro)
+    config=(--config /amqhorad.toml)
+  fi
   docker run -d --name bench-amqhorad "${limits[@]}" -p 127.0.0.1:19000:9000 \
-    -v "$server":/usr/local/bin/amqhorad:ro "$BASE_IMAGE" \
-    amqhorad --data /data --listen 0.0.0.0:9000 --access-key $key --secret-key $secret --sql "$@" >/dev/null
+    -e AMQHORAD_ACCESS_KEY=$key -e AMQHORAD_SECRET_KEY=$secret \
+    -v "$server":/usr/local/bin/amqhorad:ro ${mount[@]+"${mount[@]}"} "$BASE_IMAGE" \
+    amqhorad --data /data --listen 0.0.0.0:9000 --sql ${config[@]+"${config[@]}"} >/dev/null
   wait_for http://127.0.0.1:19000/sql/box/v2
   # the SQL tables live in the bucket's container
   "$gen" s3 --endpoint http://127.0.0.1:19000 --key $key --secret $secret --bucket box --mode setup --size 1 >/dev/null
 }
 
-start_native() { # extra flags
+start_native() { # [configuration file]
   stop
   native_data=$(mktemp -d)
-  "$native" --data "$native_data" --listen 127.0.0.1:19000 --access-key $key --secret-key $secret --sql "$@" \
-    >/dev/null 2>&1 &
+  AMQHORAD_ACCESS_KEY=$key AMQHORAD_SECRET_KEY=$secret \
+    "$native" --data "$native_data" --listen 127.0.0.1:19000 --sql ${1:+--config "$1"} >/dev/null 2>&1 &
   native_pid=$!
   wait_for http://127.0.0.1:19000/sql/box/v2
   "$gen" s3 --endpoint http://127.0.0.1:19000 --key $key --secret $secret --bucket box --mode setup --size 1 >/dev/null
@@ -172,7 +180,7 @@ if [[ $what == sql || $what == all ]]; then
   sql_cases sqld http://127.0.0.1:18080
   start_amqhorad
   sql_cases amqhorad-wal http://127.0.0.1:19000/sql/box $secret
-  start_amqhorad --no-wal
+  start_amqhorad "$no_wal"
   sql_cases amqhorad-delete http://127.0.0.1:19000/sql/box $secret
 fi
 
@@ -182,7 +190,7 @@ if [[ $what == fair ]]; then
   sql_cases sqld http://127.0.0.1:18080
   start_amqhorad
   sql_cases amqhorad-wal http://127.0.0.1:19000/sql/box $secret
-  start_amqhorad --no-wal
+  start_amqhorad "$no_wal"
   sql_cases amqhorad-delete http://127.0.0.1:19000/sql/box $secret
   unset CLIENT
 fi
@@ -208,10 +216,10 @@ if [[ $what == mixed || $what == all ]]; then
     "$gen" sql --url http://127.0.0.1:18080 --mode setup >/dev/null
     "$gen" mixed --url http://127.0.0.1:18080 --endpoint http://127.0.0.1:19001 --key $key --secret $secret \
       --bucket box --conc $conc --secs "$msecs" --label sqld+minio
-    for flags in "" --no-wal; do
+    for config in "" "$no_wal"; do
       label=amqhorad-wal
-      [ -n "$flags" ] && label=amqhorad-delete
-      start_amqhorad $flags
+      [ -n "$config" ] && label=amqhorad-delete
+      start_amqhorad ${config:+"$config"}
       "$gen" sql --url http://127.0.0.1:19000/sql/box --token $secret --mode setup >/dev/null
       "$gen" mixed --url http://127.0.0.1:19000/sql/box --token $secret --endpoint http://127.0.0.1:19000 \
         --key $key --secret $secret --bucket box --conc $conc --secs "$msecs" --label $label

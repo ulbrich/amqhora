@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"time"
+
+	idump "github.com/ulbrich/amqhora/impl/go/internal/dump"
 )
 
 // Previews are the preview images of nodes and of the container. Get them
@@ -339,19 +341,7 @@ func (c *Container) previewRows(ctx context.Context, node ID) ([]Preview, error)
 	return found, rows.Err()
 }
 
-// DumpPreview is one preview, with its image as SHA-256 (nil if sealed while
-// locked) and size.
-type DumpPreview struct {
-	Node      string  `json:"node"`
-	MaxPx     int     `json:"max_px"`
-	MediaType string  `json:"media_type"`
-	Hash      *string `json:"hash"`
-	Size      int     `json:"size"`
-	CreatedAt int64   `json:"created_at"`
-	Sealed    bool    `json:"sealed"`
-}
-
-func (c *Container) dumpPreviews(ctx context.Context) ([]DumpPreview, error) {
+func (c *Container) dumpPreviews(ctx context.Context) ([]idump.DumpPreview, error) {
 	rows, err := c.conn.QueryContext(ctx,
 		"SELECT node_id, max_px, media_type, encryption IS NOT NULL, data, created_at FROM previews ORDER BY node_id, max_px")
 	if err != nil {
@@ -376,10 +366,11 @@ func (c *Container) dumpPreviews(ctx context.Context) ([]DumpPreview, error) {
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return nil, err
 	}
-	found := []DumpPreview{}
+	found := []idump.DumpPreview{}
 	for _, p := range stored {
-		d := DumpPreview{Node: p.Node.Hex(), MaxPx: p.MaxPx, MediaType: p.MediaType, CreatedAt: p.CreatedAt.UnixMilli(),
-			Sealed: p.Sealed, Size: len(p.Image)}
+		d := idump.DumpPreview{Node: p.Node.Hex(), MaxPx: p.MaxPx, MediaType: p.MediaType,
+			CreatedAt: p.CreatedAt.UnixMilli(),
+			Sealed:    p.Sealed, Size: len(p.Image)}
 		if p.Sealed {
 			d.Size -= sealedOverhead
 		}
