@@ -5,6 +5,9 @@ package org.amqhora
 // rows of one copy as a merge sees them, MergeLoad.kt reads them, MergeCompute.kt and MergeTreeFix.kt compute the
 // merged state and MergeApply.kt writes it.
 
+import org.sqlite.SQLiteErrorCode
+import org.sqlite.SQLiteException
+
 /** What a merge fixed; [text] is the name every implementation uses, such as `too_deep`. */
 public enum class ConflictKind(
     /**
@@ -128,7 +131,14 @@ internal fun mergeSessions(
                     val guards = i.checkMergeGuards() // CORRUPT
                     t.checkMergeChunks(m, a, b) // CORRUPT
                     beforeApply?.invoke()
-                    i.applyMerge(m, a, b, t, guards)
+                    try {
+                        i.applyMerge(m, a, b, t, guards)
+                    } catch (e: SQLiteException) {
+                        // this copy passed its CHECK constraints when it was opened to write, so a value that breaks
+                        // one came from the other copy, which a read-only open does not check (R10)
+                        if (e.resultCode != SQLiteErrorCode.SQLITE_CONSTRAINT_CHECK) throw e
+                        throw fail(Code.CORRUPT, "the other copy holds a value the schema does not allow")
+                    }
                     m.conflicts.toList()
                 }
             }

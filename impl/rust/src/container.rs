@@ -18,7 +18,7 @@ use crate::groups::Properties;
 use crate::id::Id;
 use crate::node::Kind;
 use crate::options::{AppConnectionOptions, CreateOptions, MAX_CHUNK_SIZE, OpenOptions, Sources};
-use crate::rows::{RowExt, collect};
+use crate::rows::{RowExt, check_property_row, collect};
 use crate::schema::{SCHEMA_SQL, SCHEMA_VERSION};
 use crate::sources::{Clock, IdSource, RandomSource};
 use crate::validation::{MAX_CREATED_BY_BYTES, MAX_PROPERTY_KEY_BYTES, MAX_PROPERTY_VALUE_BYTES, valid_media_type};
@@ -466,14 +466,21 @@ impl Container {
 impl Properties<'_> {
     /// The value of one app property; `None` if it is not set.
     pub fn get(&self, key: &str) -> Result<Option<String>> {
-        self.c.guard()?.row("SELECT value FROM container_properties WHERE key = ?", [key], |r| r.col(0))
+        self.c.guard()?.row("SELECT key, value FROM container_properties WHERE key = ?", [key], |r| {
+            check_property_row(&r.col::<String>(0)?, r.get_ref(1).db()?)?;
+            r.col(1)
+        })
     }
 
     /// The app's own container metadata, sorted by key.
     pub fn all(&self) -> Result<BTreeMap<String, String>> {
-        let pairs = self
-            .c
-            .view(|i| i.rows("SELECT key, value FROM container_properties", [], |r| Ok((r.col(0)?, r.col(1)?))))?;
+        let pairs = self.c.view(|i| {
+            i.rows("SELECT key, value FROM container_properties", [], |r| {
+                let key = r.col::<String>(0)?;
+                check_property_row(&key, r.get_ref(1).db()?)?;
+                Ok((key, r.col(1)?))
+            })
+        })?;
         Ok(pairs.into_iter().collect::<BTreeMap<String, String>>())
     }
 

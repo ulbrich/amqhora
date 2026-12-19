@@ -130,8 +130,22 @@ version, after it: what it writes commits with the version, or neither
 does. It works with bytes and with streams. An exception of the callback
 rolls everything back and comes through; the callback must be synchronous,
 and must not call the container (an `ArgumentError`, which fails the write
-even if the callback catches it). It returns nothing: a value reaches the
-caller through a variable the closure captures (on `AmqhoraIsolate` the
+even if the callback catches it). A statement of the callback that fails,
+refused by the guard below or failed in SQLite (a broken constraint,
+`RAISE(ABORT)` in a trigger, a full disk), fails the whole write too, even
+if the callback catches its error and carries on, and so does any error of
+`setKeepCopies`, a failed check (`NOT_FOUND`, `NOT_A_FILE`, …) included:
+every later `execute` and `setKeepCopies` is refused without running (an
+`ArgumentError`), and the write rolls back and fails with the first error
+(a `SqliteException` or `AmqhoraException` stays one), whatever the
+callback returned or threw. SQLite undoes only the failed statement, so carrying on would
+otherwise commit the version with part of its rows. A statement whose
+failure you expect is written so that it does not fail: `INSERT … ON
+CONFLICT DO NOTHING` or `DO UPDATE`. A change of the schema is refused in
+the callback, so `CREATE TABLE IF NOT EXISTS` for the app's tables belongs
+on its own connection (below). The callback returns
+nothing: a value reaches the caller through a variable the closure
+captures (on `AmqhoraIsolate` the
 callback runs on the container's isolate, so only what it writes to the
 database comes back). Its `AmqhoraWriteTransaction` names the `file` and
 the new `version`, and offers `execute(sql, parameters)` and
@@ -147,7 +161,7 @@ final version = await c.writeFrom(
 );
 ```
 
-`execute` runs one statement, on the same line in all four libraries. It may
+`execute` runs one statement, on the same line in all six libraries. It may
 read any ordinary table of the `main` database except `cache_search` and its
 shadow tables `cache_search_…`, and write only `x_…` tables and `cache_…`
 tables other than those (rule R12); `sqlite_sequence` changes only for the
@@ -163,7 +177,7 @@ form feed, carriage return) and comments after the first statement, which
 alone is compiled (compiling a `PRAGMA` after it would already apply it).
 In front of it, white space is what SQLite's tokenizer skips: a vertical
 tab only after one of those characters. Parameters are positional only
-(`?` and `?NNN`; a named one such as `:a`, `@a` or `$a` is refused), and
+(`?` and `?NNN`; a named one such as `:a`, `@a`, `$a` or `#a` is refused), and
 the statement must get as many values as it takes, each of a kind SQLite
 can bind. Anything else is an `ArgumentError`
 before it runs, and the whole write fails with it and changes nothing, even
@@ -177,11 +191,9 @@ lists it, with the subprograms of triggers and foreign key actions: the
 tables it opens, by their root pages, and its opcodes. A view leaves no trace
 there, so a name of a view in the statement, or in a trigger it runs, is
 refused (also as a column name or an alias, and as a string literal where
-SQLite takes one for a name: `FROM 'v'`). If SQLite rolls back
-the whole transaction after an error (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a
-full disk), the write fails with that error, also if the callback catches
-it; every later `execute` and `setKeepCopies` is refused (an
-`ArgumentError`), and the write then fails with the refusal.
+SQLite takes one for a name: `FROM 'v'`). A table that does not exist
+is found while the statement is compiled, so it is an `ArgumentError` too,
+as is any other statement SQLite cannot compile.
 
 Opcode names, flag bits and the shape of a recursive query in `EXPLAIN` are
 SQLite internals that a release may change. So on its first statement in an
@@ -243,9 +255,15 @@ canonical form of the conformance tests.
 it reads its stream, an import before it reads the archive or folder. That
 includes `search.query`, which writes its index,
 and `repair`, `collectGarbage` and `compact`; reading, `check`, `unlock` and
-`lock` work. The file itself is never written, but in WAL mode SQLite
+`lock` work, and `openAppDatabase` opens a read-only connection (`wal:
+true` is a `StateError`). The file itself is never written, but in WAL mode SQLite
 creates its `-wal` and `-shm` files if they are missing, and closing leaves
-the file in WAL mode (rule R6 would need a write).
+the file in WAL mode (rule R6 would need a write). SQLite does not check
+CHECK constraints on a read-only connection, so the open lets a row through
+whose values lie outside the schema's; every read that touches such a value
+(nodes, versions, content, properties, previews, signatures, keys, the
+register of extension tables, and the other copy in `merge`) throws
+`CORRUPT`.
 
 `requireLimits: true` makes the open throw `UnsupportedError` before
 reading the file when the SQLite library cannot set the length limits of
@@ -435,8 +453,8 @@ connection"](../../SPECIFICATION.md#extensions).
   system's package manager (`brew install libsodium`, `apt install
   libsodium23`) or bundle it with the app and load it with `Sodium.open`.
 - **Hashing** uses the system's library where there is one (CommonCrypto on
-  macOS and iOS, OpenSSL's `libcrypto` on Linux and Android), else libsodium,
-  else `package:crypto`. The choice is made once, on first use.
+  macOS and iOS, OpenSSL's `libcrypto` on Linux and Android, CNG's `bcrypt`
+  on Windows), else libsodium, else `package:crypto`. The choice is made once, on first use.
 - **SQLite.** Use the library `package:sqlite3` downloads, the one this
   package is built and tested with: SQLite 3.54 with `sqlite3` 3.9. Another
   release, or the system's library (`source: system` in the app's hook
@@ -473,18 +491,19 @@ straightforward algorithms that the merge's faster ones are compared with.
 [`example/`](example/README.md) is **Amqhora Browser**, a Flutter app (state
 with Riverpod) that opens a container from a bundled example, a file or a
 URL, and shows its folder tree, the version tree of every file, previews and
-metadata. It opens every container read-only on an `AmqhoraIsolate`.
+metadata. It opens every container read-only on an `AmqhoraIsolate` and
+never unlocks one, so it shows sealed names and content as sealed.
 `example/bin/amqhora_cli.dart` shows the API on the command line.
 
 ## Working on this library
 
-This library is one of four that must behave identically. What an
+This library is one of six that must behave identically. What an
 operation does, which checks it runs and in which order, and which error it
 reports are defined by the Lean model in [`../../spec/`](../../spec/README.md)
-and fixed by the conformance tests; change the model first, then all four
+and fixed by the conformance tests; change the model first, then all six
 libraries ([CLAUDE.md](../../CLAUDE.md), "Changing behaviour: spec first").
 Speed, internals and platform details are this library's own.
 [CLAUDE.md](../../CLAUDE.md), "Where things live", maps each subject to its
-file here and in the other three.
+file here and in the other five.
 
 Licence: MIT or Apache-2.0, at your option.

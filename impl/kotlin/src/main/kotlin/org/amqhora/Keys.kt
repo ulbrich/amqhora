@@ -331,9 +331,11 @@ internal class Wrapping(val id: Id, val keyId: ByteArray, val kdf: Kdf, val para
  * reads them in a read transaction and runs Argon2id after it, so that no lock is held while it runs.
  */
 internal fun Session.wrappings(): List<Wrapping> {
-    val cols = listOf("id", "key_id", "kdf", "kdf_params", "wrapped_key")
+    val cols = listOf("id", "key_id", "kdf", "kdf_params", "wrapped_key", "label")
     val all =
         rows(cols, "FROM encryption_keys ORDER BY id") { r ->
+            val kdf = Kdf.parse(r.text(2))
+            checkKeyRow(r.blob(1), kdf, r.value(3), r.value(5))
             // as bytes: only a password reads the parameters
             val params =
                 when (val v = r.value(3)) {
@@ -341,9 +343,7 @@ internal fun Session.wrappings(): List<Wrapping> {
                     is SqlValue.Text -> v.bytes
                     else -> throw fail(Code.CORRUPT, "kdf_params is not text")
                 }
-            val keyId = r.blob(1)
-            if (keyId.size != KEY_ID_SIZE) throw fail(Code.CORRUPT, "a key ID has ${keyId.size} bytes")
-            Wrapping(r.id(0), keyId, Kdf.parse(r.text(2)), params, r.blob(4))
+            Wrapping(r.id(0), r.blob(1), kdf, params, r.blob(4))
         }
     if (all.isEmpty()) throw fail(Code.NOT_ENCRYPTED, "the container has no key")
     return all
@@ -391,10 +391,11 @@ internal fun findKey(all: List<Wrapping>, secret: Secret): Pair<DataKey, Wrappin
 
 /** The passwords and keys that unlock the container, by ID. */
 internal fun Session.keyInfos(): List<KeyInfo> {
-    val cols = listOf("id", "key_id", "kdf", "label", "created_at")
+    val cols = listOf("id", "key_id", "kdf", "label", "created_at", "kdf_params")
     return rows(cols, "FROM encryption_keys ORDER BY id") { r ->
         val keyId = r.blob(1)
-        if (keyId.size != KEY_ID_SIZE) throw fail(Code.CORRUPT, "a key ID has ${keyId.size} bytes")
-        KeyInfo(r.id(0), Id.of(keyId), Kdf.parse(r.text(2)), r.textOrNull(3), r.long(4))
+        val kdf = Kdf.parse(r.text(2))
+        checkKeyRow(keyId, kdf, r.value(5), r.value(3))
+        KeyInfo(r.id(0), Id.of(keyId), kdf, r.textOrNull(3), r.long(4))
     }
 }

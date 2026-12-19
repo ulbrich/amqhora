@@ -1,7 +1,8 @@
 # The configuration file of amqhorad, given with --config FILE (or
 # AMQHORAD_CONFIG). Every key is optional: one left out keeps the default
 # shown here. An unknown key, or a value of the wrong type, stops the server
-# at start-up with the key's name. See amqhorad/README.md, "Options".
+# at start-up with the key's name. See amqhorad/README.md, "The
+# configuration file".
 
 # Serve without keys: anyone who reaches the address may read and write
 # every bucket. Needed when neither AMQHORAD_ACCESS_KEY and
@@ -41,12 +42,12 @@ readers = 4
 # protection from then on.
 allow_plain = false
 
-# What WebDAV does with the files macOS writes for itself next to what
-# Finder copies: `._NAME` (Finder tags, the quarantine flag, the download
-# address), `.DS_Store` and the like. "discard" keeps them in memory for the
-# account that wrote them, for a short time after each write, and never in
-# a container; "keep" stores them like any file. A name the container
-# already holds stays an ordinary file.
+# WebDAV (served unless --dav false): what it does with the files macOS
+# writes for itself next to what Finder copies: `._NAME` (Finder tags, the
+# quarantine flag, the download address), `.DS_Store` and the like.
+# "discard" keeps them in memory for the account that wrote them, for a
+# short time after each write, and never in a container; "keep" stores them
+# like any file. A name the container already holds stays an ordinary file.
 [dav]
 macos_metadata = "discard"
 # How long one stays in memory after its last write; at least 1.
@@ -57,6 +58,14 @@ macos_metadata_seconds = 300
 # one, the empty version goes to the version trash, so that the history
 # begins with the content. 0 keeps every empty version.
 placeholder_seconds = 60
+
+# Build artefacts and documentation as static pages, read-only and without
+# keys, at /artefacts/BUCKET/: the buckets named here, or matching a pattern
+# ending in * ("ci-*"), "*" for all. Encrypted buckets are refused (403).
+# Empty, the endpoint serves nothing. See "Artefacts over HTTP" in the
+# README.
+[artefacts]
+buckets = []
 
 # The limits of SQL (served with --sql); each is at least 1.
 [sql]

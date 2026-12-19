@@ -328,9 +328,9 @@ internal fun Session.storeBlob(hash: ContentHash, size: Long, source: ContentSou
  * (`UNSUPPORTED_VERSION`), and the key for sealed content (`LOCKED`).
  */
 internal fun Session.blobOf(v: Version): Boolean {
-    val cols = listOf("compression IS NOT NULL", "encryption IS NOT NULL")
+    val cols = listOf("compression", "encryption")
     val (compressed, sealed) =
-        row(cols, "FROM blobs WHERE hash = ?", v.hash) { it.bool(0) to it.bool(1) }
+        row(cols, "FROM blobs WHERE hash = ?", v.hash) { it.compressed(0) to it.sealed(1) }
             ?: throw fail(Code.CORRUPT, "the content of version ${v.id} is missing")
     if (compressed) {
         throw fail(Code.UNSUPPORTED_VERSION, "compressed content needs a newer version of this library")

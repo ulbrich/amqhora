@@ -104,8 +104,8 @@ func Create(ctx context.Context, path string, opts ...CreateOption) (*Container,
 	if len(o.createdBy) > maxCreatedByBytes || !utf8.ValidString(o.createdBy) {
 		return nil, invalidArgument("created-by is longer than %d bytes or not valid UTF-8", maxCreatedByBytes)
 	}
-	if o.documentType != "" && !ValidMediaType(o.documentType) {
-		return nil, invalidArgument("document type %q is not a media type", o.documentType)
+	if o.documentType != nil && !ValidMediaType(*o.documentType) {
+		return nil, invalidArgument("document type %q is not a media type", *o.documentType)
 	}
 	if path != Memory {
 		// O_EXCL: fails if the file exists, also when another process creates it now
@@ -443,8 +443,8 @@ func (c *Container) initialize(ctx context.Context, o createOptions) error {
 		"created_by":         o.createdBy,
 		"chunk_size":         strconv.Itoa(o.chunkSize),
 	}
-	if o.documentType != "" {
-		meta["document_type"] = o.documentType
+	if o.documentType != nil {
+		meta["document_type"] = *o.documentType
 	}
 	// No effect inside a transaction, so before it; the schema repeats it.
 	// Create always starts from a new database, where it takes effect.
@@ -716,7 +716,8 @@ func (g Properties) All(ctx context.Context) (map[string]string, error) {
 		return nil, err
 	}
 	defer unlock()
-	return stringMap(c.conn.QueryContext(ctx, "SELECT key, value FROM container_properties"))
+	rows, err := c.conn.QueryContext(ctx, "SELECT key, value FROM container_properties")
+	return propertyMap("container_properties", rows, err)
 }
 
 // Get returns the value of one app property; ok is false if it is not set.
@@ -733,6 +734,9 @@ func (g Properties) Get(ctx context.Context, key string) (value string, ok bool,
 	}
 	if err == nil {
 		err = storedText(value)
+	}
+	if err == nil {
+		err = checkPropertyRow("container_properties", key, value)
 	}
 	if err != nil {
 		return "", false, err
@@ -1024,6 +1028,21 @@ func stringMap(rows *sql.Rows, err error) (map[string]string, error) {
 		m[k] = v
 	}
 	return m, rows.Err()
+}
+
+// propertyMap is stringMap for the properties of table, each checked
+// (checkPropertyRow).
+func propertyMap(table string, rows *sql.Rows, err error) (map[string]string, error) {
+	m, err := stringMap(rows, err)
+	for k, v := range m {
+		if err == nil {
+			err = checkPropertyRow(table, k, v)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 func millis(ms int64) time.Time { return time.UnixMilli(ms).UTC() }

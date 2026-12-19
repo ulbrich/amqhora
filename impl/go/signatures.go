@@ -329,7 +329,8 @@ func (c *Container) addSignature(ctx context.Context, sid ID, version *ID, pub, 
 
 func (c *Container) signatures(ctx context.Context, where string, args ...any) ([]Signature, error) {
 	rows, err := c.conn.QueryContext(ctx,
-		"SELECT id, version_id, scheme, signer, public_key, payload, signature, created_at FROM signatures "+where, args...)
+		"SELECT id, scope, version_id, scheme, signer, public_key, payload, signature, created_at FROM signatures "+where,
+		args...)
 	if err != nil {
 		return nil, err
 	}
@@ -338,9 +339,14 @@ func (c *Container) signatures(ctx context.Context, where string, args ...any) (
 	for rows.Next() {
 		var g Signature
 		var id, version []byte
+		var scope string
 		var signer sql.NullString
 		var created int64
-		if err := rows.Scan(&id, &version, &g.Scheme, &signer, &g.PublicKey, &g.Payload, &g.Signature, &created); err != nil {
+		if err := rows.Scan(&id, &scope, &version, &g.Scheme, &signer, &g.PublicKey, &g.Payload, &g.Signature,
+			&created); err != nil {
+			return nil, err
+		}
+		if err := checkSignatureRow(scope, g.Scheme, version, signer, g.PublicKey, g.Signature); err != nil {
 			return nil, err
 		}
 		if g.ID, err = idFromBytes(id); err != nil {

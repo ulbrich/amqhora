@@ -76,9 +76,13 @@ class TreePane extends ConsumerWidget {
                         ],
                       ),
                       title: Text(
-                        n.name,
+                        displayName(n),
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: muted, decoration: n.isDeleted ? TextDecoration.lineThrough : null),
+                        style: TextStyle(
+                          color: muted,
+                          decoration: n.isDeleted ? TextDecoration.lineThrough : null,
+                          fontStyle: n.isNameSealed ? FontStyle.italic : null,
+                        ),
                       ),
                       trailing: _Badges(row: row, color: muted),
                       onTap: () {

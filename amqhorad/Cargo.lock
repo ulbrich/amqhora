@@ -74,6 +74,7 @@ dependencies = [
  "hex",
  "hmac",
  "http",
+ "httpdate",
  "md-5 0.10.6",
  "reqwest",
  "rusqlite",

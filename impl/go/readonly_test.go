@@ -184,3 +184,25 @@ func TestReadOnlySearch(t *testing.T) {
 		t.Fatalf("search: %v", err)
 	}
 }
+
+// PRAGMA quick_check, which open runs, checks CHECK constraints only on a
+// connection that may write: a read-only open does not find a broken one
+// (SPECIFICATION R10).
+func TestReadOnlyOpenSkipsCheckConstraints(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "r.amqhora")
+	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a.txt"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("hello")), amqhora.WithMediaType("text/plain")))
+	check(t, c.Close())
+	db := must[*sql.DB](t)(sql.Open("sqlite", path))
+	db.SetMaxOpenConns(1) // the pragma holds for its connection
+	must[sql.Result](t)(db.ExecContext(ctx, "PRAGMA ignore_check_constraints = 1"))
+	must[sql.Result](t)(db.ExecContext(ctx, "UPDATE blobs SET size = -1"))
+	check(t, db.Close())
+	if _, err := amqhora.Open(ctx, path); !errors.Is(err, amqhora.ErrCorrupt) {
+		t.Fatalf("open: %v, want CORRUPT", err)
+	}
+	r := must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.ReadOnly()))
+	check(t, r.Close())
+}

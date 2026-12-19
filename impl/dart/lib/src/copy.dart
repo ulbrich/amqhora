@@ -128,12 +128,26 @@ extension _Copy on AmqhoraContainer {
   }
 
   /// What a copy of [id] copies: the node and everything below it that is not
-  /// soft-deleted, a folder before what is inside it, children by ID.
-  List<AmqhoraNode> _copyPlan(NodeId id) => [
-    _existing(id),
-    for (final row in _select('SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL ORDER BY id', [
-      id.bytes,
-    ]))
-      ..._copyPlan(_id(row['id'])),
-  ];
+  /// soft-deleted, a folder before what is inside it, children by ID. It
+  /// walks without recursion, so a tree of any depth fits, and a node it
+  /// reaches twice is a cycle in a damaged file: `CORRUPT`.
+  List<AmqhoraNode> _copyPlan(NodeId id) {
+    final plan = <AmqhoraNode>[];
+    final seen = <NodeId>{};
+    final todo = [id];
+    while (todo.isNotEmpty) {
+      final next = todo.removeLast();
+      _ensure(seen.add(next), AmqhoraErrorCode.corrupt, 'Node $next is inside itself');
+      plan.add(_existing(next));
+      final children = [
+        for (final row in _select('SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL ORDER BY id', [
+          next.bytes,
+        ]))
+          _id(row['id']),
+      ];
+      // the first child on top: the plan lists children by ID
+      todo.addAll(children.reversed);
+    }
+    return plan;
+  }
 }

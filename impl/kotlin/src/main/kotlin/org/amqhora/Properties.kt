@@ -19,6 +19,7 @@ public class Properties internal constructor(private val container: Container) {
     public fun all(): Map<String, String> = container.view { s ->
         val pairs =
             s.rows(listOf("key", "value"), "FROM container_properties ORDER BY key") {
+                checkPropertyRow(it.text(0), it.value(1))
                 it.text(0) to it.text(1)
             }
         LinkedHashMap<String, String>().apply { putAll(pairs) }

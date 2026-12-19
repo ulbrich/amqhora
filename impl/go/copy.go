@@ -230,22 +230,33 @@ func planHeight(plan []copied) int {
 
 // copyPlan returns what a copy of id copies: the node and everything below it
 // that is not soft-deleted, a folder before what is inside it, children by ID.
+// It walks without recursion, so a tree of any depth fits, and a node it
+// reaches twice is a cycle in a damaged file: ErrCorrupt.
 func (c *Container) copyPlan(ctx context.Context, id ID) ([]Node, error) {
-	n, err := c.existing(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	children, err := c.selectIDs(ctx, "SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL ORDER BY id", id[:])
-	if err != nil {
-		return nil, err
-	}
-	plan := []Node{n}
-	for _, child := range children {
-		below, err := c.copyPlan(ctx, child)
+	var plan []Node
+	seen := map[ID]bool{}
+	todo := []ID{id}
+	for len(todo) > 0 {
+		next := todo[len(todo)-1]
+		todo = todo[:len(todo)-1]
+		if seen[next] {
+			return nil, fail(CodeCorrupt, "node %s is inside itself", next)
+		}
+		seen[next] = true
+		n, err := c.existing(ctx, next)
 		if err != nil {
 			return nil, err
 		}
-		plan = append(plan, below...)
+		plan = append(plan, n)
+		children, err := c.selectIDs(ctx, "SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL ORDER BY id",
+			next[:])
+		if err != nil {
+			return nil, err
+		}
+		// the first child on top: the plan lists children by ID
+		for i := len(children) - 1; i >= 0; i-- {
+			todo = append(todo, children[i])
+		}
 	}
 	return plan, nil
 }

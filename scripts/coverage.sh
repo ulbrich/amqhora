@@ -5,7 +5,7 @@
 #
 #   COVERAGE_MIN=90       the threshold for the list of files
 #   COVERAGE_STRICT=1     fail when a file is below COVERAGE_MIN
-#   COVERAGE_PARTS="..."  the parts to measure, from: go rust cli media-types amqhorad dart kotlin
+#   COVERAGE_PARTS="..."  the parts to measure, from: go rust cli media-types amqhorad dart kotlin typescript elixir
 #
 # Each part counts only its own source files: cli's report leaves out
 # impl/rust and media-types/, which it builds as path dependencies.
@@ -18,7 +18,7 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 out=$root/coverage
 min=${COVERAGE_MIN:-90}
-parts=${COVERAGE_PARTS:-go rust cli media-types amqhorad dart kotlin}
+parts=${COVERAGE_PARTS:-go rust cli media-types amqhorad dart kotlin typescript elixir}
 mkdir -p "$out"
 
 failed=""
@@ -82,8 +82,23 @@ measure() {
         ./gradlew --no-daemon jacocoTestReport -x test &&
           cp build/reports/jacoco/test/jacocoTestReport.xml "$out/kotlin.xml" && exit $tests)
       ;;
+    typescript)
+      # Node's own coverage (V8 blocks), which counts every line of a source
+      # file, blank and comment lines too; its paths are relative to the package
+      (cd impl/typescript &&
+        node --test --experimental-test-coverage --test-coverage-include='src/**' \
+          --test-reporter=dot --test-reporter-destination=stdout \
+          --test-reporter=lcov --test-reporter-destination="$out/typescript.node.lcov" 'test/**/*.test.ts'; tests=$?
+        sed "s|^SF:\([^/]\)|SF:$root/impl/typescript/\1|" "$out/typescript.node.lcov" >"$out/typescript.lcov" &&
+          rm -f "$out/typescript.node.lcov" && exit $tests)
+      ;;
+    elixir)
+      # Mix's cover; test/support/cover_lcov.ex also writes LCOV, with the
+      # tests that ran when one fails
+      (cd impl/elixir && mix deps.get >/dev/null && AMQHORA_LCOV="$out/elixir.lcov" mix test --cover)
+      ;;
     *)
-      echo "unknown part '$1' (from: go rust cli media-types amqhorad dart kotlin)"
+      echo "unknown part '$1' (from: go rust cli media-types amqhorad dart kotlin typescript elixir)"
       return 1
       ;;
   esac
@@ -99,6 +114,8 @@ report() {
     amqhorad) echo "amqhorad:lcov:coverage/amqhorad.lcov:amqhorad/src" ;;
     dart) echo "dart:lcov:coverage/dart.lcov:impl/dart/lib" ;;
     kotlin) echo "kotlin:jacoco:coverage/kotlin.xml:impl/kotlin/src/main/kotlin" ;;
+    typescript) echo "typescript:lcov:coverage/typescript.lcov:impl/typescript/src" ;;
+    elixir) echo "elixir:lcov:coverage/elixir.lcov:impl/elixir/lib" ;;
   esac
 }
 

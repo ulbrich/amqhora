@@ -7,7 +7,7 @@ use crate::encryption::{CIPHER, DataKey, key_if, seal_context};
 use crate::error::{Code, Db, Result};
 use crate::groups::Previews;
 use crate::id::Id;
-use crate::rows::{RowExt, blob};
+use crate::rows::{RowExt, blob, check_preview, sealed_col};
 
 /// The smallest size of a preview's longest side, in pixels.
 pub const MIN_PREVIEW_PX: u32 = 16;
@@ -274,17 +274,17 @@ impl Inner {
 
     /// The previews a query selects, as stored.
     pub(crate) fn previews_where(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<Preview>> {
-        let sql = format!(
-            "SELECT node_id, max_px, media_type, encryption IS NOT NULL, data, created_at FROM previews {filter}"
-        );
+        let sql = format!("SELECT node_id, max_px, media_type, encryption, data, created_at FROM previews {filter}");
         self.rows(&sql, args, |r| {
+            let media_type: String = r.col(2)?;
+            check_preview(r.col(1)?, &media_type)?;
             Ok(Preview {
                 node: r.col(0)?,
                 max_px: r.col(1)?,
-                media_type: r.col(2)?,
+                media_type,
                 image: blob(r.get_ref(4).db()?)?.to_vec(),
                 created_at: r.col(5)?,
-                sealed: r.col(3)?,
+                sealed: sealed_col(r, 3)?,
             })
         })
     }

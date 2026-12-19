@@ -58,6 +58,27 @@ class ReadOnlyTest {
     }
 
     /**
+     * `PRAGMA quick_check`, which open runs, checks CHECK constraints only on a connection that may write: a
+     * read-only open does not find a broken one (SPECIFICATION R10).
+     */
+    @Test
+    fun aReadOnlyOpenSkipsCheckConstraints() {
+        val path = tempPath("r.amqhora")
+        Container.create(path).use { c ->
+            val f = c.createFile(Id.ROOT, "a")
+            c.write(f, "hello".toByteArray(), VersionOptions(mediaType = "text/plain"))
+        }
+        DriverManager.getConnection("jdbc:sqlite:$path").use { conn ->
+            conn.createStatement().use { st ->
+                st.execute("PRAGMA ignore_check_constraints = 1")
+                st.execute("UPDATE blobs SET size = -1")
+            }
+        }
+        assertCode(Code.CORRUPT) { Container.open(path) }
+        Container.open(path, readOnly).close()
+    }
+
+    /**
      * An import into a read-only container fails with SQLite's read-only error first: before the target is checked
      * and before the archive or folder is read, so a missing source, one that is no archive and a valid one fail
      * alike.

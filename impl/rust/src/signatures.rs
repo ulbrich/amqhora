@@ -15,7 +15,7 @@ use crate::encryption::mac;
 use crate::error::{Code, Db, Error, Result, fail, fail_at};
 use crate::groups::Signatures;
 use crate::id::{ContentHash, Id, OptionSql, to_hex};
-use crate::rows::{Column, RowExt};
+use crate::rows::{Column, RowExt, check_signature};
 use crate::validation::MAX_CREATED_BY_BYTES;
 
 /// What [`Signatures::verify`] finds.
@@ -360,17 +360,21 @@ impl Inner {
 
     fn signatures(&self, filter: &str, args: impl rusqlite::Params) -> Result<Vec<Signature>> {
         let sql = format!(
-            "SELECT id, version_id, scheme, signer, public_key, payload, signature, created_at FROM signatures {filter}"
+            "SELECT id, version_id, scheme, signer, public_key, payload, signature, created_at, scope FROM signatures \
+             {filter}"
         );
         self.rows(&sql, args, |r| {
+            let (key, signature): (Option<Vec<u8>>, Vec<u8>) = (r.col(4)?, r.col(6)?);
+            let (scope, scheme): (String, String) = (r.col(8)?, r.col(2)?);
+            check_signature(&scope, r.col(1)?, &scheme, r.get_ref(3).db()?, key.as_deref(), &signature)?;
             Ok(Signature {
                 id: r.col(0)?,
                 version: r.col(1)?,
                 scheme: r.col(2)?,
                 signer: r.col::<Option<String>>(3)?.filter(|s| !s.is_empty()),
-                public_key: r.col(4)?,
+                public_key: key,
                 payload: r.col(5)?,
-                signature: r.col(6)?,
+                signature,
                 created_at: r.col(7)?,
             })
         })

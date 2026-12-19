@@ -7,7 +7,7 @@ use crate::container::{Inner, check_property};
 use crate::error::{Code, Db, Result};
 use crate::groups::{Extensions, NodeProperties};
 use crate::id::Id;
-use crate::rows::RowExt;
+use crate::rows::{RowExt, check_extension, check_property_row};
 
 /// Recommended property key (README 2.8): a human title in one line, when
 /// the name is not enough. The recommended keys are for
@@ -49,9 +49,12 @@ impl NodeProperties<'_> {
         self.c.view(|i| {
             i.existing(node)?;
             i.row(
-                "SELECT value FROM node_properties WHERE node_id = ? AND key = ? AND typeof(value) = 'text'",
+                "SELECT key, value FROM node_properties WHERE node_id = ? AND key = ? AND typeof(value) = 'text'",
                 params![node, key],
-                |r| r.col(0),
+                |r| {
+                    check_property_row(&r.col::<String>(0)?, r.get_ref(1).db()?)?;
+                    r.col(1)
+                },
             )
         })
     }
@@ -65,7 +68,11 @@ impl NodeProperties<'_> {
             i.rows(
                 "SELECT key, value FROM node_properties WHERE node_id = ? AND typeof(value) = 'text'",
                 [node.sql()],
-                |r| Ok((r.col::<String>(0)?, r.col::<String>(1)?)),
+                |r| {
+                    let key = r.col::<String>(0)?;
+                    check_property_row(&key, r.get_ref(1).db()?)?;
+                    Ok((key, r.col::<String>(1)?))
+                },
             )
         })?;
         Ok(pairs.into_iter().collect())
@@ -221,7 +228,9 @@ impl Inner {
 
     fn extensions(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<Extension>> {
         self.rows(&format!("SELECT name, purpose, owner, changed_at FROM extension_tables{filter}"), params, |r| {
-            Ok(Extension { name: r.col(0)?, purpose: r.col(1)?, owner: r.col(2)?, changed_at: r.col(3)? })
+            let (name, purpose, owner): (String, String, Option<String>) = (r.col(0)?, r.col(1)?, r.col(2)?);
+            check_extension(&name, &purpose, owner.as_deref())?;
+            Ok(Extension { name, purpose, owner, changed_at: r.col(3)? })
         })
     }
 }

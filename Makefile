@@ -1,4 +1,4 @@
-.PHONY: help setup doctor check test schema-sync schema-check schema-lock spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall amqhorad-lint amqhorad-test amqhorad-build amqhorad-litmus kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench coverage clean
+.PHONY: help setup doctor check test schema-sync schema-check schema-lock spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall amqhorad-lint amqhorad-test amqhorad-build amqhorad-install amqhorad-uninstall amqhorad-litmus kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench coverage clean
 
 default: help
 
@@ -6,7 +6,7 @@ help:
 	@echo "Amqhora"
 	@perl -nle'print $& if m{^[a-zA-Z0-9_-]+:.*?## .*$$}' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
 
-setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-versions), Lean via elan (spec/lean-toolchain); Rust via rustup (rust-toolchain.toml) with LLVM's tools and cargo-llvm-cov (make coverage); checks for a JDK 21 (Kotlin) and libsodium
+setup: ## Install the pinned toolchains: Dart, Go, Flutter, Erlang, Elixir and Node.js via asdf (.tool-versions), Lean via elan (spec/lean-toolchain); Rust via rustup (rust-toolchain.toml) with LLVM's tools and cargo-llvm-cov (make coverage); checks for a JDK 21 (Kotlin) and libsodium
 	@command -v asdf >/dev/null 2>&1 || { echo "asdf is missing: https://asdf-vm.com/guide/getting-started.html"; exit 1; }
 	asdf plugin add dart >/dev/null 2>&1 || true
 	asdf install dart
@@ -14,6 +14,14 @@ setup: ## Install the pinned toolchains: Dart, Go and Flutter via asdf (.tool-ve
 	asdf install golang
 	asdf plugin add flutter >/dev/null 2>&1 || true
 	asdf install flutter
+	asdf plugin add nodejs >/dev/null 2>&1 || true
+	asdf install nodejs
+	@# asdf builds Erlang from source (kerl): needs a C compiler and OpenSSL, not Java, wxWidgets or ODBC
+	asdf plugin add erlang >/dev/null 2>&1 || true
+	KERL_CONFIGURE_OPTIONS="$${KERL_CONFIGURE_OPTIONS:---without-javac --without-wx --without-odbc}" asdf install erlang
+	asdf plugin add elixir >/dev/null 2>&1 || true
+	asdf install elixir
+	mix local.hex --force --if-missing && mix local.rebar --force --if-missing
 	@if ! command -v elan >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then \
 	  echo "Installing elan (the Lean version manager) with Homebrew"; \
 	  brew install elan-init; \
@@ -45,6 +53,9 @@ doctor: ## Show the versions of all tools this repository uses
 	@printf "%-10s %s\n" dart "`command -v dart >/dev/null 2>&1 && dart --version 2>&1 | head -1 || echo missing`"
 	@printf "%-10s %s\n" go "`command -v go >/dev/null 2>&1 && go version || echo missing`"
 	@printf "%-10s %s\n" flutter "`command -v flutter >/dev/null 2>&1 && flutter --version 2>/dev/null | head -1 || echo missing`"
+	@printf "%-10s %s\n" node "`node --version 2>/dev/null || echo missing`"
+	@printf "%-10s %s\n" erlang "`erl -noshell -eval 'io:format(\"OTP ~s~n\", [erlang:system_info(otp_release)]), halt().' 2>/dev/null || echo missing`"
+	@printf "%-10s %s\n" elixir "`elixir --version 2>/dev/null | tail -1 || echo missing`"
 	@printf "%-10s %s\n" cargo "`cargo --version 2>/dev/null || echo missing`"
 	@printf "%-10s %s\n" llvm-cov "`cargo llvm-cov --version 2>/dev/null || echo 'missing (make coverage): cargo install cargo-llvm-cov'`"
 	@printf "%-10s %s\n" llvm-tools "`rustup component list --installed 2>/dev/null | grep '^llvm-tools' || echo 'missing (make coverage): rustup component add llvm-tools-preview'`"
@@ -56,9 +67,12 @@ doctor: ## Show the versions of all tools this repository uses
 	@printf "%-10s %s (pinned: %s)\n" "dart pin" "`sed -n 's/^dart //p' .tool-versions`" ".tool-versions"
 	@printf "%-10s %s (pinned: %s)\n" "go pin" "`sed -n 's/^golang //p' .tool-versions`" ".tool-versions"
 	@printf "%-10s %s (pinned: %s)\n" "flutter pin" "`sed -n 's/^flutter //p' .tool-versions`" ".tool-versions"
+	@printf "%-10s %s (pinned: %s)\n" "node pin" "`sed -n 's/^nodejs //p' .tool-versions`" ".tool-versions"
+	@printf "%-10s %s (pinned: %s)\n" "erlang pin" "`sed -n 's/^erlang //p' .tool-versions`" ".tool-versions"
+	@printf "%-10s %s (pinned: %s)\n" "elixir pin" "`sed -n 's/^elixir //p' .tool-versions`" ".tool-versions"
 	@printf "%-10s %s (pinned: %s)\n" "rust pin" "`sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml`" "rust-toolchain.toml"
 
-check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test amqhorad-lint amqhorad-test kotlin-lint kotlin-test conformance-cross example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin, the command line, the server and the example app
+check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test amqhorad-lint amqhorad-test kotlin-lint kotlin-test elixir-lint elixir-test typescript-lint typescript-test conformance-cross example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin, Elixir, TypeScript, the command line, the server and the example app
 
 test: check
 
@@ -130,8 +144,9 @@ cli-test: ## Run the amqhora command line's tests against the built binary, and 
 cli-build: ## Build the amqhora command line (release) into cli/target/release/amqhora
 	cd cli && cargo build --release --locked
 
-# where cli-install puts the command line: PREFIX/bin. A copy of the release
-# build, not `cargo install`, which would leave its records in PREFIX too.
+# where cli-install and amqhorad-install put their binary: PREFIX/bin. A copy
+# of the release build, not `cargo install`, which would leave its records in
+# PREFIX too.
 PREFIX ?= $(HOME)
 
 cli-install: cli-build ## Install the amqhora command line into ~/bin, or PREFIX/bin with PREFIX=...
@@ -152,6 +167,14 @@ amqhorad-test: ## Run the amqhorad server's tests: S3 through the AWS SDK, WebDA
 amqhorad-build: ## Build the amqhorad server (release) into amqhorad/target/release/amqhorad
 	cd amqhorad && cargo build --release --locked
 
+amqhorad-install: amqhorad-build ## Install the amqhorad server into ~/bin, or PREFIX/bin with PREFIX=...
+	install -d "$(PREFIX)/bin"
+	install -m 755 amqhorad/target/release/amqhorad "$(PREFIX)/bin/amqhorad"
+	@case ":$$PATH:" in *":$(PREFIX)/bin:"*) ;; *) echo "note: $(PREFIX)/bin is not on PATH";; esac
+
+amqhorad-uninstall: ## Remove the amqhorad server installed by amqhorad-install (same PREFIX)
+	rm -f "$(PREFIX)/bin/amqhorad"
+
 amqhorad-litmus: ## Run the WebDAV test suite litmus against amqhorad and write amqhorad/litmus/results.txt (needs litmus: amqhorad/README.md); not part of check
 	amqhorad/litmus/run.sh
 
@@ -160,6 +183,38 @@ kotlin-lint: ## Check the Kotlin library's formatting with ktlint (warnings are 
 
 kotlin-test: ## Run the Kotlin tests, including the conformance tests
 	cd impl/kotlin && ./gradlew --no-daemon test
+
+.PHONY: elixir-get elixir-lint elixir-test
+
+elixir-get: ## Fetch the Elixir package's pinned dependencies (mix.lock)
+	cd impl/elixir && mix deps.get
+
+elixir-lint: elixir-get ## Check the Elixir package's formatting and compile it with warnings as errors
+	cd impl/elixir && mix format --check-formatted
+	cd impl/elixir && MIX_ENV=test mix compile --force --warnings-as-errors
+
+elixir-test: elixir-get ## Run the Elixir tests, including all conformance tests
+	cd impl/elixir && mix test
+
+.PHONY: typescript-get typescript-lint typescript-test
+
+# npm ci only when package-lock.json is newer than the last install on this
+# platform: TypeScript's compiler is native, one package per platform, so an
+# install made on another system (a shared checkout) does not count. npm ci
+# empties node_modules first, which also removes the other platform's stamp.
+TYPESCRIPT_STAMP := impl/typescript/node_modules/.installed-$(shell uname -s)-$(shell uname -m)
+
+$(TYPESCRIPT_STAMP): impl/typescript/package-lock.json
+	cd impl/typescript && npm ci --no-audit --no-fund
+	touch $@
+
+typescript-get: $(TYPESCRIPT_STAMP) ## Install the TypeScript package's pinned dependencies (npm ci)
+
+typescript-lint: typescript-get ## Type-check the TypeScript package (tsc, strict) and check its formatting (Prettier)
+	cd impl/typescript && npm run --silent lint
+
+typescript-test: typescript-get ## Run the TypeScript tests, including all conformance tests
+	cd impl/typescript && npm test --silent
 
 example-get: ## Fetch the example app's dependencies (needs Flutter)
 	cd impl/dart/example && flutter pub get

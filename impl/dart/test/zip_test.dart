@@ -60,4 +60,32 @@ void main() {
     File(path).writeAsBytesSync(manyEntries(0xffff, zip64.takeBytes()));
     expect(() => ZipReader(path), throwsA(isA<DamagedArchiveException>()));
   });
+
+  // Every entry needs version 2.0 to read and is made by version 3.0 on Unix
+  // (0x031e); a folder has the MS-DOS directory bit, as in every library.
+  test('the versions and attributes of an exported ZIP file', () {
+    final dir = Directory.systemTemp.createTempSync('amqhora-zip');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final c = createContainer(p.join(dir.path, 'c.amqhora'));
+    addTearDown(c.close);
+    final folder = c.createFolder('d');
+    c.createFile('f', into: folder, content: Uint8List.fromList('x'.codeUnits), mediaType: 'text/plain');
+    final path = p.join(dir.path, 'out.zip');
+    c.exchange.exportTo(path, format: AmqhoraArchive.zip);
+    final raw = ByteData.sublistView(File(path).readAsBytesSync());
+    expect(raw.getUint16(4, Endian.little), 20, reason: 'version needed in the first local header');
+    final found = <String, (int, int, int)>{};
+    for (var i = 0; i + 46 <= raw.lengthInBytes; i++) {
+      if (raw.getUint32(i, Endian.little) != 0x02014b50) continue;
+      final name = String.fromCharCodes(
+        raw.buffer.asUint8List(raw.offsetInBytes + i + 46, raw.getUint16(i + 28, Endian.little)),
+      );
+      found[name] = (
+        raw.getUint16(i + 4, Endian.little),
+        raw.getUint16(i + 6, Endian.little),
+        raw.getUint32(i + 38, Endian.little),
+      );
+    }
+    expect(found, {'d/': (0x031e, 20, 0x41ed << 16 | 0x10), 'd/f': (0x031e, 20, 0x81a4 << 16)});
+  });
 }

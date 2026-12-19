@@ -30,7 +30,7 @@ type openOptions struct {
 type createOptions struct {
 	openOptions
 	createdBy    string
-	documentType string
+	documentType *string // nil: none
 	chunkSize    int
 }
 
@@ -70,9 +70,11 @@ func WithCreatedBy(s string) CreateOption {
 func WithChunkSize(n int) CreateOption { return createOnly(func(o *createOptions) { o.chunkSize = n }) }
 
 // WithDocumentType sets meta.document_type of a new container: which kind of
-// app document it is, e.g. "application/vnd.example.project".
+// app document it is, e.g. "application/vnd.example.project". It must be a
+// media type; the empty string is not one, and Create refuses it (leave the
+// option out for none).
 func WithDocumentType(s string) CreateOption {
-	return createOnly(func(o *createOptions) { o.documentType = s })
+	return createOnly(func(o *createOptions) { o.documentType = &s })
 }
 
 // WithFullSync makes every commit reach the disk itself on macOS and iOS,

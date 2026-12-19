@@ -7,13 +7,15 @@
 //! folder in the trash is not listed, since it comes back with the folder.
 //! Names are not unique in the trash (a file can go there, a new one take
 //! its name and go there too), so a path that names two asks for an ID.
+//! A sealed name shows as `?<ID>` unless a secret is given to unlock with,
+//! as in `ls`.
 
 use amqhora::{Code, Container, Id, Node};
 use serde::Serialize;
 
 use crate::args::{TrashArgs, TrashCmd, TrashItemArgs, TrashRestoreArgs, YesArgs};
 use crate::output::{ErrorCode, Failure, Report, iso};
-use crate::{history, paths, secret};
+use crate::{history, paths, secret, unlock};
 
 #[derive(Serialize)]
 struct TrashedNode {
@@ -59,6 +61,8 @@ fn walk(c: &Container) -> Result<Found, Failure> {
     let mut stack = vec![(Id::ROOT, String::new())];
     while let Some((id, path)) = stack.pop() {
         for child in c.all_children(id)? {
+            // a sealed name shows with a secret given, as in `ls`
+            let child = paths::reveal(c, child, false)?;
             let child_path = format!("{path}/{}", paths::name(&child));
             if child.deleted_at.is_some() {
                 nodes.push((child, child_path));
@@ -158,11 +162,13 @@ fn restore(c: &Container, a: TrashRestoreArgs) -> Result<Report, Failure> {
         return Report::new(text, &RestoredReport { restored: path, id: n.id.to_string(), version: Some(v.label) });
     }
     let n = item(c, &a.item)?;
-    match &a.name {
+    // back in its folder, the name is compared with the others there, which
+    // needs the key if some are sealed (as mv does)
+    unlock::retry(c, paths::SEALED_IN_FOLDER, || match &a.name {
         Some(name) => c.trash().restore_as(n.id, name),
         None => c.trash().restore(n.id),
-    }
-    .map_err(|e| Failure::from(e).at(&a.item))?;
+    })
+    .map_err(|f| f.at(&a.item))?;
     let path = paths::path_of(c, n.id)?;
     Report::new(format!("{path}: restored\n"), &RestoredReport { restored: path, id: n.id.to_string(), version: None })
 }

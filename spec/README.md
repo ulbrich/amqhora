@@ -4,8 +4,8 @@ The executable model of every Amqhora operation, proofs of its invariants, and
 the generator of the conformance tests. It depends on nothing but Lean's core
 library. License: CC0 1.0.
 
-The model exists so that four implementations in four languages cannot
-read the specification four ways. It runs: every operation is a function
+The model exists so that six implementations in six languages cannot
+read the specification six ways. It runs: every operation is a function
 from a state to a new state or an error code. It is proven: no sequence of
 operations breaks an invariant. And it writes the tests that every
 implementation must pass, so what is proven here is also checked there.

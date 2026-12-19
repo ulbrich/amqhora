@@ -12,7 +12,7 @@ use crate::error::{Code, Db, Error, Result, fail};
 use crate::id::{ContentHash, Id, OptionSql};
 use crate::node::{Kind, Node};
 use crate::options::MAX_CHUNK_SIZE;
-use crate::rows::{RowExt, VERSION_SELECT, blob, version_context};
+use crate::rows::{RowExt, VERSION_SELECT, blob, compressed_col, sealed_col, version_context};
 use crate::streaming::WriteTx;
 use crate::tree::CreatePlan;
 use crate::validation::{MAX_COMMENT_BYTES, MAX_CREATED_BY_BYTES, MAX_VERSION_BYTES, valid_media_type};
@@ -210,7 +210,9 @@ impl<'a> VersionOptions<'a> {
     /// neither does. [`WriteTx::file`] and [`WriteTx::version`] give the
     /// IDs of the file and the new version. An error from `f` rolls the
     /// version back (and a new file with it) and is returned; get a value
-    /// out through what `f` captures. `f` must not call the container,
+    /// out through what `f` captures. A call of its [`WriteTx`] that fails
+    /// fails the write with its error even if `f` catches it
+    /// ([`WriteTx::execute`]). `f` must not call the container,
     /// whose lock it runs under; [`WriteTx`] offers what it can do instead.
     /// A call on the container from `f`'s thread fails with
     /// [`Error::InvalidArgument`], and so does the write, even if `f`
@@ -755,12 +757,11 @@ impl Inner {
     /// sealed: content this library can read (`UNSUPPORTED_VERSION`), and the
     /// key for sealed content (`LOCKED`).
     pub(crate) fn blob_of(&self, v: &Version) -> Result<bool> {
-        let (compressed, sealed): (bool, bool) = self
-            .conn
-            .prepare_cached("SELECT compression IS NOT NULL, encryption IS NOT NULL FROM blobs WHERE hash = ?")
-            .db()?
-            .query_row([v.hash.sql()], |r| Ok((r.get(0)?, r.get(1)?)))
-            .db()?;
+        let (compressed, sealed) = self
+            .row("SELECT compression, encryption FROM blobs WHERE hash = ?", [v.hash.sql()], |r| {
+                Ok((compressed_col(r, 0)?, sealed_col(r, 1)?))
+            })?
+            .ok_or_else(|| fail(Code::Corrupt, format!("the content of version {} is missing", v.id)))?;
         if compressed {
             return Err(fail(Code::UnsupportedVersion, "compressed content needs a newer version of this library"));
         }

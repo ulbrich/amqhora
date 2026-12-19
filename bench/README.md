@@ -1,6 +1,7 @@
 # Benchmark
 
-The same workloads on every implementation of Amqhora, timed the same way. One
+The same workloads on the Dart, Go, Rust and Kotlin implementations of
+Amqhora, timed the same way; Elixir and TypeScript have no program yet. One
 small program per language runs one workload and prints the result as JSON;
 `run.sh` builds the programs, runs them and writes the report.
 

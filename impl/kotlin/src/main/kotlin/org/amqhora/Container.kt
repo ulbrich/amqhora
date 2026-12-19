@@ -284,7 +284,7 @@ public class Container internal constructor(
                 InvalidArgumentException(
                     "a write called its container from inside its transaction; a callback uses the WriteTx it gets",
                 )
-            throw runningTx?.refuse(e) ?: e
+            throw runningTx?.fail(e) ?: e
         }
     }
 
@@ -410,9 +410,9 @@ public class Container internal constructor(
 
     /**
      * Runs the caller's [callback] of a write with a [WriteTx] on [session] at [now], which ends with it. What the
-     * callback throws comes out of the write unchanged, not translated as the library's own errors are. If it returns,
-     * the write still fails with the first statement the guard refused or call of the callback on its container
-     * ([InvalidArgumentException]), or with the error after which SQLite rolled back the whole transaction.
+     * callback throws comes out of the write unchanged, not translated as the library's own errors are. But once a
+     * statement of the callback failed (refused by the guard or failed in SQLite), or the callback called its
+     * container, the write fails with the first such error, whatever the callback then returned or threw.
      */
     internal fun callback(session: Session, now: Long, file: Id, version: Id, callback: (WriteTx) -> Unit) {
         val tx = WriteTx(session, now, file, version)
@@ -420,15 +420,12 @@ public class Container internal constructor(
         try {
             callback(tx)
         } catch (e: Throwable) {
-            throw CallbackException(e)
+            throw tx.failure ?: CallbackException(e)
         } finally {
             tx.end()
             runningTx = null
         }
-        // a refusal, a call of the container, or a transaction SQLite rolled back fails the write even if the
-        // callback caught the error
-        tx.refused?.let { throw it }
-        tx.gone?.let { throw it }
+        tx.failure?.let { throw it }
     }
 
     // -------------------------------------------------------------------------------------------------------------

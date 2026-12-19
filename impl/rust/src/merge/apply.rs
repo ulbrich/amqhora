@@ -7,7 +7,7 @@ use crate::encryption::{CIPHER, DataKey, SEALED_OVERHEAD, key_if, name_context, 
 use crate::error::{Code, Db, Error, Result};
 use crate::id::{ContentHash, Id, OptionSql};
 use crate::previews::preview_context;
-use crate::rows::{RowExt, SqlValue};
+use crate::rows::{RowExt, SqlValue, check_chunk};
 
 use super::compute::{MergeResult, compare_keys};
 use super::values::{MBlob, MNode, MVersion, MergeCopy, Side};
@@ -71,6 +71,7 @@ impl Inner {
         )?;
         let mut total: u64 = 0;
         for (expected, (seq, size, has_data, length)) in (0_i64..).zip(chunks) {
+            check_chunk(seq, size)?;
             ensure!(seq == expected, Code::Corrupt, "chunk {expected} of {hash} is missing in the other copy");
             ensure!(has_data, Code::Corrupt, "chunk {seq} of {hash} is missing in the other copy");
             let fits = overhead.is_none_or(|o| length == size.checked_add(o));
@@ -291,7 +292,8 @@ impl Inner {
     }
 
     /// The `name` and `name_mac` to store: the row's own if the name did not
-    /// change, else sealed anew or plain.
+    /// change, else sealed anew or plain; `LOCKED` if it must be sealed anew
+    /// without the data key.
     fn stored_merge_name(&self, n: &MNode, key: Option<&DataKey>) -> Result<(SqlValue, Option<Vec<u8>>)> {
         let same = match (&n.stored_name, key) {
             (SqlValue::Text(s), _) => !n.sealed && *s == n.name.as_bytes(),
@@ -303,6 +305,8 @@ impl Inner {
         if same {
             return Ok((n.stored_name.clone(), n.stored_mac.clone()));
         }
+        // a damaged copy: sealed names in a container without keys
+        ensure!(key.is_some() || !n.sealed, Code::Locked, "the container is locked");
         self.stored_name(n.id, &n.name, key_if(key, n.sealed)?)
     }
 

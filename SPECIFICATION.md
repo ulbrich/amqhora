@@ -354,7 +354,8 @@ nothing: no timestamp and no `change_count` moves.
 ### 2.8 Container metadata, app properties and node properties
 
 `meta` belongs to the format and is read-only for apps; the libraries expose it
-as a typed object (`ContainerInfo` in Dart, `Info` in Go, Rust and Kotlin):
+as a typed object (`ContainerInfo` in Dart and TypeScript, `Info` in Go, Rust
+and Kotlin, `Amqhora.Info` in Elixir):
 
 | Key | Example | Meaning |
 |---|---|---|
@@ -364,7 +365,7 @@ as a typed object (`ContainerInfo` in Dart, `Info` in Go, Rust and Kotlin):
 | `container_id` | UUIDv7 as text | Identity of this container (and of its copies) |
 | `created_at` | `1765170000000` | Unix ms, UTC |
 | `created_by` | `ExampleApp 2.3.0` | App that created the container |
-| `document_type` | `application/vnd.example.project` | Optional: which kind of app document this is |
+| `document_type` | `application/vnd.example.project` | Optional: which kind of app document this is, a media type (R2). `create` refuses one that is not, the empty string included, with the language's invalid-argument error |
 | `chunk_size` | `4194304` | Chunk size for new content (2.4) |
 
 A file without `min_reader_version` is read as if it held its
@@ -383,7 +384,8 @@ under the same limits: `set_node_property` checks `NOT_FOUND` (the node), then
 `INVALID_PROPERTY` (key, then value); `remove_node_property` checks only
 `NOT_FOUND`, and removing a key that is not set changes nothing. The
 libraries offer them as a group: `NodeProperties()` in Go,
-`node_properties()` in Rust, `nodeProperties` in Dart and Kotlin, each with
+`node_properties()` in Rust, `nodeProperties` in Dart, Kotlin and
+TypeScript, the module `Amqhora.NodeProperties` in Elixir, each with
 get, all, set and remove. The root may carry node properties too, but what
 describes the whole container belongs in `container_properties`.
 
@@ -897,7 +899,8 @@ The canonical table `extension_tables` says what each one is for:
 | `changed_at` | When the entry last changed, from the clock | |
 
 The libraries offer the group `Extensions()` (Go; `extensions()` in Rust,
-`extensions` in Dart and Kotlin): register, get, all and remove
+`extensions` in Dart, Kotlin and TypeScript, `Amqhora.Extensions` in
+Elixir): register, get, all and remove
 (`register_extension`, `remove_extension`). Register checks the name, then
 the purpose, then the owner, and replaces an earlier entry; registering the
 same purpose and owner again changes nothing, not even `changed_at`.
@@ -971,8 +974,9 @@ definition differs from this text, a library drops and rebuilds it.
   own (Dart), a refresh never marks the index as trusted, since a rollback
   could bring back an index another program wrote. A
   version whose content fails its hash check while being indexed makes the
-  search fail with `CORRUPT`. All four SQLite builds (modernc, rusqlite bundled, sqlite-jdbc,
-  Dart's `sqlite3`) have FTS5, and it works under the settings of R10.
+  search fail with `CORRUPT`. All six SQLite builds (modernc, rusqlite bundled, sqlite-jdbc,
+  Dart's `sqlite3`, exqlite's bundled SQLite, Node.js's `node:sqlite`) have
+  FTS5, and it works under the settings of R10.
 
 The Lean model treats search as a read, like a byte range, with a simple
 reference matcher: a query of plain ASCII words matches a node whose name,
@@ -985,7 +989,7 @@ damage the index with SQL to check that it is rebuilt.
 
 ### 3.1 Operations
 
-✅ implemented in Dart, Go, Rust and Kotlin and covered by the conformance tests (or, where
+✅ implemented in Dart, Go, Rust, Kotlin, Elixir and TypeScript and covered by the conformance tests (or, where
 the row says so, by unit tests); 📐 designed in this document, not implemented.
 
 | Area | Operation | Status |
@@ -1066,7 +1070,7 @@ every language (messages may differ):
 | `INVALID_KEY` | A password outside 1–1,024 bytes, or a key that is not 32 bytes | `add_*`, `rekey` |
 | `OTHER_CONTAINER` | The copy to merge belongs to another container | `merge` |
 | `SIGNED` | A signed version cannot be sealed, or sealed again: its signature covers what is stored | `seal`, `rekey` |
-| `CORRUPT` | Damaged: `PRAGMA quick_check` fails (including a broken CHECK constraint), content does not match its hash, a sealed value does not open, a password's `kdf_params` are out of range (R10), or the root of a copy to merge is damaged (section 6, step 1) | `open`, `read`, `unlock`, `seal`, `rekey`, `merge` |
+| `CORRUPT` | Damaged: `PRAGMA quick_check` fails (including a broken CHECK constraint, on a connection that may write), content does not match its hash, a sealed value does not open, a password's `kdf_params` are out of range (R10), or the root of a copy to merge is damaged (section 6, step 1) | `open`, `read`, `unlock`, `seal`, `rekey`, `merge` |
 | `UNSUPPORTED_VERSION` | Needs a newer library: a newer schema, compressed content, a CMS signature (2.10) | `open`, `read`, `verify`, `seal`, `rekey` |
 
 Errors that are not about the format (a busy or full database, I/O, a
@@ -1357,7 +1361,13 @@ would run inside the reading app. Readers MUST therefore:
   readers agree, such an entry makes `open` fail with `NOT_A_CONTAINER`,
   also in an extension table's entry.
 - **R10.** Open with `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF` and
-  sensible `sqlite3_limit()` values, and run `PRAGMA quick_check`. A file
+  sensible `sqlite3_limit()` values, and run `PRAGMA quick_check`. It also
+  checks CHECK constraints, but SQLite skips them on a connection opened
+  read-only, so a read-only `open` lets a file with a broken CHECK
+  constraint through. Every read then checks the values of each row it
+  decodes against the schema's domains (types, flags, lengths, the lists of
+  allowed values) and reports one outside them as `CORRUPT`, also in the rows
+  `merge` loads from the other copy. A file
   with a virtual table (`cache_search`, or an app's `x_` table) is checked
   table by table instead (`sqlite_schema`, then every ordinary table, shadow
   tables included), skipping every virtual table, because `quick_check`
@@ -1386,7 +1396,8 @@ would run inside the reading app. Readers MUST therefore:
   `owner`), `encryption_keys` (`kdf_params`, `label`), `signatures`
   (`signer`) and `tombstones` (`version`). The other text columns of the
   core tables have CHECK constraints that only ASCII values meet, so
-  `quick_check` already refuses such bytes there (`CORRUPT`); `meta` and the
+  `quick_check` already refuses such bytes there (`CORRUPT`, unless the
+  file is opened read-only); `meta` and the
   schema fail `open`; the app's own tables are the app's. `repair` leaves
   such text alone: only the person or app that wrote it knows what it should
   say. No reader may recurse to a depth that the file
@@ -1394,7 +1405,12 @@ would run inside the reading app. Readers MUST therefore:
   levels and by the number of versions of the file).
 
 What `open` does in each library: Rust and Go apply both
-`SQLITE_DBCONFIG_DEFENSIVE` and `sqlite3_limit()`. Dart applies
+`SQLITE_DBCONFIG_DEFENSIVE` and `sqlite3_limit()`, and so does TypeScript,
+through the options `defensive` and `limits` of `node:sqlite`. Elixir applies
+both through a small SQLite extension of its own (`c_src/amqhora_sqlite.c`),
+which each of its connections loads right after opening, because exqlite
+offers neither `sqlite3_db_config` nor `sqlite3_limit`; like Kotlin, it also
+sets `cell_size_check = ON` and `mmap_size = 0`. Dart applies
 `SQLITE_DBCONFIG_DEFENSIVE`, and the limits only with a SQLite library that
 exports `sqlite3_limit` (the system's; the one package:sqlite3 downloads does
 not). Kotlin sets the limits but not `SQLITE_DBCONFIG_DEFENSIVE`, which
@@ -1417,7 +1433,7 @@ flowchart TD
   b -- "unknown" --> nac
   b -- "1" --> c{"schema equals the canonical DDL?<br/>extras only x_… and cache_… tables<br/>and their indexes;<br/>nodes_parent, nodes_head,<br/>tombstones_version may be missing"}
   c -- no --> nac
-  c -- yes --> d{"PRAGMA quick_check<br/>(also checks CHECK constraints)"}
+  c -- yes --> d{"PRAGMA quick_check<br/>(also CHECK constraints,<br/>unless opened read-only)"}
   d -- fails --> cor[CORRUPT]
   d -- ok --> e{"meta valid?"}
   e -- no --> nac
@@ -1502,7 +1518,8 @@ others), so the app keeps the rules itself:
   Database File", 2.2.1). Run the library in a process of its own, or reach
   the file through one copy of SQLite only: each library's README names the
   driver that shares its copy (`rusqlite`, `modernc.org/sqlite`,
-  `sqlite-jdbc`, `package:sqlite3`).
+  `sqlite-jdbc`, `package:sqlite3`, `exqlite` and so `ecto_sqlite3`,
+  `node:sqlite`).
 - **One writer at a time.** SQLite lets one transaction write at a time, so
   each side waits for the other's write transactions. The libraries wait up
   to 5 seconds; give the app's connection a busy timeout of its own. A
@@ -1519,7 +1536,7 @@ and `create_file` in every library), which runs in the transaction that
 makes the version, after it, so that the app's
 rows and the version commit together or not at all. The callback's
 statements bypass the library's checks, so each library holds them to one
-line, the same in all four:
+line, the same in all six:
 
 - exactly one statement per call, refused before anything after the first
   statement is compiled (compiling a `PRAGMA` already applies it), and
@@ -1538,9 +1555,13 @@ line, the same in all four:
   `@a`, `$a`, `#a`, Tcl's forms such as `$a(x)` and `$a::b` included) is refused
   before anything after the first statement is compiled, and so is a value
   that the language passes by name (Go's `sql.Named`, rusqlite's named
-  parameters);
+  parameters). `?NNN` is parameter NNN also with leading zeros (`?01` is
+  `?1`), as SQLite numbers it, and every library reads a double-quoted word
+  that names no column as a string, as SQLite's default build does;
 - exactly as many parameter values as the statement takes
-  (`sqlite3_bind_parameter_count`), too few or too many, and each one a
+  (`sqlite3_bind_parameter_count`; TypeScript, whose `node:sqlite` does not
+  expose it, counts by SQLite's rule from the statement's tokens: the
+  largest index of `?` and `?NNN`), too few or too many, and each one a
   value the binding takes: a value that cannot be bound (a kind the
   language's binding does not know, text it cannot pass to SQLite, a name
   it cannot find) is refused too;
@@ -1564,24 +1585,36 @@ line, the same in all four:
   in a transaction.
 
 Each of these holds for the statements of triggers too. A refused
-statement is the language's invalid-argument error, and it fails the whole
-write, even if the callback catches the error. Once SQLite has rolled back
-the transaction on its own (a full disk, an I/O error, an interrupt, `OR
-ROLLBACK`, `RAISE(ROLLBACK)` in a trigger), every further statement is
-refused, since it would commit outside the write; the write fails with the
-error of the statement that rolled it back, or with the refusal if the
-callback went on. The callback MUST NOT call its container. A call that the
+statement is the language's invalid-argument error. Every call of the
+callback's transaction that fails fails the whole write, even if the
+callback catches the error or carries on: a statement refused, a statement
+SQLite cannot compile (a missing table, a syntax error; the invalid-argument
+error too, in every library, as the libraries compile it before it runs), a
+statement that fails in SQLite (a broken constraint, `RAISE(ABORT)` in a
+trigger, a full disk), and the transaction's `set_keep_copies`, a failed
+check of its own included. The write rolls back and fails with the error of the first
+call that failed, and every further call is refused without running. SQLite itself
+undoes only the failed statement, so a callback that carried on would
+otherwise commit the new version with only part of its rows, which the
+callback exists to prevent. A statement whose failure the app expects is
+written so that it does not fail (`INSERT … ON CONFLICT DO NOTHING` or `DO
+UPDATE`). The callback MUST NOT call its container. A call that the
 library can tell is from the callback (Go and Rust only on the callback's
-own goroutine or thread, where it would otherwise wait forever) is the
+own goroutine or thread, where it would otherwise wait forever; Elixir in
+the container's process, which runs the callback) is the
 language's invalid-argument error, and so is the whole write, even if the
 callback catches the error. What the callback returns, the write returns
-with the new version's or file's ID. Go and Rust enforce the line by
-asking SQLite's authorizer while the statement is compiled. Kotlin and Dart,
-whose SQLite bindings offer no authorizer, check the compiled program as
-`EXPLAIN` gives it, trigger programs included. Its opcodes are SQLite
-internals, so on first use they verify with a fixed set of probe statements,
-on a private database in memory, that they read this SQLite's programs
-correctly; if they misread one, they refuse every statement of a callback.
+with the new version's or file's ID. Go, Rust and TypeScript enforce the
+line by asking SQLite's authorizer while the statement is compiled. Kotlin
+and Dart, whose SQLite bindings offer no authorizer, and Elixir, whose
+exqlite authorizer refuses by kind of action but cannot name tables, check
+the compiled program as `EXPLAIN` gives it, trigger programs included;
+Elixir finds views by name among the statement's tokens, as Dart and Kotlin
+do. The opcodes are SQLite internals, so on first use Kotlin and Dart
+verify with a fixed set of probe statements, on a private database in
+memory, that they read this SQLite's programs correctly; if they misread
+one, they refuse every statement of a callback. Elixir always runs the
+SQLite that its pinned exqlite bundles, whose programs its tests check.
 
 ### Limits
 
@@ -1811,7 +1844,7 @@ them at once.
 
 ```mermaid
 flowchart LR
-  schema["schema/amqhora-1.sql"] -- "make schema-sync" --> copies["SPECIFICATION.md appendix<br/>impl/dart/lib/src/schema.dart<br/>impl/go/schema.sql<br/>impl/rust/schema.sql<br/>impl/kotlin/…/schema.sql"]
+  schema["schema/amqhora-1.sql"] -- "make schema-sync" --> copies["SPECIFICATION.md appendix<br/>impl/dart/lib/src/schema.dart<br/>impl/go/schema.sql<br/>impl/rust/schema.sql<br/>impl/kotlin/…/schema.sql<br/>impl/elixir/lib/amqhora/schema.sql<br/>impl/typescript/src/schema.ts"]
   lean["spec/Amqhora/*.lean<br/>model + invariants"] --> proofs["Proofs.lean<br/>(lake build)"]
   lean --> gen["spec/Vectors.lean, ExchangeVectors.lean<br/>check wellFormed after every step"]
   gen -- "make conformance" --> json["conformance/*.json"]
@@ -1819,10 +1852,14 @@ flowchart LR
   json --> go["Go runner"]
   json --> rust["Rust runner"]
   json --> kotlin["Kotlin runner"]
+  json --> elixir["Elixir runner"]
+  json --> typescript["TypeScript runner"]
   copies --> dart
   copies --> go
   copies --> rust
   copies --> kotlin
+  copies --> elixir
+  copies --> typescript
 ```
 
 ### 8.2 What the Lean model covers
@@ -1882,7 +1919,7 @@ vectors) and byte layouts (defined here).
 
 ```mermaid
 flowchart LR
-  p["Proposal<br/>(SPECIFICATION.md)"] --> l["Lean model<br/>+ proofs"] --> t["Generated tests"] --> i["Dart, Go, Rust and Kotlin pass"] --> r["Release"]
+  p["Proposal<br/>(SPECIFICATION.md)"] --> l["Lean model<br/>+ proofs"] --> t["Generated tests"] --> i["Dart, Go, Rust, Kotlin,<br/>Elixir and TypeScript pass"] --> r["Release"]
 ```
 
 The specification is versioned (`meta.format_version`, `PRAGMA user_version`);
@@ -1896,28 +1933,30 @@ The specification is versioned (`meta.format_version`, `PRAGMA user_version`);
 | Go | The second independent implementation, which shows where the specification is vague. Uses `modernc.org/sqlite` (pure Go, no C compiler), the standard library's `crypto/ed25519`, `crypto/hkdf` and `crypto/hmac`, and `golang.org/x/crypto` for XChaCha20-Poly1305 and Argon2id |
 | Rust | Uses `rusqlite` with SQLite bundled (compiled into the crate), the RustCrypto crates for Ed25519, XChaCha20-Poly1305, Argon2id, HKDF and HMAC, and `flate2` for ZIP files. Synchronous |
 | Kotlin | A library for the JVM (built with JDK 21, runs on Java 17, so Android can use it). Uses `org.xerial:sqlite-jdbc` through plain JDBC with the SQLite it bundles, Bouncy Castle for Argon2id, Ed25519 signing, ChaCha20-Poly1305, HMAC and HKDF, plus hand-written HChaCha20 (for XChaCha20-Poly1305) and Ed25519 verification. Synchronous. Sets the `sqlite3_limit()` values of R10 and, in place of `SQLITE_DBCONFIG_DEFENSIVE`, which sqlite-jdbc cannot set, `cell_size_check` and `mmap_size = 0` (see R10) |
-| TypeScript | After the specification is stable (📐) |
+| Elixir | For apps on the BEAM, Phoenix among them, and for Ecto on the container's file (`Amqhora.Ecto`, with `ecto_sqlite3` as an optional dependency). Uses `exqlite` with the SQLite it bundles (3.55), the driver under `ecto_sqlite3`, so that the library and Ecto share one copy of SQLite; Erlang's `:crypto` (OpenSSL) for HMAC, HKDF, ChaCha20-Poly1305 and Ed25519, HChaCha20 written in Elixir (for XChaCha20-Poly1305), and a NIF with the reference implementation of Argon2id, so building needs a C compiler. An open container is a process that owns its connection; calls are synchronous for the caller. Sets `SQLITE_DBCONFIG_DEFENSIVE` and the `sqlite3_limit()` values of R10 through a SQLite extension of its own, and `cell_size_check` and `mmap_size = 0` (see R10) |
+| TypeScript | For Node.js 26 or later: command-line tools, servers and Electron-style desktop apps, not the web. Uses Node's built-in `node:sqlite` and `node:crypto` (XChaCha20-Poly1305, Argon2id, HKDF, HMAC, Ed25519), so it has no runtime dependency and no native add-on. Synchronous like `node:sqlite`; `AsyncContainer` runs a container on a worker thread and offers the same operations as promises |
 
 Work proceeds in vertical slices, each complete in Lean, tests and every
 implementation before the next.
 
-| Slice | Lean model | Proofs | Conformance tests | Dart | Go | Rust | Kotlin |
-|---|---|---|---|---|---|---|---|
-| Folder tree and app properties | ✅ | Partly | 276 cases, 11,025 steps | ✅ (not `move_as`) | ✅ | ✅ (not `move_as`) | ✅ (not `move_as`) |
-| Versions and content | ✅ | Partly | 232 cases, 9,114 steps | ✅ | ✅ | ✅ | ✅ |
-| Version trash, pruning, emptying the trash | ✅ | Partly | 216 cases, 8,270 steps | ✅ | ✅ | ✅ | ✅ |
-| Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 162 cases, 8,493 steps (6 of them on metadata) | ✅ | ✅ | ✅ | ✅ |
-| Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ | ✅ | ✅ |
-| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 118 cases, 4,572 steps | ✅ | ✅ | ✅ | ✅ |
-| Copies | ✅ | Partly | 107 cases, 4,595 steps | ✅ | ✅ | ✅ | ✅ |
-| Signatures (Ed25519) | ✅ | Partly | 108 cases, 4,119 steps | ✅ | ✅ | ✅ | ✅ |
-| Metadata: node properties, extension tables, search (2.8, 2.14) | ✅ | Partly | 115 cases, 4,270 steps | ✅ | ✅ | ✅ | ✅ |
-| Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 242 cases, 783 steps (147 ZIP imports, 53 SQLite Archive imports, 11 folder imports, 31 exports) | ✅ | ✅ | ✅ | ✅ |
-| Opening damaged and foreign files (R8–R10, R12) | Setup as model operations | | 104 cases, 357 steps (51 `NOT_A_CONTAINER`, 8 `CORRUPT`, 5 `UNSUPPORTED_VERSION`, 40 that open) | ✅ | ✅ | ✅ | ✅ |
-| Cryptographic vectors (`crypto.json`) | | | 3 Ed25519, 27 Ed25519 verification, 2 HMAC, 1 HKDF, 1 XChaCha20-Poly1305, 2 Argon2id | ✅ | ✅ | ✅ | ✅ |
+| Slice | Lean model | Proofs | Conformance tests | Dart | Go | Rust | Kotlin | Elixir | TypeScript |
+|---|---|---|---|---|---|---|---|---|---|
+| Folder tree and app properties | ✅ | Partly | 276 cases, 11,025 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Versions and content | ✅ | Partly | 232 cases, 9,114 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Version trash, pruning, emptying the trash | ✅ | Partly | 216 cases, 8,270 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 162 cases, 8,493 steps (6 of them on metadata) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 118 cases, 4,572 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Copies | ✅ | Partly | 107 cases, 4,595 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Signatures (Ed25519) | ✅ | Partly | 108 cases, 4,119 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Metadata: node properties, extension tables, search (2.8, 2.14) | ✅ | Partly | 115 cases, 4,270 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 242 cases, 783 steps (147 ZIP imports, 53 SQLite Archive imports, 11 folder imports, 31 exports) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Opening damaged and foreign files (R8–R10, R12) | Setup as model operations | | 104 cases, 357 steps (51 `NOT_A_CONTAINER`, 8 `CORRUPT`, 5 `UNSUPPORTED_VERSION`, 40 that open) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Cryptographic vectors (`crypto.json`) | | | 3 Ed25519, 27 Ed25519 verification, 2 HMAC, 1 HKDF, 1 XChaCha20-Poly1305, 2 Argon2id | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
-The web is not supported: a browser cannot edit a user's file in place, and
-the Dart library relies on `dart:io` and native libraries.
+The web is not supported: a browser cannot edit a user's file in place, the
+Dart library relies on `dart:io` and native libraries, and the TypeScript
+library on Node.js's `node:sqlite` and `node:fs`.
 
 ## 9. Prior art and alternatives
 

@@ -170,8 +170,10 @@ public enum class Sealing {
  *   current version ([Sealing.LIKE_CURRENT]).
  * @property transaction Runs in the transaction that makes the version, after it, with a [WriteTx] for the app's own
  *   rows: they commit with the version, or neither does. An exception it throws rolls the version back and comes out
- *   of the call unchanged. It runs holding the container's lock and must not call the container: such a call fails
- *   with [InvalidArgumentException], and so does the write, also if [transaction] catches it. [WriteTx.version] is the
+ *   of the call unchanged. A call of the [WriteTx] that fails ([WriteTx.execute], [WriteTx.setKeepCopies]) fails the
+ *   whole write with the first such error, also if [transaction] catches it. It runs holding the container's lock and must not call the container:
+ *   such a call fails with [InvalidArgumentException], and so does the write, also if [transaction] catches it.
+ *   [WriteTx.version] is the
  *   new version's ID; an app gets values out through the closure. [Container.revert] takes no transaction.
  */
 public class VersionOptions

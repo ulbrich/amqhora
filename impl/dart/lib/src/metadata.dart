@@ -187,13 +187,14 @@ extension _Metadata on AmqhoraContainer {
 
   String? _nodeProperty(NodeId node, String key) => _transaction(write: false, () {
     _requireNode(node);
-    return _exact('$_nodePropertySelect AND key = ?', [node.bytes, key]).firstOrNull?['value'] as String?;
+    return _exact('$_nodePropertySelect AND key = ?', [node.bytes, key]).map(_nodePropertyRow).firstOrNull?['value']
+        as String?;
   });
 
   Map<String, String> _nodeProperties(NodeId node) => _transaction(write: false, () {
     _requireNode(node);
     return {
-      for (final row in _exact('$_nodePropertySelect ORDER BY key', [node.bytes]))
+      for (final row in _exact('$_nodePropertySelect ORDER BY key', [node.bytes]).map(_nodePropertyRow))
         row['key'] as String: row['value'] as String,
     };
   });
@@ -282,7 +283,7 @@ extension _Metadata on AmqhoraContainer {
         'SELECT ${exactColumn('name')}, ${exactColumn('purpose')}, ${exactColumn('owner')}, changed_at '
         'FROM extension_tables $where',
         args,
-      ))
+      ).map(_extensionRow))
         AmqhoraExtension(
           name: row['name'] as String,
           purpose: row['purpose'] as String,

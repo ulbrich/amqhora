@@ -8,7 +8,7 @@ behaviour. [README.md](README.md) is the user guide.
 ## What this repository is
 
 Amqhora is a file format: one SQLite database holding a tree of folders and
-versioned files. The repository holds the format's definition, four
+versioned files. The repository holds the format's definition, six
 libraries that must behave identically, and two tools built on the Rust
 library.
 
@@ -17,7 +17,7 @@ flowchart LR
   schema["schema/amqhora-1.sql<br/>what a valid file contains"]
   lean["spec/ (Lean 4)<br/>what each operation does"]
   conf["conformance/*.json<br/>generated tests"]
-  libs["impl/dart, impl/go,<br/>impl/rust, impl/kotlin"]
+  libs["impl/dart, impl/go, impl/rust,<br/>impl/kotlin, impl/elixir, impl/typescript"]
   tools["cli/ (amqhora)<br/>amqhorad/ (server)"]
   schema -- "make schema-sync" --> libs
   lean -- "make conformance" --> conf
@@ -34,17 +34,19 @@ flowchart LR
 | `spec/Vectors.lean`, `spec/Vectors/*.lean` | Generator of the conformance tests: JSON, harness, random steps, one file of scenarios per slice | Yes |
 | `spec/ExchangeVectors.lean` | Generator of `conformance/exchange.json`: archives built byte by byte, imports as model operations | Yes |
 | `conformance/*.json` | Generated tests | **No**: `make conformance` |
-| `SPECIFICATION.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql`, `impl/rust/schema.sql`, `impl/kotlin/src/main/resources/org/amqhora/schema.sql` | Copies of the schema | **No**: `make schema-sync` |
+| `SPECIFICATION.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql`, `impl/rust/schema.sql`, `impl/kotlin/src/main/resources/org/amqhora/schema.sql`, `impl/elixir/lib/amqhora/schema.sql`, `impl/typescript/src/schema.ts` | Copies of the schema | **No**: `make schema-sync` |
 | `impl/dart/` | Dart package (synchronous API on `package:sqlite3`) | Yes |
 | `impl/dart/example/` | Amqhora Browser: Flutter app, state with Riverpod | Yes |
 | `impl/dart/example/assets/example.amqhora` | The app's bundled container | **No**: `make example-container` |
 | `impl/go/` | Go module (`modernc.org/sqlite`, every call takes a `context.Context`) | Yes |
 | `impl/rust/` | Rust crate (`rusqlite` with bundled SQLite, synchronous API) | Yes |
 | `impl/kotlin/` | Kotlin/JVM library (`sqlite-jdbc` with bundled SQLite, synchronous API) | Yes |
+| `impl/elixir/` | Elixir library (`exqlite` with bundled SQLite; each open container is a process; C for Argon2id and for the SQLite settings exqlite lacks; Ecto support) | Yes |
+| `impl/typescript/` | TypeScript library for Node.js (built-in `node:sqlite` and `node:crypto`, synchronous API, `AsyncContainer` on a worker thread) | Yes |
 | `cli/` | The `amqhora` command line (Rust, `clap`), on `impl/rust`; integration tests run the binary. `cli/tests/fixtures/keys/`: fixed test keys, never real ones | Yes |
 | `media-types/` | Rust crate `amqhora-media-types`: the media type that `cli/` and `amqhorad/` guess for a new file from its name, one function for both; tested and linted by `make cli-test` and `make cli-lint`, built into `cli/target` | Yes |
-| `amqhorad/` | Server for the containers of a folder over S3 (`s3s`), WebDAV (`dav-server`) and SQL (Hrana, guarded by SQLite's authorizer), on `impl/rust`; tests use the AWS SDK and plain HTTP. `amqhorad/bench/`: load test against sqld and MinIO, outside `make check` | Yes |
-| `bench/` | The same workloads timed on all four libraries (`make bench`), outside `make check`; `results.md` is the last full run | Yes, except `results.*` (`make bench`) |
+| `amqhorad/` | Server for the containers of a folder over S3 (`s3s`), WebDAV (`dav-server`), SQL (Hrana, guarded by SQLite's authorizer) and as static pages (`/artefacts/`), each of which can be off, on `impl/rust`; tests use the AWS SDK and plain HTTP. `amqhorad/bench/`: load test against sqld and MinIO, outside `make check` | Yes |
+| `bench/` | The same workloads timed on the Dart, Go, Rust and Kotlin libraries (`make bench`; Elixir and TypeScript have no benchmark program yet), outside `make check`; `results.md` is the last full run | Yes, except `results.*` (`make bench`) |
 | `scripts/` | `schema-sync.sh`, `conformance-cross.sh`, `coverage.sh` and its summariser `coverage-summary/`, called by `make` | Yes |
 | `.github/workflows/check.yml` | CI: `make doctor` and `make check` on Linux and macOS | Yes |
 | `TODO.md` | Agreed work not done yet | Yes |
@@ -60,15 +62,18 @@ change together.
 - **A format, not a library.** A container outlives the program that wrote
   it and travels to programs in other languages. So the definition lives
   apart from any code, and every library is held to it by the same tests.
-- **An executable model in Lean.** Prose leaves gaps that four
-  implementations fill four ways. The model runs every operation, so it
+- **An executable model in Lean.** Prose leaves gaps that six
+  implementations fill six ways. The model runs every operation, so it
   answers exactly what a step returns; its proofs show that no sequence of
   operations breaks an invariant; and it generates the tests, so a rule
   that is proven is also tested in every language.
-- **Four libraries.** Each serves a platform the others serve badly: Dart
+- **Six libraries.** Each serves a platform the others serve badly: Dart
   for Flutter apps, Go without a C compiler, Rust for native tools (the
-  command line and the server build on it), Kotlin for the JVM and Android.
-  They share no code, so agreement comes only from the conformance tests and
+  command line and the server build on it), Kotlin for the JVM and Android,
+  Elixir for apps on the BEAM (Phoenix, and Ecto on the container's own
+  file), TypeScript for Node.js tools and Electron-style desktop apps. The
+  web is not a target: a browser cannot edit a user's file in place. They
+  share no code, so agreement comes only from the conformance tests and
   `make conformance-cross`.
 - **A fixed check order.** When a call breaks several rules, every
   implementation reports the same code. Callers can then branch on codes,
@@ -79,8 +84,8 @@ change together.
   benchmarks fix them, the Argon2id cost and get the canonical dump through
   each library's testing entry point (`amqhora::testing` with the `testing`
   feature, `amqhoratest`, `package:amqhora/testing.dart`,
-  `org.amqhora.testing`), so the ordinary options carry only what an app
-  needs.
+  `org.amqhora.testing`, `Amqhora.Testing`, `amqhora/testing`), so the
+  ordinary options carry only what an app needs.
 - **Checks in the library, triggers in the schema.** The libraries check
   first, so callers get an error code. The triggers and CHECK constraints
   still hold when someone writes with plain SQL: an app's own connection,
@@ -88,9 +93,10 @@ change together.
 
 ## Your first day
 
-1. **Toolchains.** `make setup` installs the pinned versions (Dart, Go and
-   Flutter via asdf from `.tool-versions`; Rust via rustup from
-   `rust-toolchain.toml`; Lean via elan from `spec/lean-toolchain`) and
+1. **Toolchains.** `make setup` installs the pinned versions (Dart, Go,
+   Flutter, Erlang, Elixir and Node.js via asdf from `.tool-versions`; Rust
+   via rustup from `rust-toolchain.toml`; Lean via elan from
+   `spec/lean-toolchain`) and
    checks for a JDK 21 and libsodium. `make doctor` shows what it finds.
 2. **Read**, in this order: README.md ("Why Amqhora", "A tour of the API");
    SPECIFICATION.md sections 2 and 3; `spec/README.md`, then
@@ -115,58 +121,65 @@ Run from the repository root. `make help` lists every target.
 | `make spec` | Build the Lean model and check all proofs (`cd spec && lake build`) |
 | `make spec-axioms` | Fails if a proof uses `sorry` |
 | `make conformance` | Regenerate `conformance/` after changing the model or the generator; prints case and error-code counts |
-| `make conformance-cross` | Run the four runners and compare the bytes they store (salts, nonces, ciphertexts), which the model cannot compute; part of `make check` |
+| `make conformance-cross` | Run the six runners and compare the bytes they store (salts, nonces, ciphertexts), which the model cannot compute; part of `make check` |
 | `make schema-sync` | Copy the schema into the SPECIFICATION.md appendix and the implementations |
 | `make schema-lock` | Record the format version and the hash of the normalised schema in `schema/format.lock`; refuses while the schema changed and the version did not |
-| `make dart-test`, `make go-test`, `make rust-test`, `make kotlin-test` | One implementation's tests, conformance included |
-| `make dart-analyze`, `make go-vet`, `make rust-lint`, `make kotlin-lint` | Formatting and static checks (`rust-lint`: `cargo fmt --check` and clippy; `kotlin-lint`: ktlint) |
+| `make dart-test`, `make go-test`, `make rust-test`, `make kotlin-test`, `make elixir-test`, `make typescript-test` | One implementation's tests, conformance included |
+| `make dart-analyze`, `make go-vet`, `make rust-lint`, `make kotlin-lint`, `make elixir-lint`, `make typescript-lint` | Formatting and static checks (`rust-lint`: `cargo fmt --check` and clippy; `kotlin-lint`: ktlint; `elixir-lint`: `mix format --check-formatted` and a compile with warnings as errors; `typescript-lint`: `tsc` and Prettier) |
 | `make cli-test`, `make cli-lint` | The command line's tests, and its `cargo fmt --check` and clippy |
 | `make cli-build`, `make cli-install`, `make cli-uninstall` | Build the command line (release), install it into `~/bin` (or `PREFIX/bin` with `PREFIX=…`), remove it again |
 | `make amqhorad-test`, `make amqhorad-lint`, `make amqhorad-build` | The server's tests, its `cargo fmt --check` and clippy, and a release build |
+| `make amqhorad-install`, `make amqhorad-uninstall` | Install the server into `~/bin` (or `PREFIX/bin` with `PREFIX=…`), as `cli-install` does, and remove it again |
 | `make example-analyze`, `make example-test` | The Flutter example app; the tests also check that its bundled container is current |
 | `make example-container` | Rewrite the bundled container after changing `example/lib/src/example_content.dart` |
-| `make bench-build`, `make bench` | Build the benchmark programs; run every workload on every library and rewrite `bench/results.md` |
+| `make bench-build`, `make bench` | Build the benchmark programs; run every workload on the Dart, Go, Rust and Kotlin libraries and rewrite `bench/results.md` |
 | `make coverage` | Line coverage of the tests of each library, the command line and the server, and every file below `COVERAGE_MIN` (90) percent, worst first; reports in `coverage/`. Needs `cargo-llvm-cov` (`make setup`); outside `make check` |
 | `make clean` | Remove build outputs and caches; the next build of the Lean model starts from scratch |
 
 ## Where things live
 
-The four libraries split their code by subject, mostly under the same
+The six libraries split their code by subject, mostly under the same
 file names, so a change to one operation touches the same few files in
 each:
 
-| Subject | Go (`impl/go/`) | Rust (`impl/rust/src/`) | Dart (`impl/dart/lib/src/`) | Kotlin (`impl/kotlin/src/main/kotlin/org/amqhora/`) |
-|---|---|---|---|---|
-| Open, create, close; rules R8–R10 | `container.go`, `schemacheck.go` | `container.rs`, `schema.rs` | `container.dart`, `connection.dart` | `Container.kt`, `Open.kt` |
-| Folder tree | `tree.go`, `node.go` | `tree.rs`, `node.rs` | `container.dart`, `node.dart` | `Tree.kt`, `Node.kt` |
-| Content, versions, streaming | `content.go`, `streaming.go`, `chains.go` | `content.rs`, `streaming.rs`, `chains.rs` | `container.dart`, `streaming.dart`, `chains.dart` | `Content.kt`, `Streaming.kt`, `Chains.kt` |
-| Trash, copy | `trash.go`, `tree.go`, `copy.go` | `trash.rs`, `copy.rs` | `container.dart`, `copy.dart` | `Trash.kt`, `Copy.kt` |
-| Encryption | `encryption.go`, `sealing.go` | `encryption.rs`, `sealing.rs` | `encryption.dart`, `sealing.dart`, `sodium.dart` | `Encryption.kt`, `Keys.kt`, `Sealing.kt`, `Crypto.kt` |
-| Signatures | `signatures.go` | `signatures.rs` | `signature.dart` | `Signatures.kt`, `Ed25519Verify.kt` |
-| Properties, extensions, search, previews | `metadata.go`, `search.go`, `previews.go` | `metadata.rs`, `search.rs`, `previews.rs` | `metadata.dart`, `preview.dart`, `container.dart` | `Metadata.kt`, `Properties.kt`, `Search.kt`, `Previews.kt` |
-| Exchange (ZIP, SQLite Archive, folders) | `exchange.go` | `exchange/`, `zip.rs` | `exchange.dart`, `zip.dart` | `Exchange.kt`, `Export.kt`, `Import.kt`, `Zip.kt` |
-| Merge | `merge.go` | `merge/` | `merge.dart` | `Merge*.kt` |
-| Maintenance (check, repair, compact, clean copy) | `maintenance.go`, `exchange.go` | `maintenance.rs`, `exchange/clean_copy.rs` | `maintenance.dart`, `container.dart` | `Maintenance.kt`, `CleanCopy.kt` |
-| Error codes | `errors.go` | `error.rs` | `errors.dart` | `Errors.kt` |
-| Limits and valid values | `validation.go` | `validation.rs` | `validation.dart` | `Validation.kt` |
-| Clock, IDs, random bytes | `sources.go` | `sources.rs` | `sources.dart` | `Sources.kt` |
-| Canonical dump of the tests | `dump.go` | `dump.rs` | `container.dart` | `Dump.kt` |
-| Conformance runner | `conformance_test.go` | `tests/conformance.rs` | `test/conformance_test.dart` | `src/test/…/ConformanceTest.kt` |
+| Subject | Go (`impl/go/`) | Rust (`impl/rust/src/`) | Dart (`impl/dart/lib/src/`) | Kotlin (`impl/kotlin/src/main/kotlin/org/amqhora/`) | Elixir (`impl/elixir/lib/amqhora/`) | TypeScript (`impl/typescript/src/`) |
+|---|---|---|---|---|---|---|
+| Open, create, close; rules R8–R10 | `container.go`, `schemacheck.go` | `container.rs`, `schema.rs` | `container.dart`, `connection.dart` | `Container.kt`, `Open.kt` | `state.ex`, `schema.ex`, `container.ex` | `open.ts`, `core.ts` |
+| Folder tree | `tree.go`, `node.go` | `tree.rs`, `node.rs` | `container.dart`, `node.dart` | `Tree.kt`, `Node.kt` | `tree.ex`, `node.ex` | `tree.ts` |
+| Content, versions, streaming | `content.go`, `streaming.go`, `chains.go` | `content.rs`, `streaming.rs`, `chains.rs` | `container.dart`, `streaming.dart`, `chains.dart` | `Content.kt`, `Streaming.kt`, `Chains.kt` | `content.ex`, `streaming.ex`, `stream_write.ex`, `staging.ex` | `content.ts`, `chains.ts` |
+| Trash, copy | `trash.go`, `tree.go`, `copy.go` | `trash.rs`, `copy.rs` | `container.dart`, `copy.dart` | `Trash.kt`, `Copy.kt` | `trash.ex`, `copy.ex` | `trash.ts`, `copy.ts` |
+| Encryption | `encryption.go`, `sealing.go` | `encryption.rs`, `sealing.rs` | `encryption.dart`, `sealing.dart`, `sodium.dart` | `Encryption.kt`, `Keys.kt`, `Sealing.kt`, `Crypto.kt` | `encryption.ex`, `keys.ex`, `wrappings.ex`, `sealing.ex`, `reseal.ex`, `crypto.ex` | `encryption.ts`, `crypto.ts` |
+| Signatures | `signatures.go` | `signatures.rs` | `signature.dart` | `Signatures.kt`, `Ed25519Verify.kt` | `signatures.ex` | `signatures.ts` |
+| Properties, extensions, search, previews | `metadata.go`, `search.go`, `previews.go` | `metadata.rs`, `search.rs`, `previews.rs` | `metadata.dart`, `preview.dart`, `container.dart` | `Metadata.kt`, `Properties.kt`, `Search.kt`, `Previews.kt` | `properties.ex`, `node_properties.ex`, `extensions.ex`, `search.ex`, `previews.ex` | `metadata.ts`, `container.ts`, `search.ts`, `previews.ts` |
+| Exchange (ZIP, SQLite Archive, folders) | `exchange.go` | `exchange/`, `zip.rs` | `exchange.dart`, `zip.dart` | `Exchange.kt`, `Export.kt`, `Import.kt`, `Zip.kt` | `exchange.ex`, `zip.ex` | `exchange.ts`, `zip.ts`, `inflate.ts` |
+| Merge | `merge.go` | `merge/` | `merge.dart` | `Merge*.kt` | `merge.ex` | `merge.ts` |
+| Maintenance (check, repair, compact, clean copy) | `maintenance.go`, `exchange.go` | `maintenance.rs`, `exchange/clean_copy.rs` | `maintenance.dart`, `container.dart` | `Maintenance.kt`, `CleanCopy.kt` | `maintenance.ex` | `maintenance.ts`, `exchange.ts` |
+| Error codes | `errors.go` | `error.rs` | `errors.dart` | `Errors.kt` | `error.ex`, `exchange_errors.ex` | `errors.ts` |
+| Limits and valid values | `validation.go` | `validation.rs` | `validation.dart` | `Validation.kt` | `validation.ex` | `validation.ts` |
+| Clock, IDs, random bytes | `sources.go` | `sources.rs` | `sources.dart` | `Sources.kt` | `state.ex`, `id.ex`, `testing.ex` | `sources.ts` |
+| Canonical dump of the tests | `dump.go` | `dump.rs` | `container.dart` | `Dump.kt` | `testing.ex` | `dump.ts` |
+| Conformance runner | `conformance_test.go` | `tests/conformance.rs` | `test/conformance_test.dart` | `src/test/…/ConformanceTest.kt` | `test/conformance_test.exs`, `test/support/conformance.ex` | `test/harness.ts`, `test/conformance/*.test.ts` |
 
 The groups of the API (`Trash()`, `Properties()`, …) are thin views:
-`groups.rs` and `groups.dart` hold them, and the work is in the files above.
-Dart keeps most operations in `container.dart`. To find where an
+`groups.rs`, `groups.dart` and TypeScript's `container.ts` hold them, and
+the work is in the files above; in Elixir they are modules
+(`Amqhora.Trash`, …) that take the container first. Dart keeps most
+operations in `container.dart`. TypeScript's `async.ts`, `worker.ts` and
+`wire.ts` run a container on a worker thread (`AsyncContainer`); Elixir's
+`write_tx.ex`, `app_connection.ex` and `ecto.ex` hold the write callback,
+the app's connection and the Ecto support. To find where an
 operation reports an error, `grep` for the code in each language's form
 (`ErrNameTaken`, `Code::NameTaken`, `AmqhoraErrorCode.nameTaken`,
-`Code.NAME_TAKEN`); the checks around it are in the model's order.
+`Code.NAME_TAKEN`, `:name_taken`, `"NAME_TAKEN"`); the checks around it
+are in the model's order.
 
 ## Which path a change takes
 
 | Change | Path |
 |---|---|
 | What an operation does, accepts or reports; a new operation, error code or limit | "Changing behaviour: spec first", below, all of it |
-| The schema | `schema/amqhora-1.sql`, then `make schema-sync`; if it changes what is valid, also the model's `wellFormed` and the libraries' checks. Anything beyond comments and white space makes older files unreadable (R9), so it needs a new format version in all four libraries, then `make schema-lock`; `make schema-check` fails until then |
-| A bug in one implementation | Add a conformance scenario that exposes it if the model can express it (then all four run it), otherwise a unit test in that implementation; fix it; check whether the other three have the same bug |
+| The schema | `schema/amqhora-1.sql`, then `make schema-sync`; if it changes what is valid, also the model's `wellFormed` and the libraries' checks. Anything beyond comments and white space makes older files unreadable (R9), so it needs a new format version in all six libraries, then `make schema-lock`; `make schema-check` fails until then |
+| A bug in one implementation | Add a conformance scenario that exposes it if the model can express it (then all six run it), otherwise a unit test in that implementation; fix it; check whether the other five have the same bug |
 | Speed, internals, a platform detail | The implementation and its unit tests; `make check` shows that behaviour stayed the same. Before and after numbers from `make bench` for speed |
 | The command line or the server | `cli/` or `amqhorad/` and their tests, their README; nothing upstream unless they need a library change |
 | Docs only | The doc; keep the conventions below |
@@ -177,11 +190,11 @@ Every change to what an operation does goes through the same steps, in order:
 
 ```mermaid
 flowchart LR
-  l["Lean model<br/>spec/Amqhora"] --> p["Proofs build"] --> v["spec/Vectors<br/>scenarios"] --> c["make conformance"] --> i["Dart, Go,<br/>Rust, Kotlin"] --> t["cli, amqhorad<br/>if they use it"] --> doc["SPECIFICATION, READMEs, TODO"] --> k["make check"]
+  l["Lean model<br/>spec/Amqhora"] --> p["Proofs build"] --> v["spec/Vectors<br/>scenarios"] --> c["make conformance"] --> i["Dart, Go, Rust,<br/>Kotlin, Elixir, TypeScript"] --> t["cli, amqhorad<br/>if they use it"] --> doc["SPECIFICATION, READMEs, TODO"] --> k["make check"]
 ```
 
 The model comes first because it is the cheapest place to be wrong: the
-proofs and the generator's coverage checks find a missing case before four
+proofs and the generator's coverage checks find a missing case before six
 implementations copy it.
 
 Checklist for a new operation, error code or limit (each item is easy to
@@ -226,10 +239,13 @@ miss):
    `container.encrypted` passes for the operations of
    `Op.keyOnlyForSealed`, which the generator reads.
    `make conformance` rewrites the check-order table of SPECIFICATION 3.3.
-4. **Implementations.** All four: the error code (`errors.dart`, `errors.go`,
-   `error.rs`, `Errors.kt`), the operation with the same check order, the
-   dump, and the conformance runner (`test/conformance_test.dart`,
-   `conformance_test.go`, `tests/conformance.rs`, `ConformanceTest.kt`). If
+4. **Implementations.** All six: the error code (`errors.dart`, `errors.go`,
+   `error.rs`, `Errors.kt`, `error.ex`, `errors.ts`), the operation with the
+   same check order, the dump, and the conformance runner
+   (`test/conformance_test.dart`, `conformance_test.go`,
+   `tests/conformance.rs`, `ConformanceTest.kt`,
+   `test/support/conformance.ex` run by `test/conformance_test.exs`,
+   `test/harness.ts` run by `test/conformance/*.test.ts`). If
    the command line (`cli/`) or the server (`amqhorad/`) uses the operation,
    update it and its tests. Add unit tests for
    what the conformance tests cannot reach (opening damaged files, rollback).
@@ -263,7 +279,8 @@ miss):
   order a query happens to give, or `make conformance-cross` fails.
 - **Triggers and CHECK constraints are the second line of defence.** The
   libraries check first so that callers get an error code. `PRAGMA
-  quick_check` on open also reports broken CHECK constraints as `CORRUPT`.
+  quick_check` on open also reports broken CHECK constraints as `CORRUPT`,
+  except on a read-only open, where SQLite skips them.
 - **Opening untrusted files** follows rules R8–R10 of SPECIFICATION.md; the schema
   comparison tolerates only `x_…` extension tables and their indexes (R12).
   A container may come from anyone, so no walk may trust the file to be
@@ -280,9 +297,9 @@ miss):
 - Editing a generated file (`conformance/*.json`, a schema copy, the
   check-order table, the bundled example container): the next `make check`
   overwrites or rejects it. Change the source and regenerate.
-- Changing only the implementation you know. The other three then fail the
+- Changing only the implementation you know. The other five then fail the
   conformance tests, or, worse, pass them while behaving differently in what
-  the tests do not reach. Look at all four.
+  the tests do not reach. Look at all six.
 - Iterating rows in the order SQLite returns them. It differs between
   SQLite builds and query plans; sort by ID or hash.
 - Passing a check because of the setup of a test. Each check of an
@@ -315,6 +332,15 @@ miss):
   of the format is a `FormatException`, whose `code` is the code string.
   `impl/kotlin/api/amqhora.api` records the public API; update it with
   `./gradlew apiDump` when the API changes on purpose.
+- **Elixir:** `mix format` (120 columns, `.formatter.exs`); compiles with
+  warnings as errors. A broken rule of the format is `{:error,
+  %Amqhora.Error{code: atom}}`, and every function has a `!` form that
+  raises it; INVALID_ARGUMENT is an `ArgumentError`. Its C parts in
+  `c_src/` (the Argon2id NIF, a SQLite extension for R10) need a C compiler.
+- **TypeScript:** Prettier (120 columns, `.prettierrc.json`); `tsc --noEmit`
+  strict with `erasableSyntaxOnly`, so Node runs the sources as they are. A
+  broken rule of the format is an `AmqhoraError`, whose `code` is the code
+  string. No runtime dependencies: `node:sqlite` and `node:crypto` only.
 - **Conformance tests:** IDs in the model are natural numbers; the tests write
   ID `n` as the UUID whose last bytes hold `n`, and `0` is the root. A step's
   `value` is a boolean for `set_deletable` and `set_writable`, text for

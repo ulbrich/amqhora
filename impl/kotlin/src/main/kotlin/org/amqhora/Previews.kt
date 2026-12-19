@@ -56,11 +56,11 @@ internal fun previewContext(node: Id, maxPx: Long): ByteArray = sealContext(
 
 /** The previews a query selects (add `WHERE …` and `ORDER BY …`), as stored. */
 internal fun Session.previewsWhere(filter: String, vararg params: Any?): List<PreviewRow> {
-    val cols = listOf("node_id", "max_px", "media_type", "encryption IS NOT NULL", "data", "created_at")
+    val cols = listOf("node_id", "max_px", "media_type", "encryption", "data", "created_at")
     return rows(cols, "FROM previews $filter", *params) { r ->
         val maxPx = r.long(1)
-        if (maxPx !in 0..0xffffffffL) throw fail(Code.CORRUPT, "a preview size is out of range")
-        PreviewRow(r.id(0), maxPx, r.text(2), r.blob(4), r.long(5), r.bool(3))
+        checkPreviewRow(maxPx, r.text(2))
+        PreviewRow(r.id(0), maxPx, r.text(2), r.blob(4), r.long(5), r.sealed(3))
     }
 }
 

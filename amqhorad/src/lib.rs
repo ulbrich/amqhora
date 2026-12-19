@@ -1,8 +1,11 @@
 //! `amqhorad`: serves Amqhora containers over S3, WebDAV and SQL (Hrana
-//! over HTTP and WebSocket), one bucket per container file in a data folder.
+//! over HTTP and WebSocket), one bucket per container file in a data folder,
+//! and the buckets listed for it as static pages without keys
+//! (`/artefacts/`).
 //! See `amqhorad/README.md`.
 
 mod access;
+mod artefacts;
 mod conditions;
 pub mod config;
 mod copies;
@@ -49,6 +52,10 @@ pub struct Config {
     /// The passwords of encrypted buckets, by bucket name: such a bucket is
     /// unlocked when it opens, and new names and content in it are sealed.
     pub passwords: std::collections::HashMap<String, String>,
+    /// Whether to serve S3 at every path the other endpoints leave.
+    pub s3: bool,
+    /// Whether to serve WebDAV at `/dav/`.
+    pub dav: bool,
     /// Whether to serve SQL (Hrana) at `/sql/<bucket>`.
     pub sql: bool,
     /// Whether containers are in WAL mode while they are open.
@@ -75,10 +82,15 @@ pub struct Config {
     /// then goes to the version trash: Finder and Windows make each file
     /// they copy empty first. Zero keeps every empty version.
     pub placeholder_window: std::time::Duration,
+    /// The buckets the artefacts endpoint serves at `/artefacts/<bucket>/`,
+    /// read-only and without keys: names, `prefix*` patterns, or `*` for
+    /// all. Empty, it serves nothing.
+    pub artefacts: Vec<String>,
 }
 
 impl Config {
-    /// Serves `data` without keys and without SQL, in WAL mode, with four
+    /// Serves `data` over S3 and WebDAV, without keys and without SQL or
+    /// artefacts, in WAL mode, with four
     /// read connections per bucket, with full syncs on macOS, never
     /// writing plain over sealed content, discarding macOS's housekeeping
     /// files, and replacing the empty version of a file a WebDAV PUT made
@@ -89,6 +101,8 @@ impl Config {
             credentials: None,
             accounts: Vec::new(),
             passwords: std::collections::HashMap::new(),
+            s3: true,
+            dav: true,
             sql: false,
             wal: true,
             readers: 4,
@@ -97,15 +111,35 @@ impl Config {
             allow_plain: false,
             macos_metadata: MacosMetadata::default(),
             placeholder_window: std::time::Duration::from_secs(60),
+            artefacts: Vec::new(),
         }
     }
+
+    /// Whether it serves anything: S3, WebDAV, SQL, or at least one
+    /// bucket as artefacts. [`app`] refuses a configuration that does not.
+    pub fn serves_something(&self) -> bool {
+        self.s3 || self.dav || self.sql || !self.artefacts.is_empty()
+    }
+
+    /// Whether it serves anything that needs keys: S3, WebDAV or SQL. The
+    /// artefacts endpoint never does.
+    pub fn needs_keys(&self) -> bool {
+        self.s3 || self.dav || self.sql
+    }
 }
+
+/// Why [`app`] refuses a configuration that serves nothing.
+pub const NOTHING_TO_SERVE: &str = "nothing to serve: S3 and WebDAV are off (--s3 false, --dav false), SQL is off \
+     (--sql), and no bucket is served as artefacts ([artefacts] buckets)";
 
 /// The prefix of the SQL personality; no bucket may have its name.
 pub const SQL_PREFIX: &str = "/sql";
 
 /// The prefix of the WebDAV personality; no bucket may have its name.
 pub const DAV_PREFIX: &str = "/dav";
+
+/// The prefix of the artefacts endpoint; no bucket may have its name.
+pub const ARTEFACTS_PREFIX: &str = "/artefacts";
 
 /// Serves `app` on `listener` until `shutdown` completes, without Nagle's
 /// algorithm: with it, a small response waited for the client's delayed
@@ -122,8 +156,13 @@ pub async fn serve(
     axum::serve(listener, app).with_graceful_shutdown(shutdown).await
 }
 
-/// The HTTP application: WebDAV under `/dav`, S3 everywhere else.
+/// The HTTP application: WebDAV under `/dav`, SQL under `/sql`, the
+/// artefacts endpoint under `/artefacts`, S3 everywhere else; each of them
+/// only if `config` turns it on, and 404 where it is off.
 pub fn app(config: Config) -> std::io::Result<axum::Router> {
+    if !config.serves_something() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, NOTHING_TO_SERVE));
+    }
     let store = Arc::new(
         store::Store::new(&config.data, config.wal)?
             .readers(config.readers)
@@ -144,19 +183,20 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
     }
     let accounts = Accounts::new(accounts);
     let locks = locks::Locks::open(&config.data, DAV_PREFIX)?;
-    let service = {
+    let service = if !config.s3 {
+        None
+    } else {
         let uploads = Arc::new(multipart::Uploads::new(&config.data, config.passwords.clone())?);
         let mut b = S3ServiceBuilder::new(s3::AmqhoraS3 { store: store.clone(), uploads, locks: locks.clone() });
         if !accounts.anonymous() {
             b.set_auth(accounts.clone());
             b.set_access(accounts.clone());
         }
-        b.build()
+        Some(HandleError::new(b.build(), |e: s3s::HttpError| async move {
+            tracing::error!(?e, "S3 service error");
+            (http::StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }))
     };
-    let service = HandleError::new(service, |e: s3s::HttpError| async move {
-        tracing::error!(?e, "S3 service error");
-        (http::StatusCode::INTERNAL_SERVER_ERROR, "internal error")
-    });
     let sql = config.sql.then(|| sql::SqlService::new(store.clone(), config.sql_limits.clone()));
     let dav = Arc::new(
         dav_server::DavHandler::builder()
@@ -206,8 +246,11 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
                     Some(path) => fs.lock_max(&path).await.map_err(dav::fs_status),
                     None => Err(http::StatusCode::BAD_REQUEST),
                 };
+                // the timeout as asked: dav-server cuts an exclusive lock's
+                // to 600 seconds, below the maximum every lock follows
+                let asked = req.headers().get("timeout").and_then(|v| v.to_str().ok());
                 match max {
-                    Ok(max) => config = config.locksystem(Box::new(locks.with_max(max))),
+                    Ok(max) => config = config.locksystem(Box::new(locks.with_max(max).asking(asked))),
                     Err(code) => return dav::status(code),
                 }
             }
@@ -225,11 +268,38 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
     if let Some(sql) = sql {
         router = sql_routes(router, sql, accounts);
     }
-    Ok(router
-        .route(DAV_PREFIX, axum::routing::any(handler.clone()))
-        .route(&format!("{DAV_PREFIX}/"), axum::routing::any(handler.clone()))
-        .route(&format!("{DAV_PREFIX}/{{*path}}"), axum::routing::any(handler))
-        .fallback_service(service))
+    // always routed, so that the prefix never reaches S3; with no buckets
+    // listed every path is a 404
+    let artefacts = {
+        let encrypted = config.passwords.keys().cloned().collect();
+        let endpoint = Arc::new(artefacts::Artefacts::new(store.clone(), config.artefacts.clone(), encrypted));
+        move |req: axum::extract::Request| endpoint.clone().handle(req, ARTEFACTS_PREFIX)
+    };
+    let router = router
+        .route(ARTEFACTS_PREFIX, axum::routing::any(artefacts.clone()))
+        .route(&format!("{ARTEFACTS_PREFIX}/"), axum::routing::any(artefacts.clone()))
+        .route(&format!("{ARTEFACTS_PREFIX}/{{*path}}"), axum::routing::any(artefacts));
+    // routed when off too, so that the prefix never reaches S3
+    let router = if config.dav {
+        router
+            .route(DAV_PREFIX, axum::routing::any(handler.clone()))
+            .route(&format!("{DAV_PREFIX}/"), axum::routing::any(handler.clone()))
+            .route(&format!("{DAV_PREFIX}/{{*path}}"), axum::routing::any(handler))
+    } else {
+        router
+            .route(DAV_PREFIX, axum::routing::any(not_found))
+            .route(&format!("{DAV_PREFIX}/"), axum::routing::any(not_found))
+            .route(&format!("{DAV_PREFIX}/{{*path}}"), axum::routing::any(not_found))
+    };
+    Ok(match service {
+        Some(service) => router.fallback_service(service),
+        None => router.fallback(not_found),
+    })
+}
+
+/// The answer of an endpoint that is off.
+async fn not_found() -> http::StatusCode {
+    http::StatusCode::NOT_FOUND
 }
 
 /// The routes of the SQL personality, and a task that ends idle streams.
@@ -342,6 +412,13 @@ fn sql_routes(router: axum::Router, sql: Arc<sql::SqlService>, accounts: Account
         move |Path(bucket): Path<String>, headers: http::HeaderMap, upgrade: axum::extract::ws::WebSocketUpgrade| {
             let (sql, accounts) = (sql.clone(), accounts.clone());
             async move {
+                // a page of another website would send the saved login with
+                // the upgrade, which takes a place among the account's
+                // sockets, and on a server without accounts the socket is
+                // open to anyone
+                if !same_origin(&headers) {
+                    return (http::StatusCode::FORBIDDEN, "WebSockets from another origin are refused").into_response();
+                }
                 // the token comes in the hello; a key in the upgrade already
                 // lets the account's limit refuse the socket here
                 let key = headers.get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok());
@@ -383,7 +460,8 @@ fn line(entry: serde_json::Value) -> bytes::Bytes {
 /// The largest body an SQL request over HTTP may have.
 const SQL_BODY_LIMIT: usize = 64 << 20;
 
-/// What both SQL routes over HTTP check first: who calls, whether it may use
+/// What both SQL routes over HTTP check first: that another website cannot
+/// have sent the request ([`json_or_bearer`]), who calls, whether it may use
 /// `bucket`, and the request's body. A refusal is the answer to send.
 async fn sql_request(
     accounts: &Accounts,
@@ -391,6 +469,10 @@ async fn sql_request(
     req: axum::extract::Request,
 ) -> Result<(access::Who, bytes::Bytes), axum::response::Response> {
     use axum::response::IntoResponse;
+    if !json_or_bearer(&req) {
+        let message = "the body must be application/json, or the key a bearer token";
+        return Err((http::StatusCode::UNSUPPORTED_MEDIA_TYPE, message).into_response());
+    }
     let Some(who) = accounts.who(header(&req)) else {
         return Err((http::StatusCode::UNAUTHORIZED, "the secret key is needed as a bearer token").into_response());
     };
@@ -408,6 +490,41 @@ fn sql_failed(status: u16, message: String) -> axum::response::Response {
     use axum::response::IntoResponse;
     let status = http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::BAD_REQUEST);
     (status, axum::Json(serde_json::json!({ "message": message }))).into_response()
+}
+
+/// Whether an SQL request over HTTP is JSON or carries a bearer token, either
+/// of which a page of another website can send only after a CORS preflight,
+/// which the server never grants. A browser sends the Basic login it saved
+/// for the server with every request, a form's POST included, so without
+/// this any website could run SQL as its visitor. Forms send `text/plain`,
+/// `application/x-www-form-urlencoded` or `multipart/form-data`, and a
+/// `fetch` of bytes none. libSQL clients send a bearer token, some (the Rust
+/// crate) without a content type.
+fn json_or_bearer(req: &axum::extract::Request) -> bool {
+    let json = req.headers().get(http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| {
+        let media = v.split(';').next().unwrap_or("");
+        media.trim().eq_ignore_ascii_case("application/json")
+    });
+    json || header(req).is_some_and(|h| h.starts_with("Bearer "))
+}
+
+/// Whether a request's `Origin`, if it has one, is the server's own: the
+/// address in its `Host`, over HTTP or HTTPS (the server may sit behind a
+/// proxy that adds TLS). Browsers send an `Origin` with every WebSocket
+/// upgrade, and the Basic login they saved for the server with it;
+/// programs send none.
+fn same_origin(headers: &http::HeaderMap) -> bool {
+    let Some(origin) = headers.get(http::header::ORIGIN) else { return true };
+    let host = headers.get(http::header::HOST).and_then(|v| v.to_str().ok());
+    let (Ok(origin), Some(host)) = (origin.to_str(), host) else { return false };
+    let Some((scheme, address)) = origin.split_once("://") else { return false };
+    let default = match scheme.to_ascii_lowercase().as_str() {
+        "http" => ":80",
+        "https" => ":443",
+        _ => return false,
+    };
+    let bare = |a: &str| a.strip_suffix(default).unwrap_or(a).to_ascii_lowercase();
+    !address.contains('/') && bare(address) == bare(host)
 }
 
 /// The `Authorization` header of a request, if it is text.

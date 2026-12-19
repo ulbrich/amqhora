@@ -6,9 +6,11 @@ import (
 	"crypto/sha512"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +18,8 @@ import (
 	"filippo.io/edwards25519"
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
+
+	idump "github.com/ulbrich/amqhora/impl/go/internal/dump"
 )
 
 // A decrypted sealed name must be a valid name: "../../x" is damage, read as
@@ -274,5 +278,27 @@ func TestRole(t *testing.T) {
 		}
 		// the node itself still reads
 		get[Node](t)(c.Node(ctx, f))
+	}
+}
+
+// A copy walks below the copied node without trusting the file to be
+// acyclic: a loop of folders in a damaged file is CORRUPT, not a walk
+// without end, and nothing changes.
+func TestCopyOfAFolderInsideItselfIsCorrupt(t *testing.T) {
+	ctx := context.Background()
+	c := get[*Container](t)(Create(ctx, Memory))
+	defer c.Close()
+	a := get[ID](t)(c.CreateFolder(ctx, RootID, "a"))
+	b := get[ID](t)(c.CreateFolder(ctx, a, "b"))
+	get[ID](t)(c.CreateFile(ctx, b, "f"))
+	damage(t, ctx, c, fmt.Sprintf("UPDATE nodes SET parent_id = x'%x' WHERE id = x'%x'", b[:], a[:]))
+	before := get[idump.Dump](t)(c.dumpView(ctx))
+	for _, from := range []ID{a, b} {
+		if _, err := c.Copy(ctx, from, RootID); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("%v, want CORRUPT", err)
+		}
+	}
+	if !reflect.DeepEqual(get[idump.Dump](t)(c.dumpView(ctx)), before) {
+		t.Fatal("a failed copy changed the container")
 	}
 }

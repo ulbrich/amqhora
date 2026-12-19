@@ -5,7 +5,9 @@ use std::process::{Command, Stdio};
 
 fn amqhorad() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_amqhorad"));
-    for name in ["AMQHORAD_ACCESS_KEY", "AMQHORAD_SECRET_KEY", "AMQHORAD_CONFIG", "AMQHORAD_SQL"] {
+    for name in
+        ["AMQHORAD_ACCESS_KEY", "AMQHORAD_SECRET_KEY", "AMQHORAD_CONFIG", "AMQHORAD_SQL", "AMQHORAD_S3", "AMQHORAD_DAV"]
+    {
         c.env_remove(name);
     }
     c
@@ -121,6 +123,84 @@ fn version_and_help() {
     for option in ["--data", "--listen", "--sql", "--config", "AMQHORAD_ACCESS_KEY", "AMQHORAD_SECRET_KEY"] {
         assert!(help.contains(option), "{option} in {help}");
     }
+}
+
+#[test]
+fn nothing_to_serve_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let keys = [("AMQHORAD_ACCESS_KEY", "AK"), ("AMQHORAD_SECRET_KEY", "SK")];
+    let by_options =
+        amqhorad().args(["--data", data.to_str().unwrap(), "--s3", "false", "--dav=false"]).envs(keys).output();
+    let by_variables = amqhorad()
+        .args(["--data", data.to_str().unwrap()])
+        .envs(keys)
+        .env("AMQHORAD_S3", "false")
+        .env("AMQHORAD_DAV", "false")
+        .output();
+    for out in [by_options.unwrap(), by_variables.unwrap()] {
+        assert_eq!(out.status.code(), Some(2));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("nothing to serve") && err.contains("--sql") && err.contains("[artefacts]"), "{err}");
+    }
+    // nothing to serve is said before missing keys
+    let out = amqhorad().args(["--data", data.to_str().unwrap(), "--s3", "false", "--dav=false"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("nothing to serve"));
+    assert!(!data.exists(), "nothing is made");
+    // a bare switch means true, and an option wins over its variable
+    let out = amqhorad()
+        .args(["--data", data.to_str().unwrap(), "--s3", "--dav", "false"])
+        .env("AMQHORAD_S3", "false")
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("nothing to serve"), "--s3 alone turns S3 on");
+    let out = amqhorad().args(["--data", data.to_str().unwrap(), "--s3", "no"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid value 'no'"));
+    // --sql takes a value too: --sql false leaves nothing to serve here
+    for sql in [vec!["--sql", "false"], vec!["--sql=false"]] {
+        let out = amqhorad()
+            .args(["--data", data.to_str().unwrap(), "--s3", "false", "--dav", "false"])
+            .args(sql)
+            .envs(keys)
+            .env("AMQHORAD_SQL", "true")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains("nothing to serve"), "an option wins over AMQHORAD_SQL");
+    }
+}
+
+#[test]
+fn artefacts_alone_need_no_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = config(&dir, "[artefacts]\nbuckets = [\"site\"]\n");
+    let data = dir.path().join("data");
+    let mut child = amqhorad()
+        .args([
+            "--data",
+            data.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--config",
+            &file,
+            "--s3=false",
+            "--dav",
+            "false",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let addr = line.trim().strip_prefix("amqhorad listening on http://").expect(&line).to_string();
+    let status = reqwest::blocking_get(&format!("http://{addr}/"));
+    assert!(interrupt(child));
+    assert_eq!(status, 404, "no S3");
+    // with S3 on, keys are needed again
+    let out = amqhorad().args(["--data", data.to_str().unwrap(), "--config", &file]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("AMQHORAD_ACCESS_KEY"));
 }
 
 #[test]

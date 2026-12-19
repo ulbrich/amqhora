@@ -156,10 +156,10 @@ impl CreateOptions {
     }
 
     /// Sets `meta.document_type`: which kind of app document this is, e.g.
-    /// `application/vnd.example.project`. The empty string means none, the
-    /// default.
+    /// `application/vnd.example.project` (default: none). It must be a media
+    /// type; the empty string is not one, and create refuses it.
     pub fn document_type(mut self, s: impl Into<String>) -> Self {
-        self.document_type = Some(s.into()).filter(|s: &String| !s.is_empty());
+        self.document_type = Some(s.into());
         self
     }
 

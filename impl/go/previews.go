@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"time"
@@ -319,7 +320,7 @@ func (c *Container) sealPreviews(ctx context.Context, node ID, stored []Preview)
 // previewRows returns a node's previews as stored: sealed images sealed.
 func (c *Container) previewRows(ctx context.Context, node ID) ([]Preview, error) {
 	rows, err := c.conn.QueryContext(ctx,
-		"SELECT max_px, media_type, encryption IS NOT NULL, data, created_at FROM previews WHERE node_id = ? ORDER BY max_px",
+		"SELECT max_px, media_type, encryption, data, created_at FROM previews WHERE node_id = ? ORDER BY max_px",
 		node[:])
 	if err != nil {
 		return nil, err
@@ -329,12 +330,17 @@ func (c *Container) previewRows(ctx context.Context, node ID) ([]Preview, error)
 	for rows.Next() {
 		p := Preview{Node: node}
 		var created int64
-		if err := rows.Scan(&p.MaxPx, &p.MediaType, &p.Sealed, &p.Image, &created); err != nil {
+		var encryption sql.NullString
+		if err := rows.Scan(&p.MaxPx, &p.MediaType, &encryption, &p.Image, &created); err != nil {
 			return nil, err
 		}
 		if err := storedText(p.MediaType); err != nil {
 			return nil, err
 		}
+		if err := checkPreviewRow(int64(p.MaxPx), p.MediaType, encryption); err != nil {
+			return nil, err
+		}
+		p.Sealed = encryption.Valid
 		p.CreatedAt = millis(created)
 		found = append(found, p)
 	}

@@ -1,5 +1,5 @@
-//! `amqhorad`: serves the Amqhora containers of a folder over S3, WebDAV
-//! and SQL.
+//! `amqhorad`: serves the Amqhora containers of a folder over S3, WebDAV,
+//! SQL and as artefacts.
 
 use clap::Parser;
 use std::net::SocketAddr;
@@ -12,7 +12,8 @@ const ACCESS_KEY: &str = "AMQHORAD_ACCESS_KEY";
 const SECRET_KEY: &str = "AMQHORAD_SECRET_KEY";
 
 /// Serves the Amqhora containers of a folder over S3 and WebDAV (and, with
-/// --sql, SQL), one bucket per container file (`<bucket>.amqhora`).
+/// --sql, SQL; with [artefacts] in the configuration file, as static pages),
+/// one bucket per container file (`<bucket>.amqhora`).
 #[derive(Parser, Debug)]
 #[command(
     name = "amqhorad",
@@ -20,7 +21,7 @@ const SECRET_KEY: &str = "AMQHORAD_SECRET_KEY";
     about,
     after_help = "Keys: AMQHORAD_ACCESS_KEY and AMQHORAD_SECRET_KEY in the environment give the account that may do \
                   everything. Without them, the configuration file gives accounts, or anonymous = true to serve \
-                  without keys."
+                  without keys. Serving only artefacts needs no keys. With nothing to serve, amqhorad does not start."
 )]
 struct Args {
     /// The folder of the containers; made if missing.
@@ -31,15 +32,28 @@ struct Args {
     #[arg(long, value_name = "ADDRESS", default_value = "127.0.0.1:9000", env = "AMQHORAD_LISTEN")]
     listen: SocketAddr,
 
+    /// Serve S3 at every path the other endpoints leave; `--s3 false` turns
+    /// it off, and those paths get 404.
+    #[arg(long, env = "AMQHORAD_S3", value_name = "BOOL", default_value_t = true, num_args = 0..=1,
+          default_missing_value = "true", action = clap::ArgAction::Set)]
+    s3: bool,
+
+    /// Serve WebDAV at /dav; `--dav false` turns it off, and /dav gets 404.
+    #[arg(long, env = "AMQHORAD_DAV", value_name = "BOOL", default_value_t = true, num_args = 0..=1,
+          default_missing_value = "true", action = clap::ArgAction::Set)]
+    dav: bool,
+
     /// Serve SQL over Hrana (the libSQL HTTP protocol) at /sql/BUCKET, for
-    /// the app's own tables in each container.
-    #[arg(long, env = "AMQHORAD_SQL")]
+    /// the app's own tables in each container; off unless `--sql` or
+    /// `--sql true`.
+    #[arg(long, env = "AMQHORAD_SQL", value_name = "BOOL", default_value_t = false, num_args = 0..=1,
+          default_missing_value = "true", action = clap::ArgAction::Set)]
     sql: bool,
 
     /// The configuration file (TOML): accounts, the passwords of encrypted
     /// buckets, serving without keys, the containers' journal and reads,
-    /// the limits of SQL. Without it, the defaults; see
-    /// amqhorad.example.toml.
+    /// the limits of SQL, the buckets served as artefacts. Without it, the
+    /// defaults; see amqhorad.example.toml.
     #[arg(long, value_name = "FILE", env = "AMQHORAD_CONFIG")]
     config: Option<PathBuf>,
 }
@@ -61,16 +75,26 @@ async fn main() -> ExitCode {
         },
         None => amqhorad::config::Settings::default(),
     };
+    let (anonymous, accounts) = (settings.anonymous, !settings.accounts.is_empty());
+    let mut config = amqhorad::Config::new(&args.data);
+    config.s3 = args.s3;
+    config.dav = args.dav;
+    config.sql = args.sql;
+    settings.apply(&mut config);
+    if !config.serves_something() {
+        eprintln!("amqhorad: {}", amqhorad::NOTHING_TO_SERVE);
+        return ExitCode::from(2);
+    }
     let key = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let (access_key, secret_key) = (key(ACCESS_KEY), key(SECRET_KEY));
     let keys = access_key.is_some() || secret_key.is_some();
-    if settings.anonymous && (keys || !settings.accounts.is_empty()) {
+    if anonymous && (keys || accounts) {
         eprintln!("amqhorad: anonymous = true excludes keys in the environment and accounts in the configuration file");
         return ExitCode::from(2);
     }
     let credentials = match (access_key, secret_key) {
         (Some(a), Some(s)) => Some((a, s)),
-        (None, None) if settings.anonymous || !settings.accounts.is_empty() => None,
+        (None, None) if anonymous || accounts || !config.needs_keys() => None,
         (None, None) => {
             eprintln!(
                 "amqhorad: give {ACCESS_KEY} and {SECRET_KEY} in the environment, accounts in the configuration \
@@ -83,10 +107,7 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut config = amqhorad::Config::new(&args.data);
     config.credentials = credentials;
-    config.sql = args.sql;
-    settings.apply(&mut config);
     let app = match amqhorad::app(config) {
         Ok(app) => app,
         Err(e) => {

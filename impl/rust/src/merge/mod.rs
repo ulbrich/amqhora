@@ -13,7 +13,7 @@ use std::panic::AssertUnwindSafe;
 use zeroize::Zeroizing;
 
 use crate::container::{Container, Inner};
-use crate::error::{Code, Db, Result};
+use crate::error::{Code, Db, Result, fail, is_check_failure};
 use crate::id::Id;
 use crate::rows::SqlValue;
 
@@ -155,7 +155,16 @@ impl Container {
                     let mut m = MergeResult::new(&a, &b, i.key.as_ref().map(|k| Zeroizing::new(k.content)));
                     m.run()?;
                     i.check_merge_writes(&m, &a, &b, t)?;
-                    i.apply_merge(&m, &a, &b, t, i.key.as_ref())?;
+                    // this copy passed its CHECK constraints when it was
+                    // opened to write, so a value that fails one came from
+                    // the other copy, which a read-only open let through (R10)
+                    i.apply_merge(&m, &a, &b, t, i.key.as_ref()).map_err(|e| {
+                        if is_check_failure(&e) {
+                            fail(Code::Corrupt, "the other copy has a row that breaks the schema")
+                        } else {
+                            e
+                        }
+                    })?;
                     Ok(m.conflicts)
                 })
             })
@@ -236,6 +245,7 @@ mod tests {
     use super::compute::{descends_from, suffixed};
     use super::*;
     use crate::content::increment_label;
+    use crate::rows::RowExt;
     use crate::testing::OpenOptionsExt;
     use crate::{CheckOptions, CreateOptions, FileOptions, OpenOptions, SigningKey, VersionOptions};
     use std::collections::BTreeSet;
@@ -254,6 +264,26 @@ mod tests {
 
     fn total_changes(c: &Container) -> u64 {
         c.guard().unwrap().conn.total_changes()
+    }
+
+    /// Every row of every table, as stored.
+    fn stored_rows(c: &Container) -> Vec<Vec<SqlValue>> {
+        let g = c.guard().unwrap();
+        let tables: Vec<String> = crate::rows::collect(
+            &mut g.conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").unwrap(),
+            [],
+            |r| r.col(0),
+        )
+        .unwrap();
+        let mut rows = Vec::new();
+        for t in tables {
+            let mut stmt = g.conn.prepare(&format!("SELECT * FROM \"{t}\" ORDER BY 1")).unwrap();
+            let n = stmt.column_count();
+            rows.extend(
+                crate::rows::collect(&mut stmt, [], |r| (0..n).map(|i| r.col::<SqlValue>(i)).collect()).unwrap(),
+            );
+        }
+        rows
     }
 
     fn sql(c: &Container, query: &str, args: impl rusqlite::Params) {
@@ -441,6 +471,27 @@ mod tests {
         assert!(b.encryption().is_unlocked());
     }
 
+    // A copy without keys that holds a sealed name (a damaged file) is
+    // LOCKED for a merge that must seal the name anew, in either direction;
+    // nothing changes.
+    #[test]
+    fn merge_of_a_sealed_name_without_keys_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Container::create_in_memory(CreateOptions::new()).unwrap();
+        c.create_file(Id::ROOT, "f", FileOptions::new()).unwrap();
+        let a = copy_of(&c, &dir.path().join("a.amqhora"), OpenOptions::new());
+        let b = copy_of(&c, &dir.path().join("b.amqhora"), OpenOptions::new());
+        b.guard()
+            .unwrap()
+            .conn
+            .execute("UPDATE nodes SET name = x'61', name_mac = zeroblob(32) WHERE parent_id IS NOT NULL", [])
+            .unwrap();
+        let (dump_a, dump_b) = (a.maintenance().dump().unwrap(), b.maintenance().dump().unwrap());
+        assert_eq!(code(a.merge(&b)), Code::Locked);
+        assert_eq!(code(b.merge(&a)), Code::Locked);
+        assert!(a.maintenance().dump().unwrap() == dump_a && b.maintenance().dump().unwrap() == dump_b);
+    }
+
     /// Runs `stmts` on `c` without the checks that would stop them.
     fn damage(c: &Container, stmts: &str) {
         let g = c.guard().unwrap();
@@ -485,13 +536,11 @@ mod tests {
             let a = copy_of(&c, &dir.path().join(format!("a{n}.amqhora")), cheap());
             let b = copy_of(&c, &dir.path().join(format!("b{n}.amqhora")), cheap());
             damage(&b, stmt);
-            let (dump_a, dump_b) = (a.maintenance().dump().unwrap(), b.maintenance().dump().unwrap());
+            // as stored: the dump refuses a damaged root
+            let (rows_a, rows_b) = (stored_rows(&a), stored_rows(&b));
             assert_eq!(code(a.merge(&b)), Code::Corrupt, "{name}: a merges b");
             assert_eq!(code(b.merge(&a)), Code::Corrupt, "{name}: b merges a");
-            assert!(
-                a.maintenance().dump().unwrap() == dump_a && b.maintenance().dump().unwrap() == dump_b,
-                "{name}: a failed merge changed a copy"
-            );
+            assert!(stored_rows(&a) == rows_a && stored_rows(&b) == rows_b, "{name}: a failed merge changed a copy");
             // another container comes first
             let other = Container::create_in_memory(CreateOptions::from(cheap())).unwrap();
             assert_eq!(code(b.merge(&other)), Code::OtherContainer, "{name}: another container");

@@ -446,11 +446,12 @@ fn timeout_of(xml: &str) -> String {
 }
 
 // Every lock runs out after at most two hours, whatever the client asks
-// for: none, infinite, or longer. A refresh is capped the same way.
+// for: none, infinite, or longer; exclusive and shared alike. A refresh is
+// capped the same way.
 #[tokio::test]
 async fn locks_last_at_most_two_hours() {
     let (_s, _c, d) = setup().await;
-    for f in ["a", "b", "c", "d", "e"] {
+    for f in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
         assert_eq!(d.put(&format!("/box/{f}"), "x").await, StatusCode::CREATED);
     }
     assert_eq!(d.lock_timeout("/box/a", false, None).await, (StatusCode::OK, "Second-7200".into()));
@@ -459,6 +460,14 @@ async fn locks_last_at_most_two_hours() {
     assert_eq!(d.lock_timeout("/box/d", false, Some("Second-30")).await, (StatusCode::OK, "Second-30".into()));
     let token = d.lock("/box/e", "0", Some("Second-30")).await;
     assert_eq!(d.refresh("/box/e", &token, "Infinite").await, "Second-7200");
+    assert_eq!(d.refresh("/box/e", &token, "Second-3600").await, "Second-3600");
+    // exclusive locks: dav-server alone would cut these to 600 seconds
+    assert_eq!(d.lock_timeout("/box/f", false, Some("Second-3600")).await, (StatusCode::OK, "Second-3600".into()));
+    assert_eq!(d.lock_timeout("/box/g", false, Some("Infinite")).await, (StatusCode::OK, "Second-7200".into()));
+    assert_eq!(d.lock_timeout("/box/h", false, Some("Second-99999")).await, (StatusCode::OK, "Second-7200".into()));
+    // the first of several timeouts counts (RFC 4918, 10.7)
+    let got = d.lock_timeout("/box/i", false, Some("Second-3600, Infinite")).await;
+    assert_eq!(got, (StatusCode::OK, "Second-3600".into()));
 }
 
 // A bucket's container may lower the maximum through its property
@@ -479,6 +488,8 @@ async fn a_container_lowers_the_lock_maximum() {
     assert_eq!(d.lock_timeout("/short/f", false, None).await, (StatusCode::OK, "Second-60".into()));
     assert_eq!(d.put("/short/g", "x").await, StatusCode::CREATED);
     assert_eq!(d.lock_timeout("/short/g", true, Some("Second-600")).await, (StatusCode::OK, "Second-60".into()));
+    assert_eq!(d.put("/short/x", "x").await, StatusCode::CREATED);
+    assert_eq!(d.lock_timeout("/short/x", false, Some("Second-3600")).await, (StatusCode::OK, "Second-60".into()));
     assert_eq!(d.put("/short/h", "x").await, StatusCode::CREATED);
     let token = d.lock("/short/h", "0", Some("Second-10")).await;
     assert_eq!(d.refresh("/short/h", &token, "Infinite").await, "Second-60");

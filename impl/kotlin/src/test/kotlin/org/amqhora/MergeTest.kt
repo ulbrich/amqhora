@@ -173,6 +173,27 @@ class MergeTest {
         listOf(a, b, c).forEach { it.close() }
     }
 
+    /**
+     * A copy without keys that holds a sealed name (a damaged file) is `LOCKED` for a merge that must seal the name
+     * anew, in either direction; nothing changes.
+     */
+    @Test
+    fun mergeOfASealedNameWithoutKeysIsLocked() {
+        val dir = tempDir()
+        val c = Container.createInMemory()
+        c.createFile(Id.ROOT, "f")
+        val a = copyOf(c, dir.resolve("a.amqhora"))
+        val b = copyOf(c, dir.resolve("b.amqhora"))
+        b.sql("UPDATE nodes SET name = x'61', name_mac = zeroblob(32) WHERE parent_id IS NOT NULL")
+        val dumpA = a.maintenance.dump()
+        val dumpB = b.maintenance.dump()
+        assertCode(Code.LOCKED, "a from b") { a.merge(b) }
+        assertCode(Code.LOCKED, "b from a") { b.merge(a) }
+        assertEquals(dumpA, a.maintenance.dump(), "a failed merge changed a")
+        assertEquals(dumpB, b.maintenance.dump(), "a failed merge changed b")
+        listOf(a, b, c).forEach { it.close() }
+    }
+
     @Test
     fun mergeNodePropertiesTheSameWayInBothDirections() {
         val dir = tempDir()

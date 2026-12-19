@@ -155,7 +155,8 @@ final class ZipWriter {
           ..u16(0) // comment
           ..u16(0) // disk
           ..u16(0) // internal attributes
-          ..u32((entry.isDirectory ? 0x41ed : 0x81a4) << 16) // Unix mode drwxr-xr-x or -rw-r--r--
+          // Unix mode drwxr-xr-x (with the MS-DOS directory bit) or -rw-r--r--
+          ..u32(entry.isDirectory ? 0x41ed << 16 | 0x10 : 0x81a4 << 16)
           ..u32(offset);
       }
       return (b

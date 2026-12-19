@@ -13,6 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Merging two copies of a container (SPECIFICATION section 6,
@@ -142,6 +145,12 @@ func (c *Container) Merge(ctx context.Context, other *Container) ([]Conflict, er
 			return c.applyMerge(ctx, p, other)
 		})
 	})
+	// The rows are checked as they are loaded; a CHECK constraint that
+	// still fails while they are written can only be other's damage, as c
+	// passed its checks when it was opened to write.
+	if se := (*sqlite.Error)(nil); errors.As(err, &se) && se.Code() == sqlite3.SQLITE_CONSTRAINT_CHECK {
+		err = failWith(CodeCorrupt, err, "the other copy holds a value outside the schema's domain")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -508,11 +517,16 @@ func (m *mergeCopy) loadNodes(ctx context.Context, c *Container) error {
 		var n mNode
 		var id, parent, head []byte
 		var keep, deleted sql.NullInt64
-		if err := rows.Scan(&id, &parent, &n.kind, &n.storedName, &n.storedMac, &n.role, &head, &n.writable, &n.deletable,
+		var writable, deletable int64
+		if err := rows.Scan(&id, &parent, &n.kind, &n.storedName, &n.storedMac, &n.role, &head, &writable, &deletable,
 			&keep, &n.changeCount, &n.createdAt, &n.updatedAt, &n.changedAt, &deleted); err != nil {
 			return err
 		}
-		var err error
+		err := checkNodeRow(n.kind, parent, head, n.storedName, n.storedMac, writable, deletable, keep, deleted)
+		if err != nil {
+			return err
+		}
+		n.writable, n.deletable = writable == 1, deletable == 1
 		if n.id, err = idFromBytes(id); err != nil {
 			return err
 		}
@@ -534,15 +548,23 @@ func (m *mergeCopy) loadNodes(ctx context.Context, c *Container) error {
 // loadVersions reads the versions with the size of their content, texts opened.
 func (m *mergeCopy) loadVersions(ctx context.Context, c *Container) error {
 	return c.eachRow(ctx, "SELECT v.id, v.node_id, v.parent_id, v.version, v.blob_hash, v.media_type, v.comment, v.created_by, "+
-		"v.created_at, v.deleted_at, b.size, b.encryption IS NOT NULL FROM versions v JOIN blobs b ON b.hash = v.blob_hash",
+		"v.created_at, v.deleted_at, b.size, b.compression, b.encryption FROM versions v JOIN blobs b ON b.hash = v.blob_hash",
 		nil, func(rows *sql.Rows) error {
 			var v mVersion
 			var id, node, parent, hash []byte
 			var deleted sql.NullInt64
+			var compression, encryption sql.NullString
 			if err := rows.Scan(&id, &node, &parent, &v.version, &hash, &v.mediaType, &v.rawComment, &v.rawCreatedBy,
-				&v.createdAt, &deleted, &v.size, &v.sealed); err != nil {
+				&v.createdAt, &deleted, &v.size, &compression, &encryption); err != nil {
 				return err
 			}
+			if err := checkVersionRow(v.version, v.mediaType, v.rawComment, v.rawCreatedBy); err != nil {
+				return err
+			}
+			if err := checkBlobRow(v.size, compression, encryption); err != nil {
+				return err
+			}
+			v.sealed = encryption.Valid
 			var err error
 			if v.id, err = idFromBytes(id); err != nil {
 				return err
@@ -577,6 +599,9 @@ func (m *mergeCopy) loadTombstones(ctx context.Context, c *Container) error {
 		if err := rows.Scan(&id, &kind, &node, &version); err != nil {
 			return err
 		}
+		if err := checkTombstoneRow(kind, node, version); err != nil {
+			return err
+		}
 		t := mTombstone{version: version.String}
 		if err := storedText(version.String); err != nil {
 			return err
@@ -599,12 +624,20 @@ func (m *mergeCopy) loadTombstones(ctx context.Context, c *Container) error {
 
 // loadBlobs reads the blobs, without their chunks.
 func (m *mergeCopy) loadBlobs(ctx context.Context, c *Container) error {
-	return c.eachRow(ctx, "SELECT hash, size, compression, encryption IS NOT NULL FROM blobs", nil, func(rows *sql.Rows) error {
+	return c.eachRow(ctx, "SELECT hash, size, compression, encryption FROM blobs", nil, func(rows *sql.Rows) error {
 		var hash []byte
 		var b mBlob
-		if err := rows.Scan(&hash, &b.size, &b.compression, &b.sealed); err != nil {
+		var encryption sql.NullString
+		if err := rows.Scan(&hash, &b.size, &b.compression, &encryption); err != nil {
 			return err
 		}
+		if len(hash) != 32 {
+			return corruptRow("blobs")
+		}
+		if err := checkBlobRow(b.size, nullText(b.compression), encryption); err != nil {
+			return err
+		}
+		b.sealed = encryption.Valid
 		m.blobs[hex.EncodeToString(hash)] = b
 		return nil
 	})
@@ -612,13 +645,18 @@ func (m *mergeCopy) loadBlobs(ctx context.Context, c *Container) error {
 
 // loadPreviews reads the previews, images opened.
 func (m *mergeCopy) loadPreviews(ctx context.Context, c *Container) error {
-	return c.eachRow(ctx, "SELECT node_id, max_px, media_type, encryption IS NOT NULL, data, created_at FROM previews", nil,
+	return c.eachRow(ctx, "SELECT node_id, max_px, media_type, encryption, data, created_at FROM previews", nil,
 		func(rows *sql.Rows) error {
 			p := &mPreview{}
 			var node []byte
-			if err := rows.Scan(&node, &p.maxPx, &p.mediaType, &p.rawSealed, &p.rawData, &p.createdAt); err != nil {
+			var encryption sql.NullString
+			if err := rows.Scan(&node, &p.maxPx, &p.mediaType, &encryption, &p.rawData, &p.createdAt); err != nil {
 				return err
 			}
+			if err := checkPreviewRow(int64(p.maxPx), p.mediaType, encryption); err != nil {
+				return err
+			}
+			p.rawSealed = encryption.Valid
 			if err := storedText(p.mediaType); err != nil {
 				return err
 			}
@@ -645,6 +683,10 @@ func (m *mergeCopy) loadSignatures(ctx context.Context, c *Container) error {
 			var id, version []byte
 			if err := rows.Scan(&id, &g.scope, &version, &g.scheme, &g.signer, &g.publicKey, &g.rawPayload, &g.signature,
 				&g.createdAt); err != nil {
+				return err
+			}
+			publicKey, _ := g.publicKey.([]byte)
+			if err := checkSignatureRow(g.scope, g.scheme, version, nullText(g.signer), publicKey, g.signature); err != nil {
 				return err
 			}
 			// the signer is compared and copied as stored, byte for byte
@@ -674,6 +716,9 @@ func (m *mergeCopy) loadProperties(ctx context.Context, c *Container) error {
 		if err := storedText(k, v); err != nil {
 			return err
 		}
+		if err := checkPropertyRow("container_properties", k, v); err != nil {
+			return err
+		}
 		m.properties[k] = v
 		return nil
 	})
@@ -689,6 +734,9 @@ func (m *mergeCopy) loadNodeProperties(ctx context.Context, c *Container) error 
 			return err
 		}
 		if err := storedText(k.key); err != nil {
+			return err
+		}
+		if err := checkPropertyRow("node_properties", k.key, v); err != nil {
 			return err
 		}
 		// the value is compared and copied as stored, byte for byte
@@ -716,6 +764,9 @@ func (m *mergeCopy) loadExtensions(ctx context.Context, c *Container) error {
 		if err := storedText(name, e.purpose, owner.String); err != nil {
 			return err
 		}
+		if err := checkExtensionRow(name, e.purpose, owner); err != nil {
+			return err
+		}
 		m.extensions[name] = e
 		return nil
 	})
@@ -727,6 +778,9 @@ func (m *mergeCopy) loadKeys(ctx context.Context, c *Container) error {
 		func(rows *sql.Rows) error {
 			var k mKey
 			if err := rows.Scan(&k.id, &k.keyID, &k.kdf, &k.kdfParams, &k.wrapped, &k.label, &k.createdAt); err != nil {
+				return err
+			}
+			if err := checkKeyRow(k.id, k.keyID, k.kdf, nullText(k.kdfParams), nullText(k.label)); err != nil {
 				return err
 			}
 			// the label and kdf_params are copied as stored, byte for byte
@@ -2261,7 +2315,8 @@ func (c *Container) mergeNodeRows(ctx context.Context, m *mergeResult, a *mergeC
 }
 
 // stored returns the name and name_mac to store: the row's own if the name
-// did not change, else sealed anew or plain.
+// did not change, else sealed anew or plain; LOCKED if it must be sealed anew
+// without the data key.
 func (n *mNode) stored(c *Container) (name, mac any, err error) {
 	same := false
 	switch s := n.storedName.(type) {
@@ -2275,6 +2330,10 @@ func (n *mNode) stored(c *Container) (name, mac any, err error) {
 	}
 	if same {
 		return n.storedName, blobArg(n.storedMac), nil
+	}
+	if n.sealed && c.key == nil {
+		// a damaged copy: sealed names in a container without keys
+		return nil, nil, fail(CodeLocked, "the container is locked")
 	}
 	return c.storedName(n.id, n.name, n.sealed)
 }

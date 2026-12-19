@@ -170,6 +170,29 @@ func TestMergeKeyErrors(t *testing.T) {
 	}
 }
 
+// A copy without keys that holds a sealed name (a damaged file) is LOCKED for
+// a merge that must seal the name anew, in either direction; nothing changes.
+func TestMergeOfASealedNameWithoutKeysIsLocked(t *testing.T) {
+	ctx, at := mergeFixture(t)
+	c := get[*Container](t)(Create(ctx, Memory))
+	defer c.Close()
+	get[ID](t)(c.CreateFile(ctx, RootID, "f"))
+	a := copyOf(t, ctx, c, at("a.amqhora"))
+	b := copyOf(t, ctx, c, at("b.amqhora"))
+	get[sql.Result](t)(b.conn.ExecContext(ctx,
+		"UPDATE nodes SET name = x'61', name_mac = zeroblob(32) WHERE parent_id IS NOT NULL"))
+	dumpA, dumpB := get[idump.Dump](t)(a.dumpView(ctx)), get[idump.Dump](t)(b.dumpView(ctx))
+	for _, pair := range [][2]*Container{{a, b}, {b, a}} {
+		if _, err := pair[0].Merge(ctx, pair[1]); !errors.Is(err, ErrLocked) {
+			t.Fatalf("%v, want LOCKED", err)
+		}
+	}
+	if !reflect.DeepEqual(get[idump.Dump](t)(a.dumpView(ctx)), dumpA) ||
+		!reflect.DeepEqual(get[idump.Dump](t)(b.dumpView(ctx)), dumpB) {
+		t.Fatal("a failed merge changed a copy")
+	}
+}
+
 // damage runs statements on c behind the library's back, with CHECK
 // constraints off and the trigger on moves dropped for the time.
 func damage(t *testing.T, ctx context.Context, c *Container, stmts ...string) {
@@ -208,14 +231,14 @@ func TestMergeRefusesADamagedRoot(t *testing.T) {
 		a := copyOf(t, ctx, c, at(fmt.Sprintf("a%d.amqhora", n)))
 		b := copyOf(t, ctx, c, at(fmt.Sprintf("b%d.amqhora", n)))
 		damage(t, ctx, b, stmts...)
-		dumpA, dumpB := get[idump.Dump](t)(a.dumpView(ctx)), get[idump.Dump](t)(b.dumpView(ctx))
+		// the raw dump: the canonical one reads b's damaged root as CORRUPT
+		dumpA, dumpB := get[string](t)(a.RawDump(ctx)), get[string](t)(b.RawDump(ctx))
 		for _, pair := range [][2]*Container{{a, b}, {b, a}} {
 			if _, err := pair[0].Merge(ctx, pair[1]); !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("%s: %v, want CORRUPT", name, err)
 			}
 		}
-		if !reflect.DeepEqual(get[idump.Dump](t)(a.dumpView(ctx)),
-			dumpA) || !reflect.DeepEqual(get[idump.Dump](t)(b.dumpView(ctx)), dumpB) {
+		if get[string](t)(a.RawDump(ctx)) != dumpA || get[string](t)(b.RawDump(ctx)) != dumpB {
 			t.Fatalf("%s: a failed merge changed a copy", name)
 		}
 		// another container comes first

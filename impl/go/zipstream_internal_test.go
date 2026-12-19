@@ -16,7 +16,8 @@ import (
 // addZIPEntryReference is addZIPEntry as it was: the whole content and its
 // deflated copy in memory.
 func addZIPEntryReference(t *testing.T, w *zip.Writer, item exportItem) {
-	h := &zip.FileHeader{Name: item.path, Method: zip.Store, Extra: timestampExtra(item.modified)}
+	h := &zip.FileHeader{Name: item.path, Method: zip.Store, Extra: timestampExtra(item.modified),
+		ReaderVersion: zipVersionNeeded, CreatorVersion: zipVersionMadeBy}
 	h.ModifiedDate, h.ModifiedTime = dosTime(item.modified)
 	if !isASCII(item.path) {
 		h.Flags |= zipUTF8Flag

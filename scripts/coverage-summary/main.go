@@ -7,11 +7,13 @@
 //	coverage-summary [-repo DIR] [-min 90] [-strict] [-failed "NAME..."] PART...
 //
 // Each PART is name:format:report:root. The format is go (a Go cover profile,
-// counted in statements), lcov (cargo-llvm-cov, Dart's format_coverage) or
+// counted in statements), lcov (cargo-llvm-cov, Dart's format_coverage,
+// Node's test runner, Elixir's cover through impl/elixir's test support) or
 // jacoco (JaCoCo's XML report). The report path is relative to the
-// repository, as is root: only files below root are counted. For go, root is
-// the module's folder, whose go.mod names the import path the profile uses;
-// for jacoco, it is the source folder that holds the package folders.
+// repository, as is root: only files below root are counted.
+// For go, root is the module's folder, whose go.mod names the import path the
+// profile uses; for jacoco, it is the source folder that holds the package
+// folders.
 // The libraries' helpers for the tests of apps (testSupport) are not
 // counted. -failed names the parts whose tests failed: their numbers cover the tests
 // that ran, and the table says so.
@@ -265,6 +267,8 @@ var testSupport = []string{
 	"impl/dart/lib/testing.dart",
 	"impl/dart/lib/src/testing.dart",
 	"impl/kotlin/src/main/kotlin/org/amqhora/testing",
+	"impl/typescript/src/testing.ts",
+	"impl/elixir/lib/amqhora/testing.ex",
 }
 
 func sorted(files map[string]*file) []file {

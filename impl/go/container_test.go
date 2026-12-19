@@ -286,6 +286,14 @@ func TestInfo(t *testing.T) {
 	if info := plain.Info(); info.DocumentType != "" || info.CreatedBy != "amqhora-go "+amqhora.PackageVersion {
 		t.Fatalf("got %+v", info)
 	}
+	// the empty string is no media type, as in every library; leave the option out for none
+	path := filepath.Join(t.TempDir(), "empty-type.amqhora")
+	if _, err := amqhora.Create(ctx, path, amqhora.WithDocumentType("")); !errors.Is(err, amqhora.ErrInvalidArgument) {
+		t.Fatalf("an empty document type: %v", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a refused create left a file: %v", err)
+	}
 }
 
 func TestProperties(t *testing.T) {

@@ -65,14 +65,15 @@ Content is `amqhora.Bytes(b)` in memory or `amqhora.Stream(r)`, read from an
 `io.Reader` chunk by chunk so that it never has to fit in memory. `CreateFile`
 with `WithContent` makes a file with its first version in one transaction,
 so a failed write leaves no empty file behind; without it, the file has no
-content yet. Without `WithMediaType`, a version gets the media type of the
+content yet, and a version option (`WithMediaType`, …) is
+`ErrInvalidArgument`. Without `WithMediaType`, a version gets the media type of the
 file's current one (`application/octet-stream` for the first).
 
 ## API groups
 
 The tree and the content are methods of `*Container`: `CreateFolder`,
 `CreateFile`, `Rename`, `Move`,
-`MoveAs`, `Copy`, `CopyAs`, `Node`, `Role`, `Children`, `AllChildren`,
+`MoveAs`, `Copy`, `CopyAs`, `Root`, `Node`, `Role`, `Children`, `AllChildren`,
 `NodeAt`, `PathOf`, `SetWritable`, `SetDeletable`, `Write`,
 `Read`, `ReadVersion`, `OpenReader` (with
 `ByteRange`, `StartAt`, `OfVersion`; a `*ContentReader` is an
@@ -106,18 +107,23 @@ and `Revert` also like the old one; `Revert` copies the old version's media
 type and refuses `WithMediaType` and `WithTransaction`), `WithSealedName()`
 for folders and files, `WithContent` for files, `ImportSealed()` (names
 and content), `ImportWithSealing` (content alone), `ImportUpdatingExisting()`,
-`ImportWithComment`, `ImportWithAuthor` and `WithMediaTypeOf` for imports, and
-`WithChunkSize`, `WithDocumentType`, `WithCreatedBy` and `WithFullSync` (which makes
-every commit reach the disk on macOS and iOS, for the package's connection
-and those of `OpenAppDB`) for `Create` and `Open`. `ReadOnly()` opens a
+`ImportWithComment`, `ImportWithAuthor` and `WithMediaTypeOf` for imports,
+`WithChunkSize`, `WithDocumentType` and `WithCreatedBy` for `Create`, and
+`WithFullSync` (which makes every commit reach the disk on macOS and iOS,
+for the package's connection and those of `OpenAppDB`) for `Create` and
+`Open`. `ReadOnly()` opens a
 file for reading only: SQLite's read-only mode and `PRAGMA query_only`, so
 every write fails with the driver's error (`SQLITE_READONLY`) before its
 own checks (a streamed write and `Compact` too, a streamed write before it
 reads its source, `Import` before it checks its target or reads its archive
 or folder), and the file is never written, not even
 by `Close` switching it back from WAL. `Search` fails too, as it brings its
-index up to date first. `OpenAppDB` then opens read-only connections and
-refuses `WithWAL()`.
+index up to date first. Unlocking works, so sealed content can be read. `OpenAppDB` then opens read-only connections and
+refuses `WithWAL()`. SQLite does not check CHECK constraints on a read-only
+connection, so such an open lets a row that breaks one through (rule R10);
+every read checks the values it takes from a row against the schema's
+constraints instead and gives `ErrCorrupt` for one outside them, a `Merge`
+from such a copy too.
 
 `Import` adds a folder, ZIP file or SQLite Archive to a folder of the
 container in one transaction. A file whose name is taken fails with
@@ -231,7 +237,7 @@ commit. Nothing below needs a setting; it explains what you may observe.
   of milliseconds (`WithFullSync`, or a disk without a write cache), this
   multiplies what concurrent writers get done. The writes that group are
   those that run as one step under the lock (`Write`, `CreateFolder`,
-  `CreateFile` but with content in memory, `Rename`, `Seal`, …);
+  `CreateFile` without content or with a `Stream`, `Rename`, `Seal`, …);
   `CreateFile` with content in memory, `Import`,
   signing, merging, and adding a password, a key or a new data key commit
   on their own.
@@ -312,16 +318,29 @@ does. A container in memory has no file to connect to
   writes only to `x_…` and other `cache_…` tables (SQLite updates
   `sqlite_sequence` for their `AUTOINCREMENT` columns itself); no virtual
   table at all (FTS5 tables of your own, or `pragma_table_info` and other
-  table-valued functions), no `WITH RECURSIVE`, `PRAGMA`, `ATTACH`,
+  table-valued functions), no recursive query (with or without `RECURSIVE`), `PRAGMA`, `ATTACH`,
   transaction, savepoint or schema change, and no `EXPLAIN` or `VACUUM`,
   which are refused by their first word. A refused statement returns an
-  error matching `ErrInvalidArgument`, and the whole write fails with it
-  even if the callback ignores it. Once SQLite has rolled back the whole
-  transaction on its own (`SQLITE_FULL`, `IOERR`, an interrupt, `OR
-  ROLLBACK`, `RAISE(ROLLBACK)` in a trigger), which the package learns
-  from SQLite's rollback hook, every later statement is refused, since it
-  would commit alone; the write fails with the error of the statement that
-  rolled back, or with the refusal if the callback went on.
+  error matching `ErrInvalidArgument`, and so does a statement SQLite
+  cannot compile (a missing table, a syntax error), as the package compiles
+  it before it runs; a statement that fails in SQLite (a broken constraint,
+  `RAISE(ABORT)` in a trigger, a full disk) returns SQLite's error. Either way the whole write fails, even if the callback
+  ignores the error or carries on: every later statement of the callback
+  is refused without running, and the write rolls back and returns the
+  error of the first statement that failed, whatever the callback returns.
+  Nothing of it is committed, neither the version nor any of the
+  callback's rows. SQLite undoes only the failed statement, so a write
+  that committed anyway would keep part of the callback's rows. Write a
+  statement whose failure you expect so that it does not fail: `INSERT …
+  ON CONFLICT DO NOTHING` or `DO UPDATE`. A schema change is refused in the
+  callback, so `CREATE TABLE IF NOT EXISTS` belongs on your own connection. Once SQLite has rolled back the whole transaction on its own
+  (`SQLITE_FULL`, `IOERR`, an interrupt, `OR ROLLBACK`, `RAISE(ROLLBACK)`
+  in a trigger), which the package learns from SQLite's rollback hook, a
+  later statement would commit alone, which is one more reason it is
+  refused. `tx.SetKeepCopies` follows the same rule: any error it
+  returns, a failed check such as `ErrNotFound` included, fails the whole
+  write with the first error, and it is refused once a call of the
+  callback failed.
   The callback must not call the container, whose lock it holds: a call
   from the callback's goroutine fails with `ErrInvalidArgument` (and so does
   the write), but a call from another goroutine that the callback waits
@@ -390,13 +409,13 @@ c, err := amqhora.Create(ctx, path, amqhoratest.WithClock(clock), amqhoratest.Wi
 
 ## Working on this library
 
-This library is one of four that must behave identically. What an
+This library is one of six that must behave identically. What an
 operation does, which checks it runs and in which order, and which error it
 reports are defined by the Lean model in [`../../spec/`](../../spec/README.md)
-and fixed by the conformance tests; change the model first, then all four
+and fixed by the conformance tests; change the model first, then all six
 libraries ([CLAUDE.md](../../CLAUDE.md), "Changing behaviour: spec first").
 Speed, internals and platform details are this library's own.
 [CLAUDE.md](../../CLAUDE.md), "Where things live", maps each subject to its
-file here and in the other three.
+file here and in the other five.
 
 Licence: MIT or Apache-2.0, at your option.

@@ -81,7 +81,7 @@ takes the old version's media type), are `Error::InvalidArgument`.
 The tree and the content are methods of `Container`: `create_folder`,
 `create_folder_with` (with `NodeOptions`), `create_file` (with `FileOptions`),
 `rename`, `move_node`, `move_as`
-(a move under a new name, in one transaction), `copy`, `root`, `node`, `role` (the app's role of a node, if any), `children`, `all_children`, `node_at`,
+(a move under a new name, in one transaction), `copy`, `copy_as`, `root`, `node`, `role` (the app's role of a node, if any), `children`, `all_children`, `node_at`,
 `path_of`, `set_writable`,
 `set_deletable`, `write`, `read`, `read_version`, `open_reader` (with `ReadOptions`; a
 `ContentReader` is a `Read`; for streaming to a server it also hands out
@@ -132,9 +132,14 @@ file from its path, for new and updated files alike.
 for a file from elsewhere or a server that must not change it: SQLite opens
 the file read-only and with `PRAGMA query_only`, so every change fails with
 `Error::Sqlite` (code 8, `SQLITE_READONLY`), a streamed write and an import
-before their checks and before they read their source. The file is never
+before their checks and before they read their source; `search().query`
+fails too, as it brings its index up to date first. The file is never
 written, not even on closing: a file in WAL mode stays so (rule R6 would switch it back). Unlocking works, so
-sealed content can be read. `Container::is_read_only` tells which. App
+sealed content can be read. SQLite skips CHECK constraints on a read-only
+connection, so `open` lets a file whose rows break them through (R10); every
+read checks the values it uses against the schema's CHECK constraints and
+gives `CORRUPT` for one outside them, a merge from such a copy too.
+`Container::is_read_only` tells which. App
 connections of such a container are read-only too and refuse WAL mode
 (`Error::InvalidArgument`); `create` refuses the option.
 `Container::create_in_memory` makes a container in memory.
@@ -184,7 +189,7 @@ let options = OpenOptions::new().clock(clock).argon2(8, 1);
   signature does not verify against its own public key fails with
   `Error::InvalidArgument` before anything is stored. A `ContentReader`
   whose content another call replaced or removed while it read (sealing, a
-  new data key, `gc_blobs`) fails with `Error::ContentChanged`; open a new
+  new data key, `maintenance().collect_garbage`) fails with `Error::ContentChanged`; open a new
   reader. A reader's errors arrive inside an `io::Error`; `Error::from`
   takes the library's error out again. A streamed write
   (`write` or `create_file` with a `Content::stream`) does so with its source's error: a
@@ -286,16 +291,20 @@ one copy of SQLite; another version makes the build fail rather than load a
 second copy, which could corrupt the file.
 
 ```rust
-let c = Container::create("site.amqhora", CreateOptions::new())?; // first: the file and its schema
-let db = c.open_app_connection()?;
-db.execute_batch(
-    "CREATE TABLE IF NOT EXISTS x_acme_uploads (
-       node_id BLOB PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE, -- the file's 16-byte ID
-       owner   TEXT NOT NULL
-     ) STRICT;",
-)?;
-let file = c.create_file(Id::ROOT, "report.pdf", FileOptions::new())?;
-db.execute("INSERT INTO x_acme_uploads VALUES (?, ?)", (&file.as_bytes()[..], "jane"))?;
+// rusqlite's errors and the crate's meet in Box<dyn Error>
+fn setup() -> Result<(), Box<dyn std::error::Error>> {
+    let c = Container::create("site.amqhora", CreateOptions::new())?; // first: the file and its schema
+    let db = c.open_app_connection()?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS x_acme_uploads (
+           node_id BLOB PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE, -- the file's 16-byte ID
+           owner   TEXT NOT NULL
+         ) STRICT;",
+    )?;
+    let file = c.create_file(Id::ROOT, "report.pdf", FileOptions::new())?;
+    db.execute("INSERT INTO x_acme_uploads VALUES (?, ?)", (&file.as_bytes()[..], "jane"))?;
+    Ok(())
+}
 ```
 
 `Container` is `Send` and `Sync`; `rusqlite::Connection` is `Send` only, so
@@ -325,11 +334,23 @@ connect to (`Error::InvalidArgument`).
   ordinary tables other than the search index (`cache_search` and
   `cache_search_…`); writes only to `x_…` and other `cache_…` tables; no
   virtual table at all (FTS5 tables of your own, or `pragma_table_info` and
-  other table-valued functions), no `WITH RECURSIVE`, `PRAGMA`, `ATTACH`,
+  other table-valued functions), no recursive query (with or without `RECURSIVE`), `PRAGMA`, `ATTACH`,
   transaction, savepoint, schema change, `EXPLAIN` or `VACUUM`. A refused statement fails with
-  `Error::InvalidArgument`, and the whole write fails with it even if the
-  function ignores it. So does a statement after one that made SQLite roll
-  back the whole transaction, which would otherwise commit alone. The
+  `Error::InvalidArgument`, and so does a statement SQLite cannot compile
+  (a missing table, a syntax error), as the crate compiles it before it
+  runs. Any statement that fails, refused or failed in
+  SQLite (`Error::Sqlite` for a broken constraint, `RAISE(ABORT)` in a
+  trigger or a full disk), fails the whole write with its error, even if
+  the function catches the error and returns `Ok`: nothing of the write
+  commits, every later statement is refused without running, and the write
+  returns the error of the first statement that failed, whatever the
+  function returns. SQLite undoes only the failed statement, so the version
+  would otherwise commit with part of your rows. Write a statement whose
+  failure you expect so that it cannot fail (`INSERT … ON CONFLICT DO
+  NOTHING` or `DO UPDATE`). A schema change is refused in the function, so
+  `CREATE TABLE IF NOT EXISTS` belongs on your own connection. `WriteTx::set_keep_copies` follows the same
+  rule: any error it returns, a failed check such as `NOT_FOUND` included,
+  fails the whole write, and later calls are refused. The
   function must not call the container, whose lock it holds: a call from
   the function's thread fails with `Error::InvalidArgument` (and so does
   the write; `Encryption::lock` does nothing and `is_unlocked` returns
@@ -380,13 +401,13 @@ make rust-lint    # cargo fmt --check and clippy -D warnings
 
 ## Working on this library
 
-This library is one of four that must behave identically. What an
+This library is one of six that must behave identically. What an
 operation does, which checks it runs and in which order, and which error it
 reports are defined by the Lean model in [`../../spec/`](../../spec/README.md)
-and fixed by the conformance tests; change the model first, then all four
+and fixed by the conformance tests; change the model first, then all six
 libraries ([CLAUDE.md](../../CLAUDE.md), "Changing behaviour: spec first").
 Speed, internals and platform details are this library's own.
 [CLAUDE.md](../../CLAUDE.md), "Where things live", maps each subject to its
-file here and in the other three.
+file here and in the other five.
 
 Licence: MIT or Apache-2.0, at your option.

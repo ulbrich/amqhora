@@ -85,6 +85,38 @@ fn info_shows_metadata_and_title_and_purpose() {
     assert!(created.len() == 24 && created.ends_with('Z') && created.as_bytes()[10] == b'T', "{created}");
 }
 
+// Every value starts in the same column, one space after the longest label.
+#[test]
+fn info_text_lines_up_its_values() {
+    let e = Env::new();
+    e.ok(&["init", "--created-by", "tester", "--document-type", "application/x-notes"]);
+    let v = e.json(&["info"]);
+    let (id, created) = (v["container_id"].as_str().unwrap(), v["created_at"].as_str().unwrap());
+    let expected = format!(
+        "container id:       {id}\n\
+         format version:     1.0\n\
+         min reader version: 1.0\n\
+         created at:         {created}\n\
+         created by:         tester\n\
+         document type:      application/x-notes\n\
+         chunk size:         4194304\n\
+         keys:               none\n"
+    );
+    assert_eq!(e.ok(&["info"]), expected);
+}
+
+// The container file is a host path: messages show it as given, without
+// the leading `/` of a container path.
+#[test]
+fn messages_show_the_container_file_as_given() {
+    let e = Env::init();
+    let m = e.fails_here(&["init"], "EXISTS");
+    assert!(m.starts_with("amqhora: EXISTS: test.amqhora: "), "{m}");
+    std::fs::remove_file(&e.file).unwrap();
+    let m = e.fails_here(&["info"], "IO");
+    assert!(m.starts_with("amqhora: IO: test.amqhora: "), "{m}");
+}
+
 #[test]
 fn info_without_title_has_nulls() {
     let e = Env::init();

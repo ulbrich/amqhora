@@ -156,6 +156,9 @@ fn take_check_moves_the_hash_check_to_the_caller() {
     assert!(c.open_reader(f, ReadOptions::new().range(0, 4)).unwrap().take_check().is_none(), "a range");
     let empty = c.create_file(Id::ROOT, "empty", FileOptions::new()).unwrap();
     assert!(c.open_reader(empty, ReadOptions::new()).unwrap().take_check().is_none(), "no content");
+    // empty content has a check like any other
+    c.write(empty, b"", VersionOptions::new().media_type("text/plain")).unwrap();
+    c.open_reader(empty, ReadOptions::new()).unwrap().take_check().expect("empty content").finish().unwrap();
     // too little, or other bytes, is CORRUPT
     let mut r = c.open_reader(f, ReadOptions::new()).unwrap();
     let mut check = r.take_check().unwrap();
@@ -852,11 +855,16 @@ fn write_tx_runs_exactly_one_statement() {
         ("INSERT INTO x_t(v) VALUES (?3 || CAST(x'3b3b' AS TEXT) || ?) ;", &["x", "y", "i", "z"]),
         (" \x0b\t\x0bINSERT INTO x_t(v) VALUES ('j')", &[]),
         (" -- comment\n\x0b INSERT INTO x_t(v) VALUES ('k')", &[]),
+        // ?NNN with leading zeros is parameter NNN, as SQLite reads it
+        ("INSERT INTO x_t(v) VALUES (?01)", &["l"]),
+        ("INSERT INTO x_t(v) VALUES (?002 || ?1 || ?02)", &["m", "n"]),
+        // a double-quoted string, as SQLite's default build reads it
+        ("INSERT INTO x_t(v) VALUES (\"o\")", &[]),
     ] {
         let (r, failed) = run(sql, params, false);
         r.unwrap_or_else(|e| panic!("{sql:?}: {e:?} ({failed:?})"));
     }
-    assert_eq!(state(), r#""a,b,;,c,d,e,fg,hh,i;;z,j,k", 11 versions"#);
+    assert_eq!(state(), r#""a,b,;,c,d,e,fg,hh,i;;z,j,k,l,nmn,o", 14 versions"#);
     let before = state();
     for (sql, params) in [
         (";INSERT INTO x_t(v) VALUES ('semi')", &[][..]),
@@ -1044,4 +1052,164 @@ fn write_tx_refuses_everything_after_sqlite_rolled_back() {
     let rows: i64 = app.query_row("SELECT count(*) FROM x_t", [], |r| r.get(0)).unwrap();
     assert_eq!(rows, 1);
     assert_eq!(c.node(f).unwrap().keep_copies, keep);
+}
+
+/// The four writes that run a callback: a new file or a new version of
+/// `f`, with content in memory or streamed.
+const WAYS: [&str; 4] = ["create_file", "create_file streamed", "write", "write streamed"];
+
+fn write_way(c: &Container, f: Id, way: usize, options: VersionOptions<'_>) -> amqhora::Result<Id> {
+    let content = || Content::stream(&b"x"[..]);
+    match way {
+        0 => c.create_file(Id::ROOT, "new0", FileOptions::new().content(b"x").version(options)),
+        1 => c.create_file(Id::ROOT, "new1", FileOptions::new().content(content()).version(options)),
+        2 => c.write(f, b"x", options),
+        _ => c.write(f, content(), options),
+    }
+}
+
+/// SQLite's primary result code of an [`Error::Sqlite`].
+fn sqlite_code<T: std::fmt::Debug>(r: &amqhora::Result<T>) -> Option<i32> {
+    match r {
+        Err(Error::Sqlite(e)) => e.code(),
+        other => panic!("not an error of SQLite: {other:?}"),
+    }
+}
+
+/// A container with `x_t`, whose one row is 'a', and an empty file.
+fn conflict_container() -> (Container, TempPath, rusqlite::Connection, Id) {
+    let (c, t) = streaming_container();
+    let app = c.open_app_connection().unwrap();
+    app.execute_batch(
+        "CREATE TABLE x_t (v TEXT PRIMARY KEY); INSERT INTO x_t VALUES ('a');
+         CREATE TABLE x_no (v TEXT);
+         CREATE TRIGGER x_no_insert BEFORE INSERT ON x_no BEGIN SELECT RAISE(ABORT, 'no'); END",
+    )
+    .unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    (c, t, app, f)
+}
+
+fn x_t(app: &rusqlite::Connection) -> Vec<String> {
+    let mut s = app.prepare("SELECT v FROM x_t ORDER BY v").unwrap();
+    s.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// A statement that fails in SQLite fails the whole write, even if the
+/// callback catches the error and returns `Ok`: with the error of the first
+/// statement that failed, and every later statement refused.
+#[test]
+fn write_tx_a_caught_sqlite_error_fails_the_write() {
+    let (c, _t, app, f) = conflict_container();
+    for (way, name) in WAYS.iter().enumerate() {
+        let before = c.maintenance().dump().unwrap();
+        let mut seen = Vec::new();
+        let mut keep = None;
+        let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+            seen.push(tx.execute("INSERT INTO x_t VALUES ('b')", []));
+            seen.push(tx.execute("INSERT INTO x_t VALUES ('a')", []));
+            seen.push(tx.execute("INSERT INTO x_t VALUES ('c')", []));
+            seen.push(tx.execute("SELECT 1", []));
+            keep = Some(tx.set_keep_copies(tx.file(), None));
+            Ok(())
+        });
+        let r = write_way(&c, f, way, options);
+        assert_eq!(seen[0].as_ref().ok(), Some(&1), "{name}: {seen:?}");
+        assert_eq!(sqlite_code(&seen[1]), Some(19), "{name}: the conflict");
+        assert!(matches!(seen[2], Err(Error::InvalidArgument(_))), "{name}: {seen:?}");
+        assert!(matches!(seen[3], Err(Error::InvalidArgument(_))), "{name}: {seen:?}");
+        assert!(matches!(keep, Some(Err(Error::InvalidArgument(_)))), "{name}: {keep:?}");
+        assert_eq!(sqlite_code(&r), Some(19), "{name}: the write fails with the first error");
+        assert_eq!(c.maintenance().dump().unwrap(), before, "{name}");
+        assert_eq!(x_t(&app), ["a"], "{name}");
+    }
+}
+
+/// The write fails with the error of the first statement that failed,
+/// whatever the callback returns, and a trigger's `RAISE(ABORT)` and a
+/// missing table fail it too.
+#[test]
+fn write_tx_fails_with_the_first_error_whatever_the_callback_returns() {
+    let (c, _t, app, f) = conflict_container();
+    for (way, name) in WAYS.iter().enumerate() {
+        let before = c.maintenance().dump().unwrap();
+        // the callback returns an error of its own
+        let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+            let _ = tx.execute("INSERT INTO x_t VALUES ('a')", []);
+            Err(Error::InvalidArgument("the callback's own".into()))
+        });
+        assert_eq!(sqlite_code(&write_way(&c, f, way, options)), Some(19), "{name}");
+        // the callback returns the refusal of a later statement
+        let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+            let _ = tx.execute("INSERT INTO x_t VALUES ('a')", []);
+            tx.execute("INSERT INTO x_t VALUES ('b')", []).map(drop)
+        });
+        assert_eq!(sqlite_code(&write_way(&c, f, way, options)), Some(19), "{name}");
+        // RAISE(ABORT) in a trigger
+        let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+            tx.execute("INSERT INTO x_t VALUES ('b')", []).unwrap();
+            assert_eq!(sqlite_code(&tx.execute("INSERT INTO x_no VALUES ('z')", [])), Some(19));
+            Ok(())
+        });
+        assert_eq!(sqlite_code(&write_way(&c, f, way, options)), Some(19), "{name}");
+        // a missing table, which SQLite finds while it compiles the statement
+        let mut missing = None;
+        let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+            tx.execute("INSERT INTO x_t VALUES ('b')", []).unwrap();
+            missing = Some(tx.execute("SELECT * FROM x_missing", []));
+            Ok(())
+        });
+        let r = write_way(&c, f, way, options);
+        assert!(matches!(missing, Some(Err(Error::InvalidArgument(_)))), "{name}: {missing:?}");
+        assert!(matches!(r, Err(Error::InvalidArgument(_))), "{name}: {r:?}");
+        assert_eq!(c.maintenance().dump().unwrap(), before, "{name}");
+        assert_eq!(x_t(&app), ["a"], "{name}");
+    }
+}
+
+/// A statement whose failure the app expects is written so that it cannot
+/// fail, and the write commits.
+#[test]
+fn write_tx_on_conflict_do_nothing_commits() {
+    let (c, _t, app, f) = conflict_container();
+    for (way, name) in WAYS.iter().enumerate() {
+        let row = format!("{way}");
+        let mut changed = None;
+        let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+            changed = Some(tx.execute("INSERT INTO x_t VALUES ('a') ON CONFLICT DO NOTHING", []).unwrap());
+            tx.execute("INSERT INTO x_t VALUES (?)", [&row]).map(drop)
+        });
+        write_way(&c, f, way, options).unwrap();
+        assert_eq!(changed, Some(0), "{name}");
+    }
+    assert_eq!(x_t(&app), ["0", "1", "2", "3", "a"]);
+}
+
+/// Every call of the transaction follows the same rule: a failed check of
+/// `set_keep_copies` fails the whole write too, even if the callback
+/// ignores it, and later calls are refused.
+#[test]
+fn write_tx_a_caught_set_keep_copies_error_fails_the_write() {
+    let (c, _t, app, f) = conflict_container();
+    let missing = Id::parse("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap();
+    for (way, name) in WAYS.iter().enumerate() {
+        let before = c.maintenance().dump().unwrap();
+        let mut seen = None;
+        let mut after = None;
+        let mut keep = None;
+        let options = VersionOptions::new().media_type("text/plain").transaction(|tx| {
+            tx.execute("INSERT INTO x_t VALUES ('b')", []).unwrap();
+            seen = Some(tx.set_keep_copies(missing, None));
+            after = Some(tx.execute("INSERT INTO x_t VALUES ('c')", []));
+            keep = Some(tx.set_keep_copies(tx.file(), None));
+            Ok(())
+        });
+        let r = write_way(&c, f, way, options);
+        assert_eq!(code(seen.unwrap()), Code::NotFound, "{name}");
+        assert!(matches!(after, Some(Err(Error::InvalidArgument(_)))), "{name}: {after:?}");
+        assert!(matches!(keep, Some(Err(Error::InvalidArgument(_)))), "{name}: {keep:?}");
+        assert_eq!(code(r), Code::NotFound, "{name}: the write fails with the first error");
+        assert_eq!(c.maintenance().dump().unwrap(), before, "{name}");
+        assert_eq!(x_t(&app), ["a"], "{name}");
+    }
 }

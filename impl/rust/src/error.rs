@@ -351,6 +351,16 @@ pub(crate) fn sqlite_code(e: &Error) -> Option<rusqlite::ErrorCode> {
     }
 }
 
+/// Whether `e` is a failed CHECK constraint (`SQLITE_CONSTRAINT_CHECK`).
+pub(crate) fn is_check_failure(e: &Error) -> bool {
+    match e {
+        Error::Sqlite(e) => {
+            e.0.sqlite_error().is_some_and(|x| x.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK)
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;

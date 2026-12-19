@@ -25,7 +25,7 @@ pub fn init(file: &Path, a: InitArgs) -> Result<Report, Failure> {
     if let Some(t) = a.document_type {
         o = o.document_type(t);
     }
-    let c = Container::create(file, o).map_err(|e| Failure::from(e).at(&file.display().to_string()))?;
+    let c = Container::create(file, o).map_err(|e| Failure::from(e).local(file))?;
     let report = InitReport { info: InfoReport::of(&c)?, file: file.display().to_string() };
     let text = format!("created {} (container {})", file.display(), c.info().container_id);
     c.close()?;
@@ -89,7 +89,9 @@ impl InfoReport {
             ("purpose", self.purpose.as_ref()),
             ("keys", Some(&keys)),
         ];
-        lines.into_iter().filter_map(|(k, v)| v.map(|v| format!("{:<19}{v}\n", format!("{k}:")))).collect()
+        // every value one space after the longest label
+        let width = lines.iter().map(|(k, _)| k.len() + 2).max().unwrap_or(0);
+        lines.into_iter().filter_map(|(k, v)| v.map(|v| format!("{:<width$}{v}\n", format!("{k}:")))).collect()
     }
 }
 

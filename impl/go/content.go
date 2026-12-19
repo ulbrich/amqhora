@@ -127,7 +127,8 @@ func WithMediaType(s string) VersionOption { return func(o *versionOptions) { o.
 // does. tx tells the IDs of the file and the version (WriteTx.File,
 // WriteTx.Version); a value f computes leaves through its closure. An error
 // from f rolls the version back and is returned; so does a panic, which goes
-// on. f must not call the container, whose lock it runs under; tx offers
+// on. A statement of f that fails (WriteTx.Exec) fails the whole write with
+// its error, even if f ignores it. f must not call the container, whose lock it runs under; tx offers
 // what it can do instead. A call on the container from f's goroutine returns
 // an error matching ErrInvalidArgument, and the write fails with it even if
 // f ignores it; a call from another goroutine that f waits for cannot be
@@ -777,15 +778,20 @@ func (c *Container) blobOf(ctx context.Context, v Version) (hash []byte, sealed 
 	if hash, err = hex.DecodeString(v.Hash); err != nil {
 		return nil, false, err
 	}
-	var compressed bool
-	if err := c.conn.QueryRowContext(ctx, "SELECT compression IS NOT NULL, encryption IS NOT NULL FROM blobs WHERE hash = ?",
-		hash).Scan(&compressed, &sealed); err != nil {
+	var size int64
+	var compression, encryption sql.NullString
+	if err := c.conn.QueryRowContext(ctx, "SELECT size, compression, encryption FROM blobs WHERE hash = ?",
+		hash).Scan(&size, &compression, &encryption); err != nil {
 		if errors.Is(err, sql.ErrNoRows) { // the version was read in this transaction (its LEFT JOIN already reports a missing row)
 			err = fail(CodeCorrupt, "the content of version %s is missing", v.ID)
 		}
 		return nil, false, err
 	}
-	if compressed {
+	if err := checkBlobRow(size, compression, encryption); err != nil {
+		return nil, false, err
+	}
+	sealed = encryption.Valid
+	if compression.Valid {
 		return nil, false, fail(CodeUnsupportedVersion, "compressed content needs a newer version of this package")
 	}
 	if sealed && c.key == nil {
@@ -859,6 +865,9 @@ func (c *Container) eachChunk(ctx context.Context, v Version, f func([]byte) err
 			var seq, chunkSize int64
 			var data []byte
 			if err := rows.Scan(&seq, &chunkSize, &data); err != nil {
+				return err
+			}
+			if err := checkChunkRow(seq, chunkSize); err != nil {
 				return err
 			}
 			data, err := openChunkOrCorrupt(key, hash, seq, data)

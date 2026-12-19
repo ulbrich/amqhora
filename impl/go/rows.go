@@ -26,7 +26,7 @@ const childStep = `
 // versionSelect joins blobs with LEFT JOIN, so that a missing blob shows as
 // CORRUPT instead of a missing version.
 const versionSelect = "SELECT v.id, v.node_id, v.parent_id, v.version, v.blob_hash, b.size, v.media_type, " +
-	"v.comment, v.created_by, v.created_at, v.deleted_at, b.encryption IS NOT NULL " +
+	"v.comment, v.created_by, v.created_at, v.deleted_at, b.compression, b.encryption " +
 	"FROM versions v LEFT JOIN blobs b ON b.hash = v.blob_hash"
 
 func (c *Container) nodes(ctx context.Context, query string, args ...any) ([]Node, error) {
@@ -42,13 +42,18 @@ func (c *Container) nodes(ctx context.Context, query string, args ...any) ([]Nod
 			id, parent, head          []byte
 			kind                      string
 			created, updated, changed int64
+			writable, deletable       int64
 			deleted, keep             sql.NullInt64
 			name                      any
 		)
-		if err := rows.Scan(&id, &parent, &kind, &name, &head, &n.IsWritable, &n.IsDeletable, &keep, &n.ChangeCount,
+		if err := rows.Scan(&id, &parent, &kind, &name, &head, &writable, &deletable, &keep, &n.ChangeCount,
 			&created, &updated, &changed, &deleted, &n.nameMac); err != nil {
 			return nil, err
 		}
+		if err := checkNodeRow(kind, parent, head, name, n.nameMac, writable, deletable, keep, deleted); err != nil {
+			return nil, err
+		}
+		n.IsWritable, n.IsDeletable = writable == 1, deletable == 1
 		n.KeepCopies = KeepAll
 		if keep.Valid {
 			n.KeepCopies = int(keep.Int64)
@@ -90,10 +95,10 @@ func (c *Container) versions(ctx context.Context, query string, args ...any) ([]
 			comment, createdBy     any
 			created                int64
 			deleted                sql.NullInt64
-			sealed                 sql.NullBool
+			compression, sealing   sql.NullString
 		)
 		if err := rows.Scan(&id, &file, &parent, &v.Label, &hash, &size, &v.MediaType, &comment, &createdBy,
-			&created, &deleted, &sealed); err != nil {
+			&created, &deleted, &compression, &sealing); err != nil {
 			return nil, err
 		}
 		if v.ID, err = idFromBytes(id); err != nil {
@@ -111,7 +116,16 @@ func (c *Container) versions(ctx context.Context, query string, args ...any) ([]
 		if err := storedText(v.Label, v.MediaType); err != nil {
 			return nil, err
 		}
-		v.Hash, v.Size, v.Sealed = hex.EncodeToString(hash), size.Int64, sealed.Bool
+		if len(hash) != 32 {
+			return nil, corruptRow("versions")
+		}
+		if err := checkVersionRow(v.Label, v.MediaType, comment, createdBy); err != nil {
+			return nil, err
+		}
+		if err := checkBlobRow(size.Int64, compression, sealing); err != nil {
+			return nil, err
+		}
+		v.Hash, v.Size, v.Sealed = hex.EncodeToString(hash), size.Int64, sealing.Valid
 		v.hasText = comment != nil || createdBy != nil
 		if v.Comment, _, err = c.openText(sealContext("versions.comment", id), comment); err != nil {
 			return nil, err

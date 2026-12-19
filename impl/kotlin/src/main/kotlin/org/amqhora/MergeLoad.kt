@@ -36,15 +36,19 @@ private fun Session.loadNodes(m: MergeCopy) {
         )
     rows(cols, "FROM nodes") { r ->
         val id = r.id(0)
+        val kind = Kind.parse(r.text(2))
+        val parent = r.idOrNull(1)
+        val head = r.idOrNull(6)
+        checkNodeRow(kind, parent, r.value(3), r.value(4), head, r.longOrNull(9), r.longOrNull(14))
         val (name, sealed) = openName(id, r.value(3))
         val n =
             MNode(
                 id = id,
-                parent = r.idOrNull(1),
-                kind = Kind.parse(r.text(2)),
+                parent = parent,
+                kind = kind,
                 name = name ?: "",
                 sealed = sealed,
-                head = r.idOrNull(6),
+                head = head,
                 writable = r.bool(7),
                 deletable = r.bool(8),
                 keep = r.longOrNull(9),
@@ -80,10 +84,11 @@ private fun Session.loadVersions(m: MergeCopy) {
             "v.created_at",
             "v.deleted_at",
             "b.size",
-            "b.encryption IS NOT NULL",
+            "b.encryption",
         )
     rows(cols, "FROM versions v JOIN blobs b ON b.hash = v.blob_hash") { r ->
         val id = r.id(0)
+        checkVersionRow(r.text(3), r.text(5), r.value(6), r.value(7))
         val comment = openText(versionContext("comment", id), r.value(6)).first
         val createdBy = openText(versionContext("created_by", id), r.value(7)).first
         m.versions[id] =
@@ -101,7 +106,7 @@ private fun Session.loadVersions(m: MergeCopy) {
                 rawCreatedBy = r.value(7),
                 createdAt = r.long(8),
                 deletedAt = r.longOrNull(9),
-                sealed = r.bool(11),
+                sealed = r.sealed(11),
             )
     }
 }
@@ -110,6 +115,7 @@ private fun Session.loadTombstones(m: MergeCopy) {
     val cols = listOf("id", "kind", "node_id", "version")
     rows(cols, "FROM tombstones") { r ->
         val id = r.id(0)
+        checkTombstoneRow(r.text(1), r.value(2), r.value(3))
         if (r.text(1) == "node") {
             m.nodeTombstones.add(id)
         } else {
@@ -119,19 +125,20 @@ private fun Session.loadTombstones(m: MergeCopy) {
 }
 
 private fun Session.loadBlobs(m: MergeCopy) {
-    val cols = listOf("hash", "size", "compression", "encryption IS NOT NULL")
+    val cols = listOf("hash", "size", "compression", "encryption")
     rows(cols, "FROM blobs") { r ->
-        m.blobs[r.hash(0)] = MBlob(nonNegative(r.long(1), "a content size"), r.value(2), r.bool(3))
+        r.compressed(2)
+        m.blobs[r.hash(0)] = MBlob(nonNegative(r.long(1), "a content size"), r.value(2), r.sealed(3))
     }
 }
 
 private fun Session.loadPreviews(m: MergeCopy) {
-    val cols = listOf("node_id", "max_px", "media_type", "encryption IS NOT NULL", "data", "created_at")
+    val cols = listOf("node_id", "max_px", "media_type", "encryption", "data", "created_at")
     rows(cols, "FROM previews") { r ->
         val node = r.id(0)
         val maxPx = r.long(1)
-        if (maxPx !in 0..0xffffffffL) throw fail(Code.CORRUPT, "a preview size is out of range")
-        val sealed = r.bool(3)
+        checkPreviewRow(maxPx, r.text(2))
+        val sealed = r.sealed(3)
         val raw = r.blob(4)
         val image = if (sealed) open(previewContext(node, maxPx), raw) else raw
         m.previews[PreviewKey(node, maxPx)] =
@@ -143,6 +150,14 @@ private fun Session.loadSignatures(m: MergeCopy) {
     val cols =
         listOf("id", "scope", "version_id", "scheme", "signer", "public_key", "payload", "signature", "created_at")
     rows(cols, "FROM signatures") { r ->
+        checkSignatureRow(
+            r.text(1),
+            r.idOrNull(2),
+            Scheme.parse(r.text(3)),
+            r.blobOrNull(5),
+            r.blob(7),
+            r.value(4),
+        )
         val raw = bytesOf(r.value(6))
         // otherwise it matches no version: the merge removes it (unsigned)
         val payload = if (decodeUtf8OrNull(raw) != null) raw else null
@@ -165,16 +180,23 @@ private fun Session.loadSignatures(m: MergeCopy) {
 /** The app properties of the container and of nodes, the register of extension tables and the key wrappings. */
 private fun Session.loadProperties(m: MergeCopy) {
     val pairs = listOf("key", "value")
-    rows(pairs, "FROM container_properties") { r -> m.properties[r.text(0)] = r.text(1) }
+    rows(pairs, "FROM container_properties") { r ->
+        checkPropertyRow(r.text(0), r.value(1))
+        m.properties[r.text(0)] = r.text(1)
+    }
     val cols = listOf("node_id", "key", "value")
     rows(cols, "FROM node_properties") { r ->
+        checkPropertyRow(r.text(1), r.value(2))
         m.nodeProperties[PropertyKey(r.id(0), r.text(1))] = r.value(2)
     }
     rows(listOf("name", "purpose", "owner", "changed_at"), "FROM extension_tables") { r ->
+        checkExtensionRow(r.text(0), r.text(1), r.textOrNull(2))
         m.extensions[r.text(0)] = MExtension(r.text(1), r.textOrNull(2), r.long(3))
     }
     val keyCols = listOf("id", "key_id", "kdf", "kdf_params", "wrapped_key", "label", "created_at")
     rows(keyCols, "FROM encryption_keys") { r ->
+        r.id(0)
+        checkKeyRow(r.blob(1), Kdf.parse(r.text(2)), r.value(3), r.value(5))
         m.keys[r.id(0)] = MKey(r.value(0), r.value(1), r.value(2), r.value(3), r.value(4), r.value(5), r.value(6))
     }
 }

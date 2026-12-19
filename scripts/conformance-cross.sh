@@ -8,7 +8,7 @@
 # dump"). open is left out: opening and its later steps draw nothing.
 #
 # The Lean model has no XChaCha20 or Argon2id, so it cannot give the expected
-# bytes; and no implementation is the reference. All four must agree.
+# bytes; and no implementation is the reference. All six must agree.
 set -eu
 cd "$(dirname "$0")/.."
 root=$(pwd)
@@ -24,17 +24,21 @@ echo "Rust"
 echo "Kotlin"
 (cd impl/kotlin && AMQHORA_RAW_DUMP_DIR="$tmp/kotlin" ./gradlew --no-daemon --quiet test --rerun \
   --tests 'org.amqhora.ConformanceTest')
+echo "TypeScript"
+(cd impl/typescript && AMQHORA_RAW_DUMP_DIR="$tmp/typescript" npm test --silent)
+echo "Elixir"
+(cd impl/elixir && AMQHORA_RAW_DUMP_DIR="$tmp/elixir" mix test test/conformance_test.exs)
 
 count=$(ls "$tmp/go" 2>/dev/null | wc -l | tr -d ' ')
 [ "$count" -gt 0 ] || { echo "no raw dumps were written"; exit 1; }
 status=0
-for lang in dart rust kotlin; do
+for lang in dart rust kotlin typescript elixir; do
   if ! diff -r "$tmp/go" "$tmp/$lang" > "$tmp/$lang.diff"; then
     echo "the raw dumps of go and $lang differ:"
     head -40 "$tmp/$lang.diff"
     status=1
   fi
 done
-[ "$status" -eq 0 ] && echo "$count raw dumps are the same in Dart, Go, Rust and Kotlin"
+[ "$status" -eq 0 ] && echo "$count raw dumps are the same in Dart, Go, Rust, Kotlin, TypeScript and Elixir"
 cd "$root"
 exit "$status"

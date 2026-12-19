@@ -105,16 +105,23 @@ FileOptions(sealedName = true))` does not. `CreateOptions(open = …)` takes the
 and iOS; app connections get it too) of a new container. `Container.createInMemory` makes a container in memory.
 `Container.open(path, OpenOptions(readOnly = true))` opens the file read-only
 (and sets `PRAGMA query_only`), as `isReadOnly` tells: every change fails with
-a `DatabaseException` holding SQLite's error, a streamed write before it reads
-its input, an import before it checks its target or reads the archive or
-folder, and the file is never written, not even its journal mode on
+a `DatabaseException` holding SQLite's error (`SQLITE_READONLY`) before its
+own checks, a streamed write before it reads its input, an import before it
+checks its target or reads the archive or folder, `compact` too, and
+`search.query`, which brings its index up to date first. The file is never
+written, not even its journal mode on
 close (rule R6). Its app connections are read-only too, and
 `openAppConnection(wal = true)` is an `InvalidArgumentException`; creating a
-container with `readOnly` is one as well.
+container with `readOnly` is one as well. SQLite does not check CHECK
+constraints on a read-only connection, so such an open lets a row that breaks
+one through (rule R10); every read checks the rows it reads against the
+schema's constraints instead, and a value outside them is `CORRUPT`, also in
+a merge from that copy.
 
 `VersionOptions(sealing = …)` chooses whether a new version is sealed, for
 `write`, the first version of `createFile` and `revert` (which keeps the old
-version's media type and takes no `transaction`). Sealing is sticky: the default, `Sealing.LIKE_CURRENT`, seals the
+version's media type: a `mediaType` or `transaction` is an
+`InvalidArgumentException`). Sealing is sticky: the default, `Sealing.LIKE_CURRENT`, seals the
 new version if the file's current version is sealed, so writing over sealed
 content needs the key (`LOCKED`) rather than storing it plain. A new file gets
 a plain version, and a revert is also sealed if the old version is.
@@ -192,7 +199,7 @@ An `Id` is a UUID: `Id.of(uuid)` and `id.toUuid()` convert between the two.
   with `LOCKED` where it checks for the key, and `isUnlocked` is `false`.
   Unlock again with a secret of the new key.
 - An `ImportOptions.mediaTypeOf` written in Java that returns `null` fails
-  the import with `IllegalArgumentException` before anything is read.
+  the import with `IllegalArgumentException` before any content is read.
 - A signer whose signature its own public key does not verify fails with
   `InvalidArgumentException`, and nothing is stored.
 - A failed operation changes nothing. An operation that would change nothing
@@ -350,7 +357,7 @@ A container in memory has no file to connect to
   (the new one for `createFile`); the callback returns nothing, so a value
   leaves it through the closure.
 
-  `WriteTx.execute` runs one statement, on the same line in all four
+  `WriteTx.execute` runs one statement, on the same line in all six
   libraries. It may read any ordinary table of `main` except `cache_search`
   and its shadow tables `cache_search_…`, and write only `x_…` tables and
   `cache_…` tables other than those (`sqlite_sequence` only as SQLite's own
@@ -368,8 +375,7 @@ A container in memory has no file to connect to
   `$a::b`) is refused, since JDBC would bind it by its position. The values
   given must be as many as the statement takes, each of a type it binds.
   Anything else fails with `InvalidArgumentException` before
-  it runs, and the write fails with it and changes nothing, also if the
-  callback catches the exception. The search index is off
+  it runs. The search index is off
   limits because writes on the library's own connection do not change
   `PRAGMA data_version`, so its refresh would trust an index it did not
   write. sqlite-jdbc offers no authorizer, so the statement is checked
@@ -381,11 +387,27 @@ A container in memory has no file to connect to
   statement, or in a trigger it runs, is refused (also as a column or alias);
   a string literal with a view's name counts only where SQLite would take it
   as a table's name (`FROM 'trash'`). A callback must not call the container
-  (`InvalidArgumentException`, which fails the write in the same way). If
-  SQLite rolls back the whole transaction after an error (`OR ROLLBACK`,
-  `RAISE(ROLLBACK)`, a full disk), the write fails with that error, and every
-  later call of the `WriteTx` (`execute`, `setKeepCopies`) is refused, since
-  it would commit on its own.
+  (`InvalidArgumentException`).
+
+  A statement that does not compile (a syntax error, a missing table) is
+  refused like one the guard refuses. A statement of the callback that
+  fails, refused or failed in SQLite (a broken constraint, `RAISE(ABORT)` in
+  a trigger, a full disk), fails the whole write, also if the callback catches
+  the exception or carries on. `execute` throws the error as usual
+  (`InvalidArgumentException` for a refusal, `DatabaseException` for
+  SQLite's error), so the callback can stop early; every later call of the
+  `WriteTx` (`execute`, `setKeepCopies`) is refused without running; and
+  when the callback returns or throws, the write rolls back and fails with
+  the error of the first statement that failed. Nothing of the write is
+  kept: no version, no new file, none of the callback's rows. SQLite
+  undoes only the failed statement, so a callback that carried on would
+  otherwise commit the version with part of its rows. A call of the
+  container from the callback fails the write in the same way. Write a
+  statement whose failure you expect so that it does not fail: `INSERT …
+  ON CONFLICT DO NOTHING`, `CREATE TABLE IF NOT EXISTS` on your own
+  connection. `setKeepCopies` follows the same rule: any error it throws,
+  a failed check (`NOT_FOUND`, `NOT_A_FILE`, a negative count) included,
+  fails the whole write with the first error.
 
   Opcode names, flag bits and the shape of a recursive query in `EXPLAIN`
   are SQLite internals that a release may change, and an app may pin
@@ -463,13 +485,13 @@ make kotlin-lint    # ktlint; ./gradlew ktlintFormat in this folder fixes format
 
 ## Working on this library
 
-This library is one of four that must behave identically. What an
+This library is one of six that must behave identically. What an
 operation does, which checks it runs and in which order, and which error it
 reports are defined by the Lean model in [`../../spec/`](../../spec/README.md)
-and fixed by the conformance tests; change the model first, then all four
+and fixed by the conformance tests; change the model first, then all six
 libraries ([CLAUDE.md](../../CLAUDE.md), "Changing behaviour: spec first").
 Speed, internals and platform details are this library's own.
 [CLAUDE.md](../../CLAUDE.md), "Where things live", maps each subject to its
-file here and in the other three.
+file here and in the other five.
 
 Licence: MIT or Apache-2.0, at your option.

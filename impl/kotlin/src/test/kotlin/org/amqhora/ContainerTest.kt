@@ -283,6 +283,8 @@ class ContainerTest {
             CreateOptions(createdBy = "x".repeat(1025)),
             CreateOptions(createdBy = "\uDC00"),
             CreateOptions(documentType = "not a media type"),
+            // the empty string is no media type, as in every library
+            CreateOptions(documentType = ""),
             CreateOptions(open = OpenOptions().withSources(argon2MemoryKib = 7)),
             CreateOptions(open = OpenOptions().withSources(argon2MemoryKib = (1 shl 20) + 1)),
             CreateOptions(open = OpenOptions().withSources(argon2Passes = 0)),

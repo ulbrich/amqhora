@@ -105,3 +105,10 @@ where
         },
     }
 }
+
+/// A server with the test credentials and a changed configuration, on an
+/// existing data folder.
+pub async fn start_in_with(dir: tempfile::TempDir, change: impl FnOnce(&mut amqhorad::Config)) -> Server {
+    let path = dir.path().to_path_buf();
+    Server { dir: Some(dir), ..Server::start_config(path, change).await }
+}

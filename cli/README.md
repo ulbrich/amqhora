@@ -47,7 +47,7 @@ amqhora cp -m "First draft" host:draft.md /Docs/readme.md
 amqhora cp -m "Second draft" host:draft.md /Docs/readme.md   # a new version
 amqhora ls -l /Docs
 amqhora cat /Docs/readme.md | less
-tar c src | amqhora cp --type application/x-tar host:- /Backups/src.tar
+tar c src | amqhora cp -p --type application/x-tar host:- /Backups/src.tar
 amqhora cp -r /Docs host:docs-copy
 amqhora rm -r /Docs/Drafts                                   # to the trash
 ```
@@ -128,7 +128,7 @@ is a usage error.
 | `mkdir PATH...` | Creates folders; `-p` creates parents and accepts existing folders; `--seal` seals the names of the folders it creates |
 | `rmdir PATH...` | Moves empty folders to the trash (nodes already in the trash do not count) |
 | `rm PATH...` | Moves files to the trash; folders need `-r`; `-f` ignores missing paths. `--version VERSION` moves one version of one file to the trash instead; the current version cannot go (`IS_HEAD`) |
-| `prop PATH [KEY [VALUE]]` | A node's properties: all of them, one (`NOT_FOUND` if it is not set), or sets one; `-d KEY` removes one. `--container` instead of PATH: the container's own properties, not the root folder's |
+| `prop PATH [KEY [VALUE]]` | A node's properties: all of them, one (`NOT_FOUND` if it is not set), or sets one; with `-d`, removes KEY (`prop -d PATH KEY`). `--container` instead of PATH: the container's own properties, not the root folder's |
 | `describe [PATH]` | The recommended keys of a node that are set (`title`, `description`, `purpose`, `tags`, `language`, `source`, `license`), or of the container without PATH. `--title`, `--description`, `--purpose` set them; an empty value removes one |
 | `tables` | The register of extension tables (R12): name, purpose, owner, and whether the file has the table. `tables register NAME --purpose TEXT [--owner TEXT]` adds or changes an entry, `tables remove NAME` removes one (the table stays) |
 | `search QUERY` | Full-text search over names, the properties `title`, `description`, `purpose` and `tags`, and the content of text files, best hits first: path and the matching part in `[ ]`. QUERY is FTS5's syntax (words, `"phrases"`, `AND`, `OR`, `NOT`, `prefix*`, column filters such as `name:`); `INVALID_QUERY` for one it refuses. `-n N`: at most N hits (default 50, at most 1,000). Each search makes or updates the index, the table `cache_search`; it is plain text in the file, and `--drop` removes it. Sealed names and content and the trash are never indexed |
@@ -136,8 +136,8 @@ is a usage error.
 | `import SRC [INTO]` | Adds the files of `host:SRC` (a directory, ZIP file or SQLite Archive, told apart by what is there, or `--format`) to INTO (default `/`), creating INTO as `mkdir -p` does. Folders that exist are reused; a taken file name fails with `NAME_TAKEN`, a damaged archive with `DAMAGED_ARCHIVE`, and a failed import changes nothing. Media types are guessed from the names; `--seal` seals names and content |
 | `merge OTHER` | Merges `host:OTHER`, another copy of the same container, into this one; OTHER does not change. Lists the conflicts it fixed (a branch where both changed a file, a suffix where both took a name); merging again reports none. `OTHER_CONTAINER` for a copy of another container |
 | `mcp` | Serves the container to an LLM agent over the Model Context Protocol on stdio; see [below](#llm-agents-mcp). `--read-only` offers only the tools that read |
-| `trash` | Lists the trash: each node there by the path it had (what is inside a folder there comes back with it), when it went there and its ID, and the versions there (path, label, time, ID). The ID is what `trash restore` and `trash purge` take when two nodes in the trash had the same path. Also `trash list` |
-| `trash restore ITEM [VERSION]` | Takes a node out of the trash under its old name, or `--as NAME`. ITEM is the path the node had or its ID; a path that two nodes in the trash had fails with `AMBIGUOUS`. With VERSION, ITEM is a file outside the trash and the version comes back |
+| `trash` | Lists the trash: each node there by the path it had (what is inside a folder there comes back with it), when it went there and its ID, and the versions there (path, label, time, ID). The ID is what `trash restore` and `trash purge` take when two nodes in the trash had the same path. A sealed name shows as `?<ID>` unless a secret is given ([Encryption](#encryption)). Also `trash list` |
+| `trash restore ITEM [VERSION]` | Takes a node out of the trash under its old name, or `--as NAME`. ITEM is the path the node had or its ID; a path that two nodes in the trash had fails with `AMBIGUOUS`. With VERSION, ITEM is a file outside the trash and the version comes back. Back in a folder with sealed names, the node's name needs the key, as for `mv` |
 | `trash purge ITEM` | Deletes a node in the trash and everything in it for good; asks first, `--yes` skips the question (needed without a terminal) |
 | `trash empty` | Deletes everything in the trash for good, apart from what the format keeps (SPECIFICATION 2.5); asks first, `--yes` as for `purge` |
 | `sign PATH...` | Signs the current version of each file with an Ed25519 key (below). `--container` signs the whole container instead. `--key FILE` (or `AMQHORA_KEY`), `--passphrase-file FILE`, `--signer NAME` |
@@ -482,12 +482,12 @@ something sealed:
 
 - **Needs the key:** a sealed name on a path given (a path through a sealed
   folder, or a new plain name in a folder with sealed names, which only the
-  key can compare), sealed content (`cat`, `cp`), anything that seals
+  key can compare: `mkdir`, `cp`, `mv`, `trash restore`), sealed content (`cat`, `cp`), anything that seals
   (`--seal`, `mkdir --seal`, `seal`, a new version of sealed content
   unless `--allow-plain`, `rekey`), adding a second key or removing one, and `sign` of a sealed
   version with a comment or author. These ask on the terminal.
-- **Shows more with the key:** `ls`, `tree`, `stat` and `verify` show
-  sealed names, comments and authors, and verify sealed versions, only if a
+- **Shows more with the key:** `ls`, `tree`, `stat`, `trash` and `verify`
+  show sealed names, comments and authors, and verify sealed versions, only if a
   secret is given by option or environment. They never ask; without a
   secret a sealed name shows as `?<ID>` (`null` in JSON) and a comment or
   author as missing.
@@ -830,7 +830,10 @@ implementation: `NOT_FOUND`, `NAME_TAKEN`, `IN_TRASH`, `NOT_A_FOLDER`,
 `INVALID_NAME`, `INVALID_MEDIA_TYPE`, `LOCKED`, `WRONG_KEY`, `LAST_KEY`,
 `NOT_ENCRYPTED`, `SIGNED`, `NOT_A_CONTAINER`, `CORRUPT` and the others of
 [SPECIFICATION.md, section 3.2](../SPECIFICATION.md#3-operations-and-errors).
-Messages name nodes by their path (`/` for the root), never by ID. The
+Messages name nodes by their path (`/` for the root), never by ID, and a
+file on the host or over ssh as it was given (`host:out.zip`, or the
+container file as `-f` gave it), never with the leading `/` of a container
+path. The
 command line adds its own for what the format does not cover:
 
 | Code | Meaning |

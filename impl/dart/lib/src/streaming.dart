@@ -19,11 +19,9 @@ extension _Streaming on AmqhoraContainer {
       if (id == null) return null;
       final v = _versionOf(n, id);
       final hash = _hexToBytes(v.hash);
-      final blob = _select('SELECT compression, encryption FROM blobs WHERE hash = ?', [hash]).first;
-      if (blob['compression'] != null) {
-        _fail(AmqhoraErrorCode.unsupportedVersion, 'Compressed content needs a newer version of this library');
-      }
-      final sealed = blob['encryption'] != null;
+      final sealed = _checkBlobRow(
+        _select('SELECT size, compression, encryption FROM blobs WHERE hash = ?', [hash]).first,
+      );
       if (sealed && _key == null) _fail(AmqhoraErrorCode.locked, 'The content is sealed and the container locked');
       // the hash is keyed with the content key of the data key held now
       final hasher = sealed ? Sha256Hasher.hmac(_key!.content) : Sha256Hasher();
@@ -66,27 +64,31 @@ extension _Streaming on AmqhoraContainer {
   /// the callback runs. A callback that returns a `Future` would run on
   /// after the commit, outside the transaction, so it is refused, which rolls
   /// everything back. While it runs, a call of the container is an
-  /// [ArgumentError] ([_enter]). That call, or a statement the guard refused
-  /// ([_executeAppSql]), fails the write with its error even if the callback
-  /// caught it and returned; if there was none, so does the error after
-  /// which SQLite rolled back the whole transaction.
+  /// [ArgumentError] ([_enter]). The first statement that failed, refused
+  /// by the guard or failed in SQLite ([_executeAppSql]), or call of the
+  /// container fails the write with its error, whatever the callback
+  /// returned or threw after it ([AmqhoraWriteTransaction._failed]).
   void _runThen(int now, NodeId file, VersionId version, void Function(AmqhoraWriteTransaction tx) transaction) {
     final tx = AmqhoraWriteTransaction._(this, now, file, version);
     _callbackTx = tx;
     _inCallback = true;
     try {
-      // a void function may still return a Future
-      final result = (transaction as Object? Function(AmqhoraWriteTransaction))(tx);
-      if (result is Future) {
-        result.ignore();
-        throw ArgumentError.value(
-          transaction,
-          'transaction',
-          'Must not be asynchronous: it runs inside the transaction',
-        );
+      try {
+        // a void function may still return a Future
+        final result = (transaction as Object? Function(AmqhoraWriteTransaction))(tx);
+        if (result is Future) {
+          result.ignore();
+          throw ArgumentError.value(
+            transaction,
+            'transaction',
+            'Must not be asynchronous: it runs inside the transaction',
+          );
+        }
+      } on Object {
+        // an earlier failed statement wins over what the callback threw
+        if (tx._failed == null) rethrow;
       }
-      if (tx._refused case (final e, final s)) Error.throwWithStackTrace(e, s);
-      if (tx._rolledBack case (final e, final s)) Error.throwWithStackTrace(e, s);
+      if (tx._failed case (final e, final s)) Error.throwWithStackTrace(e, s);
     } finally {
       _inCallback = false;
       _callbackTx = null;
@@ -155,42 +157,47 @@ extension _Streaming on AmqhoraContainer {
   /// programs are not the ones it knows, and every statement is refused with
   /// the name of that probe.
   ///
-  /// If SQLite rolled back the whole transaction after an error (`OR
-  /// ROLLBACK`, a full disk), that error fails the write
-  /// ([AmqhoraWriteTransaction._rolledBack]), and every later statement is
-  /// refused, as it would commit on its own: an [ArgumentError], as in Go
-  /// and Rust.
+  /// A statement that fails, refused here or failed in SQLite (a broken
+  /// constraint, `RAISE(ABORT)` in a trigger, a full disk), fails the whole
+  /// write even if the callback catches its error
+  /// ([AmqhoraWriteTransaction._failed]): SQLite undoes only the statement,
+  /// so a callback that carried on would commit the version with part of
+  /// its rows. Every later statement is refused without running, an
+  /// [ArgumentError], as in Go and Rust; the write fails with the first
+  /// error.
   int _executeAppSql(String sql, List<Object?> parameters) {
     final db = _db;
     Never refuse(String why) => _refuseInCallback(ArgumentError.value(sql, 'sql', why));
+    if (_callbackTx?._failed != null) refuse('An earlier statement of the write\'s callback failed');
     if (db.autocommit) refuse('SQLite rolled back the transaction of the write after an error');
-    final selfTest = (_guardSelfTestResult ??= (failure: _guardSelfTest()));
-    if (selfTest.failure case final failure?) refuse(failure);
-    // the binding would store a lone surrogate as U+FFFD, changing the text
-    for (final (i, p) in parameters.indexed) {
-      if (p is String && utf8Length(p) == null) refuse('Parameter ${i + 1} is not valid Unicode');
-    }
-    final statement = _prepareAppSql(db, sql, parameters, refuse);
-    try {
-      return _rollingBack(() {
+    return _failingWrite(() {
+      final selfTest = (_guardSelfTestResult ??= (failure: _guardSelfTest()));
+      if (selfTest.failure case final failure?) refuse(failure);
+      // the binding would store a lone surrogate as U+FFFD, changing the text
+      for (final (i, p) in parameters.indexed) {
+        if (p is String && utf8Length(p) == null) refuse('Parameter ${i + 1} is not valid Unicode');
+      }
+      final statement = _prepareAppSql(db, sql, parameters, refuse);
+      try {
         statement.execute(parameters);
         // sqlite3_changes keeps the count of the last change, also for a query
         return statement.isReadOnly ? 0 : db.updatedRows;
-      });
-    } finally {
-      statement.close();
-    }
+      } finally {
+        statement.close();
+      }
+    });
   }
 
-  /// Runs [body] of a write's callback in the write's transaction; an error
-  /// after which SQLite rolled back the whole transaction is recorded on the
-  /// callback's [AmqhoraWriteTransaction], and fails the write.
-  T _rollingBack<T>(T Function() body) {
+  /// Runs [body], a statement or [AmqhoraWriteTransaction.setKeepCopies]
+  /// of a write's callback, in the write's transaction; its error is
+  /// recorded on the callback's [AmqhoraWriteTransaction] unless an earlier
+  /// one was, and fails the write.
+  T _failingWrite<T>(T Function() body) {
     try {
       return body();
     } on Object catch (e, s) {
       final tx = _callbackTx;
-      if (tx != null && tx._rolledBack == null && _database.autocommit) tx._rolledBack = (e, s);
+      if (tx != null && tx._failed == null) tx._failed = (e, s);
       rethrow;
     }
   }
@@ -1142,14 +1149,11 @@ final class AmqhoraWriteTransaction {
   /// The new version, made in this transaction.
   final VersionId version;
 
-  /// The first refused statement or call of the container, with where it
-  /// was refused; the write fails with it ([AmqhoraContainer._runThen]).
-  (ArgumentError, StackTrace)? _refused;
-
-  /// The error after which SQLite rolled back the whole transaction, with
-  /// where it was thrown; the write fails with it unless a statement or call
-  /// was refused ([AmqhoraContainer._runThen]).
-  (Object, StackTrace)? _rolledBack;
+  /// The error of the first statement that failed, refused or failed in
+  /// SQLite, or of the first call of the container, with where it was
+  /// thrown. Once set, every later statement is refused, and the write
+  /// fails with it ([AmqhoraContainer._runThen]).
+  (Object, StackTrace)? _failed;
 
   /// The time of the version, which [setKeepCopies] records too.
   final int _now;
@@ -1176,13 +1180,16 @@ final class AmqhoraWriteTransaction {
   /// [ArgumentError] before it runs, since it would skip the library's
   /// checks or let the search index trust what it did not write; the whole
   /// write then fails with it, even if the callback catches it and returns.
-  /// An error of SQLite (a broken constraint) comes
-  /// through as a `SqliteException`; let it end the callback, and nothing is
-  /// written. If SQLite rolled back the whole transaction for it (`OR
-  /// ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), the write fails with that
-  /// error even if the callback catches it, and every later call (this and
-  /// [setKeepCopies]) is refused, an [ArgumentError], with which the write
-  /// then fails instead.
+  /// An error of SQLite (a broken constraint, `RAISE(ABORT)` in a trigger,
+  /// a full disk) comes through as a `SqliteException`; a statement that
+  /// does not compile (a missing table, a syntax error) as an
+  /// [ArgumentError]. Either
+  /// way the whole write fails with the error of the first statement that
+  /// failed, even if the callback catches it and carries on, and nothing is
+  /// written; every later call (this and [setKeepCopies]) is refused without
+  /// running, an [ArgumentError]. A statement whose failure the app expects
+  /// is written so that it does not fail (`INSERT … ON CONFLICT DO
+  /// NOTHING`).
   int execute(String sql, [List<Object?> parameters = const []]) {
     _checkOpen();
     return _c._fromCallback(() => _c._executeAppSql(sql, parameters));
@@ -1190,17 +1197,17 @@ final class AmqhoraWriteTransaction {
 
   /// [AmqhoraContainer.setKeepCopies], with its checks, in this transaction
   /// and at the version's time.
-  /// After SQLite rolled back the whole transaction it is refused, as
-  /// [execute] is: an [ArgumentError].
+  /// After a statement of the callback failed it is refused, as [execute]
+  /// is: an [ArgumentError]. Any error it throws, a failed check
+  /// (`NOT_FOUND`, `NOT_A_FILE`, …) included, fails the whole write as a
+  /// statement's does, even if the callback catches it.
   void setKeepCopies(NodeId file, int? copies) {
     _checkOpen();
     _c._fromCallback(() {
-      if (_c._db.autocommit) {
-        _c._refuseInCallback(
-          ArgumentError.value(file, 'file', 'SQLite rolled back the transaction of the write after an error'),
-        );
+      if (_failed != null || _c._db.autocommit) {
+        _c._refuseInCallback(ArgumentError.value(file, 'file', 'An earlier statement of the write\'s callback failed'));
       }
-      _c._rollingBack(() => _c._setKeepCopies(file, copies, _now));
+      _c._failingWrite(() => _c._setKeepCopies(file, copies, _now));
     });
   }
 }

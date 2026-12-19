@@ -19,7 +19,7 @@ use crate::error::{Code, Db, Error, Result, fail};
 use crate::groups::Encryption;
 use crate::id::{ContentHash, Id, from_hex, to_hex};
 use crate::options::{MAX_ARGON2_MEMORY_KIB, MAX_ARGON2_PASSES, MIN_ARGON2_MEMORY_KIB};
-use crate::rows::{Column, RowExt, SqlValue, utf8};
+use crate::rows::{Column, RowExt, SqlValue, check_wrapping, utf8};
 use crate::sources::RandomSource;
 use crate::validation::{MAX_CREATED_BY_BYTES, valid_name};
 
@@ -761,7 +761,7 @@ impl Inner {
 }
 
 /// The columns of `encryption_keys` that unlocking reads.
-const WRAPPING_SELECT: &str = "SELECT id, key_id, kdf, kdf_params, wrapped_key FROM encryption_keys";
+const WRAPPING_SELECT: &str = "SELECT id, key_id, kdf, kdf_params, wrapped_key, label FROM encryption_keys";
 
 /// A row of [`WRAPPING_SELECT`].
 fn wrapping_row(r: &rusqlite::Row<'_>) -> Result<Wrapping> {
@@ -770,6 +770,7 @@ fn wrapping_row(r: &rusqlite::Row<'_>) -> Result<Wrapping> {
         ValueRef::Null => None,
         v => Some(v.as_bytes().map_err(|_| fail(Code::Corrupt, "kdf_params is not text"))?.to_vec()),
     };
+    check_wrapping(&r.col::<String>(2)?, params.is_some(), r.get_ref(5).db()?)?;
     Ok(Wrapping { id: r.col(0)?, key_id: r.col(1)?, kdf: r.col(2)?, params, wrapped: r.col(4)? })
 }
 
@@ -949,7 +950,9 @@ impl Encryption<'_> {
     /// The passwords and keys that unlock the container, by ID.
     pub fn keys(&self) -> Result<Vec<KeyInfo>> {
         self.c.view(|i| {
-            i.rows("SELECT id, key_id, kdf, label, created_at FROM encryption_keys ORDER BY id", [], |r| {
+            i.rows("SELECT id, key_id, kdf, label, created_at, kdf_params FROM encryption_keys ORDER BY id", [], |r| {
+                let has_params = r.get_ref(5).db()? != ValueRef::Null;
+                check_wrapping(&r.col::<String>(2)?, has_params, r.get_ref(3).db()?)?;
                 Ok(KeyInfo {
                     id: r.col(0)?,
                     key_id: r.col(1)?,

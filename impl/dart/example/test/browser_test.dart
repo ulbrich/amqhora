@@ -1,15 +1,19 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:amqhora/amqhora.dart';
+import 'package:amqhora/testing.dart';
 import 'package:amqhora_example/main.dart';
 import 'package:amqhora_example/src/container_source.dart';
 import 'package:amqhora_example/src/example_content.dart';
 import 'package:amqhora_example/src/providers.dart';
 import 'package:amqhora_example/src/ui/browser_page.dart';
+import 'package:amqhora_example/src/ui/format.dart';
 import 'package:amqhora_example/src/ui/tree_pane.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 import 'example_container.dart';
 
@@ -149,6 +153,42 @@ void main() {
     await toggleTrash();
     expect(find.text('Archive'), findsNothing);
     expect(find.text('scratch.txt'), findsNothing);
+  });
+
+  testWidgets('a locked container shows sealed names as such, and its details all the same', (tester) async {
+    final c = createContainerOnDatabaseForTesting(
+      sqlite3.openInMemory(),
+      ownsDatabase: true,
+      argon2MemoryKiB: 8,
+      argon2Passes: 1,
+    );
+    c.encryption.addPassword('secret');
+    final folder = c.createFolder('Private', sealedName: true);
+    c.createFile(
+      'notes.txt',
+      into: folder,
+      content: utf8.encode('hidden'),
+      mediaType: 'text/plain',
+      sealing: Sealing.sealed,
+    );
+    c.encryption.lock(); // the browser never unlocks
+    await tester.pumpWidget(app(opener: (source) async => OpenedContainer(AmqhoraIsolate.inline(c), source)));
+    await tester.pumpAndSettle();
+    expect(find.text('Private'), findsNothing);
+    expect(find.text(sealedNameLabel), findsOneWidget);
+
+    await tester.tap(find.text(sealedNameLabel));
+    await tester.pumpAndSettle();
+    expect(find.text('Name sealed'), findsOneWidget);
+    expect(find.textContaining('The path has a sealed name'), findsOneWidget);
+    expect(find.text('LOCKED'), findsNothing, reason: 'the details are shown, not an error');
+
+    await tester.tap(find.text('notes.txt'));
+    await tester.pumpAndSettle();
+    expect(find.text('notes.txt'), findsNWidgets(2)); // in the tree and as the title
+    expect(find.textContaining('The path has a sealed name'), findsOneWidget);
+    expect(find.text('Content of version 1'), findsOneWidget);
+    expect(find.text('LOCKED'), findsOneWidget, reason: 'the content is sealed too');
   });
 
   testWidgets('a read that fails is shown, not hidden, and not retried', (tester) async {

@@ -37,6 +37,19 @@ impl Env {
         c
     }
 
+    /// The command run in the temporary directory, with `-f` the
+    /// container's name there: paths relative, as a person types them.
+    pub fn cmd_here(&self, args: &[&str]) -> Command {
+        let mut c = bare(&[]);
+        c.current_dir(self.dir.path()).arg("-f").arg(self.file.file_name().unwrap()).args(args);
+        c
+    }
+
+    /// [`Env::fails`] of [`Env::cmd_here`]; returns stderr.
+    pub fn fails_here(&self, args: &[&str], code: &str) -> String {
+        assert_fails(&self.cmd_here(args).output().unwrap(), code, args)
+    }
+
     pub fn run(&self, args: &[&str]) -> Output {
         self.cmd(args).output().unwrap()
     }

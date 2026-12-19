@@ -22,6 +22,7 @@ void main() {
     addTearDown(db.close);
     expect(single(db, 'PRAGMA foreign_keys'), 1);
     expect(single(db, 'PRAGMA busy_timeout'), 5000);
+    expect(single(db, 'SELECT "a double-quoted string"'), 'a double-quoted string', reason: "SQLite's default");
     db.execute('''CREATE TABLE x_acme_uploads (
                     node_id BLOB PRIMARY KEY REFERENCES nodes(id) ON DELETE CASCADE,
                     owner   TEXT NOT NULL

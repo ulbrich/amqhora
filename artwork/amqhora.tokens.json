@@ -1,0 +1,527 @@
+{
+  "$schema": "https://www.designtokens.org/schemas/2025.10/format.json",
+  "base": {
+    "color": {
+      "navy-950": {
+        "$value": "#051224",
+        "$type": "color",
+        "$description": "Deepest midnight navy for dark-mode canvas and high-contrast shadows."
+      },
+      "navy-900": {
+        "$value": "#0B2545",
+        "$type": "color",
+        "$description": "Primary brand Deep Navy used for wordmark, outlines, and light-mode headings."
+      },
+      "navy-800": {
+        "$value": "#133B68",
+        "$type": "color",
+        "$description": "Secondary navy for subtitles, active dark-mode borders, and mid-dark surfaces."
+      },
+      "navy-700": {
+        "$value": "#1D4E89",
+        "$type": "color",
+        "$description": "Elevated slate-navy for dark-mode UI surfaces and interactive borders."
+      },
+      "cyan-700": {
+        "$value": "#005F8C",
+        "$type": "color",
+        "$description": "Accessible deep cyan for links and text accents on light backgrounds."
+      },
+      "cyan-600": {
+        "$value": "#0077B6",
+        "$type": "color",
+        "$description": "Rich ocean cyan used in amphora midtones and button hover states."
+      },
+      "cyan-500": {
+        "$value": "#00B4D8",
+        "$type": "color",
+        "$description": "Primary Electric Cyan brand accent."
+      },
+      "cyan-400": {
+        "$value": "#00E5FF",
+        "$type": "color",
+        "$description": "Glow Cyan used for the vertical scan line and dark-mode interactive accents."
+      },
+      "cyan-200": {
+        "$value": "#90E0EF",
+        "$type": "color",
+        "$description": "Ice cyan highlight for database cylinder tops and soft tint surfaces."
+      },
+      "cyan-50": {
+        "$value": "#E6F8FC",
+        "$type": "color",
+        "$description": "Ultra-light cyan wash for callouts and code inline backgrounds in light mode."
+      },
+      "amber-500": {
+        "$value": "#FFB703",
+        "$type": "color",
+        "$description": "Warm amber node dot accent from the digital circuit motif."
+      },
+      "amber-700": {
+        "$value": "#B45309",
+        "$type": "color",
+        "$description": "Dark amber for accessible warning text on light backgrounds."
+      },
+      "red-600": {
+        "$value": "#DC2626",
+        "$type": "color",
+        "$description": "Danger and error state red for light mode."
+      },
+      "red-400": {
+        "$value": "#F87171",
+        "$type": "color",
+        "$description": "Danger and error state red for dark mode."
+      },
+      "green-700": {
+        "$value": "#15803D",
+        "$type": "color",
+        "$description": "Success state green for light mode."
+      },
+      "green-400": {
+        "$value": "#4ADE80",
+        "$type": "color",
+        "$description": "Success state green for dark mode."
+      },
+      "white": {
+        "$value": "#FFFFFF",
+        "$type": "color",
+        "$description": "Pure crisp white canvas background."
+      },
+      "gray-50": {
+        "$value": "#F8FAFC",
+        "$type": "color",
+        "$description": "Subtle off-white surface tint for cards and table headers in light mode."
+      },
+      "gray-200": {
+        "$value": "#E2E8F0",
+        "$type": "color",
+        "$description": "Neutral light border color."
+      },
+      "gray-400": {
+        "$value": "#94A3B8",
+        "$type": "color",
+        "$description": "Muted neutral for disabled text and placeholders."
+      },
+      "gray-600": {
+        "$value": "#475569",
+        "$type": "color",
+        "$description": "Secondary body text neutral for light mode."
+      },
+      "gray-800": {
+        "$value": "#1E293B",
+        "$type": "color",
+        "$description": "Dark slate neutral for code blocks in light mode."
+      }
+    },
+    "font": {
+      "family": {
+        "montserrat": {
+          "$value": [
+            "Montserrat",
+            "Inter",
+            "Segoe UI",
+            "sans-serif"
+          ],
+          "$type": "fontFamily",
+          "$description": "Primary geometric display font for wordmark and headings."
+        },
+        "inter": {
+          "$value": [
+            "Inter",
+            "Segoe UI",
+            "Arial",
+            "sans-serif"
+          ],
+          "$type": "fontFamily",
+          "$description": "Primary sans-serif font for body copy and UI labels."
+        },
+        "fira-code": {
+          "$value": [
+            "Fira Code",
+            "JetBrains Mono",
+            "Consolas",
+            "monospace"
+          ],
+          "$type": "fontFamily",
+          "$description": "Monospace font for SQL snippets, API docs, and pixel-aligned metrics."
+        }
+      },
+      "size": {
+        "xs": {
+          "$value": "0.75rem",
+          "$type": "dimension",
+          "$description": "12px caption and badge text."
+        },
+        "sm": {
+          "$value": "0.875rem",
+          "$type": "dimension",
+          "$description": "14px secondary UI and table cell text."
+        },
+        "md": {
+          "$value": "1rem",
+          "$type": "dimension",
+          "$description": "16px base body text."
+        },
+        "lg": {
+          "$value": "1.25rem",
+          "$type": "dimension",
+          "$description": "20px subtitle and card title."
+        },
+        "xl": {
+          "$value": "1.5rem",
+          "$type": "dimension",
+          "$description": "24px section subheading (H3)."
+        },
+        "2xl": {
+          "$value": "2rem",
+          "$type": "dimension",
+          "$description": "32px section heading (H2)."
+        },
+        "3xl": {
+          "$value": "2.75rem",
+          "$type": "dimension",
+          "$description": "44px display heading (H1 mobile/tablet)."
+        },
+        "4xl": {
+          "$value": "3.5rem",
+          "$type": "dimension",
+          "$description": "56px hero display heading (H1 desktop)."
+        }
+      },
+      "weight": {
+        "regular": {
+          "$value": 400,
+          "$type": "fontWeight",
+          "$description": "Regular body weight."
+        },
+        "semibold": {
+          "$value": 600,
+          "$type": "fontWeight",
+          "$description": "Semibold UI labels and emphasis."
+        },
+        "bold": {
+          "$value": 700,
+          "$type": "fontWeight",
+          "$description": "Bold subheadings and buttons."
+        },
+        "extrabold": {
+          "$value": 800,
+          "$type": "fontWeight",
+          "$description": "Extrabold display headings matching the Amqhora wordmark."
+        }
+      },
+      "lineHeight": {
+        "tight": {
+          "$value": 1.15,
+          "$type": "number",
+          "$description": "Tight line height for display headings."
+        },
+        "snug": {
+          "$value": 1.35,
+          "$type": "number",
+          "$description": "Snug line height for subheadings and cards."
+        },
+        "normal": {
+          "$value": 1.6,
+          "$type": "number",
+          "$description": "Comfortable line height for body copy."
+        },
+        "relaxed": {
+          "$value": 1.75,
+          "$type": "number",
+          "$description": "Relaxed line height for long-form documentation."
+        }
+      }
+    },
+    "space": {
+      "1": {
+        "$value": "0.25rem",
+        "$type": "dimension",
+        "$description": "4px micro spacing."
+      },
+      "2": {
+        "$value": "0.5rem",
+        "$type": "dimension",
+        "$description": "8px tight element gap."
+      },
+      "3": {
+        "$value": "0.75rem",
+        "$type": "dimension",
+        "$description": "12px compact padding."
+      },
+      "4": {
+        "$value": "1rem",
+        "$type": "dimension",
+        "$description": "16px standard base unit."
+      },
+      "6": {
+        "$value": "1.5rem",
+        "$type": "dimension",
+        "$description": "24px card internal padding."
+      },
+      "8": {
+        "$value": "2rem",
+        "$type": "dimension",
+        "$description": "32px grid gutter."
+      },
+      "12": {
+        "$value": "3rem",
+        "$type": "dimension",
+        "$description": "48px section element gap."
+      },
+      "16": {
+        "$value": "4rem",
+        "$type": "dimension",
+        "$description": "64px vertical section padding (mobile)."
+      },
+      "24": {
+        "$value": "6rem",
+        "$type": "dimension",
+        "$description": "96px vertical section padding (desktop)."
+      }
+    },
+    "radius": {
+      "none": {
+        "$value": "0px",
+        "$type": "dimension",
+        "$description": "Sharp pixel-art corners."
+      },
+      "sm": {
+        "$value": "4px",
+        "$type": "dimension",
+        "$description": "Subtle radius for badges and inline code."
+      },
+      "md": {
+        "$value": "8px",
+        "$type": "dimension",
+        "$description": "Standard radius for buttons, inputs, and cards."
+      },
+      "lg": {
+        "$value": "16px",
+        "$type": "dimension",
+        "$description": "Large radius for hero panels and modal containers."
+      },
+      "full": {
+        "$value": "9999px",
+        "$type": "dimension",
+        "$description": "Fully rounded pill or circular service badge."
+      }
+    },
+    "shadow": {
+      "sm": {
+        "$value": "0 1px 2px 0 rgba(11, 37, 69, 0.08)",
+        "$type": "shadow",
+        "$description": "Subtle elevation for interactive controls."
+      },
+      "md": {
+        "$value": "0 4px 12px -2px rgba(11, 37, 69, 0.12)",
+        "$type": "shadow",
+        "$description": "Card and dropdown elevation."
+      },
+      "glow-cyan": {
+        "$value": "0 0 16px 0 rgba(0, 229, 255, 0.45)",
+        "$type": "shadow",
+        "$description": "Signature scanline glow for focus rings and hero accents."
+      }
+    },
+    "duration": {
+      "instant": {
+        "$value": "100ms",
+        "$type": "duration",
+        "$description": "Immediate state feedback (press/active)."
+      },
+      "fast": {
+        "$value": "180ms",
+        "$type": "duration",
+        "$description": "Standard hover and focus transitions."
+      },
+      "normal": {
+        "$value": "300ms",
+        "$type": "duration",
+        "$description": "Panels, accordions, and theme switches."
+      },
+      "scan": {
+        "$value": "2400ms",
+        "$type": "duration",
+        "$description": "Ambient vertical scanline sweep cycle."
+      }
+    },
+    "easing": {
+      "standard": {
+        "$value": [
+          0.2,
+          0.0,
+          0.0,
+          1.0
+        ],
+        "$type": "cubicBezier",
+        "$description": "Crisp deceleration for UI transitions."
+      },
+      "linear": {
+        "$value": [
+          0.0,
+          0.0,
+          1.0,
+          1.0
+        ],
+        "$type": "cubicBezier",
+        "$description": "Constant velocity for the digital scanline sweep."
+      }
+    }
+  },
+  "semantic": {
+    "color": {
+      "light": {
+        "background": {
+          "$value": "{base.color.white}",
+          "$type": "color",
+          "$description": "Primary page background in light mode."
+        },
+        "surface": {
+          "$value": "{base.color.gray-50}",
+          "$type": "color",
+          "$description": "Card, table header, and panel background in light mode."
+        },
+        "surface-accent": {
+          "$value": "{base.color.cyan-50}",
+          "$type": "color",
+          "$description": "Callout and inline code background in light mode."
+        },
+        "text": {
+          "$value": "{base.color.navy-900}",
+          "$type": "color",
+          "$description": "Primary text color in light mode (15.4:1 on white)."
+        },
+        "text-muted": {
+          "$value": "{base.color.gray-600}",
+          "$type": "color",
+          "$description": "Secondary body text in light mode (7.5:1 on white)."
+        },
+        "text-on-accent": {
+          "$value": "{base.color.white}",
+          "$type": "color",
+          "$description": "Text rendered on solid navy or dark cyan buttons."
+        },
+        "accent": {
+          "$value": "{base.color.cyan-700}",
+          "$type": "color",
+          "$description": "Accessible interactive accent and link color in light mode (6.6:1 on white)."
+        },
+        "accent-bright": {
+          "$value": "{base.color.cyan-500}",
+          "$type": "color",
+          "$description": "Decorative Electric Cyan for borders, icons, and scan highlights."
+        },
+        "border": {
+          "$value": "{base.color.gray-200}",
+          "$type": "color",
+          "$description": "Default structural border in light mode."
+        },
+        "border-strong": {
+          "$value": "{base.color.navy-900}",
+          "$type": "color",
+          "$description": "High-emphasis border in light mode."
+        },
+        "danger": {
+          "$value": "{base.color.red-600}",
+          "$type": "color",
+          "$description": "Error and destructive action color in light mode (4.8:1 on white)."
+        },
+        "warning": {
+          "$value": "{base.color.amber-700}",
+          "$type": "color",
+          "$description": "Warning text and icon color in light mode (5.0:1 on white)."
+        },
+        "success": {
+          "$value": "{base.color.green-700}",
+          "$type": "color",
+          "$description": "Success state color in light mode (5.1:1 on white)."
+        }
+      },
+      "dark": {
+        "background": {
+          "$value": "{base.color.navy-950}",
+          "$type": "color",
+          "$description": "Primary page background in dark mode."
+        },
+        "surface": {
+          "$value": "{base.color.navy-900}",
+          "$type": "color",
+          "$description": "Card, table header, and panel background in dark mode."
+        },
+        "surface-accent": {
+          "$value": "{base.color.navy-800}",
+          "$type": "color",
+          "$description": "Callout and inline code background in dark mode."
+        },
+        "text": {
+          "$value": "{base.color.white}",
+          "$type": "color",
+          "$description": "Primary text color in dark mode (18.4:1 on navy-950)."
+        },
+        "text-muted": {
+          "$value": "{base.color.cyan-200}",
+          "$type": "color",
+          "$description": "Secondary body text in dark mode (12.8:1 on navy-950)."
+        },
+        "text-on-accent": {
+          "$value": "{base.color.navy-950}",
+          "$type": "color",
+          "$description": "Dark text rendered on glowing cyan buttons in dark mode."
+        },
+        "accent": {
+          "$value": "{base.color.cyan-400}",
+          "$type": "color",
+          "$description": "Interactive accent and link color in dark mode (12.6:1 on navy-950)."
+        },
+        "accent-bright": {
+          "$value": "{base.color.cyan-500}",
+          "$type": "color",
+          "$description": "Electric Cyan highlight for icons and scanline accents."
+        },
+        "border": {
+          "$value": "{base.color.navy-700}",
+          "$type": "color",
+          "$description": "Default structural border in dark mode."
+        },
+        "border-strong": {
+          "$value": "{base.color.cyan-400}",
+          "$type": "color",
+          "$description": "High-emphasis border in dark mode."
+        },
+        "danger": {
+          "$value": "{base.color.red-400}",
+          "$type": "color",
+          "$description": "Error and destructive action color in dark mode (7.1:1 on navy-950)."
+        },
+        "warning": {
+          "$value": "{base.color.amber-500}",
+          "$type": "color",
+          "$description": "Warning text and icon color in dark mode (10.6:1 on navy-950)."
+        },
+        "success": {
+          "$value": "{base.color.green-400}",
+          "$type": "color",
+          "$description": "Success state color in dark mode (11.2:1 on navy-950)."
+        }
+      }
+    },
+    "font": {
+      "heading": {
+        "$value": "{base.font.family.montserrat}",
+        "$type": "fontFamily",
+        "$description": "Typography family for H1-H4 headings and brand wordmark."
+      },
+      "body": {
+        "$value": "{base.font.family.inter}",
+        "$type": "fontFamily",
+        "$description": "Typography family for paragraphs, navigation, and UI controls."
+      },
+      "code": {
+        "$value": "{base.font.family.fira-code}",
+        "$type": "fontFamily",
+        "$description": "Typography family for code blocks, CLI commands, and SQLite queries."
+      }
+    }
+  }
+}

@@ -9,9 +9,14 @@ use rusqlite::{Params, Row, Statement, ToSql};
 
 use crate::container::Inner;
 use crate::content::Version;
-use crate::error::{Code, Db, Result, fail};
+use crate::error::{Code, Db, Error, Result, fail};
 use crate::id::{ContentHash, Id};
 use crate::node::{Kind, Node};
+use crate::options::MAX_CHUNK_SIZE;
+use crate::validation::{
+    MAX_COMMENT_BYTES, MAX_CREATED_BY_BYTES, MAX_MEDIA_TYPE_BYTES, MAX_PROPERTY_KEY_BYTES, MAX_PROPERTY_VALUE_BYTES,
+    MAX_VERSION_BYTES,
+};
 
 pub(crate) const NODE_SELECT: &str = "SELECT id, parent_id, type, name, head_version_id, is_writable, is_deletable, \
      keep_copies, change_count, created_at, updated_at, changed_at, deleted_at, name_mac FROM nodes";
@@ -19,7 +24,7 @@ pub(crate) const NODE_SELECT: &str = "SELECT id, parent_id, type, name, head_ver
 /// Joins blobs with LEFT JOIN, so that a missing blob shows as `CORRUPT`
 /// instead of a missing version.
 pub(crate) const VERSION_SELECT: &str = "SELECT v.id, v.node_id, v.parent_id, v.version, v.blob_hash, b.size, \
-     v.media_type, v.comment, v.created_by, v.created_at, v.deleted_at, b.encryption IS NOT NULL \
+     v.media_type, v.comment, v.created_by, v.created_at, v.deleted_at, b.encryption \
      FROM versions v LEFT JOIN blobs b ON b.hash = v.blob_hash";
 
 /// The SQL that counts one change of a node: `change_count` wraps around
@@ -252,6 +257,199 @@ pub(crate) fn unsigned(n: i64, what: &str) -> Result<u64> {
     u64::try_from(n).map_err(|_| fail(Code::Corrupt, format!("{what} is negative")))
 }
 
+/// A row that breaks the schema's CHECK constraints: a read-only open lets
+/// one through (SPECIFICATION R10), so every read checks the values it uses.
+fn broken(what: &str) -> Error {
+    fail(Code::Corrupt, format!("a stored row breaks the schema: {what}"))
+}
+
+/// Column `i` as a flag of the schema: 0 or 1.
+pub(crate) fn flag_col(r: &Row<'_>, i: usize) -> Result<bool> {
+    match r.col::<i64>(i)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(broken("a flag is neither 0 nor 1")),
+    }
+}
+
+/// Column `i` as an `encryption` column of `blobs` or `previews`: whether
+/// the value is sealed.
+pub(crate) fn sealed_col(r: &Row<'_>, i: usize) -> Result<bool> {
+    match r.col::<Option<String>>(i)?.as_deref() {
+        None => Ok(false),
+        Some("xchacha20poly1305") => Ok(true),
+        Some(_) => Err(broken("an unknown encryption")),
+    }
+}
+
+/// Column `i` as `blobs.compression`: whether the content is compressed.
+pub(crate) fn compressed_col(r: &Row<'_>, i: usize) -> Result<bool> {
+    match r.col::<Option<String>>(i)?.as_deref() {
+        None => Ok(false),
+        Some("deflate") => Ok(true),
+        Some(_) => Err(broken("an unknown compression")),
+    }
+}
+
+/// Text of at most `max` bytes, or `NULL`, or a BLOB (sealed).
+fn short_text(v: ValueRef<'_>, max: usize, what: &str) -> Result<()> {
+    match v {
+        ValueRef::Null | ValueRef::Blob(_) => Ok(()),
+        ValueRef::Text(t) if t.len() <= max => Ok(()),
+        _ => Err(broken(what)),
+    }
+}
+
+/// The CHECK constraints of a node row beyond the types of its columns.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_node_row(
+    kind: Kind,
+    parent: Option<Id>,
+    name: ValueRef<'_>,
+    mac: Option<&[u8]>,
+    head: Option<Id>,
+    keep: Option<i64>,
+    deleted: Option<i64>,
+) -> Result<()> {
+    if (kind == Kind::Root) != parent.is_none() {
+        return Err(broken("only the root has no parent"));
+    }
+    if keep.is_some_and(|k| k < 0) {
+        return Err(broken("keep_copies is negative"));
+    }
+    if kind != Kind::File && (head.is_some() || keep != Some(0)) {
+        return Err(broken("a folder has a head or keeps copies"));
+    }
+    let name_ok = match (kind, name, mac) {
+        (Kind::Root, ValueRef::Text(t), _) => t.is_empty() && deleted.is_none(),
+        (Kind::Root, _, _) => false,
+        (_, ValueRef::Text(t), None) => std::str::from_utf8(t).map_or(true, crate::validation::valid_name),
+        (_, ValueRef::Blob(_), Some(m)) => m.len() == 32,
+        _ => false,
+    };
+    if !name_ok {
+        return Err(broken("a node's name"));
+    }
+    Ok(())
+}
+
+/// The CHECK constraints of a version row beyond the types of its columns.
+pub(crate) fn check_version_row(
+    label: &str,
+    media_type: &str,
+    comment: ValueRef<'_>,
+    created_by: ValueRef<'_>,
+) -> Result<()> {
+    let l = label.as_bytes();
+    let label_ok = l.len() <= MAX_VERSION_BYTES
+        && matches!(l.first(), Some(b'1'..=b'9'))
+        && l.iter().all(|&b| b.is_ascii_digit() || b == b'.')
+        && !label.contains("..")
+        && !label.contains(".0")
+        && !label.ends_with('.');
+    if !label_ok {
+        return Err(broken("a version string"));
+    }
+    if !stored_media_type(media_type) {
+        return Err(broken("a version's media type"));
+    }
+    short_text(comment, MAX_COMMENT_BYTES, "a comment")?;
+    short_text(created_by, MAX_CREATED_BY_BYTES, "an author")
+}
+
+/// The schema's check of `versions.media_type`: at most 255 bytes, GLOB
+/// `[A-Za-z0-9]*/[A-Za-z0-9]*`; looser than [`crate::valid_media_type`].
+fn stored_media_type(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() <= MAX_MEDIA_TYPE_BYTES
+        && b.first().is_some_and(u8::is_ascii_alphanumeric)
+        && b.windows(2).skip(1).any(|w| w[0] == b'/' && w[1].is_ascii_alphanumeric())
+}
+
+/// The CHECK constraints of a chunk.
+pub(crate) fn check_chunk(seq: i64, size: i64) -> Result<()> {
+    if seq < 0 || !(1..=MAX_CHUNK_SIZE as i64).contains(&size) {
+        return Err(broken("a chunk's number or size"));
+    }
+    Ok(())
+}
+
+/// The CHECK constraints of a property of the container or a node.
+pub(crate) fn check_property_row(key: &str, value: ValueRef<'_>) -> Result<()> {
+    if key.is_empty() || key.len() > MAX_PROPERTY_KEY_BYTES {
+        return Err(broken("a property's key"));
+    }
+    match value {
+        ValueRef::Text(t) if t.len() > MAX_PROPERTY_VALUE_BYTES => Err(broken("a property's value")),
+        _ => Ok(()),
+    }
+}
+
+/// The CHECK constraints of a preview beyond the types of its columns.
+pub(crate) fn check_preview(max_px: i64, media_type: &str) -> Result<()> {
+    if !(16..=4096).contains(&max_px) || !["image/png", "image/jpeg", "image/webp"].contains(&media_type) {
+        return Err(broken("a preview's size or media type"));
+    }
+    Ok(())
+}
+
+/// The CHECK constraints of a signature beyond the types of its columns.
+pub(crate) fn check_signature(
+    scope: &str,
+    version: Option<Id>,
+    scheme: &str,
+    signer: ValueRef<'_>,
+    public_key: Option<&[u8]>,
+    signature: &[u8],
+) -> Result<()> {
+    let ok = match scope {
+        "version" => version.is_some(),
+        "container" => version.is_none(),
+        _ => false,
+    } && match scheme {
+        "ed25519" => public_key.is_some_and(|k| k.len() == 32) && signature.len() == 64,
+        "cms" => true,
+        _ => false,
+    } && !matches!(signer, ValueRef::Text(t) if t.len() > MAX_CREATED_BY_BYTES);
+    if !ok {
+        return Err(broken("a signature's scope, scheme, key or signer"));
+    }
+    Ok(())
+}
+
+/// The CHECK constraints of a tombstone beyond the types of its columns.
+pub(crate) fn check_tombstone(kind: &str, node: Option<Id>, version: Option<&str>) -> Result<()> {
+    match (kind, node, version) {
+        ("node", None, None) | ("version", Some(_), Some(_)) => Ok(()),
+        _ => Err(broken("a tombstone's kind")),
+    }
+}
+
+/// The CHECK constraints of a registered extension table.
+pub(crate) fn check_extension(name: &str, purpose: &str, owner: Option<&str>) -> Result<()> {
+    if !crate::metadata::valid_extension_name(name)
+        || purpose.is_empty()
+        || purpose.len() > 65536
+        || owner.is_some_and(|o| o.is_empty() || o.len() > MAX_CREATED_BY_BYTES)
+    {
+        return Err(broken("an extension table's name, purpose or owner"));
+    }
+    Ok(())
+}
+
+/// The CHECK constraints of a key wrapping beyond the types of its columns.
+pub(crate) fn check_wrapping(kdf: &str, has_params: bool, label: ValueRef<'_>) -> Result<()> {
+    let ok = match kdf {
+        "argon2id" => has_params,
+        "raw" => !has_params,
+        _ => false,
+    } && !matches!(label, ValueRef::Text(l) if l.len() > MAX_CREATED_BY_BYTES);
+    if !ok {
+        return Err(broken("a key wrapping's kdf or label"));
+    }
+    Ok(())
+}
+
 impl Inner {
     /// The values a query gives, one per row.
     pub(crate) fn rows<T>(
@@ -283,28 +481,31 @@ impl Inner {
         self.rows(sql, params, |r| {
             let id: Id = r.col(0)?;
             let kind = Kind::parse(&r.col::<String>(2)?).ok_or_else(|| fail(Code::Corrupt, "unknown node type"))?;
+            let (parent, head, keep, deleted, mac) =
+                (r.col(1)?, r.col(4)?, r.col::<Option<i64>>(7)?, r.col(12)?, r.col::<Option<Vec<u8>>>(13)?);
+            check_node_row(kind, parent, r.get_ref(3).db()?, mac.as_deref(), head, keep, deleted)?;
             let (name, name_sealed) = self.open_name(id, r.get_ref(3).db()?)?;
-            let keep_copies = match r.col::<Option<i64>>(7)? {
+            let keep_copies = match keep {
                 None => None,
                 Some(k) => Some(unsigned(k, "keep_copies")?),
             };
             Ok(Node {
                 id,
-                parent: r.col(1)?,
+                parent,
                 kind,
                 name,
                 name_sealed,
-                head: r.col(4)?,
-                is_writable: r.col(5)?,
-                is_deletable: r.col(6)?,
+                head,
+                is_writable: flag_col(r, 5)?,
+                is_deletable: flag_col(r, 6)?,
                 keep_copies,
                 // past the largest integer it wraps around: as unsigned it counts on
                 change_count: r.col::<i64>(8)?,
                 created_at: r.col(9)?,
                 updated_at: r.col(10)?,
                 changed_at: r.col(11)?,
-                deleted_at: r.col(12)?,
-                name_mac: r.col(13)?,
+                deleted_at: deleted,
+                name_mac: mac,
             })
         })
     }
@@ -317,6 +518,8 @@ impl Inner {
                 return Err(fail(Code::Corrupt, format!("the content of version {id} is missing")));
             };
             let (comment_value, created_by_value) = (r.get_ref(7).db()?, r.get_ref(8).db()?);
+            let (label, media_type): (String, String) = (r.col(3)?, r.col(6)?);
+            check_version_row(&label, &media_type, comment_value, created_by_value)?;
             let has_text = comment_value != ValueRef::Null || created_by_value != ValueRef::Null;
             let (comment, _) = self.open_text(&version_context("comment", id), comment_value)?;
             let (created_by, _) = self.open_text(&version_context("created_by", id), created_by_value)?;
@@ -324,15 +527,15 @@ impl Inner {
                 id,
                 file: r.col(1)?,
                 parent: r.col(2)?,
-                label: r.col(3)?,
+                label,
                 hash: r.col(4)?,
                 size: unsigned(size, "a content size")?,
-                media_type: r.col(6)?,
+                media_type,
                 comment,
                 created_by,
                 created_at: r.col(9)?,
                 deleted_at: r.col(10)?,
-                sealed: r.col(11)?,
+                sealed: sealed_col(r, 11)?,
                 has_text,
             })
         })

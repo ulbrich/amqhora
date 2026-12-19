@@ -35,7 +35,7 @@ are in `amqhorad/`. Next:
   reach half of MinIO's rate. The likely shape: an option of the library
   that it calls when its group transaction begins (`BEGIN IMMEDIATE`) and
   after it commits, which amqhorad points at the queue. It is new library
-  API, so all four libraries; decide after a run of the mixed load on a
+  API, so all six libraries; decide after a run of the mixed load on a
   machine that stays awake shows the split.
 - **Cursors that read slowly:** SQL has limits (`amqhorad/README.md`,
   "Limits"), but a cursor whose client fetches at least every 30 s keeps
@@ -57,7 +57,7 @@ are in `amqhorad/`. Next:
   module, or a damaged `_config` shadow table). Search then fails every time.
   Decide what search does then (for example `CORRUPT` with a hint to run
   `repair`, which removes it by writing `sqlite_schema` directly) and add a
-  test in all four implementations.
+  test in all six implementations.
 
 ## Other
 
@@ -102,9 +102,9 @@ are in `amqhorad/`. Next:
 ## Opening untrusted files
 
 `open` checks the schema against the canonical DDL (unknown triggers and views
-are refused) and runs `PRAGMA quick_check`. Rust and Go also apply
-`SQLITE_DBCONFIG_DEFENSIVE` and the `sqlite3_limit()` values (rule R10, README
-section 5). Two gaps remain:
+are refused) and runs `PRAGMA quick_check`. Rust, Go, TypeScript and Elixir
+also apply `SQLITE_DBCONFIG_DEFENSIVE` and the `sqlite3_limit()` values (rule
+R10, README section 5). Two gaps remain, and one workaround:
 
 - **Dart** sets `SQLITE_DBCONFIG_DEFENSIVE`, but the limits only with a
   SQLite library that exports `sqlite3_limit`. The library package:sqlite3
@@ -120,3 +120,10 @@ section 5). Two gaps remain:
   in `Open.kt`), so nothing it protects against is open today; it would be a
   second line of defence against a bug of the library. That needs our own
   JNI library or another SQLite binding.
+- **Elixir sets them through a C extension of its own**
+  (`impl/elixir/c_src/amqhora_sqlite.c`; why: `impl/elixir/README.md`, "Why
+  this library has C code"), because exqlite has no call for
+  `sqlite3_db_config` or `sqlite3_limit`. Propose both to exqlite; once a
+  release has them, the extension goes. Before the first release on Hex,
+  ship the extension and the Argon2id NIF as precompiled binaries
+  (`cc_precompiler`, as exqlite does), so users need no C compiler.

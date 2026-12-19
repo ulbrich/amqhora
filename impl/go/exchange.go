@@ -605,12 +605,23 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// The version fields of every entry: ZIP 2.0 to read it (deflate,
+// directories), made by version 3.0 of the format on Unix.
+const (
+	zipVersionNeeded = 20
+	zipVersionMadeBy = 3<<8 | 30
+)
+
 // addZIPEntry adds a file, deflated when that makes it smaller, or a
 // directory.
 func addZIPEntry(w *zip.Writer, item exportItem) error {
 	// CreateRaw leaves the times to us: MS-DOS time in UTC and the extended
 	// timestamp with the Unix time, as CreateHeader writes them
-	h := &zip.FileHeader{Name: item.path, Method: zip.Store, Extra: timestampExtra(item.modified)}
+	// version needed 2.0 and made by Unix, version 3.0 (0x031e), as
+	// CreateHeader and the other libraries write them; SetMode keeps the
+	// version and sets the Unix part
+	h := &zip.FileHeader{Name: item.path, Method: zip.Store, Extra: timestampExtra(item.modified),
+		ReaderVersion: zipVersionNeeded, CreatorVersion: zipVersionMadeBy}
 	h.ModifiedDate, h.ModifiedTime = dosTime(item.modified)
 	if !isASCII(item.path) {
 		h.Flags |= zipUTF8Flag

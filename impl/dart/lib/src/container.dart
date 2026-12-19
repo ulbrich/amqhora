@@ -37,6 +37,7 @@ part 'exchange.dart';
 part 'merge.dart';
 part 'groups.dart';
 part 'metadata.dart';
+part 'rows.dart';
 
 /// `PRAGMA application_id` of every container: `AMQ1`.
 const applicationId = 0x414D5131;
@@ -185,10 +186,11 @@ final class AmqhoraContainer {
 
   /// Throws [error], a refusal of a write's callback: a statement the guard
   /// refuses, or a call of the container. The write's transaction records
-  /// the first, and the write fails with it even if the callback catches it.
+  /// it unless a statement failed earlier, and the write fails with the
+  /// first even if the callback catches it.
   Never _refuseInCallback(ArgumentError error) {
     final tx = _callbackTx;
-    if (tx != null && tx._refused == null) tx._refused = (error, StackTrace.current);
+    if (tx != null && tx._failed == null) tx._failed = (error, StackTrace.current);
     throw error;
   }
 
@@ -572,6 +574,10 @@ final class AmqhoraContainer {
       throw StateError('Create or open a container outside a transaction');
     }
     final limits = makeDefensive(db); // rule R10
+    // SQLite's default, which this binding's build turns off: the statements
+    // of a write's callback read a double-quoted string as Go, Rust and
+    // Kotlin do
+    db.config.doubleQuotedStringLiterals = true;
     db.execute('PRAGMA foreign_keys = ON');
     db.execute('PRAGMA trusted_schema = OFF');
     db.execute('PRAGMA secure_delete = ON');
@@ -704,12 +710,15 @@ final class AmqhoraContainer {
   // App properties
 
   Map<String, String> get _properties => _transaction(write: false, () {
-    return {for (final row in _exact('$_propertySelect ORDER BY key')) row['key'] as String: row['value'] as String};
+    return {
+      for (final row in _exact('$_propertySelect ORDER BY key').map(_containerPropertyRow))
+        row['key'] as String: row['value'] as String,
+    };
   });
 
   String? _property(String key) => _transaction(
     write: false,
-    () => _exact('$_propertySelect WHERE key = ?', [key]).firstOrNull?['value'] as String?,
+    () => _exact('$_propertySelect WHERE key = ?', [key]).map(_containerPropertyRow).firstOrNull?['value'] as String?,
   );
 
   static final _propertySelect = 'SELECT ${exactColumn('key')}, ${exactColumn('value')} FROM container_properties';
@@ -1610,7 +1619,7 @@ final class AmqhoraContainer {
   static final _versionSelect =
       'SELECT v.id, v.node_id, v.parent_id, v.version, v.blob_hash, ${exactColumn('v.media_type')}, '
       '${exactColumn('v.comment')}, ${exactColumn('v.created_by')}, v.created_at, v.deleted_at, '
-      'b.size, b.encryption IS NOT NULL AS sealed FROM versions v LEFT JOIN blobs b ON b.hash = v.blob_hash';
+      'b.size, b.encryption, b.encryption IS NOT NULL AS sealed FROM versions v LEFT JOIN blobs b ON b.hash = v.blob_hash';
 
   /// First checks of every content operation: the node exists and is a file.
   AmqhoraNode _file(NodeId id) {
@@ -1672,11 +1681,9 @@ final class AmqhoraContainer {
   /// the last, the size and the hash (`CORRUPT`).
   Iterable<Uint8List> _blobPieces(AmqhoraVersion v) sync* {
     final hash = _hexToBytes(v.hash);
-    final blob = _select('SELECT compression, encryption FROM blobs WHERE hash = ?', [hash]).first;
-    if (blob['compression'] != null) {
-      _fail(AmqhoraErrorCode.unsupportedVersion, 'Compressed content needs a newer version of this library');
-    }
-    final sealed = blob['encryption'] != null;
+    final sealed = _checkBlobRow(
+      _select('SELECT size, compression, encryption FROM blobs WHERE hash = ?', [hash]).first,
+    );
     if (sealed && _key == null) _fail(AmqhoraErrorCode.locked, 'The content is sealed and the container locked');
     final hashing = sealed ? Sha256Hasher.hmac(_key!.content) : Sha256Hasher();
     var size = 0;
@@ -1699,7 +1706,7 @@ final class AmqhoraContainer {
   /// order.
   List<(int, int)> _chunkIndex(Uint8List hash) => [
     for (final row in _select('SELECT seq, size FROM blob_chunks WHERE blob_hash = ? ORDER BY seq', [hash]))
-      (row['seq'] as int, row['size'] as int),
+      _checkChunkRow(row['seq'], row['size']),
   ];
 
   /// One chunk as stored (sealed if the blob is); `null` if it is not there.
@@ -1784,21 +1791,24 @@ final class AmqhoraContainer {
     [file.id.bytes, from, to],
   );
 
-  AmqhoraVersion _versionFromRow(Map<String, Object?> row) => AmqhoraVersion(
-    id: _id(row['id']),
-    file: _id(row['node_id']),
-    parent: row['parent_id'] == null ? null : _id(row['parent_id']),
-    label: row['version'] as String,
-    hash: _hex(row['blob_hash']),
-    size: row['size'] as int? ?? _fail(AmqhoraErrorCode.corrupt, 'The content of version ${_id(row['id'])} is missing'),
-    mediaType: row['media_type'] as String,
-    comment: _openNote(sealContext('versions.comment', [row['id'] as Uint8List]), row['comment']),
-    createdBy: _openNote(sealContext('versions.created_by', [row['id'] as Uint8List]), row['created_by']),
-    createdAt: _time(row['created_at']),
-    deletedAt: row['deleted_at'] == null ? null : _time(row['deleted_at']),
-    isSealed: row['sealed'] == 1,
-    hasText: row['comment'] != null || row['created_by'] != null,
-  );
+  AmqhoraVersion _versionFromRow(Map<String, Object?> row) {
+    _checkVersionRow(row);
+    return AmqhoraVersion(
+      id: _id(row['id']),
+      file: _id(row['node_id']),
+      parent: row['parent_id'] == null ? null : _id(row['parent_id']),
+      label: row['version'] as String,
+      hash: _hex(row['blob_hash']),
+      size: row['size'] as int,
+      mediaType: row['media_type'] as String,
+      comment: _openNote(sealContext('versions.comment', [row['id'] as Uint8List]), row['comment']),
+      createdBy: _openNote(sealContext('versions.created_by', [row['id'] as Uint8List]), row['created_by']),
+      createdAt: _time(row['created_at']),
+      deletedAt: row['deleted_at'] == null ? null : _time(row['deleted_at']),
+      isSealed: row['sealed'] == 1,
+      hasText: row['comment'] != null || row['created_by'] != null,
+    );
+  }
 
   // ---------------------------------------------------------------------------
   // The trash of versions, pruning, emptying the trash
@@ -2067,7 +2077,9 @@ final class AmqhoraContainer {
 
   /// A node's previews as stored: sealed images sealed.
   List<AmqhoraPreview> _previewRows(NodeId node) => [
-    for (final row in _select('SELECT * FROM previews WHERE node_id = ? ORDER BY max_px', [node.bytes]))
+    for (final row in _select('SELECT * FROM previews WHERE node_id = ? ORDER BY max_px', [
+      node.bytes,
+    ]).map(_previewRow))
       AmqhoraPreview(
         node: node,
         maxPx: row['max_px'] as int,
@@ -2351,10 +2363,10 @@ final class AmqhoraContainer {
 
   List<AmqhoraSignature> _signatures(String where, [List<Object?> args = const []]) => [
     for (final row in _exact(
-      'SELECT id, version_id, scheme, ${exactColumn('signer')}, public_key, payload, signature, created_at '
+      'SELECT id, scope, version_id, scheme, ${exactColumn('signer')}, public_key, payload, signature, created_at '
       'FROM signatures $where',
       args,
-    ))
+    ).map(_signatureRow))
       AmqhoraSignature(
         id: NodeId.fromBytes(row['id'] as Uint8List),
         version: row['version_id'] == null ? null : NodeId.fromBytes(row['version_id'] as Uint8List),
@@ -2544,9 +2556,11 @@ final class AmqhoraContainer {
   /// be UTF-8 (D1), also an ignored member. `NOT_ENCRYPTED` if there is none.
   ResultSet _wrappings() {
     final rows = _select(
-      'SELECT id, key_id, kdf, CAST(kdf_params AS BLOB) AS kdf_params, wrapped_key FROM encryption_keys ORDER BY id',
+      'SELECT id, key_id, kdf, CAST(kdf_params AS BLOB) AS kdf_params, wrapped_key, CAST(label AS BLOB) AS label '
+      'FROM encryption_keys ORDER BY id',
     );
     _ensure(rows.isNotEmpty, AmqhoraErrorCode.notEncrypted, 'The container has no key');
+    rows.forEach(_keyRow);
     return rows;
   }
 
@@ -2637,8 +2651,9 @@ final class AmqhoraContainer {
   List<AmqhoraKeyInfo> _keys() => _transaction(write: false, () {
     return [
       for (final row in _exact(
-        'SELECT id, key_id, kdf, ${exactColumn('label')}, created_at FROM encryption_keys ORDER BY id',
-      ))
+        'SELECT id, key_id, kdf, CAST(kdf_params AS BLOB) AS kdf_params, ${exactColumn('label')}, created_at '
+        'FROM encryption_keys ORDER BY id',
+      ).map(_keyRow))
         AmqhoraKeyInfo(
           id: _id(row['id']),
           keyId: _id(row['key_id']),
@@ -2923,23 +2938,26 @@ final class AmqhoraContainer {
       'head_version_id, '
       'keep_copies, is_writable, is_deletable, change_count, created_at, updated_at, changed_at, deleted_at FROM nodes';
 
-  AmqhoraNode _nodeFromRow(Map<String, Object?> row) => AmqhoraNode(
-    id: _id(row['id']),
-    parent: row['parent_id'] == null ? null : _id(row['parent_id']),
-    kind: NodeKind.fromValue(row['type'] as String),
-    name: _openName(row['id'] as Uint8List, row['name']) ?? '',
-    isNameSealed: row['name'] is Uint8List,
-    nameMac: row['name_mac'] as Uint8List?,
-    head: row['head_version_id'] == null ? null : _id(row['head_version_id']),
-    isWritable: row['is_writable'] == 1,
-    isDeletable: row['is_deletable'] == 1,
-    keepCopies: row['keep_copies'] as int?,
-    changeCount: row['change_count'] as int,
-    createdAt: _time(row['created_at']),
-    updatedAt: _time(row['updated_at']),
-    changedAt: _time(row['changed_at']),
-    deletedAt: row['deleted_at'] == null ? null : _time(row['deleted_at']),
-  );
+  AmqhoraNode _nodeFromRow(Map<String, Object?> row) {
+    _checkNodeRow(row);
+    return AmqhoraNode(
+      id: _id(row['id']),
+      parent: row['parent_id'] == null ? null : _id(row['parent_id']),
+      kind: NodeKind.fromValue(row['type'] as String),
+      name: _openName(row['id'] as Uint8List, row['name']) ?? '',
+      isNameSealed: row['name'] is Uint8List,
+      nameMac: row['name_mac'] as Uint8List?,
+      head: row['head_version_id'] == null ? null : _id(row['head_version_id']),
+      isWritable: row['is_writable'] == 1,
+      isDeletable: row['is_deletable'] == 1,
+      keepCopies: row['keep_copies'] as int?,
+      changeCount: row['change_count'] as int,
+      createdAt: _time(row['created_at']),
+      updatedAt: _time(row['updated_at']),
+      changedAt: _time(row['changed_at']),
+      deletedAt: row['deleted_at'] == null ? null : _time(row['deleted_at']),
+    );
+  }
 }
 
 /// The recursive step of a walk down a subtree `down(id)`: the children
@@ -3126,6 +3144,7 @@ Database openAppDatabaseAt(({String? file, bool readOnly, bool fullSync}) target
   if (wal && target.readOnly) throw StateError('A read-only container cannot put its file in WAL mode');
   final db = sqlite3.open(file, mode: target.readOnly ? OpenMode.readOnly : OpenMode.readWrite);
   try {
+    db.config.doubleQuotedStringLiterals = true; // SQLite's default, as on the container's connection
     db.execute('PRAGMA foreign_keys = ON');
     db.execute('PRAGMA trusted_schema = OFF');
     db.execute('PRAGMA busy_timeout = 5000');

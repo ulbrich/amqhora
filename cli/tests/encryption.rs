@@ -443,3 +443,39 @@ fn a_sealed_target_among_several_fails_before_the_first_write() {
     let log = e.json(&with(&pw, &["log", "/Plain/b.txt"]));
     assert_eq!((&log["versions"][1]["comment"], &log["versions"][1]["author"]), (&"note".into(), &"Ann".into()));
 }
+
+// trash restore unlocks as mv does: a name in a folder with sealed names
+// needs the key, from the secret given (or asked for). trash list shows
+// sealed names only with a secret given, as ls does.
+#[test]
+fn trash_unlocks_with_a_secret_given() {
+    let e = with_password();
+    let pw = pw(&e);
+    e.ok(&["cp", &host(e.local("in", b"plain")), "/plain.txt"]);
+    e.ok(&with(&pw, &["mkdir", "--seal", "/Keep", "/Private"]));
+    e.ok(&with(&pw, &["rm", "/plain.txt"]));
+    e.ok(&with(&pw, &["rm", "-r", "/Private"]));
+    // locked: the sealed name shows as ?ID
+    let list = e.json(&["trash"]);
+    let paths: Vec<&str> = list["nodes"].as_array().unwrap().iter().map(|n| n["path"].as_str().unwrap()).collect();
+    let private = list["nodes"].as_array().unwrap().iter().find(|n| n["type"] == "folder").unwrap();
+    let id = private["id"].as_str().unwrap();
+    assert!(paths.contains(&"/plain.txt") && paths.contains(&format!("/?{id}").as_str()), "{list}");
+    assert!(!e.ok(&["trash"]).contains("Private"));
+    // with a secret given: the names
+    let list = e.json(&with(&pw, &["trash"]));
+    let paths: Vec<&str> = list["nodes"].as_array().unwrap().iter().map(|n| n["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["/Private", "/plain.txt"], "{list}");
+    assert!(e.ok(&with(&pw, &["trash", "list"])).contains("/Private/  "));
+    // restore among sealed names: LOCKED says how to give the key
+    let m = e.fails(&["trash", "restore", "/plain.txt"], "LOCKED");
+    assert!(m.contains("--password-file") && m.contains("sealed names"), "{m}");
+    assert_eq!(e.ok(&with(&pw, &["trash", "restore", "/plain.txt"])), "/plain.txt: restored\n");
+    // a sealed name by the path it had, and under a new one
+    assert_eq!(e.ok(&with(&pw, &["trash", "restore", "/Private", "--as", "Again"])), "/Again: restored\n");
+    let key = generated(&e, "k");
+    e.ok(&with(&pw, &["keys", "add", "--new-unlock-key-file", &arg(&key)]));
+    e.ok(&with(&pw, &["rm", "/plain.txt"]));
+    e.ok(&["--unlock-key-file", &arg(&key), "trash", "restore", "/plain.txt"]);
+    assert_eq!(e.ok(&with(&pw, &["cat", "/plain.txt"])), "plain");
+}

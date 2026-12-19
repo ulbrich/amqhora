@@ -409,6 +409,51 @@ void main() {
     });
   });
 
+  group('rekey', () {
+    // every sealed blob is checked before names and texts, as in the other
+    // libraries: a sealed name that does not open and compressed sealed
+    // content give UNSUPPORTED_VERSION (the blob check), and nothing changes
+    test('checks sealed content before sealed names', () {
+      final c = create('c.amqhora')..encryption.addPassword('pw');
+      final a = c.createFile('a', sealedName: true);
+      final b = c.createFile('b', sealedName: true);
+      c.write(b, bytes('sealed content'), mediaType: 'text/plain', sealing: Sealing.sealed);
+      c.close();
+      final (db, d) = reopen('c.amqhora');
+      addTearDown(d.close);
+      db.execute('UPDATE nodes SET name = (SELECT name FROM nodes WHERE id = ?) WHERE id = ?', [b.bytes, a.bytes]);
+      db.execute("UPDATE blobs SET compression = 'deflate' WHERE encryption IS NOT NULL");
+      d.encryption.unlock('pw');
+      final before = File(at('c.amqhora')).readAsBytesSync();
+      expect(() => d.encryption.rekeyWithPassword('pw2'), throwsAmqhora(AmqhoraErrorCode.unsupportedVersion));
+      expect(File(at('c.amqhora')).readAsBytesSync(), before);
+    });
+  });
+
+  group('copy', () {
+    // no walk trusts the file to be acyclic: a loop is CORRUPT, not a walk
+    // without end
+    test('a folder inside itself is CORRUPT, and nothing changes', () {
+      final c = create('c.amqhora');
+      final a = c.createFolder('a');
+      final b = c.createFolder('b', into: a);
+      c.createFile('f', into: b);
+      c.close();
+      final (db, d) = reopen('c.amqhora');
+      addTearDown(d.close);
+      withoutTriggers(
+        db,
+        ['nodes_parent_update'],
+        ['UPDATE nodes SET parent_id = x\'${hex(b.bytes)}\' WHERE id = x\'${hex(a.bytes)}\''],
+      );
+      final before = dumpForTesting(d);
+      for (final from in [a, b]) {
+        expect(() => d.copy(from, into: NodeId.root), throwsAmqhora(AmqhoraErrorCode.corrupt));
+      }
+      expect(dumpForTesting(d), before);
+    });
+  });
+
   group('export', () {
     test('a tree deeper than 255 levels is CORRUPT and nothing is written', () {
       final c = create('c.amqhora');

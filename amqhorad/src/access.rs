@@ -33,10 +33,7 @@ impl Account {
 
     /// Whether it may use the bucket `name` at all.
     pub fn may_use(&self, name: &str) -> bool {
-        self.buckets.iter().any(|p| match p.strip_suffix('*') {
-            Some(prefix) => name.starts_with(prefix),
-            None => p == name,
-        })
+        matches(&self.buckets, name)
     }
 
     /// Whether it may change the bucket `name`.
@@ -127,6 +124,15 @@ impl Accounts {
         let a = self.by_access_key(access)?;
         same(secret.as_bytes(), a.secret_key.as_bytes()).then(|| Who::Account(a.clone()))
     }
+}
+
+/// Whether the bucket `name` is one of `patterns`: names, `prefix*`
+/// patterns, or `*` for all.
+pub fn matches(patterns: &[String], name: &str) -> bool {
+    patterns.iter().any(|p| match p.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => p == name,
+    })
 }
 
 /// Compares in time that does not depend on where the bytes differ.

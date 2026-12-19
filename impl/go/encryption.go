@@ -628,12 +628,15 @@ type storedWrapping struct {
 // wrappings returns every wrapping, by ID.
 func (c *Container) wrappings(ctx context.Context) ([]storedWrapping, error) {
 	var all []storedWrapping
-	err := c.eachRow(ctx, "SELECT id, key_id, kdf, kdf_params, wrapped_key FROM encryption_keys ORDER BY id", nil,
+	err := c.eachRow(ctx, "SELECT id, key_id, kdf, kdf_params, wrapped_key, label FROM encryption_keys ORDER BY id", nil,
 		func(rows *sql.Rows) error {
 			var w storedWrapping
-			err := rows.Scan(&w.id, &w.keyID, &w.kdf, &w.params, &w.wrapped)
+			var label sql.NullString
+			if err := rows.Scan(&w.id, &w.keyID, &w.kdf, &w.params, &w.wrapped, &label); err != nil {
+				return err
+			}
 			all = append(all, w)
-			return err
+			return checkKeyRow(w.id, w.keyID, w.kdf, w.params, label)
 		})
 	return all, err
 }
@@ -757,7 +760,8 @@ func (c *Container) checkRemoveKey(ctx context.Context, id ID) error {
 func (g Encryption) Keys(ctx context.Context) (found []KeyInfo, err error) {
 	c := g.c
 	err = c.view(ctx, func() error {
-		rows, err := c.conn.QueryContext(ctx, "SELECT id, key_id, kdf, label, created_at FROM encryption_keys ORDER BY id")
+		rows, err := c.conn.QueryContext(ctx,
+			"SELECT id, key_id, kdf, kdf_params, label, created_at FROM encryption_keys ORDER BY id")
 		if err != nil {
 			return err
 		}
@@ -765,9 +769,12 @@ func (g Encryption) Keys(ctx context.Context) (found []KeyInfo, err error) {
 		for rows.Next() {
 			var k KeyInfo
 			var id, keyID []byte
-			var label sql.NullString
+			var params, label sql.NullString
 			var created int64
-			if err := rows.Scan(&id, &keyID, &k.KDF, &label, &created); err != nil {
+			if err := rows.Scan(&id, &keyID, &k.KDF, &params, &label, &created); err != nil {
+				return err
+			}
+			if err := checkKeyRow(id, keyID, k.KDF, params, label); err != nil {
 				return err
 			}
 			if k.ID, err = idFromBytes(id); err != nil {

@@ -40,8 +40,12 @@ internal class Row(private val values: Array<SqlValue>) {
 
     fun longOrNull(i: Int): Long? = if (isNull(i)) null else long(i)
 
-    /** A boolean stored as an integer: anything but 0 is true. */
-    fun bool(i: Int): Boolean = long(i) != 0L
+    /** A boolean stored as the integer 0 or 1, as the schema's CHECK constraints have flags; anything else is `CORRUPT`. */
+    fun bool(i: Int): Boolean = when (long(i)) {
+        0L -> false
+        1L -> true
+        else -> throw damaged(i, "0 or 1")
+    }
 
     /** Text, exactly; `CORRUPT` for another type or text that is not UTF-8. */
     fun text(i: Int): String = storedText((values[i] as? SqlValue.Text)?.bytes ?: throw damaged(i, "text"))

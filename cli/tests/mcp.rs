@@ -395,6 +395,29 @@ fn read_unlocks_for_the_version_asked_for() {
     assert_eq!(report(&r[1])["text"], "sealed");
 }
 
+// restore among sealed names needs the key: with the secret the server
+// was started with it goes through; without, LOCKED names the server's
+// options.
+#[test]
+fn restore_among_sealed_names_needs_the_key() {
+    let e = Env::init();
+    let pw = e.local("pw", b"correct horse battery staple\n").display().to_string();
+    e.ok(&["cp", &host(e.local("in", b"plain")), "/plain.txt"]);
+    e.ok(&["keys", "add", "--new-password-file", &pw]);
+    e.ok(&["--password-file", &pw, "mkdir", "--seal", "/Private"]);
+    e.ok(&["--password-file", &pw, "rm", "/plain.txt"]);
+    let r = session(&e, &[], &[init(), call(1, "restore", json!({"item": "/plain.txt"}))]);
+    let text = error_text(&r[1]);
+    assert!(text.starts_with("LOCKED") && text.contains("server") && text.contains("sealed names"), "{text}");
+    let r = session(
+        &e,
+        &["--password-file", &pw],
+        &[init(), call(1, "trash", json!({})), call(2, "restore", json!({"item": "/plain.txt"}))],
+    );
+    assert_eq!(report(&r[1])["nodes"][0]["path"], "/plain.txt");
+    assert_eq!(report(&r[2])["restored"], "/plain.txt");
+}
+
 // write takes the author from AMQHORA_AUTHOR, as cp does.
 #[test]
 fn write_takes_the_author_from_the_environment() {

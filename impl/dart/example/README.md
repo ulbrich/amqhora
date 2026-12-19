@@ -6,7 +6,8 @@ container.
 
 - **Folder tree** with read-only (🔒) and protected (🛡) nodes, and files
   without content. The trash is hidden at start; the tree's menu shows it,
-  struck through.
+  struck through. The browser never unlocks a container, so a sealed name
+  shows as *Sealed name* and sealed content as `LOCKED`.
 - **Version tree** of every file: the line of versions, branches indented
   below the version they leave, the head marked.
 - **Preview** of any version: pictures, text (Markdown, CSV, JSON, SVG source,
@@ -34,7 +35,7 @@ libsodium.
 | `lib/main.dart` | The app: `ProviderScope` and the theme |
 | `lib/src/providers.dart` | All state, with [Riverpod](https://riverpod.dev); the diagram at its top shows how the providers depend on each other |
 | `lib/src/container_source.dart` | Where a container comes from (bundled asset, file, picked content, URL) and how it is opened |
-| `lib/src/ui/` | The screen: `browser_page.dart`, `tree_pane.dart`, `details_pane.dart`, `preview_view.dart` |
+| `lib/src/ui/` | The screen: `browser_page.dart`, `tree_pane.dart`, `details_pane.dart`, `preview_view.dart`, and `format.dart` for sizes, times, icons and read errors |
 | `lib/src/example_content.dart` | What the bundled container holds (pure Dart) |
 | `tool/build_example_container.dart` | Writes `assets/example.amqhora` |
 | `bin/amqhora_cli.dart` | A command-line example of the API: `dart run bin/amqhora_cli.dart` |
@@ -55,7 +56,10 @@ decompression never block the UI. Each derived provider is a
 `FutureProvider` that makes one call to that isolate, which reads everything
 it needs in one read transaction. A read that fails (a damaged, locked or
 closed container, any `AmqhoraFailure`) is shown where its result would
-be, and is not retried. A preview reads at most the first 64 KiB
+be, and is not retried. A read-only open does not check the schema's CHECK
+constraints, so a file with a damaged value opens, and every read that
+touches the value shows `CORRUPT`. A path through a sealed name cannot be
+read while locked; the details say so instead of failing. A preview reads at most the first 64 KiB
 of text or binary content; pictures over 32 MiB are not read. Widget tests
 replace `openerProvider` with an in-memory container behind
 `AmqhoraIsolate.inline`, which checks that what goes to the isolate could
@@ -93,6 +97,6 @@ make example-test           # from the repository root
 The widget tests run the app on the example container in memory: overview,
 version tree, previews, showing and hiding the trash, the narrow layout, the
 URL dialog, the error screen for a file that is not a container, a read
-that fails, and opening the same source again, also after a failed open or
-read. `test/providers_test.dart` covers the providers with a container
+that fails, sealed names and content of a locked container, and opening the
+same source again, also after a failed open or read. `test/providers_test.dart` covers the providers with a container
 on its own isolate, and an open given up because the source changed.

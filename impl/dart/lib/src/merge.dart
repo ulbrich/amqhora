@@ -82,7 +82,14 @@ extension _Merge on AmqhoraContainer {
           _checkMergeChunks(merged, a, b, other);
           // this copy is unlocked from here on if the other one was
           if (_key == null && key != null) _key = DataKey(Uint8List.fromList(key.id), Uint8List.fromList(key.key));
-          _applyMerge(merged, a, b, other);
+          try {
+            _applyMerge(merged, a, b, other);
+          } on SqliteException catch (e) {
+            // this copy passed its CHECK constraints when it was opened to
+            // write, so a value that breaks one came from the other copy
+            if (e.extendedResultCode != _sqliteConstraintCheck) rethrow;
+            _fail(AmqhoraErrorCode.corrupt, 'The other copy holds a value outside the schema: ${e.message}');
+          }
           return merged.conflicts;
         }),
       );
@@ -139,7 +146,8 @@ extension _Merge on AmqhoraContainer {
         'SELECT seq, size, length(data) AS stored FROM blob_chunks WHERE blob_hash = ? ORDER BY seq',
         [_hexToBytes(hash)],
       )) {
-        final (seq, size, stored) = (row['seq'] as int, row['size'] as int, row['stored'] as int);
+        final (seq, size) = _checkChunkRow(row['seq'], row['size']);
+        final stored = row['stored'] as int;
         final overhead = blob.sealed ? sealedOverhead : 0;
         _ensure(
           seq == expected++ && (blob.compression != null || stored == size + overhead),
@@ -531,11 +539,14 @@ final class _MNode {
       x.deletedAt == deletedAt;
 
   /// The `name` and `name_mac` to store: the row's own if the name did not
-  /// change, else sealed anew or plain.
+  /// change, else sealed anew or plain; `LOCKED` if it must be sealed anew
+  /// without the data key.
   (Object, Uint8List?) storedName(AmqhoraContainer c) {
     final stored = row['name'];
     final same = sealed == stored is Uint8List && name == c._openName(id.bytes, stored);
     if (same) return (stored!, row['name_mac'] as Uint8List?);
+    // a damaged copy: sealed names in a container without keys
+    _ensure(!sealed || c._key != null, AmqhoraErrorCode.locked, 'The container is locked');
     return c._storedName(id, name, sealed);
   }
 }
@@ -647,6 +658,7 @@ final class _MergeCopy {
     return c._transaction(write: false, () {
       final m = _MergeCopy._();
       for (final row in c._exact(AmqhoraContainer._nodeSelect)) {
+        _checkNodeRow(row);
         final n = _MNode(
           row,
           c._openNameWith(key, row['id'] as Uint8List, row['name']) ?? '',
@@ -655,6 +667,7 @@ final class _MergeCopy {
         m.nodes[n.id] = n;
       }
       for (final row in c._exact('${AmqhoraContainer._versionSelect} WHERE b.hash IS NOT NULL')) {
+        _checkVersionRow(row);
         final id = row['id'] as Uint8List;
         final v = _MVersion(
           row,
@@ -665,9 +678,10 @@ final class _MergeCopy {
         );
         m.versions[v.id] = v;
       }
-      for (final row in c._exact(
-        'SELECT id, ${exactColumn('kind')}, node_id, ${exactColumn('version')} FROM tombstones',
-      )) {
+      for (final row
+          in c
+              ._exact('SELECT id, ${exactColumn('kind')}, node_id, ${exactColumn('version')} FROM tombstones')
+              .map(_tombstoneRow)) {
         final id = _id(row['id']);
         if (row['kind'] == 'node') {
           m.nodeTombstones.add(id);
@@ -675,14 +689,14 @@ final class _MergeCopy {
           m.versionTombstones[id] = (id: id, node: _id(row['node_id']), version: row['version'] as String);
         }
       }
-      for (final row in c._select('SELECT hash, size, compression, encryption FROM blobs')) {
+      for (final row in c._select('SELECT hash, size, compression, encryption FROM blobs').map(_blobDomainRow)) {
         m.blobs[_hex(row['hash'])] = (
           size: row['size'] as int,
           compression: row['compression'] as String?,
           sealed: row['encryption'] != null,
         );
       }
-      for (final row in c._select('SELECT * FROM previews')) {
+      for (final row in c._select('SELECT * FROM previews').map(_previewRow)) {
         final node = _id(row['node_id']);
         final sealed = row['encryption'] != null;
         final data = row['data'] as Uint8List;
@@ -698,11 +712,14 @@ final class _MergeCopy {
           row: row,
         );
       }
-      for (final row in c._exact(
-        // the signer as bytes: compared and copied as stored (G1)
-        'SELECT id, scope, version_id, scheme, CAST(signer AS BLOB) AS signer, public_key, payload, signature, '
-        'created_at FROM signatures',
-      )) {
+      for (final row
+          in c
+              ._exact(
+                // the signer as bytes: compared and copied as stored (G1)
+                'SELECT id, scope, version_id, scheme, CAST(signer AS BLOB) AS signer, public_key, payload, signature, '
+                'created_at FROM signatures',
+              )
+              .map(_signatureRow)) {
         final id = _id(row['id']);
         m.signatures[id] = (
           id: id,
@@ -711,34 +728,43 @@ final class _MergeCopy {
           row: row,
         );
       }
-      for (final row in c._exact(AmqhoraContainer._propertySelect)) {
+      for (final row in c._exact(AmqhoraContainer._propertySelect).map(_containerPropertyRow)) {
         m.properties[row['key'] as String] = row['value'] as String;
       }
       // a text value as its bytes: compared and copied as stored (G1)
-      for (final row in c._exact(
-        "SELECT node_id, ${exactColumn('key')}, CASE typeof(value) WHEN 'text' THEN CAST(value AS BLOB) "
-        "ELSE value END AS value, typeof(value) = 'text' AS value_is_text FROM node_properties",
-      )) {
+      for (final row
+          in c
+              ._exact(
+                "SELECT node_id, ${exactColumn('key')}, CASE typeof(value) WHEN 'text' THEN CAST(value AS BLOB) "
+                "ELSE value END AS value, typeof(value) = 'text' AS value_is_text FROM node_properties",
+              )
+              .map(_rawNodePropertyRow)) {
         final value = row['value'];
         m.nodeProperties[(_id(row['node_id']), row['key'] as String)] = row['value_is_text'] == 1
             ? _RawText(value as Uint8List)
             : value;
       }
-      for (final row in c._exact(
-        'SELECT ${exactColumn('name')}, ${exactColumn('purpose')}, ${exactColumn('owner')}, changed_at '
-        'FROM extension_tables',
-      )) {
+      for (final row
+          in c
+              ._exact(
+                'SELECT ${exactColumn('name')}, ${exactColumn('purpose')}, ${exactColumn('owner')}, changed_at '
+                'FROM extension_tables',
+              )
+              .map(_extensionRow)) {
         m.extensions[row['name'] as String] = (
           purpose: row['purpose'] as String,
           owner: row['owner'] as String?,
           changedAt: row['changed_at'] as int,
         );
       }
-      for (final row in c._exact(
-        // label and kdf_params as bytes: copied as stored (G1)
-        'SELECT id, key_id, kdf, CAST(kdf_params AS BLOB) AS kdf_params, wrapped_key, CAST(label AS BLOB) AS label, '
-        'created_at FROM encryption_keys',
-      )) {
+      for (final row
+          in c
+              ._exact(
+                // label and kdf_params as bytes: copied as stored (G1)
+                'SELECT id, key_id, kdf, CAST(kdf_params AS BLOB) AS kdf_params, wrapped_key, CAST(label AS BLOB) AS label, '
+                'created_at FROM encryption_keys',
+              )
+              .map(_keyRow)) {
         m.keys[_id(row['id'])] = row;
       }
       return m;

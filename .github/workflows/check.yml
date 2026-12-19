@@ -1,5 +1,5 @@
 # Runs `make check` (everything CLAUDE.md asks for before a change is done) on Linux and macOS.
-# Toolchain versions come from the repository's pins: .tool-versions (Go, Flutter with its Dart),
+# Toolchain versions come from the repository's pins: .tool-versions (Go, Flutter with its Dart, Node.js, Erlang, Elixir),
 # rust-toolchain.toml (rustup reads it), spec/lean-toolchain (elan) and JDK 21 for Kotlin.
 name: check
 
@@ -45,6 +45,24 @@ jobs:
           channel: stable
           flutter-version: ${{ steps.pins.outputs.flutter }}
           cache: true
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .tool-versions
+          cache: npm
+          cache-dependency-path: impl/typescript/package-lock.json
+
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            impl/elixir/deps
+            impl/elixir/_build
+          key: elixir-${{ matrix.os }}-${{ hashFiles('.tool-versions', 'impl/elixir/mix.lock') }}
 
       - uses: actions/setup-java@v6
         with:

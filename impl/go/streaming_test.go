@@ -632,6 +632,13 @@ func TestTakeCheckMovesTheHashCheckToTheCaller(t *testing.T) {
 	if must[*amqhora.ContentReader](t)(c.OpenReader(ctx, empty)).TakeCheck() != nil {
 		t.Fatal("no content")
 	}
+	// empty content has a check like any other
+	must[amqhora.ID](t)(c.Write(ctx, empty, amqhora.Bytes(nil), amqhora.WithMediaType("text/plain")))
+	sum = must[*amqhora.ContentReader](t)(c.OpenReader(ctx, empty)).TakeCheck()
+	if sum == nil {
+		t.Fatal("empty content")
+	}
+	check(t, sum.Finish())
 	// too little, or other bytes, is CORRUPT
 	r = must[*amqhora.ContentReader](t)(c.OpenReader(ctx, f))
 	sum = r.TakeCheck()
@@ -968,8 +975,8 @@ func writeWith(ctx context.Context, c *amqhora.Container, f amqhora.ID, r io.Rea
 
 // After SQLite rolled back the whole transaction on its own (OR ROLLBACK,
 // RAISE(ROLLBACK) in a trigger), every later statement is refused: it would
-// commit outside the write. The write fails with the statement's error, or
-// with the refusal if the function went on.
+// commit outside the write. The write fails with the statement's error, also
+// if the function went on.
 func TestWriteTxRefusesStatementsAfterSQLiteRolledBack(t *testing.T) {
 	ctx := context.Background()
 	c := newStreamingContainer(t)
@@ -1002,14 +1009,14 @@ func TestWriteTxRefusesStatementsAfterSQLiteRolledBack(t *testing.T) {
 				t.Fatalf("%s: %v", rollback, first)
 			}
 			if goOn {
-				if !errors.Is(later, amqhora.ErrInvalidArgument) || !errors.Is(keep, amqhora.ErrInvalidArgument) ||
-					!errors.Is(err, amqhora.ErrInvalidArgument) {
-					t.Fatalf("%s, then a statement: %v, SetKeepCopies: %v, the write %v", rollback, later, keep, err)
+				if !errors.Is(later, amqhora.ErrInvalidArgument) || !errors.Is(keep, amqhora.ErrInvalidArgument) {
+					t.Fatalf("%s, then a statement: %v, SetKeepCopies: %v", rollback, later, keep)
 				}
 				if n := must[amqhora.Node](t)(c.Node(ctx, f)); n.KeepCopies == amqhora.KeepAll {
 					t.Fatalf("%s: SetKeepCopies committed on its own", rollback)
 				}
-			} else if err == nil || err.Error() != first.Error() {
+			}
+			if err != first {
 				t.Fatalf("%s: the write returned %v, want %v", rollback, err, first)
 			}
 			if n := count("SELECT count(*) FROM x_t"); n != 1 {
@@ -1116,6 +1123,11 @@ func TestWriteTxRunsExactlyOneStatement(t *testing.T) {
 		{"INSERT INTO x_t(v) VALUES ('a'); -- done\n /* and white space */ \t\f\r\n", nil},
 		{"INSERT INTO x_t(v) VALUES (?1 || ?1)", []any{"b"}},
 		{"INSERT INTO x_t(v) VALUES (?2 || ?1)", []any{"c", 1}},
+		// ?NNN with leading zeros is parameter NNN, as SQLite reads it
+		{"INSERT INTO x_t(v) VALUES (?01)", []any{"z1"}},
+		{"INSERT INTO x_t(v) VALUES (?002 || ?1 || ?02)", []any{"z", "2"}},
+		// a double-quoted string, as SQLite's default build reads it
+		{`INSERT INTO x_t(v) VALUES ("dq")`, nil},
 		{"INSERT INTO x_t(v) VALUES (';'); /* ; */", nil},
 		// SQLite's white space before the statement: a run may go on with \v
 		{" \vINSERT INTO x_t(v) VALUES ('d')", nil},
@@ -1124,6 +1136,11 @@ func TestWriteTxRunsExactlyOneStatement(t *testing.T) {
 		if err := run(s.query, false, s.args...); err != nil {
 			t.Fatalf("%q: %v", s.query, err)
 		}
+	}
+	var values string
+	check(t, db.QueryRowContext(ctx, "SELECT group_concat(v, ',') FROM (SELECT v FROM x_t ORDER BY rowid)").Scan(&values))
+	if want := "a,bb,1c,z1,2z2,dq,;,d,e"; values != want {
+		t.Fatalf("rows %q, want %q", values, want)
 	}
 	before := state()
 	for _, s := range []struct {
@@ -1275,5 +1292,166 @@ func TestKeyChangedWhileStagingComesBeforeVersionTooLong(t *testing.T) {
 		amqhora.WithSealing(amqhora.SealingSealed)); !errors.Is(err,
 		amqhora.ErrVersionTooLong) {
 		t.Fatalf("a write after it: %v", err)
+	}
+}
+
+// Every statement of the callback that fails, refused or failed in SQLite,
+// fails the whole write, even if the callback ignores the error: the write
+// rolls back and returns the error of the first statement that failed, and
+// every later statement is refused without running. A conflict the app
+// expects is written so that it does not fail (ON CONFLICT DO NOTHING).
+func TestWriteTxAFailedStatementFailsTheWrite(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	must[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT UNIQUE)"))
+	must[sql.Result](t)(db.ExecContext(ctx, "INSERT INTO x_t VALUES (1, 'taken')"))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	type write func(name string, content amqhora.Content, then func(tx *amqhora.WriteTx) error) (amqhora.ID, error)
+	writes := map[string]write{
+		"CreateFile": func(name string, content amqhora.Content, then func(tx *amqhora.WriteTx) error) (amqhora.ID, error) {
+			return c.CreateFile(ctx, amqhora.RootID, name, amqhora.WithContent(content),
+				amqhora.WithMediaType("text/plain"), amqhora.WithTransaction(then))
+		},
+		"Write": func(_ string, content amqhora.Content, then func(tx *amqhora.WriteTx) error) (amqhora.ID, error) {
+			return c.Write(ctx, f, content, amqhora.WithMediaType("text/plain"), amqhora.WithTransaction(then))
+		},
+	}
+	contents := map[string]func() amqhora.Content{
+		"in memory": func() amqhora.Content { return amqhora.Bytes([]byte("x")) },
+		"streamed":  func() amqhora.Content { return amqhora.Stream(strings.NewReader("x")) },
+	}
+	failing := []struct {
+		name, query string
+		args        []any
+		code        string // in the message of SQLite's error
+		compiled    bool   // fails while compiled: refused, ErrInvalidArgument
+	}{
+		{"unique", "INSERT INTO x_t(v) VALUES (?)", []any{"taken"}, "UNIQUE constraint failed", false},
+		{"primary key", "INSERT INTO x_t VALUES (1, 'other')", nil, "UNIQUE constraint failed", false},
+		{"missing table", "SELECT * FROM x_missing", nil, "no such table", true},
+	}
+	n := 0
+	for wname, w := range writes {
+		for cname, content := range contents {
+			for _, s := range failing {
+				for _, goOn := range []bool{false, true} {
+					label := fmt.Sprintf("%s %s, %s, going on %v", wname, cname, s.name, goOn)
+					before := must[string](t)(c.RawDump(ctx))
+					var first, later error
+					n++
+					_, err := w(fmt.Sprintf("new%d", n), content(), func(tx *amqhora.WriteTx) error {
+						if _, err := tx.Exec(ctx, "INSERT INTO x_t(v) VALUES ('before')"); err != nil {
+							return err
+						}
+						_, first = tx.Exec(ctx, s.query, s.args...)
+						if goOn {
+							_, later = tx.Exec(ctx, "INSERT INTO x_t(v) VALUES ('after')")
+						}
+						return nil // the error is caught
+					})
+					if first == nil || errors.Is(first, amqhora.ErrInvalidArgument) != s.compiled ||
+						!strings.Contains(first.Error(), s.code) {
+						t.Fatalf("%s: the statement returned %v", label, first)
+					}
+					if err != first {
+						t.Fatalf("%s: the write returned %v, want %v", label, err, first)
+					}
+					if goOn && !errors.Is(later, amqhora.ErrInvalidArgument) {
+						t.Fatalf("%s: the statement after it returned %v", label, later)
+					}
+					if after := must[string](t)(c.RawDump(ctx)); after != before {
+						t.Fatalf("%s: the container changed", label)
+					}
+				}
+			}
+			// an expected conflict that does not fail commits
+			before := must[string](t)(c.RawDump(ctx))
+			var changed int64
+			n++
+			_, err := w(fmt.Sprintf("new%d", n), content(), func(tx *amqhora.WriteTx) error {
+				var err error
+				if changed, err = tx.Exec(ctx, "INSERT INTO x_t(v) VALUES ('taken') ON CONFLICT DO NOTHING"); err != nil {
+					return err
+				}
+				_, err = tx.Exec(ctx, "INSERT INTO x_t(v) VALUES (?)", fmt.Sprintf("row%d", n))
+				return err
+			})
+			if err != nil || changed != 0 {
+				t.Fatalf("%s %s with ON CONFLICT DO NOTHING: %v, %d rows", wname, cname, err, changed)
+			}
+			if must[string](t)(c.RawDump(ctx)) == before {
+				t.Fatalf("%s %s with ON CONFLICT DO NOTHING committed nothing", wname, cname)
+			}
+		}
+	}
+	var rows int
+	check(t, db.QueryRowContext(ctx, "SELECT count(*) FROM x_t").Scan(&rows))
+	if rows != 5 {
+		t.Fatalf("%d rows in x_t, want 5", rows)
+	}
+}
+
+// SetKeepCopies in the callback fails the write like a statement: a failed
+// check or a failed statement of its own, even if the callback ignores the
+// error, and once a call failed it is refused.
+func TestWriteTxAFailedSetKeepCopiesFailsTheWrite(t *testing.T) {
+	ctx := context.Background()
+	c := newStreamingContainer(t)
+	db := must[*sql.DB](t)(c.OpenAppDB(ctx))
+	defer db.Close()
+	must[sql.Result](t)(db.ExecContext(ctx, "CREATE TABLE x_t (v TEXT UNIQUE)"))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "a"))
+	folder := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "folder"))
+	before := must[string](t)(c.RawDump(ctx))
+	// a failed check, caught: the write fails with it, and a later
+	// statement is refused
+	for _, s := range []struct {
+		file amqhora.ID
+		want error
+	}{{amqhora.ID{0xff}, amqhora.ErrNotFound}, {folder, amqhora.ErrNotAFile}} {
+		var checked, later error
+		_, err := writeWith(ctx, c, f, strings.NewReader("x"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+			checked = tx.SetKeepCopies(ctx, s.file, 0)
+			_, later = tx.Exec(ctx, "INSERT INTO x_t VALUES ('a')")
+			return nil
+		})
+		if !errors.Is(checked, s.want) || err != checked || !errors.Is(later, amqhora.ErrInvalidArgument) {
+			t.Fatalf("SetKeepCopies %v, the statement after it %v, the write %v", checked, later, err)
+		}
+		if after := must[string](t)(c.RawDump(ctx)); after != before {
+			t.Fatal("the container changed")
+		}
+	}
+	// after a failed statement it is refused
+	must[amqhora.ID](t)(writeWith(ctx, c, f, strings.NewReader("y"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+		_, err := tx.Exec(ctx, "INSERT INTO x_t VALUES ('a')")
+		return err
+	}))
+	before = must[string](t)(c.RawDump(ctx))
+	var first, keep error
+	_, err := writeWith(ctx, c, f, strings.NewReader("y"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+		_, first = tx.Exec(ctx, "INSERT INTO x_t VALUES ('a')")
+		keep = tx.SetKeepCopies(ctx, f, amqhora.KeepAll)
+		return nil
+	})
+	if first == nil || err != first || !errors.Is(keep, amqhora.ErrInvalidArgument) {
+		t.Fatalf("the statement %v, SetKeepCopies %v, the write %v", first, keep, err)
+	}
+	// its own statement failing (here in a trigger only an app's own
+	// connection could add; open refuses it, R9) fails the write
+	must[sql.Result](t)(db.ExecContext(ctx,
+		"CREATE TRIGGER x_no_keep BEFORE UPDATE OF keep_copies ON nodes BEGIN SELECT RAISE(ABORT, 'no'); END"))
+	defer db.ExecContext(ctx, "DROP TRIGGER x_no_keep")
+	_, err = writeWith(ctx, c, f, strings.NewReader("z"), "text/plain", func(tx *amqhora.WriteTx, _ amqhora.ID) error {
+		keep = tx.SetKeepCopies(ctx, f, amqhora.KeepAll)
+		return nil
+	})
+	if keep == nil || err != keep {
+		t.Fatalf("SetKeepCopies %v, the write %v", keep, err)
+	}
+	if after := must[string](t)(c.RawDump(ctx)); after != before {
+		t.Fatal("the container changed")
 	}
 }

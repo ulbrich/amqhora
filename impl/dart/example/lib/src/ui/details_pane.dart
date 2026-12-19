@@ -157,10 +157,16 @@ class _NodeView extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(n.name, style: theme.textTheme.headlineSmall),
+                  Text(
+                    displayName(n),
+                    style: theme.textTheme.headlineSmall?.copyWith(fontStyle: n.isNameSealed ? FontStyle.italic : null),
+                  ),
                   if (details.properties[propertyTitle] case final title?)
                     Text(title, style: theme.textTheme.titleSmall),
-                  Text('/${details.path}', style: theme.textTheme.bodySmall),
+                  Text(switch (details.path) {
+                    final path? => '/$path',
+                    null => 'The path has a sealed name, which needs the container unlocked',
+                  }, style: theme.textTheme.bodySmall),
                 ],
               ),
             ),
@@ -172,6 +178,8 @@ class _NodeView extends StatelessWidget {
           runSpacing: 4,
           children: [
             Chip(label: Text(n.kind.value)),
+            if (n.isNameSealed)
+              const Chip(avatar: Icon(Icons.enhanced_encryption_outlined, size: 18), label: Text('Name sealed')),
             if (details.inTrash)
               Chip(
                 avatar: const Icon(Icons.delete_outline, size: 18),

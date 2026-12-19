@@ -1,6 +1,7 @@
 //! The configuration file (`--config`), in TOML: whether to serve without
 //! keys, accounts, the passwords of encrypted buckets, how containers are
-//! kept open, and the limits of SQL. `amqhorad.example.toml` lists every
+//! kept open, the limits of SQL, WebDAV's handling of macOS's files, and
+//! the buckets served as artefacts. `amqhorad.example.toml` lists every
 //! key with its default.
 //!
 //! ```toml
@@ -25,6 +26,9 @@
 //! [dav]
 //! macos_metadata = "discard"
 //! placeholder_seconds = 60
+//!
+//! [artefacts]
+//! buckets = ["site", "ci-*"]       # default: none
 //! ```
 //!
 //! Every key is optional; one left out keeps its default. An unknown key
@@ -56,6 +60,15 @@ struct File {
     sql: SqlEntry,
     #[serde(default)]
     dav: DavEntry,
+    #[serde(default)]
+    artefacts: ArtefactsEntry,
+}
+
+/// `[artefacts]`: the buckets served as static pages without keys.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ArtefactsEntry {
+    buckets: Option<Vec<String>>,
 }
 
 /// `[dav]`: what WebDAV does with macOS's housekeeping files and with the
@@ -137,6 +150,8 @@ pub struct Settings {
     /// [`Config::placeholder_window`].
     pub macos_metadata: MacosMetadata,
     pub placeholder_window: Duration,
+    /// `[artefacts]`: as [`Config::artefacts`].
+    pub artefacts: Vec<String>,
 }
 
 impl Default for Settings {
@@ -154,6 +169,7 @@ impl Default for Settings {
             sql_limits: c.sql_limits,
             macos_metadata: c.macos_metadata,
             placeholder_window: c.placeholder_window,
+            artefacts: c.artefacts,
         }
     }
 }
@@ -171,6 +187,7 @@ impl Settings {
         config.sql_limits = self.sql_limits;
         config.macos_metadata = self.macos_metadata;
         config.placeholder_window = self.placeholder_window;
+        config.artefacts = self.artefacts;
     }
 }
 
@@ -222,6 +239,18 @@ pub fn parse(text: &str, dir: &Path) -> Result<Settings, String> {
     }
     m.window = secs(d.macos_metadata_seconds, m.window);
     settings.placeholder_window = d.placeholder_seconds.map_or(settings.placeholder_window, Duration::from_secs);
+    // a name that is no bucket's, or a `*` other than at the end, would
+    // never match: a typo, not a choice
+    for p in file.artefacts.buckets.iter().flatten() {
+        let fine = match p.strip_suffix('*') {
+            Some(prefix) => !prefix.contains('*'),
+            None => crate::valid_bucket_name(p),
+        };
+        if !fine {
+            return Err(format!("artefacts.buckets: {p:?} is neither a bucket name nor a pattern ending in *"));
+        }
+    }
+    settings.artefacts = file.artefacts.buckets.unwrap_or_default();
     for a in file.accounts {
         let what = format!("account {}", a.access_key);
         if a.access_key.is_empty() {
@@ -285,6 +314,7 @@ mod tests {
         assert_eq!(format!("{:?}", s.sql_limits), format!("{:?}", d.sql_limits));
         assert_eq!(s.macos_metadata, d.macos_metadata);
         assert_eq!(s.placeholder_window, d.placeholder_window);
+        assert_eq!(s.artefacts, d.artefacts);
     }
 
     #[test]
@@ -351,6 +381,25 @@ mod tests {
         {
             assert!(error(bad).contains("macos_metadata"), "{bad}");
         }
+    }
+
+    #[test]
+    fn artefacts() {
+        assert!(parsed("").artefacts.is_empty(), "off by default");
+        assert!(parsed("[artefacts]").artefacts.is_empty());
+        let s = parsed("[artefacts]\nbuckets = [\"site\", \"ci-*\", \"*\"]");
+        assert_eq!(s.artefacts, ["site", "ci-*", "*"]);
+        let mut c = Config::new("d");
+        parsed("[artefacts]\nbuckets = [\"docs\"]").apply(&mut c);
+        assert_eq!(c.artefacts, ["docs"]);
+        for bad in ["Site", "artefacts", "dav", "a*b*", "*x", "ab"] {
+            let e = error(&format!("[artefacts]\nbuckets = [\"{bad}\"]"));
+            assert!(e.contains("artefacts.buckets") && e.contains(bad), "{bad}: {e}");
+        }
+        assert!(error("[artefacts]\nbucket = [\"site\"]").contains("unknown field `bucket`"));
+        assert!(error("[artefacts]\nbuckets = \"site\"").contains("buckets"));
+        assert!(error("[artefacts]\nbuckets = [1]").contains("buckets"));
+        assert!(error("artefacts = true").contains("artefacts"));
     }
 
     #[test]

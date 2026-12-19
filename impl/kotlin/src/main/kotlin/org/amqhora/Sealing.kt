@@ -297,9 +297,9 @@ private fun opened(from: DataKey, place: ByteArray, value: ByteArray, text: Bool
  * old hash recomputed equal to [hash]; otherwise `CORRUPT`. Compressed content is `UNSUPPORTED_VERSION`.
  */
 internal fun Session.checkBlob(hash: ContentHash, from: DataKey?, to: DataKey): CheckedBlob {
-    val cols = listOf("size", "compression IS NOT NULL")
+    val cols = listOf("size", "compression")
     val (size, compressed) =
-        row(cols, "FROM blobs WHERE hash = ?", hash) { it.long(0) to it.bool(1) }
+        row(cols, "FROM blobs WHERE hash = ?", hash) { it.long(0) to it.compressed(1) }
             ?: throw fail(Code.CORRUPT, "the content $hash is missing")
     if (compressed) {
         throw fail(Code.UNSUPPORTED_VERSION, "compressed content needs a newer version of this library")

@@ -261,12 +261,15 @@ private fun Session.addSignature(
 
 /** The signatures a query selects (add `WHERE …` or `ORDER BY …`). */
 internal fun Session.signaturesWhere(filter: String, vararg params: Any?): List<Signature> {
-    val cols = listOf("id", "version_id", "scheme", "signer", "public_key", "payload", "signature", "created_at")
+    val cols =
+        listOf("id", "version_id", "scheme", "signer", "public_key", "payload", "signature", "created_at", "scope")
     return rows(cols, "FROM signatures $filter", *params) { r ->
+        val scheme = Scheme.parse(r.text(2))
+        checkSignatureRow(r.text(8), r.idOrNull(1), scheme, r.blobOrNull(4), r.blob(6), r.value(3))
         Signature(
             id = r.id(0),
             version = r.idOrNull(1),
-            scheme = Scheme.parse(r.text(2)),
+            scheme = scheme,
             signer = r.textOrNull(3)?.takeIf { it.isNotEmpty() },
             publicKey = r.blobOrNull(4),
             payload = r.blob(5),

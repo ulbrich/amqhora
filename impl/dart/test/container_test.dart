@@ -463,6 +463,10 @@ void main() {
       addTearDown(other.close);
       expect(other.info.documentType, isNull);
       expect(other.info.createdBy, 'amqhora-dart $packageVersion');
+      // the empty string is no media type, as in every library
+      final empty = p.join(dir.path, 'empty-type.amqhora');
+      expect(() => createContainer(empty, documentType: ''), throwsArgumentError);
+      expect(File(empty).existsSync(), isFalse);
     });
 
     test('properties can be set, replaced and removed', () {
@@ -1991,6 +1995,26 @@ void _mergeTests(Directory Function() dir) {
       // a merge keeps all content; collectGarbage removes what no version uses
       expect(z.maintenance.check().where((p) => p.kind != AmqhoraProblemKind.orphanedBlob), isEmpty);
       z.close();
+    });
+
+    test('a sealed name in a copy without keys is LOCKED for a merge, in either direction', () {
+      final a = createContainer(at('a.amqhora'));
+      a.createFile('f');
+      a.close();
+      File(at('a.amqhora')).copySync(at('b.amqhora'));
+      final side = sqlite3.open(at('b.amqhora'));
+      side.execute("UPDATE nodes SET name = x'61', name_mac = zeroblob(32) WHERE parent_id IS NOT NULL");
+      side.close();
+      final x = openContainer(at('a.amqhora'));
+      addTearDown(x.close);
+      final y = openContainer(at('b.amqhora'));
+      addTearDown(y.close);
+      final dumpX = dumpForTesting(x);
+      final dumpY = dumpForTesting(y);
+      expect(() => x.merge(y), throwsAmqhora(AmqhoraErrorCode.locked));
+      expect(() => y.merge(x), throwsAmqhora(AmqhoraErrorCode.locked));
+      expect(dumpForTesting(x), dumpX);
+      expect(dumpForTesting(y), dumpY);
     });
 
     test('a closed copy cannot merge or be merged, also with itself', () {

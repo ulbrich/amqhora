@@ -1,25 +1,50 @@
 # amqhorad (server)
 
 `amqhorad` serves the [Amqhora](../README.md) containers of a folder over S3
-and WebDAV, and with `--sql` the app's own tables in them over SQL. Each
+and WebDAV (both on unless `--s3 false` or `--dav false` turns them off),
+and with `--sql` the app's own tables in them over SQL. Each
 container file `<bucket>.amqhora` is one bucket, under `/dav/` one
-top-level folder, and under `/sql/` one database. It is built on the
+top-level folder, and under `/sql/` one database. The buckets listed in
+`[artefacts]` are also served as static pages under `/artefacts/`, without
+keys ("Artefacts over HTTP"). It is built on the
 [Rust library](../impl/rust/README.md) and keeps every container open while
 it runs.
+
+| Path | Serves |
+|---|---|
+| `/dav/…` | WebDAV ("WebDAV"), unless `--dav false` |
+| `/sql/BUCKET` | SQL over Hrana, with `--sql` or `--sql true` ("SQL") |
+| `/artefacts/BUCKET/…` | Static pages, read-only and without keys, for the buckets listed in `[artefacts]` ("Artefacts over HTTP") |
+| Everything else | S3, path-style ("S3"), unless `--s3 false` |
+
+Each of the four can be off; a path whose endpoint is off gets 404, and the
+prefixes `/dav`, `/sql` and `/artefacts` never reach S3. With all four off
+the server does not start.
 
 ## Install and run
 
 From the repository root:
 
 ```sh
-make amqhorad-build    # amqhorad/target/release/amqhorad
+make amqhorad-install                     # into ~/bin
+make amqhorad-install PREFIX=/usr/local   # into /usr/local/bin
+make amqhorad-build                       # only build: amqhorad/target/release/amqhorad
+make amqhorad-uninstall                   # remove it again (same PREFIX)
 ```
+
+`make amqhorad-install` builds with `cargo build --release --locked`, so the
+versions in `amqhorad/Cargo.lock` are used, and copies the binary into
+`PREFIX/bin` (`PREFIX` is your home folder unless you give one), as `make
+cli-install` does for the command line. It says so when that folder is not
+on your `PATH`.
 
 ```sh
 export AMQHORAD_ACCESS_KEY=mykey AMQHORAD_SECRET_KEY=mysecret
 amqhorad --data ./buckets                     # http://127.0.0.1:9000
 amqhorad --data ./buckets --listen 0.0.0.0:9000 --sql
 amqhorad --data ./buckets --config amqhorad.toml
+amqhorad --data ./buckets --s3 false          # WebDAV only
+amqhorad --data ./buckets --s3 false --dav false --config site.toml   # only [artefacts], no keys needed
 ```
 
 On start it prints `amqhorad listening on http://ADDRESS`; Ctrl-C stops it
@@ -27,20 +52,29 @@ after the requests in progress. `RUST_LOG=amqhorad=debug` logs more.
 
 ### Options
 
-Five things are given when the server starts; everything else is in an
+Seven things are given when the server starts; everything else is in an
 optional configuration file.
 
 | Option | Environment | Meaning |
 |---|---|---|
 | `--data FOLDER` | `AMQHORAD_DATA` | The folder of the containers; made if missing |
 | `--listen ADDRESS` | `AMQHORAD_LISTEN` | Where to listen; default `127.0.0.1:9000`, port 0 picks a free one |
-| `--sql` | `AMQHORAD_SQL` | Serve SQL at `/sql/BUCKET` (off by default) |
+| `--s3 BOOL` | `AMQHORAD_S3` | Serve S3; default `true`, `--s3 false` turns it off |
+| `--dav BOOL` | `AMQHORAD_DAV` | Serve WebDAV at `/dav/`; default `true`, `--dav false` turns it off |
+| `--sql BOOL` | `AMQHORAD_SQL` | Serve SQL at `/sql/BUCKET`; default `false`, `--sql` or `--sql true` turns it on |
 | | `AMQHORAD_ACCESS_KEY`, `AMQHORAD_SECRET_KEY` | The keys of one account that may do everything. Only in the environment, so that the secret does not show in the list of processes |
 | `--config FILE` | `AMQHORAD_CONFIG` | The configuration file (below). Without it, every setting has its default |
 
+`--s3`, `--dav` and `--sql` take `true` or `false`, also written
+`--s3=false`; alone they mean `true`. Their variables take `true` or
+`false` too, and an option wins over its variable.
+
 The server needs keys, accounts in the configuration file, or
 `anonymous = true` in it; without any of them it does not start, so that
-serving without keys is never an accident.
+serving without keys is never an accident. Only a server that serves
+nothing but artefacts, which never take keys, starts without them. A server
+with S3 and WebDAV off, without `--sql` and without buckets in
+`[artefacts]` serves nothing, and does not start (exit status 2).
 
 ### The configuration file
 
@@ -93,6 +127,13 @@ a client makes before its content ("Empty files before the content").
 | `macos_metadata` | `"discard"` | `"discard"`: `._NAME`, `.DS_Store` and the like are kept in memory for a short time and never reach a container. `"keep"`: they are stored like any file |
 | `macos_metadata_seconds` | `300` | How long one stays in memory after it was last written, at least 1 |
 | `placeholder_seconds` | `60` | How long after a PUT made a new file empty the same account's PUT of content moves that empty version to the version trash; `0` keeps every empty version |
+
+**`[artefacts]`**: the buckets served as static pages ("Artefacts over
+HTTP" below).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `buckets` | `[]` | The buckets served read-only and without keys at `/artefacts/BUCKET/`: names, patterns ending in `*` (`"ci-*"`), or `"*"` for all, as for an account's `buckets`. A name that is no valid bucket name, or a `*` other than at the end, stops the server at start-up. Empty, every path under `/artefacts/` is a 404 |
 
 ### HTTPS
 
@@ -245,7 +286,7 @@ aws --endpoint-url http://127.0.0.1:9000 s3api list-object-versions --bucket doc
 
 | S3 | In the container |
 |---|---|
-| Bucket `docs` | The file `docs.amqhora` in the data folder. A container already there is a bucket if its name is a valid bucket name (`dav` is reserved) |
+| Bucket `docs` | The file `docs.amqhora` in the data folder. A container already there is a bucket if its name is a valid bucket name (`dav`, `sql` and `artefacts` are reserved: a container of such a name is no bucket for S3, WebDAV, SQL or the artefacts endpoint) |
 | Key `a/b/c.txt` | The file `c.txt` in the folders `a` and `b`. Each part of a key must be a name the format allows: no empty part, no `.` or `..`, no control characters, at most 255 bytes |
 | Folders on the way | Made by the write and marked so (the node property `amqhorad.implicit`). An S3 delete that leaves one empty moves it to the trash, and so the empty ones above it, unless a WebDAV lock covers it or it is protected against deletion. One that stays empty otherwise (after a WebDAV DELETE or MOVE, which keep the folder they leave; under a lock) becomes an ordinary folder, which S3 lists as `a/b/` |
 | Key `a/b/` with no content | The folder `a/b` itself, which stays when it is empty. ListObjects and ListObjectVersions list it, the latter with one version whose ID is `null` |
@@ -373,10 +414,13 @@ PROPPATCH without its token answers 423 like any other write. S3 writes
 respect it (see the S3 table); SQL writes do not, since SQL sees rows, not
 paths.
 
-Every lock runs out after at most two hours, so that a client that forgets
-its lock, or crashes, keeps others from writing for a limited time only.
-A lock asked for without a timeout, with `Infinite`, or with a longer one
-gets the maximum, and so does a refresh. Locks kept from an earlier run
+Every lock, exclusive or shared, runs out after at most two hours, so
+that a client that forgets its lock, or crashes, keeps others from writing
+for a limited time only. A lock or refresh gets the timeout of its
+`Timeout` header (the first one it names) up to that maximum; one asked for
+without a timeout, with `Infinite` or with a longer one gets the maximum.
+The server reads the header itself: dav-server would cut an exclusive
+lock's timeout to 10 minutes. Locks kept from an earlier run
 are cut to two hours when the server starts, and to a bucket's own
 maximum when a request to the bucket comes, as are locks taken before the
 bucket lowered it; each counts from when it was taken. A bucket may lower the maximum,
@@ -599,6 +643,26 @@ const db = createClient({ url: "http://127.0.0.1:9000/sql/docs", authToken: "mys
 await db.execute("CREATE TABLE x_notes (id INTEGER PRIMARY KEY, body TEXT)");
 ```
 
+A browser that saved the Basic login for the server (for WebDAV, say) sends
+it by itself with every request to the server, also with a form that a
+page of another website submits there. That login must not let other
+websites run SQL as the visitor, so:
+
+- An HTTP request must have the content type `application/json` (any
+  parameters, such as `charset`, allowed) or send the key as a bearer
+  token; anything else gets status 415 and runs nothing. A page of another
+  website can send neither without asking the server first (a CORS
+  preflight), and the server grants no such request. libSQL clients send
+  the bearer token, so they are not affected.
+- A WebSocket upgrade with an `Origin` header that is not the server's own
+  address (the scheme `http` or `https` and the host and port of the
+  request's `Host`) gets status 403. Browsers send the header with every
+  upgrade; programs send none and are not affected. The socket itself
+  logs in only with the token of its `hello`, which the saved login does
+  not give, but on a server without accounts a socket needs no key at all,
+  and a socket whose upgrade carries the login counts against the
+  account's limit of sockets.
+
 | Hrana | Supported |
 |---|---|
 | `execute`, `batch` (with conditions), `sequence`, `describe` | Yes |
@@ -694,6 +758,99 @@ As with `amqhorad.max_lock_seconds`, a value that is not a positive whole
 number, or one above the server's, is ignored. The server reads it when a
 stream begins; streams already open keep theirs.
 
+## Artefacts over HTTP
+
+A CI job builds documentation, a test report or a coverage report; people
+want to open it in a browser, without keys and without an S3 client. The
+artefacts endpoint serves the files of the buckets it lists as a static web
+server would, read-only and without keys. It is off until a bucket is
+listed:
+
+```toml
+[artefacts]
+buckets = ["site", "ci-*"]   # names, or patterns ending in *
+```
+
+```text
+http://127.0.0.1:9000/artefacts/site/                 index.html at the root of site.amqhora
+http://127.0.0.1:9000/artefacts/site/docs/guide.html  the file docs/guide.html
+```
+
+The job publishes over S3 with keys that may write the bucket, and each
+file that changed becomes a new version of it; with `--delete`, files gone
+from the build go to the trash:
+
+```sh
+aws --endpoint-url http://127.0.0.1:9000 s3 sync ./dist s3://site/ --delete
+```
+
+A bad deploy is rolled back file by file with the
+[command line](../cli/README.md): `amqhora -f buckets/site.amqhora log
+index.html` shows the versions, `amqhora -f buckets/site.amqhora revert
+index.html VERSION` makes one of them current again, and `amqhora trash
+restore PATH` brings back a file that `--delete` removed. The endpoint serves the new
+state with the next request.
+
+| Request (GET or HEAD) | Answer |
+|---|---|
+| A file | Its current version's content, with the version's media type as `Content-Type` |
+| A folder without its slash: `/artefacts/site/docs`, `/artefacts/site` | 301 to the same path with the slash, the query kept: `/artefacts/site/docs/?v=2` |
+| A folder with its slash, the bucket's root included | The folder's `index.html`, if that is a file; otherwise 404. There are no listings |
+| Nothing there; a node in the trash; a file without content; a bucket that is not listed or does not exist; `/artefacts/` itself | 404. In a listed bucket with a file `/404.html` at its root, that file's content, with status 404 (HEAD: its headers) |
+| An encrypted bucket, whatever the path | 403 (below) |
+| A path with an empty part (`a//b`), `.` or `..`, or an encoded `/` or NUL, also percent-encoded (`%2e%2e`) | 400, before anything is looked up |
+| Any other method (PUT, POST, DELETE, OPTIONS, PROPFIND, …) | 405 with `Allow: GET, HEAD` |
+
+Names are percent-decoded and compared as bytes, as in WebDAV: `caf%C3%A9`
+is `café` written in NFC, and the same name in NFD is another name. A
+bucket that is not listed answers exactly as one that does not exist, so
+the endpoint does not tell which buckets there are; `artefacts`, like `dav`
+and `sql`, is no bucket name.
+
+A site is served below `/artefacts/BUCKET/`, not at `/`: its links must be
+relative (`docs/guide.html`, `../style.css`), or built for that base path,
+as static site generators allow (a base URL or path prefix setting). A link
+to `/style.css` reaches S3, not the bucket.
+
+### What every answer carries
+
+| Header | Value | Why |
+|---|---|---|
+| `Content-Security-Policy` | `sandbox allow-scripts allow-forms allow-popups allow-downloads` | On every answer of the endpoint, 404 page and redirects included. The page runs in an opaque origin (no `allow-same-origin`), so it is a stranger to this address: its `fetch` to S3, WebDAV or SQL goes without the WebDAV login the browser saved for the address, and their answers are closed to it. Without the sandbox, a page that anyone who may write a listed bucket published would share the origin of `/dav/` and could read and write every bucket of the visitor's login |
+| `Access-Control-Allow-Origin` | `*` | An opaque origin is foreign to every address, its own included, so a page's `fetch` of its own files is a cross-origin request. No credentials are allowed, and the endpoint ignores any it gets |
+| `X-Content-Type-Options` | `nosniff` | The browser takes the media type as stored, and does not guess another from the content |
+| `Cache-Control` | `no-cache` | A cache may keep the file but asks again before each use. The paths of a site are not named after their content, so a longer lifetime would show a new deploy only after it ran out; the question costs one round trip, and the answer is a 304 without a body while the file is unchanged |
+| `ETag` | The content hash in hex, a strong tag | `If-None-Match` with it answers 304. A new version with other content has a new tag |
+| `Last-Modified` | When the version became the current one | `If-Modified-Since` answers 304 when `If-None-Match` is not given. A version that becomes current again (after a DELETE of the newest over S3) counts from then, not from when it was written |
+| `Accept-Ranges`, `Content-Length` | `bytes`, the size | One byte range (`Range: bytes=0-99`, `bytes=500-`, `bytes=-100`) answers 206 with `Content-Range`; one beyond the end 416 with `Content-Range: bytes */SIZE`. Several ranges, or a broken header, answer the whole file with 200, as RFC 9110 allows. `If-Range` with another tag or time asks for the whole file |
+
+The sandbox costs pages what needs their own origin: cookies,
+`localStorage`, `sessionStorage`, IndexedDB and service workers do not
+work, and neither does reading the content of a frame from the same
+bucket. Scripts, forms, pop-ups, downloads and `fetch` of the page's own
+files work. A page that needs more than that belongs on a web server of
+its own, or behind the reverse proxy under a host name of its own.
+
+Content is streamed in chunks, as S3's GET sends it: a whole file is
+checked against its hash while it goes out, and damaged content ends the
+answer short of its length.
+
+### Who may read what
+
+The endpoint asks for no keys and uses none, whether the server has keys,
+accounts or `anonymous = true`: anyone who reaches the address reads the
+listed buckets, and only them. A request's `Authorization` header changes
+nothing. Nothing can be written through it.
+
+Encrypted buckets are refused with 403 for every path: a bucket with a
+password in the configuration, which the server unlocks for S3 and
+WebDAV, and a container with any password or key, also for its plain
+files, since a key in it says that someone meant to protect what is in
+it. The endpoint never unlocks a container and never serves decrypted
+content. A 403 rather than a 404, because it is the same for every path
+and so tells nothing about the bucket's files, while it tells the one who
+listed the bucket why nothing shows.
+
 ## Working with other programs
 
 The server keeps each container open. Other programs may open it at the
@@ -708,7 +865,8 @@ to it is not safe.
 ## How it is built
 
 Three protocols ("personalities") sit on one layer that knows objects and
-buckets, and that layer on the Rust library. The library's calls block;
+buckets, and that layer on the Rust library; the artefacts endpoint reads
+the containers directly. The library's calls block;
 the server is async (`tokio`), so content crosses between the two in
 pieces through `streams.rs`.
 
@@ -717,6 +875,8 @@ flowchart TD
   s3["s3.rs (s3s)"] --> objects
   dav["dav.rs (dav-server)"] --> objects
   sql["sql.rs (Hrana, guard)"] --> store
+  art["artefacts.rs (static pages)"] --> store
+  art -. "content" .-> streams
   objects["objects.rs, versions.rs, listing.rs,<br/>conditions.rs, multipart.rs"] --> store["store.rs<br/>one open container per bucket"]
   store --> lib["impl/rust"]
   objects -. "content" .-> streams["streams.rs"] --> lib
@@ -737,6 +897,7 @@ flowchart TD
 | `sealed_spool.rs` | Temporary files of encrypted buckets, sealed in chunks |
 | `locks.rs` | WebDAV locks, kept in `<data>/.amqhorad/locks.json`, and their maximum time; S3 writes check them |
 | `s3.rs`, `dav.rs` | The S3 and WebDAV personalities: map each request onto the layer above |
+| `artefacts.rs` | The artefacts endpoint: the files of the listed buckets as static pages, without keys, with the sandbox and the caching headers |
 | `deadprops.rs` | WebDAV dead properties as node properties: keys, values in XML, copies |
 | `finder.rs` | Finder's housekeeping files (`._NAME`, `.DS_Store`, …), kept in memory per account for a short time |
 | `placeholders.rs` | The empty files WebDAV clients make before the content, noted in memory, whose empty version the next PUT moves to the version trash |
@@ -751,7 +912,7 @@ Hrana map onto it.
 ## Tests
 
 ```sh
-make amqhorad-test   # S3 through the AWS SDK for Rust, WebDAV and SQL over HTTP, the binary
+make amqhorad-test   # S3 through the AWS SDK for Rust, WebDAV, SQL and the artefacts over HTTP, the binary
 make amqhorad-lint   # cargo fmt --check and clippy
 ```
 

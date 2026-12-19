@@ -492,7 +492,8 @@ void main() {
       random.draws.clear();
       c.encryption.rekeyWithPassword('new');
       expect(random.draws, [
-        (32, false), (16, false), (16, false), (24, false), // the new key and its wrapping
+        (32, false), (16, false), (16, false), // the new key and the salt
+        (24, true), // the wrapping's nonce, after the checks, as in Go and Rust
         (24, true), (24, true), (24, true), // the name and the two chunks
       ]);
       c.encryption.lock();
@@ -501,6 +502,30 @@ void main() {
       random.draws.clear();
       c.encryption.rekeyWithKey(Uint8List(32));
       expect(random.draws.map((d) => d.$1), [32, 16, 24, 24, 24, 24]);
+    });
+
+    test('a rekey whose second checks fail draws no nonce, as in Go and Rust', () {
+      final random = _WatchingRandom(at('k.amqhora'));
+      final ids = _LastIds();
+      final c = create('k.amqhora', random: random, ids: ids)..encryption.addPassword('pw');
+      addTearDown(c.close);
+      // while Argon2id runs, another connection takes the ID of the new password
+      random.onDraw = () {
+        if (random.draws.length != 3) return;
+        final other = sqlite3.open(at('k.amqhora'));
+        other.execute(
+          "INSERT INTO nodes (id, parent_id, type, name, created_at, updated_at, changed_at) "
+          "VALUES (?, zeroblob(16), 'folder', 'taken', 1, 1, 1)",
+          [ids.last!.bytes],
+        );
+        other.close();
+      };
+      random.draws.clear();
+      expect(() => c.encryption.rekeyWithPassword('new'), throwsAmqhora(AmqhoraErrorCode.idTaken));
+      expect(random.draws.map((d) => d.$1), [32, 16, 16], reason: 'the new key and the salt');
+      random.onDraw = null;
+      c.encryption.lock();
+      c.encryption.unlock('pw');
     });
 
     test('a failing rekey draws nothing and reports its first error as before', () {
@@ -741,6 +766,21 @@ void main() {
   });
 
   group('read-only', () {
+    // PRAGMA quick_check, which open runs, checks CHECK constraints only on a
+    // connection that may write: a read-only open does not find a broken one
+    // (SPECIFICATION R10)
+    test('a read-only open skips CHECK constraints', () {
+      final c = create('r.amqhora');
+      c.createFile('a', content: bytes('hello'), mediaType: 'text/plain');
+      c.close();
+      sqlite3.open(at('r.amqhora'))
+        ..execute('PRAGMA ignore_check_constraints = 1')
+        ..execute('UPDATE blobs SET size = -1')
+        ..close();
+      expect(() => openContainer(at('r.amqhora')), throwsAmqhora(AmqhoraErrorCode.corrupt));
+      openContainer(at('r.amqhora'), readOnly: true).close();
+    });
+
     test('a container opened read-only reads and refuses every change', () {
       final c = create('r.amqhora');
       final f = c.createFile('a', content: bytes('text'), mediaType: 'text/plain');
@@ -2336,6 +2376,15 @@ final class _FailingIds implements IdSource {
   NodeId next() => fail ? throw StateError('the ID source failed') : _ids.next();
 }
 
+/// New IDs, the last of them noted.
+final class _LastIds implements IdSource {
+  final _ids = UuidV7Source();
+  NodeId? last;
+
+  @override
+  NodeId next() => last = _ids.next();
+}
+
 /// Random bytes that note each draw's length and whether the write lock of
 /// the file at [path] was taken at that moment.
 final class _WatchingRandom implements RandomSource {
@@ -2345,9 +2394,13 @@ final class _WatchingRandom implements RandomSource {
   final draws = <(int, bool)>[];
   final _random = SecureRandomSource();
 
+  /// Called after each draw is noted.
+  void Function()? onDraw;
+
   @override
   Uint8List bytes(int length) {
     draws.add((length, _writeLocked()));
+    onDraw?.call();
     return _random.bytes(length);
   }
 

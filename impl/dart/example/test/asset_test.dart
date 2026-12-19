@@ -6,7 +6,7 @@ import 'example_container.dart';
 
 void main() {
   test('the bundled asset is what tool/build_example_container.dart writes', () {
-    final asset = openContainer('assets/example.amqhora');
+    final asset = openContainer('assets/example.amqhora', readOnly: true);
     final fresh = buildExampleInMemory();
     try {
       expect(

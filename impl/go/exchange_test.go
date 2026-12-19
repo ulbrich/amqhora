@@ -203,6 +203,36 @@ func TestExportTimes(t *testing.T) {
 	}
 }
 
+// Every ZIP entry needs version 2.0 to read and is made by version 3.0 on
+// Unix (0x031e), in both headers; a folder has the MS-DOS directory bit, as
+// in every library.
+func TestExportZIPVersionsAndAttributes(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	c := exchangeContainer(t, dir, "c.amqhora")
+	folder := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "d"))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, folder, "f"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("x")), amqhora.WithMediaType("text/plain")))
+	path := filepath.Join(dir, "out.zip")
+	must[int](t)(c.Export(ctx, path, amqhora.ArchiveZIP, amqhora.RootID))
+	raw := must[[]byte](t)(os.ReadFile(path))
+	if needed := binary.LittleEndian.Uint16(raw[4:]); needed != 20 {
+		t.Fatalf("version needed %d in the first local header", needed)
+	}
+	r := must[*zip.ReadCloser](t)(zip.OpenReader(path))
+	defer r.Close()
+	want := map[string]uint32{"d/": 0o40755<<16 | 0x10, "d/f": 0o100644 << 16}
+	for _, e := range r.File {
+		if e.ReaderVersion != 20 || e.CreatorVersion != 0x031e || e.ExternalAttrs != want[e.Name] {
+			t.Fatalf("%s: needed %d, made by %#x, attributes %#x", e.Name, e.ReaderVersion, e.CreatorVersion,
+				e.ExternalAttrs)
+		}
+	}
+	if len(r.File) != len(want) {
+		t.Fatalf("%d entries", len(r.File))
+	}
+}
+
 func TestImportBadZIPName(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

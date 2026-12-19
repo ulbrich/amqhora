@@ -69,6 +69,9 @@ func (g NodeProperties) Get(ctx context.Context, node ID, key string) (value str
 		if err == nil {
 			err = storedText(value)
 		}
+		if err == nil {
+			err = checkPropertyRow("node_properties", key, value)
+		}
 		ok = err == nil
 		return err
 	})
@@ -92,7 +95,7 @@ func (g NodeProperties) All(ctx context.Context, node ID) (props map[string]stri
 			return err
 		}
 		defer done()
-		props, err = stringMap(rows, nil)
+		props, err = propertyMap("node_properties", rows, nil)
 		return err
 	})
 	return props, err
@@ -262,6 +265,9 @@ func (c *Container) extensions(ctx context.Context, where string, args ...any) (
 				}
 				e.Owner, e.ChangedAt = owner.String, millis(changed)
 				if err := storedText(e.Name, e.Purpose, e.Owner); err != nil {
+					return err
+				}
+				if err := checkExtensionRow(e.Name, e.Purpose, owner); err != nil {
 					return err
 				}
 				found = append(found, e)

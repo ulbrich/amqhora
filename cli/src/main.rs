@@ -74,7 +74,7 @@ fn execute(
     match command {
         Cmd::Init(a) => commands::init(&file, a),
         command => match amqhora::Container::open(&file, open_options(&command)) {
-            Err(e) => Err(Failure::from(e).at(&file.display().to_string())),
+            Err(e) => Err(Failure::from(e).local(&file)),
             Ok(c) => match run(&c, &file, command, locations) {
                 Ok(Report::Failed { text, json, failure }) => {
                     Ok(Report::Failed { text, json, failure: failure.with_paths(&c) })

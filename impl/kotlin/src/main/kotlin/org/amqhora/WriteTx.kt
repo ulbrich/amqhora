@@ -26,19 +26,17 @@ public class WriteTx internal constructor(
     private val rollbacks = session.rollbacks
 
     /**
-     * The first statement the guard refused, or call of the callback on its container: it fails the write even if
-     * the callback catches it.
+     * The error of the first call of the callback that failed: a statement refused by the guard or failed in SQLite,
+     * a [setKeepCopies] whose check failed, or a call of the callback on its container. It fails the write even if the callback catches it or carries
+     * on, and every later statement is refused without running: SQLite undoes only the failed statement, so the write
+     * would otherwise commit with only part of the callback's rows.
      */
-    internal var refused: InvalidArgumentException? = null
-        private set
-
-    /** The error of the statement after which SQLite had rolled back the whole transaction: it fails the write. */
-    internal var gone: AmqhoraException? = null
+    internal var failure: Throwable? = null
         private set
 
     /** Records [e] as the reason the write fails, unless one is recorded, and returns it. */
-    internal fun refuse(e: InvalidArgumentException): InvalidArgumentException {
-        if (refused == null) refused = e
+    internal fun <E : Throwable> fail(e: E): E {
+        if (failure == null) failure = e
         return e
     }
 
@@ -49,21 +47,25 @@ public class WriteTx internal constructor(
 
     private fun session(): Session {
         check(open) { "the transaction of the write is over" }
+        failure?.let {
+            throw InvalidArgumentException(
+                "the write failed already, at an earlier statement: ${it.message?.removePrefix("amqhora: ")}",
+            )
+        }
         // what runs now would commit on its own, outside the write
         if (session.rollbacks != rollbacks) {
-            throw refuse(
+            throw fail(
                 InvalidArgumentException("the transaction of the write is gone: SQLite rolled it back after an error"),
             )
         }
         return session
     }
 
-    /** Runs [body] on the session; an error after which SQLite rolled back the whole transaction is [gone]. */
-    private inline fun <T> running(s: Session, body: () -> T): T = try {
+    /** Runs [body] on the session; its error, refused, of a check or of SQLite, fails the write ([failure]). */
+    private inline fun <T> running(body: () -> T): T = try {
         translate(body)
-    } catch (e: AmqhoraException) {
-        if (gone == null && s.rollbacks != rollbacks) gone = e
-        throw e
+    } catch (e: Throwable) {
+        throw fail(e)
     }
 
     /**
@@ -77,10 +79,14 @@ public class WriteTx internal constructor(
      * character, no empty statement before it, nothing after its `;` but comments, spaces, tabs, line feeds, form feeds
      * and carriage returns. Anything else
      * fails with [InvalidArgumentException] before it runs, since it would skip the library's checks or let the
-     * search index trust what it did not write; the write then fails with it, also if the callback catches it. An
-     * error of SQLite while it runs (a broken constraint) is a [DatabaseException]. If SQLite rolled back the whole
-     * transaction for it (`OR ROLLBACK`, `RAISE(ROLLBACK)`, a full disk), the write fails with that error, and every
-     * later statement is refused, since it would commit on its own. Parameters are positional: `?` and `?NNN`; a
+     * search index trust what it did not write. An error of SQLite while it runs (a broken constraint,
+     * `RAISE(ABORT)` in a trigger, a full disk) is a [DatabaseException]; one that does not compile (a missing
+     * table, a syntax error) is an [InvalidArgumentException]. A statement that fails,
+     * refused or in SQLite, fails the whole write, also if the callback catches the error or carries on: the write
+     * rolls back and fails with the error of the first statement that failed, and every later statement is refused
+     * without running. SQLite undoes only the failed statement, so the write would otherwise commit with part of the
+     * callback's rows. A statement whose failure the app expects is written so that it does not fail (`INSERT … ON
+     * CONFLICT DO NOTHING`). Parameters are positional: `?` and `?NNN`; a
      * named one (`:a`, `@a`, `$a`) is refused as above. [params], as many as the statement takes (or it is refused as
      * above), fill its parameters in order: `null`, an [Id] (as its 16 bytes), a [ByteArray], a [String], a [Long],
      * [Int], [Short], [Byte], [Double], [Float] or [Boolean]; a value of another type, or a string that is not valid
@@ -88,24 +94,15 @@ public class WriteTx internal constructor(
      */
     public fun execute(sql: String, vararg params: Any?): Int {
         val s = session()
-        return running(s) {
-            val writes =
-                try {
-                    s.checkAppSql(sql)
-                } catch (e: InvalidArgumentException) {
-                    throw refuse(e)
-                }
+        return running {
+            val writes = s.checkAppSql(sql)
             s.conn.prepareStatement(sql).use { st ->
                 // too few would bind NULL to the rest; too many has nothing to bind to
                 val takes = st.parameterMetaData.parameterCount
                 if (params.size != takes) {
-                    throw refuse(InvalidArgumentException("$sql: takes $takes parameters, given ${params.size}"))
+                    throw InvalidArgumentException("$sql: takes $takes parameters, given ${params.size}")
                 }
-                try {
-                    st.bindApp(sql, params)
-                } catch (e: InvalidArgumentException) {
-                    throw refuse(e)
-                }
+                st.bindApp(sql, params)
                 // a query, or a change with RETURNING, gives rows: they are read to the end, which runs it all
                 if (st.execute()) st.resultSet.use { rs -> while (rs.next()) Unit }
                 if (writes) (s.conn as SQLiteConnection).database.changes().toInt() else 0
@@ -113,11 +110,17 @@ public class WriteTx internal constructor(
         }
     }
 
-    /** [Container.setKeepCopies], with its checks, in this transaction. */
+    /**
+     * [Container.setKeepCopies], with its checks, in this transaction. Like a statement of [execute], any error it
+     * throws, a failed check (`NOT_FOUND`, `NOT_A_FILE`, a negative count) included, fails the whole write with the
+     * first error, also if the callback catches it, and every later call is refused without running.
+     */
     public fun setKeepCopies(file: Id, copies: Long?) {
         val s = session()
-        if (copies != null && copies < 0) throw InvalidArgumentException("keep copies $copies is negative")
-        running(s) { s.checkSetKeepCopies(file, copies)?.let { s.applySetKeepCopies(file, copies, now, it) } }
+        running {
+            if (copies != null && copies < 0) throw InvalidArgumentException("keep copies $copies is negative")
+            s.checkSetKeepCopies(file, copies)?.let { s.applySetKeepCopies(file, copies, now, it) }
+        }
     }
 
     override fun toString(): String = "WriteTx"

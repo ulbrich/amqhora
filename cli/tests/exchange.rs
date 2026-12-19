@@ -101,3 +101,24 @@ fn merge_two_copies() {
     let other = Env::init();
     a.fails(&["merge", &host(&other.file)], "OTHER_CONTAINER");
 }
+
+// A host path in a message is shown as given, `host:` and all, never as a
+// container path with a leading `/`.
+#[test]
+fn messages_show_host_paths_as_given() {
+    let e = sample();
+    e.local("out.zip", b"there");
+    let m = e.fails_here(&["export", "host:out.zip"], "EXISTS");
+    assert!(m.starts_with("amqhora: EXISTS: host:out.zip: "), "{m}");
+    std::fs::create_dir(e.path("out")).unwrap();
+    let m = e.fails_here(&["export", "host:out"], "EXISTS");
+    assert!(m.starts_with("amqhora: EXISTS: host:out: "), "{m}");
+    let m = e.fails_here(&["export", "host:nodir/out.zip"], "IO");
+    assert!(m.starts_with("amqhora: IO: host:nodir/out.zip: "), "{m}");
+    let m = e.fails_here(&["import", "host:missing.zip"], "IO");
+    assert!(m.starts_with("amqhora: IO: host:missing.zip: "), "{m}");
+    let other = Env::init();
+    std::fs::copy(&other.file, e.path("other.amqhora")).unwrap();
+    let m = e.fails_here(&["merge", "host:other.amqhora"], "OTHER_CONTAINER");
+    assert!(m.starts_with("amqhora: OTHER_CONTAINER: host:other.amqhora: "), "{m}");
+}

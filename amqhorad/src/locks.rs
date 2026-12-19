@@ -66,6 +66,19 @@ pub fn bucket_max(b: &Bucket) -> Duration {
     max_lock(b.reader().container.properties().get(MAX_LOCK_PROPERTY).ok().flatten().as_deref())
 }
 
+/// The timeout a `Timeout` header asks for (RFC 4918, section 10.7): its
+/// first entry, `Second-N`; `None` for `Infinite`, for no header and for
+/// one that cannot be read, which all get the maximum.
+pub fn asked_timeout(header: Option<&str>) -> Option<Duration> {
+    let first = header?.split(',').next()?.trim();
+    let seconds = first.strip_prefix("Second-")?;
+    if seconds.is_empty() || !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // more seconds than a u64 holds is longer than any maximum
+    Some(seconds.parse::<u64>().map_or(Duration::MAX, Duration::from_secs))
+}
+
 /// Cuts the locks of bucket `b` to its maximum ([`Locks::cut_to`]), if it
 /// has any: before a request looks at them, since a program may lower the
 /// maximum in the container while the server runs.
@@ -81,6 +94,10 @@ pub fn enforce(locks: &Locks, b: &Bucket) {
 pub struct Locks {
     inner: Arc<Inner>,
     max: Duration,
+    /// The timeout the request asks for, read from its `Timeout` header
+    /// ([`Locks::asking`]), in place of the one dav-server passes: that one
+    /// is cut to 600 seconds for an exclusive lock. `None`: dav-server's.
+    asked: Option<Option<Duration>>,
 }
 
 #[derive(Debug)]
@@ -200,19 +217,30 @@ impl Locks {
                 locks.push(lock);
             }
         }
-        Ok(Locks { inner: Arc::new(Inner { file, locks: Mutex::new(locks) }), max: MAX_LOCK })
+        Ok(Locks { inner: Arc::new(Inner { file, locks: Mutex::new(locks) }), max: MAX_LOCK, asked: None })
     }
 
     /// The same locks, through which a lock lasts at most `max` (never more
     /// than [`MAX_LOCK`]).
     pub fn with_max(&self, max: Duration) -> Locks {
-        Locks { inner: self.inner.clone(), max: max.min(MAX_LOCK) }
+        Locks { inner: self.inner.clone(), max: max.min(MAX_LOCK), asked: self.asked }
     }
 
-    /// The timeout of a lock for which the client asks `asked`: `None` (no
-    /// timeout, or infinite) and anything longer become the maximum.
-    fn capped(&self, asked: Option<Duration>) -> Duration {
-        asked.map_or(self.max, |t| t.min(self.max))
+    /// The same locks, through which a lock or refresh gets the timeout
+    /// that `header`, the request's `Timeout` header, asks for
+    /// ([`asked_timeout`]), whatever dav-server passes. dav-server cuts an
+    /// exclusive lock's timeout to 600 seconds before the lock system sees
+    /// it; read here, every lock follows the same maximum.
+    pub fn asking(&self, header: Option<&str>) -> Locks {
+        Locks { asked: Some(asked_timeout(header)), ..self.clone() }
+    }
+
+    /// The timeout of a lock for which dav-server passes `passed`: the one
+    /// the request asks for if read ([`Locks::asking`]), else `passed`.
+    /// `None` (no timeout, or infinite) and anything longer become the
+    /// maximum.
+    fn capped(&self, passed: Option<Duration>) -> Duration {
+        self.asked.unwrap_or(passed).map_or(self.max, |t| t.min(self.max))
     }
 
     /// Whether a lock is on `bucket` or something in it.
@@ -409,6 +437,17 @@ mod tests {
         assert!(below(b"/a", b"/"));
         assert!(!below(b"/ab", b"/a"));
         assert!(!below(b"/a", b"/a/"));
+    }
+
+    #[test]
+    fn asked_timeouts() {
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(asked_timeout(Some("Second-3600")), secs(3600));
+        assert_eq!(asked_timeout(Some(" Second-30 , Infinite")), secs(30));
+        assert_eq!(asked_timeout(Some("Second-99999999999999999999999")), Some(Duration::MAX));
+        for none in [None, Some("Infinite"), Some("Infinite, Second-30"), Some("Second-"), Some("Second-x"), Some("")] {
+            assert_eq!(asked_timeout(none), None, "{none:?}");
+        }
     }
 
     #[test]

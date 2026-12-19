@@ -319,7 +319,7 @@ func TestNoStatementAfterTheTransactionIsGone(t *testing.T) {
 	if interrupted == nil {
 		t.Skip("the statement was not interrupted")
 	}
-	if !errors.Is(after, ErrInvalidArgument) || err == nil {
+	if !errors.Is(after, ErrInvalidArgument) || err != interrupted {
 		t.Fatalf("the statement after: %v; the write: %v", after, err)
 	}
 	var n int

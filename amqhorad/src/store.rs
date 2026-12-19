@@ -541,8 +541,8 @@ fn prepare(name: &str, container: Container, path: &Path, store: &Store, sealed:
 
 /// S3's rules: 3 to 63 characters of lowercase letters, digits, dots and
 /// hyphens, beginning and ending with a letter or digit, no two dots in a
-/// row, and not an IP address. `dav` and `sql` are prefixes of WebDAV and
-/// SQL, so no names.
+/// row, and not an IP address. `dav`, `sql` and `artefacts` are prefixes of
+/// WebDAV, SQL and the artefacts endpoint, so no names.
 pub fn valid_bucket_name(name: &str) -> bool {
     let b = name.as_bytes();
     let allowed = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';
@@ -555,6 +555,7 @@ pub fn valid_bucket_name(name: &str) -> bool {
         && name.parse::<std::net::Ipv4Addr>().is_err()
         && name != "dav"
         && name != "sql"
+        && name != "artefacts"
 }
 
 #[cfg(test)]
@@ -581,6 +582,7 @@ mod tests {
             "äbc",
             "dav",
             "sql",
+            "artefacts",
         ] {
             assert!(!valid_bucket_name(bad), "{bad}");
         }

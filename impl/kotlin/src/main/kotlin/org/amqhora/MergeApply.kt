@@ -186,7 +186,10 @@ private fun Session.mergeNodeRows(m: MergeResult, a: MergeCopy) {
     }
 }
 
-/** The `name` and `name_mac` to store: the row's own if the name did not change, else sealed anew or plain. */
+/**
+ * The `name` and `name_mac` to store: the row's own if the name did not change, else sealed anew or plain; `LOCKED`
+ * if it must be sealed anew without the data key.
+ */
 private fun Session.storedMergeName(n: MNode): Pair<SqlValue, ByteArray?> {
     val stored = n.storedName
     val same =
@@ -199,6 +202,8 @@ private fun Session.storedMergeName(n: MNode): Pair<SqlValue, ByteArray?> {
             else -> false
         }
     if (same) return stored to n.storedMac
+    // a damaged copy: sealed names in a container without keys
+    ensure(key != null || !n.sealed, Code.LOCKED) { "the container is locked" }
     return storedName(n.id, n.name, n.sealed)
 }
 

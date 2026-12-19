@@ -222,11 +222,10 @@ pub struct WriteTx<'a> {
     version: Id,
     /// The ordinary tables, once `execute` has read them.
     tables: RefCell<Option<Arc<HashSet<String>>>>,
-    /// Why the first statement refused was refused; fails the write.
-    refused: RefCell<Option<String>>,
-    /// The error of a statement after which SQLite had rolled back the
-    /// whole transaction; fails the write.
-    gone: RefCell<Option<Error>>,
+    /// The error of the first call that failed: a statement refused or
+    /// failed in SQLite, or `set_keep_copies`. It fails the write, and every
+    /// later call is refused.
+    failed: RefCell<Option<Error>>,
 }
 
 impl std::fmt::Debug for WriteTx<'_> {
@@ -249,8 +248,10 @@ impl Drop for ThenRuns<'_> {
 impl Container {
     /// Runs `then`, if given, with a [`WriteTx`] of the write transaction,
     /// which `i` holds, for the new version `version` of `file`. A statement
-    /// refused, a call on the container from `then`, or a transaction that
-    /// SQLite rolled back fails the write even if `then` returns `Ok`.
+    /// that failed, refused or failed in SQLite, or a failed
+    /// [`WriteTx::set_keep_copies`], fails the write with its error,
+    /// whatever `then` returns; so does a call on the container from
+    /// `then`, with [`Error::InvalidArgument`].
     pub(crate) fn run_then(
         &self,
         i: &Inner,
@@ -260,30 +261,21 @@ impl Container {
         then: Option<Transaction<'_>>,
     ) -> Result<()> {
         let Some(then) = then else { return Ok(()) };
-        let tx = WriteTx {
-            i,
-            now,
-            file,
-            version,
-            tables: RefCell::new(None),
-            refused: RefCell::new(None),
-            gone: RefCell::new(None),
-        };
+        let tx = WriteTx { i, now, file, version, tables: RefCell::new(None), failed: RefCell::new(None) };
         self.groups.then_thread.store(crate::commit::thread_number(), Ordering::SeqCst);
         let runs = ThenRuns(self);
-        then(&tx)?;
+        let returned = then(&tx);
         let called = self.groups.then_called.load(Ordering::SeqCst);
         drop(runs);
-        if let Some(why) = tx.refused.take() {
-            return Err(Error::InvalidArgument(why));
+        // SQLite undid only the failed statement: what the callback did
+        // after it would commit the version with part of its rows
+        if let Some(e) = tx.failed.take() {
+            return Err(e);
         }
         if called {
             return Err(Error::InvalidArgument("the transaction function of a write called its container".into()));
         }
-        if let Some(e) = tx.gone.take() {
-            return Err(e);
-        }
-        Ok(())
+        returned
     }
 }
 
@@ -330,28 +322,49 @@ impl WriteTx<'_> {
     /// with it even if the function ignores it: it would skip the library's
     /// checks, or let the library trust a search index it did not write.
     /// SQLite's authorizer enforces most of this while the statement is
-    /// compiled; what follows the first statement is never compiled. After
-    /// a statement that made SQLite roll back the whole transaction, every
-    /// statement is refused, since it would commit on its own.
+    /// compiled; what follows the first statement is never compiled.
+    ///
+    /// A statement that fails, refused or failed in SQLite (a broken
+    /// constraint, `RAISE(ABORT)` in a trigger, a full disk), returns its
+    /// error and fails the whole write with it, even if the function catches
+    /// it and returns `Ok`: SQLite undoes only the failed statement, so the
+    /// version would otherwise commit with part of its rows. Every later
+    /// statement is refused without running, and the write fails with the
+    /// error of the first. Write a statement whose failure you expect so
+    /// that it cannot fail: `INSERT … ON CONFLICT DO NOTHING`.
     pub fn execute(&self, sql: &str, params: impl Values) -> Result<usize> {
+        if self.failed.borrow().is_some() {
+            return Err(Error::InvalidArgument(format!("{sql}: an earlier statement of the write failed")));
+        }
+        let r = self.run(sql, params);
+        if let Err(e) = &r {
+            *self.failed.borrow_mut() = Some(e.duplicate());
+        }
+        r
+    }
+
+    /// [`WriteTx::execute`] after the check for an earlier failure.
+    fn run(&self, sql: &str, params: impl Values) -> Result<usize> {
+        // SQLite rolled back the whole transaction, which a failed statement
+        // already records; a statement now would commit on its own
         if self.i.conn.is_autocommit() {
-            return Err(self.refuse(format!("{sql}: the transaction is gone")));
+            return Err(Error::InvalidArgument(format!("{sql}: the transaction is gone")));
         }
         let text = sql.as_bytes();
         // SQLite would end the text at a NUL and run what comes before it
         if text.contains(&0) {
-            return Err(self.refuse(format!("{sql:?}: a NUL character")));
+            return Err(Error::InvalidArgument(format!("{sql:?}: a NUL character")));
         }
         // SQLite would skip an empty statement and run the next one
         let start = skip_leading_gaps(text);
         if text.get(start) == Some(&b';') {
-            return Err(self.refuse(format!("{sql}: an empty statement first")));
+            return Err(Error::InvalidArgument(format!("{sql}: an empty statement first")));
         }
         // found by SQLite's rules for tokens, so that the rest is never
         // compiled: compiling some statements already has an effect
         let end = first_statement_end(text, start);
         if skip_gaps(text, end) != text.len() {
-            return Err(self.refuse(format!("{sql}: more than one statement")));
+            return Err(Error::InvalidArgument(format!("{sql}: more than one statement")));
         }
         let sql = &sql[..end];
         let read = self.tables.borrow().clone();
@@ -368,23 +381,25 @@ impl WriteTx<'_> {
         // stays on while it runs, in case SQLite compiles it again
         self.i.guard.on.store(true, Ordering::Relaxed);
         let _on = GuardOn(self.i);
-        let mut stmt = self.i.conn.prepare(sql).map_err(|e| self.refuse(format!("{sql}: {e}")))?;
+        let mut stmt = self.i.conn.prepare(sql).map_err(|e| Error::InvalidArgument(format!("{sql}: {e}")))?;
         // refused by every library: EXPLAIN lists a program instead of
         // running it, and VACUUM, which SQLite's authorizer is not asked
         // about, cannot run in a transaction
         if stmt.is_explain() != 0 || is_vacuum(&text[start..end]) {
-            return Err(self.refuse(format!("{sql}: EXPLAIN and VACUUM are not allowed")));
+            return Err(Error::InvalidArgument(format!("{sql}: EXPLAIN and VACUUM are not allowed")));
         }
         // SQLite names `?NNN` parameters "?NNN" and leaves `?` unnamed
         let count = stmt.parameter_count();
         if let Some(name) = (1..=count).filter_map(|k| stmt.parameter_name(k)).find(|n| !n.starts_with('?')) {
-            return Err(self.refuse(format!("{sql}: the named parameter {name}; only ? and ?NNN are allowed")));
+            return Err(Error::InvalidArgument(format!(
+                "{sql}: the named parameter {name}; only ? and ?NNN are allowed"
+            )));
         }
         let Some(values) = params.values() else {
-            return Err(self.refuse(format!("{sql}: values by name; give them in order")));
+            return Err(Error::InvalidArgument(format!("{sql}: values by name; give them in order")));
         };
         if values.len() != count {
-            return Err(self.refuse(format!("{sql}: {} values for {count} parameters", values.len())));
+            return Err(Error::InvalidArgument(format!("{sql}: {} values for {count} parameters", values.len())));
         }
         // text that is not UTF-8 would be stored as it is, as the other
         // libraries cannot store it; a ToSql of the app's can give it
@@ -392,50 +407,46 @@ impl WriteTx<'_> {
             if let Ok(rusqlite::types::ToSqlOutput::Borrowed(rusqlite::types::ValueRef::Text(t))) = v.to_sql()
                 && std::str::from_utf8(t).is_err()
             {
-                return Err(self.refuse(format!("{sql}: value {} is text that is not UTF-8", k + 1)));
+                return Err(Error::InvalidArgument(format!("{sql}: value {} is text that is not UTF-8", k + 1)));
             }
         }
         // a value that cannot be bound is refused; binding runs nothing
-        let mut rows =
-            stmt.query(rusqlite::params_from_iter(values)).map_err(|e| self.refuse(format!("{sql}: {e}")))?;
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(values))
+            .map_err(|e| Error::InvalidArgument(format!("{sql}: {e}")))?;
         // stepped to its end, so that a SELECT or RETURNING runs too
         let stepped = (|| {
             while rows.next()?.is_some() {}
             Ok(())
         })();
         drop(rows);
-        let changed = stepped
+        stepped
             .map(|()| if stmt.readonly() { 0 } else { usize::try_from(self.i.conn.changes()).unwrap_or(usize::MAX) })
-            .db();
-        if let Err(e) = &changed
-            && self.i.conn.is_autocommit()
-        {
-            self.gone.borrow_mut().get_or_insert_with(|| e.duplicate());
-        }
-        changed
-    }
-
-    /// Records `why` as the reason the write fails, unless one is recorded,
-    /// and returns the error.
-    fn refuse(&self, why: String) -> Error {
-        self.refused.borrow_mut().get_or_insert_with(|| why.clone());
-        Error::InvalidArgument(why)
+            .db()
     }
 
     /// [`Container::set_keep_copies`], with its checks, in this transaction.
-    /// After SQLite rolled back the whole transaction it is refused, as
-    /// [`WriteTx::execute`] is, since it would commit on its own.
+    /// It follows the rule of [`WriteTx::execute`]: any error it returns, a
+    /// failed check (`NOT_FOUND`, `NOT_A_FILE`, a value too large) included,
+    /// fails the whole write with the error of the first call that failed,
+    /// even if the function ignores it; after a failed call it is refused.
     pub fn set_keep_copies(&self, file: Id, copies: Option<u64>) -> Result<()> {
-        if self.i.conn.is_autocommit() {
-            return Err(self.refuse("set_keep_copies: the transaction is gone".to_string()));
+        if self.failed.borrow().is_some() || self.i.conn.is_autocommit() {
+            return Err(Error::InvalidArgument("set_keep_copies: an earlier statement of the write failed".into()));
         }
-        let value = match copies {
-            None => None,
-            Some(c) => {
-                Some(i64::try_from(c).map_err(|_| Error::InvalidArgument(format!("keep copies {c} is too large")))?)
-            }
-        };
-        self.i.set_keep_copies(file, copies, value, self.now)
+        let r = (|| {
+            let value = match copies {
+                None => None,
+                Some(c) => Some(
+                    i64::try_from(c).map_err(|_| Error::InvalidArgument(format!("keep copies {c} is too large")))?,
+                ),
+            };
+            self.i.set_keep_copies(file, copies, value, self.now)
+        })();
+        if let Err(e) = &r {
+            *self.failed.borrow_mut() = Some(e.duplicate());
+        }
+        r
     }
 }
 
@@ -928,7 +939,8 @@ impl ContentReader<'_> {
     /// and the caller feeds every byte it read to the [`ContentCheck`]
     /// instead, in order. Hashing costs about as much as reading, so a
     /// caller can run it on another thread while it sends the content.
-    /// `None` for a range, for empty content, and once the reader has read.
+    /// `None` for a range, for a file without content, and once the reader
+    /// has read; empty content has a check like any other.
     /// For streaming to a server or a hasher of its own; an ordinary read
     /// keeps the check in the reader.
     pub fn take_check(&mut self) -> Option<ContentCheck> {

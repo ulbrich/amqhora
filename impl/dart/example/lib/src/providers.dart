@@ -229,6 +229,17 @@ T? _orNull<T>(T Function() lookup) {
   }
 }
 
+/// What [read] gives, or `null` if it throws `LOCKED`: the browser never
+/// unlocks a container.
+T? _unlessLocked<T>(T Function() read) {
+  try {
+    return read();
+  } on AmqhoraException catch (e) {
+    if (e.code == AmqhoraErrorCode.locked) return null;
+    rethrow;
+  }
+}
+
 /// The folders of the container, for "expand all".
 final allFolderIdsProvider = FutureProvider<List<NodeId>>((ref) async {
   final c = ref.watch(containerProvider);
@@ -267,8 +278,9 @@ final class NodeDetails {
 
   final AmqhoraNode node;
 
-  /// `/`-separated from the root, e.g. `Docs/Design notes.md`.
-  final String path;
+  /// `/`-separated from the root, e.g. `Docs/Design notes.md`; `null` when a
+  /// name on it is sealed, which the locked container cannot read.
+  final String? path;
   final bool inTrash;
 
   /// Folders: direct children, soft-deleted ones included.
@@ -298,7 +310,7 @@ NodeDetails? _nodeDetails(AmqhoraContainer c, NodeId id) => c.readTransaction(()
   if (node == null) return null;
   return NodeDetails(
     node: node,
-    path: c.pathOf(id),
+    path: _unlessLocked(() => c.pathOf(id)),
     inTrash: c.trash.contains(id),
     childCount: node.isFile ? 0 : c.children(id, includeDeleted: true).length,
     versions: node.isFile ? c.versions(id) : const [],

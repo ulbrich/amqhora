@@ -1,10 +1,13 @@
-# Amqhora
+<h1 align="center">
+  <img src="artwork/amqhora_logo_rectangle_lowres.jpg" width="480" alt="Amqhora: open source storage library, SQLite under the hood">
+</h1>
 
 Amqhora is an open file format that stores **a tree of folders and files, with
 a version history per file, in one SQLite database**. It plays the role that
 ZIP plays for `.docx`, `.odt` or `.epub`, but a container is edited in place,
 kept consistent by transactions, and can be read with plain SQL. Libraries in
-Dart, Go, Kotlin and Rust implement it and pass the same conformance tests.
+Dart, Elixir, Go, Kotlin, Rust and TypeScript implement it and pass the same
+conformance tests.
 
 The name is an amphora with a twist: SQLite as the clever storage jar of
 antiquity.
@@ -24,7 +27,7 @@ flowchart LR
     ext["x_ tables (app tables registered in extension_tables)"]
     nodes --> versions --> blobs
   end
-  app["Your app"] -- "Dart, Go, Kotlin, Rust library" --> file
+  app["Your app"] -- "Dart, Elixir, Go, Kotlin, Rust or TypeScript library" --> file
   sql["Any SQL tool or LLM agent"] -. "read-only queries" .-> file
 ```
 
@@ -83,16 +86,20 @@ this repository.
 | Language | Add it | Needs |
 |---|---|---|
 | Dart | `amqhora: {git: {url: https://github.com/ulbrich/amqhora, path: impl/dart}}` in `pubspec.yaml` | Dart 3.10; libsodium for signatures and encryption |
+| Elixir | `{:amqhora, path: "…/impl/elixir"}` in `mix.exs` | Elixir 1.20, Erlang/OTP 29; a C compiler for the Argon2id NIF and a SQLite extension |
 | Go | `go get github.com/ulbrich/amqhora/impl/go` | Go 1.26; pure Go, no C compiler |
 | Kotlin | `./gradlew build` in `impl/kotlin`, or an included build | JDK 21 to build, Java 17 or later to run (Android too) |
 | Rust | `amqhora = { git = "https://github.com/ulbrich/amqhora" }` in `Cargo.toml` | Rust 1.88; SQLite is compiled in |
+| TypeScript | `npm run build` in `impl/typescript`, then `npm install …/impl/typescript` | Node.js 26; no runtime dependency, no native add-on |
 
 Each implementation's README has the details:
 
-- [Dart](impl/dart/README.md),
+- [Dart](impl/dart/README.md)
+- [Elixir](impl/elixir/README.md)
 - [Go](impl/go/README.md)
-- [Kotlin](impl/kotlin/README.md).
+- [Kotlin](impl/kotlin/README.md)
 - [Rust](impl/rust/README.md)
+- [TypeScript](impl/typescript/README.md)
 
 ## Quick start
 
@@ -162,7 +169,9 @@ try {
 }
 ```
 
-Rust and Kotlin look the same; their READMEs have the quick start in full.
+Rust, Kotlin and TypeScript look the same; in Elixir every function takes the
+container first and returns `{:ok, value}`, `:ok` or `{:error, error}`,
+with a `!` form that raises. Their READMEs have the quick start in full.
 
 ## The core
 
@@ -172,7 +181,8 @@ implementation's README lists its own. The exact behaviour of every
 operation is in [SPECIFICATION.md, sections 2 and 3](SPECIFICATION.md#2-concepts).
 
 **Tree.** Folders and files under one root (`RootID` in Go, `Id::ROOT` in
-Rust, `Id.ROOT` in Kotlin; in Dart the default `into`). Names are 1 to 255
+Rust, `Id.ROOT` in Kotlin, `Amqhora.ID.root()` in Elixir, `Id.root` in
+TypeScript; in Dart the default `into`). Names are 1 to 255
 UTF-8 bytes, compared byte for byte and case-sensitive, unique per folder.
 `NodeAt("Docs/readme.md")` and `PathOf` convert between paths and IDs. IDs
 are UUIDv7 and never reused. You can create, rename, move, and `MoveAs` (move
@@ -208,6 +218,8 @@ every language: `NOT_FOUND`, `NAME_TAKEN`, `IN_TRASH`, `NOT_WRITABLE`,
 | Dart | `AmqhoraException` | `e.code == AmqhoraErrorCode.nameTaken`, `e.code.value` |
 | Rust | `Error::Format` | `err.is(Code::NameTaken)`, `err.code()` |
 | Kotlin | `FormatException` | `e.hasCode(Code.NAME_TAKEN)`, `e.code` |
+| Elixir | `{:error, %Amqhora.Error{}}` | `%Amqhora.Error{code: :name_taken}`, `Amqhora.Error.code_string(e)` |
+| TypeScript | `AmqhoraError` | `e.code === "NAME_TAKEN"` |
 
 Three promises hold in every implementation:
 
@@ -222,7 +234,9 @@ A few errors have no code because they are not about the file: the container
 is closed, content changed while it was read or signed, an argument is
 invalid, an archive to import is damaged. The libraries give them their own
 types (`ErrClosed`, `ErrInvalidArgument` and so on in Go, variants of `Error`
-in Rust, `ContainerClosedException` and its siblings in Kotlin and Dart);
+in Rust, `ContainerClosedException` and its siblings in Kotlin and Dart,
+`ClosedError` and its siblings in TypeScript, `Amqhora.ClosedError` and
+`ArgumentError` in Elixir);
 each README lists them. Errors from below (a busy or full disk, I/O, a
 cancelled context) keep their cause. The full list of codes and the check
 order of each operation are in
@@ -235,7 +249,8 @@ nothing: no encryption until the first key, no search index until the first
 search. Each feature is a group: a small object that you reach from the
 container and that holds no state of its own. A group has the same name in
 every language, written as the language writes names: `c.Trash()` in Go,
-`c.trash()` in Rust, `c.trash` in Dart and Kotlin. Every operation runs in
+`c.trash()` in Rust, `c.trash` in Dart, Kotlin and TypeScript, the module
+`Amqhora.Trash` in Elixir. Every operation runs in
 its own transaction.
 
 ### Describing your data for people and LLMs
@@ -331,7 +346,8 @@ every current file of the container. `Verify` says `valid`, `changed` or
 `CleanCopy` writes a copy without the trash, old versions and deleted data,
 to share. To only read a container, open it read-only (`ReadOnly()` in Go,
 `OpenOptions::read_only` in Rust, `openContainer(readOnly: true)` in Dart,
-`OpenOptions(readOnly = true)` in Kotlin): the file is never written, and
+`OpenOptions(readOnly = true)` in Kotlin, `read_only: true` in Elixir,
+`{ readOnly: true }` in TypeScript): the file is never written, and
 anything that would write, `Compact` included, fails with SQLite's
 read-only error (`SQLITE_READONLY`) before its own checks; a streamed
 write fails so before it reads its source, and an import before it checks
@@ -373,8 +389,8 @@ command line.
 The libraries run no SQL on your tables: your app writes them through its own
 SQLite connection, also while a library has the file open. Each library opens
 one for you, with the right settings and on the same copy of SQLite
-(`open_app_connection`; `OpenAppDB` in Go, `openAppConnection` in Kotlin,
-`openAppDatabase` in Dart):
+(`open_app_connection` in Rust and Elixir; `OpenAppDB` in Go,
+`openAppConnection` in Kotlin and TypeScript, `openAppDatabase` in Dart):
 
 ```go
 db, err := c.OpenAppDB(ctx) // a *sql.DB on the container's file
@@ -389,23 +405,32 @@ and WAL only while the file is open. For a backup of a file in use,
 `amqhora backup FILE` writes a consistent snapshot at rest. Each library's
 README, under "Your own tables and SQL", shows the setup. A file your app
 inserts into `nodes` with plain SQL gets the schema's default of 0 copies,
-not the libraries' 3; set `keep_copies` in the insert.
+not the libraries' 3; set `keep_copies` in the insert. In Elixir, an Ecto
+repo can work on the container's file, with its migrations and schemas for
+the app's tables ([impl/elixir/README.md, "Ecto"](impl/elixir/README.md#ecto)).
 
-Rows that belong to a new version can commit with it instead:
-the `WithTransaction` option of `Write` and `CreateFile` runs your callback
-in the version's transaction; it learns the file's and the version's IDs
-from the transaction it gets. The callback
-may write only `x_…` and `cache_…` tables, with one plain statement at a
-time, and must not call the container; a refused statement fails the whole
-write. Each call takes exactly one statement with exactly as many values as
-it has parameters: a NUL character, an empty statement first (`;INSERT …`)
-or anything but white space and comments after its `;` is refused before
-anything after the first statement is compiled. White space before the
+Rows that belong to a new version can commit with it instead: the
+`WithTransaction` option of `Write` and `CreateFile` runs your callback in
+the version's transaction; it learns the file's and the version's IDs from
+the transaction it gets. The callback may read the ordinary tables except
+the search index and write only `x_…` and other `cache_…` tables, with one
+plain statement at a time; it cannot change the schema, so create your
+tables beforehand on your own connection. It must not call the container.
+Any call of the transaction that fails fails the whole write with the first
+error, even if the callback catches it: a statement that is refused or that
+SQLite cannot compile (both the language's invalid-argument error), one that
+fails in SQLite (a broken constraint, say), and the transaction's
+`SetKeepCopies` with an error of its own. Write a statement whose failure
+you expect so that it cannot fail (`INSERT … ON CONFLICT DO NOTHING` or
+`DO UPDATE`). Each call takes exactly one statement with exactly as many
+values as it has parameters: a NUL character, an empty statement first
+(`;INSERT …`) or anything but white space and comments after its `;` is
+refused before anything after the first statement is compiled. White space before the
 statement is what SQLite's tokenizer takes as such (` \vSELECT 1` runs,
-`\vSELECT 1` does not). Placeholders are positional only, `?` and `?NNN`;
-a named one (`:a`, `@a`, `$a`, `#a`) is refused, and so are values passed
-by name and values that cannot be bound. The exact line is in
-SPECIFICATION.md section 5, "Rows that belong to a new version".
+`\vSELECT 1` does not). Placeholders are positional only, `?` and `?NNN`; a
+named one (`:a`, `@a`, `$a`, `#a`) is refused, and so are values passed by
+name and values that cannot be bound. The exact line is in SPECIFICATION.md
+section 5, "Rows that belong to a new version".
 
 ## Reading a container with plain SQL
 
@@ -466,18 +491,17 @@ table.
 
 ## Implementations
 
-All four implement the whole format and pass the conformance tests
+All six implement the whole format and pass the conformance tests
 generated from the Lean model.
 
 | Language | Path | SQLite | Status |
 |---|---|---|---|
 | Dart | [`impl/dart`](impl/dart/README.md) | `package:sqlite3`, bundled | ✅ Complete |
-| Elixir | | | 📐 Planned |
+| Elixir | [`impl/elixir`](impl/elixir/README.md) | `exqlite`, bundled SQLite 3.55 | ✅ Complete |
 | Go | [`impl/go`](impl/go/README.md) | `modernc.org/sqlite`, pure Go | ✅ Complete |
 | Kotlin | [`impl/kotlin`](impl/kotlin/README.md) | `sqlite-jdbc`, bundled | ✅ Complete |
 | Rust | [`impl/rust`](impl/rust/README.md) | `rusqlite`, bundled | ✅ Complete |
-| TypeScript | | | 📐 Planned |
-
+| TypeScript | [`impl/typescript`](impl/typescript/README.md) | Node.js's built-in `node:sqlite` | ✅ Complete |
 
 The web is not a target: a browser cannot edit a user's file in place. Example
 app [`impl/dart/example`](impl/dart/example/README.md) is Amqhora Browser, a
@@ -488,9 +512,12 @@ has the details and the test counts.
 ## Command line
 
 `amqhora` is a command-line tool on top of the Rust library: `init`, `info`,
-`ls`, `tree`, `stat`, `cat`, `cp`, `mv`, `mkdir`, `rmdir`, `rm`, `sign`,
-`verify`, `keys`, `rekey`, `seal`, `log`, `revert`, `keep`, `trash`, `check`, `repair`, `compact`, `clean-copy`
-and `backup`, with `--json` output and the library's error codes. `cp` addresses
+`ls`, `tree`, `stat`, `cat`, `cp`, `mv`, `mkdir`, `rmdir`, `rm`, `log`,
+`show`, `diff`, `revert`, `checkout`, `keep`, `trash`, `prop`, `describe`,
+`tables`, `search`, `export`, `import`, `merge`, `sign`, `verify`, `keys`,
+`rekey`, `seal`, `check`, `repair`, `compact`, `clean-copy` and `backup`,
+with `--json` output and the library's error codes; `mcp` serves a container
+to an LLM agent over the Model Context Protocol. `cp` addresses
 the local file system as in `scp`, with `host:PATH`; copying to an existing
 file writes a new version, both from `host:` and within the container. `rm`
 moves to the trash. `sign` and `verify` use Ed25519 keys, also OpenSSH ones.
@@ -520,13 +547,20 @@ Amqhora is a file format, not a server. Still, `amqhorad` is a small server
 to use as it is or as a starting point for your own. It serves the
 containers of a folder, one bucket per file (`<bucket>.amqhora`), to S3 clients and, under `/dav/`, to WebDAV clients
 such as Finder and Explorer. A PUT is a new version, a DELETE moves to the
-trash, and S3's versioning shows the history. With `--sql`, libSQL clients
+trash, and S3's versioning shows the history. Over WebDAV, macOS's
+housekeeping files (`._NAME`, `.DS_Store`) never reach a container by
+default, and the empty version that Finder and Explorer write before the
+content goes to the version trash once the content follows. With `--sql`, libSQL clients
 use the app's own tables in each container over Hrana, the protocol of the
-Turso server, so one file holds an app's documents and its database.
+Turso server, so one file holds an app's documents and its database. The
+buckets listed in its configuration file can also be served as static pages
+under `/artefacts/`, read-only and without keys, for build output and
+documentation. Each of S3, WebDAV, SQL and the artefacts can be turned off
+(`--s3 false`, `--dav false`); with none left, the server does not start.
 
 ```sh
-make amqhorad-build
-AMQHORAD_ACCESS_KEY=… AMQHORAD_SECRET_KEY=… amqhorad/target/release/amqhorad --data ./buckets
+make amqhorad-install   # into ~/bin, or PREFIX/bin with PREFIX=…
+AMQHORAD_ACCESS_KEY=… AMQHORAD_SECRET_KEY=… amqhorad --data ./buckets
 aws --endpoint-url http://127.0.0.1:9000 s3 cp report.pdf s3://docs/2026/
 ```
 
@@ -536,13 +570,13 @@ and what is not supported.
 ## Working on this repository
 
 ```sh
-make setup    # Dart, Go and Flutter (asdf), Rust (rustup), a JDK 21, Lean (elan)
+make setup    # Dart, Go, Flutter, Erlang, Elixir and Node.js (asdf), Rust (rustup), a JDK 21, Lean (elan)
 make check    # everything CI checks: schema copies, proofs, conformance, all implementations, the tools, the example app
 make coverage # line coverage of the tests, and the files below 90%
 make help     # all commands
 ```
 
-The format is defined once and implemented four times. An executable Lean
+The format is defined once and implemented six times. An executable Lean
 model says what every operation does and generates the conformance tests;
 each library must pass all of them, so a behaviour changes in the model
 first and in every library after it. [CLAUDE.md](CLAUDE.md) is the guide for
@@ -558,8 +592,8 @@ and the checklist for a change.
 | [`conformance/`](conformance/README.md) | Generated tests every implementation must pass (`make conformance`) |
 | `impl/` | The implementations |
 | [`cli/`](cli/README.md) | The `amqhora` command line, on the Rust library |
-| [`amqhorad/`](amqhorad/README.md) | A server for the containers of a folder over S3, WebDAV and SQL (Hrana), on the Rust library |
-| [`bench/`](bench/README.md) | The same workloads timed on all four libraries (`make bench`) |
+| [`amqhorad/`](amqhorad/README.md) | A server for the containers of a folder over S3, WebDAV and SQL (Hrana), and as static pages (artefacts), on the Rust library |
+| [`bench/`](bench/README.md) | The same workloads timed on the Dart, Go, Kotlin and Rust libraries (`make bench`) |
 | `scripts/` | The schema copy and the cross-language byte comparison that `make` runs |
 | [`TODO.md`](TODO.md) | Agreed work that is not done |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability, and what counts as one |

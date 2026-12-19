@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -304,6 +305,11 @@ class WriteGuardTest {
                     "INSERT INTO x_t(v) SELECT \"x:y\" || [\$z] || ?2 FROM (SELECT ?1 AS \"x:y\", 'q' AS [\$z])" to
                         listOf<Any?>("p", "s"),
                     "SELECT 1 AS a\$b /* @c */" to listOf<Any?>(),
+                    // ?NNN with leading zeros is parameter NNN, as SQLite reads it
+                    "INSERT INTO x_t(v) VALUES (?01)" to listOf<Any?>("l"),
+                    "INSERT INTO x_t(v) VALUES (?002 || ?1 || ?02)" to listOf<Any?>("m", "n"),
+                    // a double-quoted string, as SQLite's default build reads it
+                    "INSERT INTO x_t(v) VALUES (\"o\")" to listOf<Any?>(),
                 )
             for ((sql, params) in allowed) c.writeWith(f) { tx -> tx.execute(sql, *params.toTypedArray()) }
             val refused =
@@ -354,7 +360,7 @@ class WriteGuardTest {
                 }
             }
             assertEquals(
-                listOf("a", "b", "c", "cx", ":a @b \$c #d", "pqs"),
+                listOf("a", "b", "c", "cx", ":a @b \$c #d", "pqs", "l", "nmn", "o"),
                 app.values(),
                 "nothing of a refused statement ran",
             )
@@ -365,7 +371,7 @@ class WriteGuardTest {
     /**
      * After SQLite rolled back the whole transaction on its own (`OR ROLLBACK`, `RAISE(ROLLBACK)` in a trigger), the
      * rollback hook tells, and every later statement is refused: it would commit outside the write. The write fails
-     * with the statement's error, or with the refusal if the callback went on.
+     * with the statement's error, also if the callback went on.
      */
     @Test
     fun statementsAfterSqliteRolledBackAreRefused() {
@@ -401,10 +407,9 @@ class WriteGuardTest {
                     if (goOn) {
                         assertIs<InvalidArgumentException>(keep, rollback)
                         assertIs<InvalidArgumentException>(later, rollback)
-                        assertEquals(keep, write, rollback)
-                    } else {
-                        assertEquals(first, write, rollback)
                     }
+                    // the first error, not a later refusal
+                    assertEquals(first, write, rollback)
                     assertEquals(listOf("taken"), app.values(), rollback)
                     assertEquals(versions, c.versions(f).size, rollback)
                     assertEquals(DEFAULT_KEEP_COPIES, c.node(f).keepCopies, rollback)
@@ -448,6 +453,173 @@ class WriteGuardTest {
             }
         } finally {
             guardSelfTestForTesting()
+        }
+    }
+
+    /** The four ways a write runs a callback: [Container.write] and [Container.createFile], with bytes or a stream. */
+    private fun Container.eachWay(f: Id): List<Pair<String, ((WriteTx) -> Unit) -> Id>> {
+        fun bytes() = "x".toByteArray()
+
+        fun stream() = ByteArrayInputStream(bytes())
+        return listOf(
+            "write, bytes" to { cb -> write(f, bytes(), VersionOptions(mediaType = "text/plain", transaction = cb)) },
+            "write, stream" to { cb -> write(f, stream(), VersionOptions(mediaType = "text/plain", transaction = cb)) },
+            "createFile, bytes" to { cb ->
+                createFile(
+                    Id.ROOT,
+                    "new",
+                    FileOptions(content = Content.of(bytes()), version = VersionOptions(transaction = cb)),
+                )
+            },
+            "createFile, stream" to { cb ->
+                createFile(
+                    Id.ROOT,
+                    "new",
+                    FileOptions(content = Content.of(stream()), version = VersionOptions(transaction = cb)),
+                )
+            },
+        )
+    }
+
+    /**
+     * A statement that fails in SQLite fails the whole write, also if the callback catches the error and returns: the
+     * write fails with that error, and every later statement of the callback is refused without running.
+     */
+    @Test
+    fun aCaughtErrorOfSqliteFailsTheWrite() {
+        withTables { c, f, app ->
+            app.createStatement().use { it.execute("INSERT INTO x_t(v) VALUES ('taken')") }
+            for ((way, run) in c.eachWay(f)) {
+                val before = c.maintenance.dump()
+                var first: Throwable? = null
+                var later: Throwable? = null
+                var keep: Throwable? = null
+                val e =
+                    assertFailsWith<DatabaseException>(way) {
+                        run { tx ->
+                            tx.execute("INSERT INTO x_t(v) VALUES ('mine')")
+                            first = runCatching { tx.execute("INSERT INTO x_t(v) VALUES ('taken')") }.exceptionOrNull()
+                            later = runCatching { tx.execute("INSERT INTO x_t(v) VALUES ('later')") }.exceptionOrNull()
+                            keep = runCatching { tx.setKeepCopies(tx.file, 5) }.exceptionOrNull()
+                        }
+                    }
+                assertIs<DatabaseException>(first, way)
+                assertTrue(e.cause is SQLException, way)
+                assertSame(first, e, "$way: the write fails with the first error")
+                assertIs<InvalidArgumentException>(later, way)
+                assertIs<InvalidArgumentException>(keep, way)
+                assertEquals(before, c.maintenance.dump(), "$way: the write changes nothing")
+                assertEquals(listOf("taken"), app.values(), way)
+            }
+        }
+    }
+
+    /** Also an exception the callback throws after a failed statement gives way to the statement's error. */
+    @Test
+    fun theFirstFailedStatementWinsOverWhatTheCallbackThrows() {
+        withTables { c, f, app ->
+            app.createStatement().use { it.execute("INSERT INTO x_t(v) VALUES ('taken')") }
+            for ((way, run) in c.eachWay(f)) {
+                val before = c.maintenance.dump()
+                var first: Throwable? = null
+                val e =
+                    assertFailsWith<DatabaseException>(way) {
+                        run { tx ->
+                            first = runCatching { tx.execute("INSERT INTO x_t(v) VALUES ('taken')") }.exceptionOrNull()
+                            throw IllegalStateException("the callback's own")
+                        }
+                    }
+                assertSame(first, e, way)
+                assertEquals(before, c.maintenance.dump(), way)
+            }
+        }
+    }
+
+    /** A statement on a table that does not exist fails the write, also if the callback catches its error. */
+    @Test
+    fun aCaughtReadOfAMissingTableFailsTheWrite() {
+        withTables { c, f, app ->
+            for ((way, run) in c.eachWay(f)) {
+                val before = c.maintenance.dump()
+                var first: Throwable? = null
+                val e =
+                    assertFailsWith<AmqhoraException>(way) {
+                        run { tx ->
+                            tx.execute("INSERT INTO x_t(v) VALUES ('mine')")
+                            first = runCatching { tx.execute("SELECT * FROM x_missing") }.exceptionOrNull()
+                        }
+                    }
+                assertSame(first, e, way)
+                assertTrue("x_missing" in e.message.orEmpty(), "$way: ${e.message}")
+                assertEquals(before, c.maintenance.dump(), way)
+                assertEquals(emptyList(), app.values(), way)
+            }
+        }
+    }
+
+    /**
+     * A failed check of [WriteTx.setKeepCopies] fails the whole write as a failed statement does, also if the callback
+     * catches it; later calls are refused.
+     */
+    @Test
+    fun aCaughtCheckOfSetKeepCopiesFailsTheWrite() {
+        withTables { c, f, app ->
+            val missing = Id.of(ByteArray(16) { 9 })
+            for ((way, run) in c.eachWay(f)) {
+                val before = c.maintenance.dump()
+                var first: Throwable? = null
+                var later: Throwable? = null
+                val e =
+                    assertFailsWith<FormatException>(way) {
+                        run { tx ->
+                            tx.execute("INSERT INTO x_t(v) VALUES ('mine')")
+                            first = runCatching { tx.setKeepCopies(missing, 5) }.exceptionOrNull()
+                            later = runCatching { tx.setKeepCopies(tx.file, 5) }.exceptionOrNull()
+                        }
+                    }
+                assertEquals(Code.NOT_FOUND, e.formatCode, way)
+                assertSame(first, e, way)
+                assertIs<InvalidArgumentException>(later, way)
+                assertEquals(before, c.maintenance.dump(), way)
+                assertEquals(emptyList(), app.values(), way)
+            }
+            // a negative count too
+            val e =
+                assertFailsWith<InvalidArgumentException> {
+                    c.write(
+                        f,
+                        "x".toByteArray(),
+                        VersionOptions { tx -> runCatching { tx.setKeepCopies(f, -1) } },
+                    )
+                }
+            assertTrue("negative" in e.message.orEmpty(), e.message)
+        }
+    }
+
+    /** A conflict the app expects is written not to fail: `ON CONFLICT DO NOTHING` commits with the version. */
+    @Test
+    fun onConflictDoNothingCommits() {
+        withTables { c, f, app ->
+            app.createStatement().use { it.execute("INSERT INTO x_t(v) VALUES ('taken')") }
+            for ((way, run) in c.eachWay(f)) {
+                var changed = -1
+                val v =
+                    run { tx ->
+                        changed = tx.execute("INSERT INTO x_t(v) VALUES ('taken') ON CONFLICT DO NOTHING")
+                        tx.execute("INSERT INTO x_t(v) VALUES (?)", way)
+                    }
+                assertEquals(0, changed, way)
+                if (way.startsWith("write")) {
+                    assertEquals(v, c.node(f).head, way)
+                } else {
+                    assertTrue(c.node(v).head != null, way)
+                    c.rename(v, way)
+                }
+            }
+            assertEquals(
+                listOf("taken", "write, bytes", "write, stream", "createFile, bytes", "createFile, stream"),
+                app.values(),
+            )
         }
     }
 

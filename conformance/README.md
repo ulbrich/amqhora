@@ -70,7 +70,8 @@ To run a case:
    cost and the dump from its testing entry point, not from its ordinary
    options: Rust `amqhora::testing` (the `testing` feature), Go
    `amqhoratest`, Dart `package:amqhora/testing.dart`, Kotlin
-   `org.amqhora.testing`.
+   `org.amqhora.testing`, Elixir `Amqhora.Testing`, TypeScript
+   `amqhora/testing`.
 3. Compare the result with `expect`: `"ok"`, or the error code
    (`NOT_FOUND`, `ID_TAKEN`, `HARD_DELETED`, `INVALID_NAME`, `NOT_A_FOLDER`,
    `IS_ROOT`, `NAME_TAKEN`, `CYCLE`, `IN_TRASH`, `NOT_IN_TRASH`,
@@ -135,7 +136,8 @@ A `read_range` step can expect `INVALID_RANGE`, which is not a code of SPECIFICA
 3.2: the libraries report a range outside the content with their
 invalid-argument error (Go a plain error, not an `*Error`; Rust
 `Error::InvalidArgument`; Kotlin `InvalidArgumentException`; Dart a
-`RangeError`). `start` and `end` may be negative; Rust's `u64` cannot hold
+`RangeError`; Elixir an `ArgumentError`; TypeScript an
+`InvalidArgumentError`). `start` and `end` may be negative; Rust's `u64` cannot hold
 that, so its runner passes `u64::MAX` instead, which lies past the end of any
 content.
 
@@ -307,12 +309,15 @@ Three codes in `expect` are not error codes of SPECIFICATION 3.2, because the
 libraries report these cases with errors of their own: `DAMAGED_ARCHIVE`, a
 damaged or unsupported archive (Go `ErrDamagedArchive`, Rust
 `Error::DamagedArchive`, Kotlin `DamagedArchiveException`, Dart
-`FormatException`); `UNPORTABLE_NAME`, a name a folder export refuses (Go
+`FormatException`, Elixir `Amqhora.DamagedArchiveError`, TypeScript
+`DamagedArchiveError`); `UNPORTABLE_NAME`, a name a folder export refuses (Go
 `ErrUnportableName`, Rust `Error::UnportableName`, Kotlin
-`UnportableNameException`, Dart a `FileSystemException`); and
+`UnportableNameException`, Dart a `FileSystemException`, Elixir
+`Amqhora.UnportableNameError`, TypeScript `UnportableNameError`); and
 `TOO_LARGE_FOR_ZIP`, an export a ZIP file without ZIP64 cannot hold (Go
 `ErrTooLargeForZIP`, Rust `Error::TooLargeForZip`, Kotlin
-`TooLargeForZipException`, Dart a `FileSystemException`).
+`TooLargeForZipException`, Dart a `FileSystemException`, Elixir
+`Amqhora.TooLargeForZipError`, TypeScript `TooLargeForZipError`).
 
 ## `open.json`
 
@@ -357,7 +362,8 @@ To run a case:
    open ends here; it has no `check`, `after` or `final`.
 4. Run `check` with content (Go `Maintenance().Check(ctx, true)`; Rust,
    Kotlin and Dart with `CheckOptions` or the argument `content` set to
-   true), take the kind of
+   true; Elixir `Maintenance.check(c, content: true)`, TypeScript
+   `maintenance.check({ content: true })`), take the kind of
    each problem it reports, sort them by their bytes, and compare the list
    with `check` (empty for a healthy file). The details are not compared.
 5. Run the steps of `after` on the opened container as in the other files,

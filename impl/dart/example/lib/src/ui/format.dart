@@ -51,6 +51,13 @@ ContentKind contentKind(String mediaType) {
   return ContentKind.binary;
 }
 
+/// What the tree and the details show for a sealed name: the browser never
+/// unlocks a container, and a sealed name reads as empty while it is locked.
+const sealedNameLabel = 'Sealed name';
+
+/// The name to show for [node]: its name, or [sealedNameLabel].
+String displayName(AmqhoraNode node) => node.isNameSealed && node.name.isEmpty ? sealedNameLabel : node.name;
+
 /// The icon of a node in the tree.
 IconData nodeIcon(AmqhoraNode node, {String? mediaType, bool expanded = false}) {
   if (node.isRoot) return Icons.inventory_2_outlined;

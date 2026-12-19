@@ -23,6 +23,7 @@ import (
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"modernc.org/libc"
+	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 )
 
@@ -286,8 +287,8 @@ func (r *ContentReader) ContentSize() int64 { return r.size }
 // without checking, and the caller writes every byte it read to the
 // ContentCheck instead, in order, and calls Finish. Hashing costs about as
 // much as reading, so a caller can run it in another goroutine while it
-// sends the content. It returns nil for a range, for empty content, and once
-// the reader has read.
+// sends the content. It returns nil for a range, for a file without content,
+// and once the reader has read; empty content has a check like any other.
 func (r *ContentReader) TakeCheck() *ContentCheck {
 	if r.hashing == nil || r.seq != 0 || r.err != nil {
 		return nil
@@ -411,9 +412,8 @@ type WriteTx struct {
 	file, ver ID
 	goroutine uint64          // the goroutine the function runs on
 	tables    map[string]bool // the ordinary tables, once Exec has read them
-	refused   error           // the first statement or call refused; fails the write
+	refused   error           // of the first statement or call that failed; fails the write
 	rollbacks uint64          // appGuard.rollbacks when the function started
-	gone      error           // the error of the statement after which SQLite had rolled back everything
 }
 
 var errWriteTxDone = errors.New("amqhora: the write transaction is over")
@@ -426,8 +426,10 @@ func (tx *WriteTx) Version() ID { return tx.ver }
 
 // runThen runs then, if not nil, with a WriteTx of the write transaction
 // that made the version vid of file; the caller holds the lock. A statement
-// refused, a call on the container from then, or a transaction that SQLite
-// rolled back fails the write even if then returns nil.
+// that failed (refused, or failed in SQLite), a call on the container from
+// then, or a transaction that SQLite rolled back fails the write with the
+// first such error, whatever then returns: SQLite undoes only the failed
+// statement, so committing would keep part of the function's rows.
 func (c *Container) runThen(ctx context.Context, now int64, file, vid ID, then func(tx *WriteTx) error) error {
 	if then == nil {
 		return nil
@@ -438,16 +440,14 @@ func (c *Container) runThen(ctx context.Context, now int64, file, vid ID, then f
 		c.then.Store(nil)
 		tx.c = nil
 	}()
-	if err := then(tx); err != nil {
-		return err
-	}
+	err := then(tx)
 	switch {
 	case tx.refused != nil:
 		return tx.refused
-	case tx.gone != nil:
-		return tx.gone
+	case err != nil:
+		return err
 	case tx.rolledBack():
-		// by a statement of SetKeepCopies whose error then ignored
+		// not by a statement of the function, which would have failed
 		return errors.New("amqhora: SQLite rolled back the write transaction")
 	}
 	return nil
@@ -463,7 +463,7 @@ func (tx *WriteTx) rolledBack() bool {
 }
 
 // refuse records err as the reason the write fails, unless one is recorded,
-// and returns it.
+// and returns it. From then on every call of the function is refused.
 func (tx *WriteTx) refuse(err error) error {
 	if tx.refused == nil {
 		tx.refused = err
@@ -626,18 +626,38 @@ func firstKeyword(query string) string {
 // as the statement takes (sqlite3_bind_parameter_count), none of them a
 // sql.NamedArg and each one the driver can bind.
 // Anything else returns an error matching ErrInvalidArgument before any of
-// it runs, and the write fails with it even if the function ignores it: it
-// would skip the package's checks, or let the package trust a search index
-// it did not write. SQLite's authorizer enforces this while the statement is
-// compiled. After a statement that made SQLite roll back the whole
-// transaction (a full disk, OR ROLLBACK, RAISE(ROLLBACK) in a trigger),
-// every statement is refused, since it would commit on its own; the write
-// fails with that statement's error.
+// it runs: it would skip the package's checks, or let the package trust a
+// search index it did not write. SQLite's authorizer enforces this while the
+// statement is compiled.
+//
+// A statement that fails, refused, not compiling (a missing table, a syntax
+// error: ErrInvalidArgument) or failed in SQLite (a broken constraint,
+// RAISE(ABORT) in a trigger, a full disk), fails the whole
+// write, even if the function ignores the error, as any failed call of the
+// function does (SetKeepCopies too): every later statement is refused
+// without running, and the write rolls back and returns the error
+// of the first statement that failed, whatever the function returns. SQLite
+// undoes only the failed statement, so committing would keep part of the
+// function's rows. Write a statement whose failure the app expects so that
+// it does not fail: INSERT … ON CONFLICT DO NOTHING, CREATE TABLE IF NOT
+// EXISTS (the latter on the app's own connection).
 func (tx *WriteTx) Exec(ctx context.Context, query string, args ...any) (int64, error) {
-	c := tx.c
-	if c == nil {
+	if tx.c == nil {
 		return 0, errWriteTxDone
 	}
+	if tx.refused != nil {
+		return 0, invalidArgument("%q: an earlier call of the function failed: %v", query, tx.refused)
+	}
+	changed, err := tx.exec(ctx, query, args)
+	if err != nil {
+		return 0, tx.refuse(err)
+	}
+	return changed, nil
+}
+
+// exec is Exec once the function's statements have not failed.
+func (tx *WriteTx) exec(ctx context.Context, query string, args []any) (int64, error) {
+	c := tx.c
 	if tx.rolledBack() {
 		return 0, tx.refuse(invalidArgument("%s: the transaction is gone", query))
 	}
@@ -687,35 +707,61 @@ func (tx *WriteTx) run(ctx context.Context, query string, args []any) (int64, er
 	if named != "" {
 		return 0, tx.refuse(invalidArgument("%q: the named parameter %s; only ? and ?NNN are allowed", query, named))
 	}
-	if params != len(args) {
-		return 0, tx.refuse(invalidArgument("%q takes %d parameters, %d given", query, params, len(args)))
+	if len(params) != len(args) {
+		return 0, tx.refuse(invalidArgument("%q takes %d parameters, %d given", query, len(params), len(args)))
 	}
-	values, err := positionalValues(args)
+	values, err := positionalValues(args, params)
 	if err != nil {
 		return 0, tx.refuse(invalidArgument("%q: %v", query, err))
 	}
-	stmt, err := c.conn.Conn.PrepareContext(ctx, query)
+	var changed int64
+	refused := false
+	err = c.conn.Conn.Raw(func(dc any) error {
+		prepare, ok := dc.(driver.ConnPrepareContext)
+		if !ok {
+			refused = true
+			return errors.New("the driver cannot prepare a statement with a context")
+		}
+		stmt, err := prepare.PrepareContext(ctx, query)
+		if err != nil {
+			refused = true
+			return err
+		}
+		defer stmt.Close()
+		exec, ok := stmt.(driver.StmtExecContext)
+		if !ok {
+			refused = true
+			return errors.New("the driver cannot run a statement with a context")
+		}
+		res, err := exec.ExecContext(ctx, values)
+		if err != nil {
+			// an error that is not SQLite's is the driver's binding: a value
+			// it cannot bind, which is refused like a wrong count
+			var se *sqlite.Error
+			refused = !errors.As(err, &se)
+			return err
+		}
+		changed, err = res.RowsAffected()
+		return err
+	})
 	if err != nil {
-		return 0, tx.refuse(invalidArgument("%q: %v", query, err))
-	}
-	defer stmt.Close()
-	res, err := stmt.ExecContext(ctx, values...)
-	if err != nil {
-		if tx.gone == nil && tx.rolledBack() {
-			tx.gone = err
+		// a cancelled or expired context is the caller's, whichever way the
+		// driver reports it (SQLite's interrupt or the context's own error),
+		// never a refusal
+		if refused && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return 0, tx.refuse(invalidArgument("%q: %v", query, err))
 		}
 		return 0, err
 	}
-	return res.RowsAffected()
+	return changed, nil
 }
 
-// parameters compiles the first statement of query on conn and returns how
-// many parameters it takes, and the name of the first named one (:a, @a, $a,
-// #a), or "" if all are ? or ?NNN; SQLite names a ?NNN parameter "?NNN" and leaves
-// a ? without a name. The driver reports no count (NumInput is -1), binds no
-// more values than the statement takes and ignores the rest. The caller has
-// refused a query with a NUL character, so the C string holds all of it.
-func parameters(conn *sql.Conn, query string) (n int, named string, err error) {
+// parameters compiles the first statement of query on conn and returns
+// SQLite's name of each of its parameters, in order (sqlite3_bind_parameter_count
+// of them): "" for ? and the first spelling of ?NNN ("?2", "?02"), and the
+// first named one (:a, @a, $a, #a), or "" if all are ? or ?NNN. The caller
+// has refused a query with a NUL character, so the C string holds all of it.
+func parameters(conn *sql.Conn, query string) (names []string, named string, err error) {
 	err = conn.Raw(func(dc any) error {
 		db, tls, ok := driverHandle(dc)
 		if !ok {
@@ -732,10 +778,12 @@ func parameters(conn *sql.Conn, query string) (n int, named string, err error) {
 		rc := sqlite3.Xsqlite3_prepare_v2(tls, db, text, -1, out, 0)
 		stmt := *(*uintptr)(cMemory(out))
 		if stmt != 0 {
-			n = int(sqlite3.Xsqlite3_bind_parameter_count(tls, stmt))
-			for i := int32(1); i <= int32(n) && named == ""; i++ {
-				if name := libc.GoString(sqlite3.Xsqlite3_bind_parameter_name(tls, stmt, i)); name != "" && name[0] != '?' {
-					named = name
+			n := int(sqlite3.Xsqlite3_bind_parameter_count(tls, stmt))
+			names = make([]string, n)
+			for i := range n {
+				names[i] = libc.GoString(sqlite3.Xsqlite3_bind_parameter_name(tls, stmt, int32(i+1)))
+				if named == "" && names[i] != "" && names[i][0] != '?' {
+					named = names[i]
 				}
 			}
 			sqlite3.Xsqlite3_finalize(tls, stmt)
@@ -745,16 +793,18 @@ func parameters(conn *sql.Conn, query string) (n int, named string, err error) {
 		}
 		return nil
 	})
-	return n, named, err
+	return names, named, err
 }
 
 // positionalValues converts args to the values the driver binds, as
 // database/sql would (driver.DefaultParameterConverter, which calls a
 // driver.Valuer), so that a value it cannot bind is refused like a wrong
 // count rather than failing in the driver. A sql.NamedArg is refused: values
-// are bound by position only.
-func positionalValues(args []any) ([]any, error) {
-	values := make([]any, len(args))
+// are bound by position only. Value k goes to parameter k: SQLite numbers
+// ?NNN as NNN, and the driver finds such a parameter by its name ("?2"), so
+// one spelled with leading zeros ("?02") is passed under that name too.
+func positionalValues(args []any, names []string) ([]driver.NamedValue, error) {
+	values := make([]driver.NamedValue, len(args))
 	for i, arg := range args {
 		if named, ok := arg.(sql.NamedArg); ok {
 			return nil, fmt.Errorf("value %d is named (%s); values are bound by position only", i+1, named.Name)
@@ -767,7 +817,10 @@ func positionalValues(args []any) ([]any, error) {
 		if s, ok := v.(string); ok && !utf8.ValidString(s) {
 			return nil, fmt.Errorf("value %d is not valid UTF-8", i+1)
 		}
-		values[i] = v
+		values[i] = driver.NamedValue{Ordinal: i + 1, Value: v}
+		if name := names[i]; strings.HasPrefix(name, "?0") {
+			values[i].Name = name[1:]
+		}
 	}
 	return values, nil
 }
@@ -800,16 +853,25 @@ func ordinaryTables(ctx context.Context, c *Container) (map[string]bool, error) 
 }
 
 // SetKeepCopies is Container.SetKeepCopies, with its checks, in this
-// transaction. Like Exec, it is refused once SQLite has rolled the
-// transaction back.
+// transaction. Like a statement of Exec, any error it returns, a failed
+// check (ErrNotFound, ErrNotAFile, ErrInvalidArgument …) included, fails
+// the whole write with the first error even if the function ignores it,
+// and it is refused once a call of the function failed or SQLite rolled
+// the transaction back.
 func (tx *WriteTx) SetKeepCopies(ctx context.Context, file ID, copies int) error {
 	if tx.c == nil {
 		return errWriteTxDone
 	}
+	if tx.refused != nil {
+		return invalidArgument("SetKeepCopies: an earlier call of the function failed: %v", tx.refused)
+	}
 	if tx.rolledBack() {
 		return tx.refuse(invalidArgument("SetKeepCopies: the transaction is gone"))
 	}
-	return tx.c.setKeepCopies(ctx, file, copies, tx.now)
+	if err := tx.c.setKeepCopies(ctx, file, copies, tx.now); err != nil {
+		return tx.refuse(err)
+	}
+	return nil
 }
 
 // stream is the two passes of a write of a Stream. check runs the

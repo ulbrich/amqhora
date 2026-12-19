@@ -219,14 +219,11 @@ fn info() {
     let plain = Container::create_in_memory(CreateOptions::new()).unwrap();
     assert_eq!(plain.info().document_type, None);
     assert_eq!(plain.info().created_by, format!("amqhora-rust {}", amqhora::PACKAGE_VERSION));
-    // an empty document type means none, as in the other implementations
+    // the empty string is no media type, as in every library
     let t = temp_path("empty-type.amqhora");
-    let c = Container::create(&t.path, CreateOptions::new().document_type("")).unwrap();
-    assert_eq!(c.info().document_type, None);
-    c.close().unwrap();
-    let db = rusqlite::Connection::open(&t.path).unwrap();
-    let stored: i64 = db.query_row("SELECT count(*) FROM meta WHERE key = 'document_type'", [], |r| r.get(0)).unwrap();
-    assert_eq!(stored, 0);
+    let e = Container::create(&t.path, CreateOptions::new().document_type("")).unwrap_err();
+    assert!(matches!(e, Error::InvalidArgument(_)), "{e:?}");
+    assert!(!t.path.exists(), "a refused create left a file");
 }
 
 #[test]
@@ -540,6 +537,24 @@ fn read_only_container_reads_and_refuses_changes() {
     assert_eq!(r.read(f).unwrap().unwrap(), b"text");
     r.close().unwrap();
     assert_eq!(std::fs::read(&t.path).unwrap(), before);
+}
+
+// `PRAGMA quick_check`, which open runs, checks CHECK constraints only on a
+// connection that may write: a read-only open does not find a broken one
+// (SPECIFICATION R10).
+#[test]
+fn read_only_open_skips_check_constraints() {
+    let t = temp_path("r.amqhora");
+    let c = Container::create(&t.path, CreateOptions::new()).unwrap();
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).unwrap();
+    c.write(f, b"hello", amqhora::VersionOptions::new().media_type("text/plain")).unwrap();
+    c.close().unwrap();
+    rusqlite::Connection::open(&t.path)
+        .unwrap()
+        .execute_batch("PRAGMA ignore_check_constraints = 1; UPDATE blobs SET size = -1;")
+        .unwrap();
+    assert_eq!(Container::open(&t.path, OpenOptions::new()).unwrap_err().code(), Some(Code::Corrupt));
+    Container::open(&t.path, OpenOptions::new().read_only(true)).unwrap().close().unwrap();
 }
 
 // Streamed writes on a read-only container fail with SQLite's error before

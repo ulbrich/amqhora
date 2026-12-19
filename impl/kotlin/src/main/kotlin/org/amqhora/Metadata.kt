@@ -40,7 +40,10 @@ public class NodeProperties internal constructor(private val container: Containe
                 listOf("key", "value"),
                 "FROM node_properties WHERE node_id = ? AND typeof(value) = 'text' ORDER BY CAST(key AS BLOB)",
                 node,
-            ) { it.text(0) to it.text(1) }
+            ) {
+                checkPropertyRow(it.text(0), it.value(1))
+                it.text(0) to it.text(1)
+            }
         LinkedHashMap<String, String>().apply { putAll(pairs) }
     }
 
@@ -168,6 +171,7 @@ private fun Session.applyRemoveExtension(name: String) {
 /** The entries of the register `FROM extension_tables` [where]. */
 private fun Session.extensions(where: String, vararg params: Any?): List<Extension> =
     rows(listOf("name", "purpose", "owner", "changed_at"), "FROM extension_tables $where", *params) { r ->
+        checkExtensionRow(r.text(0), r.text(1), r.textOrNull(2))
         Extension(r.text(0), r.text(1), r.textOrNull(2), r.long(3))
     }
 

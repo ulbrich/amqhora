@@ -322,10 +322,20 @@ fn ids_in(text: &str) -> Vec<amqhora::Id> {
     ids
 }
 
-/// A container path as messages show it: with a leading `/`.
+/// A path argument as messages show it: a container path with a leading
+/// `/`; a `host:` or `ssh:` location as given, since it is no container
+/// path.
 pub fn shown(path: &str) -> String {
+    use crate::paths::Location;
     // an ID stays one: [`Failure::with_paths`] puts the node's path for it
-    if path.starts_with('/') || path.parse::<amqhora::Id>().is_ok() { path.to_string() } else { format!("/{path}") }
+    if path.starts_with('/')
+        || path.parse::<amqhora::Id>().is_ok()
+        || matches!(crate::paths::locate(path), Ok(Location::Host(_) | Location::Ssh(_)))
+    {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    }
 }
 
 /// Unix milliseconds as ISO 8601 in UTC, e.g. `2026-12-11T09:30:00.000Z`.

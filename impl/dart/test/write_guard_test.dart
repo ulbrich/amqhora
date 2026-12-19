@@ -224,12 +224,144 @@ void main() {
     expect(() => c.createFile('b', content: [1], transaction: caught), throwsArgumentError);
     expect(() => c.write(f, [1], transaction: caught), throwsArgumentError);
     expect([for (final n in c.children(NodeId.root)) n.name], ['a']);
-    // an error of SQLite that the callback catches is no refusal
-    await writeWith((tx) {
-      tx.execute("INSERT INTO x_t(v) VALUES ('u')");
-      expect(() => tx.execute("INSERT INTO x_t(v) VALUES ('u')"), throwsA(isA<SqliteException>()));
+  });
+
+  group('a failed statement fails the write even if the callback catches it', () {
+    /// The writes with a callback: streamed and of bytes, of a new version
+    /// and of a new file.
+    final writes = <(String, Future<Object> Function(void Function(AmqhoraWriteTransaction tx)))>[
+      ('writeFrom', (then) => c.writeFrom(f, Stream.value([1]), mediaType: 'text/plain', transaction: then)),
+      ('write', (then) async => c.write(f, [1], mediaType: 'text/plain', transaction: then)),
+      (
+        'createFileFrom',
+        (then) => c.createFileFrom('b', Stream.value([1]), mediaType: 'text/plain', transaction: then),
+      ),
+      ('createFile', (then) async => c.createFile('b', content: [1], mediaType: 'text/plain', transaction: then)),
+    ];
+
+    for (final (name, write) in writes) {
+      test('$name: a broken constraint', () async {
+        await writeWith((tx) => tx.execute("INSERT INTO x_t(v) VALUES ('dup')"));
+        final before = dumpForTesting(c);
+        SqliteException? caught;
+        await expectLater(
+          write((tx) {
+            tx.execute("INSERT INTO x_t(v) VALUES ('new')");
+            try {
+              tx.execute("INSERT INTO x_t(v) VALUES ('dup')");
+            } on SqliteException catch (e) {
+              caught = e;
+            }
+          }),
+          throwsA(predicate((e) => identical(e, caught) && caught!.extendedResultCode == 2067)),
+        );
+        expect(dumpForTesting(c), before);
+        expect(values(), ['dup']);
+      });
+
+      test('$name: a later statement is refused, and the first error wins', () async {
+        await writeWith((tx) => tx.execute("INSERT INTO x_t(v) VALUES ('dup')"));
+        final before = dumpForTesting(c);
+        SqliteException? first;
+        Object? later;
+        await expectLater(
+          write((tx) {
+            try {
+              tx.execute("INSERT INTO x_t(v) VALUES ('dup')");
+            } on SqliteException catch (e) {
+              first = e;
+            }
+            try {
+              tx.execute("INSERT INTO x_t(v) VALUES ('valid')");
+            } catch (e) {
+              later = e;
+            }
+            expect(() => tx.setKeepCopies(f, 5), throwsArgumentError);
+            throw StateError('the callback fails too');
+          }),
+          throwsA(predicate((e) => identical(e, first))),
+        );
+        expect(later, isArgumentError);
+        expect(dumpForTesting(c), before);
+        expect(values(), ['dup']);
+      });
+
+      test('$name: a missing table', () async {
+        final before = dumpForTesting(c);
+        await expectLater(
+          write((tx) {
+            try {
+              tx.execute('SELECT * FROM x_missing');
+            } on Object {
+              // caught, and the write fails all the same
+            }
+            tx.execute("INSERT INTO x_t(v) VALUES ('after')");
+          }),
+          throwsArgumentError,
+        );
+        expect(dumpForTesting(c), before);
+        expect(values(), isEmpty);
+      });
+
+      test('$name: an expected conflict is written so that it does not fail', () async {
+        await writeWith((tx) => tx.execute("INSERT INTO x_t(v) VALUES ('dup')"));
+        final head = c.node(f).head;
+        await write((tx) {
+          expect(tx.execute("INSERT INTO x_t(v) VALUES ('dup') ON CONFLICT DO NOTHING"), 0);
+          tx.execute("INSERT INTO x_t(v) VALUES ('more')");
+        });
+        expect(values(), ['dup', 'more']);
+        if (name.startsWith('create')) {
+          expect([for (final n in c.children(NodeId.root)) n.name], ['a', 'b']);
+        } else {
+          expect(c.node(f).head, isNot(head));
+        }
+      });
+    }
+
+    test('a failed check of setKeepCopies', () async {
+      final before = dumpForTesting(c);
+      AmqhoraException? caught;
+      Object? later;
+      await expectLater(
+        writeWith((tx) {
+          tx.execute("INSERT INTO x_t(v) VALUES ('new')");
+          try {
+            tx.setKeepCopies(NodeId.parse('00000000-0000-0000-0000-0000000000ff'), 2);
+          } on AmqhoraException catch (e) {
+            caught = e;
+          }
+          try {
+            tx.setKeepCopies(f, 2);
+          } catch (e) {
+            later = e;
+          }
+        }),
+        throwsA(predicate((e) => identical(e, caught) && caught!.code == AmqhoraErrorCode.notFound)),
+      );
+      expect(later, isArgumentError);
+      expect(dumpForTesting(c), before);
+      expect(values(), isEmpty);
     });
-    expect(values(), ['u']);
+
+    test('an error in a trigger', () async {
+      app.execute("CREATE TRIGGER x_t_no AFTER INSERT ON x_t WHEN new.v = 'no' BEGIN SELECT RAISE(ABORT, 'no'); END");
+      final before = dumpForTesting(c);
+      SqliteException? caught;
+      await expectLater(
+        writeWith((tx) {
+          tx.execute("INSERT INTO x_t(v) VALUES ('yes')");
+          try {
+            tx.execute("INSERT INTO x_t(v) VALUES ('no')");
+          } on SqliteException catch (e) {
+            caught = e;
+          }
+        }),
+        throwsA(predicate((e) => identical(e, caught))),
+      );
+      expect(dumpForTesting(c), before);
+      expect(values(), isEmpty);
+    });
   });
 
   test('views are refused', () async {
@@ -380,7 +512,12 @@ void main() {
     await expectLater(writeWith((tx) => tx.execute('SELECT 1', [1])), throwsArgumentError);
     expect(values(), isEmpty);
     await writeWith((tx) => tx.execute('INSERT INTO x_t(v) VALUES (?2 || ?1)', ['b', 'a']));
-    expect(values(), ['ab']);
+    // ?NNN with leading zeros is parameter NNN, as SQLite reads it
+    await writeWith((tx) => tx.execute('INSERT INTO x_t(v) VALUES (?01)', ['c']));
+    await writeWith((tx) => tx.execute('INSERT INTO x_t(v) VALUES (?002 || ?1 || ?02)', ['d', 'e']));
+    // a double-quoted string, as SQLite's default build reads it
+    await writeWith((tx) => tx.execute('INSERT INTO x_t(v) VALUES ("f")'));
+    expect(values(), ['ab', 'c', 'ede', 'f']);
   });
 
   /// Whether [sql] with [parameters] is refused: an [ArgumentError] that
@@ -504,7 +641,8 @@ void main() {
         }
         expect(() => tx.setKeepCopies(f, 5), throwsArgumentError);
       }),
-      throwsArgumentError,
+      // the write fails with the first error, not a later refusal
+      throwsA(isA<SqliteException>()),
     );
     expect(swallowed, isA<ArgumentError>());
     expect(c.node(f).keepCopies, isNot(5));

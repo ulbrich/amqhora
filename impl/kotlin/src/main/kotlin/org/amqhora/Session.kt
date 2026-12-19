@@ -39,7 +39,7 @@ internal val VERSION_COLUMNS =
         "v.created_by",
         "v.created_at",
         "v.deleted_at",
-        "b.encryption IS NOT NULL",
+        "b.encryption",
     )
 
 /** The tables [VERSION_COLUMNS] are read from: blobs with LEFT JOIN, so that a missing blob shows as `CORRUPT`. */
@@ -194,17 +194,19 @@ internal class Session(
     fun nodeRows(rest: String, vararg params: Any?): List<NodeRow> = rows(NODE_COLUMNS, rest, *params) { r ->
         val id = r.id(0)
         val kind = Kind.parse(r.text(2))
-        val (name, sealed) = openName(id, r.value(3))
+        val parent = r.idOrNull(1)
+        val head = r.idOrNull(4)
         val keep = r.longOrNull(7)
-        if (keep != null && keep < 0) throw fail(Code.CORRUPT, "keep_copies is negative")
+        checkNodeRow(kind, parent, r.value(3), r.value(13), head, keep, r.longOrNull(12))
+        val (name, sealed) = openName(id, r.value(3))
         val node =
             Node(
                 id = id,
-                parent = r.idOrNull(1),
+                parent = parent,
                 kind = kind,
                 name = name,
                 nameSealed = sealed,
-                head = r.idOrNull(4),
+                head = head,
                 isWritable = r.bool(5),
                 isDeletable = r.bool(6),
                 keepCopies = keep,
@@ -228,6 +230,7 @@ internal class Session(
             if (size < 0) throw fail(Code.CORRUPT, "a content size is negative")
             val commentValue = r.value(7)
             val createdByValue = r.value(8)
+            checkVersionRow(r.text(3), r.text(6), commentValue, createdByValue)
             val version =
                 Version(
                     id = id,
@@ -241,7 +244,7 @@ internal class Session(
                     createdBy = openText(versionContext("created_by", id), createdByValue).first,
                     createdAt = r.long(9),
                     deletedAt = r.longOrNull(10),
-                    sealed = r.bool(11),
+                    sealed = r.sealed(11),
                 )
             VersionRow(version, commentValue !== SqlValue.Null || createdByValue !== SqlValue.Null)
         }
