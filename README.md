@@ -2,15 +2,12 @@
   <img src="artwork/amqhora_logo_rectangle_lowres.jpg" width="480" alt="Amqhora: open source storage library, SQLite under the hood">
 </h1>
 
-Amqhora is an open file format that stores **a tree of folders and files, with
+Amqhora is an open file format and storage library that stores **a tree of folders and files, with
 a version history per file, in one SQLite database**. It plays the role that
 ZIP plays for `.docx`, `.odt` or `.epub`, but a container is edited in place,
 kept consistent by transactions, and can be read with plain SQL. Libraries in
 Dart, Elixir, Go, Kotlin, Rust and TypeScript implement it and pass the same
 conformance tests.
-
-The name is an amphora with a twist: SQLite as the clever storage jar of
-antiquity.
 
 > **Status:** draft. Schema version 1 is not frozen; the name and the magic
 > number may still change. Version 1 is expected early Q1/2027.
@@ -21,12 +18,12 @@ flowchart TB
   sql["SQL tools, LLM agents"]
   subgraph file["ACME Report.amqhora.example (one SQLite file)"]
     direction TB
-    meta["meta, container_properties"]
     nodes["nodes (folder tree), node_properties"]
     versions["versions (version tree per file)"]
     blobs["blobs, blob_chunks (content, stored once per SHA-256)"]
-    ext["x_ tables (app tables registered in extension_tables)"]
     nodes --> versions --> blobs
+    meta["meta, container_properties"]
+    ext["x_ tables (app tables registered in extension_tables)"]
   end
   server["Amqhora server (amqhorad)<br/>S3 · WebDAV · HTTP · Hrana (SQLite)"]
   app -- "Dart, Elixir, Go, Kotlin, Rust or TypeScript library" --> file
