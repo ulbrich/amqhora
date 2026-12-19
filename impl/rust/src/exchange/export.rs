@@ -307,7 +307,7 @@ fn export_folder(i: &Inner, path: &Path, items: &[ExportItem]) -> Result<()> {
         let content = item.read(i)?;
         let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(exists)?;
         f.write_all(&content)?;
-        f.sync_all()?;
+        super::sync_file(&f)?;
         f.set_modified(system_time(item.modified))?;
     }
     rename_no_replace(&out, path)

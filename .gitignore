@@ -21,6 +21,8 @@ bench/kotlin/.kotlin
 # Benchmark programs
 bench/*/out
 bench/rust/target
+bench/elixir/_build
+bench/elixir/deps
 
 # Test containers
 *.amqhora-journal
@@ -35,3 +37,6 @@ bench/rust/target
 
 # Coverage reports (make coverage)
 /coverage/
+
+# Python bytecode (bench/report.py when imported)
+__pycache__/

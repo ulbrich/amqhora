@@ -107,8 +107,10 @@ and iOS; app connections get it too) of a new container. `Container.createInMemo
 (and sets `PRAGMA query_only`), as `isReadOnly` tells: every change fails with
 a `DatabaseException` holding SQLite's error (`SQLITE_READONLY`) before its
 own checks, a streamed write before it reads its input, an import before it
-checks its target or reads the archive or folder, `compact` too, and
-`search.query`, which brings its index up to date first. The file is never
+checks its target or reads the archive or folder, `compact` and
+`search.drop` too. `search.query` works: it keeps its index in a temporary
+database of its own instead of the file's `cache_search`, closed with the
+container. The file is never
 written, not even its journal mode on
 close (rule R6). Its app connections are read-only too, and
 `openAppConnection(wal = true)` is an `InvalidArgumentException`; creating a

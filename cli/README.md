@@ -659,7 +659,8 @@ stdin and stdout, one message per line. Point an MCP client at it:
 Its tools are the commands, called with named arguments instead of a
 command line: `info`, `ls`, `tree`, `stat`, `log`, `show`, `diff`,
 `prop`, `tables`, `trash` and `verify` read (`prop` also writes when given
-a `value` or `delete`); `search` reads, and updates its index in the file;
+a `value` or `delete`); `search` reads, and updates its index in the file
+(with `--read-only`, an index outside the file);
 `mkdir`, `mv`, `rm`, `revert`, `keep` and `restore` (of `trash restore`)
 change.
 Each runs the command itself, so it checks and reports exactly as the shell
@@ -705,14 +706,15 @@ it reads can steer it:
   call whose command would write (`READ_ONLY`): `prop` with a `value` or
   `delete`. The check is on the command a
   call becomes, not on argument names. A tool left out is unknown to the
-  server: calling it is the JSON-RPC error -32602. `search` is left out
-  too, because each query first brings the index in the file up to date
-  (`cache_search`), which writes; the library has no query that leaves a
-  stale index as it is. The container is opened read-only, so the file is
-  never written, not even its WAL mode switched back on close. `tools/list` marks each tool with
+  server: calling it is the JSON-RPC error -32602. The container is opened
+  read-only, so the file is never written, not even its WAL mode switched
+  back on close; `search` is offered, and keeps its index in a temporary
+  database of its own instead of the file's `cache_search`, brought up to
+  date when another program changes the file. `tools/list` marks each tool with
   `readOnlyHint` and `destructiveHint`: `prop` is not read-only, as it
-  writes when given a value, nor is `search`, which writes its index; with
-  `--read-only` every tool offered is read-only and none destructive.
+  writes when given a value, nor is `search`, which writes its index into
+  the file; with `--read-only` every tool offered is read-only and none
+  destructive.
 - **Sealing.** `write` and `revert` seal as `cp` does (see
   [Encryption](#encryption)): a new version over sealed content is sealed,
   and so is the copy of a sealed old version, which needs the key the

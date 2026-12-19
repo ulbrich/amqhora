@@ -29,8 +29,8 @@
 //!   key comes only from the secret the server was started with.
 //! - `--read-only` lists only the tools that read, and refuses any call
 //!   whose command would write (`READ_ONLY`), decided on the command line
-//!   the call becomes rather than on argument names. `search` is left out:
-//!   each query first brings the index in the file up to date.
+//!   the call becomes rather than on argument names. The container is then
+//!   opened read-only, so `search` builds its index outside the file.
 //!
 //! Everything a tool returns comes from the container, which may come from
 //! anyone: the instructions of `initialize` tell the client that it is data
@@ -106,7 +106,8 @@ struct Tool {
     name: &'static str,
     /// The command words; empty for `read` and `write`, which run here.
     words: &'static [&'static str],
-    /// Whether every call writes; such tools are missing with `--read-only`.
+    /// Whether every call writes; such tools are missing with
+    /// `--read-only`, but `search` ([`offered`]).
     writes: bool,
     /// Whether a call can delete data for good or overwrite it without
     /// history, for the tool's `destructiveHint`.
@@ -318,6 +319,8 @@ const TOOLS: &[Tool] = &[
             ),
         ],
     },
+    // a query first brings the index `cache_search` in the file up to date;
+    // on a container opened read-only the library keeps it outside the file
     Tool {
         name: "search",
         words: &["search"],
@@ -389,10 +392,10 @@ const TOOLS: &[Tool] = &[
 ];
 
 /// The tools a session offers: with `read_only` none of those that write,
-/// `search` among them, whose query first brings the index in the file up
-/// to date (the library has no query that leaves it as it is).
+/// but `search`, which writes only its index, and that outside the file
+/// on a container opened read-only.
 fn offered(read_only: bool) -> impl Iterator<Item = &'static Tool> {
-    TOOLS.iter().filter(move |t| !(read_only && t.writes))
+    TOOLS.iter().filter(move |t| !(read_only && t.writes && t.name != "search"))
 }
 
 /// The tool as `tools/list` gives it. With `read_only` every tool offered
@@ -492,7 +495,8 @@ fn command_line(t: &Tool, given: &[(&Param, &Value)]) -> Result<Vec<String>, Fai
     Ok(line)
 }
 
-/// Whether `command` may change the file. Only the commands of tools that
+/// Whether `command` may change the file, asked only with `--read-only`,
+/// which opens the container read-only. Only the commands of tools that
 /// read are told apart; anything else counts as writing.
 fn writes(command: &Cmd) -> bool {
     match command {
@@ -504,8 +508,9 @@ fn writes(command: &Cmd) -> bool {
         Cmd::Prop(a) => a.delete || a.args.len() >= if a.container { 2 } else { 3 },
         Cmd::Describe(a) => a.title.is_some() || a.description.is_some() || a.purpose.is_some(),
         Cmd::Keep(a) => a.copies.is_some(),
-        // a query brings the index `cache_search` in the file up to date
-        Cmd::Search(_) => true,
+        // with --read-only, the only case asked: the container is opened
+        // read-only, and a query keeps its index outside the file
+        Cmd::Search(_) => false,
         _ => true,
     }
 }
@@ -773,8 +778,8 @@ mod tests {
     }
 
     // --read-only decides on the command a call becomes: the commands that
-    // only read pass, and so do prop, describe and keep without a value;
-    // anything else counts as writing.
+    // only read pass, search among them, and so do prop, describe and keep
+    // without a value; anything else counts as writing.
     #[test]
     fn which_commands_write() {
         let reading: &[&[&str]] = &[
@@ -795,6 +800,7 @@ mod tests {
             &["prop", "--container", "k"],
             &["describe", "/a"],
             &["keep", "/a"],
+            &["search", "x"],
         ];
         for line in reading {
             assert!(!writes(&command(line)), "{line:?}");
@@ -806,7 +812,6 @@ mod tests {
             &["describe", "/a", "--title", "T"],
             &["describe", "/a", "--purpose", "P"],
             &["keep", "/a", "3"],
-            &["search", "x"],
             &["mkdir", "/x"],
             &["trash", "empty", "--yes"],
         ];

@@ -404,6 +404,7 @@ defmodule Amqhora.State do
   @doc "Closes the connection and switches a file in WAL mode back (R6)."
   def close(%__MODULE__{} = st) do
     put_key(nil)
+    Amqhora.Search.close_index()
     close_connection(st)
     if st.wal_on_close and st.path, do: switch_from_wal(st.path)
     :ok

@@ -27,27 +27,27 @@ All colors map directly to `amqhora.tokens.json`.
 | Token | Hex | Role | Contrast vs. `background` |
 | --- | --- | --- | --- |
 | `semantic.color.light.background` | `#FFFFFF` | Primary page canvas | — |
-| `semantic.color.light.surface` | `#F8FAFC` | Cards, table headers | 1.04:1 |
-| `semantic.color.light.surface-accent` | `#E6F8FC` | Callouts, inline code | 1.07:1 |
+| `semantic.color.light.surface` | `#F8FAFC` | Cards, table headers | 1.05:1 |
+| `semantic.color.light.surface-accent` | `#E6F8FC` | Callouts, inline code | 1.09:1 |
 | `semantic.color.light.text` | `#0B2545` | Headings and primary copy | **15.4:1 (AAA)** |
-| `semantic.color.light.text-muted` | `#475569` | Secondary copy, captions | **7.5:1 (AAA)** |
-| `semantic.color.light.accent` | `#005F8C` | Links, interactive focus | **6.6:1 (AA+)** |
+| `semantic.color.light.text-muted` | `#475569` | Secondary copy, captions | **7.6:1 (AAA)** |
+| `semantic.color.light.accent` | `#005F8C` | Links, interactive focus | **6.96:1 (AA)** |
 | `semantic.color.light.danger` | `#DC2626` | Errors, destructive actions | **4.8:1 (AA)** |
 | `semantic.color.light.warning` | `#B45309` | Warnings, cautions | **5.0:1 (AA)** |
-| `semantic.color.light.success` | `#15803D` | Success states | **5.1:1 (AA)** |
+| `semantic.color.light.success` | `#15803D` | Success states | **5.0:1 (AA)** |
 
 ### Dark Mode (`semantic.color.dark.*`)
 | Token | Hex | Role | Contrast vs. `background` |
 | --- | --- | --- | --- |
 | `semantic.color.dark.background` | `#051224` | Primary dark canvas | — |
-| `semantic.color.dark.surface` | `#0B2545` | Cards, panels | 1.24:1 |
-| `semantic.color.dark.surface-accent` | `#133B68` | Callouts, inline code | 1.62:1 |
-| `semantic.color.dark.text` | `#FFFFFF` | Headings and primary copy | **18.4:1 (AAA)** |
-| `semantic.color.dark.text-muted` | `#90E0EF` | Secondary copy | **12.8:1 (AAA)** |
-| `semantic.color.dark.accent` | `#00E5FF` | Links, scanline accents | **12.6:1 (AAA)** |
-| `semantic.color.dark.danger` | `#F87171` | Errors, destructive actions | **7.1:1 (AAA)** |
-| `semantic.color.dark.warning` | `#FFB703` | Warnings, cautions | **10.6:1 (AAA)** |
-| `semantic.color.dark.success` | `#4ADE80` | Success states | **11.2:1 (AAA)** |
+| `semantic.color.dark.surface` | `#0B2545` | Cards, panels | 1.22:1 |
+| `semantic.color.dark.surface-accent` | `#133B68` | Callouts, inline code | 1.66:1 |
+| `semantic.color.dark.text` | `#FFFFFF` | Headings and primary copy | **18.8:1 (AAA)** |
+| `semantic.color.dark.text-muted` | `#90E0EF` | Secondary copy | **12.6:1 (AAA)** |
+| `semantic.color.dark.accent` | `#00E5FF` | Links, scanline accents | **12.2:1 (AAA)** |
+| `semantic.color.dark.danger` | `#F87171` | Errors, destructive actions | **6.8:1 (AA)** |
+| `semantic.color.dark.warning` | `#FFB703` | Warnings, cautions | **10.8:1 (AAA)** |
+| `semantic.color.dark.success` | `#4ADE80` | Success states | **10.8:1 (AAA)** |
 
 ## 4. Typography
 * **Headings (`semantic.font.heading`):** `Montserrat` (`base.font.family.montserrat`), weights `700`–`800`.
@@ -212,7 +212,7 @@ Clear, technical, confident, and grounded.
         <a class="btn" href="#features">Get Started</a>
       </div>
       <div>
-        <img src="amqhora_rectangle_logo.svg" alt="Amqhora logo" style="max-width:100%;height:auto;" />
+        <img src="amqhora_logo_rectangle_lowres.jpg" alt="Amqhora logo" style="max-width:100%;height:auto;" />
       </div>
     </section>
     <section id="features" class="features">

@@ -946,7 +946,8 @@ definition differs from this text, a library drops and rebuilds it.
   shows the folder as `{id}`, as the view `live_nodes` does. Search over
   sealed data is 📐.
 - **Freshness:** writing keeps nothing up to date. A search first brings the
-  index up to date in one write transaction, a cheap no-op when nothing
+  index up to date in one write transaction (on a container opened
+  read-only, a read transaction, below), a cheap no-op when nothing
   changed: it compares each indexed node's current version, name and the four
   properties with its row, updates only rows that differ (reading content
   again only for another version), and deletes rows of nodes that are gone.
@@ -974,7 +975,22 @@ definition differs from this text, a library drops and rebuilds it.
   own (Dart), a refresh never marks the index as trusted, since a rollback
   could bring back an index another program wrote. A
   version whose content fails its hash check while being indexed makes the
-  search fail with `CORRUPT`. All six SQLite builds (modernc, rusqlite bundled, sqlite-jdbc,
+  search fail with `CORRUPT`.
+- **A container opened read-only** searches too, without writing the file
+  and without reading its `cache_search` or the shadow tables: the library
+  keeps the index, with the same definition, in a temporary database of its
+  own on a second connection (an empty file name, so SQLite keeps it in
+  memory and spills it to a temporary file of its own), and closes it with
+  the container. A second connection is needed because `query_only` on the
+  container's connection also refuses writes to its `TEMP` tables. The rows
+  are the same as above, so a search gives the same hits in the same order
+  as on a container opened for writing. The library reads `PRAGMA
+  data_version` and the rows to index in one read transaction of the
+  container, runs the query in it too, and brings the private index up to
+  date row by row, as above, whenever `data_version` shows that another
+  connection committed; nothing else writes the private index, so it is
+  never rebuilt. `refresh` brings it up to date; `drop` fails as every
+  write does. All six SQLite builds (modernc, rusqlite bundled, sqlite-jdbc,
   Dart's `sqlite3`, exqlite's bundled SQLite, Node.js's `node:sqlite`) have
   FTS5, and it works under the settings of R10.
 
@@ -995,7 +1011,7 @@ the row says so, by unit tests); 📐 designed in this document, not implemented
 | Area | Operation | Status |
 |---|---|---|
 | Container | `create`, `open` (with the checks of rules R8–R10), `close`, `info` | ✅ |
-| Container | `open` read-only: the file opens in SQLite's read-only mode with `query_only` on, so every write, `compact` included, fails with the driver's read-only error (`SQLITE_READONLY`) before its own checks and before it changes anything; a streamed write or creation with content fails so before it reads its source, an `import` before it checks its target or reads its archive or folder. The file is never written, also not by `close` switching it back from WAL; `open_app_connection` then opens read-only connections and refuses its WAL option; unit-tested | ✅ |
+| Container | `open` read-only: the file opens in SQLite's read-only mode with `query_only` on, so every write, `compact` included, fails with the driver's read-only error (`SQLITE_READONLY`) before its own checks and before it changes anything; a streamed write or creation with content fails so before it reads its source, an `import` before it checks its target or reads its archive or folder. The file is never written, also not by `close` switching it back from WAL; `open_app_connection` then opens read-only connections and refuses its WAL option; `search` keeps its index in a temporary database of its own (2.14); unit-tested | ✅ |
 | Container | `check` (integrity, foreign keys, unreachable nodes, orphaned blobs, damaged content, missing optimisation indexes), `repair` (also creates those indexes), `compact` (incremental vacuum); unit-tested, not in the conformance tests | ✅ |
 | Container | `check` reports a registered extension table that does not exist (`missing_extension_table`), a table `x_…` that is not registered (`unregistered_extension_table`) and a foreign key that breaks R12 (`extension_foreign_key`); it checks foreign keys table by table, so that a table SQLite refuses to check ("foreign key mismatch") is reported as `foreign_key` rather than failing the check; unit-tested | ✅ |
 | Container | `check` reports text in the core tables that is not UTF-8 and that operations read strictly (`invalid_text`, R10), one finding per value; `open.json` damages each such column | ✅ |

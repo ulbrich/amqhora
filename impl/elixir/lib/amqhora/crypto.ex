@@ -135,54 +135,26 @@ defmodule Amqhora.Crypto do
 
   # whether an encoding is of a point of small order (8P is the identity);
   # one that is no point at all is not: verification fails for it anyway.
-  # The y coordinate is taken mod p, as Go's edwards25519 does.
-  defp small_order?(b) do
-    case decode_point(b) do
-      nil ->
-        false
+  # The y coordinate is taken mod p, as Go's edwards25519 does. The points of
+  # order 1, 2, 4 and 8 are the 8 points with y in @small_order_y, and each
+  # of those y is a point with either sign of x, so the check needs no
+  # arithmetic: the 8P of every encoding took about 12 modular powers, and
+  # verifying a signature checks two encodings.
+  @small_order_y MapSet.new([
+                   # the identity (order 1)
+                   1,
+                   # (0, -1), order 2
+                   @p - 1,
+                   # (±sqrt(-1), 0), order 4
+                   0,
+                   # the four points of order 8
+                   0x7A03AC9277FDC74EC6CC392CFA53202A0F67100D760B3CBA4FD84D3D706A17C7,
+                   @p - 0x7A03AC9277FDC74EC6CC392CFA53202A0F67100D760B3CBA4FD84D3D706A17C7
+                 ])
 
-      point ->
-        p8 = point |> add(point) |> then(&add(&1, &1)) |> then(&add(&1, &1))
-        p8 == {0, 1}
-    end
+  @doc false
+  def small_order?(<<_::256>> = b) do
+    y = rem(:binary.decode_unsigned(b, :little) &&& (1 <<< 255) - 1, @p)
+    MapSet.member?(@small_order_y, y)
   end
-
-  defp decode_point(b) do
-    n = :binary.decode_unsigned(b, :little)
-    sign = n >>> 255
-    y = rem(n &&& (1 <<< 255) - 1, @p)
-    d = d()
-    u = mod(y * y - 1)
-    v = mod(d * y * y + 1)
-    # x = u v^3 (u v^7)^((p-5)/8)
-    v3 = mod(v * v * v)
-    x = mod(u * v3 * pow(mod(u * v3 * v3 * v), div(@p - 5, 8)))
-    vx2 = mod(v * x * x)
-
-    x =
-      cond do
-        vx2 == u -> x
-        vx2 == mod(-u) -> mod(x * pow(2, div(@p - 1, 4)))
-        true -> nil
-      end
-
-    cond do
-      x == nil -> nil
-      sign == 1 -> {mod(-x), y}
-      true -> {x, y}
-    end
-  end
-
-  # d = -121665 / 121666
-  defp d, do: mod(-121_665 * pow(121_666, @p - 2))
-
-  defp add({x1, y1}, {x2, y2}) do
-    t = mod(d() * x1 * x2 * y1 * y2)
-    x3 = mod((x1 * y2 + y1 * x2) * pow(mod(1 + t), @p - 2))
-    y3 = mod((y1 * y2 + x1 * x2) * pow(mod(1 - t), @p - 2))
-    {x3, y3}
-  end
-
-  defp mod(a), do: Integer.mod(a, @p)
-  defp pow(b, e), do: :crypto.mod_pow(b, e, @p) |> :binary.decode_unsigned()
 end

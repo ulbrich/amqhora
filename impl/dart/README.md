@@ -253,10 +253,12 @@ canonical form of the conformance tests.
 `PRAGMA query_only`): every operation that writes fails with
 `SqliteException` as it begins, before its checks, a streamed write before
 it reads its stream, an import before it reads the archive or folder. That
-includes `search.query`, which writes its index,
-and `repair`, `collectGarbage` and `compact`; reading, `check`, `unlock` and
-`lock` work, and `openAppDatabase` opens a read-only connection (`wal:
-true` is a `StateError`). The file itself is never written, but in WAL mode SQLite
+includes `search.drop`, `repair`, `collectGarbage` and `compact`; reading,
+`check`, `unlock` and `lock` work, and so does `search.query`, which keeps
+its index in a temporary database of its own instead of the file's
+`cache_search` (on any connection with `query_only` on), closed with the
+container; `openAppDatabase` opens a read-only connection (`wal: true` is a
+`StateError`). The file itself is never written, but in WAL mode SQLite
 creates its `-wal` and `-shm` files if they are missing, and closing leaves
 the file in WAL mode (rule R6 would need a write). SQLite does not check
 CHECK constraints on a read-only connection, so the open lets a row through

@@ -454,6 +454,10 @@ void _exportFolder(String path, List<_ExportItem> items) {
           for (final piece in item.pieces!()) {
             file.writeFromSync(piece);
           }
+          // a plain fsync, also on macOS and with fullSync, where Go, Rust,
+          // Kotlin's FileChannel, Node and Erlang would also empty the drive's
+          // cache (F_FULLFSYNC): an export is a copy, and a power failure costs
+          // at most the copy, never the container's data
           file.flushSync();
         } finally {
           file.closeSync();

@@ -280,11 +280,13 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
         .route(&format!("{ARTEFACTS_PREFIX}/"), axum::routing::any(artefacts.clone()))
         .route(&format!("{ARTEFACTS_PREFIX}/{{*path}}"), axum::routing::any(artefacts));
     // routed when off too, so that the prefix never reaches S3
+    let guard = axum::middleware::from_fn(refuse_cross_site_writes);
     let router = if config.dav {
+        let dav = axum::routing::any(handler).layer(guard.clone());
         router
-            .route(DAV_PREFIX, axum::routing::any(handler.clone()))
-            .route(&format!("{DAV_PREFIX}/"), axum::routing::any(handler.clone()))
-            .route(&format!("{DAV_PREFIX}/{{*path}}"), axum::routing::any(handler))
+            .route(DAV_PREFIX, dav.clone())
+            .route(&format!("{DAV_PREFIX}/"), dav.clone())
+            .route(&format!("{DAV_PREFIX}/{{*path}}"), dav)
     } else {
         router
             .route(DAV_PREFIX, axum::routing::any(not_found))
@@ -292,7 +294,7 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
             .route(&format!("{DAV_PREFIX}/{{*path}}"), axum::routing::any(not_found))
     };
     Ok(match service {
-        Some(service) => router.fallback_service(service),
+        Some(service) => router.fallback_service(axum::Router::new().fallback_service(service).layer(guard)),
         None => router.fallback(not_found),
     })
 }
@@ -508,15 +510,47 @@ fn json_or_bearer(req: &axum::extract::Request) -> bool {
     json || header(req).is_some_and(|h| h.starts_with("Bearer "))
 }
 
-/// Whether a request's `Origin`, if it has one, is the server's own: the
-/// address in its `Host`, over HTTP or HTTPS (the server may sit behind a
-/// proxy that adds TLS). Browsers send an `Origin` with every WebSocket
-/// upgrade, and the Basic login they saved for the server with it;
-/// programs send none.
+/// Refuses (403) a request to S3 or WebDAV that may change something (any
+/// method but GET, HEAD and OPTIONS) when a page of another website may have
+/// made the visitor's browser send it ([`cross_site`]). A form's POST and a
+/// `fetch` of a simple request reach the server without a CORS preflight,
+/// and the browser adds the Basic login it saved for the server; on a server
+/// without keys they need no login at all. S3 takes a form's upload (POST
+/// Object) and XML in a `text/plain` POST (DeleteObjects), so either would
+/// write. Other methods need a preflight, which neither S3 nor WebDAV
+/// grants; they are refused all the same. S3 and WebDAV clients send neither
+/// `Origin` nor `Sec-Fetch-Site`, so they are not affected.
+async fn refuse_cross_site_writes(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let reads = matches!(*req.method(), http::Method::GET | http::Method::HEAD | http::Method::OPTIONS);
+    if !reads && cross_site(req.headers()) {
+        let message = "changes from a page of another website are refused";
+        return (http::StatusCode::FORBIDDEN, message).into_response();
+    }
+    next.run(req).await
+}
+
+/// Whether a browser sent the request for a page of another website: its
+/// `Sec-Fetch-Site` says `cross-site` or `same-site`, or its `Origin` is not
+/// the server's own ([`same_origin`]). A page cannot set or change either
+/// header.
+fn cross_site(headers: &http::HeaderMap) -> bool {
+    let site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()).unwrap_or("");
+    site.eq_ignore_ascii_case("cross-site") || site.eq_ignore_ascii_case("same-site") || !same_origin(headers)
+}
+
+/// Whether a request's `Origin`, if it has one, is the server's own: one of
+/// the addresses of [`hosts`], over HTTP or HTTPS (the server may sit behind
+/// a proxy that adds TLS, so the scheme is not compared, and neither is the
+/// proxy's `X-Forwarded-Proto` or `proto=`). Browsers send an `Origin` with
+/// every WebSocket upgrade and every request other than GET and HEAD, and
+/// the Basic login they saved for the server with it; programs send none.
 fn same_origin(headers: &http::HeaderMap) -> bool {
     let Some(origin) = headers.get(http::header::ORIGIN) else { return true };
-    let host = headers.get(http::header::HOST).and_then(|v| v.to_str().ok());
-    let (Ok(origin), Some(host)) = (origin.to_str(), host) else { return false };
+    let Ok(origin) = origin.to_str() else { return false };
     let Some((scheme, address)) = origin.split_once("://") else { return false };
     let default = match scheme.to_ascii_lowercase().as_str() {
         "http" => ":80",
@@ -524,7 +558,43 @@ fn same_origin(headers: &http::HeaderMap) -> bool {
         _ => return false,
     };
     let bare = |a: &str| a.strip_suffix(default).unwrap_or(a).to_ascii_lowercase();
-    !address.contains('/') && bare(address) == bare(host)
+    !address.is_empty() && !address.contains('/') && hosts(headers).iter().any(|h| bare(h) == bare(address))
+}
+
+/// The addresses a request was sent to: its `Host`, and the host a reverse
+/// proxy in front of the server passes on when it puts another one in
+/// `Host` (`127.0.0.1:9000`, say): the first value of `X-Forwarded-Host`,
+/// and the `host=` of the first element of `Forwarded` (RFC 7239).
+/// Trusting them opens nothing to other websites: a page in a browser
+/// cannot put either header on a WebSocket upgrade, a form or a simple
+/// `fetch`, and a `fetch` that sets them needs a CORS preflight, which
+/// neither S3, WebDAV nor SQL grants. Programs can send any header, but they can send any
+/// `Origin` too, or none.
+fn hosts(headers: &http::HeaderMap) -> Vec<&str> {
+    let text = |name| headers.get(name).and_then(|v: &http::HeaderValue| v.to_str().ok());
+    let forwarded_host = text("x-forwarded-host").and_then(|v| v.split(',').next()).map(str::trim);
+    let forwarded = text("forwarded").and_then(|v| forwarded_param(v, "host"));
+    [text("host"), forwarded_host, forwarded].into_iter().flatten().filter(|h| !h.is_empty()).collect()
+}
+
+/// The value of the parameter `name` in the first element of a `Forwarded`
+/// header (RFC 7239: elements separated by commas, pairs by semicolons,
+/// values tokens or quoted strings), without its quotes.
+fn forwarded_param<'a>(value: &'a str, name: &str) -> Option<&'a str> {
+    let first = unquoted_split(value, ',').next()?;
+    unquoted_split(first, ';').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim().trim_matches('"'))
+    })
+}
+
+/// The parts of `value` between the `separator`s outside quoted strings.
+fn unquoted_split(value: &str, separator: char) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    value.split(move |c| {
+        quoted ^= c == '"';
+        c == separator && !quoted
+    })
 }
 
 /// The `Authorization` header of a request, if it is text.

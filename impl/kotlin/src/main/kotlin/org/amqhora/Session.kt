@@ -88,6 +88,12 @@ internal class Session(
     /** `PRAGMA data_version` when cache_search was last made or refreshed: another connection's commit changes it. */
     var searchDataVersion: Long = 0
 
+    /**
+     * On a container opened read-only, the temporary database that holds the search index in place of the file's
+     * cache_search; opened by the first search ([refreshSearch]), closed with this session.
+     */
+    var searchIndex: Session? = null
+
     /** The prepared statements, by SQL; see [withStatement]. */
     val statements = HashMap<String, PreparedStatement>()
 
@@ -152,6 +158,8 @@ internal class Session(
         statements.clear()
         key?.wipe()
         key = null
+        searchIndex?.let { runCatching { it.close() } }
+        searchIndex = null
         conn.close()
     }
 

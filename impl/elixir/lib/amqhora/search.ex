@@ -22,6 +22,10 @@ defmodule Amqhora.Search do
   refresh, or that another connection may have written since, is not
   trusted: it is dropped and built again, so a damaged table in someone
   else's file is never read.
+
+  A container opened read-only keeps its index in a temporary database of
+  its own instead, which it never shares: the file is never written and its
+  own `cache_search` never read.
   """
 
   use Amqhora.Bang, except: [:default_limit, :max_limit]
@@ -74,7 +78,7 @@ defmodule Amqhora.Search do
   node ID), at most `limit` (1 to 1,000) of them. `:invalid_query` for an
   empty or blank query, one over 4,096 bytes or not UTF-8, a limit out of
   range, or a query FTS5 refuses. The refresh and the query run in one
-  write transaction; a refused query rolls the refresh back too.
+  transaction; a refused query rolls the refresh back too.
   """
   @spec query(Container.t(), String.t(), pos_integer()) :: Amqhora.result([SearchHit.t()])
   def query(c, query, limit \\ 50) do
@@ -87,15 +91,18 @@ defmodule Amqhora.Search do
       )
 
       ensure!(is_integer(limit) and limit in 1..1000, :invalid_query, "the limit is not between 1 and 1000")
-      with_index!(st, fn -> hits!(st, query, limit) end)
+      with_index!(st, &hits!(st, &1, query, limit))
     end)
   end
 
   @doc "Brings the index up to date, creating it if needed; `query/3` does this by itself."
   @spec refresh(Container.t()) :: :ok | {:error, Exception.t()}
-  def refresh(c), do: Amqhora.ok(Container.run(c, &with_index!(&1, fn -> :ok end)))
+  def refresh(c), do: Amqhora.ok(Container.run(c, &with_index!(&1, fn _index -> :ok end)))
 
-  @doc "Removes the index from the file; the next search builds it again."
+  @doc """
+  Removes the index from the file; the next search builds it again. On a
+  container opened read-only it fails as every write does.
+  """
   @spec drop(Container.t()) :: :ok | {:error, Exception.t()}
   def drop(c) do
     Container.run(c, fn st ->
@@ -110,15 +117,14 @@ defmodule Amqhora.Search do
     |> Amqhora.ok()
   end
 
-  defp hits!(st, query, limit) do
+  # the hits of a query on the cache_search of index, with their paths
+  defp hits!(st, index, query, limit) do
     rows =
       try do
         DB.all!(
-          st.conn,
-          "WITH hits AS (SELECT node_id, version_id, snippet(cache_search, -1, '[', ']', '…', 10) AS snip, rank " <>
-            "FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?) " <>
-            "SELECT h.node_id, h.version_id, l.path, h.snip FROM hits h JOIN live_nodes l ON l.id = h.node_id " <>
-            "ORDER BY h.rank, h.node_id",
+          index,
+          "SELECT node_id, version_id, snippet(cache_search, -1, '[', ']', '…', 10) FROM cache_search " <>
+            "WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?",
           [query, limit]
         )
       rescue
@@ -128,7 +134,8 @@ defmodule Amqhora.Search do
             else: fail!(:invalid_query, "SQLite refuses the query: " <> e.message)
       end
 
-    for [node, version, path, snippet] <- rows do
+    for [node, version, snippet] <- rows,
+        [path] <- [DB.one!(st.conn, "SELECT path FROM live_nodes WHERE id = ?", [{:blob, node}])] do
       %SearchHit{node: node, version: version, path: lossy(path), snippet: lossy(snippet)}
     end
   end
@@ -143,8 +150,11 @@ defmodule Amqhora.Search do
   defp trusted, do: Process.get(:amqhora_search_version)
   defp put_trusted(version), do: Process.put(:amqhora_search_version, version)
 
-  # brings cache_search up to date, then runs fun, all in one write
-  # transaction
+  # brings the search index up to date, then runs fun with the connection
+  # that holds it, in the same transaction. On a container that may be
+  # written, that is cache_search in the file, in one write transaction.
+  defp with_index!(%State{read_only: true} = st, fun), do: with_private_index!(st, fun)
+
   defp with_index!(st, fun) do
     was = trusted()
     put_trusted(nil)
@@ -162,8 +172,8 @@ defmodule Amqhora.Search do
             DB.exec!(st.conn, @ddl)
           end
 
-          update!(st, trusted)
-          {fun.(), version}
+          update!(st, st.conn, trusted)
+          {fun.(st.conn), version}
         end)
       after
         # statements prepared before the table was made again
@@ -175,20 +185,89 @@ defmodule Amqhora.Search do
     result
   end
 
+  # with_index! on a container opened read-only: the index is cache_search
+  # in a temporary database of its own, opened by the first search and
+  # closed with the container (close_index/0), so the file is never written
+  # and its own cache_search never read. It is brought up to date in a read
+  # transaction of the container whenever PRAGMA data_version shows that
+  # another connection committed. Nothing else writes it, so it is updated
+  # row by row, never rebuilt.
+  defp with_private_index!(st, fun) do
+    index = Process.get(:amqhora_search_index) || open_index!()
+    was = trusted()
+    put_trusted(nil)
+
+    {result, version} =
+      State.read(st, fn ->
+        version = DB.value!(st.conn, "PRAGMA data_version")
+        DB.exec!(index, "BEGIN")
+
+        try do
+          if was != version, do: update!(st, index, true)
+          result = fun.(index)
+          DB.exec!(index, "COMMIT")
+          {result, version}
+        rescue
+          e ->
+            Exqlite.Sqlite3.execute(index, "ROLLBACK")
+            reraise e, __STACKTRACE__
+        catch
+          kind, reason ->
+            Exqlite.Sqlite3.execute(index, "ROLLBACK")
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+      end)
+
+    put_trusted(version)
+    result
+  end
+
+  # a temporary database with an empty cache_search; its empty name makes
+  # SQLite keep it in memory and spill it to a temporary file of its own
+  defp open_index! do
+    {:ok, index} = DB.open("", mode: [:readwrite, :create], harden: false)
+
+    try do
+      DB.exec!(index, @ddl)
+    rescue
+      e ->
+        Exqlite.Sqlite3.close(index)
+        reraise e, __STACKTRACE__
+    end
+
+    Process.put(:amqhora_search_index, index)
+    index
+  end
+
+  @doc false
+  # closes the temporary database of a read-only container's index, if it
+  # was opened; State.close/1 calls it
+  def close_index do
+    case Process.delete(:amqhora_search_index) do
+      nil ->
+        :ok
+
+      index ->
+        DB.forget(index)
+        Exqlite.Sqlite3.close(index)
+        :ok
+    end
+  end
+
   defp drop_tables!(st) do
     DB.exec!(st.conn, "DROP TABLE IF EXISTS cache_search")
     for t <- @shadow_tables, do: DB.exec!(st.conn, "DROP TABLE IF EXISTS " <> t)
     :ok
   end
 
-  # writes the rows that differ from what should be indexed; with
-  # incremental false the table is empty
-  defp update!(st, incremental) do
+  # writes the rows of the cache_search of index that differ from what
+  # should be indexed; with incremental false the table is empty
+  defp update!(st, index, incremental) do
     want = docs(st)
 
     {have, extra} =
       if incremental do
-        st.conn
+        index
         |> DB.all!("SELECT rowid, node_id, version_id, name, title, description, purpose, tags FROM cache_search")
         |> Enum.reduce({%{}, []}, fn [rowid, node, version | texts], {have, extra} ->
           if is_binary(node) and Map.has_key?(want, node) and not Map.has_key?(have, node) do
@@ -201,7 +280,7 @@ defmodule Amqhora.Search do
         {%{}, []}
       end
 
-    for rowid <- Enum.reverse(extra), do: DB.run!(st.conn, "DELETE FROM cache_search WHERE rowid = ?", [rowid])
+    for rowid <- Enum.reverse(extra), do: DB.run!(index, "DELETE FROM cache_search WHERE rowid = ?", [rowid])
 
     for {id, d} <- Enum.sort(want) do
       old = Map.get(have, id)
@@ -212,14 +291,14 @@ defmodule Amqhora.Search do
 
         old != nil and old.version == d.version ->
           DB.run!(
-            st.conn,
+            index,
             "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ? WHERE rowid = ?",
             d.texts ++ [old.rowid]
           )
 
         old != nil ->
           DB.run!(
-            st.conn,
+            index,
             "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ?, content = ?, " <>
               "version_id = ? WHERE rowid = ?",
             d.texts ++ [content(st, d.version), blob(d.version), old.rowid]
@@ -227,7 +306,7 @@ defmodule Amqhora.Search do
 
         true ->
           DB.run!(
-            st.conn,
+            index,
             "INSERT INTO cache_search (name, title, description, purpose, tags, content, node_id, version_id) " <>
               "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             d.texts ++ [content(st, d.version), {:blob, id}, blob(d.version)]

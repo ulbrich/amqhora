@@ -515,6 +515,57 @@ defmodule Amqhora.SignaturesMetadataTest do
     :ok = Amqhora.close(c)
   end
 
+  # A container opened read-only searches an index of its own in a temporary
+  # database: the same hits in the same order as a read-write open, the file
+  # unchanged, the file's own cache_search (forged and damaged here) never
+  # read, and a change by another connection found by the next search.
+  test "a read-only container searches an index of its own", %{dir: dir} do
+    path = new_path(dir)
+    c = create!(path)
+    {:ok, docs} = Amqhora.create_folder(c, @root, "Docs")
+    :ok = NodeProperties.set(c, docs, "title", "Quarterly papers")
+    {:ok, f} = Amqhora.create_file(c, docs, "report.txt", content: "quarterly figures", media_type: "text/plain")
+
+    {:ok, g} =
+      Amqhora.create_file(c, docs, "notes.md",
+        content: "figures, more figures and a report",
+        media_type: "text/markdown"
+      )
+
+    queries = ["figures", "quarterly", "report OR papers", "fig*", "title: papers"]
+    expected = for q <- queries, do: Search.query!(c, q, 50)
+    :ok = Amqhora.close(c)
+
+    sql!(
+      path,
+      "INSERT INTO cache_search (name, node_id) VALUES ('ghost', x'0000000000000000000000000000dead'); " <>
+        "UPDATE cache_search SET name = 'ghost' WHERE name = 'report.txt'; " <> @damage_blocks
+    )
+
+    before = File.read!(path)
+    r = open!(path, read_only: true)
+    for {q, want} <- Enum.zip(queries, expected), do: assert(Search.query(r, q, 50) == {:ok, want}, q)
+    assert paths(r, "ghost") == []
+    :ok = Search.refresh(r)
+    assert {:error, %Amqhora.SQLiteError{} = e} = Search.drop(r)
+    assert Amqhora.SQLiteError.read_only?(e)
+    assert Enum.sort(paths(r, "quarterly")) == ["Docs", "Docs/report.txt"]
+    :ok = Amqhora.close(r)
+    assert File.read!(path) == before, "a read-only search wrote the file"
+
+    r = open!(path, read_only: true)
+    assert Enum.sort(paths(r, "figures")) == ["Docs/notes.md", "Docs/report.txt"]
+    w = open!(path)
+    :ok = Amqhora.rename(w, f, "summary.txt")
+    {:ok, _} = Amqhora.write(w, g, "nothing left", media_type: "text/plain")
+    :ok = Amqhora.Trash.delete(w, docs)
+    {:ok, _} = Amqhora.create_file(w, @root, "new.txt", content: "fresh figures", media_type: "text/plain")
+    :ok = Amqhora.close(w)
+    assert paths(r, "figures") == ["new.txt"]
+    assert paths(r, "summary") == []
+    :ok = Amqhora.close(r)
+  end
+
   test "a search index does not keep quick_check from finding damage elsewhere", %{dir: dir} do
     path = new_path(dir)
     with_report(path)

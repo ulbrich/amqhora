@@ -124,6 +124,26 @@ const _searchShadowTables = [
   'cache_search_config',
 ];
 
+/// Runs a query on the database that holds the search index.
+typedef _IndexSelect = ResultSet Function(String sql, [List<Object?> parameters]);
+
+/// Runs a statement on the database that holds the search index.
+typedef _IndexRun = void Function(String sql, [List<Object?> parameters]);
+
+/// Opens a temporary database with an empty `cache_search`. Its empty name
+/// makes SQLite keep it in memory and spill it to a temporary file of its
+/// own.
+Database _openSearchIndex() {
+  final db = sqlite3.open('');
+  try {
+    db.execute(_searchDdl);
+    return db;
+  } catch (_) {
+    db.close();
+    rethrow;
+  }
+}
+
 /// One row of `cache_search`.
 final class _SearchDoc {
   _SearchDoc(this.version, this.name, this.title, this.description, this.purpose, this.tags, [this.rowid = 0]);
@@ -307,17 +327,15 @@ extension _Metadata on AmqhoraContainer {
     if (limit < 1 || limit > maxSearchLimit) {
       _fail(AmqhoraErrorCode.invalidQuery, 'The limit $limit is not between 1 and $maxSearchLimit');
     }
-    // the refresh and the query in one write transaction: no other
-    // connection can write the index between them; a refused query rolls
+    // the refresh and the query in one transaction: no other connection can
+    // change the container or the index between them; a refused query rolls
     // the refresh back too
-    return _searchTransaction(() {
+    return _searchTransaction((select) {
       final ResultSet rows;
       try {
-        rows = _query(
-          "WITH hits AS (SELECT node_id, version_id, snippet(cache_search, -1, '[', ']', '…', 10) AS snip, rank "
-          'FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?) '
-          'SELECT h.node_id, h.version_id, CAST(l.path AS BLOB) AS path, CAST(h.snip AS BLOB) AS snip '
-          'FROM hits h JOIN live_nodes l ON l.id = h.node_id ORDER BY h.rank, h.node_id',
+        rows = select(
+          "SELECT node_id, version_id, CAST(snippet(cache_search, -1, '[', ']', '…', 10) AS BLOB) AS snip "
+          'FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?',
           [query, limit],
         );
       } on SqliteException catch (e) {
@@ -328,12 +346,14 @@ extension _Metadata on AmqhoraContainer {
       String lossy(Object? bytes) => bytes is Uint8List ? decodeUtf8(bytes, allowMalformed: true) : '';
       return [
         for (final row in rows)
-          AmqhoraSearchHit(
-            node: _id(row['node_id']),
-            version: row['version_id'] == null ? null : _id(row['version_id']),
-            path: lossy(row['path']),
-            snippet: lossy(row['snip']),
-          ),
+          if (_query('SELECT CAST(path AS BLOB) AS path FROM live_nodes WHERE id = ?', [row['node_id']]).firstOrNull
+              case final live?)
+            AmqhoraSearchHit(
+              node: _id(row['node_id']),
+              version: row['version_id'] == null ? null : _id(row['version_id']),
+              path: lossy(live['path']),
+              snippet: lossy(row['snip']),
+            ),
       ];
     });
   }
@@ -354,17 +374,26 @@ extension _Metadata on AmqhoraContainer {
 
   int _dataVersion() => _db.select('PRAGMA data_version').first.values.first as int;
 
-  void _refreshSearch() => _searchTransaction(() {});
+  void _refreshSearch() => _searchTransaction((_) {});
 
-  /// Runs [body] in one write transaction after bringing `cache_search` up
-  /// to date. An index the library did not make or refresh on this
-  /// connection, or that another connection may have written since
-  /// (`PRAGMA data_version`, read inside the transaction, which holds the
-  /// write lock), is not trusted: it is dropped and built from scratch, so a
-  /// damaged table in someone else's file is never read. Inside a
-  /// transaction of the caller, which may roll the index back to what it
-  /// was, the result is not trusted afterwards either.
-  T _searchTransaction<T>(T Function() body) {
+  /// Brings the search index up to date and runs [body] in the same
+  /// transaction, with [select] running a query on the database that holds
+  /// the index.
+  ///
+  /// On a connection that may write, the index is `cache_search` in the
+  /// file, brought up to date in one write transaction. An index the library
+  /// did not make or refresh on this connection, or that another connection
+  /// may have written since (`PRAGMA data_version`, read inside the
+  /// transaction, which holds the write lock), is not trusted: it is dropped
+  /// and built from scratch, so a damaged table in someone else's file is
+  /// never read. Inside a transaction of the caller, which may roll the
+  /// index back to what it was, the result is not trusted afterwards either.
+  ///
+  /// On a connection that refuses writes (`PRAGMA query_only`, as
+  /// [openContainer] sets with `readOnly`), the index is `cache_search` in a
+  /// temporary database of its own ([_privateSearchTransaction]).
+  T _searchTransaction<T>(T Function(_IndexSelect select) body) {
+    if (_queryOnly(_db)) return _privateSearchTransaction(body);
     final outer = !_db.autocommit;
     late int version;
     final trustedBefore = _searchTrustedVersion;
@@ -377,21 +406,51 @@ extension _Metadata on AmqhoraContainer {
         _dropSearchTables();
         _db.execute(_searchDdl);
       }
-      _updateSearch(incremental: trusted);
-      return body();
+      _updateSearch(_db.select, _run, incremental: trusted);
+      return body((sql, [parameters = const []]) => _query(sql, parameters));
     });
     if (!outer) _searchTrustedVersion = version;
     return result;
   }
 
-  /// Writes the rows that differ from what should be indexed; without
-  /// [incremental] the table is empty.
-  void _updateSearch({required bool incremental}) {
+  /// [_searchTransaction] on a connection that refuses writes. The index is
+  /// in a temporary database ([AmqhoraContainer._searchIndex]), so the file
+  /// is never written and its own `cache_search` never read. It is brought up
+  /// to date in a read transaction of the container whenever `PRAGMA
+  /// data_version` shows that another connection committed. Nothing else
+  /// writes it, so it is updated row by row, never rebuilt.
+  T _privateSearchTransaction<T>(T Function(_IndexSelect select) body) {
+    final index = _searchIndex ??= _openSearchIndex();
+    final before = _searchIndexVersion;
+    _searchIndexVersion = null;
+    late int version;
+    final result = _transaction(write: false, () {
+      version = _dataVersion();
+      index.execute('BEGIN');
+      try {
+        if (version != before) _updateSearch(index.select, index.execute, incremental: true);
+        final result = body(index.select);
+        index.execute('COMMIT');
+        return result;
+      } catch (_) {
+        if (!index.autocommit) index.execute('ROLLBACK');
+        rethrow;
+      }
+    });
+    _searchIndexVersion = version;
+    return result;
+  }
+
+  /// Writes the rows of `cache_search` that differ from what should be
+  /// indexed, reading them with [select] and writing them with [run], on the
+  /// database that holds the index; without [incremental] the table is
+  /// empty.
+  void _updateSearch(_IndexSelect select, _IndexRun run, {required bool incremental}) {
     final want = _searchDocs();
     final have = <NodeId, _SearchDoc>{};
     final extra = <int>[];
     if (incremental) {
-      for (final row in _db.select(
+      for (final row in select(
         'SELECT rowid, node_id, version_id, name, title, description, purpose, tags FROM cache_search',
       )) {
         final node = row['node_id'];
@@ -414,14 +473,14 @@ extension _Metadata on AmqhoraContainer {
       }
     }
     for (final rowid in extra) {
-      _run('DELETE FROM cache_search WHERE rowid = ?', [rowid]);
+      run('DELETE FROM cache_search WHERE rowid = ?', [rowid]);
     }
     for (final id in want.keys.toList()..sort()) {
       final d = want[id]!;
       final old = have[id];
       if (old != null && old.sameRow(d)) continue;
       if (old != null && old.sameVersion(d)) {
-        _run('UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ? WHERE rowid = ?', [
+        run('UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ? WHERE rowid = ?', [
           d.name,
           d.title,
           d.description,
@@ -433,14 +492,14 @@ extension _Metadata on AmqhoraContainer {
       }
       _searchContent(d);
       if (old != null) {
-        _run(
+        run(
           'UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ?, content = ?, '
           'version_id = ? WHERE rowid = ?',
           [d.name, d.title, d.description, d.purpose, d.tags, d.content, d.version, old.rowid],
         );
         continue;
       }
-      _run(
+      run(
         'INSERT INTO cache_search (name, title, description, purpose, tags, content, node_id, version_id) '
         'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
         [d.name, d.title, d.description, d.purpose, d.tags, d.content, id.bytes, d.version],

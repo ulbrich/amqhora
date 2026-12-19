@@ -4,7 +4,11 @@ defmodule Amqhora.FaultsTest do
   # operation fails, nothing changes, no transaction stays open, and the
   # same operation succeeds afterwards. Amqhora.DB lets a statement fail by
   # a function under :amqhora_fault in the container's process.
-  use ExUnit.Case, async: true
+  # Runs on its own, after the other modules: its tests do thousands of
+  # SQLite calls each, and exqlite runs every call on a dirty scheduler, so
+  # beside the other modules on a busy machine they starved past ExUnit's
+  # 60 seconds.
+  use ExUnit.Case, async: false
 
   alias Amqhora.{Container, Encryption, Extensions, ID, Maintenance, NodeProperties, Previews}
   alias Amqhora.{Properties, Signatures, Testing, Trash}

@@ -54,11 +54,11 @@ impl Source {
     /// The local file or directory `p` given on the command line (a link
     /// there is followed); a directory needs `-r` and is read whole.
     fn given(p: PathBuf, recursive: bool) -> Result<Source, Failure> {
-        if !fs::metadata(&p).map_err(|e| Failure::from(e).local(&p))?.is_dir() {
+        if !fs::metadata(&p).map_err(|e| Failure::from(e).host(&p))?.is_dir() {
             return Ok(Source::Local(p));
         }
         if !recursive {
-            return Err(Failure::new(ErrorCode::IsAFolder, "is a directory; use -r").local(&p));
+            return Err(Failure::new(ErrorCode::IsAFolder, "is a directory; use -r").host(&p));
         }
         let entries = read_local_dir(&p)?;
         Ok(Source::Dir(p, entries))
@@ -72,11 +72,11 @@ impl Source {
         };
         let name = p
             .file_name()
-            .ok_or_else(|| Failure::new(ErrorCode::InvalidArgument, "has no file name").local(p))?
+            .ok_or_else(|| Failure::new(ErrorCode::InvalidArgument, "has no file name").host(p))?
             .to_str()
-            .ok_or_else(|| Failure::new(Code::InvalidName, "the name is not UTF-8").local(p))?;
+            .ok_or_else(|| Failure::new(Code::InvalidName, "the name is not UTF-8").host(p))?;
         if !amqhora::valid_name(name) {
-            return Err(Failure::new(Code::InvalidName, "is not a valid name").local(p));
+            return Err(Failure::new(Code::InvalidName, "is not a valid name").host(p));
         }
         Ok(name.to_string())
     }
@@ -92,14 +92,14 @@ impl Source {
 /// directory are skipped.
 fn read_local_dir(dir: &Path) -> Result<Vec<Source>, Failure> {
     let mut paths: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| Failure::from(e).local(dir))?
+        .map_err(|e| Failure::from(e).host(dir))?
         .map(|e| e.map(|e| e.path()))
         .collect::<Result<_, _>>()
-        .map_err(|e| Failure::from(e).local(dir))?;
+        .map_err(|e| Failure::from(e).host(dir))?;
     paths.sort();
     let mut entries = Vec::with_capacity(paths.len());
     for path in paths {
-        let meta = fs::symlink_metadata(&path).map_err(|e| Failure::from(e).local(&path))?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| Failure::from(e).host(&path))?;
         if !meta.is_dir() && !meta.is_file() {
             continue;
         }
@@ -257,7 +257,7 @@ fn refuse_container(source: &Source, file: &Path) -> Result<(), Failure> {
     match source {
         Source::Stdin => Ok(()),
         Source::Local(p) if same_file(p, file) => {
-            Err(Failure::new(ErrorCode::SameFile, "is the container itself; nothing copied").local(p))
+            Err(Failure::new(ErrorCode::SameFile, "is the container itself; nothing copied").host(p))
         }
         Source::Local(_) => Ok(()),
         Source::Dir(_, entries) => entries.iter().try_for_each(|e| refuse_container(e, file)),
@@ -406,11 +406,11 @@ fn write_one(c: &Container, a: &CpArgs, folder: amqhora::Id, f: &Planned) -> Res
     let options = version_options(a, f.sealing).media_type(&media_type);
     let source = f.source;
     let reader: Box<dyn Read> = match source {
-        Source::Local(p) | Source::Dir(p, _) => Box::new(fs::File::open(p).map_err(|e| Failure::from(e).local(p))?),
+        Source::Local(p) | Source::Dir(p, _) => Box::new(fs::File::open(p).map_err(|e| Failure::from(e).host(p))?),
         Source::Stdin => Box::new(io::stdin().lock()),
     };
     let fail = |e: amqhora::Error| match (&e, source) {
-        (amqhora::Error::Io(_), Source::Local(p) | Source::Dir(p, _)) => Failure::from(e).local(p),
+        (amqhora::Error::Io(_), Source::Local(p) | Source::Dir(p, _)) => Failure::from(e).host(p),
         _ => Failure::from(e).at(&f.path),
     };
     match &f.existing {
@@ -441,7 +441,7 @@ fn import(
 ) -> Result<(), Failure> {
     if staged.is_none() {
         // the import names the files of a directory by its real path
-        let real = fs::canonicalize(at).map_err(|e| Failure::from(e).local(at))?;
+        let real = fs::canonicalize(at).map_err(|e| Failure::from(e).host(at))?;
         shown.push((real.display().to_string(), at.display().to_string()));
     }
     // by the path inside what is imported
@@ -556,10 +556,10 @@ fn stage(source: &Source, at: &Path, path: &str) -> Result<(), Failure> {
             let linked = fs::metadata(p).is_ok_and(|m| m.is_file())
                 && fs::canonicalize(p).is_ok_and(|real| fs::hard_link(real, at).is_ok());
             if !linked {
-                let mut from = fs::File::open(p).map_err(|e| Failure::from(e).local(p))?;
+                let mut from = fs::File::open(p).map_err(|e| Failure::from(e).host(p))?;
                 let mut to =
                     fs::OpenOptions::new().write(true).create_new(true).open(at).map_err(|e| stage_failed(e, path))?;
-                io::copy(&mut from, &mut to).map_err(|e| Failure::from(e).local(p))?;
+                io::copy(&mut from, &mut to).map_err(|e| Failure::from(e).host(p))?;
             }
         }
         Source::Dir(_, entries) => {
@@ -675,12 +675,12 @@ pub fn get(c: &Container, file: &Path, a: &CpArgs, sources: &[&str], local: &str
     if named_dir && !into_dir {
         let bare = local.components().collect::<PathBuf>();
         return Err(match fs::symlink_metadata(&bare) {
-            Ok(_) => Failure::new(Code::NotAFolder, "is not a directory").local(&local),
-            Err(_) => Failure::new(Code::NotFound, "no such directory").local(&local),
+            Ok(_) => Failure::new(Code::NotAFolder, "is not a directory").host(&local),
+            Err(_) => Failure::new(Code::NotFound, "no such directory").host(&local),
         });
     }
     if sources.len() > 1 && !into_dir {
-        return Err(Failure::new(Code::NotAFolder, "is not a directory; several SRCs need one").local(&local));
+        return Err(Failure::new(Code::NotAFolder, "is not a directory; several SRCs need one").host(&local));
     }
     // everything is planned and checked before the first write
     let mut plan = Plan::default();
@@ -758,14 +758,14 @@ impl Plan {
             let key: Vec<String> =
                 target.components().map(|c| amqhora::portable_name_key(&c.as_os_str().to_string_lossy())).collect();
             if !seen.insert(key) {
-                return Err(Failure::new(ErrorCode::InvalidArgument, "is the target of two sources").local(target));
+                return Err(Failure::new(ErrorCode::InvalidArgument, "is the target of two sources").host(target));
             }
             if !is_dir && same_file(target, file) {
-                return Err(Failure::new(ErrorCode::SameFile, "is the container itself; nothing copied").local(target));
+                return Err(Failure::new(ErrorCode::SameFile, "is the container itself; nothing copied").host(target));
             }
             if !is_dir && side_file(target, file) {
                 return Err(
-                    Failure::new(ErrorCode::SameFile, "is a file of the container's own; nothing copied").local(target)
+                    Failure::new(ErrorCode::SameFile, "is a file of the container's own; nothing copied").host(target)
                 );
             }
             let exists = match fs::symlink_metadata(target) {
@@ -773,7 +773,7 @@ impl Plan {
                 Err(_) => false,
             };
             if exists {
-                return Err(Failure::new(ErrorCode::Exists, "exists").local(target));
+                return Err(Failure::new(ErrorCode::Exists, "exists").host(target));
             }
         }
         Ok(())
@@ -843,7 +843,7 @@ impl Writing {
         };
         for dir in &plan.dirs {
             if let Some(at) = inside(&staged, dir) {
-                fs::create_dir(&at).map_err(|e| Failure::from(e).local(dir))?;
+                fs::create_dir(&at).map_err(|e| Failure::from(e).host(dir))?;
                 staged.insert(dir.clone(), at);
             } else if !dir.is_dir() {
                 let at = temporary_next_to(dir, |p| fs::create_dir(p))?;
@@ -874,11 +874,11 @@ impl Writing {
     fn place(&mut self, force: bool) -> Result<(), Failure> {
         let mut folders = Vec::new();
         for (at, target, is_dir) in std::mem::take(&mut self.placing) {
-            let fail = |e: io::Error| Failure::from(e).local(&target);
+            let fail = |e: io::Error| Failure::from(e).host(&target);
             let exists = fs::symlink_metadata(&target).is_ok();
             if exists && (is_dir || !force) {
                 self.placing.push((at, target.clone(), is_dir));
-                return Err(Failure::new(ErrorCode::Exists, "exists").local(&target));
+                return Err(Failure::new(ErrorCode::Exists, "exists").host(&target));
             }
             let moved = if exists {
                 keep_mode(&target, &at).and_then(|()| fs::rename(&at, &target))
@@ -903,7 +903,7 @@ impl Writing {
             folders.push(target);
         }
         for target in &folders {
-            sync_folder_of(target).map_err(|e| Failure::from(e).local(target))?;
+            sync_folder_of(target).map_err(|e| Failure::from(e).host(target))?;
         }
         Ok(())
     }
@@ -981,10 +981,9 @@ fn same_name(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
 fn write_local(c: &Container, n: &Node, at: &Path) -> Result<u64, Failure> {
     let mut r = c.open_reader(n.id, ReadOptions::new())?;
     let file = fs::OpenOptions::new().write(true).create(true).truncate(true).open(at);
-    let mut file = file.map_err(|e| Failure::from(e).local(at))?;
+    let mut file = file.map_err(|e| Failure::from(e).host(at))?;
     let copied = io::copy(&mut r, &mut file).and_then(|size| file.sync_all().map(|_| size));
-    copied
-        .map_err(|e| if amqhora::Error::from_io(&e).is_some() { Failure::from(e) } else { Failure::from(e).local(at) })
+    copied.map_err(|e| if amqhora::Error::from_io(&e).is_some() { Failure::from(e) } else { Failure::from(e).host(at) })
 }
 
 /// Gives `written` the permission bits of `target` if it exists (on Unix).
@@ -1033,8 +1032,8 @@ pub fn temporary_next_to<T>(target: &Path, create: impl Fn(&Path) -> io::Result<
         match create(&candidate) {
             Ok(_) => return Ok(candidate),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(Failure::from(e).local(target)),
+            Err(e) => return Err(Failure::from(e).host(target)),
         }
     }
-    Err(Failure::from(io::Error::new(io::ErrorKind::AlreadyExists, "no free temporary name")).local(target))
+    Err(Failure::from(io::Error::new(io::ErrorKind::AlreadyExists, "no free temporary name")).host(target))
 }

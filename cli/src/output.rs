@@ -203,6 +203,13 @@ impl Failure {
         self
     }
 
+    /// The same failure, with a path on the host in front of the message,
+    /// written as the command line takes it (`host:PATH`).
+    pub fn host(mut self, path: &std::path::Path) -> Failure {
+        self.message = format!("host:{}: {}", path.display(), self.message);
+        self
+    }
+
     /// The same failure with every node ID in its message replaced by the
     /// node's path (`/` for the root), which says more to a person: the
     /// subject the library named, and any other ID of a node the message

@@ -379,6 +379,61 @@ void main() {
       expect(paths(reopened, 'ghost'), isEmpty);
     });
 
+    // A container opened read-only searches an index of its own in a
+    // temporary database: the same hits in the same order as a read-write
+    // open, the file unchanged, the file's own cache_search (forged and
+    // damaged here) never read, and a change by another connection found by
+    // the next search.
+    test('a read-only container searches an index of its own', () {
+      final path = p.join(dir.path, 's.amqhora');
+      final c = createContainer(path);
+      final docs = c.createFolder('Docs');
+      c.nodeProperties.set(docs, propertyTitle, 'Quarterly papers');
+      final f = c.createFile('report.txt', into: docs, content: bytes('quarterly figures'), mediaType: 'text/plain');
+      final g = c.createFile(
+        'notes.md',
+        into: docs,
+        content: bytes('figures, more figures and a report'),
+        mediaType: 'text/markdown',
+      );
+      const queries = ['figures', 'quarterly', 'report OR papers', 'fig*', 'title: papers'];
+      List<String> hits(AmqhoraContainer c, String query) => [
+        for (final h in c.search.query(query)) '${h.node} ${h.version} ${h.path} ${h.snippet}',
+      ];
+      final expected = [for (final q in queries) hits(c, q)];
+      c.close();
+      rawSql(
+        path,
+        "INSERT INTO cache_search (name, node_id) VALUES ('ghost', x'0000000000000000000000000000dead'); "
+        "UPDATE cache_search SET name = 'ghost' WHERE name = 'report.txt'; "
+        "UPDATE cache_search_data SET block = x'ffffffffffffffff' WHERE id > 1",
+      );
+      final before = File(path).readAsBytesSync();
+
+      var r = openContainer(path, readOnly: true);
+      for (final (i, q) in queries.indexed) {
+        expect(hits(r, q), expected[i], reason: q);
+      }
+      expect(paths(r, 'ghost'), isEmpty);
+      r.search.refresh();
+      expect(() => r.search.drop(), throwsA(isA<SqliteException>().having((e) => e.resultCode, 'resultCode', 8)));
+      expect(paths(r, 'quarterly')..sort(), ['Docs', 'Docs/report.txt']);
+      r.close();
+      expect(File(path).readAsBytesSync(), before, reason: 'a read-only search wrote the file');
+
+      r = openContainer(path, readOnly: true);
+      addTearDown(r.close);
+      expect(paths(r, 'figures')..sort(), ['Docs/notes.md', 'Docs/report.txt']);
+      final w = openContainer(path);
+      w.rename(f, 'summary.txt');
+      w.write(g, bytes('nothing left'), mediaType: 'text/plain');
+      w.trash.delete(docs);
+      w.createFile('new.txt', content: bytes('fresh figures'), mediaType: 'text/plain');
+      w.close();
+      expect(paths(r, 'figures'), ['new.txt']);
+      expect(paths(r, 'summary'), isEmpty);
+    });
+
     test('a clean copy leaves the index out', () {
       final c = memory();
       c.write(c.createFile('secret.txt'), bytes('password hunter2'), mediaType: 'text/plain');

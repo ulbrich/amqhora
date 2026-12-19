@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
 
 	"modernc.org/sqlite"
@@ -169,20 +171,77 @@ func TestReadOnlyCloseLeavesWALAlone(t *testing.T) {
 	}
 }
 
-// Search refreshes its index first, also on a connection that has not
-// written it yet, which a read-only container cannot.
+// A container opened read-only searches an index of its own in a temporary
+// database: the same hits in the same order as a read-write open, the file
+// unchanged, the file's own cache_search (forged and damaged here) never
+// read, and a change by another connection found by the next search.
 func TestReadOnlySearch(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "s.amqhora")
 	c := must[*amqhora.Container](t)(amqhora.Create(ctx, path))
-	must[amqhora.ID](t)(c.CreateFile(ctx, amqhora.RootID, "notes"))
-	must[[]amqhora.SearchHit](t)(c.Search().Query(ctx, "notes", 10))
-	check(t, c.Close())
-	r := must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.ReadOnly()))
-	defer r.Close()
-	if _, err := r.Search().Query(ctx, "notes", 10); !readOnlyError(err) {
-		t.Fatalf("search: %v", err)
+	docs := must[amqhora.ID](t)(c.CreateFolder(ctx, amqhora.RootID, "Docs"))
+	check(t, c.NodeProperties().Set(ctx, docs, amqhora.PropertyTitle, "Quarterly papers"))
+	f := must[amqhora.ID](t)(c.CreateFile(ctx, docs, "report.txt"))
+	must[amqhora.ID](t)(c.Write(ctx, f, amqhora.Bytes([]byte("quarterly figures")), amqhora.WithMediaType("text/plain")))
+	g := must[amqhora.ID](t)(c.CreateFile(ctx, docs, "notes.md"))
+	must[amqhora.ID](t)(c.Write(ctx, g, amqhora.Bytes([]byte("figures, more figures and a report")),
+		amqhora.WithMediaType("text/markdown")))
+	queries := []string{"figures", "quarterly", "report OR papers", "fig*", "title: papers"}
+	var expected [][]amqhora.SearchHit
+	for _, q := range queries {
+		expected = append(expected, must[[]amqhora.SearchHit](t)(c.Search().Query(ctx, q, amqhora.DefaultSearchLimit)))
 	}
+	check(t, c.Close())
+	rawSQL(t, path, "INSERT INTO cache_search (name, node_id) VALUES ('ghost', x'0000000000000000000000000000dead'); "+
+		"UPDATE cache_search SET name = 'ghost' WHERE name = 'report.txt'; "+
+		"UPDATE cache_search_data SET block = x'ffffffffffffffff' WHERE id > 1")
+	before := must[[]byte](t)(os.ReadFile(path))
+
+	r := must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.ReadOnly()))
+	for i, q := range queries {
+		if got := must[[]amqhora.SearchHit](t)(r.Search().Query(ctx, q, amqhora.DefaultSearchLimit)); !reflect.DeepEqual(got, expected[i]) {
+			t.Fatalf("%s: got %+v, want %+v", q, got, expected[i])
+		}
+	}
+	if got := searchPaths(t, r, "ghost"); len(got) != 0 {
+		t.Fatalf("ghost: got %v", got)
+	}
+	check(t, r.Search().Refresh(ctx))
+	if err := r.Search().Drop(ctx); !readOnlyError(err) {
+		t.Fatalf("Drop: %v", err)
+	}
+	if got := sorted(searchPaths(t, r, "quarterly")); !reflect.DeepEqual(got, []string{"Docs", "Docs/report.txt"}) {
+		t.Fatalf("quarterly: got %v", got)
+	}
+	check(t, r.Close())
+	if !bytes.Equal(must[[]byte](t)(os.ReadFile(path)), before) {
+		t.Fatal("a read-only search wrote the file")
+	}
+
+	r = must[*amqhora.Container](t)(amqhora.Open(ctx, path, amqhora.ReadOnly()))
+	defer r.Close()
+	if got := sorted(searchPaths(t, r, "figures")); !reflect.DeepEqual(got, []string{"Docs/notes.md", "Docs/report.txt"}) {
+		t.Fatalf("figures: got %v", got)
+	}
+	w := must[*amqhora.Container](t)(amqhora.Open(ctx, path))
+	check(t, w.Rename(ctx, f, "summary.txt"))
+	must[amqhora.ID](t)(w.Write(ctx, g, amqhora.Bytes([]byte("nothing left")), amqhora.WithMediaType("text/plain")))
+	check(t, w.Trash().Delete(ctx, docs))
+	h := must[amqhora.ID](t)(w.CreateFile(ctx, amqhora.RootID, "new.txt"))
+	must[amqhora.ID](t)(w.Write(ctx, h, amqhora.Bytes([]byte("fresh figures")), amqhora.WithMediaType("text/plain")))
+	check(t, w.Close())
+	if got := searchPaths(t, r, "figures"); !reflect.DeepEqual(got, []string{"new.txt"}) {
+		t.Fatalf("after the change: got %v", got)
+	}
+	if got := searchPaths(t, r, "summary"); len(got) != 0 {
+		t.Fatalf("summary: got %v", got)
+	}
+}
+
+// sorted returns s sorted.
+func sorted(s []string) []string {
+	slices.Sort(s)
+	return s
 }
 
 // PRAGMA quick_check, which open runs, checks CHECK constraints only on a

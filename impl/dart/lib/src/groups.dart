@@ -138,7 +138,10 @@ final class AmqhoraExtensions {
 /// query. The library keeps nothing up to date while writing: a search first
 /// brings the index up to date. Sealed names and content, and nodes in the
 /// trash, are never indexed. The index is plain text in the file: share a
-/// container with [AmqhoraMaintenance.cleanCopy], which leaves it out.
+/// container with [AmqhoraMaintenance.cleanCopy], which leaves it out. On a
+/// connection that refuses writes (`PRAGMA query_only`, as [openContainer]
+/// sets with `readOnly`) the index is in a temporary database of its own
+/// instead, and the file's is never read.
 final class AmqhoraSearch {
   const AmqhoraSearch._(this._c);
 
@@ -156,7 +159,8 @@ final class AmqhoraSearch {
   /// by itself; [refresh] lets an app do it at a time of its choosing.
   void refresh() => _c._refreshSearch();
 
-  /// Removes the index from the file; the next search builds it again.
+  /// Removes the index from the file; the next search builds it again. On a
+  /// connection that refuses writes it fails as every write does.
   void drop() => _c._dropSearch();
 }
 

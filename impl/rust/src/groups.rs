@@ -43,8 +43,9 @@ pub struct Extensions<'a> {
 /// library keeps nothing up to date while writing, a search first brings it
 /// up to date. Sealed names and content, and nodes in the trash, are never
 /// indexed. The index is plain text in the file: share a container with
-/// [`Maintenance::clean_copy`], which leaves it out. Made by
-/// [`Container::search`].
+/// [`Maintenance::clean_copy`], which leaves it out. A container opened
+/// read-only keeps its index in a temporary database of its own instead,
+/// and never reads the file's. Made by [`Container::search`].
 #[derive(Clone, Copy, Debug)]
 pub struct Search<'a> {
     pub(crate) c: &'a Container,

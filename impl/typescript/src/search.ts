@@ -2,11 +2,12 @@
 // over names, the node properties title, description, purpose and tags, and
 // the content of text files. Sealed names and content and nodes in the trash
 // are never indexed. A search first brings the index up to date, in the same
-// write transaction as the query.
+// transaction as the query.
 
+import { DatabaseSync } from "node:sqlite";
 import { type Core, idOf, idOrNull } from "./core.ts";
 import { readBlob } from "./content.ts";
-import { decodeUtf8, decodeUtf8Lossy, sqliteCode } from "./db.ts";
+import { Db, decodeUtf8, decodeUtf8Lossy, sqliteCode } from "./db.ts";
 import { fail } from "./errors.ts";
 import { Id } from "./id.ts";
 import { validOrEmpty } from "./metadata.ts";
@@ -43,7 +44,10 @@ const shadowTables = [
   "cache_search_config",
 ];
 
-/** What this connection knows of the index: trusted only if it made or refreshed it and nobody wrote since. */
+/**
+ * What this connection knows of the index: the PRAGMA data_version at which it last made or refreshed it, if nobody
+ * wrote since.
+ */
 const trust = new WeakMap<Core, bigint>();
 
 interface Doc {
@@ -124,13 +128,16 @@ function searchContent(c: Core, d: Doc): string {
   return decodeUtf8(readBlob(c, v)) ?? "";
 }
 
-/** Writes the rows that differ from what should be indexed; not incremental: the table is empty. */
-function updateSearch(c: Core, incremental: boolean): void {
+/**
+ * Writes the rows of the cache_search of index that differ from what should be indexed; not incremental: the table is
+ * empty.
+ */
+function updateSearch(c: Core, index: Db, incremental: boolean): void {
   const want = searchDocs(c);
   const have = new Map<string, Doc>();
   const extra: number[] = [];
   if (incremental) {
-    for (const r of c.db.all(
+    for (const r of index.all(
       "SELECT rowid, node_id, version_id, name, title, description, purpose, tags FROM cache_search",
     )) {
       const node = r.node_id;
@@ -152,12 +159,12 @@ function updateSearch(c: Core, incremental: boolean): void {
       });
     }
   }
-  for (const rowid of extra) c.db.run("DELETE FROM cache_search WHERE rowid = ?", rowid);
+  for (const rowid of extra) index.run("DELETE FROM cache_search WHERE rowid = ?", rowid);
   for (const [key, d] of want) {
     const old = have.get(key);
     if (old !== undefined && sameRow(old, d)) continue;
     if (old !== undefined && sameVersion(old.version, d.version)) {
-      c.db.run(
+      index.run(
         "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ? WHERE rowid = ?",
         d.name,
         d.title,
@@ -170,7 +177,7 @@ function updateSearch(c: Core, incremental: boolean): void {
     }
     const content = searchContent(c, d);
     if (old !== undefined) {
-      c.db.run(
+      index.run(
         "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ?, content = ?, version_id = ? " +
           "WHERE rowid = ?",
         d.name,
@@ -184,7 +191,7 @@ function updateSearch(c: Core, incremental: boolean): void {
       );
       continue;
     }
-    c.db.run(
+    index.run(
       "INSERT INTO cache_search (name, title, description, purpose, tags, content, node_id, version_id) " +
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       d.name,
@@ -200,14 +207,20 @@ function updateSearch(c: Core, incremental: boolean): void {
 }
 
 /**
- * Brings cache_search up to date, then runs `then`, in one write
- * transaction. An index this connection did not make or refresh, with other
- * SQL, or that another connection may have written since (PRAGMA
- * data_version) is dropped and built anew, so a damaged table in someone
- * else's file is never read. If `then` fails, the refresh is rolled back too.
+ * Brings the search index up to date, then runs `then` with the connection that holds it, in the same transaction. If
+ * `then` fails, the refresh is rolled back too.
+ *
+ * On a container that may be written, the index is cache_search in the file, brought up to date in one write
+ * transaction. An index this connection did not make or refresh, with other SQL, or that another connection may have
+ * written since (PRAGMA data_version) is dropped and built anew, so a damaged table in someone else's file is never
+ * read.
+ *
+ * On a container opened read-only, the index is cache_search in a temporary database of its own (Core.searchIndex),
+ * so the file is never written and its own cache_search never read; see refreshPrivateSearch.
  */
-function refreshSearch<T>(c: Core, then: () => T): T {
+function refreshSearch<T>(c: Core, then: (index: Db) => T): T {
   c.enter();
+  if (c.readOnly) return refreshPrivateSearch(c, then);
   const trustedAt = trust.get(c);
   trust.delete(c);
   let version = 0n;
@@ -219,12 +232,55 @@ function refreshSearch<T>(c: Core, then: () => T): T {
       dropSearch(c);
       c.db.exec(searchDdl);
     }
-    updateSearch(c, trusted);
-    return then();
+    updateSearch(c, c.db, trusted);
+    return then(c.db);
   });
   // commits of this connection do not change data_version
   trust.set(c, version);
   return result;
+}
+
+/**
+ * refreshSearch on a container opened read-only. The temporary database is opened by the first search; the index in
+ * it is brought up to date in a read transaction of the container whenever PRAGMA data_version shows that another
+ * connection committed. Nothing else writes it, so it is updated row by row, never rebuilt.
+ */
+function refreshPrivateSearch<T>(c: Core, then: (index: Db) => T): T {
+  const index = (c.searchIndex ??= openSearchIndex());
+  const currentAt = trust.get(c);
+  trust.delete(c);
+  let version = 0n;
+  const result = c.transaction(false, () => {
+    version = BigInt(c.db.value("PRAGMA data_version") as number);
+    index.exec("BEGIN");
+    let committed = false;
+    try {
+      if (currentAt !== version) updateSearch(c, index, true);
+      const result = then(index);
+      index.exec("COMMIT");
+      committed = true;
+      return result;
+    } finally {
+      if (!committed && index.inTransaction) index.exec("ROLLBACK");
+    }
+  });
+  trust.set(c, version);
+  return result;
+}
+
+/**
+ * A temporary database with an empty cache_search. Its empty name makes SQLite keep it in memory and spill it to a
+ * temporary file of its own.
+ */
+function openSearchIndex(): Db {
+  const db = new Db(new DatabaseSync(""));
+  try {
+    db.exec(searchDdl);
+    return db;
+  } catch (e) {
+    db.close();
+    throw e;
+  }
 }
 
 /** search: INVALID_QUERY for a blank query, one over 4,096 bytes, a limit outside 1 to 1,000, or one FTS5 refuses. */
@@ -238,14 +294,12 @@ export function search(c: Core, query: string, limit: number): SearchHit[] {
     fail("INVALID_QUERY", `a query has 1 to ${maxQueryBytes} bytes and is not blank`);
   if (!Number.isInteger(limit) || limit < 1 || limit > maxSearchLimit)
     fail("INVALID_QUERY", `the limit ${limit} is not between 1 and ${maxSearchLimit}`);
-  return refreshSearch(c, () => {
+  return refreshSearch(c, (index) => {
     let rows;
     try {
-      rows = c.db.all(
-        "WITH hits AS (SELECT node_id, version_id, snippet(cache_search, -1, '[', ']', '…', 10) AS snip, rank " +
-          "FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?) " +
-          "SELECT h.node_id, h.version_id, CAST(l.path AS BLOB) AS path, CAST(h.snip AS BLOB) AS snip " +
-          "FROM hits h JOIN live_nodes l ON l.id = h.node_id ORDER BY h.rank, h.node_id",
+      rows = index.all(
+        "SELECT node_id, version_id, CAST(snippet(cache_search, -1, '[', ']', '…', 10) AS BLOB) AS snip " +
+          "FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?",
         query,
         limit,
       );
@@ -253,12 +307,19 @@ export function search(c: Core, query: string, limit: number): SearchHit[] {
       if (sqliteCode(e) === 1) fail("INVALID_QUERY", "SQLite refuses the query", e);
       throw e;
     }
-    return rows.map((r) => ({
-      node: idOf(r.node_id ?? null),
-      version: idOrNull(r.version_id ?? null),
-      path: r.path === null ? "" : decodeUtf8Lossy(r.path as Uint8Array),
-      snippet: r.snip === null ? "" : decodeUtf8Lossy(r.snip as Uint8Array),
-    }));
+    const hits: SearchHit[] = [];
+    for (const r of rows) {
+      const node = idOf(r.node_id ?? null);
+      const live = c.db.get("SELECT CAST(path AS BLOB) AS path FROM live_nodes WHERE id = ?", node.raw);
+      if (live === undefined) continue;
+      hits.push({
+        node,
+        version: idOrNull(r.version_id ?? null),
+        path: live.path === null ? "" : decodeUtf8Lossy(live.path as Uint8Array),
+        snippet: r.snip === null ? "" : decodeUtf8Lossy(r.snip as Uint8Array),
+      });
+    }
+    return hits;
   });
 }
 
@@ -267,7 +328,7 @@ export function refresh(c: Core): void {
   refreshSearch(c, () => undefined);
 }
 
-/** Removes the index from the file; the next search builds it again. */
+/** Removes the index from the file; the next search builds it again. On a container opened read-only it fails. */
 export function drop(c: Core): void {
   c.enter();
   trust.delete(c);

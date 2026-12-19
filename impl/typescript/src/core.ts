@@ -189,6 +189,11 @@ export class Core {
   calledFromCallback = false;
   /** The guard of the statements of a write's callback (guard.ts). */
   readonly guard: GuardState = { on: false, tables: new Set(), writes: false };
+  /**
+   * On a container opened read-only, the temporary database that holds the search index in place of the file's
+   * cache_search; opened by the first search (search.ts), closed with the container.
+   */
+  searchIndex: Db | null = null;
 
   constructor(db: Db, sources: Sources, path: string | null, readOnly: boolean, fullSync: boolean) {
     this.db = db;

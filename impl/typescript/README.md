@@ -111,9 +111,10 @@ milliseconds per commit, and other systems ignore it.
 `readOnly` opens the file in SQLite's read-only mode with `PRAGMA
 query_only` on, as `isReadOnly` tells: every change fails with node:sqlite's
 error (`attempt to write a readonly database`) before its own checks, also
-`maintenance.compact` and `search.query`, which brings its index up to date
-first, and the file is never written, not even its journal mode on close
-(rule R6). Its app connections are read-only too, and `openAppConnection({
+`maintenance.compact` and `search.drop`. `search.query` works, with its
+index in a temporary database of its own instead of the file's
+`cache_search`, closed with the container. The file is never written, not
+even its journal mode on close (rule R6). Its app connections are read-only too, and `openAppConnection({
 wal: true })` is an `InvalidArgumentError`. SQLite does not check CHECK
 constraints on a read-only connection, so such an open lets a row that breaks
 one through (rule R10); every read checks the values it takes from a row

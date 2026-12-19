@@ -1,0 +1,6 @@
+{
+  "name": "amqhora-bench",
+  "private": true,
+  "description": "The TypeScript benchmark program of Amqhora (../README.md); runs on the library's sources, no dependencies",
+  "type": "module"
+}

@@ -1,9 +1,9 @@
 # Benchmark
 
-The same workloads on the Dart, Go, Rust and Kotlin implementations of
-Amqhora, timed the same way; Elixir and TypeScript have no program yet. One
-small program per language runs one workload and prints the result as JSON;
-`run.sh` builds the programs, runs them and writes the report.
+The same workloads on the six implementations of Amqhora (Dart, Go, Rust,
+Kotlin, Elixir and TypeScript), timed the same way. One small program per
+language runs one workload and prints the result as JSON; `run.sh` builds
+the programs, runs them and writes the report.
 
 ## Run it
 
@@ -19,11 +19,11 @@ make bench          # build, run every workload 5 times, write results.md and re
 |---|---|---|
 | `BENCH_SCALE` | `1` | Factor for every count and size, e.g. `0.05` for a quick check |
 | `BENCH_RUNS` | `5` | Runs per workload and language |
-| `BENCH_LANGS` | `dart go rust kotlin` | Languages; one without a program is skipped |
+| `BENCH_LANGS` | `dart go rust kotlin elixir typescript` | Languages; one whose toolchain is missing is skipped |
 | `BENCH_DIR` | a new temporary folder | Where the containers of each run go |
 | `BENCH_OUT` | `bench/` | Where `results.md` and `results.json` go |
 | `BENCH_KEEP` | `0` | `1` keeps the containers and dumps afterwards |
-| `BENCH_WARM` | `5` | Repetitions in one JVM for the column *Kotlin warm*; `0` leaves it out |
+| `BENCH_WARM` | `5` | Repetitions in one JVM for the column *Kotlin warm*; `0` or `1` leaves it out |
 
 The full run needs about 1 GB of free disk space and Python 3. Run it on a
 quiet machine: other jobs distort the times.
@@ -39,18 +39,29 @@ quiet machine: other jobs distort the times.
 - The programs are built for speed: Rust with `--release`, Go with `go
   build`, Dart ahead of time with `dart build cli` (`dart compile exe` does not
   support the build hooks of `package:sqlite3`), Kotlin with Gradle's
-  `installDist` for the JVM.
+  `installDist` for the JVM, Elixir with `mix compile` in the `prod`
+  environment. TypeScript needs no build: Node runs the program and the
+  library's sources as they are, stripping the types.
 - Kotlin runs on a JVM, which compiles hot code while it runs. The column
   *Kotlin* is a new JVM per run, like the other languages: it includes the
   warm-up. The column *Kotlin warm* runs the workload 5 times in one JVM, each
   time in a new folder with new sources, and reports the last repetition: the
   figure of a long-running process. Its results are checked like any other
   language's.
-- The JVM gets fixed flags (`kotlin/out/bench`): `-Xms2g -Xmx2g
+- The JVM is the JDK 21 that Gradle compiles the program with (its
+  toolchain), whatever `java` comes first on `PATH`. It gets fixed flags
+  (`kotlin/out/bench`): `-Xms2g -Xmx2g
   -XX:+AlwaysPreTouch` (a fixed heap, touched before the run, so that neither
   growing the heap nor first page faults land in a timed phase), the G1
   collector as by default. JVM start-up is never timed: timing starts in the
   program, like in the others.
+- Elixir runs on the BEAM, started by `elixir/out/bench` without Mix, with
+  the compiled applications on its path (`ERL_LIBS`) and the VM's default
+  flags. Every call goes to the container's own process, as in an app.
+  TypeScript runs on Node with its default flags and the synchronous API
+  (`Container`), as the other programs use theirs. Both are a new process per
+  run, like Kotlin's column: BEAM and Node start-up are never timed, the JIT
+  warm-up of both is.
 - Containers live on disk, with each library's defaults: every operation is
   its own transaction, synced to disk.
 
@@ -101,10 +112,16 @@ rounded.
 | `go/` | Go, `main.go`, depends on `../../impl/go` |
 | `rust/` | Rust, `src/main.rs`, depends on `../../impl/rust` |
 | `kotlin/` | Kotlin, `src/main/kotlin/Bench.kt`, depends on `../../impl/kotlin` (an included Gradle build) |
+| `elixir/` | Elixir, `lib/bench.ex`, depends on `../../impl/elixir` (a Mix path dependency) |
+| `typescript/` | TypeScript, `bench.ts`, imports `../../impl/typescript/src` |
 
 Each folder has a `build.sh` that builds the program into `out/bench` and
 writes the toolchain's version to `out/version.txt`. Exit code 3 means the
-language is not available, and `run.sh` skips it. The program is called as
+language is not available, and `run.sh` skips it: no toolchain, for Elixir
+also no C compiler (the library builds a NIF), for TypeScript a Node older
+than 26. The Elixir build goes where Mix puts it: `elixir/_build`, or below
+`MIX_BUILD_ROOT` if that is set; `out/bench` points at it. The program is
+called as
 
 ```sh
 out/bench [-scale f] [-dump file] <workload> <empty folder>
@@ -122,7 +139,8 @@ line by line and keep every detail of "Every language does the same".
 ## Findings
 
 From the run of 10 December 2026 in `results.md` (Linux VM on Apple Silicon,
-mains power, nothing else running). A peak is a median more than 3× that of
+mains power, nothing else running), which had no Elixir and TypeScript
+programs yet. A peak is a median more than 3× that of
 the fastest language. **There is none.**
 
 **The largest ratios, all below 3×:**

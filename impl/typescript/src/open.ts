@@ -399,6 +399,8 @@ export function closeCore(c: Core): void {
   c.closed = true;
   c.key?.wipe();
   c.key = null;
+  c.searchIndex?.close();
+  c.searchIndex = null;
   c.db.close();
   if (c.path !== null && !c.readOnly) switchFromWal(c.path);
 }

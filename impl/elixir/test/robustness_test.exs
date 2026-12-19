@@ -5,7 +5,11 @@ defmodule Amqhora.RobustnessTest do
   # app's own connection (Go's faults_internal_test.go, robustness_test.go,
   # hardening_test.go, labels_internal_test.go; TypeScript's
   # robustness.test.ts).
-  use ExUnit.Case, async: true
+  # Runs on its own, after the other modules: its tests do thousands of
+  # SQLite calls each, and exqlite runs every call on a dirty scheduler, so
+  # beside the other modules on a busy machine they starved past ExUnit's
+  # 60 seconds.
+  use ExUnit.Case, async: false
 
   alias Amqhora.{Container, Encryption, Error, ID, Testing, Trash}
 

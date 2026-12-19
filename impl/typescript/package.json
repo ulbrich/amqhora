@@ -3,6 +3,21 @@
   "version": "0.1.0-dev.1",
   "description": "Amqhora: a tree of folders and versioned files in one SQLite database",
   "license": "MIT OR Apache-2.0",
+  "author": "Jan Ulbrich <jan@ulbrich.net>",
+  "homepage": "https://amqhora.org",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ulbrich/amqhora.git",
+    "directory": "impl/typescript"
+  },
+  "bugs": "https://github.com/ulbrich/amqhora/issues",
+  "keywords": [
+    "amqhora",
+    "sqlite",
+    "file-format",
+    "versioning",
+    "container"
+  ],
   "type": "module",
   "engines": {
     "node": ">=26"
@@ -19,7 +34,9 @@
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

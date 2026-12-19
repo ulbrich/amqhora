@@ -531,7 +531,7 @@ func writeNewFile(target string, item exportItem) error {
 		return err
 	})
 	if err == nil {
-		err = f.Sync()
+		err = syncFile(f)
 	}
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err

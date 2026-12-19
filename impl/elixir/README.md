@@ -166,8 +166,10 @@ SQLite's read-only mode and `query_only`, so every write fails with
 `Amqhora.SQLiteError` (`Amqhora.SQLiteError.read_only?/1` is true) before
 its own checks, and the file is never written. A streamed write fails so
 before it reads its source, an import before it checks its destination or
-reads its archive or folder, and `Amqhora.Search.query/3` too, as it
-brings its index up to date first; `compact` fails like any other write.
+reads its archive or folder; `compact` and `Amqhora.Search.drop/1` fail
+like any other write. `Amqhora.Search.query/3` works: it keeps its index in
+a temporary database of its own instead of the file's `cache_search`,
+closed with the container.
 A container opened read-only passes `open` even with a row that breaks a
 CHECK constraint, because SQLite checks them only on a connection that may
 write (R10). Every read checks the values it decodes against the schema

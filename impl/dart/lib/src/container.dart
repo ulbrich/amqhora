@@ -249,6 +249,16 @@ final class AmqhoraContainer {
   /// this connection; `null` if the index is not trusted.
   int? _searchTrustedVersion;
 
+  /// On a connection that refuses writes (`PRAGMA query_only`, as
+  /// [openContainer] sets with `readOnly`), the temporary database that
+  /// holds the search index in place of the file's `cache_search`; opened by
+  /// the first search, closed with the container.
+  Database? _searchIndex;
+
+  /// `PRAGMA data_version` when [_searchIndex] was last brought up to date;
+  /// `null` if it was not.
+  int? _searchIndexVersion;
+
   /// What the format records about this container. It never changes.
   final ContainerInfo info;
 
@@ -618,6 +628,8 @@ final class AmqhoraContainer {
     _keyHeld?.wipe();
     _keyHeld = null;
     _clearStatements();
+    _searchIndex?.close();
+    _searchIndex = null;
     final file = _ownsDatabase && !_queryOnly(_database) ? _fileOf(_database) : null;
     if (_ownsDatabase) _database.close();
     if (file != null) _switchFromWal(file);

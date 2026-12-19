@@ -228,7 +228,7 @@ example-test: example-get ## Run the example app's tests, including the check th
 example-container: example-get ## Rewrite the example app's bundled container after changing lib/src/example_content.dart
 	cd impl/dart/example && dart run tool/build_example_container.dart
 
-bench-build: ## Build the benchmark programs in bench/: Dart ahead of time, Go, Rust with --release
+bench-build: ## Build the benchmark programs in bench/: Dart ahead of time, Go, Rust with --release, Kotlin for the JVM, Elixir in the prod environment; TypeScript runs from its sources
 	bench/run.sh --build-only
 
 bench: ## Run the benchmark on every implementation and write bench/results.md (BENCH_SCALE, BENCH_RUNS, ...: bench/README.md); not part of check
@@ -242,7 +242,8 @@ clean: ## Remove build outputs and caches: Lean's .lake, Dart's .dart_tool, Rust
 	rm -rf impl/dart/.dart_tool
 	rm -rf impl/rust/target cli/target amqhorad/target
 	rm -rf impl/kotlin/build impl/kotlin/.gradle impl/kotlin/.kotlin
-	rm -rf bench/dart/out bench/dart/.dart_tool bench/go/out bench/rust/out bench/rust/target bench/kotlin/out
+	rm -rf bench/dart/out bench/dart/.dart_tool bench/go/out bench/rust/out bench/rust/target bench/kotlin/out bench/kotlin/build bench/kotlin/.gradle bench/kotlin/.kotlin
+	rm -rf bench/elixir/out bench/elixir/_build bench/elixir/deps bench/typescript/out
 	rm -rf coverage
 	rm -rf impl/dart/example/.dart_tool impl/dart/example/build impl/dart/example/.flutter-plugins-dependencies
 	rm -rf impl/dart/example/macos/Flutter/ephemeral impl/dart/example/ios/Flutter/ephemeral \

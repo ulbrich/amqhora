@@ -121,4 +121,14 @@ fn messages_show_host_paths_as_given() {
     std::fs::copy(&other.file, e.path("other.amqhora")).unwrap();
     let m = e.fails_here(&["merge", "host:other.amqhora"], "OTHER_CONTAINER");
     assert!(m.starts_with("amqhora: OTHER_CONTAINER: host:other.amqhora: "), "{m}");
+    // cp and mv name host paths with host: too, as given
+    e.local("out/a.txt", b"there");
+    let m = e.fails_here(&["cp", "/Docs/a.txt", "host:out/a.txt"], "EXISTS");
+    assert!(m.starts_with("amqhora: EXISTS: host:out/a.txt: "), "{m}");
+    let m = e.fails_here(&["cp", "/Docs/a.txt", "/top.bin", "host:out/a.txt"], "NOT_A_FOLDER");
+    assert!(m.starts_with("amqhora: NOT_A_FOLDER: host:out/a.txt: "), "{m}");
+    let m = e.fails_here(&["cp", "host:out", "/Docs/"], "IS_A_FOLDER");
+    assert!(m.starts_with("amqhora: IS_A_FOLDER: host:out: "), "{m}");
+    let m = e.fails_here(&["cp", "host:missing.txt", "/Docs/"], "IO");
+    assert!(m.starts_with("amqhora: IO: host:missing.txt: "), "{m}");
 }

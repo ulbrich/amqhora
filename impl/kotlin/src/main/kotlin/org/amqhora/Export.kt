@@ -1,8 +1,7 @@
 package org.amqhora
 
+import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.FileSystems
 import java.nio.file.FileVisitResult
@@ -157,14 +156,17 @@ private fun removeTree(dir: Path) {
     }
 }
 
-/** Writes what [content] passes to its argument, piece by piece, to [path], which must not exist, and syncs it. */
+/**
+ * Writes what [content] passes to its argument, piece by piece, to [path], which must not exist, and syncs it with a
+ * plain fsync. On macOS `FileChannel.force` also empties the drive's cache (`F_FULLFSYNC`), about 4 ms a file, also
+ * with `fullSync`: an export is a copy, and a power failure costs at most the copy, never the container's data.
+ * `FileDescriptor.sync` is the plain one. The file is made first, so that a clash still fails.
+ */
 private fun writeNew(path: Path, content: ((ByteArray) -> Unit) -> Unit) {
-    FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW).use { ch ->
-        content { piece ->
-            val buf = ByteBuffer.wrap(piece)
-            while (buf.hasRemaining()) ch.write(buf)
-        }
-        ch.force(true)
+    Files.createFile(path)
+    FileOutputStream(path.toFile()).use { out ->
+        content { piece -> out.write(piece) }
+        out.fd.sync()
     }
 }
 

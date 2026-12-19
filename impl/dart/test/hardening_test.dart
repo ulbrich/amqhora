@@ -795,8 +795,10 @@ void main() {
       expect(r.read(f), bytes('text'));
       // before the checks: an invalid name is no INVALID_NAME here
       expect(() => r.rename(f, ''), throwsA(isA<SqliteException>()));
-      // the search writes its index; repairing and compacting write too
-      expect(() => r.search.query('text'), throwsA(isA<SqliteException>()));
+      // the search builds an index of its own, outside the file; dropping
+      // the file's index, repairing and compacting write
+      expect(r.search.query('text').single.node, f);
+      expect(() => r.search.drop(), throwsA(isA<SqliteException>()));
       expect(() => r.maintenance.repair(), throwsA(isA<SqliteException>()));
       expect(() => r.maintenance.compact(), throwsA(isA<SqliteException>()));
       expect(r.maintenance.check(), isEmpty);

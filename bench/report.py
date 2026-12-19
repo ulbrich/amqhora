@@ -33,9 +33,10 @@ WORKLOADS = [
     ("open", "11"),
     ("check", "12"),
 ]
-LANGS = ["dart", "go", "rust", "kotlin", "kotlin-warm"]
+LANGS = ["dart", "go", "rust", "kotlin", "kotlin-warm", "elixir", "typescript"]
 # Column titles; kotlin-warm is Kotlin's figure after warm-up in one JVM (run.sh, BENCH_WARM).
-TITLES = {"dart": "Dart", "go": "Go", "rust": "Rust", "kotlin": "Kotlin", "kotlin-warm": "Kotlin warm"}
+TITLES = {"dart": "Dart", "go": "Go", "rust": "Rust", "kotlin": "Kotlin", "kotlin-warm": "Kotlin warm",
+          "elixir": "Elixir", "typescript": "TypeScript"}
 # Phases reported with throughput.
 THROUGHPUT = {"large"}
 
@@ -153,7 +154,15 @@ def machine():
     for line in read_text("/proc/meminfo").splitlines():
         if line.startswith("MemTotal:"):
             mem = int(line.split()[1]) * 1024
+    if mem is None and platform.system() == "Darwin":
+        try:
+            import subprocess
+            mem = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout)
+        except (OSError, ValueError):
+            pass
     os_name = platform.platform()
+    if platform.system() == "Darwin" and platform.mac_ver()[0]:
+        os_name = f"macOS {platform.mac_ver()[0]}"
     for line in read_text("/etc/os-release").splitlines():
         if line.startswith("PRETTY_NAME="):
             os_name = line.split("=", 1)[1].strip('"') + f", kernel {platform.release()}"
@@ -219,7 +228,7 @@ def write(raw, outdir):
     md.append(f"{meta['date']}; scale {scale}, {runs} runs per workload.")
     md.append("")
     md.append(f"- Machine: {m['cpu']} ({m['arch']}), {m['cores']} cores, "
-              f"{m['memory_gib']} GiB RAM; {m['os']}")
+              f"{m['memory_gib'] or '?'} GiB RAM; {m['os']}")
     md.append("- Toolchains: " + "; ".join(f"{TITLES.get(l, l)}: {v}" for l, v in meta["toolchains"].items()
                                            if l != "kotlin-warm"))
     md.append("")

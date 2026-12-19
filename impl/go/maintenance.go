@@ -453,7 +453,12 @@ func (g Maintenance) Compact(ctx context.Context) (int64, error) {
 
 // eachRow runs query and calls f for each row.
 func (c *Container) eachRow(ctx context.Context, query string, args []any, f func(*sql.Rows) error) error {
-	rows, done, err := c.conn.query(ctx, query, args...)
+	return eachRow(ctx, c.conn, query, args, f)
+}
+
+// eachRow runs query on conn and calls f for each row.
+func eachRow(ctx context.Context, conn *dbConn, query string, args []any, f func(*sql.Rows) error) error {
+	rows, done, err := conn.query(ctx, query, args...)
 	if err != nil {
 		return err
 	}

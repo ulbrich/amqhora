@@ -313,6 +313,56 @@ fn search_index_written_by_another_connection_is_rebuilt() {
     assert_eq!(search_paths(&c, "report").len(), 1);
 }
 
+// A container opened read-only searches an index of its own in a temporary
+// database: the same hits in the same order as a read-write open, the file
+// unchanged, the file's own cache_search (forged and damaged here) never
+// read, and a change by another connection found by the next search.
+#[test]
+fn read_only_search() {
+    let t = temp_path("s.amqhora");
+    let c = Container::create(&t.path, CreateOptions::new()).unwrap();
+    let docs = c.create_folder(Id::ROOT, "Docs").unwrap();
+    c.node_properties().set(docs, PROPERTY_TITLE, "Quarterly papers").unwrap();
+    let f = c.create_file(docs, "report.txt", FileOptions::new()).unwrap();
+    write(&c, f, b"quarterly figures", "text/plain");
+    let g = c.create_file(docs, "notes.md", FileOptions::new()).unwrap();
+    write(&c, g, b"figures, more figures and a report", "text/markdown");
+    let queries = ["figures", "quarterly", "report OR papers", "fig*", "title: papers"];
+    let expected: Vec<_> = queries.iter().map(|q| c.search().query(q, DEFAULT_SEARCH_LIMIT).unwrap()).collect();
+    c.close().unwrap();
+    raw_sql(
+        &t.path,
+        "INSERT INTO cache_search (name, node_id) VALUES ('ghost', x'0000000000000000000000000000dead'); \
+         UPDATE cache_search SET name = 'ghost' WHERE name = 'report.txt'; \
+         UPDATE cache_search_data SET block = x'ffffffffffffffff' WHERE id > 1",
+    );
+    let before = std::fs::read(&t.path).unwrap();
+
+    let r = Container::open(&t.path, OpenOptions::new().read_only(true)).unwrap();
+    for (q, want) in queries.iter().zip(&expected) {
+        assert_eq!(&r.search().query(q, DEFAULT_SEARCH_LIMIT).unwrap(), want, "{q}");
+    }
+    assert!(search_paths(&r, "ghost").is_empty());
+    r.search().refresh().unwrap();
+    assert!(matches!(r.search().drop(), Err(amqhora::Error::Sqlite(e)) if e.code() == Some(8)));
+    assert_eq!(sorted(search_paths(&r, "quarterly")), ["Docs", "Docs/report.txt"]);
+    r.close().unwrap();
+    assert_eq!(std::fs::read(&t.path).unwrap(), before, "a read-only search wrote the file");
+
+    let r = Container::open(&t.path, OpenOptions::new().read_only(true)).unwrap();
+    assert_eq!(sorted(search_paths(&r, "figures")), ["Docs/notes.md", "Docs/report.txt"]);
+    let w = open(&t.path).unwrap();
+    w.rename(f, "summary.txt").unwrap();
+    write(&w, g, b"nothing left", "text/plain");
+    w.trash().delete(docs).unwrap();
+    let h = w.create_file(Id::ROOT, "new.txt", FileOptions::new()).unwrap();
+    write(&w, h, b"fresh figures", "text/plain");
+    w.close().unwrap();
+    assert_eq!(search_paths(&r, "figures"), ["new.txt"]);
+    assert!(search_paths(&r, "summary").is_empty());
+    r.close().unwrap();
+}
+
 #[test]
 fn clean_copy_leaves_the_search_index_out() {
     let (c, t) = new_container();

@@ -198,11 +198,12 @@ fn read_only_refuses_every_write() {
     for refused in &r[2..=6] {
         assert!(error_text(refused).starts_with("READ_ONLY"), "{refused}");
     }
-    // search updates its index in the file: not offered
+    // search keeps its index outside the file of a container opened
+    // read-only
     let tools: Vec<&str> =
         r[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert!(!tools.contains(&"search"), "{tools:?}");
-    assert_eq!(r[7]["error"]["code"], -32602, "{}", r[7]);
+    assert!(tools.contains(&"search"), "{tools:?}");
+    assert_eq!(report(&r[7])["hits"][0]["path"], "/Docs", "{}", r[7]);
     assert_eq!(report(&r[8])["value"], "yes");
     assert_eq!(report(&r[9])["value"], "yes");
     assert_eq!(report(&r[10])["properties"]["kept"], "yes");
@@ -529,7 +530,8 @@ fn annotations(e: &Env, extra: &[&str]) -> std::collections::BTreeMap<String, (V
 }
 
 // Destructive: what can lose data for good or overwrites without history.
-// search writes its index into the file, so it is not read-only.
+// search writes its index into the file, so it is not read-only, but with
+// --read-only it keeps the index outside the file.
 #[test]
 fn tool_annotations() {
     let e = Env::init();
@@ -545,7 +547,7 @@ fn tool_annotations() {
     }
     // with --read-only every tool offered reads only and destroys nothing
     let tools = annotations(&e, &["--read-only"]);
-    assert!(!tools.contains_key("keep") && !tools.contains_key("search"), "{tools:?}");
+    assert!(!tools.contains_key("keep") && tools.contains_key("search"), "{tools:?}");
     for (name, hints) in &tools {
         assert_eq!(*hints, (json!(true), json!(false)), "{name}");
     }

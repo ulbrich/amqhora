@@ -57,6 +57,63 @@ class ReadOnlyTest {
         Container.open(path).use { assertFalse(it.isReadOnly) }
     }
 
+    private fun paths(c: Container, query: String): List<String> = c.search.query(query).map { it.path }
+
+    /**
+     * A container opened read-only searches an index of its own in a temporary database: the same hits in the same
+     * order as a read-write open, the file unchanged, the file's own cache_search (forged and damaged here) never read,
+     * and a change by another connection found by the next search.
+     */
+    @Test
+    fun aReadOnlyContainerSearchesAnIndexOfItsOwn() {
+        val (c, path) = testContainer(tempPath("s.amqhora"))
+        val queries = listOf("figures", "quarterly", "report OR papers", "fig*", "title: papers")
+        val text = VersionOptions(mediaType = "text/plain")
+        lateinit var docs: Id
+        lateinit var f: Id
+        lateinit var g: Id
+        val expected =
+            c.use {
+                docs = c.createFolder(Id.ROOT, "Docs")
+                c.nodeProperties.set(docs, PROPERTY_TITLE, "Quarterly papers")
+                f = c.createFile(docs, "report.txt")
+                c.write(f, "quarterly figures".toByteArray(), text)
+                g = c.createFile(docs, "notes.md")
+                c.write(
+                    g,
+                    "figures, more figures and a report".toByteArray(),
+                    VersionOptions(mediaType = "text/markdown"),
+                )
+                queries.map { c.search.query(it) }
+            }
+        rawSql(path, "INSERT INTO cache_search (name, node_id) VALUES ('ghost', x'0000000000000000000000000000dead')")
+        rawSql(path, "UPDATE cache_search SET name = 'ghost' WHERE name = 'report.txt'")
+        rawSql(path, "UPDATE cache_search_data SET block = x'ffffffffffffffff' WHERE id > 1")
+        val before = Files.readAllBytes(path)
+
+        Container.open(path, readOnly).use { r ->
+            for ((q, want) in queries.zip(expected)) assertEquals(want, r.search.query(q), q)
+            assertEquals(emptyList(), paths(r, "ghost"))
+            r.search.refresh()
+            assertFailsWith<DatabaseException> { r.search.drop() }
+            assertEquals(listOf("Docs", "Docs/report.txt"), paths(r, "quarterly").sorted())
+        }
+        assertContentEquals(before, Files.readAllBytes(path), "a read-only search wrote the file")
+
+        Container.open(path, readOnly).use { r ->
+            assertEquals(listOf("Docs/notes.md", "Docs/report.txt"), paths(r, "figures").sorted())
+            open(path).use { w ->
+                w.rename(f, "summary.txt")
+                w.write(g, "nothing left".toByteArray(), text)
+                w.trash.delete(docs)
+                val h = w.createFile(Id.ROOT, "new.txt")
+                w.write(h, "fresh figures".toByteArray(), text)
+            }
+            assertEquals(listOf("new.txt"), paths(r, "figures"))
+            assertEquals(emptyList(), paths(r, "summary"))
+        }
+    }
+
     /**
      * `PRAGMA quick_check`, which open runs, checks CHECK constraints only on a connection that may write: a
      * read-only open does not find a broken one (SPECIFICATION R10).

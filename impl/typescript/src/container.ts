@@ -957,7 +957,9 @@ export class Extensions {
 /**
  * Full-text search (SPECIFICATION 2.14) through the derived FTS5 table
  * cache_search, which a search first brings up to date. Sealed names and
- * content and nodes in the trash are never indexed.
+ * content and nodes in the trash are never indexed. A container opened
+ * read-only keeps its index in a temporary database of its own instead, and
+ * never reads the file's.
  */
 export class Search {
   readonly #core: Core;
@@ -981,7 +983,7 @@ export class Search {
     searching.refresh(this.#core);
   }
 
-  /** Removes the index; the next search builds it again. */
+  /** Removes the index; the next search builds it again. Fails on a container opened read-only. */
   drop(): void {
     searching.drop(this.#core);
   }

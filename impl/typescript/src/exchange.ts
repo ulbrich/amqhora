@@ -117,6 +117,19 @@ function exists(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 }
 
+/**
+ * How an exported file reaches the device: with a plain fsync. On macOS
+ * Node's fsync also empties the drive's cache (F_FULLFSYNC), about 4 ms a
+ * file, also with fullSync: an export is a copy, and a power failure costs
+ * at most the copy, never the container's data. Node has no plain fsync
+ * there, so on macOS the files are opened with O_SYNC, whose writes each end
+ * in one.
+ */
+const syncedWrites = process.platform === "darwin";
+const newFileFlags = syncedWrites
+  ? fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_SYNC
+  : "wx";
+
 function mustNotExist(path: string): void {
   if (exists(path)) throw existsError(path);
 }
@@ -315,12 +328,12 @@ function exportFolder(path: string, items: ExportItem[]): void {
         mkdirSync(target);
         continue;
       }
-      const fd = openSync(target, "wx");
+      const fd = openSync(target, newFileFlags);
       try {
         for (const piece of item.pieces()) {
           for (let done = 0; done < piece.length;) done += writeSync(fd, piece, done, piece.length - done);
         }
-        fsyncSync(fd);
+        if (!syncedWrites) fsyncSync(fd);
       } finally {
         closeSync(fd);
       }

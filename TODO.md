@@ -13,13 +13,7 @@ for history `log`, `show`, `diff`, `revert` and `checkout`, `trash` with
 `tables`, `search`, for exchange `export`, `import` and `merge`, for
 maintenance `check`, `repair`, `compact`, `clean-copy` and `backup`, and
 `mcp` for LLM agents), with `host:` and `ssh:` locations and `mv` between
-them and the container, is in `cli/`. Next:
-
-- **A search on a read-only container:** every library brings
-  `cache_search` up to date before a query, which writes, so a read-only
-  container cannot search and `amqhora mcp --read-only` offers no `search`
-  tool. A query that uses the index as it is (and says when it is stale)
-  would allow both.
+them and the container, is in `cli/`.
 
 ## Server (amqhorad)
 

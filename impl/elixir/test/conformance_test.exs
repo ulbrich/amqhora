@@ -4,6 +4,10 @@ defmodule Amqhora.ConformanceTest do
   # scripts/conformance-cross.sh compares.
   use ExUnit.Case, async: true
 
+  # One test is a whole file of cases (merge.json alone takes 25 seconds),
+  # so ExUnit's 60 seconds per test is too tight on a busy machine.
+  @moduletag timeout: 300_000
+
   alias Amqhora.Conformance
 
   @moduletag timeout: :infinity

@@ -13,11 +13,12 @@ The name is an amphora with a twist: SQLite as the clever storage jar of
 antiquity.
 
 > **Status:** draft. Schema version 1 is not frozen; the name and the magic
-> number may still change. 📐 marks parts that are designed but not
-> implemented.
+> number may still change. Version 1 is expected early Q1/2027.
 
 ```mermaid
-flowchart LR
+flowchart TB
+  app["Your app"]
+  sql["SQL tools, LLM agents"]
   subgraph file["ACME Report.amqhora.example (one SQLite file)"]
     direction TB
     meta["meta, container_properties"]
@@ -27,8 +28,18 @@ flowchart LR
     ext["x_ tables (app tables registered in extension_tables)"]
     nodes --> versions --> blobs
   end
-  app["Your app"] -- "Dart, Elixir, Go, Kotlin, Rust or TypeScript library" --> file
-  sql["Any SQL tool or LLM agent"] -. "read-only queries" .-> file
+  server["Amqhora server (amqhorad)<br/>S3 · WebDAV · HTTP · Hrana (SQLite)"]
+  app -- "Dart, Elixir, Go, Kotlin, Rust or TypeScript library" --> file
+  sql -. "plain SQL: reads, and the app's own x_ tables" .-> file
+  file <-- "Rust library" --> server
+
+  %% brand colours (artwork/amqhora.tokens.json), legible in GitHub's light and dark themes
+  classDef actor fill:#0B2545,stroke:#00E5FF,stroke-width:2px,color:#FFFFFF
+  classDef table fill:#FFFFFF,stroke:#005F8C,color:#0B2545
+  class app,sql,server actor
+  class meta,nodes,versions,blobs,ext table
+  style file fill:#E6F8FC,stroke:#0077B6,stroke-width:2px,color:#0B2545
+  linkStyle default stroke:#0077B6,stroke-width:2px
 ```
 
 The full definition of the format (concepts, operations, error codes and
@@ -302,8 +313,9 @@ for _, h := range hits {
 The index is the table `cache_search`. It is built on the first search and
 brought up to date by each later one, so writing costs nothing extra; the
 first search after opening a file checks the whole index. Sealed names and
-content are never indexed. Since a search writes the index, a container
-opened read-only cannot search.
+content are never indexed. A container opened read-only searches too: it
+builds the same index in a private temporary database of its own, never
+writes the file and never reads the file's own `cache_search`.
 
 ### Previews
 
@@ -593,7 +605,7 @@ and the checklist for a change.
 | `impl/` | The implementations |
 | [`cli/`](cli/README.md) | The `amqhora` command line, on the Rust library |
 | [`amqhorad/`](amqhorad/README.md) | A server for the containers of a folder over S3, WebDAV and SQL (Hrana), and as static pages (artefacts), on the Rust library |
-| [`bench/`](bench/README.md) | The same workloads timed on the Dart, Go, Kotlin and Rust libraries (`make bench`) |
+| [`bench/`](bench/README.md) | The same workloads timed on all six libraries (`make bench`) |
 | `scripts/` | The schema copy and the cross-language byte comparison that `make` runs |
 | [`TODO.md`](TODO.md) | Agreed work that is not done |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability, and what counts as one |

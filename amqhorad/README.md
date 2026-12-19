@@ -148,6 +148,13 @@ matter:
   and a proxy that buffers them first doubles the disk use and the wait.
 - **Keep the server on `127.0.0.1`**, so that only the proxy reaches it.
 
+A proxy that puts another address in `Host` (`127.0.0.1:9000`, say) breaks
+S3's signatures, but WebDAV and SQL still work if it passes the public host
+on in `X-Forwarded-Host` or in the `host=` of `Forwarded` (RFC 7239). The
+server takes the first value of either as its own address too when it
+compares a browser's `Origin` ("Browsers and other websites" below);
+without them, pages of the public site cannot write or open a WebSocket.
+
 Caddy does all three by default:
 
 ```
@@ -168,6 +175,33 @@ location / {
     proxy_http_version 1.1;
 }
 ```
+
+### Browsers and other websites
+
+A browser sends a request to the server whenever a page tells it to, the
+page of any website included, and it adds the Basic login it saved for
+the server (for WebDAV, say). On a server without keys, no login is needed
+at all. A form's POST and a simple `fetch` (a GET or POST of `text/plain`,
+`application/x-www-form-urlencoded` or `multipart/form-data`) go out
+without asking the server first, and S3 would take an upload from a form
+(POST Object) and a list of keys to delete (DeleteObjects) in a POST of
+`text/plain`. So a request to S3 or WebDAV with any method but GET, HEAD
+and OPTIONS gets 403, and changes nothing, when it carries:
+
+- `Sec-Fetch-Site: cross-site` or `same-site`, which browsers send for a
+  page of another site or of a sibling host, or
+- an `Origin` that is not the server's own: `http` or `https` with the host
+  and port of `Host`, of the first value of `X-Forwarded-Host`, or of the
+  `host=` of the first element of `Forwarded`. The `null` origin of a
+  sandboxed page (the artefacts endpoint's) is never the server's own.
+
+A page cannot set or change these headers. S3 and WebDAV clients (the AWS
+SDKs and command line, rclone, Finder, Windows, cadaver) send neither, and
+a page of the server's own origin sends its own, so neither is affected.
+GET and HEAD stay open, so links and downloads work. Other methods, and
+headers such as `Authorization`, need the server's consent first (a CORS
+preflight), which no endpoint but the artefacts endpoint gives, and that one
+only for reads. SQL has rules of its own ("SQL").
 
 ## Accounts and encrypted buckets
 
@@ -655,13 +689,20 @@ websites run SQL as the visitor, so:
   preflight), and the server grants no such request. libSQL clients send
   the bearer token, so they are not affected.
 - A WebSocket upgrade with an `Origin` header that is not the server's own
-  address (the scheme `http` or `https` and the host and port of the
-  request's `Host`) gets status 403. Browsers send the header with every
-  upgrade; programs send none and are not affected. The socket itself
-  logs in only with the token of its `hello`, which the saved login does
-  not give, but on a server without accounts a socket needs no key at all,
-  and a socket whose upgrade carries the login counts against the
-  account's limit of sockets.
+  address gets status 403: the scheme `http` or `https` and the host and
+  port of the request's `Host`, or of the public host a reverse proxy
+  passes on (the first value of `X-Forwarded-Host`, or the `host=` of the
+  first element of `Forwarded`; "HTTPS" above). Browsers send the header
+  with every upgrade; programs send none and are not affected. A page
+  cannot put the proxy's headers on an upgrade, so trusting them lets no
+  other website in. The socket itself logs in only with the token of its
+  `hello`, which the saved login does not give, but on a server without
+  accounts a socket needs no key at all, and a socket whose upgrade
+  carries the login counts against the account's limit of sockets.
+
+The rule for S3 and WebDAV ("Browsers and other websites") does not apply
+to SQL over HTTP: a form that another website submits there already gets
+415 for its content type.
 
 | Hrana | Supported |
 |---|---|
@@ -885,7 +926,7 @@ flowchart TD
 | File | What it does |
 |---|---|
 | `main.rs` | Options and start-up of the binary |
-| `lib.rs` | The configuration and the HTTP router, as a library, so that the tests start a server in their own process |
+| `lib.rs` | The configuration and the HTTP router, as a library, so that the tests start a server in their own process; the refusal of writes and WebSockets from other websites |
 | `config.rs`, `access.rs` | The configuration file; accounts, and what each may do over S3, WebDAV and SQL |
 | `store.rs` | The data folder: one container file per bucket, opened once and kept open, with its read connections and its write queue |
 | `objects.rs` | Objects independent of the protocol: a key is a path, an object a file, a write a new version; folders made and removed on the way |

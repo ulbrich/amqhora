@@ -6,11 +6,11 @@
 # Environment:
 #   BENCH_SCALE  scale factor of the workloads' sizes (default 1)
 #   BENCH_RUNS   runs per workload and language (default 5)
-#   BENCH_LANGS  languages (default "dart go rust kotlin"; missing ones are skipped)
+#   BENCH_LANGS  languages (default "dart go rust kotlin elixir typescript"; missing ones are skipped)
 #   BENCH_DIR    folder for the containers of each run (default: a new temporary folder)
 #   BENCH_OUT    folder for results.md and results.json (default: this folder)
 #   BENCH_KEEP   1: keep the containers and dumps afterwards
-#   BENCH_WARM   repetitions in one process of the warmed-up Kotlin figure (default 5; 0: none)
+#   BENCH_WARM   repetitions in one process of the warmed-up Kotlin figure (default 5; 0 or 1: none)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -24,7 +24,7 @@ workloads=()
 for arg in "$@"; do
   case $arg in
     --build-only) build_only=1 ;;
-    -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *)
       case " $all_workloads " in
         *" $arg "*) workloads+=("$arg") ;;
@@ -36,7 +36,7 @@ done
 
 # Build every language; exit code 3 of a build script means "not available".
 langs=()
-for lang in ${BENCH_LANGS:-dart go rust kotlin}; do
+for lang in ${BENCH_LANGS:-dart go rust kotlin elixir typescript}; do
   script="$here/$lang/build.sh"
   if [ ! -x "$script" ]; then
     echo "== $lang: no $script, skipped" >&2
@@ -57,7 +57,8 @@ done
 # Kotlin also runs as "kotlin-warm": the workload repeated in one JVM, the last repetition reported.
 warm=${BENCH_WARM:-5}
 case " ${langs[*]} " in
-  *" kotlin "*) [ "$warm" -gt 0 ] && langs+=("kotlin-warm") ;;
+  # one repetition warms nothing up, and is the plain kotlin figure
+  *" kotlin "*) [ "$warm" -gt 1 ] && langs+=("kotlin-warm") ;;
 esac
 [ $build_only = 1 ] && exit 0
 

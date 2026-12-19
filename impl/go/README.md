@@ -117,8 +117,10 @@ every write fails with the driver's error (`SQLITE_READONLY`) before its
 own checks (a streamed write and `Compact` too, a streamed write before it
 reads its source, `Import` before it checks its target or reads its archive
 or folder), and the file is never written, not even
-by `Close` switching it back from WAL. `Search` fails too, as it brings its
-index up to date first. Unlocking works, so sealed content can be read. `OpenAppDB` then opens read-only connections and
+by `Close` switching it back from WAL. `Search().Query` works: it keeps its
+index in a temporary database of its own instead of the file's
+`cache_search`, closed with the container; `Search().Drop` fails as a write.
+Unlocking works, so sealed content can be read. `OpenAppDB` then opens read-only connections and
 refuses `WithWAL()`. SQLite does not check CHECK constraints on a read-only
 connection, so such an open lets a row that breaks one through (rule R10);
 every read checks the values it takes from a row against the schema's

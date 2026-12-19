@@ -11,7 +11,8 @@
 #
 # The server runs on a free port of 127.0.0.1 with a new temporary data
 # folder and one account; litmus tests the bucket "litmus" under /dav/.
-# litmus's own trace goes to amqhorad/target/litmus/debug.log.
+# litmus's own trace goes to amqhorad/target/litmus/debug.log (with
+# CARGO_TARGET_DIR set, to litmus/debug.log in that folder).
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -32,7 +33,8 @@ fi
 command -v curl >/dev/null 2>&1 || { echo "curl not found; it creates the bucket" >&2; exit 3; }
 
 (cd "$root" && cargo build --locked --quiet)
-server=$root/target/debug/amqhorad
+target=${CARGO_TARGET_DIR:-$root/target}
+server=$target/debug/amqhorad
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/amqhorad-litmus.XXXXXX")
 pid=
@@ -73,8 +75,8 @@ version=$("$litmus" --version 2>/dev/null | head -n 1) || version=
 rc=0
 (cd "$tmp" && "$litmus" -k -n "http://$address/dav/litmus/" "$user" "$secret") >"$tmp/raw.txt" 2>&1 || rc=$?
 
-mkdir -p "$root/target/litmus"
-cp "$tmp/debug.log" "$root/target/litmus/debug.log" 2>/dev/null || :
+mkdir -p "$target/litmus"
+cp "$tmp/debug.log" "$target/litmus/debug.log" 2>/dev/null || :
 
 # litmus redraws each line with carriage returns; keep what is left on screen,
 # and replace the address, which changes with every run.

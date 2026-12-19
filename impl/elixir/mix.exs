@@ -16,6 +16,9 @@ defmodule Amqhora.MixProject do
       make_env: fn -> %{"EXQLITE_SRC" => Path.join(Mix.Project.deps_paths()[:exqlite], "c_src")} end,
       deps: deps(),
       description: "Amqhora: a tree of folders and versioned files in one SQLite database",
+      package: package(),
+      source_url: "https://github.com/ulbrich/amqhora/tree/main/impl/elixir",
+      homepage_url: "https://amqhora.org",
       test_paths: ["test"],
       # mix test --cover: Mix's cover, and an LCOV file for make coverage
       # (test/support/cover_lcov.ex); the HTML report goes into _build
@@ -30,6 +33,18 @@ defmodule Amqhora.MixProject do
 
   def application do
     [extra_applications: [:logger, :crypto]]
+  end
+
+  # What Hex publishes: the sources, the C of c_src/ (built on install, so a
+  # C compiler is needed; c_src/argon2 is the reference code of Argon2, CC0
+  # or Apache 2.0) and the licences.
+  defp package do
+    [
+      licenses: ["MIT", "Apache-2.0"],
+      maintainers: ["Jan Ulbrich"],
+      links: %{"Homepage" => "https://amqhora.org", "GitHub" => "https://github.com/ulbrich/amqhora"},
+      files: ~w(lib c_src Makefile mix.exs README.md LICENSE-MIT LICENSE-APACHE)
+    ]
   end
 
   defp elixirc_paths(:test), do: ["lib", "test/support"]

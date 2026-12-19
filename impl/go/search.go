@@ -17,7 +17,9 @@ import (
 // query. The library keeps nothing up to date while writing: a search first
 // brings the index up to date. Sealed names and content, and nodes in the
 // trash, are never indexed. The index is plain text in the file: share a
-// container with Maintenance.CleanCopy, which leaves it out.
+// container with Maintenance.CleanCopy, which leaves it out. A container
+// opened with ReadOnly keeps its index in a temporary database of its own
+// instead, and never reads the file's.
 type Search struct{ c *Container }
 
 // Search returns the container's search group.
@@ -73,40 +75,60 @@ func (g Search) Query(ctx context.Context, query string, limit int) (hits []Sear
 	}
 	defer unlock()
 	hits = []SearchHit{}
-	err = c.refreshSearch(ctx, func() error {
-		rows, err := c.conn.QueryContext(ctx,
-			"WITH hits AS (SELECT node_id, version_id, snippet(cache_search, -1, '[', ']', '…', 10) AS snip, rank "+
-				"FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?) "+
-				"SELECT h.node_id, h.version_id, l.path, h.snip FROM hits h JOIN live_nodes l ON l.id = h.node_id "+
-				"ORDER BY h.rank, h.node_id", query, limit)
+	err = c.refreshSearch(ctx, func(index *dbConn) error {
+		found, err := searchIndexHits(ctx, index, query, limit)
 		if err != nil {
-			return queryError(ctx, err)
+			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var node, version []byte
-			var h SearchHit
-			var path, snip sql.NullString
-			if err := rows.Scan(&node, &version, &path, &snip); err != nil {
+		for _, h := range found {
+			var path sql.NullString
+			err := c.conn.QueryRowContext(ctx, "SELECT path FROM live_nodes WHERE id = ?", h.Node[:]).Scan(&path)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
 				return err
 			}
-			if h.Node, err = idFromBytes(node); err != nil {
-				return err
-			}
-			if version != nil {
-				if h.Version, err = idFromBytes(version); err != nil {
-					return err
-				}
-			}
-			h.Path, h.Snippet = lossyUTF8([]byte(path.String)), lossyUTF8([]byte(snip.String))
+			h.Path = lossyUTF8([]byte(path.String))
 			hits = append(hits, h)
 		}
-		return queryError(ctx, rows.Err())
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return hits, nil
+}
+
+// searchIndexHits runs a query on the cache_search of index: the hits
+// without their paths.
+func searchIndexHits(ctx context.Context, index *dbConn, query string, limit int) ([]SearchHit, error) {
+	rows, err := index.QueryContext(ctx, "SELECT node_id, version_id, snippet(cache_search, -1, '[', ']', '…', 10) "+
+		"FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?", query, limit)
+	if err != nil {
+		return nil, queryError(ctx, err)
+	}
+	defer rows.Close()
+	var hits []SearchHit
+	for rows.Next() {
+		var node, version []byte
+		var h SearchHit
+		var snip sql.NullString
+		if err := rows.Scan(&node, &version, &snip); err != nil {
+			return nil, err
+		}
+		if h.Node, err = idFromBytes(node); err != nil {
+			return nil, err
+		}
+		if version != nil {
+			if h.Version, err = idFromBytes(version); err != nil {
+				return nil, err
+			}
+		}
+		h.Snippet = lossyUTF8([]byte(snip.String))
+		hits = append(hits, h)
+	}
+	return hits, queryError(ctx, rows.Err())
 }
 
 // queryError turns SQLite's error about a query (FTS5's syntax errors, an
@@ -134,7 +156,8 @@ func (g Search) Refresh(ctx context.Context) error {
 	return c.refreshSearch(ctx, nil)
 }
 
-// Drop removes the index from the file; the next search builds it again.
+// Drop removes the index from the file; the next search builds it again. On
+// a container opened read-only it fails as every write does.
 func (g Search) Drop(ctx context.Context) error {
 	c := g.c
 	unlock, err := c.lock(ctx)
@@ -173,15 +196,25 @@ func (d searchDoc) sameRow(e searchDoc) bool {
 		d.description == e.description && d.purpose == e.purpose && d.tags == e.tags
 }
 
-// refreshSearch brings cache_search up to date, then runs then, all in one
-// write transaction, so that no other connection can write the index in
-// between; the caller holds the lock. An index the library did not make or
-// refresh on this connection, with other SQL, or that another connection may
-// have written since (PRAGMA data_version, read under the write lock), is
-// not trusted: it is dropped and built from scratch, so a damaged table in
-// someone else's file is never read. If then fails, the refresh is rolled
-// back too.
-func (c *Container) refreshSearch(ctx context.Context, then func() error) error {
+// refreshSearch brings the search index up to date, then runs then with the
+// connection that holds it, all in one transaction; the caller holds the
+// lock. If then fails, the refresh is rolled back too.
+//
+// On a container that may be written, the index is cache_search in the
+// file, brought up to date in one write transaction, so that no other
+// connection can write the index in between. An index the library did not
+// make or refresh on this connection, with other SQL, or that another
+// connection may have written since (PRAGMA data_version, read under the
+// write lock), is not trusted: it is dropped and built from scratch, so a
+// damaged table in someone else's file is never read.
+//
+// On a container opened read-only, the index is cache_search in a temporary
+// database of its own (Container.searchIndex), so the file is never written
+// and its own cache_search never read; see refreshPrivateSearch.
+func (c *Container) refreshSearch(ctx context.Context, then func(index *dbConn) error) error {
+	if c.readOnly {
+		return c.refreshPrivateSearch(ctx, then)
+	}
 	wasTrusted := c.searchTrusted
 	c.searchTrusted = false
 	var version int64
@@ -210,11 +243,11 @@ func (c *Container) refreshSearch(ctx context.Context, then func() error) error 
 				return err
 			}
 		}
-		if err := c.updateSearch(ctx, trusted); err != nil {
+		if err := c.updateSearch(ctx, c.conn, trusted); err != nil {
 			return err
 		}
 		if then != nil {
-			return then()
+			return then(c.conn)
 		}
 		return nil
 	})
@@ -226,9 +259,96 @@ func (c *Container) refreshSearch(ctx context.Context, then func() error) error 
 	return nil
 }
 
-// updateSearch writes the rows that differ from what should be indexed; with
-// incremental false the table is empty.
-func (c *Container) updateSearch(ctx context.Context, incremental bool) error {
+// refreshPrivateSearch is refreshSearch on a container opened read-only. The
+// temporary database is opened by the first search; the index in it is
+// brought up to date in a read transaction of the container whenever PRAGMA
+// data_version shows that another connection committed. Nothing else writes
+// it, so it is updated row by row, never rebuilt.
+func (c *Container) refreshPrivateSearch(ctx context.Context, then func(index *dbConn) error) error {
+	if c.searchIndex == nil {
+		index, err := openSearchIndex(ctx)
+		if err != nil {
+			return err
+		}
+		c.searchIndex = index
+	}
+	index := c.searchIndex.conn
+	wasCurrent := c.searchTrusted
+	c.searchTrusted = false
+	var version int64
+	err := c.transaction(ctx, false, func() error {
+		if err := c.conn.QueryRowContext(ctx, "PRAGMA data_version").Scan(&version); err != nil {
+			return err
+		}
+		if _, err := index.ExecContext(ctx, "BEGIN"); err != nil {
+			return err
+		}
+		err := func() error {
+			if !wasCurrent || version != c.searchDataVersion {
+				if err := c.updateSearch(ctx, index, true); err != nil {
+					return err
+				}
+			}
+			if then != nil {
+				return then(index)
+			}
+			return nil
+		}()
+		if err != nil {
+			_, _ = index.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			return err
+		}
+		_, err = index.ExecContext(ctx, "COMMIT")
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	c.searchTrusted, c.searchDataVersion = true, version
+	return nil
+}
+
+// searchIndex is the temporary database that holds the search index of a
+// container opened read-only.
+type searchIndex struct {
+	db   *sql.DB
+	conn *dbConn
+}
+
+// openSearchIndex opens a temporary database with an empty cache_search. Its
+// empty name makes SQLite keep it in memory and spill it to a temporary file
+// of its own.
+func openSearchIndex(ctx context.Context) (*searchIndex, error) {
+	db, err := sql.Open("sqlite", "")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	if err == nil {
+		_, err = conn.ExecContext(ctx, searchDDL)
+		if err != nil {
+			conn.Close()
+		}
+	}
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &searchIndex{db: db, conn: newDBConn(conn)}, nil
+}
+
+// close closes the temporary database.
+func (s *searchIndex) close() error {
+	if s == nil {
+		return nil
+	}
+	return errors.Join(s.conn.Close(), s.db.Close())
+}
+
+// updateSearch writes the rows of the cache_search of index that differ from
+// what should be indexed; with incremental false the table is empty.
+func (c *Container) updateSearch(ctx context.Context, index *dbConn, incremental bool) error {
 	want, err := c.searchDocs(ctx)
 	if err != nil {
 		return err
@@ -236,7 +356,7 @@ func (c *Container) updateSearch(ctx context.Context, incremental bool) error {
 	have := map[ID]searchDoc{}
 	var extra []int64
 	if incremental {
-		err := c.eachRow(ctx, "SELECT rowid, node_id, version_id, name, title, description, purpose, tags FROM cache_search",
+		err := eachRow(ctx, index, "SELECT rowid, node_id, version_id, name, title, description, purpose, tags FROM cache_search",
 			nil, func(rows *sql.Rows) error {
 				var d searchDoc
 				var node, version []byte
@@ -261,7 +381,7 @@ func (c *Container) updateSearch(ctx context.Context, incremental bool) error {
 		}
 	}
 	for _, rowid := range extra {
-		if _, err := c.conn.ExecContext(ctx, "DELETE FROM cache_search WHERE rowid = ?", rowid); err != nil {
+		if _, err := index.ExecContext(ctx, "DELETE FROM cache_search WHERE rowid = ?", rowid); err != nil {
 			return err
 		}
 	}
@@ -272,7 +392,7 @@ func (c *Container) updateSearch(ctx context.Context, incremental bool) error {
 			continue
 		}
 		if there && bytes.Equal(old.version, d.version) {
-			_, err := c.conn.ExecContext(ctx, "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, "+
+			_, err := index.ExecContext(ctx, "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, "+
 				"tags = ? WHERE rowid = ?", d.name, d.title, d.description, d.purpose, d.tags, old.rowid)
 			if err != nil {
 				return err
@@ -283,7 +403,7 @@ func (c *Container) updateSearch(ctx context.Context, incremental bool) error {
 			return err
 		}
 		if there {
-			_, err := c.conn.ExecContext(ctx, "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, "+
+			_, err := index.ExecContext(ctx, "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, "+
 				"tags = ?, content = ?, version_id = ? WHERE rowid = ?",
 				d.name, d.title, d.description, d.purpose, d.tags, d.content, blobArg(d.version), old.rowid)
 			if err != nil {
@@ -291,7 +411,7 @@ func (c *Container) updateSearch(ctx context.Context, incremental bool) error {
 			}
 			continue
 		}
-		_, err := c.conn.ExecContext(ctx, "INSERT INTO cache_search (name, title, description, purpose, tags, content, "+
+		_, err := index.ExecContext(ctx, "INSERT INTO cache_search (name, title, description, purpose, tags, content, "+
 			"node_id, version_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 			d.name, d.title, d.description, d.purpose, d.tags, d.content, id[:], blobArg(d.version))
 		if err != nil {

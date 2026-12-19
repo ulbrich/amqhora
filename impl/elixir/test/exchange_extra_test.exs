@@ -5,7 +5,11 @@ defmodule Amqhora.ExchangeExtraTest do
   # Archives built byte by byte (bombs, ZIP64, layouts, names, crafted
   # tables), files and folders swapped after a folder import listed them,
   # updates of sealed files, and clean copies.
-  use ExUnit.Case, async: true
+  # Runs on its own, after the other modules: its tests do thousands of
+  # SQLite calls each, and exqlite runs every call on a dirty scheduler, so
+  # beside the other modules on a busy machine they starved past ExUnit's
+  # 60 seconds.
+  use ExUnit.Case, async: false
 
   import Bitwise
 

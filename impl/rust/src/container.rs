@@ -84,18 +84,22 @@ pub(crate) struct Inner {
     /// [`OpenOptions::full_sync`].
     pub(crate) full_sync: bool,
     /// [`OpenOptions::read_only`].
-    read_only: bool,
+    pub(crate) read_only: bool,
     /// While on, holds the statements compiled on `conn` to what a transaction
     /// function of a write may do ([`crate::WriteTx::execute`]).
     pub(crate) guard: Arc<AppGuard>,
     pub(crate) chunk_size: usize,
     /// The data key; `None` while locked.
     pub(crate) key: Option<DataKey>,
-    /// Whether `cache_search` was made or refreshed on this connection, and
-    /// no other connection had committed then (`search_data_version`, from
-    /// `PRAGMA data_version`).
+    /// Whether the search index was made or refreshed on this connection,
+    /// and no other connection had committed then (`search_data_version`,
+    /// from `PRAGMA data_version`).
     pub(crate) search_trusted: bool,
     pub(crate) search_data_version: i64,
+    /// On a read-only open, the temporary database that holds the search
+    /// index in place of the file's `cache_search`; opened by the first
+    /// search ([`Inner::refresh_search`]).
+    pub(crate) search_private: Option<Connection>,
     /// The group of writes whose transaction is open ([`crate::commit`]).
     pub(crate) group: Option<OpenGroup>,
     /// Declared after `conn`, so it runs once the connection is closed.
@@ -587,6 +591,7 @@ impl Inner {
             key: None,
             search_trusted: false,
             search_data_version: 0,
+            search_private: None,
             group: None,
             wal: LeaveWal(None),
         })

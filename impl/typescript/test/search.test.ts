@@ -3,11 +3,20 @@
 // damaged, also while a search waits for the write lock.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { Worker } from "node:worker_threads";
-import { type Container, Id, isTextualMediaType, maxSearchLimit, memory, propertyPurpose } from "../src/index.ts";
+import {
+  type Container,
+  Id,
+  isTextualMediaType,
+  maxSearchLimit,
+  memory,
+  propertyPurpose,
+  propertyTitle,
+} from "../src/index.ts";
 import { createForTesting, openForTesting } from "../src/testing.ts";
 import { bytes, codeOf, dbOf, tempDir } from "./helpers.ts";
 import { rawSql } from "./raw.ts";
@@ -254,6 +263,61 @@ db.close();`,
       }
     } finally {
       c.close();
+    }
+  });
+
+  // A container opened read-only searches an index of its own in a temporary database: the same hits in the same
+  // order as a read-write open, the file unchanged, the file's own cache_search (forged and damaged here) never read,
+  // and a change by another connection found by the next search.
+  it("is never read by a container opened read-only, which searches an index of its own", () => {
+    const path = newPath();
+    const c = createForTesting(path);
+    const docs = c.createFolder(Id.root, "Docs");
+    c.nodeProperties.set(docs, propertyTitle, "Quarterly papers");
+    const f = c.createFile(docs, "report.txt", { content: bytes("quarterly figures"), mediaType: "text/plain" });
+    const g = c.createFile(docs, "notes.md", {
+      content: bytes("figures, more figures and a report"),
+      mediaType: "text/markdown",
+    });
+    const queries = ["figures", "quarterly", "report OR papers", "fig*", "title: papers"];
+    const expected = queries.map((q) => c.search.query(q));
+    c.close();
+    rawSql(
+      path,
+      "INSERT INTO cache_search (name, node_id) VALUES ('ghost', x'0000000000000000000000000000dead'); " +
+        "UPDATE cache_search SET name = 'ghost' WHERE name = 'report.txt'; " +
+        damageBlocks,
+    );
+    const before = readFileSync(path);
+
+    let r = openForTesting(path, { readOnly: true });
+    try {
+      queries.forEach((q, i) => assert.deepEqual(r.search.query(q), expected[i], q));
+      assert.deepEqual(paths(r, "ghost"), []);
+      r.search.refresh();
+      assert.throws(() => r.search.drop(), /readonly/);
+      assert.deepEqual(paths(r, "quarterly").sort(), ["Docs", "Docs/report.txt"]);
+    } finally {
+      r.close();
+    }
+    assert.deepEqual(readFileSync(path), before, "a read-only search wrote the file");
+
+    r = openForTesting(path, { readOnly: true });
+    try {
+      assert.deepEqual(paths(r, "figures").sort(), ["Docs/notes.md", "Docs/report.txt"]);
+      const w = openForTesting(path);
+      try {
+        w.rename(f, "summary.txt");
+        w.write(g, bytes("nothing left"), { mediaType: "text/plain" });
+        w.trash.delete(docs);
+        w.createFile(Id.root, "new.txt", { content: bytes("fresh figures"), mediaType: "text/plain" });
+      } finally {
+        w.close();
+      }
+      assert.deepEqual(paths(r, "figures"), ["new.txt"]);
+      assert.deepEqual(paths(r, "summary"), []);
+    } finally {
+      r.close();
     }
   });
 

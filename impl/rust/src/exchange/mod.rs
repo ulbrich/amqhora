@@ -191,6 +191,26 @@ fn must_not_exist(path: &Path) -> Result<()> {
     }
 }
 
+/// Writes an exported file's data to the device with a plain fsync. On macOS
+/// `File::sync_all` also empties the drive's cache (`F_FULLFSYNC`), about
+/// 4 ms a file, also with `full_sync`: an export is a copy, and a power
+/// failure costs at most the copy, never the container's data.
+fn sync_file(f: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        loop {
+            match rustix::fs::fsync(f) {
+                Err(rustix::io::Errno::INTR) => continue,
+                r => return r.map_err(io::Error::from),
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        f.sync_all()
+    }
+}
+
 /// Renames `from` to `to` unless something is at `to` (`AlreadyExists`):
 /// in one step where the system can (`renameat2` with `RENAME_NOREPLACE` on
 /// Linux, `renamex_np` with `RENAME_EXCL` on macOS), else, also where the

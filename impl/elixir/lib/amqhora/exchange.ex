@@ -270,12 +270,19 @@ defmodule Amqhora.Exchange do
     end
   end
 
+  # An exported file reaches the device with a plain fsync. On macOS
+  # :file.sync also empties the drive's cache (F_FULLFSYNC), about 4 ms a
+  # file, also with full_sync: an export is a copy, and a power failure costs
+  # at most the copy, never the container's data. Erlang has no plain fsync
+  # there, so on macOS the files are opened with O_SYNC (:sync), whose writes
+  # each end in one.
   defp write_new_file!(target, content) do
-    f = File.open!(target, [:write, :exclusive, :binary, :raw])
+    darwin? = match?({:unix, :darwin}, :os.type())
+    f = File.open!(target, [:write, :exclusive, :binary, :raw] ++ if(darwin?, do: [:sync], else: []))
 
     try do
       :ok = :file.write(f, content)
-      :ok = :file.sync(f)
+      unless darwin?, do: :ok = :file.sync(f)
     after
       :file.close(f)
     end

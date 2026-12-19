@@ -6,7 +6,11 @@ defmodule Amqhora.MergeMaintenanceExtraTest do
   # repair on damaged files, the optimisation indexes, and maintenance in a
   # read transaction (ported from the TypeScript, Go and Rust libraries'
   # tests).
-  use ExUnit.Case, async: true
+  # Runs on its own, after the other modules: its tests do thousands of
+  # SQLite calls each, and exqlite runs every call on a dirty scheduler, so
+  # beside the other modules on a busy machine they starved past ExUnit's
+  # 60 seconds.
+  use ExUnit.Case, async: false
 
   alias Amqhora.{Container, DB, Encryption, Error, ID, Maintenance, Signatures, Testing}
 

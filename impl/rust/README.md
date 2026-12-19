@@ -132,8 +132,10 @@ file from its path, for new and updated files alike.
 for a file from elsewhere or a server that must not change it: SQLite opens
 the file read-only and with `PRAGMA query_only`, so every change fails with
 `Error::Sqlite` (code 8, `SQLITE_READONLY`), a streamed write and an import
-before their checks and before they read their source; `search().query`
-fails too, as it brings its index up to date first. The file is never
+before their checks and before they read their source, and
+`search().drop` too. `search().query` works: it keeps its index in a
+temporary database of its own instead of the file's `cache_search`, closed
+with the container. The file is never
 written, not even on closing: a file in WAL mode stays so (rule R6 would switch it back). Unlocking works, so
 sealed content can be read. SQLite skips CHECK constraints on a read-only
 connection, so `open` lets a file whose rows break them through (R10); every

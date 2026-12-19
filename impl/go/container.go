@@ -76,6 +76,10 @@ type Container struct {
 	// connection had committed then (PRAGMA data_version)
 	searchTrusted     bool
 	searchDataVersion int64
+	// searchIndex, on a container opened read-only, is the temporary
+	// database that holds the search index in place of the file's
+	// cache_search; opened by the first search
+	searchIndex *searchIndex
 }
 
 // Info is what the format records about a container (the meta table). It
@@ -624,7 +628,8 @@ func (c *Container) Close() error {
 		c.key.wipe()
 		c.key = nil
 	}
-	err := errors.Join(c.conn.Close(), c.db.Close())
+	err := errors.Join(c.conn.Close(), c.db.Close(), c.searchIndex.close())
+	c.searchIndex = nil
 	if c.walOnClose {
 		switchFromWAL(c.dbPath)
 	}

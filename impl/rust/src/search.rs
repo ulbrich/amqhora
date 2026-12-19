@@ -4,15 +4,15 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::ErrorCode;
 use rusqlite::types::ValueRef;
+use rusqlite::{Connection, ErrorCode};
 
 use crate::container::Inner;
 use crate::error::{Code, Db, Error, Result, fail, sqlite};
 use crate::groups::Search;
 use crate::id::Id;
 use crate::metadata::{PROPERTY_DESCRIPTION, PROPERTY_PURPOSE, PROPERTY_TAGS, PROPERTY_TITLE};
-use crate::rows::RowExt;
+use crate::rows::{RowExt, collect};
 
 /// The number of hits apps ask for when they have no reason to ask for
 /// another.
@@ -63,25 +63,26 @@ impl Search<'_> {
         if !(1..=MAX_SEARCH_LIMIT).contains(&limit) {
             return Err(fail(Code::InvalidQuery, format!("the limit {limit} is not between 1 and {MAX_SEARCH_LIMIT}")));
         }
-        // the refresh and the query in one write transaction: no other
-        // connection can write the index between them, and a refused query
-        // rolls the refresh back too
-        self.c.guard()?.refresh_search(|i| {
-            let mut stmt = i.conn.prepare_cached(
-                "WITH hits AS (SELECT node_id, version_id, snippet(cache_search, -1, '[', ']', '…', 10) AS snip, rank \
-                 FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?) \
-                 SELECT h.node_id, h.version_id, l.path, h.snip FROM hits h JOIN live_nodes l ON l.id = h.node_id \
-                 ORDER BY h.rank, h.node_id",
-            ).db()?;
+        // the refresh and the query in one transaction: no other connection
+        // can change the container or the index between them, and a refused
+        // query rolls the refresh back too
+        self.c.guard()?.refresh_search(|i, index| {
+            let mut stmt = index
+                .prepare_cached(
+                    "SELECT node_id, version_id, snippet(cache_search, -1, '[', ']', '…', 10) FROM cache_search \
+                     WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?",
+                )
+                .db()?;
             let mut rows = stmt.query(params![query, limit as i64]).map_err(query_error)?;
             let mut hits = Vec::new();
             while let Some(r) = rows.next().map_err(query_error)? {
-                hits.push(SearchHit {
-                    node: r.col(0)?,
-                    version: r.col(1)?,
-                    path: lossy(r.get_ref(2).db()?),
-                    snippet: lossy(r.get_ref(3).db()?),
-                });
+                let node: Id = r.col(0)?;
+                let Some(path) =
+                    i.row("SELECT path FROM live_nodes WHERE id = ?", [node.sql()], |p| Ok(lossy(p.get_ref(0).db()?)))?
+                else {
+                    continue;
+                };
+                hits.push(SearchHit { node, version: r.col(1)?, path, snippet: lossy(r.get_ref(2).db()?) });
             }
             Ok(hits)
         })
@@ -91,10 +92,11 @@ impl Search<'_> {
     /// [`Search::query`] does this by itself; this lets an app do it at a
     /// time of its choosing.
     pub fn refresh(&self) -> Result<()> {
-        self.c.guard()?.refresh_search(|_| Ok(()))
+        self.c.guard()?.refresh_search(|_, _| Ok(()))
     }
 
-    /// Removes the index from the file; the next search builds it again.
+    /// Removes the index from the file; the next search builds it again. On
+    /// a container opened read-only it fails as every write does.
     pub fn drop(&self) -> Result<()> {
         let mut inner = self.c.guard()?;
         inner.search_trusted = false;
@@ -152,15 +154,27 @@ impl SearchDoc {
 }
 
 impl Inner {
-    /// Brings `cache_search` up to date in one write transaction and runs
-    /// `then` in the same transaction. An index the library did not make or
-    /// refresh on this connection, or that another connection may have
-    /// written since (`PRAGMA data_version`), is not trusted: it is dropped
-    /// and built from scratch, so a damaged table in someone else's file is
-    /// never read. `PRAGMA data_version` and the stored DDL are read inside
-    /// the transaction (`BEGIN IMMEDIATE`), so no other connection writes
-    /// between the check and the refresh.
-    pub(crate) fn refresh_search<T>(&mut self, then: impl FnOnce(&Inner) -> Result<T>) -> Result<T> {
+    /// Brings the search index up to date and runs `then` with the
+    /// connection that holds it, in the same transaction.
+    ///
+    /// On a container that may be written, the index is `cache_search` in
+    /// the file, brought up to date in one write transaction. An index the
+    /// library did not make or refresh on this connection, or that another
+    /// connection may have written since (`PRAGMA data_version`), is not
+    /// trusted: it is dropped and built from scratch, so a damaged table in
+    /// someone else's file is never read. `PRAGMA data_version` and the
+    /// stored DDL are read inside the transaction (`BEGIN IMMEDIATE`), so no
+    /// other connection writes between the check and the refresh.
+    ///
+    /// On a container opened read-only, the index is `cache_search` in a
+    /// temporary database of its own ([`Inner::search_private`]), so the
+    /// file is never written and its own `cache_search` never read. It is
+    /// brought up to date in a read transaction of the container whenever
+    /// `PRAGMA data_version` shows that another connection committed.
+    pub(crate) fn refresh_search<T>(&mut self, then: impl FnOnce(&Inner, &Connection) -> Result<T>) -> Result<T> {
+        if self.read_only {
+            return self.refresh_private_search(then);
+        }
         let was_trusted = self.search_trusted.then_some(self.search_data_version);
         self.search_trusted = false;
         let mut rebuilt = false;
@@ -176,14 +190,45 @@ impl Inner {
                 i.conn.execute_batch(SEARCH_DDL).db()?;
                 i.conn.flush_prepared_statement_cache();
             }
-            i.update_search(trusted)?;
-            Ok((version, then(i)?))
+            i.update_search(&i.conn, trusted)?;
+            Ok((version, then(i, &i.conn)?))
         });
         if rebuilt {
             self.conn.flush_prepared_statement_cache();
         }
         // this connection's own commit leaves data_version as it was
         let (version, value) = result?;
+        self.search_trusted = true;
+        self.search_data_version = version;
+        Ok(value)
+    }
+
+    /// [`Inner::refresh_search`] on a container opened read-only.
+    fn refresh_private_search<T>(&mut self, then: impl FnOnce(&Inner, &Connection) -> Result<T>) -> Result<T> {
+        if self.search_private.is_none() {
+            // an empty name: a temporary database that SQLite keeps in
+            // memory and spills to a temporary file of its own
+            let index = Connection::open("").db()?;
+            index.execute_batch(SEARCH_DDL).db()?;
+            self.search_private = Some(index);
+            self.search_trusted = false;
+        }
+        let was_current = self.search_trusted.then_some(self.search_data_version);
+        let (version, value) = self.transaction(false, |i| {
+            let version: i64 = i.conn.query_row("PRAGMA data_version", [], |r| r.get(0)).db()?;
+            let Some(index) = &i.search_private else { unreachable!("opened above") };
+            index.execute_batch("BEGIN").db()?;
+            let result = (|| {
+                // nothing else writes this index, so it is brought up to date
+                // row by row also after another connection committed
+                if was_current != Some(version) {
+                    i.update_search(index, true)?;
+                }
+                then(i, index)
+            })();
+            index.execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" }).db()?;
+            Ok((version, result?))
+        })?;
         self.search_trusted = true;
         self.search_data_version = version;
         Ok(value)
@@ -198,15 +243,19 @@ impl Inner {
         Ok(())
     }
 
-    /// Writes the rows that differ from what should be indexed; with
-    /// `incremental` false the table is empty.
-    fn update_search(&self, incremental: bool) -> Result<()> {
+    /// Writes the rows of `cache_search` in `index` that differ from what
+    /// should be indexed; with `incremental` false the table is empty.
+    fn update_search(&self, index: &Connection, incremental: bool) -> Result<()> {
         let want = self.search_docs()?;
         let mut have: BTreeMap<Id, (i64, SearchDoc)> = BTreeMap::new();
         let mut extra = Vec::new();
         if incremental {
-            let rows = self.rows(
-                "SELECT rowid, node_id, version_id, name, title, description, purpose, tags FROM cache_search",
+            let rows = collect(
+                &mut *index
+                    .prepare_cached(
+                        "SELECT rowid, node_id, version_id, name, title, description, purpose, tags FROM cache_search",
+                    )
+                    .db()?,
                 [],
                 |r| {
                     let rowid: i64 = r.col(0)?;
@@ -239,7 +288,7 @@ impl Inner {
             }
         }
         for rowid in extra {
-            self.conn.prepare_cached("DELETE FROM cache_search WHERE rowid = ?").db()?.execute([rowid]).db()?;
+            index.prepare_cached("DELETE FROM cache_search WHERE rowid = ?").db()?.execute([rowid]).db()?;
         }
         for (id, d) in &want {
             let old = have.get(id);
@@ -251,7 +300,7 @@ impl Inner {
             if let Some((rowid, o)) = old
                 && o.version == d.version
             {
-                self.conn
+                index
                     .prepare_cached(
                         "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ? \
                          WHERE rowid = ?",
@@ -264,7 +313,7 @@ impl Inner {
             let content = self.search_content(d.version.as_deref())?;
             match old {
                 Some((rowid, _)) => {
-                    self.conn
+                    index
                         .prepare_cached(
                             "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ?, \
                              content = ?, version_id = ? WHERE rowid = ?",
@@ -274,7 +323,7 @@ impl Inner {
                         .db()?;
                 }
                 None => {
-                    self.conn
+                    index
                         .prepare_cached(
                             "INSERT INTO cache_search (name, title, description, purpose, tags, content, node_id, \
                              version_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",

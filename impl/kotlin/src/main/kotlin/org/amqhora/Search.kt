@@ -1,5 +1,8 @@
 package org.amqhora
 
+import org.sqlite.SQLiteConfig
+import org.sqlite.SQLiteConnection
+import org.sqlite.SQLiteOpenMode
 import java.sql.SQLException
 
 // Full-text search (README, "The search index"): the derived FTS5 table cache_search.
@@ -69,7 +72,8 @@ public class SearchHit internal constructor(
  * The library reads an existing index only if it made or refreshed it on its own connection and no other connection
  * has committed since (`PRAGMA data_version`); otherwise it drops it and builds it again, so a damaged index in a
  * file someone else wrote is never read. This matters here more than elsewhere: sqlite-jdbc cannot set
- * `SQLITE_DBCONFIG_DEFENSIVE`, so FTS5's shadow tables can be written with plain SQL.
+ * `SQLITE_DBCONFIG_DEFENSIVE`, so FTS5's shadow tables can be written with plain SQL. A container opened read-only
+ * ([OpenOptions.readOnly]) keeps its index in a temporary database of its own instead, and never reads the file's.
  */
 public class Search internal constructor(private val container: Container) {
     /**
@@ -87,7 +91,7 @@ public class Search internal constructor(private val container: Container) {
         if (limit !in 1..MAX_SEARCH_LIMIT) {
             throw fail(Code.INVALID_QUERY, "the limit $limit is not between 1 and $MAX_SEARCH_LIMIT")
         }
-        return container.locked { s -> s.refreshSearch { it.searchHits(query, limit) } }
+        return container.locked { s -> s.refreshSearch { index -> s.searchHits(index, query, limit) } }
     }
 
     /** Brings the index up to date, creating it if needed. [query] does this by itself. */
@@ -95,7 +99,10 @@ public class Search internal constructor(private val container: Container) {
         container.locked { s -> s.refreshSearch {} }
     }
 
-    /** Removes the index from the file; the next search builds it again. */
+    /**
+     * Removes the index from the file; the next search builds it again. On a container opened read-only it fails as
+     * every write does.
+     */
     public fun drop() {
         container.locked { s ->
             s.searchTrusted = false
@@ -104,22 +111,28 @@ public class Search internal constructor(private val container: Container) {
     }
 }
 
-/** The hits of a query on an up-to-date index; a query FTS5 refuses is `INVALID_QUERY`. */
-private fun Session.searchHits(query: String, limit: Int): List<SearchHit> {
-    val cols = listOf("h.node_id", "h.version_id", "l.path", "h.snip")
+/**
+ * The hits of a query on the up-to-date cache_search of [index], with their paths from this session; a query FTS5
+ * refuses is `INVALID_QUERY`.
+ */
+private fun Session.searchHits(index: Session, query: String, limit: Int): List<SearchHit> {
+    val cols = listOf("h.node_id", "h.version_id", "h.snip")
     val rest =
         "FROM (SELECT node_id, version_id, snippet(cache_search, -1, '[', ']', '…', 10) AS snip, rank AS r " +
-            "FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?) h " +
-            "JOIN live_nodes l ON l.id = h.node_id ORDER BY h.r, h.node_id"
-    try {
-        return rows(cols, rest, query, limit) { r ->
-            val path = decodeUtf8Lossy(bytesOf(r.value(2)))
-            SearchHit(r.id(0), r.idOrNull(1), path, decodeUtf8Lossy(bytesOf(r.value(3))))
+            "FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?) h ORDER BY h.r, h.node_id"
+    val found =
+        try {
+            index.rows(cols, rest, query, limit) { r ->
+                Triple(r.id(0), r.idOrNull(1), decodeUtf8Lossy(bytesOf(r.value(2))))
+            }
+        } catch (e: SQLException) {
+            // withStatement has dropped the failed statement, so the next query prepares a new one
+            if (e.errorCode and 0xff == SQLITE_ERROR) throw fail(Code.INVALID_QUERY, e.message ?: "")
+            throw e
         }
-    } catch (e: SQLException) {
-        // withStatement has dropped the failed statement, so the next query prepares a new one
-        if (e.errorCode and 0xff == SQLITE_ERROR) throw fail(Code.INVALID_QUERY, e.message ?: "")
-        throw e
+    return found.mapNotNull { (node, version, snippet) ->
+        row(listOf("path"), "FROM live_nodes WHERE id = ?", node) { decodeUtf8Lossy(bytesOf(it.value(0))) }
+            ?.let { SearchHit(node, version, it, snippet) }
     }
 }
 
@@ -130,12 +143,19 @@ private fun Session.dropSearch() {
 }
 
 /**
- * Brings cache_search up to date, then runs [then], all in one write transaction, so that no other connection can
- * write the index in between. An index the library did not make or refresh on this connection, with other SQL, or
- * that another connection may have written since (`PRAGMA data_version`, read under the write lock), is not trusted:
- * it is dropped and built from scratch, so a damaged table in someone else's file is never read.
+ * Brings the search index up to date, then runs [then] with the session that holds it, in the same transaction.
+ *
+ * On a container that may be written, the index is cache_search in the file, brought up to date in one write
+ * transaction, so that no other connection can write the index in between. An index the library did not make or
+ * refresh on this connection, with other SQL, or that another connection may have written since (`PRAGMA
+ * data_version`, read under the write lock), is not trusted: it is dropped and built from scratch, so a damaged table
+ * in someone else's file is never read.
+ *
+ * On a container opened read-only, the index is cache_search in a temporary database of its own ([searchIndex]), so
+ * the file is never written and its own cache_search never read; see [refreshPrivateSearch].
  */
-internal fun <T> Session.refreshSearch(then: (Session) -> T): T {
+internal fun <T> Session.refreshSearch(then: (index: Session) -> T): T {
+    if (readOnly) return refreshPrivateSearch(then)
     val wasTrusted = searchTrusted
     searchTrusted = false
     var version = 0L
@@ -149,13 +169,54 @@ internal fun <T> Session.refreshSearch(then: (Session) -> T): T {
                 s.dropSearch()
                 s.conn.exec(SEARCH_DDL)
             }
-            s.updateSearch(trusted)
+            s.updateSearch(s, trusted)
             then(s)
         }
     // commits of this connection do not change data_version
     searchDataVersion = version
     searchTrusted = true
     return result
+}
+
+/**
+ * [refreshSearch] on a container opened read-only. The temporary database is opened by the first search; the index in
+ * it is brought up to date in a read transaction of the container whenever `PRAGMA data_version` shows that another
+ * connection committed. Nothing else writes it, so it is updated row by row, never rebuilt.
+ */
+private fun <T> Session.refreshPrivateSearch(then: (index: Session) -> T): T {
+    val index = searchIndex ?: openSearchIndex().also { searchIndex = it }
+    val wasCurrent = searchTrusted
+    searchTrusted = false
+    var version = 0L
+    val result =
+        read { s ->
+            version = s.long("PRAGMA data_version")
+            index.write { i ->
+                if (!wasCurrent || version != searchDataVersion) s.updateSearch(i, true)
+                then(i)
+            }
+        }
+    searchDataVersion = version
+    searchTrusted = true
+    return result
+}
+
+/**
+ * Opens a temporary database with an empty cache_search. Its empty name (`file:`) makes SQLite keep it in memory and
+ * spill it to a temporary file of its own.
+ */
+private fun Session.openSearchIndex(): Session {
+    val config = SQLiteConfig()
+    config.setOpenMode(SQLiteOpenMode.OPEN_URI)
+    config.setGetGeneratedKeys(false)
+    val conn = config.createConnection("jdbc:sqlite:file:") as SQLiteConnection
+    try {
+        conn.exec(SEARCH_DDL)
+    } catch (e: Throwable) {
+        runCatching { conn.close() }
+        throw e
+    }
+    return Session(conn, Sources(clock, ids, random, argon2MemoryKib, argon2Passes, fullSync))
 }
 
 /** One row of cache_search, without content. */
@@ -170,14 +231,17 @@ private data class SearchDoc(
     fun sameRow(o: SearchDoc): Boolean = this == o
 }
 
-/** Writes the rows that differ from what should be indexed; with [incremental] false the table is empty. */
-private fun Session.updateSearch(incremental: Boolean) {
+/**
+ * Writes the rows of the cache_search of [index] that differ from what should be indexed; with [incremental] false the
+ * table is empty.
+ */
+private fun Session.updateSearch(index: Session, incremental: Boolean) {
     val want = searchDocs()
     val have = HashMap<Id, Pair<Long, SearchDoc>>()
     val extra = ArrayList<Long>()
     if (incremental) {
         val cols = listOf("rowid", "node_id", "version_id", "name", "title", "description", "purpose", "tags")
-        each(cols, "FROM cache_search") { r ->
+        index.each(cols, "FROM cache_search") { r ->
             val rowid = r.long(0)
             val id = (r.value(1) as? SqlValue.Blob)?.let { Id.fromBytesOrNull(it.bytes) }
             val version = (r.value(2) as? SqlValue.Blob)?.let { Id.fromBytesOrNull(it.bytes) }
@@ -189,12 +253,12 @@ private fun Session.updateSearch(incremental: Boolean) {
             }
         }
     }
-    for (rowid in extra) execute("DELETE FROM cache_search WHERE rowid = ?", rowid)
+    for (rowid in extra) index.execute("DELETE FROM cache_search WHERE rowid = ?", rowid)
     for ((id, d) in want) {
         val old = have[id]
         if (old != null && old.second.sameRow(d)) continue
         if (old != null && old.second.version == d.version) {
-            execute(
+            index.execute(
                 "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ? WHERE rowid = ?",
                 d.name,
                 d.title,
@@ -207,7 +271,7 @@ private fun Session.updateSearch(incremental: Boolean) {
         }
         val content = searchContent(d.version)
         if (old != null) {
-            execute(
+            index.execute(
                 "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ?, content = ?, " +
                     "version_id = ? WHERE rowid = ?",
                 d.name,
@@ -221,7 +285,7 @@ private fun Session.updateSearch(incremental: Boolean) {
             )
             continue
         }
-        execute(
+        index.execute(
             "INSERT INTO cache_search (name, title, description, purpose, tags, content, node_id, version_id) " +
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             d.name,
