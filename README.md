@@ -10,7 +10,8 @@ Dart, Elixir, Go, Kotlin, Rust and TypeScript implement it and pass the same
 conformance tests.
 
 > **Status:** draft. Schema version 1 is not frozen; the name and the magic
-> number may still change. Version 1 is expected early Q1/2027.
+> number may still change. Version 1 is expected early Q1/2027. The
+> specification is at draft 1 (its appendix D lists the drafts).
 
 ```mermaid
 flowchart TB
@@ -75,7 +76,7 @@ What it is good for:
   An agent can find its way around without a custom tool.
 
 How it compares, briefly (more in
-[SPECIFICATION.md, section 9](SPECIFICATION.md#9-prior-art-and-alternatives)):
+[SPECIFICATION.md, appendix B](SPECIFICATION.md#appendix-b-prior-art-and-alternatives)):
 
 | Choose | When |
 |---|---|
@@ -627,4 +628,4 @@ maintainer is Jan Ulbrich (<jan@ulbrich.net>).
 
 Contributions are accepted under the same terms. Credits to the projects this
 design builds on are in
-[SPECIFICATION.md, section 10](SPECIFICATION.md#10-credits-and-kudos).
+[SPECIFICATION.md, appendix C](SPECIFICATION.md#appendix-c-credits-and-kudos).

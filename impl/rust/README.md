@@ -381,7 +381,7 @@ connect to (`Error::InvalidArgument`).
   `auto_vacuum` alone (R5).
 
 The rules in full: [SPECIFICATION.md, "Writing app tables through your own
-connection"](../../SPECIFICATION.md#extensions).
+connection"](../../SPECIFICATION.md#56-extensions).
 
 ## Platform notes
 

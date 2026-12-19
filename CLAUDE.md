@@ -251,7 +251,8 @@ miss):
    what the conformance tests cannot reach (opening damaged files, rollback).
 5. **Docs.** SPECIFICATION.md: concepts (section 2), operation table (3.1),
    error table (3.2), check order (3.3, generated), limits (R13), the status counts in
-   8.6 (from the output of `make conformance`). README.md when users see the
+   8.6 (from the output of `make conformance`), security and privacy
+   considerations (sections 9 and 10) when the change touches what they list. README.md when users see the
    change: the API tour, errors, the implementations table.
    `conformance/README.md` for new op fields or dump keys; `spec/README.md`
    for proof status; `TODO.md`.
@@ -350,7 +351,11 @@ miss):
   README). Describe the format as it is, and say why where the reason is not
   obvious; mark planned parts as 📐 rather than describing history. Mermaid
   diagrams must parse (GitHub renders a broken one as an error box).
-- **Cross-references:** refer to reader and writer rules as R1–R13 and to
-  implementation requirements as I1–I6; these IDs are stable, section numbers
-  less so. Code comments cite decisions about bytes, files and primitives as
+- **Cross-references:** refer to reader and writer rules as R1–R13 (parts
+  of a rule as R10.1 and so on) and to implementation requirements as I1–I6;
+  these IDs are stable, section numbers less so.
+- **Requirement words in SPECIFICATION.md:** MUST, SHOULD and MAY in capitals
+  are requirements (BCP 14, section 1.1); lowercase words only describe what
+  the schema, the model or an error code already fixes. Sections 1 to 6 and
+  appendix A are normative; say so when adding a section that is not. Code comments cite decisions about bytes, files and primitives as
   D1–G6; `spec/README.md`, "Not modelled", lists them.

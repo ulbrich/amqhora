@@ -305,8 +305,9 @@ folder have their node's `updated_at` (SPECIFICATION 2.13).
 A name in a ZIP file that is not plain ASCII must have the UTF-8 flag. After a
 failed export, nothing may exist at its path.
 
-Three codes in `expect` are not error codes of SPECIFICATION 3.2, because the
-libraries report these cases with errors of their own: `DAMAGED_ARCHIVE`, a
+Three codes in `expect` are not error codes of SPECIFICATION 3.2 but names
+for three of its errors without a code, which the libraries report with
+errors of their own: `DAMAGED_ARCHIVE`, a
 damaged or unsupported archive (Go `ErrDamagedArchive`, Rust
 `Error::DamagedArchive`, Kotlin `DamagedArchiveException`, Dart
 `FormatException`, Elixir `Amqhora.DamagedArchiveError`, TypeScript
@@ -432,7 +433,7 @@ them with the libraries it uses:
 | `ed25519_verify` | Verification edge cases: `source`, `case` (what it tests), `public_key`, `message`, `signature`, and `valid`, whether the signature is valid under the rule of SPECIFICATION 2.10 |
 | `hmac_sha256` | RFC 4231, test cases 1 and 2 |
 | `hkdf_sha256` | RFC 5869, test case 1 (with salt; Amqhora's own derivation has none) |
-| `xchacha20poly1305` | draft-irtf-cfrg-xchacha, A.3.1: key, nonce, associated data, plaintext, ciphertext with tag |
+| `xchacha20poly1305` | draft-irtf-cfrg-xchacha-03, A.3.1: key, nonce, associated data, plaintext, ciphertext with tag |
 | `argon2id` | Password, salt, memory, passes, output (one lane, 32 bytes) |
 | `amqhora` | A data key and its `key_id`, the derived keys, a name MAC and a content MAC, a sealed name with its nonce and associated data, and a password-wrapped data key |
 

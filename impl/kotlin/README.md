@@ -450,7 +450,7 @@ A container in memory has no file to connect to
   `auto_vacuum` alone (R5).
 
 The rules in full: [SPECIFICATION.md, "Writing app tables through your own
-connection"](../../SPECIFICATION.md#extensions).
+connection"](../../SPECIFICATION.md#56-extensions).
 
 ## Platform notes
 
@@ -461,7 +461,7 @@ connection"](../../SPECIFICATION.md#extensions).
   `sqlite3_limit()` values of rule R10 and what SQLite recommends for
   untrusted files instead: `trusted_schema = OFF`, `cell_size_check = ON`,
   `mmap_size = 0` and `quick_check` first
-  ([SPECIFICATION.md, R10](../../SPECIFICATION.md#untrusted-files)).
+  ([SPECIFICATION.md, R10](../../SPECIFICATION.md#54-untrusted-files)).
 - **Cryptography.** Bouncy Castle (`bcprov-jdk18on`) provides Argon2id,
   Ed25519 signing, ChaCha20-Poly1305, HMAC and HKDF. HChaCha20 (for
   XChaCha20-Poly1305) and libsodium's strict Ed25519 verification are written

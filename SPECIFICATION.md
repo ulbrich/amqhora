@@ -6,13 +6,14 @@ and writers, and merging. It is written for people who implement the format,
 review it, or need the exact behaviour. To use a library, start with the
 [README](README.md).
 
-The keywords MUST, SHOULD and MAY are used as in RFC 2119. Rules for readers
-and writers have stable IDs, R1–R13 (section 5); requirements for
-implementations have I1–I6 (8.3). Section numbers may change; these IDs do not.
-📐 marks parts that are designed but not implemented.
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be
+interpreted as described in BCP 14 (RFC 2119, RFC 8174) when, and only when,
+they appear in all capitals. Section 1.1 says which parts are normative and
+how rules are numbered.
 
-> **Status:** draft. Schema version 1 is not frozen; the name and the magic
-> number may still change. Section 8.6 shows what each implementation covers.
+> **Status:** draft 1, 19 December 2026. Schema version 1 is not frozen; the
+> name and the magic number may still change. Section 8.6 shows what each
+> implementation covers; appendix D lists the drafts.
 
 ## Contents
 
@@ -24,10 +25,15 @@ implementations have I1–I6 (8.3). Section numbers may change; these IDs do not
 6. [Merging copies of a container](#6-merging-copies-of-a-container)
 7. [Open decisions](#7-open-decisions)
 8. [Specification and implementations](#8-specification-and-implementations)
-9. [Prior art and alternatives](#9-prior-art-and-alternatives)
-10. [Credits and kudos](#10-credits-and-kudos)
-11. [References](#11-references)
-12. [Appendix: the schema](#appendix-the-schema)
+9. [Security considerations](#9-security-considerations)
+10. [Privacy considerations](#10-privacy-considerations)
+11. [IANA considerations](#11-iana-considerations)
+12. [References](#12-references)
+
+Appendices: [A. The schema](#appendix-a-the-schema) ·
+[B. Prior art and alternatives](#appendix-b-prior-art-and-alternatives) ·
+[C. Credits and kudos](#appendix-c-credits-and-kudos) ·
+[D. Document history](#appendix-d-document-history)
 
 ## 1. What defines the format
 
@@ -38,7 +44,88 @@ Four parts define Amqhora together (8.1): the SQL schema in
 contains; the Lean model says what every operation does, including which error
 wins; this document gives the concepts, reasons, rules and byte layouts. If two
 parts disagree, that is a bug in the specification, and all of them change
-together.
+together. Until it is fixed, this order decides:
+
+- what a valid file contains: the schema;
+- what an operation does, what it returns and which error wins: the Lean model;
+- everything the model does not cover (byte layouts, cryptography, exchange
+  formats, the rules of section 5, and details it leaves out, such as the
+  last tie-break of merge step 3): this document.
+
+The conformance suite follows from the model and from this document's rules,
+so a test that disagrees with them is a bug in the generator. Appendix A is a
+copy of the schema.
+
+### 1.1 Conventions
+
+- **Normative and informative.** Sections 1 to 6, subsections 8.3 and 8.4,
+  and appendix A are normative. Everything else is informative: sections 7
+  and 9 to 11, the rest of section 8, appendices B to D, diagrams, examples,
+  and the "Status" columns and notes on tests in tables. A diagram
+  illustrates the text next to it; where they differ, the text decides.
+- **Planned parts.** 📐 marks a part that is designed but not implemented. It
+  is informative until it is implemented and the mark goes; a reader that
+  meets such data acts as the text next to the mark says (for example,
+  `verify` returns `UNSUPPORTED_VERSION` for a `cms` signature).
+- **Stable IDs.** Rules for readers, writers and apps are R1–R13 (section
+  5), parts of a rule R10.1 and so on; requirements for implementations are
+  I1–I6 (8.3); error codes are those of 3.2. Section numbers may change;
+  these IDs do not.
+- **The file and the operations.** This document defines two things. What a
+  container holds (the schema, the stored values and byte layouts of section
+  2, section 4, appendix A) binds every writer, also one that uses plain
+  SQL; section 5 says whom each of its rules binds. What the operations of
+  an implementation do (those of 3.1, written `name(…)` in section 2, with
+  their results, errors and check order, merging in section 6, and how an
+  implementation schedules work, such as calling a signing key outside a
+  lock) binds implementations. A reader or writer that offers no operations
+  conforms through the first alone.
+- **Reasons and notes.** A reason given with a rule ("so that…", "because…")
+  explains it and adds no requirement. Paragraphs that begin with **Note:**,
+  figures of speed, and the "Designed for" column of 5.7 are informative.
+- **Words.** Lowercase "must", "should", "may" and "cannot" describe
+  behaviour that the schema, the model or an error code already fixes, not
+  further requirements. Byte counts are exact: KiB, MiB and GiB are powers
+  of 1,024.
+
+### 1.2 Terminology and conformance classes
+
+- **Container:** one SQLite database that follows this specification: the
+  schema of appendix A and the rules of section 5.
+- **Node:** a row of `nodes`: the root, a folder or a file (2.1). In this
+  document "file" means a file node, except in "file system" and "the
+  container's file".
+- **Version:** one state of a file's content and metadata, a row of
+  `versions`; a file's versions form a tree (2.3), and its **head** is the
+  version it currently shows.
+- **Blob** and **chunk:** content stored once under its hash, in pieces
+  (2.4).
+- **Trash, soft delete:** a deletion that can be undone. **Hard delete**
+  (`purge`, `empty_trash`): one that cannot, which leaves a **tombstone**
+  (2.5).
+- **Sealed** and **plain:** a value encrypted with the container's data key
+  (2.11), and one that is not. A connection is **unlocked** while it holds
+  the data key, else **locked**.
+- **Copy of a container:** a duplicate of a container with the same
+  `meta.container_id`, such as one sent by email; copies can be merged
+  (section 6). The operation
+  `copy` (2.12), always in code font, duplicates nodes inside one container.
+- **Extension table** `x_…` and **derived table** `cache_…`: an app's own
+  tables (R12).
+
+Each rule says whom it binds:
+
+- **Reader:** software that opens a container and reads it, with a library
+  or with plain SQL. R8–R10 say what it checks in a container from someone
+  else.
+- **Writer:** software that changes a container; every writer is also a
+  reader. The rules for writers (R3, R5–R7, R11, R13) apply to plain SQL too.
+- **App:** a program that keeps its documents or data in containers; R2,
+  R11 and R12 address apps.
+- **Implementation:** a library that offers the operations of section 3 with
+  the error codes and check order of 3.2 and 3.3, and merging (section 6). It
+  is a reader and a writer, MUST meet I1–I6 (8.3) and MUST pass the
+  conformance suite (8.4).
 
 ## 2. Concepts
 
@@ -78,7 +165,7 @@ flowchart TD
   end up deeper, fails with `NESTED_TOO_DEEP`. The limit keeps recursive
   queries bounded; export to a file system meets path-length limits far
   earlier.
-- Folders are optional: a container may keep all its files in the root.
+- Folders are optional: a container can keep all its files in the root.
 
 ### 2.2 Names
 
@@ -88,14 +175,14 @@ flowchart TD
 - Stored and compared **exactly as given**, byte by byte, and
   **case-sensitive**: `Avatar.png` and `avatar.png` can share a folder. The
   format never normalises Unicode, because languages ship different Unicode
-  versions and would disagree. Apps should pass NFC.
+  versions and would disagree. Apps SHOULD pass NFC.
 - Unique among the nodes of a folder that are not soft-deleted (`NAME_TAKEN`).
   A node inside a soft-deleted folder still holds its name.
 - Names Windows forbids (`<>:"\|?*`, `CON`, `NUL`, …) are allowed. Export to
   a folder of the file system refuses them, and names that differ only in
   case, before it writes anything (2.13).
 - A leading U+FEFF (byte order mark) is part of the name like any other
-  character; readers must not drop it when they decode UTF-8.
+  character; readers MUST NOT drop it when they decode UTF-8.
 - A sealed name (2.11) is checked when it is decrypted: one that is not
   valid UTF-8 or not a valid name by these rules is damage (`CORRUPT`). The
   schema cannot see inside it, so this check is the only defence; without it
@@ -177,7 +264,7 @@ Most files need little history, so a file keeps only its newest versions:
   file they come from.
 - The schema's column default is `0`, not `3`: changing it would change the
   schema and so the format version (R9). A file inserted with plain SQL that
-  leaves `keep_copies` out therefore keeps no copies; such a writer should
+  leaves `keep_copies` out therefore keeps no copies; such a writer SHOULD
   set the column to `3` to behave like the libraries.
 
 - **Pruning** runs in the same transaction as every `write` and `revert`, and
@@ -279,7 +366,7 @@ stateDiagram-v2
   exactly what was there; items deleted on their own before stay deleted.
 - Nothing can be created in or moved into the trash, and a file in the trash
   takes no content changes (`IN_TRASH`).
-- A new node may take the name of a soft-deleted one; restoring it then needs
+- A new node can take the name of a soft-deleted one; restoring it then needs
   a free name (`NAME_TAKEN`), which the app can pass to `restore`.
 - **Hard delete** (`purge`) removes the node, everything inside it and all
   their versions. Their IDs go to `tombstones`; using such an ID again fails
@@ -360,13 +447,28 @@ and Kotlin, `Amqhora.Info` in Elixir):
 | Key | Example | Meaning |
 |---|---|---|
 | `format` | `amqhora` | Format name |
-| `format_version` | `1.0` | Version of this specification |
-| `min_reader_version` | `1.0` | Oldest specification version a reader needs to open the file |
+| `format_version` | `1.0` | Version of the format the writer followed (below) |
+| `min_reader_version` | `1.0` | Oldest format version whose readers read the file correctly (below) |
 | `container_id` | UUIDv7 as text | Identity of this container (and of its copies) |
 | `created_at` | `1765170000000` | Unix ms, UTC |
 | `created_by` | `ExampleApp 2.3.0` | App that created the container |
 | `document_type` | `application/vnd.example.project` | Optional: which kind of app document this is, a media type (R2). `create` refuses one that is not, the empty string included, with the language's invalid-argument error |
 | `chunk_size` | `4194304` | Chunk size for new content (2.4) |
+
+**Versions.** `PRAGMA user_version` is the schema version, an integer.
+Any change to the schema beyond comments and white space raises it and the
+format version (R9). `format_version` and `min_reader_version` are decimal numbers
+separated by dots, such as `1.0`; each number is one or more digits.
+Versions compare number by number from the left, as integers of any length,
+with leading zeros not counting and a missing number counting as 0: `10.0`
+is newer than `2.0`, and `1.0` equals `1`. A writer stores the format
+version it follows and, as `min_reader_version`, the oldest format version
+whose readers read what it wrote correctly. A reader refuses a file with
+`UNSUPPORTED_VERSION` if its schema version or its `min_reader_version` is
+newer than the reader's own; a schema version it does not know, an older
+one included, is `NOT_A_CONTAINER`; a newer `format_version` alone does not
+stop it. This document's revision (the status line at the top) is a third,
+separate number: draft 1 describes format version 1.0 with schema version 1.
 
 A file without `min_reader_version` is read as if it held its
 `format_version`. Numbers in `meta` are plain decimal digits (no sign for `chunk_size`, no
@@ -386,7 +488,7 @@ under the same limits: `set_node_property` checks `NOT_FOUND` (the node), then
 libraries offer them as a group: `NodeProperties()` in Go,
 `node_properties()` in Rust, `nodeProperties` in Dart, Kotlin and
 TypeScript, the module `Amqhora.NodeProperties` in Elixir, each with
-get, all, set and remove. The root may carry node properties too, but what
+get, all, set and remove. The root can carry node properties too, but what
 describes the whole container belongs in `container_properties`.
 
 - They live outside the node row: setting one moves no timestamp and no
@@ -401,7 +503,7 @@ describes the whole container belongs in `container_properties`.
   larger value per key (section 6).
 
 **Recommended keys.** One set of keys, valid for a node's properties and for
-the container's. They are plain names; apps should use them for these meanings
+the container's. They are plain names; apps SHOULD use them for these meanings
 and choose other names for anything else. Nothing enforces them; the libraries
 export them as constants (`PropertyTitle`, … in Go).
 
@@ -486,7 +588,7 @@ integers; IDs are UUIDs in lowercase text form, hashes lowercase hex.
   signing in a read transaction, calls the key only if they pass, then runs
   the same checks again, in the same order, in the write transaction. A
   check that fails there returns its error and the signature is discarded;
-  so is one whose payload changed in between (the language's own error: sign
+  so is one whose payload changed in between (signature discarded, 3.2: sign
   again). The same pattern keeps Argon2id out of the write transaction
   (2.11).
 - `verify(signature)` checks the signature and compares the payload with the
@@ -583,14 +685,17 @@ flowchart LR
 - **Derived keys.** HKDF-SHA-256 (RFC 5869) with an empty salt derives 32
   bytes each with the info `amqhora/1 seal` (sealing), `amqhora/1 name` (name
   MACs) and `amqhora/1 content` (content hashes, comment and author MACs in
-  signatures).
+  signatures); the info is the ASCII bytes of that text, without a
+  terminator.
 - **Sealed value:** 1 byte format version (`0x01`), 16 bytes `key_id` of the
   data key, 24 bytes random nonce, then the XChaCha20-Poly1305 ciphertext with
   its 16-byte tag: 57 bytes overhead. Random nonces are safe with XChaCha20.
   The wrapped data key is a sealed value too, with the key-encryption key.
 - **Bound to their place.** The associated data is the first 17 bytes of the
-  sealed value, then the column, a zero byte and the row: so a sealed value
-  copied to another row fails to open.
+  sealed value, then the column's name as the table below writes it
+  (`nodes.name`, in ASCII), a zero byte, and the row bytes: so a sealed
+  value copied to another row fails to open. A name, comment or author is
+  sealed, and MACed, as its UTF-8 bytes; IDs are their 16 bytes.
 
   | Column | Row bytes |
   |---|---|
@@ -607,7 +712,7 @@ flowchart LR
   with the content key. `name_mac` is HMAC-SHA-256 of the plain name with the
   name MAC key, so the unique index still rejects duplicate sealed names
   without knowing them.
-- **Speed** is not the bottleneck: libsodium seals about 0.5 GB/s even from
+- **Note:** speed is not the bottleneck: libsodium seals about 0.5 GB/s even from
   Python, HMAC runs as fast as SHA-256, and unlocking with Argon2id (64 MiB,
   3 passes) takes about 40 ms.
 
@@ -634,7 +739,7 @@ Operations:
   fails with `LOCKED`, so nothing is ever sealed with a key that no wrapping
   holds. A reader of sealed content (2.4) opened before is not such an
   operation: the new data key sealed its content again, under another hash,
-  so its next read fails with the language's content-changed error, as for
+  so its next read fails with the content-changed error (3.2), as for
   any content that went while it was read, not with `LOCKED`.
 - `remove_key(id)` removes one wrapping; the last one cannot be removed.
   Whoever had the data key keeps access to existing copies of the file, and
@@ -723,7 +828,7 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   `IN_TRASH`. To a folder of the file system, names must be portable: none
   of `\ : * ? " < > |`, no dot or space at the end, no name Windows reserves
   (`CON`, `nul.txt`, …), and no two names in a folder that differ only in
-  case.
+  case; otherwise the export fails with the unportable-name error (3.2).
 - **Case** is compared after the Unicode *simple* lowercase mapping of each
   code point (UnicodeData.txt, field 13): no final-sigma rule and no mapping
   to several code points, so U+0130 `İ` maps to U+0069 `i`. A language's
@@ -800,7 +905,7 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   UTF-8 flag (0x800) for every name that is not plain ASCII. A name longer
   than 65,535 bytes, content or a directory of 0xFFFFFFFF bytes (4 GiB less
   one byte, the value that marks ZIP64) or more, or 65,535 entries or more
-  fail an export to ZIP with the too-large-for-ZIP error before anything is
+  fail an export to ZIP with the too-large-for-ZIP error (3.2) before anything is
   written. A name without the UTF-8 flag is read as
   UTF-8 if it is valid, else as Latin-1. Only one layout is accepted, so that
   every reader sees the same entries: the first entry starts the file (no
@@ -820,7 +925,7 @@ folder of the file system, a ZIP file and an SQLite Archive (`sqlar`, as
   these rules, whose entries overlap (from the local header to the end of the
   data and its data descriptor, also two entries that share one local
   header), whose CRC-32 is 0 for content that is not empty, or whose content
-  does not inflate to exactly its declared size and CRC-32. No reader may fail in any other way on huge
+  does not inflate to exactly its declared size and CRC-32. A reader MUST NOT fail in any other way on huge
   declared sizes, and an import holds one chunk at a time in memory.
 - An SQLite Archive's rows are imported in the order of their names' bytes
   (`ORDER BY name COLLATE BINARY`), whatever collation the archive declares
@@ -888,7 +993,7 @@ A person, a tool or an LLM that opens a container, with a library or with
 plain SQL, should be able to tell what every table is for and find things by
 their words.
 
-**The register of extension tables.** Apps may add their own tables (R12).
+**The register of extension tables.** Apps can add their own tables (R12).
 The canonical table `extension_tables` says what each one is for:
 
 | Column | Holds | Limit |
@@ -905,7 +1010,7 @@ Elixir): register, get, all and remove
 the purpose, then the owner, and replaces an earlier entry; registering the
 same purpose and owner again changes nothing, not even `changed_at`.
 Removing a name that is not registered changes nothing. The table does not
-need to exist yet, so a migration may register first; `check` reports a
+need to exist yet, so a migration can register first; `check` reports a
 registered table that does not exist (`missing_extension_table`), and
 `repair` leaves it alone. The register is SHOULD, not MUST: a table without
 an entry is still allowed, and `check` reports a table `x_…` without one
@@ -927,7 +1032,7 @@ CREATE VIRTUAL TABLE cache_search USING fts5(
 ```
 
 It is not part of the canonical schema. A library creates it on demand, any
-reader may drop it, and clean copies leave it out (R11). If its stored
+reader MAY drop it, and clean copies leave it out (R11). If its stored
 definition differs from this text, a library drops and rebuilds it.
 
 - **What is indexed:** every node that is not in the trash, but the root.
@@ -1006,7 +1111,9 @@ damage the index with SQL to check that it is rebuilt.
 ### 3.1 Operations
 
 ✅ implemented in Dart, Go, Rust, Kotlin, Elixir and TypeScript and covered by the conformance tests (or, where
-the row says so, by unit tests); 📐 designed in this document, not implemented.
+the row says so, by unit tests); 📐 designed in this document, not implemented. The Status column and the notes on
+tests report the implementations (8.6) and are informative; the operations and what the rows say they do are
+normative.
 
 | Area | Operation | Status |
 |---|---|---|
@@ -1052,7 +1159,8 @@ JSON, which the conformance tests compare.
 ### 3.2 Error codes
 
 A failed operation changes nothing and reports one of these codes, identical in
-every language (messages may differ):
+every language (messages MAY differ), or one of the errors without a code
+below:
 
 | Code | Meaning | Returned by |
 |---|---|---|
@@ -1089,8 +1197,21 @@ every language (messages may differ):
 | `CORRUPT` | Damaged: `PRAGMA quick_check` fails (including a broken CHECK constraint, on a connection that may write), content does not match its hash, a sealed value does not open, a password's `kdf_params` are out of range (R10), or the root of a copy to merge is damaged (section 6, step 1) | `open`, `read`, `unlock`, `seal`, `rekey`, `merge` |
 | `UNSUPPORTED_VERSION` | Needs a newer library: a newer schema, compressed content, a CMS signature (2.10) | `open`, `read`, `verify`, `seal`, `rekey` |
 
-Errors that are not about the format (a busy or full database, I/O, a
-cancelled context in Go) pass through as the platform's own errors.
+**Errors without a code.** These failures have no code of the format. Each
+language reports them in its own way (an exception type, a sentinel error);
+the conformance suite names three of them. That they occur, and when the
+text says they are checked, is part of the specification.
+
+| Error | In the conformance suite | When |
+|---|---|---|
+| Invalid argument | | An argument outside what the operation accepts: a byte range outside the content (2.4), a `document_type` that is not a media type (2.8), an Argon2id cost outside the range of 5.7, a statement that the write callback cannot run (5.6) |
+| Damaged archive | `DAMAGED_ARCHIVE` | An archive to import that breaks the rules of 2.13 ("damaged" there) |
+| Unportable name | `UNPORTABLE_NAME` | An export to a folder of the file system with a name that is not portable there (2.13) |
+| Too large for ZIP | `TOO_LARGE_FOR_ZIP` | An export to ZIP that would need ZIP64 (2.13) |
+| Content changed | | The content a streamed read was reading went while it read (2.4, 2.11) |
+| Signature discarded | | What a key signed changed before the signature was stored; sign again (2.10) |
+| Read-only | | Any change to a container opened read-only: the driver's error, `SQLITE_READONLY` (3.1) |
+| The platform's own | | Errors that are not about the format: a busy or full database, I/O and file-system errors (2.13), a cancelled context in Go |
 
 `verify` reports a **status**, not an error: `valid`, `changed` or `invalid`
 (2.10).
@@ -1140,7 +1261,7 @@ the target. Two checks follow `rename` rather than `move`, so that a
   plain text. So a `move_as` that keeps a sealed name needs the key where
   `move` may not; with a plain name it is exactly `move`.
 
-As for `rename` and `move`, a soft-deleted node may take a name that is in
+As for `rename` and `move`, a soft-deleted node can take a name that is in
 use, and the flags do not matter: a read-only, non-deletable node moves. The
 generator checks every `move_as` that stays in its folder or keeps its plain
 name against `rename` or `move`.
@@ -1310,33 +1431,34 @@ Design choices worth knowing:
   Roles starting with `amqhora:` are reserved.
 - **Canonical and derived data:** every table above is canonical. Derived data
   (search indexes, thumbnails, caches) belongs in tables prefixed `cache_`,
-  which a reader may drop and rebuild at any time. The full-text index
+  which a reader MAY drop and rebuild at any time. The full-text index
   `cache_search` (2.14) is one.
 
-The complete schema is in the [appendix](#appendix-the-schema).
+The complete schema is in [appendix A](#appendix-a-the-schema).
 
 ## 5. Rules for readers and writers
 
-The keywords MUST, SHOULD and MAY are used as in RFC 2119. Rules have stable
-numbers (R1–R13) that code and other documents refer to.
+Rules have stable numbers (R1–R13, 1.1) that code and other documents refer
+to; each says whom it binds (1.2).
 
-### Identification
+### 5.1 Identification
 
 - **R1.** A container MUST have `PRAGMA application_id = 0x414D5131` (`AMQ1`,
   at byte offset 68 of the file) and `PRAGMA user_version` set to the schema
   version.
-- **R2.** The basic file extension is `.amqhora`. Apps SHOULD use their own
-  extension or a double one such as `ACME Report.amqhora.example`, and SHOULD set
-  `meta.document_type`. The media type SHOULD follow GeoPackage's pattern,
-  e.g. `application/vnd.amqhora+sqlite3`, to be registered with IANA.
+- **R2.** A container's file extension is `.amqhora` and its media type
+  `application/vnd.amqhora+sqlite3`, provisional until it is registered
+  (section 11). An app whose documents are containers SHOULD give them its
+  own extension, or a double one such as `ACME Report.amqhora.example`, and
+  SHOULD set `meta.document_type` to its own media type.
 
-### Every connection
+### 5.2 Every connection
 
 - **R3.** Writers MUST run `PRAGMA foreign_keys = ON` on every connection. The
   setting is not stored in the file; without it, cascades silently do nothing.
 - **R4.** Readers and writers SHOULD run `PRAGMA trusted_schema = OFF`.
 
-### Files at rest
+### 5.3 Files at rest
 
 - **R5.** `PRAGMA auto_vacuum = INCREMENTAL` MUST be set when the file is
   created, before anything else is written, so the file can shrink later.
@@ -1347,7 +1469,7 @@ numbers (R1–R13) that code and other documents refer to.
   in a cloud-sync folder (iCloud, Dropbox, OneDrive). They SHOULD work on a
   local copy and save atomically: `VACUUM INTO` a temporary file, then rename.
 
-### Untrusted files
+### 5.4 Untrusted files
 
 A container from someone else can contain malicious triggers or views, which
 would run inside the reading app. Readers MUST therefore:
@@ -1361,8 +1483,8 @@ would run inside the reading app. Readers MUST therefore:
   version and refuse unknown triggers and views. Extension tables `x_…` and
   derived tables `cache_…`, with their indexes, are allowed (R12), and so are
   the shadow tables of such an FTS5 table, which carry its name as a prefix
-  (`cache_search_data`, …). Every canonical table must be there,
-  `extension_tables` included. Three indexes only make queries faster: `nodes_parent`,
+  (`cache_search_data`, …). A schema that lacks a canonical table,
+  `extension_tables` included, is refused. Three indexes only make queries faster: `nodes_parent`,
   `nodes_head` and `tombstones_version`. A schema that differs from the canonical one only in that some of
   exactly these three are missing is accepted. Any other difference is refused. `check`
   reports a missing one (`missing_index`), and `repair` creates it.
@@ -1370,75 +1492,65 @@ would run inside the reading app. Readers MUST therefore:
   stored statements, so that a file written with other line endings or
   alignment still opens. SQLite's own tables `sqlite_sequence` (for
   `AUTOINCREMENT` in an app's table) and `sqlite_stat1` and `sqlite_stat4`
-  (from `ANALYZE`) are allowed. Every entry's `type`, `name` and `tbl_name`
-  must be text and its `sql` text or NULL. SQLite reads a BLOB or a number
-  there as text, but a library that reads the schema gets a value of
-  another type, which drivers turn into text in different ways. So that all
-  readers agree, such an entry makes `open` fail with `NOT_A_CONTAINER`,
-  also in an extension table's entry.
-- **R10.** Open with `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF` and
-  sensible `sqlite3_limit()` values, and run `PRAGMA quick_check`. It also
-  checks CHECK constraints, but SQLite skips them on a connection opened
-  read-only, so a read-only `open` lets a file with a broken CHECK
-  constraint through. Every read then checks the values of each row it
-  decodes against the schema's domains (types, flags, lengths, the lists of
-  allowed values) and reports one outside them as `CORRUPT`, also in the rows
-  `merge` loads from the other copy. A file
-  with a virtual table (`cache_search`, or an app's `x_` table) is checked
-  table by table instead (`sqlite_schema`, then every ordinary table, shadow
-  tables included), skipping every virtual table, because `quick_check`
-  would also run the virtual table's own check, which parses data the file
-  controls. A damaged search index is not an error: search rebuilds it
-  (2.14). The same rule applies to `check` (`integrity_check`). That way
-  skips only SQLite's check of unused pages. Before
-  deriving a key from a password, check its `kdf_params`: 8 KiB to 1 GiB of
-  memory, 1 to 16 passes, one lane and a 16-byte salt; anything else is
-  `CORRUPT`, so a file cannot make a reader spend unbounded memory or time.
-  Text in the file that is not valid UTF-8 is damage: in the schema (as is
-  an entry that is not text at all, R9) or in `meta` it makes `open` fail
-  with `NOT_A_CONTAINER`; anywhere else the
-  operation that reads it fails with `CORRUPT`, and so does the dump of the
-  conformance tests, except in node properties and the register of
-  extension tables, where it shows such text with U+FFFD; search leaves such
-  a node property out of the index. The exceptions
-  are values the format does not interpret, such as `role`, which is copied
-  byte for byte, as a merge or copy also copies node property values. A
-  leading U+FEFF is kept. `check` reports each value that is not UTF-8
-  (`invalid_text`), one finding per value, so that such a file does not look
-  healthy while operations fail on it: the text of `container_properties`
-  (key and value), `nodes` (`name` unless sealed, `role`), `versions`
-  (`media_type`, and `comment` and `created_by` unless sealed),
-  `node_properties` (key and value), `extension_tables` (`purpose`,
-  `owner`), `encryption_keys` (`kdf_params`, `label`), `signatures`
-  (`signer`) and `tombstones` (`version`). The other text columns of the
-  core tables have CHECK constraints that only ASCII values meet, so
-  `quick_check` already refuses such bytes there (`CORRUPT`, unless the
-  file is opened read-only); `meta` and the
-  schema fail `open`; the app's own tables are the app's. `repair` leaves
-  such text alone: only the person or app that wrote it knows what it should
-  say. No reader may recurse to a depth that the file
-  controls: walks up the tree or along version parents are bounded (by 255
-  levels and by the number of versions of the file).
+  (from `ANALYZE`) are allowed. An entry whose `type`, `name` or
+  `tbl_name` is not text, or whose `sql` is neither text nor NULL, makes
+  `open` fail with `NOT_A_CONTAINER`, also an extension table's entry.
+  SQLite reads a BLOB or a number there as text, but a library that reads
+  the schema gets a value of another type, which drivers turn into text in
+  different ways; refusing such entries makes all readers agree.
+- **R10.** Open defensively and check what the file holds:
+  - **R10.1** Open with `SQLITE_DBCONFIG_DEFENSIVE` and `trusted_schema =
+    OFF`, and with `sqlite3_limit()` set to at most 256 MiB for
+    `SQLITE_LIMIT_LENGTH` (the longest string or BLOB; a chunk has at most
+    64 MiB, R13) and at most 1 MiB for `SQLITE_LIMIT_SQL_LENGTH`. An
+    implementation whose SQLite driver cannot set one of these MUST say so
+    in its documentation; 8.6 lists what each sets instead.
+  - **R10.2** Run `PRAGMA quick_check`. It also checks CHECK constraints,
+    but SQLite skips them on a connection opened read-only, so a read-only
+    `open` lets a file with a broken CHECK constraint through. Every read
+    therefore checks the values of each row it decodes against the
+    schema's domains (types, flags, lengths, the lists of allowed values)
+    and reports one outside them as `CORRUPT`, also in the rows `merge`
+    loads from the other copy.
+  - **R10.3** Check a file with a virtual table (`cache_search`, or an
+    app's `x_` table) table by table instead (`sqlite_schema`, then every
+    ordinary table, shadow tables included), skipping every virtual table,
+    because `quick_check` would also run the virtual table's own check,
+    which parses data the file controls. That way skips only SQLite's check
+    of unused pages. A damaged search index is not an error: search
+    rebuilds it (2.14). The same rule applies to `check`
+    (`integrity_check`).
+  - **R10.4** Before deriving a key from a password, check its
+    `kdf_params`: 8 KiB to 1 GiB of memory, 1 to 16 passes, one lane and a
+    16-byte salt; anything else is `CORRUPT`, so a file cannot make a reader
+    spend unbounded memory or time.
+  - **R10.5** Treat text in the file that is not valid UTF-8 as damage: in
+    the schema (as is an entry that is not text at all, R9) or in `meta` it
+    makes `open` fail with `NOT_A_CONTAINER`; anywhere else the operation
+    that reads it fails with `CORRUPT`, and so does the dump of the
+    conformance tests, except in node properties and the register of
+    extension tables, where it shows such text with U+FFFD; search leaves
+    such a node property out of the index. The exceptions are values the
+    format does not interpret, such as `role`, which is copied byte for
+    byte, as a merge or copy also copies node property values. A leading
+    U+FEFF is kept. `check` reports each value that is not UTF-8
+    (`invalid_text`), one finding per value, so that such a file does not
+    look healthy while operations fail on it: the text of
+    `container_properties` (key and value), `nodes` (`name` unless sealed,
+    `role`), `versions` (`media_type`, and `comment` and `created_by`
+    unless sealed), `node_properties` (key and value), `extension_tables`
+    (`purpose`, `owner`), `encryption_keys` (`kdf_params`, `label`),
+    `signatures` (`signer`) and `tombstones` (`version`). The other text
+    columns of the core tables have CHECK constraints that only ASCII values
+    meet, so `quick_check` already refuses such bytes there (`CORRUPT`,
+    unless the file is opened read-only); `meta` and the schema fail
+    `open`; the app's own tables are the app's. `repair` leaves such text
+    alone: only the person or app that wrote it knows what it should say.
+  - **R10.6** Never recurse to a depth that the file controls: walks up the
+    tree or along version parents are bounded (by 255 levels and by the
+    number of versions of the file).
 
-What `open` does in each library: Rust and Go apply both
-`SQLITE_DBCONFIG_DEFENSIVE` and `sqlite3_limit()`, and so does TypeScript,
-through the options `defensive` and `limits` of `node:sqlite`. Elixir applies
-both through a small SQLite extension of its own (`c_src/amqhora_sqlite.c`),
-which each of its connections loads right after opening, because exqlite
-offers neither `sqlite3_db_config` nor `sqlite3_limit`; like Kotlin, it also
-sets `cell_size_check = ON` and `mmap_size = 0`. Dart applies
-`SQLITE_DBCONFIG_DEFENSIVE`, and the limits only with a SQLite library that
-exports `sqlite3_limit` (the system's; the one package:sqlite3 downloads does
-not). Kotlin sets the limits but not `SQLITE_DBCONFIG_DEFENSIVE`, which
-sqlite-jdbc cannot set (its native library exports no `sqlite3_*` function).
-It sets what SQLite's security guide recommends for untrusted database files
-instead: `trusted_schema = OFF`, `cell_size_check = ON`, `mmap_size = 0` and
-`quick_check` first. Defensive mode only refuses statements (such as
-`writable_schema = ON`) that the library never runs and that a file cannot
-run, because R9 refuses unknown triggers and views. What is lost is a second
-line of defence against a bug in the library's own SQL (`TODO.md`).
-
-The checks of `open`, in order:
+The checks of `open`, in order (an illustration of R8–R10):
 
 ```mermaid
 flowchart TD
@@ -1458,7 +1570,7 @@ flowchart TD
   f -- no --> ok([open container])
 ```
 
-### Privacy
+### 5.5 Privacy
 
 - **R11.** Old versions, soft-deleted nodes and free pages (deleted data stays
   on disk until overwritten) all travel with a shared file. Writers SHOULD set
@@ -1467,13 +1579,13 @@ flowchart TD
   (`cache_…`) can still hold text of deleted nodes, such as the search index
   before its next refresh, so a clean copy leaves every one of them out.
 
-### Extensions
+### 5.6 Extensions
 
 - **R12.** Apps are welcome to keep their own data in the container, in
   ordinary SQLite tables with indexes, foreign keys to `nodes(id)` and so on.
   They MUST name them `x_<name>`, and `x_<vendor>_<name>` is recommended: the
   prefix guarantees that a future core table never clashes with an app's.
-  Derived data that may be dropped at any time goes in tables named
+  Derived data, which any reader MAY drop at any time, goes in tables named
   `cache_<name>`. Apps SHOULD register each table in `extension_tables` with
   a purpose (2.14), so that people, tools and LLMs can tell what it is for.
   Extensions MUST NOT add triggers or views and MUST NOT change the core
@@ -1547,7 +1659,7 @@ others), so the app keeps the rules itself:
   (2.11).
 
 **Rows that belong to a new version.** A write or a file's creation with
-content may take a callback of the app (the `transaction` option of `write`
+content can take a callback of the app (the `transaction` option of `write`
 and `create_file` in every library), which runs in the transaction that
 makes the version, after it, so that the app's
 rows and the version commit together or not at all. The callback's
@@ -1632,12 +1744,12 @@ memory, that they read this SQLite's programs correctly; if they misread
 one, they refuse every statement of a callback. Elixir always runs the
 SQLite that its pinned exqlite bundles, whose programs its tests check.
 
-### Limits
+### 5.7 Limits
 
-- **R13.** The limits below are fixed by the format, not configurable: a
-  container written by one app must open in every other. Where the table names
-  an error code, an operation that would exceed the limit fails with it; the
-  other hard limits are SQLite's.
+- **R13.** The limits below are fixed by the format, not configurable, so
+  that a container written by one app opens in every other. Where the table
+  names an error code, an operation that would exceed the limit fails with
+  it; the other hard limits are SQLite's.
 
 | What | Hard limit | Designed for | Reason |
 |---|---|---|---|
@@ -1663,7 +1775,7 @@ SQLite that its pinned exqlite bundles, whose programs its tests check.
 | Nodes per container | none | up to 100,000 | About 0.8 KB of metadata per file with 3 versions |
 | Container size | 281 TB (SQLite) | up to 10 GB | Copying, syncing and `VACUUM INTO` get slow beyond |
 
-Below about 100 KB per file, SQLite reads content faster than the file system
+**Note:** below about 100 KB per file, SQLite reads content faster than the file system
 does ([SQLite's measurement](https://sqlite.org/fasterthanfs.html)), so many
 small files are the format's best case.
 
@@ -1707,7 +1819,8 @@ flowchart LR
    `deleted_at`. On equal times the larger `change_count` wins, then the
    larger name (by code point), `deleted_at`, parent ID, `is_deletable`,
    `is_writable`, `keep_copies` and whether the name is sealed (`null` and
-   `false` first), then the larger `role` (outside the model).
+   `false` first), then the larger `role` (normative, but outside the
+   model, which has no roles, so the conformance suite does not test it).
    `change_count` and `updated_at` are the larger of the two,
    `created_at` the smaller. A name sealed in either copy stays sealed.
 4. **The tree:** every fix counts as a change of the node (`change_count`
@@ -1816,6 +1929,8 @@ gone, so both versions are kept and comparing their content is up to the app.
 
 ## 7. Open decisions
 
+This section is informative.
+
 ### 7.1 Versions per file or snapshots of the whole container
 
 Amqhora versions each file on its own. If files refer to each other (a
@@ -1841,22 +1956,23 @@ content-defined chunk boundaries (as in restic or casync) and is not planned.
 
 ## 8. Specification and implementations
 
+Subsections 8.3 and 8.4 are normative; the others are informative.
+
 Amqhora is meant to have several independent implementations that behave
 identically. Projects that achieved this (WebAssembly, JSON Schema, Protocol
 Buffers) share one lesson: a precise specification catches design bugs, and a
 shared test suite keeps implementations from drifting apart.
 
-### 8.1 What defines the format
+### 8.1 The parts of the specification
 
 | Part | Defines | Location |
 |---|---|---|
 | SQL schema | What a valid file contains | `schema/amqhora-1.sql` |
 | Lean 4 model | What every operation does, including the error and its check order | `spec/` |
 | This document | Concepts, reasons, rules, byte layouts | `SPECIFICATION.md` |
-| Conformance suite | The expected result of every generated step; every implementation must pass it | `conformance/` |
+| Conformance suite | The expected result of every generated step; every implementation MUST pass it | `conformance/` |
 
-If two parts disagree, that is a bug in the specification, fixed in all of
-them at once.
+Section 1 says which part decides while two of them disagree.
 
 ```mermaid
 flowchart LR
@@ -1901,6 +2017,8 @@ vectors) and byte layouts (defined here).
 
 ### 8.3 Requirements for every implementation
 
+This subsection is normative.
+
 - **I1. A validator** that says whether a file is valid, with the defined
   behaviour for invalid files: the checks of `open`, and `check` (3.1).
 - **I2. The error codes** of 3.2, identical in every language, in the check
@@ -1921,10 +2039,13 @@ vectors) and byte layouts (defined here).
 
 ### 8.4 Conformance suite
 
+This subsection is normative, except its Status column: every implementation
+MUST pass the suite.
+
 | Part | Status |
 |---|---|
 | Operation sequences: steps, expected codes, final dump, content read-back | ✅ `tree.json`, `content.json`, `history.json`, `previews.json`, `signatures.json`, `encryption.json`, `copy.json`, `metadata.json` |
-| Damaged and foreign files every implementation must accept or reject (R8–R10, R12): a container damaged with SQL or in its bytes, reopened; expected codes, `check` findings, steps after opening | ✅ `open.json` (expectations from the rules, not from the model) |
+| Damaged and foreign files every implementation MUST accept or reject (R8–R10, R12): a container damaged with SQL or in its bytes, reopened; expected codes, `check` findings, steps after opening | ✅ `open.json` (expectations from the rules, not from the model) |
 | Import of ZIP files and SQLite Archives (damaged ones too) and export to ZIP, SQLite Archive and a folder: expected codes, entries, round trips | ✅ `exchange.json` |
 | Merge cases, with up to three copies and merges between them, checked in both directions and merged twice | ✅ `merge.json` |
 | Crypto vectors: Ed25519 (RFC 8032) | ✅ `crypto.json` |
@@ -1938,8 +2059,10 @@ flowchart LR
   p["Proposal<br/>(SPECIFICATION.md)"] --> l["Lean model<br/>+ proofs"] --> t["Generated tests"] --> i["Dart, Go, Rust, Kotlin,<br/>Elixir and TypeScript pass"] --> r["Release"]
 ```
 
-The specification is versioned (`meta.format_version`, `PRAGMA user_version`);
+The format is versioned (`meta.format_version`, `PRAGMA user_version`, 2.8);
 `meta.min_reader_version` tells older readers whether they can open a file.
+This document has a revision of its own, in the status line at the top;
+appendix D lists the drafts.
 
 ### 8.6 Implementations and status
 
@@ -1948,9 +2071,27 @@ The specification is versioned (`meta.format_version`, `PRAGMA user_version`);
 | Dart | For Flutter on mobile and desktop and for the command line, not the web. Synchronous like `package:sqlite3`. Signatures and encryption use libsodium (Ed25519, XChaCha20-Poly1305, Argon2id) through `dart:ffi`, loaded on first use. SHA-256, HMAC and HKDF use libsodium too when it loads, else `package:crypto`, so plain content needs no libsodium |
 | Go | The second independent implementation, which shows where the specification is vague. Uses `modernc.org/sqlite` (pure Go, no C compiler), the standard library's `crypto/ed25519`, `crypto/hkdf` and `crypto/hmac`, and `golang.org/x/crypto` for XChaCha20-Poly1305 and Argon2id |
 | Rust | Uses `rusqlite` with SQLite bundled (compiled into the crate), the RustCrypto crates for Ed25519, XChaCha20-Poly1305, Argon2id, HKDF and HMAC, and `flate2` for ZIP files. Synchronous |
-| Kotlin | A library for the JVM (built with JDK 21, runs on Java 17, so Android can use it). Uses `org.xerial:sqlite-jdbc` through plain JDBC with the SQLite it bundles, Bouncy Castle for Argon2id, Ed25519 signing, ChaCha20-Poly1305, HMAC and HKDF, plus hand-written HChaCha20 (for XChaCha20-Poly1305) and Ed25519 verification. Synchronous. Sets the `sqlite3_limit()` values of R10 and, in place of `SQLITE_DBCONFIG_DEFENSIVE`, which sqlite-jdbc cannot set, `cell_size_check` and `mmap_size = 0` (see R10) |
-| Elixir | For apps on the BEAM, Phoenix among them, and for Ecto on the container's file (`Amqhora.Ecto`, with `ecto_sqlite3` as an optional dependency). Uses `exqlite` with the SQLite it bundles (3.55), the driver under `ecto_sqlite3`, so that the library and Ecto share one copy of SQLite; Erlang's `:crypto` (OpenSSL) for HMAC, HKDF, ChaCha20-Poly1305 and Ed25519, HChaCha20 written in Elixir (for XChaCha20-Poly1305), and a NIF with the reference implementation of Argon2id, so building needs a C compiler. An open container is a process that owns its connection; calls are synchronous for the caller. Sets `SQLITE_DBCONFIG_DEFENSIVE` and the `sqlite3_limit()` values of R10 through a SQLite extension of its own, and `cell_size_check` and `mmap_size = 0` (see R10) |
+| Kotlin | A library for the JVM (built with JDK 21, runs on Java 17, so Android can use it). Uses `org.xerial:sqlite-jdbc` through plain JDBC with the SQLite it bundles, Bouncy Castle for Argon2id, Ed25519 signing, ChaCha20-Poly1305, HMAC and HKDF, plus hand-written HChaCha20 (for XChaCha20-Poly1305) and Ed25519 verification. Synchronous. Sets the `sqlite3_limit()` values of R10 and, in place of `SQLITE_DBCONFIG_DEFENSIVE`, which sqlite-jdbc cannot set, `cell_size_check` and `mmap_size = 0` (below) |
+| Elixir | For apps on the BEAM, Phoenix among them, and for Ecto on the container's file (`Amqhora.Ecto`, with `ecto_sqlite3` as an optional dependency). Uses `exqlite` with the SQLite it bundles (3.55), the driver under `ecto_sqlite3`, so that the library and Ecto share one copy of SQLite; Erlang's `:crypto` (OpenSSL) for HMAC, HKDF, ChaCha20-Poly1305 and Ed25519, HChaCha20 written in Elixir (for XChaCha20-Poly1305), and a NIF with the reference implementation of Argon2id, so building needs a C compiler. An open container is a process that owns its connection; calls are synchronous for the caller. Sets `SQLITE_DBCONFIG_DEFENSIVE` and the `sqlite3_limit()` values of R10 through a SQLite extension of its own, and `cell_size_check` and `mmap_size = 0` (below) |
 | TypeScript | For Node.js 26 or later: command-line tools, servers and Electron-style desktop apps, not the web. Uses Node's built-in `node:sqlite` and `node:crypto` (XChaCha20-Poly1305, Argon2id, HKDF, HMAC, Ed25519), so it has no runtime dependency and no native add-on. Synchronous like `node:sqlite`; `AsyncContainer` runs a container on a worker thread and offers the same operations as promises |
+
+**What `open` sets for R10.1 in each library.** Rust and Go apply both
+`SQLITE_DBCONFIG_DEFENSIVE` and `sqlite3_limit()`, and so does TypeScript,
+through the options `defensive` and `limits` of `node:sqlite`. Elixir applies
+both through a small SQLite extension of its own (`c_src/amqhora_sqlite.c`),
+which each of its connections loads right after opening, because exqlite
+offers neither `sqlite3_db_config` nor `sqlite3_limit`; like Kotlin, it also
+sets `cell_size_check = ON` and `mmap_size = 0`. Dart applies
+`SQLITE_DBCONFIG_DEFENSIVE`, and the limits only with a SQLite library that
+exports `sqlite3_limit` (the system's; the one package:sqlite3 downloads does
+not). Kotlin sets the limits but not `SQLITE_DBCONFIG_DEFENSIVE`, which
+sqlite-jdbc cannot set (its native library exports no `sqlite3_*` function).
+It sets what SQLite's security guide recommends for untrusted database files
+instead: `trusted_schema = OFF`, `cell_size_check = ON`, `mmap_size = 0` and
+`quick_check` first. Defensive mode only refuses statements (such as
+`writable_schema = ON`) that the library never runs and that a file cannot
+run, because R9 refuses unknown triggers and views. What is lost is a second
+line of defence against a bug in the library's own SQL (`TODO.md`).
 
 Work proceeds in vertical slices, each complete in Lean, tests and every
 implementation before the next.
@@ -1974,86 +2115,137 @@ The web is not supported: a browser cannot edit a user's file in place, the
 Dart library relies on `dart:io` and native libraries, and the TypeScript
 library on Node.js's `node:sqlite` and `node:fs`.
 
-## 9. Prior art and alternatives
+## 9. Security considerations
 
-No existing table structure fits, but each of these shaped the design:
+This section is informative. It gathers the threats the format is designed
+against and points to the rules that meet them; the requirements are in the
+sections it cites.
 
-| Project | Why not build on it | What Amqhora takes |
+| Threat | What meets it | Where |
 |---|---|---|
-| **SQL Archive (`sqlar`)**, SQLite | The path is the primary key, so moving a folder rewrites every row below it; no IDs, versions or soft delete. A view named `sqlar` does not help: `sqlite3 -A` checks for the table with `sqlite3_table_column_metadata()`, which fails for views | Deflate as the baseline compression, raw storage when it does not help, export to `sqlar` and ZIP |
-| **Fossil SCM** | Its own documentation says the tables are not the format (hash-named artifacts are); delta-compressed content cannot be read with plain SQL; it brings users, sync, tickets and wiki; it versions whole check-ins | Content-addressed blobs, a version graph with explicit parents, cached branch tips (`version_tips`), canonical versus derived tables |
-| **Apple Core Data** | A private, undocumented object store that changes between OS releases, with no file or folder concept | A store-level metadata record (`meta`) and a per-row change counter (`Z_OPT`, here `change_count`) |
-| **GeoPackage, MBTiles** | Single-domain formats | How to *specify* a SQLite format: `application_id`, required tables, extension rules, a registered media type |
-| **Audacity `.aup3`** | An app format, not a container | Its traps: cloud-sync folders, `-wal` sidecar files, files that never shrink |
-| **RCS**, **Git** | | RCS revision numbers for version strings; content addressing as a proven model |
+| A container from someone else, crafted to run code in the reader or to exhaust it: triggers, views, huge values, deep trees, costly key derivation, damaged pages | The schema compared exactly, a defensive connection with limits, `quick_check`, the checks of every row read, bounded walks | R8–R10, R13 |
+| An archive or folder from someone else, imported: entries that overlap, sizes that lie, names that leave the folder | One accepted ZIP layout, sizes and CRC-32 checked while inflating, one chunk in memory, names checked as names of the format (no `/`, `.` or `..`) | 2.2, 2.13 |
+| Someone who holds the file but not the key | Sealed names, content, comments, authors and previews | 2.11 |
+| Someone who can change the file without the key | Sealed values bound to their place; signatures over versions and the container | 2.10, 2.11 |
+| An app's own SQL on the container's file | Triggers and CHECK constraints in the schema; the rules for extension tables | R12, appendix A |
 
-When another format is the better choice:
+What the format does not protect:
 
-| Alternative | Better when |
+- **What field encryption leaves readable**: structure, sizes, times, roles,
+  node properties and the other items of the table in 2.11. Whole-file
+  encryption (SQLCipher, 2.11) is the option when those matter.
+- **Clear metadata, and the file as a whole.** Without a signature, someone
+  who can write the file can change times, flags or `media_type`, point a
+  version to another blob of the same container, delete rows, or put back an
+  older copy of the whole file. A signature detects changes to what it
+  covers (2.10); nothing in the format detects a return to an older, validly
+  signed state.
+- **Trust in a signer.** A signature names its public key; whose key it is,
+  and whether to trust it, is settled outside the file (2.10).
+- **A copy to merge.** A merge takes the other copy's tombstones as final and
+  adds its nodes, versions, content, previews, signatures and properties
+  (section 6), so a copy with the same `meta.container_id`, which is not
+  secret, can delete any node but the root, also a non-deletable one. An app therefore
+  merges only copies whose author it would also let edit the original.
+- **Weak passwords.** Argon2id makes each guess expensive, not impossible.
+  The cost is stored in the file and may be as low as 8 KiB and 1 pass
+  (R10.4); the libraries use 64 MiB and 3 passes (2.11). How well a password
+  protects a file depends on the cost its writer chose.
+- **Revocation.** `remove_key` does not take the data key from someone who
+  already has it; `rekey` does, for this copy only (2.11).
+- **The random source.** Data keys, key IDs, salts and 24-byte nonces are
+  drawn at random; with XChaCha20-Poly1305, random nonces are safe, provided
+  the source is a cryptographically secure one. The replaceable random
+  source of I3 exists for tests.
+- **SQLite itself.** Every reader parses the file with SQLite; a bug there
+  affects all of them. I5 asks for a bundled SQLite of 3.38 or later, so the
+  SQLite a reader runs comes with the library and is updated with it.
+- **Work proportional to the file.** The limits bound each value, each walk
+  and each query (R13, 2.14), but `quick_check`, `check` and an import still
+  take time in proportion to the size of the file or archive.
+
+## 10. Privacy considerations
+
+This section is informative.
+
+- **What a shared container tells.** The names and content of its files, the
+  author (`created_by`) and comment of each version, times to the
+  millisecond, app properties and node properties, the app that made it
+  (`meta.document_type`, and the owner and purpose of extension tables), and
+  the names and public keys of signers. Field encryption hides names,
+  content, comments, authors and previews, not the rest (2.11).
+- **History travels with the file.** Old versions, the version trash, the
+  trash, tombstones (with the file and version string of a deleted version),
+  derived tables such as the search index, and free pages that still hold
+  deleted data. R11 asks writers to set `secure_delete` and apps to offer a
+  clean copy for sharing (`export_clean_copy`, 2.13), which leaves out the
+  trash, tombstones and, unless the app asks for them, old versions, and
+  gets a new container ID.
+- **The container ID links copies.** `meta.container_id` is the same in every
+  copy of a container, so it lets whoever sees two copies tell that they are
+  one document, across people and devices. Only a clean copy gets a new one.
+- **Previews show content.** A plain file's previews are plain thumbnails;
+  sealing the content seals them (2.9, 2.11).
+- **Files next to the container.** While a container is open, SQLite's
+  journal or WAL file beside it holds pages of the container; R6 removes it
+  when the container closes. A sync service can still upload it in between
+  (R7).
+
+## 11. IANA considerations
+
+This section is informative: no registration has been requested yet, and the
+name may still change (see the status line at the top). When the format is
+frozen, the media type of R2 will be registered following RFC 6838:
+
+| Field | Value |
 |---|---|
-| ZIP with a manifest (OPC as in `.docx`, ODF, EPUB) | Third parties must read the files with standard tools and editing in place does not matter |
-| Plain `sqlar` | A flat archive is enough: no IDs, versions or soft delete |
-| Fossil or libfossil | Whole-container snapshots, merges and sync are the main need |
-| A CRDT document (Automerge, Yjs) | Real-time collaboration is a core feature |
-| A folder bundle plus Git | Developer workflows; poor for "send this file to someone" |
-| OCFL | Long-term archival with versioning on a file system |
-| HDF5 or Zarr | Large numeric arrays and scientific data |
-| age per blob | Whole files only: about 200 bytes per value is too much for names and comments |
-| SQLCipher | Everything must be hidden, including names, structure and sizes (usable on top, 2.11) |
+| Type name | `application` |
+| Subtype name | `vnd.amqhora+sqlite3`, with the suffix `+sqlite3` as in the registered `application/geopackage+sqlite3` |
+| Required parameters | none |
+| Optional parameters | none |
+| Encoding considerations | binary |
+| Security considerations | section 9, and those of `application/vnd.sqlite3` |
+| Interoperability considerations | R1–R13; the conformance suite (8.4) |
+| Published specification | this document |
+| Applications that use this media type | apps that keep documents in containers (R2) |
+| Magic number | `SQLite format 3` and a zero byte at offset 0; `AMQ1` (0x414D5131) at offset 68 (R1) |
+| File extension | `.amqhora`, or an app's own (R2) |
+| Fragment identifier considerations | none defined |
+| Intended usage | COMMON |
+| Restrictions on usage | none |
+| Change controller | the maintainers of this specification |
 
-## 10. Credits and kudos
+An app's own document type (`meta.document_type`, R2) is the app's to
+register.
 
-This design stands on the work of others. Thank you to:
+## 12. References
 
-- **D. Richard Hipp and the SQLite team** for SQLite, for arguing the case for
-  SQLite as an application file format long before us, and for the SQL Archive
-  format.
-- **D. Richard Hipp and the Fossil contributors** for Fossil, which solved
-  versioned files in SQLite with content addressing and a version graph more
-  than 15 years ago, and documented it openly.
-- **Stephan Beal** for libfossil, which shows Fossil's model as a library.
-- **The Open Geospatial Consortium and the GeoPackage authors**, and
-  **Mapbox** for MBTiles, for showing how to specify a SQLite-based format.
-- **The Audacity team** for moving a widely used app to SQLite project files
-  and sharing what that involves.
-- **Apple's Core Data engineers**, and **fatbobman** for the clearest public
-  description of Core Data's tables.
-- **Walter F. Tichy** for RCS and its branch numbering.
-- **Linus Torvalds, Junio C Hamano and the Git contributors** for making
-  content-addressed storage everyday technology.
-- **Kyzer Davis, Brad Peabody and Paul Leach**, authors of RFC 9562 (UUIDv7).
-- **Phil Katz and PKWARE** for ZIP, which still deserves its place everywhere
-  else.
-- **Zetetic** for SQLCipher, and **the SQLite team** for SEE.
-- **Frank Denis** for libsodium and minisign.
-- **Daniel J. Bernstein** for ChaCha20 and Poly1305, and **Scott Arciszewski**
-  for the XChaCha20-Poly1305 specification.
-- **Alex Biryukov, Daniel Dinu and Dmitry Khovratovich** for Argon2.
-- **Daniel J. Bernstein, Niels Duif, Tanja Lange, Peter Schwabe and Bo-Yin
-  Yang** for Ed25519.
-- **Russ Housley** for CMS, and **Anders Rundgren, Bret Jordan and Samuel
-  Erdtman** for the JSON Canonicalization Scheme.
-- **Filippo Valsorda and Ben Cartwright-Cox** for age, which we considered.
-- **Andreas Rossberg and the WebAssembly community group** for showing how a
-  written spec, formal semantics and a shared test suite keep many
-  implementations in line.
-- **Leonardo de Moura, the Lean FRO and the Lean community** for Lean 4.
-- **Martin Kleppmann and the Automerge contributors**, **Kevin Jahns and the
-  Yjs contributors**, **the OCFL editors**, **The HDF Group** and **the Zarr
-  developers** for the alternatives we weighed.
+### 12.1 Normative references
 
-## 11. References
+- [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) and [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174): requirement levels (BCP 14)
+- [SQLite Database File Format](https://sqlite.org/fileformat2.html), [PRAGMA statements](https://sqlite.org/pragma.html), [STRICT Tables](https://sqlite.org/stricttables.html), [Foreign Keys](https://sqlite.org/foreignkeys.html), [Limits](https://sqlite.org/limits.html)
+- [SQLite Archive Files](https://sqlite.org/sqlar.html)
+- [ZIP specification (PKWARE APPNOTE)](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT), [RFC 1951: DEFLATE](https://www.rfc-editor.org/rfc/rfc1951), [RFC 1950: ZLIB](https://www.rfc-editor.org/rfc/rfc1950) (the compression of SQLite Archives)
+- [RFC 3629: UTF-8](https://www.rfc-editor.org/rfc/rfc3629), [RFC 8259: JSON](https://www.rfc-editor.org/rfc/rfc8259), [RFC 8785: JSON Canonicalization Scheme](https://www.rfc-editor.org/rfc/rfc8785)
+- [RFC 9562: UUIDs, including UUIDv7](https://www.rfc-editor.org/rfc/rfc9562)
+- [RFC 6838: Media type specifications](https://www.rfc-editor.org/rfc/rfc6838)
+- [FIPS 180-4: SHA-256](https://csrc.nist.gov/pubs/fips/180-4/upd1/final), [RFC 2104: HMAC](https://www.rfc-editor.org/rfc/rfc2104), [RFC 5869: HKDF](https://www.rfc-editor.org/rfc/rfc5869)
+- [RFC 9106: Argon2](https://www.rfc-editor.org/rfc/rfc9106)
+- [RFC 8439: ChaCha20 and Poly1305](https://www.rfc-editor.org/rfc/rfc8439), and [XChaCha20-Poly1305, draft-irtf-cfrg-xchacha-03](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha-03) (an expired draft; libsodium implements this construction)
+- [RFC 8032: Ed25519](https://www.rfc-editor.org/rfc/rfc8032)
+
+### 12.2 Informative references
 
 **SQLite**
 - [SQLite As An Application File Format](https://sqlite.org/appfileformat.html)
 - [35% Faster Than The Filesystem](https://sqlite.org/fasterthanfs.html)
-- [SQLite Archive Files](https://sqlite.org/sqlar.html) and the [CLI archive support](https://sqlite.org/cli.html#sqlite_archive_support)
-- [SQLite shell source (`shell.c.in`)](https://github.com/sqlite/sqlite/blob/master/src/shell.c.in), how `sqlite3 -A` stores folders and links
+- The SQLite shell's [archive support](https://sqlite.org/cli.html#sqlite_archive_support)
+- [SQLite shell source (`shell.c.in`, version 3.38.0)](https://github.com/sqlite/sqlite/blob/version-3.38.0/src/shell.c.in), how `sqlite3 -A` stores folders and links
 - [`sqlite3_table_column_metadata()`](https://sqlite.org/c3ref/table_column_metadata.html), why a `sqlar` view is rejected
 - [Defense Against The Dark Arts](https://sqlite.org/security.html)
 - [How To Corrupt An SQLite Database File](https://sqlite.org/howtocorrupt.html)
+- [Incremental blob I/O](https://sqlite.org/c3ref/blob_open.html)
 - [SQLite Over A Network](https://sqlite.org/useovernet.html)
-- [STRICT Tables](https://sqlite.org/stricttables.html), [Foreign Keys](https://sqlite.org/foreignkeys.html), [PRAGMA statements](https://sqlite.org/pragma.html), [Limits](https://sqlite.org/limits.html), [Incremental blob I/O](https://sqlite.org/c3ref/blob_open.html)
 
 **Fossil**
 - [Fossil technical overview](https://fossil-scm.org/home/doc/trunk/www/tech_overview.wiki)
@@ -2077,26 +2269,22 @@ This design stands on the work of others. Thank you to:
 - [MBTiles specification](https://github.com/mapbox/mbtiles-spec)
 - [Audacity](https://github.com/audacity/audacity)
 - [Git internals: Git objects](https://git-scm.com/book/en/v2/Git-Internals-Git-Objects)
-- [ZIP specification (PKWARE APPNOTE)](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT)
 - [Automerge](https://automerge.org/), [Yjs](https://yjs.dev/), [OCFL](https://ocfl.io/), [HDF5](https://www.hdfgroup.org/solutions/hdf5/), [Zarr](https://zarr.dev/)
-- [RFC 9562: UUIDs, including UUIDv7](https://www.rfc-editor.org/rfc/rfc9562)
-- [RFC 6838: Media type specifications](https://www.rfc-editor.org/rfc/rfc6838)
-- [RFC 2119: Requirement levels](https://www.rfc-editor.org/rfc/rfc2119)
 - [Unicode normalization forms (UAX #15)](https://unicode.org/reports/tr15/)
+- [IANA: `application/vnd.sqlite3`](https://www.iana.org/assignments/media-types/application/vnd.sqlite3) and [`application/geopackage+sqlite3`](https://www.iana.org/assignments/media-types/application/geopackage+sqlite3)
+- [RFC 3552: Guidelines for security considerations](https://www.rfc-editor.org/rfc/rfc3552), [RFC 6973: Privacy considerations](https://www.rfc-editor.org/rfc/rfc6973)
 
 **Encryption and signatures**
 - [SQLCipher](https://www.zetetic.net/sqlcipher/), [SQLite Encryption Extension (SEE)](https://sqlite.org/see/)
-- [libsodium](https://doc.libsodium.org/), [XChaCha20-Poly1305 (IETF draft)](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-xchacha)
-- [RFC 9106: Argon2](https://www.rfc-editor.org/rfc/rfc9106), [RFC 5869: HKDF](https://www.rfc-editor.org/rfc/rfc5869), [RFC 2104: HMAC](https://www.rfc-editor.org/rfc/rfc2104)
-- [RFC 8032: Ed25519](https://www.rfc-editor.org/rfc/rfc8032), [minisign](https://jedisct1.github.io/minisign/)
-- [RFC 5652: CMS](https://www.rfc-editor.org/rfc/rfc5652)
-- [RFC 8785: JSON Canonicalization Scheme](https://www.rfc-editor.org/rfc/rfc8785)
+- [libsodium](https://doc.libsodium.org/), [minisign](https://jedisct1.github.io/minisign/)
+- [RFC 5652: CMS](https://www.rfc-editor.org/rfc/rfc5652), for the planned `cms` signatures (2.10)
+- [RFC 4231: HMAC-SHA-256 test vectors](https://www.rfc-editor.org/rfc/rfc4231)
 - [age](https://age-encryption.org/)
 
-## Appendix: the schema
+## Appendix A: The schema
 
-Generated from `schema/amqhora-1.sql` by `make schema-sync`; edit that file,
-not this copy.
+This appendix is normative. Generated from `schema/amqhora-1.sql` by
+`make schema-sync`; edit that file, not this copy.
 
 <!-- schema:begin -->
 ```sql
@@ -2449,3 +2637,83 @@ WHERE v.deleted_at IS NULL
                   WHERE below.top = v.id AND d.deleted_at IS NULL);
 ```
 <!-- schema:end -->
+
+## Appendix B: Prior art and alternatives
+
+This appendix is informative.
+
+No existing table structure fits, but each of these shaped the design:
+
+| Project | Why not build on it | What Amqhora takes |
+|---|---|---|
+| **SQL Archive (`sqlar`)**, SQLite | The path is the primary key, so moving a folder rewrites every row below it; no IDs, versions or soft delete. A view named `sqlar` does not help: `sqlite3 -A` checks for the table with `sqlite3_table_column_metadata()`, which fails for views | Deflate as the baseline compression, raw storage when it does not help, export to `sqlar` and ZIP |
+| **Fossil SCM** | Its own documentation says the tables are not the format (hash-named artifacts are); delta-compressed content cannot be read with plain SQL; it brings users, sync, tickets and wiki; it versions whole check-ins | Content-addressed blobs, a version graph with explicit parents, cached branch tips (`version_tips`), canonical versus derived tables |
+| **Apple Core Data** | A private, undocumented object store that changes between OS releases, with no file or folder concept | A store-level metadata record (`meta`) and a per-row change counter (`Z_OPT`, here `change_count`) |
+| **GeoPackage, MBTiles** | Single-domain formats | How to *specify* a SQLite format: `application_id`, required tables, extension rules, a registered media type |
+| **Audacity `.aup3`** | An app format, not a container | Its traps: cloud-sync folders, `-wal` sidecar files, files that never shrink |
+| **RCS**, **Git** | | RCS revision numbers for version strings; content addressing as a proven model |
+
+When another format is the better choice:
+
+| Alternative | Better when |
+|---|---|
+| ZIP with a manifest (OPC as in `.docx`, ODF, EPUB) | Third parties must read the files with standard tools and editing in place does not matter |
+| Plain `sqlar` | A flat archive is enough: no IDs, versions or soft delete |
+| Fossil or libfossil | Whole-container snapshots, merges and sync are the main need |
+| A CRDT document (Automerge, Yjs) | Real-time collaboration is a core feature |
+| A folder bundle plus Git | Developer workflows; poor for "send this file to someone" |
+| OCFL | Long-term archival with versioning on a file system |
+| HDF5 or Zarr | Large numeric arrays and scientific data |
+| age per blob | Whole files only: about 200 bytes per value is too much for names and comments |
+| SQLCipher | Everything must be hidden, including names, structure and sizes (usable on top, 2.11) |
+
+## Appendix C: Credits and kudos
+
+This appendix is informative.
+
+This design stands on the work of others. Thank you to:
+
+- **D. Richard Hipp and the SQLite team** for SQLite, for arguing the case for
+  SQLite as an application file format long before us, and for the SQL Archive
+  format.
+- **D. Richard Hipp and the Fossil contributors** for Fossil, which solved
+  versioned files in SQLite with content addressing and a version graph more
+  than 15 years ago, and documented it openly.
+- **Stephan Beal** for libfossil, which shows Fossil's model as a library.
+- **The Open Geospatial Consortium and the GeoPackage authors**, and
+  **Mapbox** for MBTiles, for showing how to specify a SQLite-based format.
+- **The Audacity team** for moving a widely used app to SQLite project files
+  and sharing what that involves.
+- **Apple's Core Data engineers**, and **fatbobman** for the clearest public
+  description of Core Data's tables.
+- **Walter F. Tichy** for RCS and its branch numbering.
+- **Linus Torvalds, Junio C Hamano and the Git contributors** for making
+  content-addressed storage everyday technology.
+- **Kyzer Davis, Brad Peabody and Paul Leach**, authors of RFC 9562 (UUIDv7).
+- **Phil Katz and PKWARE** for ZIP, which still deserves its place everywhere
+  else.
+- **Zetetic** for SQLCipher, and **the SQLite team** for SEE.
+- **Frank Denis** for libsodium and minisign.
+- **Daniel J. Bernstein** for ChaCha20 and Poly1305, and **Scott Arciszewski**
+  for the XChaCha20-Poly1305 specification.
+- **Alex Biryukov, Daniel Dinu and Dmitry Khovratovich** for Argon2.
+- **Daniel J. Bernstein, Niels Duif, Tanja Lange, Peter Schwabe and Bo-Yin
+  Yang** for Ed25519.
+- **Russ Housley** for CMS, and **Anders Rundgren, Bret Jordan and Samuel
+  Erdtman** for the JSON Canonicalization Scheme.
+- **Filippo Valsorda and Ben Cartwright-Cox** for age, which we considered.
+- **Andreas Rossberg and the WebAssembly community group** for showing how a
+  written spec, formal semantics and a shared test suite keep many
+  implementations in line.
+- **Leonardo de Moura, the Lean FRO and the Lean community** for Lean 4.
+- **Martin Kleppmann and the Automerge contributors**, **Kevin Jahns and the
+  Yjs contributors**, **the OCFL editors**, **The HDF Group** and **the Zarr
+  developers** for the alternatives we weighed.
+
+## Appendix D: Document history
+
+This appendix is informative.
+
+| Draft | Date | Changes |
+|---|---|---|
+| 1 | 19 December 2026 | First published draft, schema version 1 |
