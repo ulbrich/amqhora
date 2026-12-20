@@ -1,0 +1,50 @@
+# Traefik's static configuration for amqhorad (Traefik v3), with the routes
+# in traefik-amqhorad.yml beside it. amqhorad speaks plain HTTP only;
+# Traefik adds HTTPS, with a certificate from Let's Encrypt that it renews
+# by itself. Read amqhorad/README.md, "Running it on a network", before you
+# open the server to anyone.
+#
+# Before use:
+# - Put this file at /etc/traefik/traefik.yml (or pass --configFile) and
+#   fix the paths below.
+# - Ports 80 and 443 must be reachable for the certificate.
+# - Start amqhorad on the same machine with its default --listen
+#   127.0.0.1:9000, so that only Traefik reaches it. If Traefik runs in a
+#   container, 127.0.0.1 is the container itself: run it with the host's
+#   network (network_mode: host), or run amqhorad in a container on a
+#   network that only Traefik shares, and never publish amqhorad's port.
+#
+# What Traefik already does by default, and amqhorad needs: it passes the
+# Host header unchanged (S3 clients sign it), streams request bodies without
+# a size limit, and replaces the X-Forwarded-* headers a client sends with
+# its own (forwardedHeaders.insecure is false).
+
+entryPoints:
+  web:
+    address: ":80"
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+  websecure:
+    address: ":443"
+    transport:
+      respondingTimeouts:
+        # Traefik's default of 60 s ends every request whose body takes
+        # longer to arrive: a large upload, or a slow line. 0 means no limit.
+        readTimeout: 0s
+
+certificatesResolvers:
+  letsencrypt:
+    acme:
+      # The address Let's Encrypt writes to about your certificate.
+      email: admin@example.org
+      # Holds the certificate's private key: readable by Traefik only.
+      storage: /var/lib/traefik/acme.json
+      httpChallenge:
+        entryPoint: web
+
+providers:
+  file:
+    filename: /etc/traefik/traefik-amqhorad.yml

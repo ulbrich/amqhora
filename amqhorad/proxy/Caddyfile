@@ -1,0 +1,38 @@
+# Caddy in front of amqhorad (Caddy 2.6 or later). amqhorad speaks plain
+# HTTP only; Caddy adds HTTPS, with a certificate it gets and renews by
+# itself. Read amqhorad/README.md, "Running it on a network", before you
+# open the server to anyone.
+#
+# Before use:
+# - Replace files.example.org with your host name. Its DNS must point to
+#   this machine, and ports 80 and 443 must be reachable for the certificate.
+# - Start amqhorad on the same machine with its default --listen
+#   127.0.0.1:9000, so that only Caddy reaches it.
+# - Check the file: caddy validate --config Caddyfile
+#
+# What Caddy already does by default, and amqhorad needs: it passes the Host
+# header unchanged (S3 clients sign it), streams request bodies without a
+# size limit, has no timeout for reading a request, and replaces the
+# X-Forwarded-* headers a client sends with its own.
+{
+	# The address the certificate authority writes to about your certificate.
+	email admin@example.org
+}
+
+files.example.org {
+	# Browsers use HTTPS only for this host from their first visit on, so
+	# that a Basic login (WebDAV, SQL) never crosses the network in plain text.
+	header Strict-Transport-Security "max-age=31536000"
+
+	# Optional: SQL only from your app servers. Remove the block to allow it
+	# from everywhere, or start amqhorad without --sql if you do not use it.
+	@sql_from_elsewhere {
+		path /sql /sql/*
+		not remote_ip 192.0.2.10/32
+	}
+	respond @sql_from_elsewhere 403
+
+	# No "encode" here: compressing answers would change the bytes and
+	# lengths that S3 and WebDAV clients check.
+	reverse_proxy 127.0.0.1:9000
+}

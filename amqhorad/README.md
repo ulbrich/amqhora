@@ -1,11 +1,11 @@
-# amqhorad (server)
+# Amqhorad Server
 
-`amqhorad` serves the [Amqhora](../README.md) containers of a folder over S3
+With `amqhorad` you can serve [Amqhora](../README.md) containers of a folder over S3
 and WebDAV (both on unless `--s3 false` or `--dav false` turns them off),
 and with `--sql` the app's own tables in them over SQL. Each
 container file `<bucket>.amqhora` is one bucket, under `/dav/` one
-top-level folder, and under `/sql/` one database. The buckets listed in
-`[artefacts]` are also served as static pages under `/artefacts/`, without
+top-level folder, and under `/sql/` one database. Buckets listed in
+`[artefacts]` are optionally served as static pages under `/artefacts/`, without
 keys ("Artefacts over HTTP"). It is built on the
 [Rust library](../impl/rust/README.md) and keeps every container open while
 it runs.
@@ -135,7 +135,7 @@ HTTP" below).
 |---|---|---|
 | `buckets` | `[]` | The buckets served read-only and without keys at `/artefacts/BUCKET/`: names, patterns ending in `*` (`"ci-*"`), or `"*"` for all, as for an account's `buckets`. A name that is no valid bucket name, or a `*` other than at the end, stops the server at start-up. Empty, every path under `/artefacts/` is a 404 |
 
-### HTTPS
+### Running it on a network
 
 The server speaks plain HTTP only. Keys, passwords and content cross the
 network, so serve anything beyond `127.0.0.1` behind a reverse proxy that
@@ -144,8 +144,9 @@ matter:
 
 - **Pass the `Host` header unchanged.** S3 clients sign it, and the server
   checks the signature against the `Host` it receives.
-- **Stream request bodies, and do not cap their size.** Uploads can be large,
-  and a proxy that buffers them first doubles the disk use and the wait.
+- **Stream request bodies, and do not cap their size or the time they take.**
+  Uploads can be large, and a proxy that buffers them first doubles the disk
+  use and the wait.
 - **Keep the server on `127.0.0.1`**, so that only the proxy reaches it.
 
 A proxy that puts another address in `Host` (`127.0.0.1:9000`, say) breaks
@@ -155,13 +156,21 @@ server takes the first value of either as its own address too when it
 compares a browser's `Origin` ("Browsers and other websites" below);
 without them, pages of the public site cannot write or open a WebSocket.
 
-Caddy does all three by default:
+[`proxy/`](proxy) holds two configurations to start from, each with what to
+change before use:
 
-```
-files.example.org {
-    reverse_proxy 127.0.0.1:9000
-}
-```
+| Files | For |
+|---|---|
+| [`Caddyfile`](proxy/Caddyfile) | [Caddy](https://caddyserver.com) 2.6 or later, which does all three by default |
+| [`traefik.yml`](proxy/traefik.yml) and [`traefik-amqhorad.yml`](proxy/traefik-amqhorad.yml) | [Traefik](https://traefik.io) v3: the entry points and the certificate, then the routes. Traefik ends any request whose body takes longer than 60 s unless told otherwise, which `traefik.yml` does |
+
+Both send browsers `Strict-Transport-Security`, so that a Basic login never
+goes out in plain text again after the first visit, and both let SQL
+through only from the addresses of your app servers; remove that part to
+allow it from everywhere. Tested with Caddy 2.11 and Traefik 3.8 against
+the server: S3 signatures hold, SQL works over HTTP and WebSocket, a
+request with a forged `X-Forwarded-Host` from another website is refused,
+and SQL from an address not listed is refused.
 
 With nginx:
 
@@ -173,8 +182,46 @@ location / {
     proxy_request_buffering off;
     proxy_buffering off;
     proxy_http_version 1.1;
+    # SQL over WebSocket
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection $http_connection;
 }
 ```
+
+What is at stake, and what to do about it:
+
+- **Anyone who reaches the server directly can pass for the proxy.** The
+  server believes the `X-Forwarded-Host` and `Forwarded` headers of every
+  request, and the address limits of a proxy do not apply to what goes
+  around it. Keep it on `127.0.0.1`. If the proxy runs in a container,
+  run both on a network that only they share, and never publish the
+  server's port.
+- **The keys are the only lock.** A key that leaks opens every bucket its
+  account may use, and the server neither slows down nor locks out repeated
+  failed logins. Use long random secrets (`openssl rand -hex 32`) in files
+  only the server's user may read (`secret_key_file`), give each app an
+  account of its own limited to its buckets, and make it `read_only` where
+  it only reads. Never use `anonymous = true` on an address others reach.
+- **SQL reaches your app's tables.** Any account may run SQL on the
+  buckets it may use, within the guard ("SQL" below). Let it through only
+  from your app servers, as the examples do, or start without `--sql`.
+- **Artefacts are pages under your host name.** Anyone who may write a
+  bucket listed in `[artefacts]` publishes pages there that every visitor
+  can open. The sandbox keeps them away from the server's logins ("Artefacts
+  over HTTP" below), but a page can still look like yours to a visitor.
+  List only buckets that people you trust write to.
+- **The proxy sees everything in plain text.** HTTPS ends there, so run it
+  on the same machine. Its access log, if you turn one on, keeps every
+  URL, and the URL of a presigned S3 request carries its signature until it
+  expires.
+- **No time limit is a trade-off.** A proxy that waits for an upload as long
+  as it takes also lets a client hold connections open. Where uploads have a
+  known size, give the read a limit that still fits the slowest one.
+- **A bucket's password sits with the server.** Encrypted buckets protect a
+  container that leaves the server without the configuration file (a
+  backup, a stolen disk); the server itself reads everything, and some
+  names wait beside the container in plain text ("Accounts and encrypted
+  buckets" below).
 
 ### Browsers and other websites
 
@@ -692,7 +739,7 @@ websites run SQL as the visitor, so:
   address gets status 403: the scheme `http` or `https` and the host and
   port of the request's `Host`, or of the public host a reverse proxy
   passes on (the first value of `X-Forwarded-Host`, or the `host=` of the
-  first element of `Forwarded`; "HTTPS" above). Browsers send the header
+  first element of `Forwarded`; "Running it on a network" above). Browsers send the header
   with every upgrade; programs send none and are not affected. A page
   cannot put the proxy's headers on an upgrade, so trusting them lets no
   other website in. The socket itself logs in only with the token of its

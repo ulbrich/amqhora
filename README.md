@@ -2,7 +2,7 @@
   <img src="artwork/amqhora_logo_rectangle_lowres.jpg" width="480" alt="Amqhora: open source storage library, SQLite under the hood">
 </h1>
 
-Amqhora is an open file format and storage library that stores **a tree of folders and files, with
+Amqhora is an **open file format and storage library** that stores **a tree of folders and files, with
 a version history per file, in one SQLite database**. It plays the role that
 ZIP plays for `.docx`, `.odt` or `.epub`, but a container is edited in place,
 kept consistent by transactions, and can be read with plain SQL. Libraries in
@@ -74,6 +74,15 @@ What it is good for:
   `purpose` per file and folder, a register that says what every extra table
   is for, a full-text index, and a schema that any SQLite client can query.
   An agent can find its way around without a custom tool.
+- **One container per tenant.** A server app can keep each customer's data
+  in a file of its own: their files with every version, and the app's
+  tables for them (`x_…`, see "Your own tables"). Backing up, restoring,
+  moving, handing over or deleting one tenant is then a matter of one file,
+  and one tenant's data cannot turn up in another's query. The price:
+  queries across tenants open every file, a migration runs once per
+  container, and the app's tables may have no triggers or views (rule
+  R12). [`amqhorad`](amqhorad/README.md) serves such a folder, one bucket per
+  tenant, with accounts limited to their buckets.
 
 How it compares, briefly (more in
 [SPECIFICATION.md, appendix B](SPECIFICATION.md#appendix-b-prior-art-and-alternatives)):
@@ -574,8 +583,11 @@ AMQHORAD_ACCESS_KEY=… AMQHORAD_SECRET_KEY=… amqhorad --data ./buckets
 aws --endpoint-url http://127.0.0.1:9000 s3 cp report.pdf s3://docs/2026/
 ```
 
-See [amqhorad/README.md](amqhorad/README.md) with the options, what maps to what,
-and what is not supported.
+It speaks plain HTTP: on a network, put it behind a proxy that speaks HTTPS.
+[`amqhorad/proxy/`](amqhorad/proxy) has configurations for Caddy and
+Traefik, and [amqhorad/README.md](amqhorad/README.md#running-it-on-a-network)
+the risks to know first, the options, what maps to what, and what is not
+supported.
 
 ## Working on this repository
 

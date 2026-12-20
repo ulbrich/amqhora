@@ -45,7 +45,7 @@ flowchart LR
 | `impl/typescript/` | TypeScript library for Node.js (built-in `node:sqlite` and `node:crypto`, synchronous API, `AsyncContainer` on a worker thread) | Yes |
 | `cli/` | The `amqhora` command line (Rust, `clap`), on `impl/rust`; integration tests run the binary. `cli/tests/fixtures/keys/`: fixed test keys, never real ones | Yes |
 | `media-types/` | Rust crate `amqhora-media-types`: the media type that `cli/` and `amqhorad/` guess for a new file from its name, one function for both; tested and linted by `make cli-test` and `make cli-lint`, built into `cli/target` | Yes |
-| `amqhorad/` | Server for the containers of a folder over S3 (`s3s`), WebDAV (`dav-server`), SQL (Hrana, guarded by SQLite's authorizer) and as static pages (`/artefacts/`), each of which can be off, on `impl/rust`; tests use the AWS SDK and plain HTTP. `amqhorad/bench/`: load test against sqld and MinIO, outside `make check` | Yes |
+| `amqhorad/` | Server for the containers of a folder over S3 (`s3s`), WebDAV (`dav-server`), SQL (Hrana, guarded by SQLite's authorizer) and as static pages (`/artefacts/`), each of which can be off, on `impl/rust`; tests use the AWS SDK and plain HTTP. `amqhorad/proxy/`: Caddy and Traefik configurations for HTTPS in front of it. `amqhorad/bench/`: load test against sqld and MinIO, outside `make check` | Yes |
 | `bench/` | The same workloads timed on all six libraries (`make bench`), outside `make check`; `results.md` is the last full run | Yes, except `results.*` (`make bench`) |
 | `scripts/` | `schema-sync.sh`, `conformance-cross.sh`, `coverage.sh` and its summariser `coverage-summary/`, called by `make` | Yes |
 | `.github/workflows/check.yml` | CI: `make doctor` and `make check` on Linux and macOS | Yes |

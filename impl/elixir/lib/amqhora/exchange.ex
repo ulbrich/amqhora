@@ -552,12 +552,16 @@ defmodule Amqhora.Exchange do
 
   defp zip_source!(path) do
     zip = Zip.open!(path)
+    # The reads go to the container's process in a message, which copies
+    # each closure's terms in full: one that held the whole directory would
+    # make the message grow with the square of the number of entries.
+    reader = %{zip | entries: []}
 
     items =
       for e <- zip.entries do
         if e.dir?,
           do: %{path: e.name, size: 0, read: nil},
-          else: %{path: e.name, size: e.size, read: fn -> Zip.read!(zip, e) end}
+          else: %{path: e.name, size: e.size, read: fn -> Zip.read!(reader, e) end}
       end
 
     %{items: items, check: fn -> Zip.check!(zip) end, close: fn -> Zip.close(zip) end}

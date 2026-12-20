@@ -1,0 +1,45 @@
+# Traefik's routes to amqhorad (Traefik v3), read through the file provider
+# of traefik.yml. Replace files.example.org with your host name; its DNS
+# must point to this machine.
+
+http:
+  routers:
+    amqhorad:
+      rule: Host(`files.example.org`)
+      entryPoints: [websecure]
+      service: amqhorad
+      middlewares: [hsts]
+      tls:
+        certResolver: letsencrypt
+
+    # Optional: SQL only from your app servers. Remove this router to allow
+    # it from everywhere, or start amqhorad without --sql if you do not use
+    # it. Its rule is longer than the one above, so it wins for /sql/….
+    amqhorad-sql:
+      rule: Host(`files.example.org`) && (Path(`/sql`) || PathPrefix(`/sql/`))
+      entryPoints: [websecure]
+      service: amqhorad
+      middlewares: [hsts, app-servers-only]
+      tls:
+        certResolver: letsencrypt
+
+  middlewares:
+    # Browsers use HTTPS only for this host from their first visit on, so
+    # that a Basic login (WebDAV, SQL) never crosses the network in plain text.
+    hsts:
+      headers:
+        stsSeconds: 31536000
+    app-servers-only:
+      ipAllowList:
+        sourceRange: ["192.0.2.10/32"]
+
+  # No compress middleware: compressing answers would change the bytes and
+  # lengths that S3 and WebDAV clients check. No buffering middleware either:
+  # it would hold whole uploads before amqhorad sees them.
+  services:
+    amqhorad:
+      loadBalancer:
+        # the default, spelled out: S3 clients sign the Host header
+        passHostHeader: true
+        servers:
+          - url: http://127.0.0.1:9000

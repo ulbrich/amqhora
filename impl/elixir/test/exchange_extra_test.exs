@@ -279,6 +279,27 @@ defmodule Amqhora.ExchangeExtraTest do
     end
   end
 
+  # The reads of the entries go to the container's process in one message,
+  # which copies every closure's terms in full: a read that held the whole
+  # directory made it grow with the square of the entries, about 3 GB here.
+  test "a ZIP with thousands of entries imports without a heap that grows with their square", %{dir: dir} do
+    n = 3000
+    path = Path.join(dir, "many.zip")
+    entries = for i <- 1..n, do: {String.to_charlist("d/f-#{i}"), "x"}
+    {:ok, _} = :zip.create(String.to_charlist(path), entries)
+    c = new_container()
+    # any heap of 80 MB or more, after a garbage collection
+    :erlang.system_monitor(self(), [{:large_heap, 10_000_000}])
+
+    try do
+      assert {:ok, ^n} = Exchange.import_from(c, path, :zip)
+    after
+      :erlang.system_monitor(:undefined)
+    end
+
+    refute_received {:monitor, _, :large_heap, _}
+  end
+
   test "a ZIP folder entry is drwxr-xr-x with the MS-DOS directory bit", %{dir: dir} do
     c = new_container()
     {:ok, _} = Amqhora.create_folder(c, @root, "sub")
