@@ -1,0 +1,208 @@
+namespace amqhora
+
+// The cryptography of the format (SPECIFICATION 2.10, 2.11) on Blood's
+// std.crypto: XChaCha20-Poly1305 (HChaCha20 here, then ChaCha20-Poly1305),
+// HMAC-SHA-256, HKDF-SHA-256, Argon2id and Ed25519 signing. The strict
+// Ed25519 verification of the format is in ed25519.blood.
+
+pub const KEY_ID_SIZE: u64 = 16
+pub const NONCE_SIZE: u64 = 24
+pub const TAG_SIZE: u64 = 16
+pub const SEALED_VERSION: u8 = 0x01
+/// Version byte, key ID, nonce and tag: 57 bytes.
+pub const SEALED_OVERHEAD: u64 = 57
+/// The size of the data key and of raw app keys: 256 bits.
+pub const DATA_KEY_SIZE: u64 = 32
+pub const SALT_SIZE: u64 = 16
+
+pub fn sha256(data: [u8]) -> Vec<u8> {
+    let d = std.crypto.sha256(data)
+    arr32_vec(d)
+}
+
+pub fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> {
+    arr32_vec(std.crypto.hmac_sha256(key, data))
+}
+
+/// HKDF-SHA-256 (RFC 5869) of ikm with salt and info, `len` bytes.
+pub fn hkdf_sha256(ikm: [u8], salt: [u8], info: [u8], len: u64) -> Vec<u8> {
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    std.crypto.hkdf_sha256_expand(prk, info, len) ?? []
+}
+
+/// Argon2id (RFC 9106, version 0x13), one lane, 32 bytes.
+pub fn argon2id(password: [u8], salt: [u8], memory_kib: u32, passes: u32) -> Vec<u8> fails { Error } {
+    std.crypto.argon2id(password, salt, memory_kib, passes, 1, 32) catch {
+        _ => { fail invalid_argument("Argon2id refuses the cost or the salt") }
+    }
+}
+
+fn arr32_vec(a: [u8; 32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(32)
+    out.push_bytes(a)
+    out
+}
+
+fn arr32(b: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 { out[i] = b[i] }
+    out
+}
+
+fn le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+/// HChaCha20 (draft-irtf-cfrg-xchacha-03, 2.2): a subkey from the key and
+/// the first 16 bytes of the nonce.
+@overflow(wrap)
+fn hchacha20(key: [u8], nonce: [u8]) -> [u8; 32] {
+    let s: [u32; 16] = [0u32; 16]
+    s[0] = 0x61707865
+    s[1] = 0x3320646e
+    s[2] = 0x79622d32
+    s[3] = 0x6b206574
+    for i in 0..8 { s[4 + i] = le32(key, 4 * i) }
+    for i in 0..4 { s[12 + i] = le32(nonce, 4 * i) }
+    for _ in 0..10 {
+        quarter(mut s, 0, 4, 8, 12)
+        quarter(mut s, 1, 5, 9, 13)
+        quarter(mut s, 2, 6, 10, 14)
+        quarter(mut s, 3, 7, 11, 15)
+        quarter(mut s, 0, 5, 10, 15)
+        quarter(mut s, 1, 6, 11, 12)
+        quarter(mut s, 2, 7, 8, 13)
+        quarter(mut s, 3, 4, 9, 14)
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..4 {
+        for j in 0..4 {
+            out[4 * i + j] = (s[i] >> (8 * j).to_u32()).to_u8()
+            out[16 + 4 * i + j] = (s[12 + i] >> (8 * j).to_u32()).to_u8()
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+fn quarter(mut s: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    s[a] = s[a] + s[b]
+    s[d] = (s[d] ^ s[a]).rotate_left(16)
+    s[c] = s[c] + s[d]
+    s[b] = (s[b] ^ s[c]).rotate_left(12)
+    s[a] = s[a] + s[b]
+    s[d] = (s[d] ^ s[a]).rotate_left(8)
+    s[c] = s[c] + s[d]
+    s[b] = (s[b] ^ s[c]).rotate_left(7)
+}
+
+fn ietf_nonce(nonce: [u8]) -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    for i in 0..8 { n[4 + i] = nonce[16 + i] }
+    n
+}
+
+/// XChaCha20-Poly1305: the ciphertext followed by its 16-byte tag. Key 32
+/// bytes, nonce 24.
+pub fn xchacha20poly1305_seal(key: [u8], nonce: [u8], plain: [u8], aad: [u8]) -> Vec<u8> {
+    let sub = hchacha20(key, nonce)
+    let out = std.bytes.Bytes.with_capacity(plain.len() + TAG_SIZE)
+    std.crypto.chacha20_poly1305_seal(sub, ietf_nonce(nonce), aad, plain, mut out) catch { _ => {} }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Opens what xchacha20poly1305_seal sealed; `.None` if it does not open.
+pub fn xchacha20poly1305_open(key: [u8], nonce: [u8], sealed: [u8], aad: [u8]) -> Option<Vec<u8>> {
+    if sealed.len() < TAG_SIZE { return .None }
+    let sub = hchacha20(key, nonce)
+    let out = std.bytes.Bytes.with_capacity(sealed.len())
+    let ok = true
+    std.crypto.chacha20_poly1305_open(sub, ietf_nonce(nonce), aad, sealed, mut out) catch { _ => { ok = false } }
+    if !ok { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// The unlocked data key with the keys HKDF derives from it (SPECIFICATION 2.11).
+pub struct DataKey {
+    pub id: Vec<u8>
+    pub key: Vec<u8>
+    pub seal: Vec<u8>
+    pub name: Vec<u8>
+    pub content: Vec<u8>
+}
+
+pub fn DataKey.new(id: [u8], key: [u8]) -> DataKey {
+    DataKey {
+        id: id.to_vec(),
+        key: key.to_vec(),
+        seal: hkdf_sha256(key, [], b"amqhora/1 seal", 32),
+        name: hkdf_sha256(key, [], b"amqhora/1 name", 32),
+        content: hkdf_sha256(key, [], b"amqhora/1 content", 32),
+    }
+}
+
+/// Overwrites the key material.
+pub fn DataKey.wipe(mut k: DataKey) {
+    for i in 0..k.key.len() { k.key[i] = 0 }
+    for i in 0..k.seal.len() { k.seal[i] = 0 }
+    for i in 0..k.name.len() { k.name[i] = 0 }
+    for i in 0..k.content.len() { k.content[i] = 0 }
+}
+
+
+/// The associated data that binds a sealed value to its place:
+/// "table.column", a zero byte, then the row's key.
+pub fn seal_context(column: str, row: [u8]) -> Vec<u8> {
+    let out = std.bytes.of_str(column)
+    out.push(0)
+    out.push_bytes(row)
+    out
+}
+
+/// A sealed value: version byte, key ID, nonce, then the ciphertext with
+/// its tag; header and context are the associated data.
+pub fn seal_with(nonce: [u8], key: [u8], key_id: [u8], context: [u8], plain: [u8]) -> Vec<u8> {
+    let header = Vec.with_capacity<u8>(1 + KEY_ID_SIZE)
+    header.push(SEALED_VERSION)
+    header.push_bytes(key_id)
+    let aad = header.clone()
+    aad.push_bytes(context)
+    let sealed = xchacha20poly1305_seal(key, nonce, plain, aad)
+    let out = header
+    out.push_bytes(nonce)
+    out.push_bytes(sealed)
+    out
+}
+
+/// The plain bytes of a sealed value; `.None` if it is damaged, sealed with
+/// another key or for another place.
+pub fn unseal_with(key: [u8], key_id: [u8], context: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+    if sealed.len() < SEALED_OVERHEAD || sealed[0] != SEALED_VERSION { return .None }
+    for i in 0..KEY_ID_SIZE {
+        if sealed[1 + i] != key_id[i] { return .None }
+    }
+    let aad = sealed[0..1 + KEY_ID_SIZE].to_vec()
+    aad.push_bytes(context)
+    xchacha20poly1305_open(key, sealed[1 + KEY_ID_SIZE..1 + KEY_ID_SIZE + NONCE_SIZE], sealed[1 + KEY_ID_SIZE + NONCE_SIZE..], aad)
+}
+
+/// The Ed25519 public key of a 32-byte seed.
+pub fn ed25519_public_key(seed: [u8]) -> Vec<u8> {
+    arr32_vec(std.crypto.ed25519_public(arr32(seed)))
+}
+
+/// The Ed25519 signature (RFC 8032) of a message with a 32-byte seed.
+pub fn ed25519_sign(seed: [u8], message: [u8]) -> Vec<u8> {
+    let sig = std.crypto.ed25519_sign_bytes(arr32(seed), message)
+    let out = Vec.with_capacity<u8>(64)
+    out.push_bytes(sig)
+    out
+}
+
+/// Big-endian 8 bytes of a signed integer.
+pub fn be64_bytes(n: i64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8)
+    put_be64(mut out, n.to_u64())
+    out
+}
+

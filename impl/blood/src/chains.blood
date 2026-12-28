@@ -1,0 +1,103 @@
+namespace amqhora
+
+// Walks up chains of parent links (versions above versions) for many
+// starting points at once, in near-linear time in all. Untrusted files may
+// hold cycles; every walk here ends where a walk with a fuel bound would
+// end, so results do not depend on the shortcut. Keys are IDs in hex.
+
+struct SkipSeen {
+    exit: Option<str>
+    in_cycle: bool
+    cycle: u64
+    index: u64
+    dist: i64
+}
+
+/// The first node at or above a start that is not skipped, as a walk of at
+/// most `fuel` steps finds it.
+pub struct SkipWalk {
+    priv parent: Map<str, Option<str>>
+    priv skip: Map<str, bool>
+    priv fuel: i64
+    priv seen: Map<str, SkipSeen>
+    priv cycles: Vec<Vec<str>>
+}
+
+pub fn SkipWalk.new(parent: Map<str, Option<str>>, skip: Map<str, bool>, fuel: i64) -> SkipWalk {
+    SkipWalk { parent: parent.clone(), skip: skip.clone(), fuel, seen: Map.new(), cycles: [] }
+}
+
+fn SkipWalk.skips(w: SkipWalk, id: str) -> bool {
+    match w.skip.lookup(id) {
+        .Some(b) => b,
+        .None => false,
+    }
+}
+
+fn SkipWalk.up(w: SkipWalk, id: str) -> Option<str> {
+    match w.parent.lookup(id) {
+        .Some(p) => p.clone(),
+        .None => .None,
+    }
+}
+
+pub fn SkipWalk.end(mut w: SkipWalk, start: Option<str>) -> Option<str> {
+    let .Some(s) = start else { return .None }
+    if !w.skips(s) || w.fuel <= 0 { return .Some(s.clone()) }
+    if !w.seen.contains(s) { w.explore(s) }
+    let .Some(seen) = w.seen.lookup(s) else { return .None }
+    if !seen.in_cycle { return seen.exit.clone() }
+    // fuel steps from start: dist of them reach the cycle
+    let c = w.cycles[seen.cycle].clone()
+    let reach = if seen.dist < w.fuel { seen.dist } else { w.fuel }
+    let i = (seen.index.to_i64() + w.fuel - reach) % c.len().to_i64()
+    .Some(c[i.to_u64()].clone())
+}
+
+fn SkipWalk.explore(mut w: SkipWalk, s: str) {
+    let path: Vec<str> = []
+    let on_path: Map<str, u64> = Map.new()
+    let x: Option<str> = .Some(s.clone())
+    // the walk reached a node an earlier walk saw
+    let known: Option<str> = .None
+    // the walk came back to this index of its own path
+    let looped: Option<u64> = .None
+    loop {
+        let .Some(cur) = x else { break }
+        if !w.skips(cur) { break }
+        if w.seen.contains(cur) {
+            known = .Some(cur.clone())
+            break
+        }
+        if on_path.lookup(cur) is .Some(i) {
+            looped = .Some(i)
+            break
+        }
+        on_path.insert(cur.clone(), path.len())
+        path.push(cur.clone())
+        x = w.up(cur)
+    }
+    let n = path.len()
+    if known is .Some(k) {
+        let .Some(ks) = w.seen.lookup(k) else { return }
+        let exit = ks.exit.clone()
+        let in_cycle = ks.in_cycle
+        let cycle = ks.cycle
+        let index = ks.index
+        let dist = ks.dist
+        for i in 0..n {
+            let d = if in_cycle { dist + (n - i).to_i64() } else { dist }
+            w.seen.insert(path[i].clone(), SkipSeen { exit: exit.clone(), in_cycle, cycle, index, dist: d })
+        }
+    } else if looped is .Some(at) {
+        let cycle = w.cycles.len()
+        w.cycles.push(path[at..].to_vec())
+        for i in 0..n {
+            let seen = if i >= at { SkipSeen { exit: .None, in_cycle: true, cycle, index: i - at, dist: 0 } } else { SkipSeen { exit: .None, in_cycle: true, cycle, index: 0, dist: (at - i).to_i64() } }
+            w.seen.insert(path[i].clone(), seen)
+        }
+    } else {
+        // it left the skipped nodes at x
+        for id in path { w.seen.insert(id.clone(), SkipSeen { exit: x.clone(), in_cycle: false, cycle: 0, index: 0, dist: 0 }) }
+    }
+}

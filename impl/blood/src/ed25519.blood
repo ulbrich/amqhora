@@ -1,0 +1,269 @@
+namespace amqhora
+
+// Strict Ed25519 verification (SPECIFICATION 2.10), as libsodium's
+// crypto_sign_verify_detached: S below the group order, A canonical and not
+// of small order, R not of small order, and [S]B - [k]A encoded byte for
+// byte equal to R. std.crypto rejects public keys of mixed order, which
+// libsodium accepts, and accepts R of small order, which libsodium refuses;
+// so the format's verifier checks what std.crypto does not and asks it first, deciding itself
+// only what std.crypto refuses. Field elements are 16 limbs of 16
+// bits in i64, as in TweetNaCl; variable time, since every input is public.
+
+
+const FE0: [i64; 16] = [0i64; 16]
+const FE1: [i64; 16] = [1i64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+const ED_D: [i64; 16] = [0x78a3i64, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070, 0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203]
+const ED_D2: [i64; 16] = [0xf159i64, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0, 0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406]
+const ED_X: [i64; 16] = [0xd51ai64, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c, 0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169]
+const ED_Y: [i64; 16] = [0x6658i64, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666]
+const ED_I: [i64; 16] = [0xa0b0i64, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43, 0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83]
+const ED_L: [i64; 32] = [0xedi64, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10]
+
+fn car(a: [i64; 16]) -> [i64; 16] {
+    let o = a
+    for i in 0..16u64 {
+        o[i] = o[i] + 65536
+        let c = o[i] >> 16
+        if i < 15 { o[i + 1] = o[i + 1] + c - 1 } else { o[0] = o[0] + 38 * (c - 1) }
+        o[i] = o[i] - c * 65536
+    }
+    o
+}
+
+fn fe_add(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let o = FE0
+    for i in 0..16u64 { o[i] = a[i] + b[i] }
+    o
+}
+
+fn fe_sub(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let o = FE0
+    for i in 0..16u64 { o[i] = a[i] - b[i] }
+    o
+}
+
+fn fe_mul(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let t = [0i64; 31]
+    for i in 0..16u64 {
+        for j in 0..16u64 { t[i + j] = t[i + j] + a[i] * b[j] }
+    }
+    for i in 0..15u64 { t[i] = t[i] + 38 * t[i + 16] }
+    let o = FE0
+    for i in 0..16u64 { o[i] = t[i] }
+    car(car(o))
+}
+
+fn fe_sq(a: [i64; 16]) -> [i64; 16] { fe_mul(a, a) }
+
+fn fe_inv(a: [i64; 16]) -> [i64; 16] {
+    let c = a
+    let k = 253i64
+    while k >= 0 {
+        c = fe_sq(c)
+        if k != 2 && k != 4 { c = fe_mul(c, a) }
+        k = k - 1
+    }
+    c
+}
+
+fn fe_pow2523(a: [i64; 16]) -> [i64; 16] {
+    let c = a
+    let k = 250i64
+    while k >= 0 {
+        c = fe_sq(c)
+        if k != 1 { c = fe_mul(c, a) }
+        k = k - 1
+    }
+    c
+}
+
+fn fe_pack(n: [i64; 16]) -> [u8; 32] {
+    let t = car(car(car(n)))
+    for _ in 0..2u64 {
+        let m = FE0
+        m[0] = t[0] - 0xffed
+        for i in 1..15u64 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1)
+            m[i - 1] = m[i - 1] & 0xffff
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1)
+        let borrow = (m[15] >> 16) & 1
+        m[14] = m[14] & 0xffff
+        // no borrow: t - p is the smaller representative
+        if borrow == 0 { t = m }
+    }
+    let o = [0u8; 32]
+    for i in 0..16u64 {
+        o[2 * i] = (t[i] & 0xff).to_u8()
+        o[2 * i + 1] = ((t[i] >> 8) & 0xff).to_u8()
+    }
+    o
+}
+
+fn fe_unpack(b: [u8]) -> [i64; 16] {
+    let o = FE0
+    for i in 0..16u64 { o[i] = b[2 * i].to_i64() + b[2 * i + 1].to_i64() * 256 }
+    o[15] = o[15] & 0x7fff
+    o
+}
+
+fn fe_eq(a: [i64; 16], b: [i64; 16]) -> bool { fe_pack(a) == fe_pack(b) }
+
+fn fe_parity(a: [i64; 16]) -> u8 { fe_pack(a)[0] & 1 }
+
+/// A point in extended coordinates (X, Y, Z, T).
+struct EdP {
+    x: [i64; 16]
+    y: [i64; 16]
+    z: [i64; 16]
+    t: [i64; 16]
+}
+
+fn ed_add(p: EdP, q: EdP) -> EdP {
+    let a = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x))
+    let b = fe_mul(fe_add(p.x, p.y), fe_add(q.x, q.y))
+    let c = fe_mul(fe_mul(p.t, q.t), ED_D2)
+    let d0 = fe_mul(p.z, q.z)
+    let d = fe_add(d0, d0)
+    let e = fe_sub(b, a)
+    let f = fe_sub(d, c)
+    let g = fe_add(d, c)
+    let h = fe_add(b, a)
+    EdP { x: fe_mul(e, f), y: fe_mul(h, g), z: fe_mul(g, f), t: fe_mul(e, h) }
+}
+
+fn ed_pack(p: EdP) -> [u8; 32] {
+    let zi = fe_inv(p.z)
+    let r = fe_pack(fe_mul(p.y, zi))
+    r[31] = r[31] ^ (fe_parity(fe_mul(p.x, zi)) << 7)
+    r
+}
+
+/// [s]q, s little-endian.
+fn ed_scalarmult(q: EdP, s: [u8]) -> EdP {
+    let p = EdP { x: FE0, y: FE1, z: FE1, t: FE0 }
+    let k = 255i64
+    while k >= 0 {
+        p = ed_add(p, p)
+        let i = k.to_u64()
+        if (s[i / 8] >> (i % 8).to_u8()) & 1 == 1 { p = ed_add(p, q) }
+        k = k - 1
+    }
+    p
+}
+
+fn ed_base() -> EdP { EdP { x: ED_X, y: ED_Y, z: FE1, t: fe_mul(ED_X, ED_Y) } }
+
+/// -A for the encoding of A; `.None` if it is no point.
+fn ed_unpack_neg(b: [u8]) -> Option<EdP> {
+    let y = fe_unpack(b)
+    let num0 = fe_sq(y)
+    let den = fe_add(FE1, fe_mul(num0, ED_D))
+    let num = fe_sub(num0, FE1)
+    let den2 = fe_sq(den)
+    let den4 = fe_sq(den2)
+    let den6 = fe_mul(den4, den2)
+    let t = fe_mul(fe_mul(den6, num), den)
+    t = fe_mul(fe_mul(fe_mul(fe_pow2523(t), num), den), den)
+    let x = fe_mul(t, den)
+    if !fe_eq(fe_mul(fe_sq(x), den), num) { x = fe_mul(x, ED_I) }
+    if !fe_eq(fe_mul(fe_sq(x), den), num) { return .None }
+    if fe_parity(x) == (b[31] >> 7) { x = fe_sub(FE0, x) }
+    .Some(EdP { x, y, z: FE1, t: fe_mul(x, y) })
+}
+
+/// A 64-byte little-endian number modulo the group order.
+fn ed_reduce(h: [u8]) -> [u8; 32] {
+    let x = [0i64; 64]
+    for i in 0..64u64 { x[i] = h[i].to_i64() }
+    let i = 63u64
+    while i >= 32 {
+        let carry = 0i64
+        let j = i - 32
+        while j < i - 12 {
+            x[j] = x[j] + carry - 16 * x[i] * ED_L[j - (i - 32)]
+            carry = (x[j] + 128) >> 8
+            x[j] = x[j] - carry * 256
+            j = j + 1
+        }
+        x[j] = x[j] + carry
+        x[i] = 0
+        i = i - 1
+    }
+    let carry = 0i64
+    for j in 0..32u64 {
+        x[j] = x[j] + carry - (x[31] >> 4) * ED_L[j]
+        carry = x[j] >> 8
+        x[j] = x[j] & 255
+    }
+    for j in 0..32u64 { x[j] = x[j] - carry * ED_L[j] }
+    let r = [0u8; 32]
+    for k in 0..32u64 {
+        if k < 31 { x[k + 1] = x[k + 1] + (x[k] >> 8) }
+        r[k] = (x[k] & 255).to_u8()
+    }
+    r
+}
+
+/// S < L, both little-endian.
+fn scalar_canonical(s: [u8]) -> bool {
+    let k = 31i64
+    while k >= 0 {
+        let i = k.to_u64()
+        let l = ED_L[i].to_u8()
+        if s[i] < l { return true }
+        if s[i] > l { return false }
+        k = k - 1
+    }
+    // equal to L
+    false
+}
+
+/// The encodings of points of small order, sign bit aside (libsodium's list).
+fn small_order(b: [u8]) -> bool {
+    let p0 = hex(b[0..31])
+    let last = b[31] & 0x7f
+    let zeros = "000000000000000000000000000000000000000000000000000000000000"
+    let ffs = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    // 0 (order 4) and 1 (order 1)
+    if last == 0 && (p0 == "00${zeros}" || p0 == "01${zeros}") { return true }
+    // the two of order 8
+    if last == 0x05 && p0 == "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc" { return true }
+    if last == 0x7a && p0 == "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03" { return true }
+    // p - 1 (order 2), p and p + 1, not canonical
+    if last == 0x7f && (p0 == "ec${ffs}" || p0 == "ed${ffs}" || p0 == "ee${ffs}") { return true }
+    false
+}
+
+/// y < p for the encoding of a point.
+fn point_canonical(b: [u8]) -> bool {
+    if (b[31] & 0x7f) != 0x7f { return true }
+    for i in 1..31u64 {
+        if b[i] != 0xff { return true }
+    }
+    b[0] < 0xed
+}
+
+pub fn ed25519_verify(public_key: [u8], message: [u8], signature: [u8]) -> bool {
+    if public_key.len() != 32 || signature.len() != 64 { return false }
+    let r = signature[0..32]
+    let s = signature[32..64]
+    if !scalar_canonical(s) || small_order(r) { return false }
+    if !point_canonical(public_key) || small_order(public_key) { return false }
+    // std.crypto checks S < L, y < p for R and A, and [S]B - [k]A = R as points, cofactorless; with R
+    // not of small order (checked above) that is libsodium's byte comparison. It refuses keys of mixed
+    // order, which libsodium accepts, so only its yes is final: a no is decided below.
+    if std.crypto.ed25519_verify_bytes(arr32(public_key), message, signature) == std.crypto.SignatureCheck.Valid { return true }
+    let .Some(neg_a) = ed_unpack_neg(public_key) else { return false }
+    let h = std.crypto.Sha512.new()
+    h.update(r)
+    h.update(public_key)
+    h.update(message)
+    let k = ed_reduce(h.finish())
+    let check = ed_add(ed_scalarmult(neg_a, k), ed_scalarmult(ed_base(), s))
+    let packed = ed_pack(check)
+    for i in 0..32u64 {
+        if packed[i] != r[i] { return false }
+    }
+    true
+}

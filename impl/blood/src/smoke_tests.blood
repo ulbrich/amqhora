@@ -1,0 +1,20 @@
+namespace amqhora
+
+test "SQLite opens, runs the schema and reads back" {
+    provide { Native, std.sys.Host } {
+        assert Native.libversion_number() == 3054001
+        let out: Vec<u64> = [0]
+        let rc = Native.open(b":memory:", 6, mut out)
+        assert rc == 0
+        let db = out[0]
+        let schema = std.sys.Fs.read_text("../../schema/amqhora-1.sql")?
+        assert Native.exec(db, std.bytes.of_str(schema)) == 0
+        let p: Vec<u64> = [0, 0]
+        let sql = b"SELECT count(*) FROM sqlite_schema"
+        assert Native.prepare(db, sql, 0, 0, mut p) == 0
+        assert Native.step(p[0]) == 100
+        assert Native.column_int64(p[0], 0) > 0
+        assert Native.finalize(p[0]) == 0
+        assert Native.close(db) == 0
+    }
+}

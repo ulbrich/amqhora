@@ -6,7 +6,7 @@
 # Environment:
 #   BENCH_SCALE  scale factor of the workloads' sizes (default 1)
 #   BENCH_RUNS   runs per workload and language (default 5)
-#   BENCH_LANGS  languages (default "dart go rust kotlin elixir typescript"; missing ones are skipped)
+#   BENCH_LANGS  languages (default "dart go rust kotlin elixir typescript blood"; missing ones are skipped)
 #   BENCH_DIR    folder for the containers of each run (default: a new temporary folder)
 #   BENCH_OUT    folder for results.md and results.json (default: this folder)
 #   BENCH_KEEP   1: keep the containers and dumps afterwards
@@ -36,7 +36,7 @@ done
 
 # Build every language; exit code 3 of a build script means "not available".
 langs=()
-for lang in ${BENCH_LANGS:-dart go rust kotlin elixir typescript}; do
+for lang in ${BENCH_LANGS:-dart go rust kotlin elixir typescript blood}; do
   script="$here/$lang/build.sh"
   if [ ! -x "$script" ]; then
     echo "== $lang: no $script, skipped" >&2

@@ -1,0 +1,292 @@
+namespace amqhora
+
+// Streamed writes: the content arrives in pieces and is staged in a
+// temporary table, chunk by chunk, so that memory stays flat however large
+// it is; then one write transaction checks again and stores it. Staged
+// chunks of sealed content are sealed with a throw-away key, since SQLite
+// may spill the temporary table to disk.
+
+/// Content to store: in memory, staged, or none yet (the first checks of a streamed write).
+pub enum Source {
+    Bytes(Vec<u8>)
+    Staged(Staged)
+    /// An entry of an archive being imported, read once to hash it and again to store it.
+    Item(ImportItem)
+    Nothing
+}
+
+pub struct Staged {
+    pub stage: i64
+    pub count: i64
+    pub size: i64
+    pub sealed: bool
+    /// The data key the hash was keyed with.
+    pub key_id: Vec<u8>
+    pub sum: Vec<u8>
+    pub throw_away: Vec<u8>
+}
+
+pub fn Source.size(s: Source) -> i64 {
+    match s {
+        .Bytes(b) => b.len().to_i64(),
+        .Staged(st) => st.size,
+        .Item(i) => i.size,
+        .Nothing => 0,
+    }
+}
+
+/// The hash of the content as a version stores it; empty for none yet.
+pub fn Container.source_hash(c: Container, s: Source, sealed: bool) -> Vec<u8> needs { Native } fails { Error } {
+    match s {
+        .Bytes(b) => c.content_hash(b, sealed)?,
+        .Item(i) => c.item_hash(i, sealed)?,
+        .Nothing => [],
+        .Staged(st) => {
+            if sealed != st.sealed { fail invalid_argument("internal error: content staged in the other form") }
+            if sealed {
+                // LOCKED if the data key changed since the content was staged: part of the key check
+                let ok = match c.key {
+                    .Some(k) => k.id == st.key_id,
+                    .None => false,
+                }
+                if !ok { fail err(.Locked, "the data key changed") }
+            }
+            st.sum.clone()
+        }
+    }
+}
+
+/// The nonce of staged chunk seq: the throw-away key seals for one stage only, so a counter is safe.
+pub fn staging_nonce(seq: i64) -> Vec<u8> {
+    let n: Vec<u8> = []
+    for _ in 0..16 { n.push(0) }
+    put_be64(mut n, seq.to_u64())
+    n
+}
+
+/// A streamed write or create, between its first checks and its end.
+pub struct ContentWriter {
+    priv create: bool
+    priv file: Id
+    priv parent: Id
+    priv name: str
+    priv sealed_name: bool
+    priv vid: Id
+    priv now: i64
+    priv options: VersionOptions
+    priv stage: i64
+    /// Whether the first checks resolved the version to be sealed.
+    priv resolved: bool
+    /// Whether the content is staged sealed: resolved, with the key there.
+    priv sealed: bool
+    priv key_id: Vec<u8>
+    priv hasher: Hasher
+    priv throw_away: Vec<u8>
+    priv chunk_size: u64
+    priv size: i64 = 0
+    priv seq: i64 = 0
+    priv pending: Vec<u8> = []
+    priv done: bool = false
+}
+
+fn pinned(o: VersionOptions, sealed: bool) -> VersionOptions {
+    let p = o.clone()
+    p.sealing = if sealed { Sealing.Sealed } else { Sealing.Plain }
+    p
+}
+
+fn Container.new_writer(mut c: Container, create: bool, file: Id, parent: Id, name: str, sealed_name: bool, vid: Id, now: i64, o: VersionOptions, sealed: bool) -> ContentWriter needs { Native } fails { Error } {
+    c.db.exec("CREATE TEMP TABLE IF NOT EXISTS amqhora_stage (stage INTEGER, seq INTEGER, data BLOB, PRIMARY KEY (stage, seq))")?
+    c.stages = c.stages + 1
+    // sealed only if the key is there: else the second checks report LOCKED
+    let staged_sealed = sealed && c.unlocked()
+    let key_id: Vec<u8> = []
+    let throw_away: Vec<u8> = []
+    let hasher = c.hasher(false)?
+    if staged_sealed {
+        hasher = c.hasher(true)?
+        match c.key {
+            .Some(k) => { key_id = k.id.clone() }
+            .None => {}
+        }
+        // not from the container's random source: staging draws nothing
+        for _ in 0..32 { throw_away.push(0) }
+        random_fill(mut throw_away)?
+    }
+    ContentWriter { create, file, parent, name: name.clone(), sealed_name, vid, now, options: o.clone(), stage: c.stages, resolved: sealed, sealed: staged_sealed, key_id, hasher, throw_away, chunk_size: c.info.chunk_size.to_u64() }
+}
+
+/// Starts a streamed write of a new version of a file: its first checks now.
+pub fn Container.begin_write(mut c: Container, file: Id, o: VersionOptions) -> ContentWriter needs { Native } fails { Error } {
+    c.enter()?
+    let vid = c.sources.next_id()?
+    let now = c.now()
+    let began = c.begin(true)?
+    let p = c.check_write(vid, file, .None, o, Source.Nothing, now) catch { e => {
+        c.abort(began)
+        fail e
+    } }
+    c.finish(began)?
+    c.new_writer(false, file, Id.root(), "", false, vid, now, o, p.sealed)?
+}
+
+/// Starts a streamed create of a file with content: its first checks now.
+pub fn Container.begin_create(mut c: Container, parent: Id, name: str, sealed_name: bool, o: VersionOptions) -> ContentWriter needs { Native } fails { Error } {
+    c.enter()?
+    let id = c.sources.next_id()?
+    let vid = c.sources.next_id()?
+    let now = c.now()
+    let began = c.begin(true)?
+    let p = c.check_create_with_content(id, vid, parent, name, sealed_name, o, Source.Nothing, now) catch { e => {
+        c.abort(began)
+        fail e
+    } }
+    c.finish(began)?
+    c.new_writer(true, id, parent, name, sealed_name, vid, now, o, p.sealed)?
+}
+
+fn Container.check_create_with_content(mut c: Container, id: Id, vid: Id, parent: Id, name: str, sealed_name: bool, o: VersionOptions, src: Source, now: i64) -> WritePlan needs { Native } fails { Error } {
+    c.check_create(id, parent, name, sealed_name)?
+    c.check_write(vid, id, .Some(new_file_node(id, parent, name, sealed_name, now)), o, src, now)?
+}
+
+/// Adds the next piece of the content.
+pub fn ContentWriter.add(mut w: ContentWriter, mut c: Container, piece: [u8]) needs { Native } fails { Error } {
+    if w.done { fail invalid_argument("the write is finished") }
+    if c.closed { fail Error { kind: .Closed, message: "the container is closed" } }
+    w.hasher.update(piece)
+    w.size = w.size + piece.len().to_i64()
+    w.pending.push_bytes(piece)
+    w.flush(mut c, false)?
+}
+
+fn ContentWriter.flush(mut w: ContentWriter, mut c: Container, all: bool) needs { Native } fails { Error } {
+    let off = 0u64
+    while w.pending.len() - off >= w.chunk_size || (all && w.pending.len() > off) {
+        let end = if off + w.chunk_size < w.pending.len() { off + w.chunk_size } else { w.pending.len() }
+        let data = w.pending[off..end].to_vec()
+        if w.sealed { data = xchacha20poly1305_seal(w.throw_away, staging_nonce(w.seq), data, []) }
+        let _ = c.db.run("INSERT INTO temp.amqhora_stage (stage, seq, data) VALUES (?, ?, ?)", [.Int(w.stage), .Int(w.seq), .Blob(data)])?
+        w.seq = w.seq + 1
+        off = end
+    }
+    if off > 0 { w.pending = w.pending[off..].to_vec() }
+}
+
+/// Stores the content as the new version; the new version's ID, or for a create the file's.
+pub fn ContentWriter.finish(mut w: ContentWriter, mut c: Container) -> Id needs { Native } fails { Error } {
+    if w.done { fail invalid_argument("the write is finished") }
+    errdefer w.abort(mut c)
+    if c.closed { fail Error { kind: .Closed, message: "the container is closed" } }
+    w.flush(mut c, true)?
+    w.done = true
+    let src = Source.Staged(Staged { stage: w.stage, count: w.seq, size: w.size, sealed: w.sealed, key_id: w.key_id.clone(), sum: w.hasher.digest(), throw_away: w.throw_away.clone() })
+    let o = pinned(w.options, w.resolved)
+    c.enter()?
+    let began = c.begin(true)?
+    let result = c.finish_streamed(w, o, src) catch { e => {
+        c.abort(began)
+        w.drop_stage(mut c)
+        fail e
+    } }
+    c.finish(began)?
+    w.drop_stage(mut c)
+    result
+}
+
+/// finish, and then the callback in the same transaction (WriteTx): what it
+/// writes commits with the version, or nothing does.
+pub fn ContentWriter.finish_with(mut w: ContentWriter, mut c: Container, then: (mut WriteTx) -> () fails E) -> Id needs { Native } fails { Error, E } {
+    if w.done { fail invalid_argument("the write is finished") }
+    errdefer w.abort(mut c)
+    if c.closed { fail Error { kind: .Closed, message: "the container is closed" } }
+    w.flush(mut c, true)?
+    w.done = true
+    let src = Source.Staged(Staged { stage: w.stage, count: w.seq, size: w.size, sealed: w.sealed, key_id: w.key_id.clone(), sum: w.hasher.digest(), throw_away: w.throw_away.clone() })
+    let o = pinned(w.options, w.resolved)
+    c.enter()?
+    let began = c.begin(true)?
+    let result = c.finish_streamed(w, o, src) catch { e => {
+        c.abort(began)
+        w.drop_stage(mut c)
+        fail e
+    } }
+    errdefer c.abort(began)
+    c.run_then(w.file, w.vid, w.now, then)?
+    c.finish(began)?
+    w.drop_stage(mut c)
+    result
+}
+
+fn Container.finish_streamed(mut c: Container, w: ContentWriter, o: VersionOptions, src: Source) -> Id needs { Native } fails { Error } {
+    if w.create {
+        let p = c.check_create_with_content(w.file, w.vid, w.parent, w.name, w.sealed_name, o, src, w.now)?
+        c.apply_create(w.file, .File, w.parent, w.name, w.sealed_name, w.now)?
+        c.apply_write(p, src)?
+        return w.file
+    }
+    let p = c.check_write(w.vid, w.file, .None, o, src, w.now)?
+    c.apply_write(p, src)?
+    w.vid
+}
+
+fn ContentWriter.drop_stage(mut w: ContentWriter, mut c: Container) needs { Native } {
+    for i in 0..w.throw_away.len() { w.throw_away[i] = 0 }
+    if c.closed { return }
+    // only staged rows are left behind
+    let _ = c.db.run("DELETE FROM temp.amqhora_stage WHERE stage = ?", [.Int(w.stage)]) catch { _ => { return } }
+}
+
+/// Gives the write up: nothing is stored.
+pub fn ContentWriter.abort(mut w: ContentWriter, mut c: Container) needs { Native } {
+    w.done = true
+    w.drop_stage(mut c)
+}
+
+/// Writes a new version from pieces, streamed; its ID.
+pub fn Container.write_from(mut c: Container, file: Id, pieces: [Vec<u8>], o: VersionOptions) -> Id needs { Native } fails { Error } {
+    let w = c.begin_write(file, o)?
+    for p in pieces {
+        w.add(mut c, p) catch { e => {
+            w.abort(mut c)
+            fail e
+        } }
+    }
+    w.finish(mut c)?
+}
+
+/// write_from, and then the callback in the same transaction (WriteTx).
+pub fn Container.write_from_with(mut c: Container, file: Id, pieces: [Vec<u8>], o: VersionOptions, then: (mut WriteTx) -> () fails E) -> Id needs { Native } fails { Error, E } {
+    let w = c.begin_write(file, o)?
+    for p in pieces {
+        w.add(mut c, p) catch { e => {
+            w.abort(mut c)
+            fail e
+        } }
+    }
+    w.finish_with(mut c, then)?
+}
+
+/// create_file_from, and then the callback in the same transaction (WriteTx).
+pub fn Container.create_file_from_with(mut c: Container, parent: Id, name: str, sealed_name: bool, pieces: [Vec<u8>], o: VersionOptions, then: (mut WriteTx) -> () fails E) -> Id needs { Native } fails { Error, E } {
+    let w = c.begin_create(parent, name, sealed_name, o)?
+    for p in pieces {
+        w.add(mut c, p) catch { e => {
+            w.abort(mut c)
+            fail e
+        } }
+    }
+    w.finish_with(mut c, then)?
+}
+
+/// Creates a file with content from pieces, streamed; the file's ID.
+pub fn Container.create_file_from(mut c: Container, parent: Id, name: str, sealed_name: bool, pieces: [Vec<u8>], o: VersionOptions) -> Id needs { Native } fails { Error } {
+    let w = c.begin_create(parent, name, sealed_name, o)?
+    for p in pieces {
+        w.add(mut c, p) catch { e => {
+            w.abort(mut c)
+            fail e
+        } }
+    }
+    w.finish(mut c)?
+}

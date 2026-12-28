@@ -1,0 +1,201 @@
+namespace amqhora
+
+// The canonical dump of a container's state that the conformance tests
+// compare (conformance/README.md, "Canonical dump"), as JSON text with
+// every object's members in key order, and the raw dump that
+// `make conformance-cross` compares across the libraries.
+
+/// The dump, read in one transaction.
+pub fn Container.dump(mut c: Container) -> str needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let unlocked = c.unlocked()
+    let nodes: Vec<str> = []
+    for n in c.nodes("${NODE_SELECT} ORDER BY id", [])? {
+        let name = if !n.name_sealed || unlocked { json_str(n.name) } else { "null" }
+        let mac = match n.name_mac {
+            .Some(m) => json_str(hex(m)),
+            .None => "null",
+        }
+        let parent = match n.parent {
+            .Some(p) => json_str(p.hex()),
+            .None => "null",
+        }
+        let head = match n.head {
+            .Some(h) => json_str(h.hex()),
+            .None => "null",
+        }
+        nodes.push(json_object([
+            member("change_count", "${n.change_count}"),
+            member("changed_at", "${n.changed_at}"),
+            member("created_at", "${n.created_at}"),
+            member("deleted_at", json_opt_int(n.deleted_at)),
+            member("head", head),
+            member("id", json_str(n.id.hex())),
+            member("is_deletable", json_bool(n.is_deletable)),
+            member("is_writable", json_bool(n.is_writable)),
+            member("keep_copies", json_opt_int(n.keep_copies)),
+            member("name", name),
+            member("name_mac", mac),
+            member("name_sealed", json_bool(n.name_sealed)),
+            member("parent", parent),
+            member("type", json_str(n.kind.text())),
+            member("updated_at", "${n.updated_at}"),
+        ]))
+    }
+    let versions: Vec<str> = []
+    for v in c.versions("${VERSION_SELECT} ORDER BY v.id", [])? {
+        let parent = match v.parent {
+            .Some(p) => json_str(p.hex()),
+            .None => "null",
+        }
+        versions.push(json_object([
+            member("blob", json_str(v.hash)),
+            member("comment", json_opt_str(v.comment)),
+            member("created_at", "${v.created_at}"),
+            member("created_by", json_opt_str(v.created_by)),
+            member("deleted_at", json_opt_int(v.deleted_at)),
+            member("id", json_str(v.id.hex())),
+            member("media_type", json_str(v.media_type)),
+            member("node", json_str(v.file.hex())),
+            member("parent", parent),
+            member("sealed", json_bool(v.sealed)),
+            member("version", json_str(v.label)),
+        ]))
+    }
+    let blobs: Vec<str> = []
+    let last_hash = ""
+    let chunks: Vec<str> = []
+    let size = 0i64
+    let sealed = false
+    for r in c.db.rows("SELECT b.hash, b.size, b.encryption IS NOT NULL AS sealed, k.size AS chunk FROM blobs b LEFT JOIN blob_chunks k ON k.blob_hash = b.hash ORDER BY b.hash, k.seq", [])? {
+        let h = hex(r[0].bytes()?)
+        if h != last_hash {
+            if last_hash != "" { blobs.push(blob_json(last_hash, size, chunks, sealed)) }
+            last_hash = h
+            chunks = []
+            size = r[1].int()?
+            sealed = r[2].truthy()
+        }
+        if !(r[3] is .Null) { chunks.push("${r[3].int()?}") }
+    }
+    if last_hash != "" { blobs.push(blob_json(last_hash, size, chunks, sealed)) }
+    let tombstones: Vec<str> = []
+    for r in c.db.rows("SELECT id, kind, node_id, CAST(version AS BLOB) AS version FROM tombstones ORDER BY id", [])? {
+        let node = if r[2] is .Null { "null" } else { json_str(hex(r[2].bytes()?)) }
+        let version = if r[3] is .Null { "null" } else { json_str(stored_text(r[3])?) }
+        tombstones.push(json_object([
+            member("id", json_str(hex(r[0].bytes()?))),
+            member("kind", json_str(stored_text(r[1])?)),
+            member("node", node),
+            member("version", version),
+        ]))
+    }
+    let properties: Vec<str> = []
+    for r in c.db.rows("SELECT CAST(key AS BLOB) AS key, CAST(value AS BLOB) AS value FROM container_properties ORDER BY key", [])? {
+        properties.push(json_object([member("key", json_str(stored_text(r[0])?)), member("value", json_str(stored_text(r[1])?))]))
+    }
+    let node_properties: Vec<str> = []
+    for r in c.db.rows("SELECT node_id, CAST(key AS BLOB) AS key, CAST(value AS BLOB) AS value, typeof(value) = 'text' AS text FROM node_properties ORDER BY node_id, key", [])? {
+        let value = if r[3].truthy() { json_str(lossy(r[2])) } else { "null" }
+        node_properties.push(json_object([member("key", json_str(lossy(r[1]))), member("node", json_str(hex(r[0].bytes()?))), member("value", value)]))
+    }
+    let extensions: Vec<str> = []
+    for r in c.db.rows("SELECT CAST(name AS BLOB) AS name, CAST(purpose AS BLOB) AS purpose, CAST(owner AS BLOB) AS owner, changed_at FROM extension_tables ORDER BY name", [])? {
+        let owner = if r[2] is .Null { "null" } else { json_str(lossy(r[2])) }
+        extensions.push(json_object([member("changed_at", "${r[3].int()?}"), member("name", json_str(lossy(r[0]))), member("owner", owner), member("purpose", json_str(lossy(r[1])))]))
+    }
+    let keys: Vec<str> = []
+    for r in c.db.rows("SELECT id, key_id, kdf, CAST(label AS BLOB) AS label, created_at FROM encryption_keys ORDER BY id", [])? {
+        let label = if r[3] is .Null { "null" } else { json_str(stored_text(r[3])?) }
+        keys.push(json_object([
+            member("created_at", "${r[4].int()?}"),
+            member("id", json_str(hex(r[0].bytes()?))),
+            member("kdf", json_str(stored_text(r[2])?)),
+            member("key_id", json_str(hex(r[1].bytes()?))),
+            member("label", label),
+        ]))
+    }
+    let previews = c.dump_previews()?
+    let signatures = c.dump_signatures()?
+    c.finish(began)?
+    json_object([
+        member("blobs", json_array(blobs)),
+        member("extension_tables", json_array(extensions)),
+        member("keys", json_array(keys)),
+        member("node_properties", json_array(node_properties)),
+        member("nodes", json_array(nodes)),
+        member("previews", json_array(previews)),
+        member("properties", json_array(properties)),
+        member("signatures", json_array(signatures)),
+        member("tombstones", json_array(tombstones)),
+        member("unlocked", json_bool(unlocked)),
+        member("versions", json_array(versions)),
+    ])
+}
+
+fn blob_json(hash: str, size: i64, chunks: [str], sealed: bool) -> str {
+    json_object([member("chunks", json_array(chunks)), member("hash", json_str(hash)), member("sealed", json_bool(sealed)), member("size", "${size}")])
+}
+
+fn lossy(v: Val) -> str {
+    std.text.from_utf8_lossy(v.bytes() ?? [])
+}
+
+fn Container.dump_signatures(mut c: Container) -> Vec<str> needs { Native } fails { Error } {
+    let out: Vec<str> = []
+    for r in c.db.rows("SELECT id, CAST(scope AS BLOB) AS scope, version_id, CAST(scheme AS BLOB) AS scheme, CAST(signer AS BLOB) AS signer, public_key, CAST(payload AS BLOB) AS payload, created_at FROM signatures ORDER BY id", [])? {
+        let version = if r[2] is .Null { "null" } else { json_str(hex(r[2].bytes()?)) }
+        let signer = if r[4] is .Null { "null" } else { json_str(stored_text(r[4])?) }
+        let key = if r[5] is .Null { "null" } else { json_str(hex(r[5].bytes()?)) }
+        out.push(json_object([
+            member("created_at", "${r[7].int()?}"),
+            member("id", json_str(hex(r[0].bytes()?))),
+            member("payload", json_str(stored_text(r[6])?)),
+            member("public_key", key),
+            member("scheme", json_str(stored_text(r[3])?)),
+            member("scope", json_str(stored_text(r[1])?)),
+            member("signer", signer),
+            member("version", version),
+        ]))
+    }
+    out
+}
+
+/// The raw dump (conformance/README.md, "Raw dump"): every table but
+/// SQLite's own and the derived ones, by name, each row's columns as
+/// SQLite's quote() gives them, sorted; meta's created_by left out.
+pub fn Container.raw_dump(mut c: Container) -> Vec<u8> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let out: Vec<u8> = []
+    let tables: Vec<str> = []
+    for r in c.db.rows("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND name NOT LIKE 'cache\\_%' ESCAPE '\\' ORDER BY name", [])? {
+        tables.push(r[0].text()?)
+    }
+    for table in tables {
+        let quoted: Vec<str> = []
+        for r in c.db.rows("SELECT name FROM pragma_table_info(?) ORDER BY cid", [txt(table)])? {
+            quoted.push("quote(\"${r[0].text()?}\")")
+        }
+        let joined = ""
+        let order = ""
+        for i in 0..quoted.len() {
+            if i > 0 {
+                joined.push(" || ',' || ")
+                order.push(", ")
+            }
+            joined.push(quoted[i])
+            order.push(quoted[i])
+        }
+        let where_ = if table == "meta" { " WHERE key <> 'created_by'" } else { "" }
+        for b in utf8("${table}\n") { out.push(b) }
+        for r in c.db.rows("SELECT CAST(${joined} AS BLOB) AS r FROM \"${table}\"${where_} ORDER BY ${order}", [])? {
+            out.push(0x20)
+            for b in r[0].bytes()? { out.push(b) }
+            out.push(0x0a)
+        }
+    }
+    c.finish(began)?
+    out
+}

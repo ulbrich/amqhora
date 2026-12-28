@@ -1,0 +1,24 @@
+/// `amqhora`: the Amqhora container format in Blood, on SQLite 3.54.1.
+Package {
+    name: "amqhora"
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process]
+    src: "src"
+    ffi: Ffi {
+        symbols: ["amq_*"]
+        common: Link {
+            c_sources: ["csrc/amqhora_native.c", "vendor/sqlite/sqlite3.c"]
+            include_dirs: ["vendor/sqlite"]
+            c_flags: [
+                "-O2",
+                "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+                "-DSQLITE_ENABLE_API_ARMOR",
+                "-DSQLITE_ENABLE_FTS5",
+                "-DSQLITE_THREADSAFE=1",
+                "-DHAVE_USLEEP=1",
+                "-DHAVE_ISNAN",
+                "-DHAVE_LOCALTIME_R",
+            ]
+        }
+        linux: Link { ld_flags: ["-pthread"] }
+    }
+}

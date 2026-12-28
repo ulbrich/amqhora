@@ -7,7 +7,7 @@ a version history per file, in one SQLite database**. It plays the role that
 ZIP plays for `.docx`, `.odt` or `.epub`, but a container is edited in place,
 kept consistent by transactions, and can be read with plain SQL. Libraries in
 Dart, Elixir, Go, Kotlin, Rust and TypeScript implement it and pass the same
-conformance tests.
+conformance tests, and so does an experimental one in Blood.
 
 > **Status:** draft. Schema version 1 is not frozen; the name and the magic
 > number may still change. Version 1 is expected early Q1/2027. The
@@ -27,7 +27,7 @@ flowchart TB
     ext["x_ tables (app tables registered in extension_tables)"]
   end
   server["Amqhora server (amqhorad)<br/>S3 · WebDAV · HTTP · Hrana (SQLite)"]
-  app -- "Dart, Elixir, Go, Kotlin, Rust or TypeScript library" --> file
+  app -- "Dart, Elixir, Go, Kotlin, Rust, TypeScript or Blood library" --> file
   sql -. "plain SQL: reads, and the app's own x_ tables" .-> file
   file <-- "Rust library" --> server
 
@@ -103,6 +103,7 @@ this repository.
 
 | Language | Add it | Needs |
 |---|---|---|
+| Blood | a path dependency on `…/impl/blood` in `package.blood` (📐 experimental) | Blood 0.0.25 and Clang 16; `impl/blood/fetch-sqlite.sh` fetches SQLite |
 | Dart | `amqhora: {git: {url: https://github.com/ulbrich/amqhora, path: impl/dart}}` in `pubspec.yaml` | Dart 3.10; libsodium for signatures and encryption |
 | Elixir | `{:amqhora, path: "…/impl/elixir"}` in `mix.exs` | Elixir 1.20, Erlang/OTP 29; a C compiler for the Argon2id NIF and a SQLite extension |
 | Go | `go get github.com/ulbrich/amqhora/impl/go` | Go 1.26; pure Go, no C compiler |
@@ -112,6 +113,7 @@ this repository.
 
 Each implementation's README has the details:
 
+- [Blood](impl/blood/README.md)
 - [Dart](impl/dart/README.md)
 - [Elixir](impl/elixir/README.md)
 - [Go](impl/go/README.md)
@@ -200,7 +202,7 @@ operation is in [SPECIFICATION.md, sections 2 and 3](SPECIFICATION.md#2-concepts
 
 **Tree.** Folders and files under one root (`RootID` in Go, `Id::ROOT` in
 Rust, `Id.ROOT` in Kotlin, `Amqhora.ID.root()` in Elixir, `Id.root` in
-TypeScript; in Dart the default `into`). Names are 1 to 255
+TypeScript, `Id.root()` in Blood; in Dart the default `into`). Names are 1 to 255
 UTF-8 bytes, compared byte for byte and case-sensitive, unique per folder.
 `NodeAt("Docs/readme.md")` and `PathOf` convert between paths and IDs. IDs
 are UUIDv7 and never reused. You can create, rename, move, and `MoveAs` (move
@@ -232,6 +234,7 @@ every language: `NOT_FOUND`, `NAME_TAKEN`, `IN_TRASH`, `NOT_WRITABLE`,
 
 | Language | A broken rule is | Check the code with |
 |---|---|---|
+| Blood | `amqhora.Error` | `e.kind == .Format(.NameTaken)`, `e.name()` |
 | Go | `*amqhora.Error` | `errors.Is(err, amqhora.ErrNameTaken)` |
 | Dart | `AmqhoraException` | `e.code == AmqhoraErrorCode.nameTaken`, `e.code.value` |
 | Rust | `Error::Format` | `err.is(Code::NameTaken)`, `err.code()` |
@@ -366,7 +369,7 @@ every current file of the container. `Verify` says `valid`, `changed` or
 to share. To only read a container, open it read-only (`ReadOnly()` in Go,
 `OpenOptions::read_only` in Rust, `openContainer(readOnly: true)` in Dart,
 `OpenOptions(readOnly = true)` in Kotlin, `read_only: true` in Elixir,
-`{ readOnly: true }` in TypeScript): the file is never written, and
+`{ readOnly: true }` in TypeScript, `read_only: true` in Blood): the file is never written, and
 anything that would write, `Compact` included, fails with SQLite's
 read-only error (`SQLITE_READONLY`) before its own checks; a streamed
 write fails so before it reads its source, and an import before it checks
@@ -408,7 +411,7 @@ command line.
 The libraries run no SQL on your tables: your app writes them through its own
 SQLite connection, also while a library has the file open. Each library opens
 one for you, with the right settings and on the same copy of SQLite
-(`open_app_connection` in Rust and Elixir; `OpenAppDB` in Go,
+(`open_app_connection` in Rust, Elixir and Blood; `OpenAppDB` in Go,
 `openAppConnection` in Kotlin and TypeScript, `openAppDatabase` in Dart):
 
 ```go
@@ -510,11 +513,12 @@ table.
 
 ## Implementations
 
-All six implement the whole format and pass the conformance tests
+All seven implement the whole format and pass the conformance tests
 generated from the Lean model.
 
 | Language | Path | SQLite | Status |
 |---|---|---|---|
+| Blood | [`impl/blood`](impl/blood/README.md) | SQLite 3.54.1 amalgamation, through C | 📐 Experimental: Blood is pre-alpha |
 | Dart | [`impl/dart`](impl/dart/README.md) | `package:sqlite3`, bundled | ✅ Complete |
 | Elixir | [`impl/elixir`](impl/elixir/README.md) | `exqlite`, bundled SQLite 3.55 | ✅ Complete |
 | Go | [`impl/go`](impl/go/README.md) | `modernc.org/sqlite`, pure Go | ✅ Complete |
@@ -592,13 +596,13 @@ supported.
 ## Working on this repository
 
 ```sh
-make setup    # Dart, Go, Flutter, Erlang, Elixir and Node.js (asdf), Rust (rustup), a JDK 21, Lean (elan)
+make setup    # Dart, Go, Flutter, Erlang, Elixir and Node.js (asdf), Rust (rustup), Blood, a JDK 21, Lean (elan)
 make check    # everything CI checks: schema copies, proofs, conformance, all implementations, the tools, the example app
 make coverage # line coverage of the tests, and the files below 90%
 make help     # all commands
 ```
 
-The format is defined once and implemented six times. An executable Lean
+The format is defined once and implemented seven times. An executable Lean
 model says what every operation does and generates the conformance tests;
 each library must pass all of them, so a behaviour changes in the model
 first and in every library after it. [CLAUDE.md](CLAUDE.md) is the guide for
@@ -615,7 +619,7 @@ and the checklist for a change.
 | `impl/` | The implementations |
 | [`cli/`](cli/README.md) | The `amqhora` command line, on the Rust library |
 | [`amqhorad/`](amqhorad/README.md) | A server for the containers of a folder over S3, WebDAV and SQL (Hrana), and as static pages (artefacts), on the Rust library |
-| [`bench/`](bench/README.md) | The same workloads timed on all six libraries (`make bench`) |
+| [`bench/`](bench/README.md) | The same workloads timed on all seven libraries (`make bench`) |
 | `scripts/` | The schema copy and the cross-language byte comparison that `make` runs |
 | [`TODO.md`](TODO.md) | Agreed work that is not done |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability, and what counts as one |

@@ -18,6 +18,9 @@ impl/kotlin/.kotlin
 bench/kotlin/.gradle
 bench/kotlin/.kotlin
 
+# Blood: the SQLite amalgamation that impl/blood/fetch-sqlite.sh fetches
+impl/blood/vendor/
+
 # Benchmark programs
 bench/*/out
 bench/rust/target

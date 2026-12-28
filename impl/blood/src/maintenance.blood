@@ -1,0 +1,254 @@
+namespace amqhora
+
+// Checking, repairing and compacting a container's file.
+
+/// One thing check found; `kind` is one of the names of SPECIFICATION 2.15.
+pub struct Problem {
+    pub kind: str
+    pub detail: str
+}
+
+const TEXT_SQL: str = "SELECT 'container_properties.key' AS c, lower(hex(key)) AS r, CAST(key AS BLOB) AS t FROM container_properties
+UNION ALL SELECT 'container_properties.value', lower(hex(key)), CAST(value AS BLOB) FROM container_properties
+UNION ALL SELECT 'nodes.name', lower(hex(id)), CAST(name AS BLOB) FROM nodes WHERE typeof(name) = 'text'
+UNION ALL SELECT 'nodes.role', lower(hex(id)), CAST(role AS BLOB) FROM nodes WHERE typeof(role) = 'text'
+UNION ALL SELECT 'versions.media_type', lower(hex(id)), CAST(media_type AS BLOB) FROM versions
+UNION ALL SELECT 'versions.comment', lower(hex(id)), CAST(comment AS BLOB) FROM versions
+  WHERE typeof(comment) = 'text'
+UNION ALL SELECT 'versions.created_by', lower(hex(id)), CAST(created_by AS BLOB) FROM versions
+  WHERE typeof(created_by) = 'text'
+UNION ALL SELECT 'node_properties.key', lower(hex(node_id)) || ' ' || lower(hex(key)), CAST(key AS BLOB)
+  FROM node_properties
+UNION ALL SELECT 'node_properties.value', lower(hex(node_id)) || ' ' || lower(hex(key)), CAST(value AS BLOB)
+  FROM node_properties WHERE typeof(value) = 'text'
+UNION ALL SELECT 'extension_tables.purpose', lower(hex(name)), CAST(purpose AS BLOB) FROM extension_tables
+UNION ALL SELECT 'extension_tables.owner', lower(hex(name)), CAST(owner AS BLOB) FROM extension_tables
+  WHERE typeof(owner) = 'text'
+UNION ALL SELECT 'encryption_keys.kdf_params', lower(hex(id)), CAST(kdf_params AS BLOB) FROM encryption_keys
+  WHERE typeof(kdf_params) = 'text'
+UNION ALL SELECT 'encryption_keys.label', lower(hex(id)), CAST(label AS BLOB) FROM encryption_keys
+  WHERE typeof(label) = 'text'
+UNION ALL SELECT 'signatures.signer', lower(hex(id)), CAST(signer AS BLOB) FROM signatures
+  WHERE typeof(signer) = 'text'
+UNION ALL SELECT 'tombstones.version', lower(hex(id)), CAST(version AS BLOB) FROM tombstones
+  WHERE typeof(version) = 'text'"
+
+const UNREGISTERED_SQL: str = "SELECT CAST('table ' || name AS BLOB) AS d FROM sqlite_schema AS t
+WHERE type = 'table' AND substr(name, 1, 2) = 'x_'
+  AND name NOT IN (SELECT name FROM extension_tables)
+  AND NOT EXISTS (SELECT 1 FROM sqlite_schema AS v WHERE v.type = 'table' AND v.rootpage = 0
+    AND t.name IN (v.name || '_data', v.name || '_idx', v.name || '_content', v.name || '_docsize',
+      v.name || '_config'))
+ORDER BY name"
+
+const EXTENSION_FK_SQL: str = "WITH f AS (
+  SELECT t.name AS tbl, k.id, k.seq, k.\"table\" AS parent, k.\"from\" AS col, k.\"to\" AS target, k.on_delete
+  FROM sqlite_schema AS t, pragma_foreign_key_list(t.name) AS k
+  WHERE t.type = 'table' AND t.rootpage <> 0
+    AND (substr(t.name, 1, 2) = 'x_' OR substr(t.name, 1, 6) = 'cache_')
+    AND NOT (substr(k.\"table\", 1, 2) = 'x_' OR substr(k.\"table\", 1, 6) = 'cache_'))
+SELECT CAST('table ' || tbl || ': foreign key (' || group_concat(col, ', ') || ') to ' || parent AS BLOB) AS d
+FROM f GROUP BY tbl, id
+HAVING max(on_delete <> 'CASCADE' OR (target IS NOT NULL AND lower(target) IS NOT
+    (SELECT lower(name) FROM pragma_table_info(parent) WHERE pk = seq + 1)))
+  OR count(*) <> (SELECT count(*) FROM pragma_table_info(parent) WHERE pk > 0)
+ORDER BY tbl, id DESC"
+
+/// The CREATE INDEX statements of the optimisation indexes, from the schema.
+fn index_statements() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    // without comments, statement by statement
+    let clean = ""
+    for line in SCHEMA_SQL.split("\n") {
+        let b = utf8(line)
+        let i = 0u64
+        let cut = b.len()
+        while i + 1 < b.len() {
+            if b[i] == 0x2d && b[i + 1] == 0x2d {
+                cut = i
+                break
+            }
+            i = i + 1
+        }
+        clean.push(std.text.from_utf8_lossy(b[0..cut]))
+        clean.push("\n")
+    }
+    for stmt in clean.split(";") {
+        let fields: Vec<str> = []
+        for w in stmt.split_whitespace() { fields.push(w.clone()) }
+        if fields.len() >= 3 && fields[0] == "CREATE" && fields[1] == "INDEX" && is_optimisation_index(fields[2]) {
+            let joined = ""
+            for k in 0..fields.len() {
+                if k > 0 { joined.push(" ") }
+                joined.push(fields[k])
+            }
+            out.push((fields[2].clone(), joined))
+        }
+    }
+    out
+}
+
+fn Container.missing_indexes(mut c: Container) -> Vec<(str, str)> needs { Native } fails { Error } {
+    let out: Vec<(str, str)> = []
+    let all = index_statements()
+    for name in ["nodes_head", "nodes_parent", "tombstones_version"] {
+        if c.db.flag("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?)", [txt(name)])? { continue }
+        for (n, sql) in all {
+            if n == name { out.push((n.clone(), sql.clone())) }
+        }
+    }
+    out
+}
+
+fn shown_value(v: Val) -> str {
+    match v {
+        .Text(b) => std.text.from_utf8_lossy(b),
+        .Blob(b) => std.text.from_utf8_lossy(b),
+        .Int(i) => "${i}",
+        .Real(_) => "real",
+        .Null => "null",
+    }
+}
+
+fn sort_strs(mut v: Vec<str>) {
+    v.sort_by { a, b => compare_utf8(a, b) }
+}
+
+pub fn Container.problems(mut c: Container, content: bool) -> Vec<Problem> needs { Native } fails { Error } {
+    let found: Vec<Problem> = []
+    // table by table if a virtual table could run its module's check on the file's data
+    for q in integrity_checks(mut c, "integrity_check")? {
+        for r in c.db.rows(q, [])? {
+            let line = shown_value(r[0])
+            if line != "ok" { found.push(Problem { kind: "integrity", detail: line }) }
+        }
+    }
+    // table by table: a foreign key to columns that are not unique makes SQLite refuse to check its table, and only it
+    let tables: Vec<str> = []
+    for r in c.db.rows("SELECT CAST(name AS BLOB) AS name FROM sqlite_schema WHERE type = 'table' AND rootpage <> 0 ORDER BY name", [])? { tables.push(shown_value(r[0])) }
+    for name in tables {
+        let rows = c.db.rows("SELECT CAST(\"table\" AS BLOB) AS child, rowid, CAST(parent AS BLOB) AS parent FROM pragma_foreign_key_check(?)", [txt(name)]) catch { _ => {
+            found.push(Problem { kind: "foreign_key", detail: "${name} has a foreign key to columns that are not unique" })
+            continue
+        } }
+        for r in rows {
+            found.push(Problem { kind: "foreign_key", detail: "${shown_value(r[0])} row ${shown_value(r[1])} refers to a missing ${shown_value(r[2])}" })
+        }
+    }
+    for r in c.db.rows("WITH RECURSIVE down(id) AS (SELECT id FROM nodes WHERE parent_id IS NULL UNION SELECT n.id FROM nodes n JOIN down ON n.parent_id = down.id) SELECT id FROM nodes WHERE id NOT IN (SELECT id FROM down) ORDER BY id", [])? {
+        // the usual form of an ID; the bytes in hex if it is none
+        let shown = match r[0] {
+            .Blob(b) => if b.len() == 16 { Id.from_bytes(b)?.uuid() } else { hex(b) },
+            _ => shown_value(r[0]),
+        }
+        found.push(Problem { kind: "unreachable_node", detail: "node ${shown}" })
+    }
+    for r in c.db.rows("SELECT hash FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash) ORDER BY hash", [])? {
+        found.push(Problem { kind: "orphaned_blob", detail: "blob ${hex(r[0].bytes() ?? [])}" })
+    }
+    for (name, _) in c.missing_indexes()? { found.push(Problem { kind: "missing_index", detail: "index ${name}" }) }
+    for r in c.db.rows("SELECT CAST(name AS BLOB) AS name FROM extension_tables WHERE name NOT IN (SELECT name FROM sqlite_schema WHERE type = 'table') ORDER BY name", [])? {
+        found.push(Problem { kind: "missing_extension_table", detail: "table ${shown_value(r[0])}" })
+    }
+    for r in c.db.rows(UNREGISTERED_SQL, [])? { found.push(Problem { kind: "unregistered_extension_table", detail: shown_value(r[0]) }) }
+    for r in c.db.rows(EXTENSION_FK_SQL, [])? { found.push(Problem { kind: "extension_foreign_key", detail: shown_value(r[0]) }) }
+    // sorted here, not by SQLite: the order of a compound query is not defined
+    let invalid: Vec<str> = []
+    for r in c.db.rows(TEXT_SQL, [])? {
+        let ok = match r[2] {
+            .Blob(b) => is_utf8(b),
+            _ => true,
+        }
+        if !ok { invalid.push("${shown_value(r[0])} of ${shown_value(r[1])} is not UTF-8") }
+    }
+    sort_strs(mut invalid)
+    for d in invalid { found.push(Problem { kind: "invalid_text", detail: d.clone() }) }
+    if !content { return found }
+    // the size as text: a damaged file may hold one beyond 2^63
+    for b in c.db.rows("SELECT hash, CAST(size AS TEXT) AS size, encryption IS NOT NULL AS sealed, compression IS NOT NULL AS compressed FROM blobs ORDER BY hash", [])? {
+        let hash = b[0].bytes() ?? []
+        let damage = c.blob_damage(hash, shown_value(b[1]), b[2].truthy(), b[3].truthy())?
+        if damage is .Some(d) { found.push(Problem { kind: "damaged_content", detail: "blob ${hex(hash)}: ${d}" }) }
+    }
+    found
+}
+
+fn Container.blob_damage(mut c: Container, hash: [u8], size: str, sealed: bool, compressed: bool) -> Option<str> needs { Native } fails { Error } {
+    // a newer format version; reading reports it
+    if compressed { return .None }
+    // sealed content is checked only while unlocked; locked, only the chunk sizes count
+    let key: Option<DataKey> = if sealed { c.key.clone() } else { .None }
+    let h = match key {
+        .Some(k) => Hasher { sealed: true, sha: std.crypto.Sha256.new(), mac: std.crypto.HmacSha256.new(k.content) },
+        .None => Hasher { sealed: false, sha: std.crypto.Sha256.new(), mac: std.crypto.HmacSha256.new([]) },
+    }
+    let overhead = if sealed { SEALED_OVERHEAD.to_i64() } else { 0i64 }
+    let total = 0i64
+    let i = 0i64
+    for r in c.db.rows("SELECT seq, size, data FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", [blob(hash)])? {
+        let data = match r[2] {
+            .Blob(b) => b.clone(),
+            .Text(b) => b.clone(),
+            _ => [],
+        }
+        if !(r[0] is .Int(_)) || r[0].int()? != i { return .Some("chunk ${i} is missing") }
+        let csize = match r[1] {
+            .Int(n) => n,
+            _ => -1,
+        }
+        if data.len().to_i64() != csize + overhead { return .Some("chunk ${i} has the wrong size") }
+        if key is .Some(k) {
+            let .Some(opened) = unseal_with(k.seal, k.id, chunk_context(hash, i), data) else { return .Some("chunk ${i} does not open") }
+            data = opened
+        }
+        h.update(data)
+        total = total + csize
+        i = i + 1
+    }
+    if "${total}" != size { return .Some("the chunks hold ${total} bytes, not ${size}") }
+    if sealed && key is .None { return .None }
+    if h.digest() != hash.to_vec() { return .Some("the content does not match its hash") }
+    .None
+}
+
+/// What is wrong with the file; with `content`, every chunk is read and checked too.
+pub fn Container.check(mut c: Container, content: bool) -> Vec<Problem> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let out = c.problems(content)?
+    c.finish(began)?
+    out
+}
+
+/// Repairs what can be repaired without losing data, then checks again.
+pub fn Container.repair(mut c: Container, content: bool) -> Vec<Problem> needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    for (_, sql) in c.missing_indexes()? { c.db.exec(sql)? }
+    for sql in [
+        "REINDEX",
+        "DELETE FROM blob_chunks WHERE blob_hash NOT IN (SELECT hash FROM blobs)",
+        "DELETE FROM node_properties WHERE node_id NOT IN (SELECT id FROM nodes)",
+        "DELETE FROM previews WHERE node_id NOT IN (SELECT id FROM nodes)",
+        "DELETE FROM signatures WHERE version_id IS NOT NULL AND version_id NOT IN (SELECT id FROM versions)",
+        "DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)",
+    ] { c.db.exec(sql)? }
+    c.finish(began)?
+    c.check(content)?
+}
+
+/// Gives the file's free pages back; the bytes it shrank by.
+pub fn Container.compact(mut c: Container) -> i64 needs { Native } fails { Error } {
+    c.enter()?
+    if c.reading > 0 { fail invalid_argument("a read transaction cannot compact") }
+    let page_size = c.db.int("PRAGMA page_size", [])?
+    let before = c.db.int("PRAGMA page_count", [])?
+    c.db.exec("PRAGMA incremental_vacuum")?
+    let after = c.db.int("PRAGMA page_count", [])?
+    (before - after) * page_size
+}
+
+pub fn is_utf8(b: [u8]) -> bool {
+    let _ = std.text.from_utf8_slice(b) catch { _ => { return false } }
+    true
+}

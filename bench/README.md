@@ -1,7 +1,7 @@
 # Benchmark
 
-The same workloads on the six implementations of Amqhora (Dart, Go, Rust,
-Kotlin, Elixir and TypeScript), timed the same way. One small program per
+The same workloads on the seven implementations of Amqhora (Dart, Go, Rust,
+Kotlin, Elixir, TypeScript and Blood), timed the same way. One small program per
 language runs one workload and prints the result as JSON; `run.sh` builds
 the programs, runs them and writes the report.
 
@@ -19,7 +19,7 @@ make bench          # build, run every workload 5 times, write results.md and re
 |---|---|---|
 | `BENCH_SCALE` | `1` | Factor for every count and size, e.g. `0.05` for a quick check |
 | `BENCH_RUNS` | `5` | Runs per workload and language |
-| `BENCH_LANGS` | `dart go rust kotlin elixir typescript` | Languages; one whose toolchain is missing is skipped |
+| `BENCH_LANGS` | `dart go rust kotlin elixir typescript blood` | Languages; one whose toolchain is missing is skipped |
 | `BENCH_DIR` | a new temporary folder | Where the containers of each run go |
 | `BENCH_OUT` | `bench/` | Where `results.md` and `results.json` go |
 | `BENCH_KEEP` | `0` | `1` keeps the containers and dumps afterwards |
@@ -40,8 +40,9 @@ quiet machine: other jobs distort the times.
   build`, Dart ahead of time with `dart build cli` (`dart compile exe` does not
   support the build hooks of `package:sqlite3`), Kotlin with Gradle's
   `installDist` for the JVM, Elixir with `mix compile` in the `prod`
-  environment. TypeScript needs no build: Node runs the program and the
-  library's sources as they are, stripping the types.
+  environment, Blood with `blood build --release` (`-O3`, through Clang).
+  TypeScript needs no build: Node runs the program and the library's sources
+  as they are, stripping the types.
 - Kotlin runs on a JVM, which compiles hot code while it runs. The column
   *Kotlin* is a new JVM per run, like the other languages: it includes the
   warm-up. The column *Kotlin warm* runs the workload 5 times in one JVM, each
@@ -114,6 +115,7 @@ rounded.
 | `kotlin/` | Kotlin, `src/main/kotlin/Bench.kt`, depends on `../../impl/kotlin` (an included Gradle build) |
 | `elixir/` | Elixir, `lib/bench.ex`, depends on `../../impl/elixir` (a Mix path dependency) |
 | `typescript/` | TypeScript, `bench.ts`, imports `../../impl/typescript/src` |
+| `blood/` | Blood, only `build.sh`: the program is `../../impl/blood/bench/src/main.blood`, a member of the library's Blood workspace, because Blood resolves a path dependency only within one workspace |
 
 Each folder has a `build.sh` that builds the program into `out/bench` and
 writes the toolchain's version to `out/version.txt`. Exit code 3 means the

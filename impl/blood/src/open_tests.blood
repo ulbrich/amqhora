@@ -1,0 +1,47 @@
+namespace amqhora
+
+fn temp_path(name: str) -> str needs { std.sys.Env, Native } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    "${base}/amqhora-blood-${Native.monotonic_ns()}-${name}"
+}
+
+test "create, close and open again" {
+    provide { Native, std.sys.Host } {
+        let p = temp_path("c.amqhora")
+        let s = Sources {}
+        s.fixed_now = .Some(1700000000000)
+        let c = create_container_with(p, CreateOptions { created_by: .Some("test") }, s)?
+        assert c.info.chunk_size == DEFAULT_CHUNK_SIZE
+        let id = c.info.container_id
+        c.close()
+        let d = Container.open(p, OpenOptions {})?
+        assert d.info.container_id == id
+        assert d.info.created_at == 1700000000000
+        assert d.info.created_by == "test"
+        assert d.info.format_version == "1.0"
+        d.close()
+        let again = try { create_container_with(p, CreateOptions {}, Sources {})? } catch { e => { assert e.kind is .Io
+            Container { db: Db.closed(), sources: Sources {}, path: .None, read_only: false, full_sync: false, info: Info.empty() } } }
+        assert again.path is .None
+        let _ = Native.remove(utf8(p))
+    }
+}
+
+test "open refuses what is not a container" {
+    provide { Native, std.sys.Host } {
+        let p = temp_path("x")
+        std.sys.Fs.write(p, utf8("hello, this is not SQLite at all, just text in a file.................................................................................................."))?
+        let code = try { let _ = Container.open(p, OpenOptions {})?
+            "ok" } catch { e => e.name() }
+        assert code == "NOT_A_CONTAINER"
+        let _ = Native.remove(utf8(p))
+    }
+}
+
+test "compare_versions and normalize_sql" {
+    assert compare_versions("1.0", "1") == 0
+    assert compare_versions("1.10", "1.9") > 0
+    assert compare_versions("01.2", "1.2") == 0
+    assert compare_versions("1.2", "1.2.1") < 0
+    assert normalize_sql("  CREATE  TABLE x -- c\n ( a )  ") == "CREATE TABLE x ( a )"
+}

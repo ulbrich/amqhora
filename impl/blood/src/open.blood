@@ -1,0 +1,484 @@
+namespace amqhora
+
+// Creating and opening containers: the connection's settings and the
+// checks of rules R8 to R10 and R12 (SPECIFICATION 5).
+
+pub const APPLICATION_ID: i64 = 0x414d5131
+pub const FORMAT_VERSION: str = "1.0"
+pub const PACKAGE_VERSION: str = "0.1.0-dev.1"
+pub const DEFAULT_CHUNK_SIZE: i64 = 4194304
+pub const MAX_CHUNK_SIZE: i64 = 67108864
+pub const MEMORY: str = ":memory:"
+/// The longest value SQLite holds for the library (R10): 256 MiB.
+pub const MAX_VALUE_BYTES: i32 = 268435456
+/// The longest statement (R10): 1 MiB.
+pub const MAX_SQL_BYTES: i32 = 1048576
+
+const DBCONFIG_ENABLE_QPSG: i32 = 1007
+const DBCONFIG_DEFENSIVE: i32 = 1010
+const DBCONFIG_TRUSTED_SCHEMA: i32 = 1017
+const LIMIT_LENGTH: i32 = 0
+const LIMIT_SQL_LENGTH: i32 = 1
+
+/// How a container is opened.
+pub struct OpenOptions {
+    /// Never writes the file; every write fails with SQLite's read-only error.
+    pub read_only: bool = false
+    /// PRAGMA fullfsync on macOS.
+    pub full_sync: bool = false
+}
+
+/// How a container is created.
+pub struct CreateOptions {
+    pub full_sync: bool = false
+    /// The size new content is split into: 1 B to 64 MiB.
+    pub chunk_size: i64 = 4194304
+    /// The app or library that creates it; `.None` for this library.
+    pub created_by: Option<str> = .None
+    /// A media type saying what the container holds.
+    pub document_type: Option<str> = .None
+}
+
+fn check_argon2(s: Sources) fails { Error } {
+    if s.argon2_memory_kib < 8 || s.argon2_memory_kib > 1048576 || s.argon2_passes < 1 || s.argon2_passes > 16 {
+        fail invalid_argument("the Argon2id cost is outside 8 KiB to 1 GiB and 1 to 16 passes")
+    }
+}
+
+/// A connection with the settings of R10, and the container around it.
+fn connect(path: Option<str>, read_only: bool, full_sync: bool, sources: Sources) -> Container needs { Native } fails { Error } {
+    let mode = if read_only { OPEN_READONLY } else { OPEN_READWRITE }
+    let p = match path {
+        .Some(x) => x.clone(),
+        .None => MEMORY,
+    }
+    let db = Db.open(p, mode | OPEN_NOMUTEX)?
+    let c = Container { db, sources: sources.clone(), path: path.clone(), read_only, full_sync, info: Info.empty() }
+    configure(mut c) catch { e => {
+        c.db.close()
+        fail e
+    } }
+    c
+}
+
+fn configure(mut c: Container) needs { Native } fails { Error } {
+    let h = c.db.handle()
+    if Native.db_config(h, DBCONFIG_ENABLE_QPSG, 1) != 1 || Native.db_config(h, DBCONFIG_DEFENSIVE, 1) != 1 || Native.db_config(h, DBCONFIG_TRUSTED_SCHEMA, 0) != 0 {
+        fail invalid_argument("SQLite refuses the settings of R10")
+    }
+    let _ = Native.limit(h, LIMIT_LENGTH, MAX_VALUE_BYTES)
+    let _ = Native.limit(h, LIMIT_SQL_LENGTH, MAX_SQL_BYTES)
+    c.db.exec("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;")?
+    c.db.install(5000)?
+    if c.full_sync { c.db.exec("PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;")? }
+    // also the temporary tables: streamed writes then fail before they read their source
+    if c.read_only { c.db.exec("PRAGMA query_only = ON")? }
+}
+
+/// Creates a container at path, which must not exist (or MEMORY); if
+/// creating fails, nothing is left behind.
+pub fn Container.create(path: str, o: CreateOptions) -> Container needs { Native } fails { Error } {
+    create_container_with(path, o, Sources.system())?
+}
+
+pub fn create_container_with(path: str, o: CreateOptions, sources: Sources) -> Container needs { Native } fails { Error } {
+    check_argon2(sources)?
+    if o.chunk_size < 1 || o.chunk_size > MAX_CHUNK_SIZE {
+        fail invalid_argument("chunk size ${o.chunk_size} is not between 1 and ${MAX_CHUNK_SIZE}")
+    }
+    let created_by = match o.created_by {
+        .Some(s) => s.clone(),
+        .None => "amqhora-blood ${PACKAGE_VERSION}",
+    }
+    if utf8_len(created_by) > MAX_CREATED_BY_BYTES {
+        fail invalid_argument("created-by is longer than ${MAX_CREATED_BY_BYTES} bytes")
+    }
+    if o.document_type is .Some(t) && !is_valid_media_type(t) {
+        fail invalid_argument("document type ${t} is not a media type")
+    }
+    let file: Option<str> = if path == MEMORY { .None } else { .Some(path.clone()) }
+    if file is .Some(f) {
+        // fails if the file exists, also when another process makes it now
+        let rc = Native.create_new(utf8(f))
+        if rc != 0 { fail io_error("cannot create ${f}", rc) }
+    }
+    let c = connect(file, false, o.full_sync, sources) catch { e => {
+        remove_files(file)
+        fail e
+    } }
+    initialize(mut c, o.chunk_size, created_by, o.document_type) catch { e => {
+        c.db.close()
+        remove_files(file)
+        fail e
+    } }
+    c
+}
+
+fn remove_files(file: Option<str>) needs { Native } {
+    let .Some(f) = file else { return }
+    let _ = Native.remove(utf8(f))
+    let _ = Native.remove(utf8("${f}-journal"))
+    let _ = Native.remove(utf8("${f}-wal"))
+    let _ = Native.remove(utf8("${f}-shm"))
+}
+
+/// An I/O error with the errno.
+pub fn io_error(what: str, errno: i32) -> Error {
+    Error { kind: .Io, message: "${what} (errno ${errno})" }
+}
+
+fn initialize(mut c: Container, chunk_size: i64, created_by: str, document_type: Option<str>) needs { Native } fails { Error } {
+    if c.db.int("SELECT count(*) FROM sqlite_schema", [])? != 0 { fail invalid_argument("a new container needs an empty database") }
+    let now = c.now()
+    let id = c.sources.next_id()?
+    let keys: Vec<str> = ["format", "format_version", "min_reader_version", "container_id", "created_at", "created_by", "chunk_size"]
+    let values: Vec<str> = ["amqhora", FORMAT_VERSION, FORMAT_VERSION, id.uuid(), "${now}", created_by.clone(), "${chunk_size}"]
+    if document_type is .Some(t) {
+        keys.push("document_type")
+        values.push(t.clone())
+    }
+    // no effect inside a transaction, so before it; the schema repeats it
+    c.db.exec("PRAGMA auto_vacuum = INCREMENTAL")?
+    if c.db.int("PRAGMA auto_vacuum", [])? != 2 { fail invalid_argument("auto_vacuum is not incremental") }
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    c.db.exec(SCHEMA_SQL)?
+    for i in 0..keys.len() {
+        let _ = c.db.run("INSERT INTO meta (key, value) VALUES (?, ?)", [txt(keys[i]), txt(values[i])])?
+    }
+    let _ = c.db.run("INSERT INTO nodes (id, parent_id, type, name, created_at, updated_at, changed_at) VALUES (?, NULL, 'root', '', ?, ?, ?)", [idv(Id.root()), .Int(now), .Int(now), .Int(now)])?
+    c.finish(began)?
+    c.info = Info {
+        container_id: id,
+        format_version: FORMAT_VERSION,
+        min_reader_version: FORMAT_VERSION,
+        created_at: now,
+        created_by: created_by.clone(),
+        document_type: document_type.clone(),
+        chunk_size,
+    }
+}
+
+/// Opens the container at path: NOT_A_CONTAINER if the file is not one,
+/// CORRUPT if it is damaged, UNSUPPORTED_VERSION if it needs a newer library.
+pub fn Container.open(path: str, o: OpenOptions) -> Container needs { Native } fails { Error } {
+    open_container_with(path, o, Sources.system())?
+}
+
+pub fn open_container_with(path: str, o: OpenOptions, sources: Sources) -> Container needs { Native } fails { Error } {
+    check_argon2(sources)?
+    let kind = Native.file_kind(utf8(path))
+    if kind == 0 { fail io_error("no file ${path}", 2) }
+    if kind < 0 { fail io_error("cannot read ${path}", 0 - kind) }
+    if kind == 1 { fail err(.NotAContainer, "${path} is a directory") }
+    let c = connect(.Some(path.clone()), o.read_only, o.full_sync, sources)?
+    let info = check(mut c) catch { e => {
+        c.db.close()
+        if e.kind is .Sqlite(rc) && primary(rc) == SQLITE_CORRUPT { fail err(.Corrupt, "SQLite finds damage: ${e.message}") }
+        fail e
+    } }
+    c.info = info
+    c
+}
+
+fn check(mut c: Container) -> Info needs { Native } fails { Error } {
+    let app_id = c.db.int("PRAGMA application_id", []) catch { e => {
+        if e.kind is .Sqlite(rc) && primary(rc) == SQLITE_NOTADB { fail err(.NotAContainer, "not a database") }
+        fail e
+    } }
+    if app_id != APPLICATION_ID { fail err(.NotAContainer, "wrong application ID ${app_id}") }
+    let version = c.db.int("PRAGMA user_version", [])?
+    if version > SCHEMA_VERSION { fail err(.UnsupportedVersion, "schema version ${version} is newer than ${SCHEMA_VERSION}") }
+    if version != SCHEMA_VERSION { fail err(.NotAContainer, "unknown schema version ${version}") }
+    check_schema(mut c)?
+    quick_check(mut c)?
+    let info = read_info(read_meta(mut c)?)?
+    if compare_versions(info.min_reader_version, FORMAT_VERSION) > 0 {
+        fail err(.UnsupportedVersion, "the container needs a reader for version ${info.min_reader_version}")
+    }
+    info
+}
+
+// ---------------------------------------------------------------------------
+// The schema (R9, R12)
+
+/// SQL with comments and runs of white space as one space, trimmed.
+pub fn normalize_sql(s: str) -> str {
+    let b = utf8(s)
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    let i = 0u64
+    let space = false
+    while i < b.len() {
+        let ch = b[i]
+        if ch == 0x2d && i + 1 < b.len() && b[i + 1] == 0x2d {
+            while i < b.len() && b[i] != 0x0a { i = i + 1 }
+            space = true
+            continue
+        }
+        if ch == 0x20 || ch == 0x09 || ch == 0x0a || ch == 0x0c || ch == 0x0d {
+            space = true
+            i = i + 1
+            continue
+        }
+        if space && out.len() > 0 { out.push(0x20) }
+        space = false
+        out.push(ch)
+        i = i + 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Indexes only for speed, which a file may lack.
+pub fn is_optimisation_index(name: str) -> bool {
+    name == "nodes_parent" || name == "nodes_head" || name == "tombstones_version"
+}
+
+fn internal_table_sql(name: str) -> Option<str> {
+    if name == "sqlite_sequence" { return .Some("CREATE TABLE sqlite_sequence(name,seq)") }
+    if name == "sqlite_stat1" { return .Some("CREATE TABLE sqlite_stat1(tbl,idx,stat)") }
+    if name == "sqlite_stat4" { return .Some("CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)") }
+    .None
+}
+
+pub fn is_extension_table(name: str) -> bool {
+    name.starts_with("x_") || name.starts_with("cache_")
+}
+
+/// The canonical schema's objects: name, type and normalised SQL.
+pub struct SchemaObject {
+    pub name: str
+    pub kind: str
+    pub sql: str
+}
+
+pub fn canonical_schema() -> Vec<SchemaObject> needs { Native } fails { Error } {
+    let db = Db.open(MEMORY, OPEN_READWRITE | OPEN_CREATE | OPEN_MEMORY)?
+    defer db.close()
+    db.exec(SCHEMA_SQL)?
+    let out: Vec<SchemaObject> = []
+    for r in db.rows("SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name", [])? {
+        out.push(SchemaObject { kind: r[0].text()?, name: r[1].text()?, sql: normalize_sql(r[2].text()?) })
+    }
+    out
+}
+
+fn find_object(objects: [SchemaObject], name: str) -> Option<u64> {
+    for i in 0..objects.len() {
+        if objects[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn schema_text(v: Val) -> Option<str> fails { Error } {
+    match v {
+        .Null => .None,
+        _ => {
+            let b = v.bytes()?
+            // R10: text in the schema that is not UTF-8 is damage, also in an extension table's statement
+            .Some(std.text.from_utf8(b) catch { _ => { fail err(.NotAContainer, "the schema has text that is not valid UTF-8") } })
+        }
+    }
+}
+
+fn check_schema(mut c: Container) needs { Native } fails { Error } {
+    let want = canonical_schema()?
+    let found: Vec<SchemaObject> = []
+    let rows = c.db.rows("SELECT CAST(type AS BLOB) AS type, CAST(name AS BLOB) AS name, CAST(tbl_name AS BLOB) AS tbl_name, CAST(sql AS BLOB) AS sql, typeof(type) = 'text' AND typeof(name) = 'text' AND typeof(tbl_name) = 'text' AND typeof(sql) IN ('text', 'null') AS is_text FROM sqlite_schema", [])?
+    for r in rows {
+        // anything but text the other libraries cannot read as text
+        if !r[4].truthy() { fail err(.NotAContainer, "the schema has an entry that is not text") }
+        let kind = schema_text(r[0])? ?? ""
+        let name = schema_text(r[1])? ?? ""
+        let table = schema_text(r[2])? ?? ""
+        let sql = schema_text(r[3])?
+        if find_object(want, name) is .Some(_) {
+            found.push(SchemaObject { name: name.clone(), kind: kind.clone(), sql: normalize_sql(sql ?? "") })
+        } else if sql is .None && kind == "index" && find_object(want, table) is .Some(_) {
+            // SQLite's own index for a UNIQUE or PRIMARY KEY constraint
+        } else if kind == "table" && sql is .Some(s) && internal_table_sql(name) is .Some(t) && t == normalize_sql(s) {
+            // SQLite's own table for AUTOINCREMENT or ANALYZE
+        } else if (kind == "table" || kind == "index") && is_extension_table(table) {
+            // an extension or derived table, or an index on one
+        } else {
+            fail err(.NotAContainer, "unknown ${kind} ${name}")
+        }
+    }
+    for w in want {
+        match find_object(found, w.name) {
+            .None => {
+                if !is_optimisation_index(w.name) { fail err(.NotAContainer, "schema object ${w.name} is missing or changed") }
+            }
+            .Some(i) => {
+                if found[i].kind != w.kind || found[i].sql != w.sql { fail err(.NotAContainer, "schema object ${w.name} is missing or changed") }
+            }
+        }
+    }
+}
+
+/// The integrity check statements: one, or one per table when virtual tables exist.
+pub fn integrity_checks(mut c: Container, pragma: str) -> Vec<str> needs { Native } fails { Error } {
+    let virtual = c.db.flag("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND sql LIKE 'create virtual%')", [])?
+    if !virtual { return ["PRAGMA ${pragma}"] }
+    let out: Vec<str> = ["PRAGMA ${pragma}(sqlite_schema)"]
+    for r in c.db.rows("SELECT name FROM sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'create virtual%' ORDER BY name", [])? {
+        let name = r[0].text()?
+        out.push("PRAGMA ${pragma}(\"${name.replace("\"", "\"\"")}\")")
+    }
+    out
+}
+
+fn quick_check(mut c: Container) needs { Native } fails { Error } {
+    for q in integrity_checks(mut c, "quick_check")? {
+        let v = c.db.value(q, [])?
+        let ok = match v {
+            .Text(b) => b == utf8("ok"),
+            _ => false,
+        }
+        if !ok { fail err(.Corrupt, "PRAGMA quick_check: ${std.text.from_utf8_lossy(v.bytes() ?? [])}") }
+    }
+}
+
+fn read_meta(mut c: Container) -> Map<str, str> needs { Native } fails { Error } {
+    let out: Map<str, str> = Map.new()
+    for r in c.db.rows("SELECT CAST(key AS BLOB) AS key, CAST(value AS BLOB) AS value FROM meta", [])? {
+        let k = stored_text(r[0]) catch { _ => { fail err(.NotAContainer, "meta has text that is not valid UTF-8") } }
+        let v = stored_text(r[1]) catch { _ => { fail err(.NotAContainer, "meta has text that is not valid UTF-8") } }
+        out.insert(k, v)
+    }
+    out
+}
+
+/// Digits, then any number of "." and digits.
+fn is_version_text(s: str) -> bool {
+    let b = utf8(s)
+    if b.len() == 0 { return false }
+    let digit = false
+    for ch in b {
+        if ch == 0x2e {
+            if !digit { return false }
+            digit = false
+        } else if ch >= 0x30 && ch <= 0x39 {
+            digit = true
+        } else {
+            return false
+        }
+    }
+    digit
+}
+
+/// An optional "-", then one or more digits.
+fn is_decimal(s: str) -> bool {
+    let b = utf8(s)
+    let start = if b.len() > 0 && b[0] == 0x2d { 1u64 } else { 0u64 }
+    if b.len() == start { return false }
+    for ch in b[start..] {
+        if ch < 0x30 || ch > 0x39 { return false }
+    }
+    true
+}
+
+const MAX_TIME: i64 = 8640000000000000
+
+fn broken(key: str) -> Error { err(.NotAContainer, "meta.${key} is missing or malformed") }
+
+fn meta_get(m: Map<str, str>, key: str) -> Option<str> {
+    match m.lookup(key) {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+/// A decimal that fits in 64 bits and in ±limit, `.None` otherwise.
+fn decimal_in(s: str, limit: i64) -> Option<i64> {
+    if !is_decimal(s) { return .None }
+    let n = std.num.parse_i64(s) catch { _ => { return .None } }
+    if n > limit || n < 0 - limit { return .None }
+    .Some(n)
+}
+
+fn read_info(meta: Map<str, str>) -> Info fails { Error } {
+    if (meta_get(meta, "format") ?? "") != "amqhora" { fail broken("format") }
+    let format_version = meta_get(meta, "format_version") ?? ""
+    if !is_version_text(format_version) { fail broken("format_version") }
+    let min_reader_version = meta_get(meta, "min_reader_version") ?? format_version.clone()
+    if !is_version_text(min_reader_version) { fail broken("min_reader_version") }
+    let container_id = Id.parse(meta_get(meta, "container_id") ?? "") catch { _ => { fail broken("container_id") } }
+    // plain decimal digits only, as in every implementation; the range is ±8.64e15 ms
+    let .Some(created_at) = decimal_in(meta_get(meta, "created_at") ?? "", MAX_TIME) else { fail broken("created_at") }
+    let chunk = meta_get(meta, "chunk_size") ?? ""
+    if chunk.starts_with("-") { fail broken("chunk_size") }
+    let .Some(chunk_size) = decimal_in(chunk, 9223372036854775807) else { fail broken("chunk_size") }
+    if chunk_size < 1 || chunk_size > MAX_CHUNK_SIZE { fail broken("chunk_size") }
+    Info {
+        container_id,
+        format_version,
+        min_reader_version,
+        created_at,
+        created_by: meta_get(meta, "created_by") ?? "",
+        document_type: meta_get(meta, "document_type"),
+        chunk_size,
+    }
+}
+
+/// Compares two version texts part by part as numbers of any length:
+/// negative, 0 or positive.
+pub fn compare_versions(a: str, b: str) -> i64 {
+    let pa = a.split(".")
+    let pb = b.split(".")
+    let n = if pa.len() > pb.len() { pa.len() } else { pb.len() }
+    for i in 0..n {
+        let x = strip_zeros(if i < pa.len() { pa[i].clone() } else { "" })
+        let y = strip_zeros(if i < pb.len() { pb[i].clone() } else { "" })
+        if x.len() != y.len() { return x.len().to_i64() - y.len().to_i64() }
+        match compare_utf8(x, y) {
+            .Less => { return -1 }
+            .Greater => { return 1 }
+            .Equal => {}
+        }
+    }
+    0
+}
+
+fn strip_zeros(s: str) -> str {
+    let b = utf8(s)
+    let i = 0u64
+    while i < b.len() && b[i] == 0x30 { i = i + 1 }
+    std.text.from_utf8_lossy(b[i..])
+}
+
+/// Closes the container; closing it again does nothing.
+pub fn Container.close(mut c: Container) needs { Native } {
+    if c.closed { return }
+    c.closed = true
+    c.lock_key()
+    if c.search_index is .Some(_) {
+        let s = std.mem.replace(mut c.search_index, Option<Db>.None)
+        match s {
+            .Some(d) => {
+                let x = d
+                x.close()
+            }
+            .None => {}
+        }
+    }
+    c.db.close()
+    if c.path is .Some(p) && !c.read_only { switch_from_wal(p) }
+}
+
+/// R6 on closing: a file another connection put in WAL mode goes back to
+/// journal_mode = DELETE, if no connection has it open any more.
+fn switch_from_wal(path: str) needs { Native } {
+    let db = Db.open(path, OPEN_READWRITE | OPEN_NOMUTEX) catch { _ => { return } }
+    defer db.close()
+    let mode = db.value("PRAGMA journal_mode", []) ?? Val.Null
+    let m = std.text.from_utf8_lossy(mode.bytes() ?? [])
+    if m.lower() == "wal" { db.exec("PRAGMA journal_mode = DELETE") catch { _ => {} } }
+}
+
+/// A connection to a copy of c's file (a clean copy being made), with c's
+/// sources and what c read from its meta.
+pub fn connect_copy(c: Container, path: str) -> Container needs { Native } fails { Error } {
+    let k = connect(Option<str>.Some(path.clone()), false, c.full_sync, c.sources)?
+    k.info = c.info.clone()
+    k
+}

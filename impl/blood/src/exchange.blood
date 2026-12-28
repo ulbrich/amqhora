@@ -1,0 +1,1078 @@
+namespace amqhora
+
+// Exchange (SPECIFICATION 2.13): export to a folder, a ZIP file or an SQLite
+// Archive, import from them, and clean copies to share (R11). The checks and
+// the order of the IDs they draw are those of the other libraries.
+
+pub enum ArchiveFormat { Folder, Zip, Sqlar }
+
+pub struct ImportOptions {
+    pub into: Id = Id.root()
+    /// Seal the names and the content of what the import creates.
+    pub sealed: bool = false
+    /// A file entry whose name a file holds updates that file.
+    pub update_existing: bool = false
+    pub sealing: Sealing = Sealing.LikeCurrent
+    pub comment: str = ""
+    pub author: str = ""
+    /// The media type of every file the import writes; application/octet-stream without one.
+    pub media_type: Option<str> = .None
+}
+
+const SQLAR_DIRECTORY: i64 = 16877 // 0o40755
+const SQLAR_FILE: i64 = 33188 // 0o100644
+
+fn exists_error(path: [u8]) -> Error {
+    Error { kind: .Io, message: "EEXIST: file already exists, export '${lossy_text(path)}'" }
+}
+
+fn must_not_exist(path: [u8]) needs { Native } fails { Error } {
+    if path_exists(path)? { fail exists_error(path) }
+}
+
+/// Renames the folder from to to, which must not exist: a new empty folder
+/// at to, then the rename onto it, so that nothing put there meanwhile is replaced.
+pub fn rename_new(from: [u8], to: [u8]) needs { Native } fails { Error } {
+    make_dir(to)?
+    rename_path(from, to) catch { e => {
+        // something was put in it: it stays
+        let _ = remove_dir(to)
+        fail e
+    } }
+}
+
+fn remove_database_files(path: [u8]) needs { Native } {
+    let _ = Native.remove(path)
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let p = path.to_vec()
+        for b in std.bytes.of_str(suffix) { p.push(b) }
+        let _ = Native.remove(p)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export
+
+pub struct ExportItem {
+    pub id: Id
+    pub path: str
+    pub modified: i64
+    pub size: i64
+    pub folder: bool
+    /// The version a file exports; `.None` for an empty file.
+    pub version: Option<Version>
+}
+
+/// The chunks of a version in order, checked against its hash at the end
+/// (CORRUPT); inside the caller's transaction.
+pub struct ChunkReader {
+    priv hash: Vec<u8>
+    priv sealed: bool
+    priv count: i64
+    priv i: i64 = 0
+    priv h: Hasher
+    priv size: i64 = 0
+    priv v: Version
+    priv done: bool = false
+}
+
+pub fn Container.chunk_reader(mut c: Container, v: Version) -> ChunkReader needs { Native } fails { Error } {
+    let (hash, sealed) = c.blob_of(v)?
+    let h = c.hasher(sealed)?
+    let seqs = c.db.rows("SELECT seq FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", [blob(hash)])?
+    let i = 0i64
+    for r in seqs {
+        if r[0].int()? != i { fail err(.Corrupt, "chunk ${i} of ${v.hash} is missing") }
+        i = i + 1
+    }
+    ChunkReader { hash, sealed, count: i, h, v: v.clone() }
+}
+
+pub fn ChunkReader.next(mut r: ChunkReader, mut c: Container) -> Option<Vec<u8>> needs { Native } fails { Error } {
+    if r.done { return Option<Vec<u8>>.None }
+    if r.i == r.count {
+        r.done = true
+        if r.size != r.v.size || hex(r.h.digest()) != r.v.hash { fail err(.Corrupt, "content ${r.v.hash} does not match its hash") }
+        return Option<Vec<u8>>.None
+    }
+    let .Some(row) = c.db.row("SELECT size, data FROM blob_chunks WHERE blob_hash = ? AND seq = ?", [blob(r.hash), .Int(r.i)])? else { fail err(.Corrupt, "chunk ${r.i} of ${r.v.hash} is missing") }
+    let data = c.open_chunk(r.hash, r.i, row[1].bytes()?, r.sealed)?
+    if data.len().to_i64() != row[0].int()? { fail err(.Corrupt, "chunk ${r.i} of ${r.v.hash} is damaged") }
+    r.h.update(data)
+    r.size = r.size + data.len().to_i64()
+    r.i = r.i + 1
+    Option<Vec<u8>>.Some(data)
+}
+
+/// The whole content of an item; empty for a folder or an empty file.
+fn Container.item_content(mut c: Container, item: ExportItem) -> Vec<u8> needs { Native } fails { Error } {
+    let out: Vec<u8> = []
+    let .Some(v) = item.version else { return out }
+    let r = c.chunk_reader(v)?
+    loop {
+        let .Some(p) = r.next(mut c)? else { break }
+        out.push_bytes(p)
+    }
+    out
+}
+
+fn Container.sorted_children(mut c: Container, parent: Id) -> Vec<Node> needs { Native } fails { Error } {
+    let found = c.nodes("${NODE_SELECT} WHERE parent_id = ? AND deleted_at IS NULL", [idv(parent)])?
+    sort_nodes_fast(mut found)
+    found
+}
+
+/// Sorts by name (byte order), then ID; a merge sort, for large folders.
+pub fn sort_nodes_fast(mut v: Vec<Node>) {
+    let n = v.len()
+    if n < 2 { return }
+    let src = v.clone()
+    let width = 1u64
+    while width < n {
+        let dst: Vec<Node> = []
+        let i = 0u64
+        while i < n {
+            let mid = if i + width < n { i + width } else { n }
+            let end = if i + 2 * width < n { i + 2 * width } else { n }
+            let a = i
+            let b = mid
+            while a < mid || b < end {
+                if b >= end || (a < mid && !node_before(src[b], src[a])) {
+                    dst.push(src[a].clone())
+                    a = a + 1
+                } else {
+                    dst.push(src[b].clone())
+                    b = b + 1
+                }
+            }
+            i = end
+        }
+        src = dst
+        width = width * 2
+    }
+    for k in 0..n { v[k] = src[k].clone() }
+}
+
+fn node_before(a: Node, b: Node) -> bool {
+    match compare_utf8(a.name, b.name) {
+        .Less => true,
+        .Greater => false,
+        .Equal => a.id < b.id,
+    }
+}
+
+struct ExportLevel {
+    prefix: str
+    children: Vec<Node>
+    next: u64 = 0
+}
+
+fn too_deep(id: Id) -> Error { err(.Corrupt, "node ${id.hex()} is more than ${MAX_DEPTH} levels deep") }
+
+pub fn Container.export_items(mut c: Container, folder: Id) -> Vec<ExportItem> needs { Native } fails { Error } {
+    let top = c.depth(folder)?
+    if top > MAX_DEPTH { fail too_deep(folder) }
+    let first = c.sorted_children(folder)?
+    if first.len() > 0 && top + 1 > MAX_DEPTH { fail too_deep(first[0].id) }
+    // per folder on the way down: its path and the children still to go
+    let stack: Vec<ExportLevel> = [ExportLevel { prefix: "", children: first }]
+    let items: Vec<ExportItem> = []
+    while stack.len() > 0 {
+        let k = stack.len() - 1
+        if stack[k].next == stack[k].children.len() {
+            let _ = stack.pop() ?? ExportLevel { prefix: "", children: [] }
+            continue
+        }
+        let n = stack[k].children[stack[k].next].clone()
+        stack[k].next = stack[k].next + 1
+        if n.name_sealed && !c.unlocked() { fail err(.Locked, "a name is sealed") }
+        // names are checked when they are read; this keeps an export inside its target even if one slipped through
+        if !is_valid_name(n.name) { fail err(.Corrupt, "node ${n.id.hex()} has an invalid name") }
+        let path = "${stack[k].prefix}${n.name}"
+        let item = ExportItem { id: n.id, path: path.clone(), modified: n.updated_at, size: 0, folder: n.kind != .File, version: .None }
+        if n.head is .Some(h) {
+            let v = c.version(h)?
+            item.modified = v.created_at
+            item.size = v.size
+            item.version = Option<Version>.Some(v)
+        }
+        items.push(item)
+        if n.kind != .File {
+            let below = c.sorted_children(n.id)?
+            // n is top + stack.len() levels below the root
+            if below.len() > 0 && top + stack.len().to_i64() + 1 > MAX_DEPTH { fail too_deep(below[0].id) }
+            stack.push(ExportLevel { prefix: "${path}/", children: below })
+        }
+    }
+    items
+}
+
+/// Whether a name can be a file's name on every common file system.
+pub fn portable_name(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    for x in b {
+        if x == 0x5c || x == 0x3a || x == 0x2a || x == 0x3f || x == 0x22 || x == 0x3c || x == 0x3e || x == 0x7c { return false }
+    }
+    if b.len() > 0 && (b[b.len() - 1] == 0x2e || b[b.len() - 1] == 0x20) { return false }
+    !reserved_name(b)
+}
+
+fn lower_ascii(x: u8) -> u8 { if x >= 0x41 && x <= 0x5a { x + 32 } else { x } }
+
+/// CON, PRN, AUX, NUL, COM0–9, COM¹²³, LPT0–9, LPT¹²³, with or without an
+/// extension, in any case of the ASCII letters.
+fn reserved_name(b: [u8]) -> bool {
+    // the stem: up to the first "."
+    let stem_end = 0u64
+    while stem_end < b.len() && b[stem_end] != 0x2e { stem_end = stem_end + 1 }
+    let s: Vec<u8> = []
+    for i in 0..stem_end { s.push(lower_ascii(b[i])) }
+    let head = if s.len() >= 3 { std.text.from_utf8_lossy(s[0..3]) } else { "" }
+    if s.len() == 3 && (head == "con" || head == "prn" || head == "aux" || head == "nul") { return true }
+    if !(head == "com" || head == "lpt") { return false }
+    let rest = s[3..].to_vec()
+    if rest.len() == 1 && rest[0] >= 0x30 && rest[0] <= 0x39 { return true }
+    // ¹ U+00B9, ² U+00B2, ³ U+00B3 in UTF-8
+    rest.len() == 2 && rest[0] == 0xc2 && (rest[1] == 0xb9 || rest[1] == 0xb2 || rest[1] == 0xb3)
+}
+
+/// The key two names that differ only in case share: each character's
+/// simple lowercase mapping, U+0130 as "i".
+pub fn portable_name_key(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    let out = ""
+    let i = 0u64
+    while i < b.len() {
+        let x = b[i].to_u32()
+        let (cp, n) = if x < 0x80 { (x, 1u64) }
+            else if x < 0xe0 { (((x & 0x1f) << 6) | (b[i + 1].to_u32() & 0x3f), 2u64) }
+            else if x < 0xf0 { (((x & 0x0f) << 12) | ((b[i + 1].to_u32() & 0x3f) << 6) | (b[i + 2].to_u32() & 0x3f), 3u64) }
+            else { (((x & 0x07) << 18) | ((b[i + 1].to_u32() & 0x3f) << 12) | ((b[i + 2].to_u32() & 0x3f) << 6) | (b[i + 3].to_u32() & 0x3f), 4u64) }
+        if cp == 0x130 {
+            out.push("i")
+        } else {
+            std.text.push_char(mut out, std.text.lower_char(std.text.Char(cp)))
+        }
+        i = i + n
+    }
+    out
+}
+
+fn unportable(what: str) -> Error { Error { kind: .UnportableName, message: what.clone() } }
+
+fn last_part(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let i = b.len()
+    while i > 0 && b[i - 1] != 0x2f { i = i - 1 }
+    std.text.from_utf8_lossy(b[i..])
+}
+
+fn split_path(path: str) -> Vec<str> {
+    let b = std.bytes.of_str(path)
+    let out: Vec<str> = []
+    let start = 0u64
+    for i in 0..(b.len() + 1) {
+        if i == b.len() || b[i] == 0x2f {
+            out.push(std.text.from_utf8_lossy(b[start..i]))
+            start = i + 1
+        }
+    }
+    out
+}
+
+fn Container.export_folder(mut c: Container, path: [u8], items: [ExportItem]) needs { Native } fails { Error } {
+    let seen: Map<str, bool> = Map.new()
+    for item in items {
+        if !portable_name(last_part(item.path)) { fail unportable("the name of node ${item.id.hex()} is not a portable file name") }
+        // the parent's path is checked already, so a clash is between siblings
+        let key = portable_name_key(item.path)
+        if seen.contains(key) { fail unportable("the name of node ${item.id.hex()} differs from another only in case") }
+        seen.insert(key, true)
+    }
+    // a temporary folder is private (0700); the export inside it gets the usual permissions and is renamed into place
+    let temporary = make_temp_dir(join_path(dir_of(path), std.bytes.of_str(".amqhora-export-")))?
+    defer remove_tree(temporary)
+    let out = join_path(temporary, std.bytes.of_str("out"))
+    make_dir(out)?
+    for item in items {
+        for p in split_path(item.path) {
+            if !is_valid_name(p) { fail err(.Corrupt, "node ${item.id.hex()} has an invalid name") }
+        }
+        let target = join_path(out, std.bytes.of_str(item.path))
+        // a file system that folds case or normalises names otherwise
+        if path_exists(target)? { fail unportable("the name of node ${item.id.hex()} clashes with another in the file system") }
+        if item.folder {
+            make_dir(target)?
+            continue
+        }
+        let fd = open_file(target, 2)?
+        defer close_file(fd)
+        if item.version is .Some(v) {
+            let r = c.chunk_reader(v)?
+            loop {
+                let .Some(p) = r.next(mut c)? else { break }
+                write_at(fd, -1, p)?
+            }
+        }
+        sync_file(fd)?
+        // the time to the millisecond; the access time stays
+        set_modified(target, item.modified)?
+    }
+    // never onto something put there meanwhile
+    must_not_exist(path)?
+    rename_new(out, path)?
+}
+
+fn Container.export_zip(mut c: Container, path: [u8], items: [ExportItem]) needs { Native } fails { Error } {
+    // what needs ZIP64 fails before anything is written or read
+    if items.len().to_i64() >= ZIP_MAX_ENTRIES { fail too_large("${items.len()} entries") }
+    let directory = 0i64
+    for item in items {
+        if item.size >= ZIP_MAX_SIZE { fail too_large("node ${item.id.hex()} has ${item.size} bytes") }
+        // a folder's name ends with "/"
+        let name = std.bytes.of_str(item.path).len().to_i64() + (if item.folder { 1 } else { 0 })
+        if name > ZIP_MAX_NAME { fail too_large("the path of node ${item.id.hex()} has ${name} bytes") }
+        directory = directory + central_record_size(name)
+    }
+    if directory >= ZIP_MAX_SIZE { fail too_large("the directory is too large") }
+    let zip = zip_writer(path)? // fails if the file exists
+    c.write_zip(mut zip, items) catch { e => {
+        zip.abort()
+        let _ = Native.remove(path)
+        fail e
+    } }
+}
+
+fn Container.write_zip(mut c: Container, mut zip: ZipWriter, items: [ExportItem]) needs { Native } fails { Error } {
+    for item in items {
+        zip.begin_entry(item.path, item.folder, item.modified, item.size)?
+        if item.folder || item.size <= 0 {
+            if !item.folder { let _ = c.item_content(item)? } // checks the content
+            zip.end_entry(false, 0, 0)?
+            continue
+        }
+        if item.size <= DEFLATE_LIMIT {
+            let content = c.item_content(item)?
+            let crc = std.hash.crc32(content)
+            let deflated = std.compress.deflate.deflate_level(content, 6)
+            // stored when compressing does not make it smaller
+            if deflated.len() < content.len() {
+                zip.data(deflated)?
+                zip.end_entry(true, crc, deflated.len().to_i64())?
+            } else {
+                zip.data(content)?
+                zip.end_entry(false, crc, content.len().to_i64())?
+            }
+            continue
+        }
+        // large content is stored as it is read
+        let .Some(v) = item.version else { fail err(.Corrupt, "node ${item.id.hex()} has no content") }
+        let r = c.chunk_reader(v)?
+        let crc = 0u32
+        let written = 0i64
+        loop {
+            let .Some(p) = r.next(mut c)? else { break }
+            crc = std.hash.crc32_from(crc, p)
+            written = written + p.len().to_i64()
+            zip.data(p)?
+        }
+        zip.end_entry(false, crc, written)?
+    }
+    zip.finish()?
+}
+
+fn Container.export_sqlar(mut c: Container, path: [u8], items: [ExportItem]) needs { Native } fails { Error } {
+    let rc = Native.create_new(path)
+    if rc != 0 { fail os_error("create", path, rc.to_i64()) }
+    c.write_sqlar(path, items) catch { e => {
+        remove_database_files(path)
+        fail e
+    } }
+}
+
+fn Container.write_sqlar(mut c: Container, path: [u8], items: [ExportItem]) needs { Native } fails { Error } {
+    let archive = Db.open(std.text.from_utf8_lossy(path), OPEN_READWRITE | OPEN_NOMUTEX)?
+    defer archive.close()
+    archive.exec("CREATE TABLE sqlar(name TEXT PRIMARY KEY, mode INT, mtime INT, sz INT, data BLOB)")?
+    archive.exec("BEGIN")?
+    for item in items {
+        let mtime = floor_div(item.modified, 1000) // also before 1970
+        if item.folder {
+            let _ = archive.run("INSERT INTO sqlar (name, mode, mtime, sz, data) VALUES (?, ?, ?, ?, ?)", [txt(item.path), .Int(SQLAR_DIRECTORY), .Int(mtime), .Int(0), .Null])?
+            continue
+        }
+        let content = c.item_content(item)?
+        // stored as is when compressing does not make it smaller
+        let data = content.clone()
+        if content.len() > 0 {
+            let deflated = std.compress.deflate.deflate_zlib_level(content, 6)
+            if deflated.len() < content.len() { data = deflated }
+        }
+        let _ = archive.run("INSERT INTO sqlar (name, mode, mtime, sz, data) VALUES (?, ?, ?, ?, ?)", [txt(item.path), .Int(SQLAR_FILE), .Int(mtime), .Int(content.len().to_i64()), .Blob(data)])?
+    }
+    archive.exec("COMMIT")?
+}
+
+/// Exports the folder from and what is below it, outside the trash, to a new
+/// folder, ZIP file or SQLite Archive at path; the number of files.
+pub fn Container.export_to(mut c: Container, path: str, format: ArchiveFormat, from: Id) -> i64 needs { Native } fails { Error } {
+    let p = path_bytes(path)
+    let began = c.begin(false)?
+    let files = c.export_in(p, format, from) catch { e => {
+        c.abort(began)
+        fail e
+    } }
+    c.finish(began) catch { e => {
+        // the read transaction failed to end: path is what this call made, as it did not exist before
+        remove_tree(p)
+        fail e
+    } }
+    files
+}
+
+fn Container.export_in(mut c: Container, path: [u8], format: ArchiveFormat, from: Id) -> i64 needs { Native } fails { Error } {
+    let folder = c.existing(from)? // NOT_FOUND
+    if folder.kind == .File { fail err(.NotAFolder, "node ${folder.id.hex()} is a file") }
+    if c.in_trash(folder.id)? { fail err(.InTrash, "node ${folder.id.hex()} is in the trash") }
+    let items = c.export_items(folder.id)?
+    must_not_exist(path)?
+    match format {
+        .Folder => c.export_folder(path, items)?,
+        .Zip => c.export_zip(path, items)?,
+        .Sqlar => c.export_sqlar(path, items)?,
+    }
+    let files = 0i64
+    for i in items { if !i.folder { files = files + 1 } }
+    files
+}
+
+// ---------------------------------------------------------------------------
+// Import
+
+/// A folder above a listed file, as it was when it was listed.
+pub struct Listed {
+    pub path: Vec<u8>
+    pub name: Vec<u8>
+    pub st: FileStat
+}
+
+/// Where the content of an entry is, to read it again.
+pub enum ItemRef {
+    Zip { fd: i64, directory: i64, entry: ZipEntry }
+    Sqlar { handle: u64, rowid: Option<str>, key: Val, name: str }
+    Folder { chain: Vec<Listed>, path: Vec<u8>, st: FileStat }
+    None
+}
+
+pub struct ImportItem {
+    pub path: str
+    pub size: i64
+    pub folder: bool
+    pub source: ItemRef
+}
+
+/// The content of an entry, piece by piece, checked against the size the
+/// archive declares: damage when it is longer or shorter.
+pub struct PieceReader {
+    priv mode: u8 = 0
+    priv bytes: Vec<u8> = []
+    priv zip: Option<ZipEntryReader> = .None
+    priv inf: Option<SizedInflater> = .None
+    priv fd: i64 = -1
+    priv size: i64
+    priv total: i64 = 0
+    priv done: bool = false
+}
+
+fn entry_changed() -> Error { archive_damage("content changed or is not as long as declared") }
+
+fn check_chain(chain: [Listed]) needs { Native } fails { Error } {
+    for f in chain {
+        let st = path_stat(f.path, false)?
+        let ok = match st {
+            .Some(s) => s.kind is .Folder && s.same(f.st),
+            .None => false,
+        }
+        if !ok { fail entry_changed() }
+    }
+}
+
+/// Opens a listed file without following a link, and only if it and the
+/// folders above it are still those that were listed.
+fn open_listed(chain: [Listed], path: [u8], listed: FileStat) -> i64 needs { Native } fails { Error } {
+    check_chain(chain)?
+    let fd = open_raw(path, 1)
+    if fd < 0 {
+        let k = errno_kind(fd)
+        if k == 3 || k == 4 || k == 5 { fail entry_changed() }
+        fail os_error("open", path, fd)
+    }
+    errdefer close_file(fd)
+    check_chain(chain)?
+    let st = fd_stat(fd)?
+    if !(st.kind is .File) || !st.same(listed) { fail entry_changed() }
+    fd
+}
+
+/// The data of an SQLite Archive row: by its row ID, or else by its name.
+fn sqlar_data(handle: u64, rowid: Option<str>, key: Val, name: str) -> Val needs { Native } fails { Error } {
+    let found = match rowid {
+        .Some(r) if key is .Int(_) => sqlar_guarded(handle, "SELECT data FROM sqlar WHERE ${r} = ?", [key.clone_val()])?,
+        _ => sqlar_guarded(handle, "SELECT data FROM sqlar WHERE name = ? COLLATE BINARY", [txt(name)])?,
+    }
+    if found.len() == 0 { fail archive_damage("the archive entry \"${name}\" is not a BLOB") }
+    if found.len() > 1 { fail archive_damage("two archive entries are named \"${name}\"") }
+    found[0][0].clone_val()
+}
+
+/// A query of an archive: what fails in it is damage of the archive.
+fn sqlar_guarded(handle: u64, sql: str, params: [Val]) -> Vec<Vec<Val>> needs { Native } fails { Error } {
+    rows_once(handle, sql, params) catch { e => {
+        if e.kind is .DamagedArchive { fail e }
+        fail archive_damage("not an SQLite Archive: ${e.message}")
+    } }
+}
+
+pub fn open_item(item: ImportItem) -> PieceReader needs { Native } fails { Error } {
+    match item.source {
+        .Zip { fd, directory, entry } => {
+            let z = ZipReader { fd, directory, entries: [] }
+            PieceReader { mode: 1, zip: .Some(z.read(entry)?), size: item.size }
+        }
+        .Sqlar { handle, rowid, key, name } => {
+            let data = sqlar_data(handle, rowid, key, name)?
+            let stored = match data {
+                .Blob(b) => b.clone(),
+                .Null => [],
+                _ => { fail archive_damage("the archive entry \"${name}\" is not a BLOB") }
+            }
+            // zlib-compressed unless it is as long as the file
+            if stored.len().to_i64() == item.size { return PieceReader { mode: 0, bytes: stored, size: item.size } }
+            PieceReader { mode: 2, inf: .Some(sized_inflater(raw_reader(RawInput.Bytes(stored), name), false, item.size.to_u64())), size: item.size }
+        }
+        .Folder { chain, path, st } => {
+            PieceReader { mode: 3, fd: open_listed(chain, path, st)?, size: item.size }
+        }
+        .None => PieceReader { mode: 0, size: item.size },
+    }
+}
+
+fn PieceReader.raw_next(mut r: PieceReader) -> Option<Vec<u8>> needs { Native } fails { Error } {
+    if r.mode == 0 {
+        if r.bytes.len() == 0 { return Option<Vec<u8>>.None }
+        let b = std.mem.replace(mut r.bytes, [])
+        return Option<Vec<u8>>.Some(b)
+    }
+    if r.mode == 1 {
+        let z = std.mem.replace(mut r.zip, Option<ZipEntryReader>.None)
+        match move z {
+            .Some(x) => {
+                let x2 = x
+                let p = x2.next()?
+                r.zip = Option<ZipEntryReader>.Some(x2)
+                return p
+            }
+            .None => { return Option<Vec<u8>>.None }
+        }
+    }
+    if r.mode == 2 {
+        let f = std.mem.replace(mut r.inf, Option<SizedInflater>.None)
+        match move f {
+            .Some(x) => {
+                let x2 = x
+                let p = x2.next()?
+                r.inf = Option<SizedInflater>.Some(x2)
+                return p
+            }
+            .None => { return Option<Vec<u8>>.None }
+        }
+    }
+    if r.fd < 0 { return Option<Vec<u8>>.None }
+    // at most what is left of the listed size, and one byte more to see a file that grew
+    let left = if r.size > r.total { (r.size - r.total).to_u64() } else { 0u64 }
+    let p = read_at(r.fd, -1, if left < 1048576 { left + 1 } else { 1048576 })?
+    if p.len() == 0 {
+        r.close()
+        return Option<Vec<u8>>.None
+    }
+    Option<Vec<u8>>.Some(p)
+}
+
+/// The next piece, never empty; `.None` at the end.
+pub fn PieceReader.next(mut r: PieceReader) -> Option<Vec<u8>> needs { Native } fails { Error } {
+    if r.done { return Option<Vec<u8>>.None }
+    loop {
+        let piece = r.raw_next() catch { e => {
+            r.close()
+            fail e
+        } }
+        match piece {
+            .Some(p) => {
+                r.total = r.total + p.len().to_i64()
+                if r.total > r.size {
+                    r.close()
+                    fail entry_changed()
+                }
+                if p.len() > 0 { return Option<Vec<u8>>.Some(p) }
+            }
+            .None => {
+                r.done = true
+                r.close()
+                if r.total != r.size { fail entry_changed() }
+                return Option<Vec<u8>>.None
+            }
+        }
+    }
+}
+
+pub fn PieceReader.close(mut r: PieceReader) needs { Native } {
+    if r.fd >= 0 {
+        close_file(r.fd)
+        r.fd = -1
+    }
+}
+
+/// All of an item's content.
+pub fn read_item(item: ImportItem) -> Vec<u8> needs { Native } fails { Error } {
+    let r = open_item(item)?
+    let out: Vec<u8> = []
+    loop {
+        let .Some(p) = r.next()? else { break }
+        out.push_bytes(p)
+    }
+    out
+}
+
+/// The hash of an item's content as a version stores it: the first pass of a large entry.
+pub fn Container.item_hash(c: Container, item: ImportItem, sealed: bool) -> Vec<u8> needs { Native } fails { Error } {
+    let h = c.hasher(sealed)?
+    let r = open_item(item)?
+    loop {
+        let .Some(p) = r.next()? else { break }
+        h.update(p)
+    }
+    h.digest()
+}
+
+/// The second pass: the chunks to store, which must hash as the first pass did.
+pub fn Container.store_item_chunks(mut c: Container, hash: [u8], item: ImportItem, sealed: bool) needs { Native } fails { Error } {
+    let h = c.hasher(sealed)?
+    let r = open_item(item)?
+    let size = c.info.chunk_size.to_u64()
+    let pending: Vec<u8> = []
+    let seq = 0i64
+    loop {
+        let .Some(p) = r.next()? else { break }
+        h.update(p)
+        pending.push_bytes(p)
+        while pending.len() >= size {
+            c.store_chunk(hash, seq, pending[0..size], sealed)?
+            seq = seq + 1
+            pending = pending[size..].to_vec()
+        }
+    }
+    if pending.len() > 0 { c.store_chunk(hash, seq, pending, sealed)? }
+    // the second pass must read what the first one hashed; if not, the transaction rolls back what it stored
+    if h.digest() != hash.to_vec() { fail entry_changed() }
+}
+
+/// A name of an archive that is not UTF-8: control character 1 first, so
+/// that it is no valid name and the import fails at its entry with INVALID_NAME.
+fn decode_name(raw: [u8]) -> str {
+    if is_utf8(raw) { return std.text.from_utf8_lossy(raw) }
+    "\u{1}${std.text.from_utf8_lossy(raw)}"
+}
+
+fn decode_path(raw: [u8]) -> str {
+    let out = ""
+    let start = 0u64
+    for i in 0..(raw.len() + 1) {
+        if i == raw.len() || raw[i] == 0x2f {
+            if start > 0 { out.push("/") }
+            out.push(decode_name(raw[start..i]))
+            start = i + 1
+        }
+    }
+    out
+}
+
+pub struct ImportSource {
+    pub items: Vec<ImportItem>
+    pub zip: Option<ZipReader> = .None
+    pub db: Option<Db> = .None
+}
+
+pub fn ImportSource.check(s: ImportSource) needs { Native } fails { Error } {
+    match s.zip {
+        .Some(z) => z.check()?,
+        .None => {}
+    }
+}
+
+pub fn ImportSource.close(mut s: ImportSource) needs { Native } {
+    match s.zip {
+        .Some(z) => z.close(),
+        .None => {}
+    }
+    let d = std.mem.replace(mut s.db, Option<Db>.None)
+    match move d {
+        .Some(x) => {
+            let x2 = x
+            x2.close()
+        }
+        .None => {}
+    }
+}
+
+fn zip_source(path: [u8]) -> ImportSource needs { Native } fails { Error } {
+    let z = open_zip(path)?
+    let items: Vec<ImportItem> = []
+    for e in z.entries {
+        let src = if e.is_folder { ItemRef.None } else { ItemRef.Zip { fd: z.fd, directory: z.directory, entry: e.clone() } }
+        items.push(ImportItem { path: e.name.clone(), size: e.size, folder: e.is_folder, source: src })
+    }
+    ImportSource { items, zip: .Some(z) }
+}
+
+struct FolderLevel {
+    prefix: str
+    chain: Vec<Listed>
+    entries: Vec<Vec<u8>>
+    next: u64 = 0
+}
+
+fn folder_source(root: [u8]) -> ImportSource needs { Native } fails { Error } {
+    // a path that is missing or not a folder fails as listing it does
+    let st = path_stat(root, true)?
+    let is_dir = match st {
+        .Some(s) => s.kind is .Folder,
+        .None => false,
+    }
+    if !is_dir { let _ = list_dir(root)? }
+    let base = real_path(root)?
+    let top_st = path_stat(base, false)?
+    let .Some(ts) = top_st else { fail os_error("stat", base, 2) }
+    let top = Listed { path: base.clone(), name: base.clone(), st: ts }
+    let first = list_dir(base)?
+    sort_bytes(mut first)
+    let stack: Vec<FolderLevel> = [FolderLevel { prefix: "", chain: [top], entries: first }]
+    let items: Vec<ImportItem> = []
+    while stack.len() > 0 {
+        let k = stack.len() - 1
+        if stack[k].next == stack[k].entries.len() {
+            let _ = stack.pop() ?? FolderLevel { prefix: "", chain: [], entries: [] }
+            continue
+        }
+        let raw = stack[k].entries[stack[k].next].clone()
+        stack[k].next = stack[k].next + 1
+        let chain = stack[k].chain.clone()
+        let folder = chain[chain.len() - 1].clone()
+        let full = join_path(folder.path, raw)
+        let name = decode_name(raw)
+        let path = "${stack[k].prefix}${name}"
+        let est = path_stat(full, false)?
+        let .Some(e) = est else { fail os_error("lstat", full, 2) }
+        if e.kind is .Folder {
+            items.push(ImportItem { path: path.clone(), size: 0, folder: true, source: ItemRef.None })
+            // what is inside a folder whose name is not valid is not listed: the import fails at the folder
+            if is_valid_name(name) {
+                let below = list_dir(full)?
+                sort_bytes(mut below)
+                let c2 = chain.clone()
+                c2.push(Listed { path: full.clone(), name: raw.clone(), st: e })
+                stack.push(FolderLevel { prefix: "${path}/", chain: c2, entries: below })
+            }
+        } else if e.kind is .File {
+            items.push(ImportItem { path, size: e.size, folder: false, source: ItemRef.Folder { chain, path: full, st: e } })
+        }
+        // links and special files are left out
+    }
+    ImportSource { items }
+}
+
+fn readable(path: [u8]) needs { Native } fails { Error } {
+    let fd = open_file(path, 0)?
+    defer close_file(fd)
+    let _ = read_at(fd, 0, 1)?
+}
+
+fn sqlar_rowid(handle: u64) -> Option<str> needs { Native } fails { Error } {
+    let wr = sqlar_guarded(handle, "SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = 'sqlar' COLLATE NOCASE", [])?
+    if wr.len() > 0 && wr[0][0] is .Int(1) { return Option<str>.None }
+    let taken: Map<str, bool> = Map.new()
+    for row in sqlar_guarded(handle, "SELECT name FROM pragma_table_xinfo('sqlar')", [])? {
+        match row[0] {
+            .Text(b) => { taken.insert(lower_ascii_str(std.text.from_utf8_lossy(b)), true) }
+            _ => {}
+        }
+    }
+    for alias in ["rowid", "_rowid_", "oid"] {
+        if !taken.contains(alias) { return Option<str>.Some(alias.clone()) }
+    }
+    Option<str>.None
+}
+
+/// SQLite's own lowercase: ASCII letters only.
+fn lower_ascii_str(s: str) -> str {
+    let b: Vec<u8> = []
+    for x in std.bytes.of_str(s) { b.push(x) }
+    for i in 0..b.len() { b[i] = lower_ascii(b[i]) }
+    std.text.from_utf8_lossy(b)
+}
+
+fn sqlar_source(path: [u8]) -> ImportSource needs { Native } fails { Error } {
+    readable(path)?
+    let archive = Db.open(std.text.from_utf8_lossy(path), OPEN_READONLY | OPEN_NOMUTEX) catch { e => {
+        fail archive_damage("not an SQLite Archive: ${e.message}")
+    } }
+    let items = sqlar_items(archive.handle()) catch { e => {
+        archive.close()
+        fail e
+    } }
+    ImportSource { items, db: .Some(archive) }
+}
+
+fn sqlar_items(handle: u64) -> Vec<ImportItem> needs { Native } fails { Error } {
+    let _ = Native.db_config(handle, 1010, 1) // SQLITE_DBCONFIG_DEFENSIVE
+    let _ = sqlar_guarded(handle, "PRAGMA trusted_schema = OFF", [])?
+    let t = sqlar_guarded(handle, "SELECT type FROM sqlite_schema WHERE name = 'sqlar' COLLATE NOCASE", [])?
+    let is_table = t.len() > 0 && t[0][0] is .Text(_) && t[0][0].text()? == "table"
+    if !is_table { fail archive_damage("not an SQLite Archive: no table sqlar") }
+    let rowid = sqlar_rowid(handle)?
+    let key = match rowid {
+        .Some(r) => r.clone(),
+        .None => "NULL",
+    }
+    // in the order of the names' bytes, whatever collation the archive declares: the IDs are drawn in this order
+    let rows = sqlar_guarded(handle, "SELECT CASE typeof(name) WHEN 'text' THEN CAST(name AS BLOB) ELSE name END AS name, typeof(name) = 'text' AS name_is_text, mode, mtime, sz, typeof(data) AS data_type, ${key} AS row_key FROM sqlar ORDER BY name COLLATE BINARY", [])?
+    let out: Vec<ImportItem> = []
+    for row in rows {
+        let ok = row[1] is .Int(1) && row[0] is .Blob(_) && row[2] is .Int(_) && row[3] is .Int(_) && row[4] is .Int(_)
+        if !ok { fail archive_damage("an SQLite Archive row has a value of the wrong type") }
+        let size = row[4].int()?
+        if size < 0 { fail archive_damage("an SQLite Archive row has a value of the wrong type") }
+        // a name that is not UTF-8 fails at its entry
+        let name = decode_path(row[0].bytes()?)
+        let data_type = row[5].text()?
+        if data_type != "blob" && data_type != "null" { fail archive_damage("the archive entry \"${name}\" is not a BLOB") }
+        // ±8.64e15 ms, as every implementation reads it
+        let mtime = row[3].int()?
+        if mtime > 8640000000000 || mtime < -8640000000000 { fail archive_damage("the archive entry \"${name}\" has an invalid time") }
+        let kind = row[2].int()? & 0xf000
+        if kind == 0x4000 {
+            out.push(ImportItem { path: name, size: 0, folder: true, source: ItemRef.None })
+            continue
+        }
+        if kind != 0x8000 { continue }
+        out.push(ImportItem { path: name.clone(), size, folder: false, source: ItemRef.Sqlar { handle, rowid: rowid.clone(), key: row[6].clone_val(), name } })
+    }
+    out
+}
+
+/// Imports a folder, ZIP file or SQLite Archive into the folder o.into, in
+/// one transaction: all of it or nothing. The number of files it created or
+/// updated.
+pub fn Container.import_from(mut c: Container, path: str, format: ArchiveFormat, o: ImportOptions) -> i64 needs { Native } fails { Error } {
+    c.enter()?
+    // a connection that refuses writes fails first, before the archive is read and before the target is checked
+    if c.read_only {
+        let b = c.begin(true)?
+        c.finish(b)?
+    }
+    let p = path_bytes(path)
+    let source = match format {
+        .Folder => folder_source(p)?,
+        .Zip => zip_source(p)?,
+        .Sqlar => sqlar_source(p)?,
+    }
+    defer source.close()
+    c.enter()?
+    let began = c.begin(true)?
+    let files = c.import_in(source, o) catch { e => {
+        c.abort(began)
+        fail e
+    } }
+    c.finish(began)?
+    files
+}
+
+fn Container.import_in(mut c: Container, source: ImportSource, o: ImportOptions) -> i64 needs { Native } fails { Error } {
+    let top = c.existing(o.into)? // NOT_FOUND
+    if top.kind == .File { fail err(.NotAFolder, "node ${top.id.hex()} is a file") }
+    // damage the archive declares, before anything is written
+    source.check()?
+    let sealing = if o.sealed { Sealing.Sealed } else { o.sealing }
+    let media_type = match o.media_type {
+        .Some(t) => t.clone(),
+        .None => OCTET_STREAM,
+    }
+    let options = VersionOptions { media_type: Option<str>.Some(media_type), comment: o.comment.clone(), author: o.author.clone(), sealing }
+    // each folder by its parent and name; walked down from the top, not recursively
+    let folders: Map<str, Id> = Map.new()
+    let files = 0i64
+    for item in source.items {
+        let parts = split_path(item.path)
+        if item.folder {
+            let _ = c.folder_at(mut folders, top.id, parts, o.sealed)?
+            continue
+        }
+        let parent = c.folder_at(mut folders, top.id, parts[0..(parts.len() - 1)], o.sealed)?
+        let name = parts[parts.len() - 1].clone()
+        let file = Option<Id>.None
+        if o.update_existing { file = c.imported_file(parent, name, o.sealed)? }
+        let id = match file {
+            .Some(f) => f,
+            .None => c.import_node(.File, parent, name, o.sealed)?,
+        }
+        c.write_item(id, item, options)?
+        files = files + 1
+    }
+    files
+}
+
+fn Container.folder_at(mut c: Container, mut folders: Map<str, Id>, top: Id, parts: [str], sealed: bool) -> Id needs { Native } fails { Error } {
+    let parent = top
+    for k in 0..parts.len() {
+        let name = parts[k].clone()
+        // a leading "/" names the target itself: "/a" is "a", "/" is the target
+        if k == 0 && name == "" { continue }
+        let key = "${parent.hex()}/${name}"
+        let id = match folders.lookup(key) {
+            .Some(x) => x,
+            .None => {
+                // a name that is not valid names no folder: creating it fails with INVALID_NAME
+                let existing: Vec<Id> = if !is_valid_name(name) { [] } else {
+                    let mac = match c.name_mac(name) {
+                        .Some(m) => Val.Blob(m),
+                        .None => Val.Null,
+                    }
+                    c.select_ids("SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND type = 'folder' AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?)", [idv(parent), txt(name), mac])?
+                }
+                let x = if existing.len() > 0 { existing[0] } else { c.import_node(.Folder, parent, name, sealed)? }
+                folders.insert(key, x)
+                x
+            }
+        }
+        parent = id
+    }
+    parent
+}
+
+fn Container.import_node(mut c: Container, kind: NodeKind, parent: Id, name: str, sealed: bool) -> Id needs { Native } fails { Error } {
+    let id = c.sources.next_id()?
+    c.check_create(id, parent, name, sealed)?
+    let now = c.now()
+    c.apply_create(id, kind, parent, name, sealed, now)?
+    id
+}
+
+fn Container.imported_file(mut c: Container, parent: Id, name: str, sealed: bool) -> Option<Id> needs { Native } fails { Error } {
+    check_name(name)? // INVALID_NAME
+    let folder = c.existing(parent)? // NOT_FOUND
+    if folder.kind == .File { fail err(.NotAFolder, "node ${parent.hex()} is a file") }
+    if c.in_trash(parent)? { fail err(.InTrash, "the parent is in the trash") }
+    // no node is the root's sibling: nothing in parent is excepted
+    c.key_for_name(sealed, parent, sealed, Id.root())? // NOT_ENCRYPTED, LOCKED
+    let mac = match c.name_mac(name) {
+        .Some(m) => Val.Blob(m),
+        .None => Val.Null,
+    }
+    let found = c.select_ids("SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND type = 'file' AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?)", [idv(parent), txt(name), mac])?
+    if found.len() > 0 { return Option<Id>.Some(found[0]) }
+    Option<Id>.None
+}
+
+fn Container.write_item(mut c: Container, file: Id, item: ImportItem, o: VersionOptions) needs { Native } fails { Error } {
+    // small content is read before the checks, large content by them (twice: to hash it, then to store it)
+    let src = if item.size <= c.info.chunk_size { Source.Bytes(read_item(item)?) } else { Source.Item(item.clone()) }
+    let vid = c.sources.next_id()?
+    let now = c.now()
+    let p = c.check_write(vid, file, .None, o, src, now)?
+    c.apply_write(p, src)?
+}
+
+// ---------------------------------------------------------------------------
+// Clean copies
+
+/// Writes a copy to share at path: without the trash, deleted versions,
+/// container signatures, tombstones and derived data, and without the
+/// previous versions unless history (R11).
+pub fn Container.clean_copy(mut c: Container, path: str, history: bool) needs { Native } fails { Error } {
+    c.enter()?
+    if c.db.in_transaction() { fail invalid_argument("make a clean copy outside a transaction") }
+    let p = path_bytes(path)
+    let rc = Native.create_new(p) // the name is ours from now on
+    if rc != 0 { fail os_error("create", p, rc.to_i64()) }
+    let random: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    random_fill(mut random)?
+    let temporary = "${path}.${hex(random)}.tmp"
+    c.write_clean_copy(temporary, history) catch { e => {
+        remove_database_files(path_bytes(temporary))
+        let _ = Native.remove(p)
+        fail e
+    } }
+    rename_path(path_bytes(temporary), p) catch { e => {
+        remove_database_files(path_bytes(temporary))
+        let _ = Native.remove(p)
+        fail e
+    } }
+}
+
+fn Container.write_clean_copy(mut c: Container, temporary: str, history: bool) needs { Native } fails { Error } {
+    let _ = c.db.run("VACUUM INTO ?", [txt(temporary)])?
+    let k = connect_copy(c, temporary)?
+    defer k.close()
+    let began = k.begin(true)?
+    clean(mut k, history) catch { e => {
+        k.abort(began)
+        fail e
+    } }
+    k.finish(began)?
+    // the copy drew from the same sources
+    c.sources = k.sources.clone()
+    k.db.exec("VACUUM")?
+}
+
+fn clean(mut c: Container, history: bool) needs { Native } fails { Error } {
+    // the trash goes as a whole, also what was protected inside it
+    let protected = c.select_ids("SELECT id FROM nodes WHERE is_deletable = 0", [])?
+    let _ = c.db.run("UPDATE nodes SET is_deletable = 1 WHERE is_deletable = 0", [])?
+    let _ = c.db.run("DELETE FROM nodes WHERE deleted_at IS NOT NULL", [])?
+    for id in protected { let _ = c.db.run("UPDATE nodes SET is_deletable = 0 WHERE id = ?", [idv(id)])? }
+    for file in c.select_ids("SELECT id FROM nodes WHERE type = 'file' ORDER BY id", [])? {
+        let gone: Vec<str> = []
+        for r in c.db.rows("SELECT v.id FROM versions v JOIN nodes n ON n.id = v.node_id WHERE v.node_id = ? AND (v.deleted_at IS NOT NULL OR (? AND v.id IS NOT n.head_version_id))", [idv(file), flag(!history)])? {
+            gone.push(hex(r[0].bytes()?))
+        }
+        c.remove_versions(file, gone)?
+    }
+    let _ = c.db.run("DELETE FROM signatures WHERE scope = 'container'", [])?
+    let _ = c.db.run("DELETE FROM tombstones", [])?
+    let _ = c.db.run("DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)", [])?
+    // derived data may hold text of what a clean copy leaves out (R11); virtual tables first, with their shadow tables
+    loop {
+        let .Some(row) = c.db.row("SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'cache\\_%' ESCAPE '\\' ORDER BY sql NOT LIKE 'CREATE VIRTUAL%', name LIMIT 1", [])? else { break }
+        let name = row[0].text()?
+        c.db.exec("DROP TABLE \"${replace_all(name, "\"", "\"\"")}\"")?
+    }
+    let id = c.sources.next_id()?
+    let _ = c.db.run("UPDATE meta SET value = ? WHERE key = 'container_id'", [txt(id.uuid())])?
+}
+
+/// s with every from replaced by to.
+pub fn replace_all(s: str, from: str, to: str) -> str {
+    let b = std.bytes.of_str(s)
+    let f = std.bytes.of_str(from)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len() {
+        if f.len() > 0 && i + f.len() <= b.len() && b[i..(i + f.len())] == f {
+            for x in std.bytes.of_str(to) { out.push(x) }
+            i = i + f.len()
+        } else {
+            out.push(b[i])
+            i = i + 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}

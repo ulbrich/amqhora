@@ -1095,9 +1095,9 @@ definition differs from this text, a library drops and rebuilds it.
   date row by row, as above, whenever `data_version` shows that another
   connection committed; nothing else writes the private index, so it is
   never rebuilt. `refresh` brings it up to date; `drop` fails as every
-  write does. All six SQLite builds (modernc, rusqlite bundled, sqlite-jdbc,
-  Dart's `sqlite3`, exqlite's bundled SQLite, Node.js's `node:sqlite`) have
-  FTS5, and it works under the settings of R10.
+  write does. All seven SQLite builds (modernc, rusqlite bundled, sqlite-jdbc,
+  Dart's `sqlite3`, exqlite's bundled SQLite, Node.js's `node:sqlite`, the
+  amalgamation the Blood library compiles in) have FTS5, and it works under the settings of R10.
 
 The Lean model treats search as a read, like a byte range, with a simple
 reference matcher: a query of plain ASCII words matches a node whose name,
@@ -1110,7 +1110,7 @@ damage the index with SQL to check that it is rebuilt.
 
 ### 3.1 Operations
 
-✅ implemented in Dart, Go, Rust, Kotlin, Elixir and TypeScript and covered by the conformance tests (or, where
+✅ implemented in Dart, Go, Rust, Kotlin, Elixir, TypeScript and Blood and covered by the conformance tests (or, where
 the row says so, by unit tests); 📐 designed in this document, not implemented. The Status column and the notes on
 tests report the implementations (8.6) and are informative; the operations and what the rows say they do are
 normative.
@@ -1664,7 +1664,7 @@ and `create_file` in every library), which runs in the transaction that
 makes the version, after it, so that the app's
 rows and the version commit together or not at all. The callback's
 statements bypass the library's checks, so each library holds them to one
-line, the same in all six:
+line, the same in all seven:
 
 - exactly one statement per call, refused before anything after the first
   statement is compiled (compiling a `PRAGMA` already applies it), and
@@ -2056,7 +2056,7 @@ MUST pass the suite.
 
 ```mermaid
 flowchart LR
-  p["Proposal<br/>(SPECIFICATION.md)"] --> l["Lean model<br/>+ proofs"] --> t["Generated tests"] --> i["Dart, Go, Rust, Kotlin,<br/>Elixir and TypeScript pass"] --> r["Release"]
+  p["Proposal<br/>(SPECIFICATION.md)"] --> l["Lean model<br/>+ proofs"] --> t["Generated tests"] --> i["Dart, Go, Rust, Kotlin,<br/>Elixir, TypeScript and Blood pass"] --> r["Release"]
 ```
 
 The format is versioned (`meta.format_version`, `PRAGMA user_version`, 2.8);
@@ -2074,8 +2074,9 @@ appendix D lists the drafts.
 | Kotlin | A library for the JVM (built with JDK 21, runs on Java 17, so Android can use it). Uses `org.xerial:sqlite-jdbc` through plain JDBC with the SQLite it bundles, Bouncy Castle for Argon2id, Ed25519 signing, ChaCha20-Poly1305, HMAC and HKDF, plus hand-written HChaCha20 (for XChaCha20-Poly1305) and Ed25519 verification. Synchronous. Sets the `sqlite3_limit()` values of R10 and, in place of `SQLITE_DBCONFIG_DEFENSIVE`, which sqlite-jdbc cannot set, `cell_size_check` and `mmap_size = 0` (below) |
 | Elixir | For apps on the BEAM, Phoenix among them, and for Ecto on the container's file (`Amqhora.Ecto`, with `ecto_sqlite3` as an optional dependency). Uses `exqlite` with the SQLite it bundles (3.55), the driver under `ecto_sqlite3`, so that the library and Ecto share one copy of SQLite; Erlang's `:crypto` (OpenSSL) for HMAC, HKDF, ChaCha20-Poly1305 and Ed25519, HChaCha20 written in Elixir (for XChaCha20-Poly1305), and a NIF with the reference implementation of Argon2id, so building needs a C compiler. An open container is a process that owns its connection; calls are synchronous for the caller. Sets `SQLITE_DBCONFIG_DEFENSIVE` and the `sqlite3_limit()` values of R10 through a SQLite extension of its own, and `cell_size_check` and `mmap_size = 0` (below) |
 | TypeScript | For Node.js 26 or later: command-line tools, servers and Electron-style desktop apps, not the web. Uses Node's built-in `node:sqlite` and `node:crypto` (XChaCha20-Poly1305, Argon2id, HKDF, HMAC, Ed25519), so it has no runtime dependency and no native add-on. Synchronous like `node:sqlite`; `AsyncContainer` runs a container on a worker thread and offers the same operations as promises |
+| Blood | 📐 Experimental, because Blood is a pre-alpha language (toolchain 0.0.25). Uses the SQLite 3.54.1 amalgamation, compiled in with a small C layer of its own (`csrc/amqhora_native.c`) that also holds the authorizer of the write callback and the busy handler, and Blood's standard library for SHA-256, HMAC, HKDF, XChaCha20-Poly1305, Argon2id and Ed25519, with an Ed25519 verifier of its own for the keys of mixed order that strict verification accepts (section 2.10). Synchronous. Sets `SQLITE_DBCONFIG_DEFENSIVE` and the `sqlite3_limit()` values of R10 |
 
-**What `open` sets for R10.1 in each library.** Rust and Go apply both
+**What `open` sets for R10.1 in each library.** Rust, Go and Blood apply both
 `SQLITE_DBCONFIG_DEFENSIVE` and `sqlite3_limit()`, and so does TypeScript,
 through the options `defensive` and `limits` of `node:sqlite`. Elixir applies
 both through a small SQLite extension of its own (`c_src/amqhora_sqlite.c`),
@@ -2096,20 +2097,20 @@ line of defence against a bug in the library's own SQL (`TODO.md`).
 Work proceeds in vertical slices, each complete in Lean, tests and every
 implementation before the next.
 
-| Slice | Lean model | Proofs | Conformance tests | Dart | Go | Rust | Kotlin | Elixir | TypeScript |
-|---|---|---|---|---|---|---|---|---|---|
-| Folder tree and app properties | ✅ | Partly | 276 cases, 11,025 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Versions and content | ✅ | Partly | 232 cases, 9,114 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Version trash, pruning, emptying the trash | ✅ | Partly | 216 cases, 8,270 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 162 cases, 8,493 steps (6 of them on metadata) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 118 cases, 4,572 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Copies | ✅ | Partly | 107 cases, 4,595 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Signatures (Ed25519) | ✅ | Partly | 108 cases, 4,119 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Metadata: node properties, extension tables, search (2.8, 2.14) | ✅ | Partly | 115 cases, 4,270 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 242 cases, 783 steps (147 ZIP imports, 53 SQLite Archive imports, 11 folder imports, 31 exports) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Opening damaged and foreign files (R8–R10, R12) | Setup as model operations | | 104 cases, 357 steps (51 `NOT_A_CONTAINER`, 8 `CORRUPT`, 5 `UNSUPPORTED_VERSION`, 40 that open) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Cryptographic vectors (`crypto.json`) | | | 3 Ed25519, 27 Ed25519 verification, 2 HMAC, 1 HKDF, 1 XChaCha20-Poly1305, 2 Argon2id | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Slice | Lean model | Proofs | Conformance tests | Dart | Go | Rust | Kotlin | Elixir | TypeScript | Blood |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Folder tree and app properties | ✅ | Partly | 276 cases, 11,025 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Versions and content | ✅ | Partly | 232 cases, 9,114 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Version trash, pruning, emptying the trash | ✅ | Partly | 216 cases, 8,270 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 162 cases, 8,493 steps (6 of them on metadata) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 118 cases, 4,572 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Copies | ✅ | Partly | 107 cases, 4,595 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Signatures (Ed25519) | ✅ | Partly | 108 cases, 4,119 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Metadata: node properties, extension tables, search (2.8, 2.14) | ✅ | Partly | 115 cases, 4,270 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Exchange: ZIP, SQLite Archive, folder (2.13) | Imports as model operations | | 242 cases, 783 steps (147 ZIP imports, 53 SQLite Archive imports, 11 folder imports, 31 exports) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Opening damaged and foreign files (R8–R10, R12) | Setup as model operations | | 104 cases, 357 steps (51 `NOT_A_CONTAINER`, 8 `CORRUPT`, 5 `UNSUPPORTED_VERSION`, 40 that open) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Cryptographic vectors (`crypto.json`) | | | 3 Ed25519, 27 Ed25519 verification, 2 HMAC, 1 HKDF, 1 XChaCha20-Poly1305, 2 Argon2id | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 
 The web is not supported: a browser cannot edit a user's file in place, the
 Dart library relies on `dart:io` and native libraries, and the TypeScript

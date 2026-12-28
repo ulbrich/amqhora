@@ -1,0 +1,158 @@
+namespace amqhora
+
+// Copies (SPECIFICATION 2.12): a file, or a folder with what is inside it,
+// copied into a folder as new nodes without history.
+
+struct Copied {
+    node: Node
+    id: Id
+    version: Option<Id>
+    previews: Vec<Preview>
+}
+
+/// The node and everything below it that is not soft-deleted, parents
+/// first, children by ID; a walk without recursion, since an untrusted tree
+/// may be deep or loop (CORRUPT).
+fn Container.copy_plan(mut c: Container, id: Id) -> Vec<Node> needs { Native } fails { Error } {
+    let plan: Vec<Node> = []
+    let seen: Map<str, bool> = Map.new()
+    let todo: Vec<Id> = [id]
+    while todo.len() > 0 {
+        let next = todo.pop() ?? Id.root()
+        if seen.contains(next.hex()) { fail err(.Corrupt, "node ${next.hex()} is inside itself") }
+        seen.insert(next.hex(), true)
+        plan.push(c.existing(next)?)
+        let children = c.select_ids("SELECT id FROM nodes WHERE parent_id = ? AND deleted_at IS NULL ORDER BY id", [idv(next)])?
+        // the first child on top
+        let i = children.len()
+        while i > 0 {
+            i = i - 1
+            todo.push(children[i])
+        }
+    }
+    plan
+}
+
+fn Container.check_fresh(mut c: Container, fresh: [Id]) needs { Native } fails { Error } {
+    let seen: Map<str, bool> = Map.new()
+    for id in fresh {
+        if seen.contains(id.hex()) { fail err(.IdTaken, "ID ${id.hex()} is used twice") }
+        seen.insert(id.hex(), true)
+    }
+    for id in fresh {
+        if c.db.flag("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1) OR EXISTS (SELECT 1 FROM versions WHERE id = ?1) OR EXISTS (SELECT 1 FROM signatures WHERE id = ?1) OR EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?1)", [idv(id)])? {
+            fail err(.IdTaken, "ID ${id.hex()} is in use")
+        }
+    }
+    for id in fresh {
+        if c.db.flag("SELECT EXISTS (SELECT 1 FROM tombstones WHERE id = ?)", [idv(id)])? { fail err(.HardDeleted, "ID ${id.hex()} belonged to a purged node or version") }
+    }
+}
+
+fn plan_height(plan: [Copied]) -> i64 {
+    let level: Map<str, i64> = Map.new()
+    level.insert(plan[0].node.id.hex(), 0)
+    let h = 0i64
+    for k in 1..plan.len() {
+        let parent = match plan[k].node.parent {
+            .Some(p) => p.hex(),
+            .None => "",
+        }
+        let l = (level.lookup(parent) ?? 0) + 1
+        level.insert(plan[k].node.id.hex(), l)
+        if l > h { h = l }
+    }
+    h
+}
+
+fn Container.check_copy(mut c: Container, id: Id, into: Id, name: Option<str>) -> Vec<Copied> needs { Native } fails { Error } {
+    let n = c.existing(id)? // NOT_FOUND
+    if n.kind == .Root { fail err(.IsRoot, "the root cannot be copied") }
+    let p = c.existing(into)? // NOT_FOUND
+    if p.kind == .File { fail err(.NotAFolder, "node ${into.hex()} is a file") }
+    // the order of the specification: a node, then its new version's ID
+    let plan: Vec<Copied> = []
+    let fresh: Vec<Id> = []
+    for m in c.copy_plan(id)? {
+        let nid = c.sources.next_id()?
+        fresh.push(nid)
+        let version: Option<Id> = .None
+        if m.head is .Some(_) {
+            let v = c.sources.next_id()?
+            fresh.push(v)
+            version = .Some(v)
+        }
+        plan.push(Copied { node: m.clone(), id: nid, version, previews: [] })
+    }
+    c.check_fresh(fresh)? // ID_TAKEN, HARD_DELETED
+    if name is .Some(x) { check_name(x)? } // INVALID_NAME
+    for t in [id, into] {
+        if c.in_trash(t)? { fail err(.InTrash, "the node or the folder is in the trash") }
+    }
+    let top = plan[0].id
+    let needs_key = false
+    for e in plan {
+        if e.node.name_sealed || c.db.flag("SELECT EXISTS (SELECT 1 FROM previews WHERE node_id = ? AND encryption IS NOT NULL)", [idv(e.node.id)])? {
+            needs_key = true
+            break
+        }
+    }
+    if needs_key { c.require_key()? } // NOT_ENCRYPTED, LOCKED
+    c.key_for_name(false, into, n.name_sealed, top)? // NOT_ENCRYPTED, LOCKED
+    let (plain, mac) = match name {
+        .Some(x) => (Option<str>.Some(x.clone()), c.name_mac(x)),
+        .None => c.own_name(n),
+    }
+    if c.name_taken(into, plain, mac, top)? { fail err(.NameTaken, "the name exists in ${into.hex()}") }
+    if c.depth(into)? + 1 + plan_height(plan) > MAX_DEPTH { fail err(.NestedTooDeep, "the copy would be more than ${MAX_DEPTH} levels deep") }
+    // what the writes copy: the previews, opened (CORRUPT if one does not)
+    for k in 0..plan.len() {
+        let shown: Vec<Preview> = []
+        for q in c.preview_rows(plan[k].node.id)? {
+            let image = c.preview_image_of(q)?
+            shown.push(Preview { node: q.node, max_px: q.max_px, media_type: q.media_type.clone(), image, created_at: q.created_at, sealed: q.sealed })
+        }
+        plan[k].previews = shown
+    }
+    plan
+}
+
+fn Container.copy_node(mut c: Container, e: Copied, parent: Id, name: str, now: i64) needs { Native } fails { Error } {
+    let m = e.node
+    let (value, mac) = c.stored_name(e.id, name, m.name_sealed)?
+    let _ = c.db.run("INSERT INTO nodes (id, parent_id, type, name, name_mac, role, keep_copies, is_deletable, created_at, updated_at, changed_at) SELECT ?, ?, type, ?, ?, role, keep_copies, is_deletable, ?, ?, ? FROM nodes WHERE id = ?", [idv(e.id), idv(parent), value, mac, .Int(now), .Int(now), .Int(now), idv(m.id)])?
+    if e.version is .Some(v) {
+        let .Some(head) = m.head else { fail err(.Corrupt, "a copied file has no current version") }
+        let _ = c.db.run("INSERT INTO versions (id, node_id, version, blob_hash, media_type, created_at) SELECT ?, ?, '1', blob_hash, media_type, ? FROM versions WHERE id = ?", [idv(v), idv(e.id), .Int(now), idv(head)])?
+        let _ = c.db.run("UPDATE nodes SET head_version_id = ? WHERE id = ?", [idv(v), idv(e.id)])?
+    }
+    // after the version: a read-only file takes none
+    if !m.is_writable { let _ = c.db.run("UPDATE nodes SET is_writable = 0 WHERE id = ?", [idv(e.id)])? }
+    let _ = c.db.run("INSERT INTO node_properties (node_id, key, value) SELECT ?, key, value FROM node_properties WHERE node_id = ?", [idv(e.id), idv(m.id)])?
+    for q in e.previews { c.insert_preview(e.id, q.max_px, q.media_type, q.image, q.sealed, now)? }
+}
+
+/// Copies a node, and what is inside a folder, into a folder; the new node's ID.
+pub fn Container.copy_to(mut c: Container, id: Id, into: Id, name: Option<str>) -> Id needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let plan = c.check_copy(id, into, name)?
+    let new_ids: Map<str, Id> = Map.new()
+    for e in plan { new_ids.insert(e.node.id.hex(), e.id) }
+    for e in plan {
+        let parent: Option<Id> = match e.node.parent {
+            .Some(p) => new_ids.lookup(p.hex()),
+            .None => .None,
+        }
+        let new_name = e.node.name.clone()
+        if e.node.id == id {
+            parent = .Some(into)
+            if name is .Some(x) { new_name = x.clone() }
+        }
+        let .Some(pp) = parent else { fail err(.Corrupt, "a copied node has no parent") }
+        c.copy_node(e, pp, new_name, now)?
+    }
+    c.finish(began)?
+    plan[0].id
+}

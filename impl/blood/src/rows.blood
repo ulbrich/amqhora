@@ -1,0 +1,240 @@
+namespace amqhora
+
+// The domain of the core tables' columns, as the schema's CHECK constraints
+// state it. SQLite skips CHECK constraints on a connection opened read-only
+// (SPECIFICATION R10), so a damaged file can hand any value to a read: each
+// row is checked where it is decoded, and a value outside its domain is
+// CORRUPT, never handed on as if it were valid.
+
+const MAX_CHUNK_BYTES: i64 = 67108864
+const SEALING: str = "xchacha20poly1305"
+
+fn damaged(what: str) -> Error {
+    err(.Corrupt, "${what} is outside the schema's domain")
+}
+
+/// The length in bytes of text or a BLOB; -1 otherwise.
+fn byte_len(v: Val) -> i64 {
+    match v {
+        .Text(b) => b.len().to_i64(),
+        .Blob(b) => b.len().to_i64(),
+        _ => -1,
+    }
+}
+
+fn blob_of_len(v: Val, n: u64) -> bool {
+    match v {
+        .Blob(b) => b.len() == n,
+        _ => false,
+    }
+}
+
+fn optional_id(v: Val) -> bool {
+    v is .Null || blob_of_len(v, 16)
+}
+
+/// The bytes of text or a BLOB as text, `.None` for anything else.
+fn text_is(v: Val, s: str) -> bool {
+    match v {
+        .Text(b) => b == std.bytes.of_str(s),
+        .Blob(b) => b == std.bytes.of_str(s),
+        _ => false,
+    }
+}
+
+fn raw(v: Val) -> Vec<u8> {
+    match v {
+        .Text(b) => b.clone(),
+        .Blob(b) => b.clone(),
+        _ => [],
+    }
+}
+
+fn is_bool(v: Val) -> bool {
+    match v {
+        .Int(n) => n == 0 || n == 1,
+        _ => false,
+    }
+}
+
+fn is_nonneg_int(v: Val) -> bool {
+    match v {
+        .Int(n) => n >= 0,
+        _ => false,
+    }
+}
+
+fn int_is(v: Val, k: i64) -> bool {
+    match v {
+        .Int(n) => n == k,
+        _ => false,
+    }
+}
+
+fn is_stored_name(name: [u8]) -> bool {
+    if name.len() < 1 || name.len() > 255 { return false }
+    if name.len() == 1 && name[0] == 0x2e { return false }
+    if name.len() == 2 && name[0] == 0x2e && name[1] == 0x2e { return false }
+    for b in name {
+        if b == 0x2f || b < 0x20 || b == 0x7f { return false }
+    }
+    true
+}
+
+/// A node's columns: id, parent, type, name, typeof(name), name_mac, head,
+/// is_writable, is_deletable, keep_copies, deleted_at.
+pub fn check_node(id: Val, parent: Val, kind: Val, name: Val, name_type: Val, name_mac: Val, head: Val, writable: Val, deletable: Val, keep: Val, deleted_at: Val) fails { Error } {
+    if !blob_of_len(id, 16) || !optional_id(parent) || !optional_id(head) { fail damaged("a node's ID") }
+    let is_root = text_is(kind, "root")
+    let is_folder = text_is(kind, "folder")
+    let is_file = text_is(kind, "file")
+    if !is_root && !is_folder && !is_file { fail damaged("a node's type") }
+    if is_root != (parent is .Null) { fail damaged("a node's parent") }
+    if !is_bool(writable) || !is_bool(deletable) { fail damaged("a node's flag") }
+    if !(keep is .Null) && !is_nonneg_int(keep) { fail damaged("a node's keep_copies") }
+    if !is_file && (!(head is .Null) || !int_is(keep, 0)) { fail damaged("a folder's head or keep_copies") }
+    if is_root {
+        if !text_is(name_type, "text") || byte_len(name) != 0 || !(deleted_at is .Null) { fail damaged("the root's row") }
+        return
+    }
+    if text_is(name_type, "text") {
+        if !is_stored_name(raw(name)) || !(name_mac is .Null) { fail damaged("a node's name") }
+    } else if !text_is(name_type, "blob") || !blob_of_len(name_mac, 32) {
+        fail damaged("a node's name")
+    }
+}
+
+fn is_stored_label(v: [u8]) -> bool {
+    if v.len() == 0 || v.len() > 255 { return false }
+    if v[0] < 0x31 || v[0] > 0x39 { return false }
+    for i in 0..v.len() {
+        let c = v[i]
+        if c != 0x2e && (c < 0x30 || c > 0x39) { return false }
+        if c == 0x2e {
+            if i + 1 == v.len() { return false }
+            if v[i + 1] == 0x2e || v[i + 1] == 0x30 { return false }
+        }
+    }
+    true
+}
+
+fn is_ascii_alnum(c: u8) -> bool {
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a)
+}
+
+fn is_stored_media_type(m: [u8]) -> bool {
+    if m.len() > 255 || m.len() == 0 || !is_ascii_alnum(m[0]) { return false }
+    let i = 1u64
+    while i + 1 < m.len() {
+        if m[i] == 0x2f && is_ascii_alnum(m[i + 1]) { return true }
+        i = i + 1
+    }
+    false
+}
+
+fn is_note(v: Val, kind: Val, max: i64) -> bool {
+    if text_is(kind, "null") || text_is(kind, "blob") { return true }
+    text_is(kind, "text") && byte_len(v) <= max
+}
+
+/// A version's columns: id, node, parent, version, blob_hash, media_type,
+/// comment, typeof(comment), created_by, typeof(created_by).
+pub fn check_version(id: Val, node: Val, parent: Val, label: Val, hash: Val, media_type: Val, comment: Val, comment_type: Val, created_by: Val, created_by_type: Val) fails { Error } {
+    if !blob_of_len(id, 16) || !blob_of_len(node, 16) || !optional_id(parent) { fail damaged("a version's ID") }
+    if !blob_of_len(hash, 32) { fail damaged("a version's hash") }
+    if label is .Null || !is_stored_label(raw(label)) { fail damaged("a version string") }
+    if media_type is .Null || !is_stored_media_type(raw(media_type)) { fail damaged("a version's media type") }
+    if !is_note(comment, comment_type, MAX_COMMENT_BYTES.to_i64()) { fail damaged("a version's comment") }
+    if !is_note(created_by, created_by_type, MAX_CREATED_BY_BYTES.to_i64()) { fail damaged("a version's author") }
+}
+
+pub fn check_blob(hash: Val, size: Val, compression: Val, encryption: Val) fails { Error } {
+    if !blob_of_len(hash, 32) { fail damaged("a blob's hash") }
+    if !is_nonneg_int(size) { fail damaged("a blob's size") }
+    if !(compression is .Null) && !text_is(compression, "deflate") { fail damaged("a blob's compression") }
+    if !(encryption is .Null) && !text_is(encryption, SEALING) { fail damaged("a blob's encryption") }
+}
+
+pub fn check_chunk(seq: Val, size: Val) fails { Error } {
+    if !is_nonneg_int(seq) { fail damaged("a chunk's number") }
+    let ok = match size {
+        .Int(n) => n >= 1 && n <= MAX_CHUNK_BYTES,
+        _ => false,
+    }
+    if !ok { fail damaged("a chunk's size") }
+}
+
+pub fn check_property(key: Val, value: Val, value_is_text: bool) fails { Error } {
+    let n = byte_len(key)
+    if n < 1 || n > MAX_PROPERTY_KEY_BYTES.to_i64() { fail damaged("a property's key") }
+    if value_is_text && byte_len(value) > MAX_PROPERTY_VALUE_BYTES.to_i64() { fail damaged("a property's value") }
+}
+
+pub fn check_preview(max_px: Val, media_type: Val, encryption: Val) fails { Error } {
+    let ok = match max_px {
+        .Int(n) => n >= 16 && n <= 4096,
+        _ => false,
+    }
+    if !ok { fail damaged("a preview's size") }
+    if !text_is(media_type, "image/png") && !text_is(media_type, "image/jpeg") && !text_is(media_type, "image/webp") {
+        fail damaged("a preview's media type")
+    }
+    if !(encryption is .Null) && !text_is(encryption, SEALING) { fail damaged("a preview's encryption") }
+}
+
+pub fn check_signature(id: Val, scope: Val, version: Val, scheme: Val, signer: Val, public_key: Val, signature: Val) fails { Error } {
+    if !blob_of_len(id, 16) || !optional_id(version) { fail damaged("a signature's ID") }
+    let is_version = text_is(scope, "version")
+    if !is_version && !text_is(scope, "container") { fail damaged("a signature's scope") }
+    let ed = text_is(scheme, "ed25519")
+    if !ed && !text_is(scheme, "cms") { fail damaged("a signature's scheme") }
+    if is_version != !(version is .Null) { fail damaged("a signature's version") }
+    if ed && (!blob_of_len(public_key, 32) || !blob_of_len(signature, 64)) { fail damaged("an Ed25519 signature") }
+    if !(signer is .Null) && byte_len(signer) > 1024 { fail damaged("a signer") }
+}
+
+pub fn check_tombstone(id: Val, kind: Val, node: Val, version: Val) fails { Error } {
+    if !blob_of_len(id, 16) { fail damaged("a tombstone's ID") }
+    if text_is(kind, "node") {
+        if !(node is .Null) || !(version is .Null) { fail damaged("a node tombstone") }
+    } else if text_is(kind, "version") {
+        if !blob_of_len(node, 16) || version is .Null { fail damaged("a version tombstone") }
+    } else {
+        fail damaged("a tombstone's kind")
+    }
+}
+
+/// Whether a name is `x_` or `cache_` followed by one or more of a-z, 0-9 and _.
+pub fn is_extension_name(n: [u8]) -> bool {
+    let start = if n.len() >= 2 && n[0] == 0x78 && n[1] == 0x5f { 2u64 }
+        else if n.len() >= 6 && n[0..6].to_vec() == std.bytes.of_str("cache_") { 6u64 }
+        else { return false }
+    if n.len() == start { return false }
+    for c in n[start..] {
+        if !((c >= 0x61 && c <= 0x7a) || (c >= 0x30 && c <= 0x39) || c == 0x5f) { return false }
+    }
+    true
+}
+
+pub fn check_extension(name: Val, purpose: Val, owner: Val) fails { Error } {
+    if !is_extension_name(raw(name)) || byte_len(name) > 255 { fail damaged("an extension table's name") }
+    let p = byte_len(purpose)
+    if p < 1 || p > 65536 { fail damaged("an extension table's purpose") }
+    if !(owner is .Null) {
+        let o = byte_len(owner)
+        if o < 1 || o > 1024 { fail damaged("an extension table's owner") }
+    }
+}
+
+pub fn check_wrapping(id: Val, key_id: Val, kdf: Val, kdf_params: Val, label: Val) fails { Error } {
+    if !blob_of_len(id, 16) || !blob_of_len(key_id, 16) { fail damaged("a key wrapping's ID") }
+    let argon = text_is(kdf, "argon2id")
+    if !argon && !text_is(kdf, "raw") { fail damaged("a key wrapping's kdf") }
+    if argon != !(kdf_params is .Null) { fail damaged("a key wrapping's kdf_params") }
+    if !(label is .Null) && byte_len(label) > 1024 { fail damaged("a key wrapping's label") }
+}
+
+/// Whether an error is a broken CHECK constraint.
+pub fn is_check_failure(e: Error) -> bool {
+    e.kind is .Sqlite(c) && c == SQLITE_CONSTRAINT_CHECK
+}

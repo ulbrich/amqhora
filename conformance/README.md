@@ -71,7 +71,8 @@ To run a case:
    options: Rust `amqhora::testing` (the `testing` feature), Go
    `amqhoratest`, Dart `package:amqhora/testing.dart`, Kotlin
    `org.amqhora.testing`, Elixir `Amqhora.Testing`, TypeScript
-   `amqhora/testing`.
+   `amqhora/testing`; Blood, whose packages cannot hide a module, sets
+   the fields of `Sources` and calls `Container.dump`.
 3. Compare the result with `expect`: `"ok"`, or the error code
    (`NOT_FOUND`, `ID_TAKEN`, `HARD_DELETED`, `INVALID_NAME`, `NOT_A_FOLDER`,
    `IS_ROOT`, `NAME_TAKEN`, `CYCLE`, `IN_TRASH`, `NOT_IN_TRASH`,
@@ -137,7 +138,7 @@ A `read_range` step can expect `INVALID_RANGE`, which is not a code of SPECIFICA
 invalid-argument error (Go a plain error, not an `*Error`; Rust
 `Error::InvalidArgument`; Kotlin `InvalidArgumentException`; Dart a
 `RangeError`; Elixir an `ArgumentError`; TypeScript an
-`InvalidArgumentError`). `start` and `end` may be negative; Rust's `u64` cannot hold
+`InvalidArgumentError`; Blood an `Error` of kind `.InvalidArgument`). `start` and `end` may be negative; Rust's `u64` cannot hold
 that, so its runner passes `u64::MAX` instead, which lies past the end of any
 content.
 
@@ -311,14 +312,16 @@ errors of their own: `DAMAGED_ARCHIVE`, a
 damaged or unsupported archive (Go `ErrDamagedArchive`, Rust
 `Error::DamagedArchive`, Kotlin `DamagedArchiveException`, Dart
 `FormatException`, Elixir `Amqhora.DamagedArchiveError`, TypeScript
-`DamagedArchiveError`); `UNPORTABLE_NAME`, a name a folder export refuses (Go
+`DamagedArchiveError`, Blood the kind `.DamagedArchive`); `UNPORTABLE_NAME`, a name a folder export refuses (Go
 `ErrUnportableName`, Rust `Error::UnportableName`, Kotlin
 `UnportableNameException`, Dart a `FileSystemException`, Elixir
-`Amqhora.UnportableNameError`, TypeScript `UnportableNameError`); and
+`Amqhora.UnportableNameError`, TypeScript `UnportableNameError`, Blood
+`.UnportableName`); and
 `TOO_LARGE_FOR_ZIP`, an export a ZIP file without ZIP64 cannot hold (Go
 `ErrTooLargeForZIP`, Rust `Error::TooLargeForZip`, Kotlin
 `TooLargeForZipException`, Dart a `FileSystemException`, Elixir
-`Amqhora.TooLargeForZipError`, TypeScript `TooLargeForZipError`).
+`Amqhora.TooLargeForZipError`, TypeScript `TooLargeForZipError`, Blood
+`.TooLargeForZip`).
 
 ## `open.json`
 
@@ -364,7 +367,7 @@ To run a case:
 4. Run `check` with content (Go `Maintenance().Check(ctx, true)`; Rust,
    Kotlin and Dart with `CheckOptions` or the argument `content` set to
    true; Elixir `Maintenance.check(c, content: true)`, TypeScript
-   `maintenance.check({ content: true })`), take the kind of
+   `maintenance.check({ content: true })`, Blood `c.check(true)`), take the kind of
    each problem it reports, sort them by their bytes, and compare the list
    with `check` (empty for a healthy file). The details are not compared.
 5. Run the steps of `after` on the opened container as in the other files,

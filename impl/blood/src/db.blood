@@ -1,0 +1,415 @@
+namespace amqhora
+
+/// A value SQLite stores: NULL, an integer, a real, text (as its bytes, which
+/// a damaged file need not hold as UTF-8) or a BLOB.
+pub enum Val {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(Vec<u8>)
+    Blob(Vec<u8>)
+}
+
+/// Text as a value to bind.
+pub fn txt(s: str) -> Val { .Text(std.bytes.of_str(s)) }
+/// A BLOB as a value to bind.
+pub fn blob(b: [u8]) -> Val { .Blob(b.to_vec()) }
+/// An ID as a value to bind: its 16 bytes.
+pub fn idv(id: Id) -> Val { .Blob(id.bytes()) }
+/// An ID or NULL.
+pub fn idv_opt(id: Option<Id>) -> Val {
+    match id {
+        .Some(i) => idv(i),
+        .None => .Null,
+    }
+}
+/// Text or NULL.
+pub fn txt_opt(s: Option<str>) -> Val {
+    match s {
+        .Some(t) => txt(t),
+        .None => .Null,
+    }
+}
+/// A boolean as 1 or 0.
+pub fn flag(b: bool) -> Val { if b { .Int(1) } else { .Int(0) } }
+
+pub fn Val.is_null(v: Val) -> bool { v is .Null }
+
+/// The integer, 0 for NULL, the nearest integer for a real; CORRUPT for text and BLOBs.
+pub fn Val.int(v: Val) -> i64 fails { Error } {
+    match v {
+        .Int(n) => n,
+        .Null => 0,
+        .Real(f) => f.to_i64(),
+        _ => { fail err(.Corrupt, "a value is not a number") },
+    }
+}
+
+/// The integer or `.None` for NULL; CORRUPT for text and BLOBs.
+pub fn Val.int_opt(v: Val) -> Option<i64> fails { Error } {
+    match v {
+        .Null => .None,
+        .Int(n) => .Some(n),
+        .Real(f) => .Some(f.to_i64()),
+        _ => { fail err(.Corrupt, "a value is not a number") },
+    }
+}
+
+/// The bytes of text or a BLOB; empty for NULL; CORRUPT for numbers.
+pub fn Val.bytes(v: Val) -> Vec<u8> fails { Error } {
+    match v {
+        .Text(b) => b.clone(),
+        .Blob(b) => b.clone(),
+        .Null => [],
+        _ => { fail err(.Corrupt, "a value is not text or a BLOB") },
+    }
+}
+
+/// Text that must be valid UTF-8 (R10): CORRUPT otherwise, and for NULL or numbers.
+pub fn Val.text(v: Val) -> str fails { Error } {
+    match v {
+        .Text(b) => std.text.from_utf8_slice(b) catch { _ => { fail err(.Corrupt, "stored text is not valid UTF-8") } },
+        .Blob(b) => std.text.from_utf8_slice(b) catch { _ => { fail err(.Corrupt, "stored text is not valid UTF-8") } },
+        _ => { fail err(.Corrupt, "a value is not text") },
+    }
+}
+
+/// Text or `.None` for NULL.
+pub fn Val.text_opt(v: Val) -> Option<str> fails { Error } {
+    if v is .Null { return .None }
+    .Some(v.text()?)
+}
+
+/// The ID a stored BLOB holds: CORRUPT unless it is 16 bytes.
+pub fn Val.id(v: Val) -> Id fails { Error } {
+    match v {
+        .Blob(b) => Id.stored(b)?,
+        _ => { fail err(.Corrupt, "an ID is not a BLOB") },
+    }
+}
+
+pub fn Val.id_opt(v: Val) -> Option<Id> fails { Error } {
+    if v is .Null { return .None }
+    .Some(v.id()?)
+}
+
+/// Whether the value is true: a number other than 0.
+pub fn Val.truthy(v: Val) -> bool {
+    match v {
+        .Int(n) => n != 0,
+        .Real(f) => f != 0.0,
+        _ => false,
+    }
+}
+
+/// SQLite's typeof: "null", "integer", "real", "text" or "blob".
+pub fn Val.type_name(v: Val) -> str {
+    match v {
+        .Null => "null",
+        .Int(_) => "integer",
+        .Real(_) => "real",
+        .Text(_) => "text",
+        .Blob(_) => "blob",
+    }
+}
+
+pub fn Val.clone_val(v: Val) -> Val {
+    match v {
+        .Null => .Null,
+        .Int(n) => .Int(n),
+        .Real(f) => .Real(f),
+        .Text(b) => .Text(b.clone()),
+        .Blob(b) => .Blob(b.clone()),
+    }
+}
+
+/// SQLite's result codes this library names.
+pub const SQLITE_OK: i32 = 0
+pub const SQLITE_NOMEM: i32 = 7
+pub const SQLITE_ERROR: i32 = 1
+pub const SQLITE_BUSY: i32 = 5
+pub const SQLITE_READONLY: i32 = 8
+pub const SQLITE_INTERRUPT: i32 = 9
+pub const SQLITE_IOERR: i32 = 10
+pub const SQLITE_CORRUPT: i32 = 11
+pub const SQLITE_FULL: i32 = 13
+pub const SQLITE_CANTOPEN: i32 = 14
+pub const SQLITE_CONSTRAINT: i32 = 19
+pub const SQLITE_MISMATCH: i32 = 20
+pub const SQLITE_AUTH: i32 = 23
+pub const SQLITE_NOTADB: i32 = 26
+pub const SQLITE_ROW: i32 = 100
+pub const SQLITE_DONE: i32 = 101
+/// SQLITE_CONSTRAINT_CHECK: a broken CHECK constraint.
+pub const SQLITE_CONSTRAINT_CHECK: i32 = 275
+
+pub const OPEN_READONLY: i32 = 0x1
+pub const OPEN_READWRITE: i32 = 0x2
+pub const OPEN_CREATE: i32 = 0x4
+pub const OPEN_URI: i32 = 0x40
+pub const OPEN_MEMORY: i32 = 0x80
+pub const OPEN_NOMUTEX: i32 = 0x8000
+
+/// The primary result code of an extended one.
+pub fn primary(rc: i32) -> i32 { rc & 0xff }
+
+/// One connection with its prepared statements cached by their SQL.
+pub struct Db {
+    priv handle: u64
+    priv cache: Map<str, u64>
+    /// The connection's state in C: the guard of a write's callback and the busy handler (0: none).
+    priv conn: u64 = 0
+    /// Testing only: the statements left before one fails as SQLite would
+    /// (negative: none fails). The fault tests make every statement of an
+    /// operation fail in turn.
+    pub fault_in: i64 = -1
+}
+
+/// Opens a connection; on failure nothing stays open.
+pub fn Db.open(path: str, flags: i32) -> Db needs { Native } fails { Error } {
+    let out: Vec<u64> = [0]
+    let rc = Native.open(std.bytes.of_str(path), flags, mut out)
+    if rc != SQLITE_OK {
+        let message = if out[0] != 0 { message_of(out[0]) } else { "cannot open ${path}" }
+        if out[0] != 0 { let _ = Native.close(out[0]) }
+        fail Error { kind: .Sqlite(rc), message: message }
+    }
+    Db { handle: out[0], cache: Map.new() }
+}
+
+/// A connection that is already closed.
+pub fn Db.closed() -> Db { Db { handle: 0, cache: Map.new() } }
+
+/// Finalizes the statements and closes the connection.
+pub fn Db.close(mut db: Db) needs { Native } {
+    for st in db.cache.values_view() { let _ = Native.finalize(st) }
+    db.cache = Map.new()
+    if db.handle != 0 {
+        Native.conn_release(db.handle, db.conn)
+        db.conn = 0
+        let _ = Native.close(db.handle)
+        db.handle = 0
+    }
+}
+
+pub fn Db.handle(db: Db) -> u64 { db.handle }
+
+/// Gives the connection its state in C: the guard, off, and a busy handler that waits up to busy_ms.
+pub fn Db.install(mut db: Db, busy_ms: i32) needs { Native } fails { Error } {
+    let conn = Native.conn_install(db.handle, busy_ms)
+    if conn == 0 { fail Error { kind: .Sqlite(SQLITE_NOMEM), message: "out of memory" } }
+    db.conn = conn
+}
+
+/// The connection's state in C, for the guard.
+pub fn Db.conn(db: Db) -> u64 { db.conn }
+
+fn message_of(h: u64) -> str needs { Native } {
+    let n = Native.errmsg_len(h)
+    let buf: Vec<u8> = Vec.filled(n, 0)
+    Native.errmsg(h, mut buf)
+    std.text.from_utf8_lossy(buf)
+}
+
+/// The connection's last error as an [Error] with the code rc.
+pub fn Db.error(db: Db, rc: i32) -> Error needs { Native } {
+    Error { kind: .Sqlite(rc), message: message_of(db.handle) }
+}
+
+/// The testing fault: whether the next statement must fail.
+fn Db.injected(mut db: Db) -> bool {
+    if db.fault_in < 0 { return false }
+    if db.fault_in == 0 {
+        db.fault_in = -1
+        return true
+    }
+    db.fault_in -= 1
+    false
+}
+
+fn fault_error() -> Error {
+    Error { kind: .Sqlite(SQLITE_IOERR), message: "injected fault: disk I/O error" }
+}
+
+/// Runs statements without parameters, as SQLite's exec does.
+pub fn Db.exec(mut db: Db, sql: str) needs { Native } fails { Error } {
+    if db.injected() { fail fault_error() }
+    let rc = Native.exec(db.handle, std.bytes.of_str(sql))
+    if rc != SQLITE_OK { fail db.error(rc) }
+}
+
+/// The cached statement of sql, prepared on first use; reset and unbound.
+fn Db.cached(mut db: Db, sql: str) -> u64 needs { Native } fails { Error } {
+    if db.cache.lookup(sql) is .Some(st) { return st }
+    let out: Vec<u64> = [0, 0]
+    let rc = Native.prepare(db.handle, std.bytes.of_str(sql), 0, 1, mut out)
+    if rc != SQLITE_OK {
+        if out[0] != 0 { let _ = Native.finalize(out[0]) }
+        fail db.error(rc)
+    }
+    if out[0] == 0 { fail invalid_argument("no statement in ${sql}") }
+    db.cache.insert(sql.clone(), out[0])
+    out[0]
+}
+
+/// Prepares a statement of its own, not cached; the caller finalizes it.
+pub fn Db.prepare(mut db: Db, sql: str) -> u64 needs { Native } fails { Error } {
+    let out: Vec<u64> = [0, 0]
+    let rc = Native.prepare(db.handle, std.bytes.of_str(sql), 0, 0, mut out)
+    if rc != SQLITE_OK {
+        if out[0] != 0 { let _ = Native.finalize(out[0]) }
+        fail db.error(rc)
+    }
+    if out[0] == 0 { fail invalid_argument("no statement in ${sql}") }
+    out[0]
+}
+
+/// Binds the parameters, 1 to n.
+pub fn Db.bind(db: Db, st: u64, params: [Val]) needs { Native } fails { Error } {
+    for i in 0..params.len() {
+        let k = (i + 1).to_i32()
+        let rc = match params[i] {
+            .Null => Native.bind_null(st, k),
+            .Int(n) => Native.bind_int64(st, k, n),
+            .Real(f) => Native.bind_double(st, k, f),
+            .Text(b) => Native.bind_text(st, k, b),
+            .Blob(b) => Native.bind_blob(st, k, b),
+        }
+        if rc != SQLITE_OK { fail db.error(rc) }
+    }
+}
+
+/// Column i of the current row.
+pub fn column(st: u64, i: i32) -> Val needs { Native } {
+    match Native.column_type(st, i) {
+        1 => .Int(Native.column_int64(st, i)),
+        2 => .Real(Native.column_double(st, i)),
+        3 => {
+            let n = Native.column_len(st, i, 1)
+            let buf: Vec<u8> = Vec.filled(n, 0)
+            Native.column_copy(st, i, 1, mut buf)
+            .Text(buf)
+        }
+        4 => {
+            let n = Native.column_len(st, i, 0)
+            let buf: Vec<u8> = Vec.filled(n, 0)
+            Native.column_copy(st, i, 0, mut buf)
+            .Blob(buf)
+        }
+        _ => .Null,
+    }
+}
+
+/// The current row of a statement.
+pub fn row_of(st: u64) -> Vec<Val> needs { Native } {
+    let n = Native.column_count(st)
+    let out = Vec.with_capacity<Val>(n.to_u64())
+    for i in 0..n { out.push(column(st, i)) }
+    out
+}
+
+/// Steps a statement once: `.Some(row)` or `.None` at the end.
+pub fn Db.step(db: Db, st: u64) -> Option<Vec<Val>> needs { Native } fails { Error } {
+    let rc = Native.step(st)
+    if rc == SQLITE_ROW { return .Some(row_of(st)) }
+    if rc == SQLITE_DONE { return .None }
+    let e = db.error(rc)
+    let _ = Native.reset(st)
+    fail e
+}
+
+/// Every row of one statement.
+pub fn Db.rows(mut db: Db, sql: str, params: [Val]) -> Vec<Vec<Val>> needs { Native } fails { Error } {
+    if db.injected() { fail fault_error() }
+    let st = db.cached(sql)?
+    defer reset_unbind(st)
+    db.bind(st, params)?
+    let out: Vec<Vec<Val>> = []
+    loop {
+        let rc = Native.step(st)
+        if rc == SQLITE_ROW {
+            out.push(row_of(st))
+            continue
+        }
+        if rc == SQLITE_DONE { break }
+        fail db.error(rc)
+    }
+    out
+}
+
+fn reset_unbind(st: u64) needs { Native } {
+    let _ = Native.reset(st)
+    let _ = Native.clear_bindings(st)
+}
+
+/// The first row, if any.
+pub fn Db.row(mut db: Db, sql: str, params: [Val]) -> Option<Vec<Val>> needs { Native } fails { Error } {
+    if db.injected() { fail fault_error() }
+    let st = db.cached(sql)?
+    defer reset_unbind(st)
+    db.bind(st, params)?
+    let rc = Native.step(st)
+    if rc == SQLITE_ROW { return .Some(row_of(st)) }
+    if rc == SQLITE_DONE { return .None }
+    fail db.error(rc)
+}
+
+/// The first column of the first row; NULL without a row.
+pub fn Db.value(mut db: Db, sql: str, params: [Val]) -> Val needs { Native } fails { Error } {
+    if db.injected() { fail fault_error() }
+    let st = db.cached(sql)?
+    defer reset_unbind(st)
+    db.bind(st, params)?
+    let rc = Native.step(st)
+    if rc == SQLITE_ROW { return column(st, 0) }
+    if rc == SQLITE_DONE { return .Null }
+    fail db.error(rc)
+}
+
+/// The first column of the first row as an integer (0 without a row or for NULL).
+pub fn Db.int(mut db: Db, sql: str, params: [Val]) -> i64 needs { Native } fails { Error } {
+    db.value(sql, params)?.int()?
+}
+
+/// Whether the first column of the first row is true.
+pub fn Db.flag(mut db: Db, sql: str, params: [Val]) -> bool needs { Native } fails { Error } {
+    db.value(sql, params)?.truthy()
+}
+
+/// Runs one statement with parameters to its end; returns the rows it changed.
+pub fn Db.run(mut db: Db, sql: str, params: [Val]) -> i64 needs { Native } fails { Error } {
+    if db.injected() { fail fault_error() }
+    let st = db.cached(sql)?
+    defer reset_unbind(st)
+    db.bind(st, params)?
+    loop {
+        let rc = Native.step(st)
+        if rc == SQLITE_ROW { continue }
+        if rc == SQLITE_DONE { break }
+        fail db.error(rc)
+    }
+    Native.changes(db.handle)
+}
+
+/// Whether a transaction is open.
+pub fn Db.in_transaction(db: Db) -> bool needs { Native } { Native.get_autocommit(db.handle) == 0 }
+
+/// The rows of one statement on a connection by its handle, prepared and
+/// finalized here: no cache, so a connection held elsewhere stays as it is.
+pub fn rows_once(handle: u64, sql: str, params: [Val]) -> Vec<Vec<Val>> needs { Native } fails { Error } {
+    let db = Db { handle, cache: Map.new() }
+    let st = db.prepare(sql)?
+    defer { let _ = Native.finalize(st) }
+    db.bind(st, params)?
+    let out: Vec<Vec<Val>> = []
+    loop {
+        let rc = Native.step(st)
+        if rc == SQLITE_ROW {
+            out.push(row_of(st))
+            continue
+        }
+        if rc == SQLITE_DONE { break }
+        fail db.error(rc)
+    }
+    out
+}

@@ -1,0 +1,267 @@
+namespace amqhora
+
+// Full-text search (SPECIFICATION 2.14): the derived FTS5 table cache_search
+// over names, the node properties title, description, purpose and tags, and
+// the content of text files. Sealed names and content and nodes in the trash
+// are never indexed. A search first brings the index up to date, in the same
+// transaction as the query; on a read-only container the index is a private
+// database in memory.
+
+pub struct SearchHit {
+    pub node: Id
+    pub version: Option<Id>
+    /// Its path; a sealed name in it reads as such while locked.
+    pub path: str
+    pub snippet: str
+}
+
+pub const DEFAULT_SEARCH_LIMIT: i64 = 50
+pub const MAX_SEARCH_LIMIT: i64 = 1000
+const MAX_QUERY_BYTES: u64 = 4096
+const MAX_INDEXED_CONTENT: i64 = 16777216
+
+const SEARCH_DDL: str = "CREATE VIRTUAL TABLE cache_search USING fts5(name, title, description, purpose, tags, content, node_id UNINDEXED, version_id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2')"
+
+/// What one node puts into the index.
+struct Doc {
+    node: Id
+    version: Option<Id>
+    name: str
+    title: str
+    description: str
+    purpose: str
+    tags: str
+    rowid: i64
+}
+
+fn same_row(a: Doc, b: Doc) -> bool {
+    a.version == b.version && a.name == b.name && a.title == b.title && a.description == b.description && a.purpose == b.purpose && a.tags == b.tags
+}
+
+fn drop_search(mut db: Db) needs { Native } fails { Error } {
+    db.exec("DROP TABLE IF EXISTS cache_search")?
+    for t in ["cache_search_data", "cache_search_idx", "cache_search_content", "cache_search_docsize", "cache_search_config"] {
+        db.exec("DROP TABLE IF EXISTS ${t}")?
+    }
+}
+
+/// Whether content of a media type is text the index reads.
+pub fn is_textual_media_type(media_type: str) -> bool {
+    let t = trim_ascii_set(before_semicolon(media_type), " \t").lower()
+    if t == "application/json" || t == "application/xml" || t == "application/yaml" || t == "application/javascript" || t == "application/toml" { return true }
+    t.starts_with("text/") || t.ends_with("+json") || t.ends_with("+xml")
+}
+
+/// Text, or "" for anything that is not valid UTF-8 text.
+fn valid_or_empty(v: Val) -> str {
+    match v {
+        .Blob(b) => std.text.from_utf8(b) ?? "",
+        .Text(b) => std.text.from_utf8(b) ?? "",
+        _ => "",
+    }
+}
+
+fn Container.search_docs(mut c: Container) -> Vec<Doc> needs { Native } fails { Error } {
+    let docs: Vec<Doc> = []
+    let prop = "(SELECT CAST(value AS BLOB) FROM node_properties WHERE node_id = l.id AND key = ? AND typeof(value) = 'text')"
+    for r in c.db.rows("SELECT l.id, CAST(l.name AS BLOB) AS name, l.head_version_id, ${prop}, ${prop}, ${prop}, ${prop} FROM live_nodes l WHERE l.type <> 'root' AND typeof(l.name) = 'text' ORDER BY l.id", [txt("title"), txt("description"), txt("purpose"), txt("tags")])? {
+        let name = std.text.from_utf8(r[1].bytes()?) catch { _ => { fail err(.Corrupt, "stored text is not valid UTF-8") } }
+        docs.push(Doc { node: r[0].id()?, version: r[2].id_opt()?, name, title: valid_or_empty(r[3]), description: valid_or_empty(r[4]), purpose: valid_or_empty(r[5]), tags: valid_or_empty(r[6]), rowid: 0 })
+    }
+    docs
+}
+
+fn Container.search_content(mut c: Container, d: Doc) -> str needs { Native } fails { Error } {
+    let .Some(vid) = d.version else { return "" }
+    let v = c.version(vid)?
+    if v.sealed || v.size > MAX_INDEXED_CONTENT || !is_textual_media_type(v.media_type) { return "" }
+    std.text.from_utf8(c.read_blob(v)?) ?? ""
+}
+
+fn text_or_empty(v: Val) -> str {
+    match v {
+        .Text(b) => std.text.from_utf8_lossy(b),
+        _ => "",
+    }
+}
+
+/// Brings the index in `index` (the container's own connection, or the
+/// private one) up to date; `incremental` keeps the rows that are still right.
+fn Container.update_search(mut c: Container, private: bool, incremental: bool) needs { Native } fails { Error } {
+    let want = c.search_docs()?
+    let wanted: Map<str, u64> = Map.new()
+    for i in 0..want.len() { wanted.insert(want[i].node.hex(), i) }
+    let have: Map<str, Doc> = Map.new()
+    let extra: Vec<i64> = []
+    if incremental {
+        let rows = c.index_rows(private, "SELECT rowid, node_id, version_id, name, title, description, purpose, tags FROM cache_search", [])?
+        for r in rows {
+            let key = match r[1] {
+                .Blob(b) => if b.len() == 16 { Option<str>.Some(hex(b)) } else { Option<str>.None },
+                _ => Option<str>.None,
+            }
+            let ok = match key {
+                .Some(k) => !have.contains(k) && wanted.contains(k),
+                .None => false,
+            }
+            if !ok {
+                extra.push(r[0].int()?)
+                continue
+            }
+            let k = key ?? ""
+            let version = match r[2] {
+                .Blob(b) => if b.len() == 16 { Option<Id>.Some(Id.from_bytes(b)?) } else { Option<Id>.None },
+                _ => Option<Id>.None,
+            }
+            have.insert(k.clone(), Doc { node: Id.parse(k)?, version, name: text_or_empty(r[3]), title: text_or_empty(r[4]), description: text_or_empty(r[5]), purpose: text_or_empty(r[6]), tags: text_or_empty(r[7]), rowid: r[0].int()? })
+        }
+    }
+    for rowid in extra { c.index_run(private, "DELETE FROM cache_search WHERE rowid = ?", [.Int(rowid)])? }
+    for d in want {
+        let old = have.lookup(d.node.hex())
+        if old is .Some(o) {
+            if same_row(o, d) { continue }
+            if o.version == d.version {
+                c.index_run(private, "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ? WHERE rowid = ?", [txt(d.name), txt(d.title), txt(d.description), txt(d.purpose), txt(d.tags), .Int(o.rowid)])?
+                continue
+            }
+        }
+        let content = c.search_content(d)?
+        match old {
+            .Some(o) => c.index_run(private, "UPDATE cache_search SET name = ?, title = ?, description = ?, purpose = ?, tags = ?, content = ?, version_id = ? WHERE rowid = ?", [txt(d.name), txt(d.title), txt(d.description), txt(d.purpose), txt(d.tags), txt(content), idv_opt(d.version), .Int(o.rowid)])?,
+            .None => c.index_run(private, "INSERT INTO cache_search (name, title, description, purpose, tags, content, node_id, version_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [txt(d.name), txt(d.title), txt(d.description), txt(d.purpose), txt(d.tags), txt(content), idv(d.node), idv_opt(d.version)])?,
+        }
+    }
+}
+
+fn Container.index_rows(mut c: Container, private: bool, sql: str, params: [Val]) -> Vec<Vec<Val>> needs { Native } fails { Error } {
+    if !private { return c.db.rows(sql, params)? }
+    let .Some(ix) = std.mem.replace(mut c.search_index, Option<Db>.None) else { fail err(.Corrupt, "no search index") }
+    let i = ix
+    let out = i.rows(sql, params) catch { e => {
+        c.search_index = .Some(i)
+        fail e
+    } }
+    c.search_index = .Some(i)
+    out
+}
+
+fn Container.index_run(mut c: Container, private: bool, sql: str, params: [Val]) needs { Native } fails { Error } {
+    if !private {
+        let _ = c.db.run(sql, params)?
+        return
+    }
+    let .Some(ix) = std.mem.replace(mut c.search_index, Option<Db>.None) else { fail err(.Corrupt, "no search index") }
+    let i = ix
+    let r = i.run(sql, params) catch { e => {
+        c.search_index = .Some(i)
+        fail e
+    } }
+    c.search_index = .Some(i)
+    let _ = r
+}
+
+fn Container.index_exec(mut c: Container, sql: str) needs { Native } fails { Error } {
+    let .Some(ix) = std.mem.replace(mut c.search_index, Option<Db>.None) else { fail err(.Corrupt, "no search index") }
+    let i = ix
+    i.exec(sql) catch { e => {
+        c.search_index = .Some(i)
+        fail e
+    } }
+    c.search_index = .Some(i)
+}
+
+fn open_search_index() -> Db needs { Native } fails { Error } {
+    let db = Db.open(MEMORY, OPEN_READWRITE | OPEN_CREATE | OPEN_MEMORY)?
+    db.exec(SEARCH_DDL) catch { e => {
+        db.close()
+        fail e
+    } }
+    db
+}
+
+/// The hits of a query, in the index brought up to date first.
+pub fn Container.search(mut c: Container, query: str, limit: i64) -> Vec<SearchHit> needs { Native } fails { Error } {
+    if trim_ascii_set(query, " ") == "" || utf8_len(query) > MAX_QUERY_BYTES { fail err(.InvalidQuery, "a query has 1 to ${MAX_QUERY_BYTES} bytes and is not blank") }
+    if limit < 1 || limit > MAX_SEARCH_LIMIT { fail err(.InvalidQuery, "the limit ${limit} is not between 1 and ${MAX_SEARCH_LIMIT}") }
+    c.enter()?
+    let private = c.read_only
+    let trusted_at = std.mem.replace(mut c.search_trust, Option<i64>.None)
+    if private && c.search_index is .None { c.search_index = .Some(open_search_index()?) }
+    let began = c.begin(!private)?
+    errdefer c.abort(began)
+    let version = c.db.int("PRAGMA data_version", [])?
+    if private {
+        c.index_exec("BEGIN")?
+        let out = c.search_in_index(true, trusted_at == .Some(version), query, limit) catch { e => {
+            c.index_exec("ROLLBACK") catch { _ => {} }
+            fail e
+        } }
+        c.index_exec("COMMIT")?
+        c.finish(began)?
+        c.search_trust = .Some(version)
+        return out
+    }
+    let ddl = c.db.value("SELECT sql FROM sqlite_schema WHERE name = 'cache_search'", [])?
+    let trusted = trusted_at == .Some(version) && (ddl.text_opt() ?? .None) == .Some(SEARCH_DDL)
+    if !trusted {
+        drop_search(mut c.db)?
+        c.db.exec(SEARCH_DDL)?
+    }
+    let out = c.search_in_index(false, trusted, query, limit)?
+    c.finish(began)?
+    // commits of this connection do not change data_version
+    c.search_trust = .Some(version)
+    out
+}
+
+fn Container.search_in_index(mut c: Container, private: bool, current: bool, query: str, limit: i64) -> Vec<SearchHit> needs { Native } fails { Error } {
+    // the private index is always kept, so always incremental
+    if !private || !current { c.update_search(private, private || current)? }
+    let rows = c.index_rows(private, "SELECT node_id, version_id, CAST(snippet(cache_search, -1, '[', ']', '…', 10) AS BLOB) AS snip FROM cache_search WHERE cache_search MATCH ? ORDER BY rank, node_id LIMIT ?", [txt(query), .Int(limit)]) catch { e => {
+        if e.kind is .Sqlite(1) { fail err(.InvalidQuery, "SQLite refuses the query: ${e.message}") }
+        fail e
+    } }
+    let hits: Vec<SearchHit> = []
+    for r in rows {
+        let node = r[0].id()?
+        let .Some(live) = c.db.row("SELECT CAST(path AS BLOB) AS path FROM live_nodes WHERE id = ?", [idv(node)])? else { continue }
+        let path = if live[0] is .Null { "" } else { std.text.from_utf8_lossy(live[0].bytes()?) }
+        let snippet = if r[2] is .Null { "" } else { std.text.from_utf8_lossy(r[2].bytes()?) }
+        hits.push(SearchHit { node, version: r[1].id_opt()?, path, snippet })
+    }
+    hits
+}
+
+/// Brings the index up to date without a query.
+pub fn Container.refresh_search(mut c: Container) needs { Native } fails { Error } {
+    let _ = c.search("x", 1)?
+}
+
+/// Removes the index; the next search builds it again.
+pub fn Container.drop_search(mut c: Container) needs { Native } fails { Error } {
+    c.enter()?
+    c.search_trust = .None
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    drop_search(mut c.db)?
+    c.finish(began)?
+}
+
+/// The text without the leading and trailing ASCII bytes of `set`.
+fn trim_ascii_set(s: str, set: str) -> str {
+    let b = utf8(s)
+    let cut = utf8(set)
+    let from = 0u64
+    let to = b.len()
+    while from < to && cut.contains(b[from]) { from = from + 1 }
+    while to > from && cut.contains(b[to - 1]) { to = to - 1 }
+    std.text.from_utf8_lossy(b[from..to])
+}
+
+fn before_semicolon(s: str) -> str {
+    let b = utf8(s)
+    let i = 0u64
+    while i < b.len() && b[i] != 0x3b { i = i + 1 }
+    std.text.from_utf8_lossy(b[0..i])
+}

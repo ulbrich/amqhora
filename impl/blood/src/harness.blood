@@ -1,0 +1,582 @@
+namespace amqhora
+
+// The runner of the conformance tests (conformance/README.md): each case
+// creates a container with scripted sources, runs its steps, checks that a
+// failing step changes nothing, and compares the final dump.
+
+/// "ok" or the error's code.
+pub fn outcome(r: Result<(), Error>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => code_text(e),
+    }
+}
+
+pub fn code_text(e: Error) -> str {
+    match e.kind {
+        .Format(c) => c.text(),
+        .DamagedArchive => "DAMAGED_ARCHIVE",
+        .UnportableName => "UNPORTABLE_NAME",
+        .TooLargeForZip => "TOO_LARGE_FOR_ZIP",
+        _ => "unexpected error: ${e.text()}",
+    }
+}
+
+fn sid(s: std.json.Value, key: str) -> Id fails { Error } {
+    Id.parse(jstr(s, key)?)?
+}
+
+/// Runs one step and returns "ok" or the error code.
+pub fn run_step(mut c: Container, s: std.json.Value, mut x: Exchange) -> str needs { Native, std.sys.Host } {
+    let got = apply_step(mut c, s, mut x) catch { e => {
+        c.sources.id_queue = []
+        c.sources.root_when_empty = false
+        c.sources.random_queue = []
+        return code_text(e)
+    } }
+    c.sources.id_queue = []
+    c.sources.root_when_empty = false
+    c.sources.random_queue = []
+    got
+}
+
+fn apply_step(mut c: Container, s: std.json.Value, mut x: Exchange) -> str needs { Native, std.sys.Host } fails { Error } {
+    let op = jstr(s, "op")?
+    if op == "import" {
+        for i in jlist(s, "new_ids") { c.sources.id_queue.push(Id.parse(i.as_str() ?? "")?) }
+        c.sources.root_when_empty = true
+        return import_step(mut c, s, mut x)?
+    }
+    if op == "export" { return export_step(mut c, s, mut x)? }
+    if op == "verify" {
+        let status = c.verify(sid(s, "id")?)?
+        let want = jstr(s, "result")?
+        return if status.text() == want { "ok" } else { "verify gives ${status.text()}, not ${want}" }
+    }
+    if op == "search" {
+        let hits = c.search(jstr(s, "query")?, jint(s, "limit")?)?
+        let got: Vec<str> = []
+        for h in hits {
+            let v = match h.version {
+                .Some(x) => json_str(x.hex()),
+                .None => "null",
+            }
+            got.push(json_object([member("id", json_str(h.node.hex())), member("path", json_str(h.path)), member("version_id", v)]))
+        }
+        // by node ID: hex sorts as the bytes do
+        let i = 1u64
+        while i < got.len() {
+            let j = i
+            while j > 0 && compare_utf8(got[j], got[j - 1]) is .Less {
+                got.swap(j, j - 1)
+                j = j - 1
+            }
+            i = i + 1
+        }
+        let want = canonical_json(jget(s, "hits") ?? std.json.Value.Null)
+        let have = json_array(got)
+        return if have == want { "ok" } else { "hits ${have}, not ${want}" }
+    }
+    if op == "create_folder" || op == "create_file" {
+        c.sources.id_queue.push(sid(s, "id")?)
+        let kind = if op == "create_folder" { NodeKind.Folder } else { NodeKind.File }
+        let _ = c.create_node(kind, sid(s, "parent")?, jstr(s, "name")?, jbool(s, "sealed"))?
+    } else if op == "rename" {
+        c.rename(sid(s, "id")?, jstr(s, "name")?)?
+    } else if op == "move" {
+        c.move_to(sid(s, "id")?, sid(s, "parent")?)?
+    } else if op == "move_as" {
+        c.move_as(sid(s, "id")?, sid(s, "parent")?, jstr(s, "name")?)?
+    } else if op == "soft_delete" {
+        c.soft_delete(sid(s, "id")?)?
+    } else if op == "restore" {
+        c.restore(sid(s, "id")?, jstr_opt(s, "name"))?
+    } else if op == "purge" {
+        c.purge(sid(s, "id")?)?
+    } else if op == "set_deletable" {
+        c.set_deletable(sid(s, "id")?, jbool(s, "value"))?
+    } else if op == "set_writable" {
+        c.set_writable(sid(s, "id")?, jbool(s, "value"))?
+    } else if op == "set_property" {
+        c.set_property(jstr(s, "key")?, jstr(s, "value")?)?
+    } else if op == "remove_property" {
+        c.remove_property(jstr(s, "key")?)?
+    } else if op == "write" {
+        c.sources.id_queue.push(sid(s, "new_version_id")?)
+        if jget(s, "pieces") is .Some(_) && !jnull(s, "pieces") {
+            let _ = c.write_from(sid(s, "id")?, step_pieces(s), version_options(s)?)?
+        } else {
+            let _ = c.write(sid(s, "id")?, step_content(s)?, version_options(s)?)?
+        }
+    } else if op == "create_file_with_content" {
+        c.sources.id_queue.push(sid(s, "id")?)
+        c.sources.id_queue.push(sid(s, "new_version_id")?)
+        if jget(s, "pieces") is .Some(_) && !jnull(s, "pieces") {
+            let _ = c.create_file_from(sid(s, "parent")?, jstr(s, "name")?, jbool(s, "sealed_name"), step_pieces(s), version_options(s)?)?
+        } else {
+            let _ = c.create_file_with_content(sid(s, "parent")?, jstr(s, "name")?, jbool(s, "sealed_name"), step_content(s)?, version_options(s)?)?
+        }
+    } else if op == "set_head" {
+        c.set_head(sid(s, "id")?, sid(s, "version_id")?)?
+    } else if op == "revert" {
+        c.sources.id_queue.push(sid(s, "new_version_id")?)
+        let o = version_options(s)?
+        o.media_type = .None
+        let _ = c.revert(sid(s, "id")?, sid(s, "version_id")?, o)?
+    } else if op == "soft_delete_version" {
+        c.delete_version(sid(s, "id")?, sid(s, "version_id")?)?
+    } else if op == "restore_version" {
+        c.restore_version(sid(s, "id")?, sid(s, "version_id")?)?
+    } else if op == "set_keep_copies" {
+        c.set_keep_copies(sid(s, "id")?, jint_opt(s, "value"))?
+    } else if op == "empty_trash" {
+        c.empty_trash()?
+    } else if op == "gc_blobs" {
+        c.collect_garbage()?
+    } else if op == "read_range" {
+        return read_range(mut c, s)?
+    } else if op == "set_preview" {
+        c.set_preview(sid(s, "id")?, jhex(s, "image")?, jint(s, "max_px")?)?
+    } else if op == "use_as_container_preview" {
+        c.use_as_container_preview(sid(s, "id")?)?
+    } else if op == "remove_previews" {
+        c.remove_previews(sid(s, "id")?)?
+    } else if op == "add_password" || op == "add_key" {
+        c.sources.id_queue.push(sid(s, "id")?)
+        if !jnull(s, "data_key") {
+            c.sources.random_queue.push(jhex(s, "data_key")?)
+            c.sources.random_queue.push(sid(s, "key_id")?.bytes())
+        }
+        let label = jstr_opt(s, "label") ?? ""
+        if op == "add_password" { let _ = c.add_password(jstr(s, "password")?, label)? } else { let _ = c.add_key(jhex(s, "raw_key")?, label)? }
+    } else if op == "unlock" {
+        if !jnull(s, "password") { c.unlock(jstr(s, "password")?)? } else { c.unlock_with_key(jhex(s, "raw_key")?)? }
+    } else if op == "lock" {
+        c.lock()
+    } else if op == "remove_key" {
+        c.remove_key(sid(s, "id")?)?
+    } else if op == "seal" {
+        c.seal_node(sid(s, "id")?)?
+    } else if op == "rekey" {
+        c.sources.id_queue.push(sid(s, "id")?)
+        c.sources.random_queue.push(jhex(s, "data_key")?)
+        c.sources.random_queue.push(sid(s, "key_id")?.bytes())
+        let label = jstr_opt(s, "label") ?? ""
+        if !jnull(s, "password") { let _ = c.rekey_with_password(jstr(s, "password")?, label)? } else { let _ = c.rekey_with_key(jhex(s, "raw_key")?, label)? }
+    } else if op == "sign_version" {
+        c.sources.id_queue.push(sid(s, "new_signature_id")?)
+        let _ = c.sign_version(sid(s, "id")?, sid(s, "version_id")?, test_key(s)?, jstr_opt(s, "signer") ?? "")?
+    } else if op == "sign_container" {
+        c.sources.id_queue.push(sid(s, "new_signature_id")?)
+        let _ = c.sign_container(test_key(s)?, jstr_opt(s, "signer") ?? "")?
+    } else if op == "copy" {
+        for i in jlist(s, "new_ids") { c.sources.id_queue.push(Id.parse(i.as_str() ?? "")?) }
+        c.sources.root_when_empty = true
+        let _ = c.copy_to(sid(s, "id")?, sid(s, "parent")?, jstr_opt(s, "name"))?
+    } else if op == "set_node_property" {
+        c.set_node_property(sid(s, "id")?, jstr(s, "key")?, jstr(s, "value")?)?
+    } else if op == "remove_node_property" {
+        c.remove_node_property(sid(s, "id")?, jstr(s, "key")?)?
+    } else if op == "register_extension" {
+        c.register_extension(jstr(s, "name")?, jstr(s, "purpose")?, jstr_opt(s, "owner") ?? "")?
+    } else if op == "remove_extension" {
+        c.remove_extension(jstr(s, "name")?)?
+    } else if op == "sql" {
+        // an app's own connection to the file
+        let .Some(path) = c.path.clone() else { return "an sql step on a container in memory" }
+        let db = Db.open(path, OPEN_READWRITE)?
+        db.exec(jstr(s, "sql")?) catch { e => {
+            db.close()
+            fail e
+        } }
+        db.close()
+    } else {
+        return "unsupported operation ${op}"
+    }
+    "ok"
+}
+
+fn test_key(s: std.json.Value) -> Signer fails { Error } {
+    let key = ed25519_signer(jhex(s, "private_key")?)?
+    if hex(key.public_key) != jstr(s, "public_key")? { fail invalid_argument("the test key does not match its public key") }
+    key
+}
+
+/// The pieces of a write step, one per read of its source.
+fn step_pieces(s: std.json.Value) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for p in jlist(s, "pieces") { out.push(utf8(p.as_str() ?? "")) }
+    out
+}
+
+/// The content of a write step: its pieces one after the other, or its content.
+fn step_content(s: std.json.Value) -> Vec<u8> fails { Error } {
+    let pieces = jlist(s, "pieces")
+    if pieces.len() > 0 || !(jget(s, "pieces") ?? std.json.Value.Null).is_null() {
+        let out: Vec<u8> = []
+        for p in pieces {
+            for b in utf8(p.as_str() ?? "") { out.push(b) }
+        }
+        return out
+    }
+    utf8(jstr(s, "content")?)
+}
+
+fn version_options(s: std.json.Value) -> VersionOptions fails { Error } {
+    let sealing = jstr_opt(s, "sealing") ?? "like_current"
+    let o = VersionOptions {}
+    o.sealing = if sealing == "sealed" { Sealing.Sealed } else if sealing == "plain" { Sealing.Plain } else { Sealing.LikeCurrent }
+    o.media_type = jstr_opt(s, "media_type")
+    o.comment = jstr_opt(s, "comment") ?? ""
+    o.author = jstr_opt(s, "created_by") ?? ""
+    o
+}
+
+/// A read_range step: "ok" if it gives the expected bytes, INVALID_RANGE for a range outside the content.
+fn read_range(mut c: Container, s: std.json.Value) -> str needs { Native } fails { Error } {
+    let version = if jnull(s, "version_id") { Option<Id>.None } else { Option<Id>.Some(sid(s, "version_id")?) }
+    let end = jint_opt(s, "end")
+    let r = c.open_reader(sid(s, "id")?, version, jint(s, "start")?, end) catch { e => {
+        if e.kind is .InvalidArgument { return "INVALID_RANGE" }
+        fail e
+    } }
+    let got = hex(r.read_all(mut c)?)
+    let want = jstr(s, "bytes")?
+    if got == want { "ok" } else { "read ${got}, not ${want}" }
+}
+
+/// Runs steps on a container, the first with the random stream of step
+/// `first`; a failing step must change nothing. Returns the problems.
+pub fn run_steps(mut c: Container, steps: [std.json.Value], first: u64, label: str, mut x: Exchange) -> Vec<str> needs { Native, std.sys.Host } {
+    let problems: Vec<str> = []
+    for i in 0..steps.len() {
+        let s = steps[i]
+        if jint_opt(s, "now") is .Some(now) { c.sources.fixed_now = .Some(now) }
+        c.sources.start_step(first + i)
+        let expect = jstr(s, "expect") ?? "ok"
+        let before = if expect == "ok" { "" } else { c.dump() ?? "dump failed" }
+        let got = run_step(mut c, s, mut x)
+        if got != expect {
+            problems.push("${label} ${i + 1} (${jstr(s, "op") ?? "?"}): ${got}, expected ${expect}")
+            return problems
+        }
+        if expect != "ok" {
+            let after = c.dump() ?? "dump failed"
+            if after != before {
+                problems.push("${label} ${i + 1} (${jstr(s, "op") ?? "?"}) failed but changed the state")
+                return problems
+            }
+        }
+    }
+    problems
+}
+
+/// Runs a case of the common format; the problems, empty if it passes.
+/// Runs one case; with raw, writes the raw dump there after the last step (`make conformance-cross`).
+pub fn run_case(tc: std.json.Value, raw: Option<str>) -> Vec<str> needs { Native, std.sys.Host } {
+    let created_at = jint(tc, "created_at") ?? 0
+    let s = Sources {}
+    s.fixed_now = .Some(created_at)
+    s.scripted_ids = true
+    s.id_queue.push(Id.parse("ffffffffffffffffffffffffffffffff") ?? Id.root())
+    s.scripted_random = true
+    s.argon2_memory_kib = 8
+    s.argon2_passes = 1
+    let o = CreateOptions { chunk_size: jint(tc, "chunk_size") ?? DEFAULT_CHUNK_SIZE }
+    // a file for the steps that open a connection of their own
+    let file: Option<str> = .None
+    for step in jlist(tc, "steps") {
+        if jstr_opt(step, "op") == .Some("sql") { file = .Some(case_path()) }
+    }
+    let c = create_container_with(file.clone() ?? MEMORY, o, s) catch { e => { return ["create: ${e.text()}"] } }
+    defer remove_files(file)
+    defer c.close()
+    c.sources.id_queue = []
+    let x = Exchange {}
+    for step in jlist(tc, "steps") {
+        let op = jstr_opt(step, "op") ?? ""
+        if (op == "import" || op == "export") && x.dir.len() == 0 {
+            let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+            let d = make_temp_dir(utf8("${base}/amqhora-blood-archives-")) catch { e => { return ["archives: ${e.text()}"] } }
+            x.dir = std.text.from_utf8_lossy(d)
+        }
+    }
+    defer { if x.dir.len() > 0 { remove_tree(utf8(x.dir)) } }
+    let problems = run_steps(mut c, jlist(tc, "steps"), 1, "step", mut x)
+    if problems.len() > 0 { return problems }
+    let got = c.dump() catch { e => { return ["dump: ${e.text()}"] } }
+    let want = canonical_json(jfield(tc, "final") ?? std.json.Value.Null)
+    if got != want { return ["final state differs: ${where_differs(got, want)}"] }
+    let bad = check_signatures(mut c) catch { e => { return ["verifying: ${e.text()}"] } }
+    if bad.len() > 0 { return bad }
+    let p = check_versions_read_back(mut c) catch { e => { return ["reading back: ${e.text()}"] } }
+    if p.len() > 0 { return p }
+    write_raw_dump(raw, jstr(tc, "name") ?? "", mut c)
+}
+
+/// Writes the case's name, a line break and the container's raw dump to path, if any; a problem if it cannot.
+pub fn write_raw_dump(path: Option<str>, name: str, mut c: Container) -> Vec<str> needs { Native, std.sys.Host } {
+    let .Some(to) = path else { return [] }
+    let out = utf8("${name}\n")
+    let raw = c.raw_dump() catch { e => { return ["raw dump: ${e.text()}"] } }
+    out.push_bytes(raw)
+    std.sys.Fs.write(to, out) catch { _ => { return ["cannot write the raw dump ${to}"] } }
+    []
+}
+
+/// The slices whose raw dump `make conformance-cross` compares.
+fn raw_slice(name: str) -> bool {
+    name == "tree.json" || name == "content.json" || name == "history.json" || name == "previews.json" || name == "signatures.json" || name == "encryption.json" || name == "copy.json" || name == "exchange.json" || name == "metadata.json"
+}
+
+/// Where the raw dump of case i (from 0) of a slice goes, with AMQHORA_RAW_DUMP_DIR set; suffix ends the name.
+pub fn raw_dump_path(slice: str, i: u64, suffix: str) -> Option<str> needs { Native, std.sys.Host } {
+    let dir = std.sys.Env.var("AMQHORA_RAW_DUMP_DIR") ?? ""
+    if dir.len() == 0 { return .None }
+    if !(path_exists(utf8(dir)) ?? false) { let _ = make_dir(utf8(dir)) ?? () }
+    let n = "${i + 1}"
+    while n.len() < 3 { n = "0${n}" }
+    .Some("${dir}/${slice}-${n}${suffix}.txt")
+}
+
+/// Every signature verifies, unless the key is missing or the scheme unknown.
+fn check_signatures(mut c: Container) -> Vec<str> needs { Native } fails { Error } {
+    for r in c.db.rows("SELECT id, CAST(scheme AS BLOB) FROM signatures ORDER BY id", [])? {
+        let id = r[0].id()?
+        let scheme = stored_text(r[1])?
+        let status = c.verify(id) catch { e => {
+            let name = e.name()
+            if name == "LOCKED" || (scheme != "ed25519" && name == "UNSUPPORTED_VERSION") { continue }
+            return ["signature ${id.hex()}: ${name}"]
+        } }
+        if status == .Invalid { return ["signature ${id.hex()} is invalid"] }
+    }
+    []
+}
+
+/// Every version reads back and streams its content.
+fn check_versions_read_back(mut c: Container) -> Vec<str> needs { Native } fails { Error } {
+    let unlocked = c.unlocked()
+    let all = c.versions("${VERSION_SELECT} ORDER BY v.id", [])?
+    for v in all {
+        if v.sealed && !unlocked { continue }
+        let data = c.read(v.file, .Some(v.id))? ?? []
+        if !v.sealed && hex(sha256(data)) != v.hash { return ["version ${v.id.hex()} reads back other content"] }
+        let r = c.open_reader(v.file, .Some(v.id), 0, .None)?
+        if r.read_all(mut c)? != data { return ["version ${v.id.hex()} streams other content"] }
+    }
+    []
+}
+
+/// Runs every case of a conformance file; the names and problems of those that fail.
+pub fn run_file(name: str) -> (u64, Vec<str>) needs { Native, std.sys.Host } fails { Error, std.sys.IoError } {
+    if name == "merge.json" { return run_merge_file()? }
+    let d = json_parse(std.sys.Fs.read("../../conformance/${name}")?)?
+    let failures: Vec<str> = []
+    let cases = jlist(d, "cases")
+    let slice = name.replace(".json", "")
+    for i in 0..cases.len() {
+        let tc = cases[i]
+        let raw = if raw_slice(name) { raw_dump_path(slice, i, "") } else { Option<str>.None }
+        let p = if name == "open.json" { run_open_case(tc) } else { run_case(tc, raw) }
+        if p.len() > 0 { failures.push("${jstr(tc, "name") ?? "?"}: ${p[0]}") }
+    }
+    (cases.len(), failures)
+}
+
+/// Runs a file and reports: fails the test if any case fails.
+pub fn check_file(name: str) -> bool needs { Native, std.sys.Host } fails { Error, std.sys.IoError } {
+    let (n, failures) = run_file(name)?
+    std.sys.Stdio.eprintln("conformance ${name}: ${n - failures.len()}/${n}")
+    // the failures of operations not written yet only counted
+    let shown: u64 = 0
+    let missing: u64 = 0
+    for f in failures {
+        if f.contains("unsupported operation") {
+            missing = missing + 1
+            continue
+        }
+        if shown < 25 { std.sys.Stdio.eprintln("  FAIL ${f}") }
+        shown = shown + 1
+    }
+    if missing > 0 { std.sys.Stdio.eprintln("  (${missing} cases reach an operation not written yet)") }
+    failures.len() == 0
+}
+
+fn case_path() -> str needs { Native, std.sys.Host } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    "${base}/amqhora-blood-case-${Native.monotonic_ns()}.amqhora"
+}
+
+/// Where two texts first differ, with some context.
+fn where_differs(a: str, b: str) -> str {
+    let x = utf8(a)
+    let y = utf8(b)
+    let i = 0u64
+    while i < x.len() && i < y.len() && x[i] == y[i] { i = i + 1 }
+    let from = if i > 150 { i - 150 } else { 0u64 }
+    let xe = if i + 150 < x.len() { i + 150 } else { x.len() }
+    let ye = if i + 150 < y.len() { i + 150 } else { y.len() }
+    "at byte ${i}:\n  got  …${std.text.from_utf8_lossy(x[from..xe])}\n  want …${std.text.from_utf8_lossy(y[from..ye])}"
+}
+
+// ---------------------------------------------------------------------------
+// Import and export steps
+
+/// Where a case's archives go, how many there are, and what its last export wrote.
+pub struct Exchange {
+    pub dir: str = ""
+    pub count: i64 = 0
+    pub last: Option<str> = .None
+}
+
+fn next_archive(mut x: Exchange, format: str) -> str fails { Error } {
+    if x.dir.len() == 0 { fail invalid_argument("no folder for archives") }
+    x.count = x.count + 1
+    "${x.dir}/archive-${x.count}.${format}"
+}
+
+fn format_of(s: std.json.Value) -> ArchiveFormat fails { Error } {
+    let f = jstr(s, "format")?
+    if f == "folder" { return ArchiveFormat.Folder }
+    if f == "zip" { return ArchiveFormat.Zip }
+    if f == "sqlar" { return ArchiveFormat.Sqlar }
+    fail invalid_argument("unknown archive format ${f}")
+}
+
+fn write_new_file(path: str, data: [u8]) needs { Native } fails { Error } {
+    let fd = open_file(utf8(path), 2)?
+    defer close_file(fd)
+    write_at(fd, 0, data)?
+}
+
+/// Writes an import step's archive to a file (or takes the last export) and imports it.
+fn import_step(mut c: Container, s: std.json.Value, mut x: Exchange) -> str needs { Native } fails { Error } {
+    let format = jstr(s, "format")?
+    let path = ""
+    if jnull(s, "archive") {
+        let .Some(l) = x.last.clone() else { return "no export to import" }
+        path = l
+    } else if format == "folder" {
+        path = next_archive(mut x, "folder")?
+        make_dir(utf8(path))?
+        for e in jlist(s, "archive") {
+            let at = "${path}/${jstr(e, "path")?}"
+            if jbool(e, "folder") {
+                make_dir(utf8(at))?
+            } else if jstr_opt(e, "link") is .Some(l) {
+                let rc = Native.symlink(utf8(l), utf8(at))
+                if rc < 0 { fail os_error("symlink", utf8(at), rc.to_i64()) }
+            } else {
+                write_new_file(at, utf8(jstr(e, "content")?))?
+            }
+        }
+    } else if format == "zip" {
+        path = next_archive(mut x, "zip")?
+        write_new_file(path, jhex(s, "archive")?)?
+    } else {
+        path = next_archive(mut x, "sqlar")?
+        let db = Db.open(path, OPEN_READWRITE | OPEN_CREATE)?
+        defer db.close()
+        for q in jlist(s, "archive") { db.exec(q.as_str() ?? "")? }
+    }
+    let o = ImportOptions { into: sid(s, "into")? }
+    o.sealed = jbool(s, "sealed")
+    o.update_existing = jbool(s, "update_existing")
+    let sealing = jstr_opt(s, "sealing") ?? "like_current"
+    o.sealing = if sealing == "sealed" { Sealing.Sealed } else if sealing == "plain" { Sealing.Plain } else { Sealing.LikeCurrent }
+    o.comment = jstr_opt(s, "comment") ?? ""
+    o.author = jstr_opt(s, "created_by") ?? ""
+    o.media_type = jstr_opt(s, "media_type")
+    let files = c.import_from(path, format_of(s)?, o)?
+    let want = jint(s, "files")?
+    if files != want { return "imported ${files} files, not ${want}" }
+    "ok"
+}
+
+/// Exports, compares the entries of the archive with the step's, and checks that a failed export leaves nothing behind.
+fn export_step(mut c: Container, s: std.json.Value, mut x: Exchange) -> str needs { Native } fails { Error } {
+    let format = jstr(s, "format")?
+    let path = next_archive(mut x, format)?
+    let files = c.export_to(path, format_of(s)?, sid(s, "from")?) catch { e => {
+        if path_exists(utf8(path))? { return "a failed export left ${path} behind" }
+        fail e
+    } }
+    let want_files = jint(s, "files")?
+    if files != want_files { return "exported ${files} files, not ${want_files}" }
+    if !jnull(s, "entries") && jget(s, "entries") is .Some(_) {
+        let want = jlist(s, "entries")
+        let got = if format == "zip" { zip_entries(path)? } else { sqlar_entries(path)? }
+        if got.len() != want.len() { return "${got.len()} entries, not ${want.len()}" }
+        for i in 0..want.len() {
+            for key in ["name", "folder", "size", "crc32", "dos_date", "dos_time", "unix_time", "mtime"] {
+                let .Some(v) = jget(want[i], key) else { continue }
+                if v is std.json.Value.Null { continue }
+                let w = v.as_str() ?? canonical_json(v)
+                let g = got[i].lookup(key) ?? "(none)"
+                if g != w { return "entry ${i + 1}: ${key} is ${g}, not ${w}" }
+            }
+        }
+    }
+    x.last = Option<str>.Some(path)
+    "ok"
+}
+
+fn h16(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) }
+fn h32(b: [u8], at: u64) -> u64 { h16(b, at) | (h16(b, at + 2) << 16) }
+
+/// A ZIP file's central directory (no comment, no ZIP64); a name that is not plain ASCII must have the UTF-8 flag.
+fn zip_entries(path: str) -> Vec<Map<str, str>> needs { Native } fails { Error } {
+    let fd = open_file(utf8(path), 0)?
+    defer close_file(fd)
+    let zip = read_at(fd, 0, fd_stat(fd)?.size.to_u64())?
+    let end = zip.len() - 22
+    if h32(zip, end) != 0x06054b50 { fail invalid_argument("the end record does not end the file") }
+    let out: Vec<Map<str, str>> = []
+    let at = h32(zip, end + 16)
+    for _ in 0..h16(zip, end + 10) {
+        if h32(zip, at) != 0x02014b50 { fail invalid_argument("damaged directory") }
+        let name_length = h16(zip, at + 28)
+        let extra_length = h16(zip, at + 30)
+        let name = zip[(at + 46)..(at + 46 + name_length)].to_vec()
+        let ascii = true
+        for b in name { if b >= 0x80 { ascii = false } }
+        if !ascii && (h16(zip, at + 8) & 0x800) == 0 { fail invalid_argument("${std.text.from_utf8_lossy(name)} lacks the UTF-8 flag") }
+        let unix = "null"
+        let e = at + 46 + name_length
+        let e_end = e + extra_length
+        while e + 4 <= e_end {
+            let tag = h16(zip, e)
+            let size = h16(zip, e + 2)
+            if tag == 0x5455 && size >= 5 { unix = "${h32(zip, e + 5)}" }
+            e = e + 4 + size
+        }
+        let m: Map<str, str> = Map.new()
+        m.insert("name", std.text.from_utf8_lossy(name))
+        m.insert("folder", if name.len() > 0 && name[name.len() - 1] == 0x2f { "true" } else { "false" })
+        m.insert("size", "${h32(zip, at + 24)}")
+        m.insert("crc32", "${h32(zip, at + 16)}")
+        m.insert("dos_date", "${h16(zip, at + 14)}")
+        m.insert("dos_time", "${h16(zip, at + 12)}")
+        m.insert("unix_time", unix)
+        out.push(m)
+        at = at + 46 + name_length + extra_length + h16(zip, at + 32)
+    }
+    out
+}
+
+/// The rows of an SQLite Archive by name.
+fn sqlar_entries(path: str) -> Vec<Map<str, str>> needs { Native } fails { Error } {
+    let db = Db.open(path, OPEN_READONLY)?
+    defer db.close()
+    let out: Vec<Map<str, str>> = []
+    for r in db.rows("SELECT name, mode, mtime, sz FROM sqlar ORDER BY name", [])? {
+        let m: Map<str, str> = Map.new()
+        m.insert("name", r[0].text()?)
+        m.insert("folder", if (r[1].int()? & 0xf000) == 0x4000 { "true" } else { "false" })
+        m.insert("size", "${r[3].int()?}")
+        m.insert("mtime", "${r[2].int()?}")
+        out.push(m)
+    }
+    out
+}

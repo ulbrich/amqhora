@@ -1,0 +1,78 @@
+namespace amqhora
+
+fn crypto_vectors() -> std.json.Value needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    json_parse(std.sys.Fs.read("../../conformance/crypto.json")?)?
+}
+
+test "crypto.json: HMAC, HKDF, XChaCha20-Poly1305, Argon2id" {
+    provide { std.sys.Host } {
+        let d = crypto_vectors()?
+        for t in jlist(d, "hmac_sha256") {
+            assert hex(hmac_sha256(jhex(t, "key")?, jhex(t, "message")?)) == jstr(t, "mac")?
+        }
+        for t in jlist(d, "hkdf_sha256") {
+            let okm = hkdf_sha256(jhex(t, "ikm")?, jhex(t, "salt")?, jhex(t, "info")?, jint(t, "length")?.to_u64())
+            assert hex(okm) == jstr(t, "okm")?
+        }
+        for t in jlist(d, "xchacha20poly1305") {
+            let key = jhex(t, "key")?
+            let nonce = jhex(t, "nonce")?
+            let aad = jhex(t, "aad")?
+            let sealed = xchacha20poly1305_seal(key, nonce, jhex(t, "plaintext")?, aad)
+            assert hex(sealed) == jstr(t, "ciphertext")?
+            let opened = xchacha20poly1305_open(key, nonce, sealed, aad)
+            assert opened is .Some(_)
+        }
+        for t in jlist(d, "argon2id") {
+            let out = argon2id(std.bytes.of_str(jstr(t, "password")?), jhex(t, "salt")?, jint(t, "memory_kib")?.to_u32(), jint(t, "passes")?.to_u32())?
+            assert hex(out) == jstr(t, "output")?
+        }
+    }
+}
+
+test "crypto.json: the format's derived keys, MACs and sealed values" {
+    provide { std.sys.Host } {
+        let a = jfield(crypto_vectors()?, "amqhora")?
+        let k = DataKey.new(jhex(a, "key_id")?, jhex(a, "data_key")?)
+        assert hex(k.seal) == jstr(a, "seal_key")?
+        assert hex(k.name) == jstr(a, "name_key")?
+        assert hex(k.content) == jstr(a, "content_key")?
+        assert hex(hmac_sha256(k.name, std.bytes.of_str(jstr(a, "name")?))) == jstr(a, "name_mac")?
+        assert hex(hmac_sha256(k.content, std.bytes.of_str(jstr(a, "content")?))) == jstr(a, "content_mac")?
+        let sn = jfield(a, "sealed_name")?
+        let ctx = seal_context("nodes.name", jhex(sn, "node")?)
+        assert hex(ctx) == jstr(sn, "context")?
+        let sealed = seal_with(jhex(sn, "nonce")?, k.seal, k.id, ctx, std.bytes.of_str(jstr(a, "name")?))
+        assert hex(sealed) == jstr(sn, "sealed")?
+        let back = unseal_with(k.seal, k.id, ctx, sealed)
+        assert back is .Some(_)
+        let wk = jfield(a, "wrapped_key")?
+        let kek = argon2id(std.bytes.of_str(jstr(wk, "password")?), jhex(wk, "salt")?, jint(wk, "memory_kib")?.to_u32(), jint(wk, "passes")?.to_u32())?
+        assert hex(kek) == jstr(wk, "kek")?
+        let wctx = seal_context("encryption_keys.wrapped_key", jhex(wk, "id")?)
+        assert hex(wctx) == jstr(wk, "context")?
+        let wrapped = seal_with(jhex(wk, "nonce")?, kek, k.id, wctx, k.key)
+        assert hex(wrapped) == jstr(wk, "wrapped")?
+    }
+}
+
+test "crypto.json: Ed25519 signing and strict verification" {
+    provide { std.sys.Host } {
+        let d = crypto_vectors()?
+        for t in jlist(d, "ed25519") {
+            let seed = jhex(t, "private_key")?
+            assert hex(ed25519_public_key(seed)) == jstr(t, "public_key")?
+            assert hex(ed25519_sign(seed, jhex(t, "message")?)) == jstr(t, "signature")?
+            assert ed25519_verify(jhex(t, "public_key")?, jhex(t, "message")?, jhex(t, "signature")?)
+        }
+        let wrong: u64 = 0
+        for t in jlist(d, "ed25519_verify") {
+            let got = ed25519_verify(jhex(t, "public_key")?, jhex(t, "message")?, jhex(t, "signature")?)
+            if got != jbool(t, "valid") {
+                std.sys.Stdio.eprintln("ed25519_verify: ${jstr(t, "source")?} (${jstr_opt(t, "case") ?? ""}) gives ${got}")
+                wrong = wrong + 1
+            }
+        }
+        assert wrong == 0
+    }
+}

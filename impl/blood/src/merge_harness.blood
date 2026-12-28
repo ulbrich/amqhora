@@ -1,0 +1,189 @@
+namespace amqhora
+
+// The runner of conformance/merge.json (conformance/README.md, "merge.json"):
+// copies of one container, steps on each, merges between them, both
+// directions.
+
+fn merge_sources(created_at: i64, container_id: str) -> Sources {
+    let s = Sources {}
+    s.fixed_now = .Some(created_at)
+    s.scripted_ids = true
+    s.id_queue.push(Id.parse(container_id) ?? Id.root())
+    s.scripted_random = true
+    s.argon2_memory_kib = 8
+    s.argon2_passes = 1
+    s
+}
+
+/// A copy of a side's file, opened anew: locked.
+fn copy_side(mut c: Container, path: str) -> Container needs { Native } fails { Error } {
+    let _ = c.db.run("VACUUM INTO ?", [txt(path)])?
+    let s = Sources {}
+    s.fixed_now = c.sources.fixed_now
+    s.scripted_ids = true
+    s.scripted_random = true
+    s.argon2_memory_kib = 8
+    s.argon2_passes = 1
+    open_container_with(path, OpenOptions {}, s)?
+}
+
+/// "ok" or the error code, with the conflicts as JSON.
+fn merge_outcome(mut into: Container, mut from: Container) -> (str, str) needs { Native } {
+    let found = into.merge(mut from) catch { e => { return (code_text(e), "[]") } }
+    let items: Vec<str> = []
+    for x in found { items.push(json_object([member("id", json_str(x.id.hex())), member("kind", json_str(x.kind))])) }
+    ("ok", json_array(items))
+}
+
+/// Merges copy `from` into copy `into`, both named by letter.
+fn merge_letters(into: str, from: str, mut a: Container, mut b: Container, mut c: Container) -> (str, str) needs { Native } {
+    if into == "a" && from == "b" { return merge_outcome(mut a, mut b) }
+    if into == "a" && from == "c" { return merge_outcome(mut a, mut c) }
+    if into == "b" && from == "a" { return merge_outcome(mut b, mut a) }
+    if into == "b" && from == "c" { return merge_outcome(mut b, mut c) }
+    if into == "c" && from == "a" { return merge_outcome(mut c, mut a) }
+    if into == "c" && from == "b" { return merge_outcome(mut c, mut b) }
+    ("no such copies: ${into} and ${from}", "[]")
+}
+
+fn dump_of(mut c: Container) -> str needs { Native } {
+    c.dump() catch { e => { return "dump failed: ${e.text()}" } }
+}
+
+fn letter_dump(l: str, mut a: Container, mut b: Container, mut c: Container) -> str needs { Native } {
+    if l == "a" { return dump_of(mut a) }
+    if l == "b" { return dump_of(mut b) }
+    dump_of(mut c)
+}
+
+fn start_letter(l: str, n: u64, mut a: Container, mut b: Container, mut c: Container) {
+    if l == "a" { a.sources.start_step(n) } else if l == "b" { b.sources.start_step(n) } else { c.sources.start_step(n) }
+}
+
+fn run_letter(l: str, steps: [std.json.Value], first: u64, label: str, mut a: Container, mut b: Container, mut c: Container, mut x: Exchange) -> Vec<str> needs { Native, std.sys.Host } {
+    if l == "a" { return run_steps(mut a, steps, first, label, mut x) }
+    if l == "b" { return run_steps(mut b, steps, first, label, mut x) }
+    run_steps(mut c, steps, first, label, mut x)
+}
+
+/// Checks a merge: the code, then the merged dump and conflicts, or no change; the other copy never changes.
+fn check_merge_step(label: str, into: str, from: str, expect: str, merged: Option<std.json.Value>, conflicts: Option<std.json.Value>, mut a: Container, mut b: Container, mut c: Container) -> Vec<str> needs { Native } {
+    let before = letter_dump(into, mut a, mut b, mut c)
+    let from_before = letter_dump(from, mut a, mut b, mut c)
+    let (code, found) = merge_letters(into, from, mut a, mut b, mut c)
+    if code != expect { return ["${label}: ${code}, expected ${expect}"] }
+    let after = letter_dump(into, mut a, mut b, mut c)
+    if code == "ok" {
+        let want = canonical_json(merged ?? std.json.Value.Null)
+        if after != want { return ["${label}: merged state differs: ${where_differs(after, want)}"] }
+        let want_conflicts = canonical_json(conflicts ?? std.json.Value.Null)
+        if found != want_conflicts { return ["${label}: conflicts ${found}, expected ${want_conflicts}"] }
+    } else if after != before {
+        return ["${label}: a failed merge changed the state"]
+    }
+    if letter_dump(from, mut a, mut b, mut c) != from_before { return ["${label}: the other copy changed"] }
+    []
+}
+
+/// Runs a merge case in one direction from scratch: A merges B (a_first, which also merges twice) or B merges A.
+/// Runs one case of merge.json in one direction; with raw, writes the raw dump of the copy merged into there.
+pub fn run_merge_case(mc: std.json.Value, a_first: bool, raw: Option<str>) -> Vec<str> needs { Native, std.sys.Host } {
+    let base_dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = std.text.from_utf8_lossy(make_temp_dir(utf8("${base_dir}/amqhora-blood-merge-")) catch { e => { return ["temp: ${e.text()}"] } })
+    defer remove_tree(utf8(dir))
+    let created_at = jint(mc, "created_at") ?? 0
+    let o = CreateOptions { chunk_size: jint(mc, "chunk_size") ?? DEFAULT_CHUNK_SIZE }
+    let a = create_container_with(MEMORY, o, merge_sources(created_at, "ffffffffffffffffffffffffffffffff")) catch { e => { return ["create: ${e.text()}"] } }
+    defer a.close()
+    a.sources.id_queue = []
+    let x = Exchange {}
+    let n = 0u64
+    let base = jlist(mc, "base")
+    let p = run_steps(mut a, base, n + 1, "base", mut x)
+    if p.len() > 0 { return p }
+    n = n + base.len()
+    let other = jbool(mc, "other_container")
+    let b = if other {
+        let d = create_container_with(MEMORY, o, merge_sources(created_at, "fffffffffffffffffffffffffffffffe")) catch { e => { return ["create: ${e.text()}"] } }
+        d.sources.id_queue = []
+        d
+    } else {
+        copy_side(mut a, "${dir}/b.amqhora") catch { e => { return ["copy b: ${e.text()}"] } }
+    }
+    defer b.close()
+    let between = jlist(mc, "between")
+    let need_c = false
+    for s in between {
+        if jstr_opt(s, "copy") == .Some("c") || jstr_opt(s, "from") == .Some("c") { need_c = true }
+    }
+    // without a copy c, an empty container stands in for it, never used
+    let c = if need_c {
+        copy_side(mut a, "${dir}/c.amqhora") catch { e => { return ["copy c: ${e.text()}"] } }
+    } else {
+        create_container_with(MEMORY, o, merge_sources(created_at, "fffffffffffffffffffffffffffffffd")) catch { e => { return ["create: ${e.text()}"] } }
+    }
+    defer c.close()
+    for i in 0..between.len() {
+        let s = between[i]
+        let into = jstr(s, "copy") ?? "a"
+        let op = jstr(s, "op") ?? "?"
+        let label = "between, step ${i + 1} (${into}: ${op})"
+        if op != "merge" {
+            let one: Vec<std.json.Value> = [s.clone()]
+            let q = run_letter(into, one, n + 1, label, mut a, mut b, mut c, mut x)
+            if q.len() > 0 { return q }
+            n = n + 1
+            continue
+        }
+        n = n + 1
+        start_letter(into, n, mut a, mut b, mut c)
+        let from = jstr(s, "from") ?? "b"
+        let q = check_merge_step(label, into, from, jstr(s, "expect") ?? "ok", jget(s, "merged"), jget(s, "conflicts"), mut a, mut b, mut c)
+        if q.len() > 0 { return q }
+    }
+    let sa = jlist(mc, "a")
+    let qa = run_steps(mut a, sa, n + 1, "A", mut x)
+    if qa.len() > 0 { return qa }
+    n = n + sa.len()
+    let sb = jlist(mc, "b")
+    let qb = run_steps(mut b, sb, n + 1, "B", mut x)
+    if qb.len() > 0 { return qb }
+    n = n + sb.len()
+    let into = if a_first { "a" } else { "b" }
+    let from = if a_first { "b" } else { "a" }
+    let direction = if a_first { "A merges B" } else { "B merges A" }
+    n = n + 1
+    start_letter(into, n, mut a, mut b, mut c)
+    let expect = jstr(mc, "expect") ?? "ok"
+    let q = check_merge_step(direction, into, from, expect, jget(mc, "merged"), jget(mc, if a_first { "conflicts" } else { "conflicts_b" }), mut a, mut b, mut c)
+    if q.len() > 0 { return q }
+    if expect == "ok" && a_first {
+        // a merge that changes nothing reports nothing
+        let (again, more) = merge_outcome(mut a, mut b)
+        if again != "ok" { return ["merging again: ${again}"] }
+        if more != "[]" { return ["merging again reports ${more}"] }
+        let want = canonical_json(jget(mc, "merged") ?? std.json.Value.Null)
+        if dump_of(mut a) != want { return ["merging again changes the state"] }
+        let itself = copy_side(mut a, "${dir}/itself.amqhora") catch { e => { return ["copy: ${e.text()}"] } }
+        defer itself.close()
+        let (same, none) = merge_outcome(mut a, mut itself)
+        if same != "ok" { return ["merging with itself: ${same}"] }
+        if none != "[]" { return ["merging with itself reports ${none}"] }
+        if dump_of(mut a) != want { return ["merging with itself changes the state"] }
+    }
+    if a_first { write_raw_dump(raw, jstr(mc, "name") ?? "", mut a) } else { write_raw_dump(raw, jstr(mc, "name") ?? "", mut b) }
+}
+
+/// Runs every case of merge.json, both directions each; the names and problems of those that fail.
+pub fn run_merge_file() -> (u64, Vec<str>) needs { Native, std.sys.Host } fails { Error, std.sys.IoError } {
+    let d = json_parse(std.sys.Fs.read("../../conformance/merge.json")?)?
+    let failures: Vec<str> = []
+    let cases = jlist(d, "cases")
+    for i in 0..cases.len() {
+        let mc = cases[i]
+        let p = run_merge_case(mc, true, raw_dump_path("merge", i, "-a"))
+        if p.len() == 0 { p = run_merge_case(mc, false, raw_dump_path("merge", i, "-b")) }
+        if p.len() > 0 { failures.push("${jstr(mc, "name") ?? "?"}: ${p[0]}") }
+    }
+    (cases.len(), failures)
+}

@@ -1,0 +1,300 @@
+namespace amqhora
+
+// The folder tree: reading it, creating nodes, renaming, moving, the trash
+// of nodes and the flags. Each operation runs its checks in the order of
+// SPECIFICATION 3.3 before its first write, in a transaction of its own.
+
+/// The default of a new file's keep_copies: three previous versions per branch.
+pub const DEFAULT_KEEP_COPIES: i64 = 3
+
+pub fn check_name(name: str) fails { Error } {
+    if !is_valid_name(name) { fail err(.InvalidName, "invalid name (${utf8_len(name)} bytes)") }
+}
+
+/// The checks of create_folder and create_file with the new node's ID (SPECIFICATION 3.3).
+pub fn Container.check_create(mut c: Container, id: Id, parent: Id, name: str, sealed: bool) needs { Native } fails { Error } {
+    c.check_new_id(id)? // ID_TAKEN, HARD_DELETED
+    check_name(name)? // INVALID_NAME
+    let folder = c.existing(parent)? // NOT_FOUND
+    if folder.kind == .File { fail err(.NotAFolder, "node ${parent.hex()} is a file") }
+    if c.in_trash(parent)? { fail err(.InTrash, "the parent is in the trash") }
+    c.key_for_name(sealed, parent, sealed, id)? // NOT_ENCRYPTED, LOCKED
+    if c.name_taken(parent, .Some(name.clone()), c.name_mac(name), id)? { fail err(.NameTaken, "the name exists in ${parent.hex()}") }
+    c.check_depth(parent, .None)? // NESTED_TOO_DEEP
+}
+
+pub fn Container.apply_create(mut c: Container, id: Id, kind: NodeKind, parent: Id, name: str, sealed: bool, now: i64) needs { Native } fails { Error } {
+    let (value, mac) = c.stored_name(id, name, sealed)?
+    // the schema requires 0 for folders
+    let keep = if kind == .File { DEFAULT_KEEP_COPIES } else { 0 }
+    let _ = c.db.run("INSERT INTO nodes (id, parent_id, type, name, name_mac, keep_copies, created_at, updated_at, changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [idv(id), idv(parent), txt(kind.text()), value, mac, .Int(keep), .Int(now), .Int(now), .Int(now)])?
+}
+
+/// create_folder, or create_file without content.
+pub fn Container.create_node(mut c: Container, kind: NodeKind, parent: Id, name: str, sealed: bool) -> Id needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let id = c.sources.next_id()?
+    c.check_create(id, parent, name, sealed)?
+    c.apply_create(id, kind, parent, name, sealed, now)?
+    c.finish(began)?
+    id
+}
+
+pub fn Container.create_folder(mut c: Container, parent: Id, name: str) -> Id needs { Native } fails { Error } {
+    c.create_node(.Folder, parent, name, false)?
+}
+
+/// A new folder whose name is sealed: the container must be unlocked.
+pub fn Container.create_sealed_folder(mut c: Container, parent: Id, name: str) -> Id needs { Native } fails { Error } {
+    c.create_node(.Folder, parent, name, true)?
+}
+
+/// Stores a new name, sealed with a new nonce if the node's is sealed, with
+/// the other columns (`columns` ends with ", " when not empty).
+fn Container.apply_rename(mut c: Container, n: Node, name: str, columns: str, params: [Val], now: i64) needs { Native } fails { Error } {
+    let (value, mac) = c.stored_name(n.id, name, n.name_sealed)?
+    let all: Vec<Val> = []
+    for p in params { all.push(p.clone_val()) }
+    all.push(value)
+    all.push(mac)
+    all.push(.Int(now))
+    c.modify(n.id, "${columns}name = ?, name_mac = ?, changed_at = ?", all)?
+}
+
+pub fn Container.rename(mut c: Container, id: Id, name: str) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let n = c.existing(id)? // NOT_FOUND
+    if n.kind == .Root { fail err(.IsRoot, "the root has no name") }
+    check_name(name)? // INVALID_NAME
+    let parent = n.parent ?? Id.root()
+    // a sealed name is sealed again
+    if n.name_sealed || n.deleted_at is .None { c.key_for_name(n.name_sealed, parent, n.name_sealed, id)? }
+    if n.deleted_at is .None {
+        if c.name_taken(parent, .Some(name.clone()), c.name_mac(name), id)? { fail err(.NameTaken, "the name exists in ${parent.hex()}") }
+    }
+    if n.name != name { c.apply_rename(n, name, "", [], now)? }
+    c.finish(began)?
+}
+
+pub fn Container.move_to(mut c: Container, id: Id, into: Id) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let n = c.existing(id)? // NOT_FOUND
+    if n.kind == .Root { fail err(.IsRoot, "the root cannot be moved") }
+    let folder = c.existing(into)? // NOT_FOUND
+    if folder.kind == .File { fail err(.NotAFolder, "node ${into.hex()} is a file") }
+    if c.is_ancestor_or_self(id, into)? { fail err(.Cycle, "a folder cannot move into itself") }
+    if c.in_trash(into)? { fail err(.InTrash, "the target folder is in the trash") }
+    if n.deleted_at is .None {
+        c.key_for_name(false, into, n.name_sealed, id)? // NOT_ENCRYPTED, LOCKED
+        let (plain, mac) = c.own_name(n)
+        if c.name_taken(into, plain, mac, id)? { fail err(.NameTaken, "the name of ${id.hex()} exists in ${into.hex()}") }
+    }
+    c.check_depth(into, .Some(id))? // NESTED_TOO_DEEP
+    if n.parent != .Some(into) { c.modify(id, "parent_id = ?, changed_at = ?", [idv(into), .Int(now)])? }
+    c.finish(began)?
+}
+
+pub fn Container.move_as(mut c: Container, id: Id, into: Id, name: str) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let n = c.existing(id)? // NOT_FOUND
+    if n.kind == .Root { fail err(.IsRoot, "the root cannot be moved") }
+    let folder = c.existing(into)? // NOT_FOUND
+    if folder.kind == .File { fail err(.NotAFolder, "node ${into.hex()} is a file") }
+    check_name(name)? // INVALID_NAME
+    if c.is_ancestor_or_self(id, into)? { fail err(.Cycle, "a folder cannot move into itself") }
+    let stays = n.parent == .Some(into)
+    if !stays && c.in_trash(into)? { fail err(.InTrash, "the target folder is in the trash") }
+    // a sealed name is sealed again
+    if n.name_sealed || n.deleted_at is .None { c.key_for_name(n.name_sealed, into, n.name_sealed, id)? }
+    if n.deleted_at is .None {
+        if c.name_taken(into, .Some(name.clone()), c.name_mac(name), id)? { fail err(.NameTaken, "the name exists in ${into.hex()}") }
+    }
+    c.check_depth(into, .Some(id))? // NESTED_TOO_DEEP
+    if n.name == name && stays {
+        // nothing changes
+    } else if n.name == name {
+        // the same name keeps its stored form: a sealed one is not sealed anew
+        c.modify(id, "parent_id = ?, changed_at = ?", [idv(into), .Int(now)])?
+    } else if stays {
+        // the trigger nodes_parent_update runs whenever parent_id is set, also
+        // to the same folder, and refuses one in the trash: set it only to move
+        c.apply_rename(n, name, "", [], now)?
+    } else {
+        c.apply_rename(n, name, "parent_id = ?, ", [idv(into)], now)?
+    }
+    c.finish(began)?
+}
+
+/// Moves a node to the trash.
+pub fn Container.soft_delete(mut c: Container, id: Id) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let n = c.existing(id)? // NOT_FOUND
+    if n.kind == .Root { fail err(.IsRoot, "the root cannot be deleted") }
+    if n.deleted_at is .Some(_) { fail err(.InTrash, "already in the trash") }
+    if c.subtree_has_non_deletable(id)? { fail err(.NotDeletable, "the node or something inside it is not deletable") }
+    c.modify(id, "deleted_at = ?, changed_at = ?", [.Int(now), .Int(now)])?
+    c.finish(began)?
+}
+
+/// Takes a node out of the trash, under its old name or (new_name) a new one.
+pub fn Container.restore(mut c: Container, id: Id, new_name: Option<str>) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let n = c.existing(id)? // NOT_FOUND
+    if n.kind == .Root { fail err(.IsRoot, "the root is never in the trash") }
+    if n.deleted_at is .None { fail err(.NotInTrash, "not soft-deleted") }
+    if new_name is .Some(nn) { check_name(nn)? } // INVALID_NAME
+    let parent = n.parent ?? Id.root()
+    // a new name of a sealed node is sealed
+    c.key_for_name(new_name is .Some(_) && n.name_sealed, parent, n.name_sealed, id)? // NOT_ENCRYPTED, LOCKED
+    let (plain, mac) = match new_name {
+        .None => c.own_name(n),
+        .Some(nn) => (Option<str>.Some(nn.clone()), c.name_mac(nn)),
+    }
+    if c.name_taken(parent, plain, mac, id)? { fail err(.NameTaken, "the name exists in ${parent.hex()}") }
+    match new_name {
+        .None => { c.modify(id, "deleted_at = NULL, changed_at = ?", [.Int(now)])? }
+        .Some(nn) => { c.apply_rename(n, nn, "deleted_at = NULL, ", [], now)? }
+    }
+    c.finish(began)?
+}
+
+/// Deletes a node and everything inside it for good.
+pub fn Container.purge(mut c: Container, id: Id) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let n = c.existing(id)? // NOT_FOUND
+    if n.kind == .Root { fail err(.IsRoot, "the root cannot be deleted") }
+    if c.subtree_has_non_deletable(id)? { fail err(.NotDeletable, "the node or something inside it is not deletable") }
+    let _ = c.db.run("DELETE FROM nodes WHERE id = ?", [idv(id)])?
+    c.finish(began)?
+}
+
+pub fn Container.set_deletable(mut c: Container, id: Id, deletable: bool) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let n = c.existing(id)? // NOT_FOUND
+    if n.kind == .Root { fail err(.IsRoot, "the root has no flags") }
+    if n.is_deletable != deletable { c.modify(id, "is_deletable = ?, changed_at = ?", [flag(deletable), .Int(now)])? }
+    c.finish(began)?
+}
+
+pub fn Container.set_writable(mut c: Container, id: Id, writable: bool) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let n = c.existing(id)? // NOT_FOUND
+    if n.kind == .Root { fail err(.IsRoot, "the root has no flags") }
+    if n.kind != .File { fail err(.NotAFile, "node ${id.hex()} is not a file") }
+    if n.is_writable != writable { c.modify(id, "is_writable = ?, changed_at = ?", [flag(writable), .Int(now)])? }
+    c.finish(began)?
+}
+
+// ---------------------------------------------------------------------------
+// Reading the tree
+
+/// A node, also in the trash.
+pub fn Container.node(mut c: Container, id: Id) -> Node needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let n = c.existing(id)?
+    c.finish(began)?
+    n
+}
+
+/// The nodes directly inside `parent`, sorted by name (byte order) and ID.
+pub fn Container.children(mut c: Container, parent: Id, include_deleted: bool) -> Vec<Node> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let _ = c.existing(parent)?
+    let sql = if include_deleted { "${NODE_SELECT} WHERE parent_id = ?" } else { "${NODE_SELECT} WHERE parent_id = ? AND deleted_at IS NULL" }
+    let found = c.nodes(sql, [idv(parent)])?
+    c.finish(began)?
+    sort_nodes(mut found)
+    found
+}
+
+/// Sorts by name (byte order), then ID: a total order, so any sort gives the same.
+pub fn sort_nodes(mut v: Vec<Node>) {
+    v.sort_by { a, b => if node_less(a, b) { std.Ordering.Less } else if node_less(b, a) { std.Ordering.Greater } else { std.Ordering.Equal } }
+}
+
+fn node_less(a: Node, b: Node) -> bool {
+    match compare_utf8(a.name, b.name) {
+        .Less => true,
+        .Greater => false,
+        .Equal => a.id < b.id,
+    }
+}
+
+/// The node at a "/"-separated path from the root, outside the trash; empty parts are skipped.
+pub fn Container.node_at(mut c: Container, path: str) -> Node needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let current = c.existing(Id.root())?
+    for name in path.split("/") {
+        if name == "" { continue }
+        let mac = match c.name_mac(name) {
+            .Some(m) => Val.Blob(m),
+            .None => Val.Null,
+        }
+        let found = c.nodes("${NODE_SELECT} WHERE parent_id = ? AND deleted_at IS NULL AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?)", [idv(current.id), txt(name), mac])?
+        if found.len() == 0 {
+            if !c.unlocked() && c.db.flag("SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND typeof(name) = 'blob')", [idv(current.id)])? {
+                fail err(.Locked, "the container is locked")
+            }
+            fail err(.NotFound, "no node of that name in ${current.id.hex()}")
+        }
+        current = found[0].clone()
+    }
+    c.finish(began)?
+    current
+}
+
+/// The "/"-separated path of a node from the root; empty for the root.
+pub fn Container.path_of(mut c: Container, id: Id) -> str needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let names: Vec<str> = []
+    let n = c.existing(id)?
+    while n.kind != .Root {
+        // a chain of parents longer than the deepest a node may be is damage, also one that loops
+        if names.len().to_i64() >= MAX_DEPTH || n.parent is .None { fail err(.Corrupt, "node ${id.hex()} is more than ${MAX_DEPTH} levels deep") }
+        if n.name_sealed && !c.unlocked() { fail err(.Locked, "the path has a sealed name") }
+        names.push(n.name.clone())
+        n = c.existing(n.parent ?? Id.root())?
+    }
+    c.finish(began)?
+    let out = ""
+    let i = names.len()
+    while i > 0 {
+        i = i - 1
+        out.push(names[i])
+        if i > 0 { out.push("/") }
+    }
+    out
+}
+
+/// A node's role, what it means to the app; `.None` if it has none.
+pub fn Container.role(mut c: Container, id: Id) -> Option<str> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let _ = c.existing(id)?
+    let .Some(r) = c.db.row("SELECT typeof(role) AS t, CAST(role AS BLOB) AS role FROM nodes WHERE id = ?", [idv(id)])? else { fail err(.NotFound, "no node ${id.hex()}") }
+    let t = stored_text(r[0])?
+    let out = if t == "null" { Option<str>.None } else if t != "text" { fail err(.Corrupt, "the role of ${id.hex()} is not text") } else { .Some(stored_text(r[1])?) }
+    c.finish(began)?
+    out
+}

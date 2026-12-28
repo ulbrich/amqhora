@@ -1,0 +1,1435 @@
+namespace amqhora
+
+// The merged state of two copies (SPECIFICATION section 6): the steps of
+// the model's merge, in its order. Ported from merge.ts.
+
+struct Found {
+    kind: str
+    id: str
+}
+
+// ---------------------------------------------------------------------------
+// The version strings of every file during step 6. Keys start with the
+// file's ID in hex (32 characters), so one structure serves all files.
+
+struct VStrings {
+    /// File and string: the versions holding it, by creation once sorted.
+    held: Map<str, Vec<str>> = Map.new()
+    /// Where the list of `held` may start: entries before it hold another string now.
+    first: Map<str, u64> = Map.new()
+    holders: Map<str, i64> = Map.new()
+    buried: Map<str, bool> = Map.new()
+    /// File, a prefix, "|" and a number: how many strings branch there.
+    branches: Map<str, i64> = Map.new()
+    sorted: bool = false
+}
+
+/// The branch keys of a string: for each dot that another follows, the part before it and the number after it.
+fn each_branch(s: str) -> Vec<str> {
+    let b = utf8(s)
+    let out: Vec<str> = []
+    for i in 0..b.len() {
+        if b[i] != 0x2e { continue }
+        let j = i + 1
+        while j < b.len() && b[j] != 0x2e { j = j + 1 }
+        if j < b.len() { out.push("${std.text.from_utf8_lossy(b[0..i])}|${std.text.from_utf8_lossy(b[i + 1..j])}") }
+    }
+    out
+}
+
+fn VStrings.count(mut f: VStrings, key: str, by: i64) {
+    let n = (f.branches.lookup(key) ?? 0) + by
+    if n == 0 { let _ = f.branches.remove(key) } else { f.branches.insert(key.clone(), n) }
+}
+
+/// The creation order of versions: time, then ID.
+fn version_before(versions: Map<str, MVersion>, x: str, y: str) -> i64 {
+    let tx = match versions.get_view(x) {
+        .Some(v) => v.created_at,
+        .None => 0,
+    }
+    let ty = match versions.get_view(y) {
+        .Some(v) => v.created_at,
+        .None => 0,
+    }
+    compare_keys(tx, x, ty, y)
+}
+
+fn VStrings.hold(mut f: VStrings, node: str, s: str, id: str, versions: Map<str, MVersion>) {
+    let k = "${node}${s}"
+    let h = f.held.take_or(k, [])
+    // whoever the list still names holds another string now
+    if (f.holders.lookup(k) ?? 0) == 0 {
+        h = []
+        let _ = f.first.remove(k)
+    }
+    if f.sorted {
+        let lo = f.first.lookup(k) ?? 0
+        let hi = h.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if version_before(versions, h[mid], id) < 0 { lo = mid + 1 } else { hi = mid }
+        }
+        h.insert(lo, id.clone()) ?? {}
+    } else {
+        h.push(id.clone())
+    }
+    f.held.insert(k.clone(), h)
+    let count = (f.holders.lookup(k) ?? 0) + 1
+    f.holders.insert(k, count)
+    for bk in each_branch(s) { f.count("${node}${bk}", 1) }
+}
+
+fn VStrings.sort_holders(mut f: VStrings, versions: Map<str, MVersion>) {
+    for k in f.held.keys() {
+        let h = f.held.take_or(k, [])
+        h.sort_by { x, y =>
+            let o = version_before(versions, x, y)
+            if o < 0 { std.Ordering.Less } else if o > 0 { std.Ordering.Greater } else { std.Ordering.Equal }
+        }
+        f.held.insert(k.clone(), h)
+    }
+    f.sorted = true
+}
+
+fn VStrings.release(mut f: VStrings, node: str, s: str) {
+    let k = "${node}${s}"
+    let n = (f.holders.lookup(k) ?? 0) - 1
+    if n <= 0 {
+        let _ = f.holders.remove(k)
+        let _ = f.held.remove(k)
+        let _ = f.first.remove(k)
+    } else {
+        f.holders.insert(k.clone(), n)
+    }
+    for bk in each_branch(s) { f.count("${node}${bk}", -1) }
+}
+
+fn VStrings.bury(mut f: VStrings, node: str, s: str) {
+    let k = "${node}${s}"
+    if f.buried.contains(k) { return }
+    f.buried.insert(k, true)
+    for bk in each_branch(s) { f.count("${node}${bk}", 1) }
+}
+
+fn VStrings.is_buried(f: VStrings, node: str, s: str) -> bool { f.buried.contains("${node}${s}") }
+
+/// The earliest version that holds s, if any.
+fn VStrings.earliest(mut f: VStrings, node: str, s: str, versions: Map<str, MVersion>) -> Option<str> {
+    let k = "${node}${s}"
+    let .Some(h) = f.held.get_view(k) else { return .None }
+    let first = f.first.lookup(k) ?? 0
+    while first < h.len() {
+        let holds = match versions.get_view(h[first]) {
+            .Some(v) => v.version == s,
+            .None => false,
+        }
+        if holds { break }
+        first = first + 1
+    }
+    let found = if first < h.len() { Option<str>.Some(h[first].clone()) } else { Option<str>.None }
+    f.first.insert(k, first)
+    found
+}
+
+fn VStrings.is_used(f: VStrings, node: str, s: str, own: str) -> bool {
+    let k = "${node}${s}"
+    f.buried.contains(k) || (f.holders.lookup(k) ?? 0) - (if own == s { 1i64 } else { 0i64 }) > 0
+}
+
+fn VStrings.has_branch(f: VStrings, node: str, prefix: str, number: str, own: str) -> bool {
+    let n = f.branches.lookup("${node}${prefix}|${number}") ?? 0
+    let mine = std.text.starts_with(own, "${prefix}.${number}.")
+    n - (if mine { 1i64 } else { 0i64 }) > 0
+}
+
+// ---------------------------------------------------------------------------
+// Walks over versions that skip those in the trash; as SkipWalk, but the
+// links are read from the versions as they are when a walk starts.
+
+struct VSeen {
+    exit: Option<str>
+    in_cycle: bool
+    cycle: u64
+    index: u64
+    dist: i64
+}
+
+struct VSkip {
+    fuel: i64
+    seen: Map<str, VSeen> = Map.new()
+    cycles: Vec<Vec<str>> = []
+}
+
+fn skipped(versions: Map<str, MVersion>, id: str) -> bool {
+    match versions.get_view(id) {
+        .Some(v) => v.deleted_at is .Some(_),
+        .None => false,
+    }
+}
+
+fn parent_of(versions: Map<str, MVersion>, id: str) -> Option<str> {
+    match versions.get_view(id) {
+        .Some(v) => v.parent.clone(),
+        .None => .None,
+    }
+}
+
+fn VSkip.end(mut w: VSkip, versions: Map<str, MVersion>, start: Option<str>) -> Option<str> {
+    let .Some(s) = start else { return .None }
+    if !skipped(versions, s) || w.fuel <= 0 { return .Some(s.clone()) }
+    if !w.seen.contains(s) { w.explore(versions, s) }
+    let .Some(seen) = w.seen.get_view(s) else { return .None }
+    if !seen.in_cycle { return seen.exit.clone() }
+    let c = w.cycles[seen.cycle].clone()
+    let reach = if seen.dist < w.fuel { seen.dist } else { w.fuel }
+    let i = (seen.index.to_i64() + w.fuel - reach) % c.len().to_i64()
+    .Some(c[i.to_u64()].clone())
+}
+
+fn VSkip.explore(mut w: VSkip, versions: Map<str, MVersion>, s: str) {
+    let path: Vec<str> = []
+    let on_path: Map<str, u64> = Map.new()
+    let x: Option<str> = .Some(s.clone())
+    let known: Option<str> = .None
+    let looped: Option<u64> = .None
+    loop {
+        let .Some(cur) = x else { break }
+        if !skipped(versions, cur) { break }
+        if w.seen.contains(cur) {
+            known = .Some(cur.clone())
+            break
+        }
+        if on_path.lookup(cur) is .Some(i) {
+            looped = .Some(i)
+            break
+        }
+        on_path.insert(cur.clone(), path.len())
+        path.push(cur.clone())
+        x = parent_of(versions, cur)
+    }
+    let n = path.len()
+    if known is .Some(k) {
+        let .Some(ks) = w.seen.lookup(k) else { return }
+        for i in 0..n {
+            let d = if ks.in_cycle { ks.dist + (n - i).to_i64() } else { ks.dist }
+            w.seen.insert(path[i].clone(), VSeen { exit: ks.exit.clone(), in_cycle: ks.in_cycle, cycle: ks.cycle, index: ks.index, dist: d })
+        }
+    } else if looped is .Some(at) {
+        let cycle = w.cycles.len()
+        w.cycles.push(path[at..].to_vec())
+        for i in 0..n {
+            let seen = if i >= at { VSeen { exit: .None, in_cycle: true, cycle, index: i - at, dist: 0 } } else { VSeen { exit: .None, in_cycle: true, cycle, index: 0, dist: (at - i).to_i64() } }
+            w.seen.insert(path[i].clone(), seen)
+        }
+    } else {
+        for id in path { w.seen.insert(id.clone(), VSeen { exit: x.clone(), in_cycle: false, cycle: 0, index: 0, dist: 0 }) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The merged state
+
+struct MergeResult {
+    a: MergeCopy
+    b: MergeCopy
+    /// The data key, for the payloads of signatures over sealed versions.
+    key: Option<DataKey>
+    nodes: Map<str, MNode> = Map.new()
+    versions: Map<str, MVersion> = Map.new()
+    tombstones: Vec<MTombstone> = []
+    previews: Vec<MPreview> = []
+    signatures: Map<str, MSignature> = Map.new()
+    properties: Map<str, str> = Map.new()
+    node_properties: Map<str, Val> = Map.new()
+    extensions: Map<str, MExtension> = Map.new()
+    conflicts: Vec<Found> = []
+    dropped_blobs: Map<str, bool> = Map.new()
+    /// The versions of each file, by ID.
+    by_file: Map<str, Vec<str>> = Map.new()
+    dead_nodes: Map<str, bool> = Map.new()
+    dead_versions: Map<str, MTombstone> = Map.new()
+    version_tombstones: Vec<MTombstone> = []
+    /// File and string of every version tombstone.
+    buried: Map<str, bool> = Map.new()
+    /// The strings buried in each file.
+    buried_of: Map<str, Vec<str>> = Map.new()
+    all_signatures: Map<str, MSignature> = Map.new()
+    signatures_of: Map<str, Vec<MSignature>> = Map.new()
+}
+
+fn MergeResult.run(mut m: MergeResult) fails { Error } {
+    m.merge_tombstones()
+    m.merge_nodes()
+    m.fix_orphans()
+    m.fix_cycles()
+    m.fix_depth()
+    m.fix_names()
+    m.merge_versions()?
+    m.fix_version_strings()
+    m.choose_heads()
+    let kept: Vec<Found> = []
+    for x in m.conflicts {
+        if m.is_new(x) { kept.push(x.clone()) }
+    }
+    m.conflicts = kept
+    m.prune()
+    m.merge_previews()
+    m.merge_signatures()?
+    m.merge_properties()
+    m.drop_unused_content()
+    let dead = m.dead_nodes.keys()
+    dead.sort()
+    for id in dead { m.tombstones.push(MTombstone { id: id.clone(), node: .None, version: .None }) }
+    for t in m.version_tombstones { m.tombstones.push(t.clone()) }
+    m.conflicts.sort_by { x, y =>
+        let o = cmp_str(x.kind, y.kind)
+        if o == 0 { o = cmp_str(x.id, y.id) }
+        if o < 0 { std.Ordering.Less } else if o > 0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+}
+
+fn MergeResult.conflict(mut m: MergeResult, kind: str, id: str) {
+    m.conflicts.push(Found { kind: kind.clone(), id: id.clone() })
+}
+
+fn MergeResult.node(m: MergeResult, id: str) -> MNode {
+    m.nodes.lookup(id) ?? MNode { id: id.clone(), parent: .None, kind: "", name: "", sealed: false, head: .None, writable: false, deletable: false, keep: .None, change_count: 0, created_at: 0, updated_at: 0, changed_at: 0, deleted_at: .None, role: .None, loaded_name: "", stored_name: .Null, stored_mac: .None }
+}
+
+/// Moves a node to the root, counting the change.
+fn MergeResult.move_to_root(mut m: MergeResult, id: str) {
+    let n = m.node(id)
+    n.change_count = plus_one(n.change_count)
+    n.parent = .Some(ROOT_HEX)
+    m.nodes.insert(id.clone(), n)
+}
+
+/// Whether a conflict is something this merge changed in a.
+fn MergeResult.is_new(m: MergeResult, x: Found) -> bool {
+    let k = x.kind
+    if k == "renamed" || k == "cycle" || k == "too_deep" || k == "orphaned" {
+        let .Some(old) = m.a.nodes.get_view(x.id) else { return true }
+        let .Some(n) = m.nodes.get_view(x.id) else { return false }
+        if k == "renamed" { return n.name != old.name }
+        return n.parent != old.parent
+    }
+    if k == "renumbered" || k == "too_long" {
+        let .Some(old) = m.a.versions.get_view(x.id) else { return true }
+        let .Some(v) = m.versions.get_view(x.id) else { return false }
+        return v.version != old.version || v.parent != old.parent
+    }
+    if k == "restored" {
+        let .Some(old) = m.a.versions.get_view(x.id) else { return true }
+        return old.deleted_at is .Some(_)
+    }
+    if k == "branch" {
+        let mine = match m.a.nodes.get_view(x.id) {
+            .Some(n) => n.head.clone(),
+            .None => Option<str>.None,
+        }
+        let theirs = match m.b.nodes.get_view(x.id) {
+            .Some(n) => n.head.clone(),
+            .None => Option<str>.None,
+        }
+        let head = match m.nodes.get_view(x.id) {
+            .Some(n) => n.head.clone(),
+            .None => Option<str>.None,
+        }
+        // the merge added the second tip, or made a's head one
+        if mine != head { return true }
+        return match theirs {
+            .Some(t) => !m.a.versions.contains(t),
+            .None => false,
+        }
+    }
+    true
+}
+
+fn MergeResult.bury(mut m: MergeResult, t: MTombstone) {
+    let node = t.node.clone() ?? ""
+    let s = t.version.clone() ?? ""
+    m.version_tombstones.push(t.clone())
+    let k = "${node}${s}"
+    if !m.buried.contains(k) {
+        m.buried.insert(k, true)
+        let list = m.buried_of.take_or(node, [])
+        list.push(s)
+        m.buried_of.insert(node.clone(), list)
+    }
+}
+
+fn MergeResult.merge_tombstones(mut m: MergeResult) {
+    for id in m.a.node_tombstones.keys_view() { m.dead_nodes.insert(id.clone(), true) }
+    for id in m.b.node_tombstones.keys_view() { m.dead_nodes.insert(id.clone(), true) }
+    for id in sorted_union(m.a.version_tombstones, m.b.version_tombstones) {
+        let x = m.a.version_tombstones.lookup(id)
+        let y = m.b.version_tombstones.lookup(id)
+        let t = match x {
+            .None => y.clone() ?? MTombstone { id: id.clone(), node: .None, version: .None },
+            .Some(tx) => match y {
+                .None => tx.clone(),
+                .Some(ty) => {
+                    let sx = tx.version.clone() ?? ""
+                    let sy = ty.version.clone() ?? ""
+                    if later_string(sx, sy) == sx { tx.clone() } else { ty.clone() }
+                }
+            },
+        }
+        m.dead_versions.insert(id.clone(), t)
+    }
+}
+
+fn MergeResult.merge_nodes(mut m: MergeResult) {
+    for id in sorted_union(m.a.nodes, m.b.nodes) {
+        if m.dead_nodes.contains(id) { continue }
+        let x = m.a.nodes.lookup(id)
+        let y = m.b.nodes.lookup(id)
+        let n = match x {
+            .None => y.clone() ?? m.node(id),
+            .Some(nx) => match y {
+                .None => nx.clone(),
+                .Some(ny) => pick_node(nx, ny),
+            },
+        }
+        n.head = .None
+        m.nodes.insert(id.clone(), n)
+    }
+}
+
+fn MergeResult.fix_orphans(mut m: MergeResult) {
+    for n in m.nodes.values() {
+        if n.kind == "root" { continue }
+        let .Some(p) = n.parent else { continue }
+        if !m.nodes.contains(p) {
+            m.move_to_root(n.id)
+            m.conflict("orphaned", n.id)
+        }
+    }
+}
+
+fn MergeResult.changed_last(m: MergeResult, ids: [str]) -> str {
+    let best = ids[0].clone()
+    for i in 1..ids.len() {
+        let y = ids[i]
+        if later(m.node(y).changed_at, y, m.node(best).changed_at, best) { best = y.clone() }
+    }
+    best
+}
+
+fn MergeResult.fix_cycles(mut m: MergeResult) {
+    let ids = m.nodes.keys()
+    let order: Map<str, u64> = Map.new()
+    for k in 0..ids.len() { order.insert(ids[k].clone(), k) }
+    // the walk that reached a node first
+    let walk_of: Map<str, u64> = Map.new()
+    let cycles: Vec<Vec<str>> = []
+    for walk in 0..ids.len() {
+        let x: Option<str> = .Some(ids[walk].clone())
+        loop {
+            let .Some(cur) = x else { break }
+            if !m.nodes.contains(cur) || walk_of.contains(cur) { break }
+            walk_of.insert(cur.clone(), walk)
+            x = m.node(cur).parent
+        }
+        // back at a node of this walk: a cycle through it
+        let .Some(at) = x else { continue }
+        if walk_of.lookup(at) == .Some(walk) && m.nodes.contains(at) {
+            let cycle: Vec<str> = [at.clone()]
+            let y = m.node(at).parent ?? at.clone()
+            while y != at {
+                cycle.push(y.clone())
+                y = m.node(y).parent ?? at.clone()
+            }
+            cycles.push(cycle)
+        }
+    }
+    let firsts: Vec<u64> = []
+    for c in cycles {
+        let f = ids.len()
+        for i in c {
+            let o = order.lookup(i) ?? ids.len()
+            if o < f { f = o }
+        }
+        firsts.push(f)
+    }
+    let idx: Vec<u64> = []
+    for i in 0..cycles.len() { idx.push(i) }
+    idx.sort_by { x, y => firsts[x].cmp(firsts[y]) }
+    for i in idx {
+        let mover = m.changed_last(cycles[i])
+        m.move_to_root(mover)
+        m.conflict("cycle", mover)
+    }
+}
+
+fn MergeResult.fix_depth(mut m: MergeResult) {
+    let ids = m.nodes.keys()
+    let n = ids.len()
+    let index: Map<str, i64> = Map.new()
+    for k in 0..n { index.insert(ids[k].clone(), k.to_i64()) }
+    let parent: Vec<i64> = []
+    let base: Vec<i64> = []
+    let changed: Vec<i64> = []
+    for k in 0..n {
+        let node = m.node(ids[k])
+        changed.push(node.changed_at)
+        match node.parent {
+            .None => {
+                parent.push(-1)
+                base.push(0)
+            }
+            .Some(p) => match index.lookup(p) {
+                .Some(i) => {
+                    parent.push(i)
+                    base.push(0)
+                }
+                // a missing parent counts as an ancestor
+                .None => {
+                    parent.push(-1)
+                    base.push(1)
+                }
+            },
+        }
+    }
+    // the order of change: by time, then by ID, which is the index
+    let order: Vec<u64> = []
+    for k in 0..n { order.push(k) }
+    order.sort_by { x, y =>
+        let o = cmp_int(changed[x], changed[y])
+        if o == 0 { o = cmp_int(x.to_i64(), y.to_i64()) }
+        if o < 0 { std.Ordering.Less } else if o > 0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    let rank: Vec<i64> = Vec.filled(n, 0i64)
+    for r in 0..n { rank[order[r]] = r.to_i64() }
+    for k in depth_moves(parent, base, rank) {
+        let mover = ids[k.to_u64()].clone()
+        m.move_to_root(mover)
+        m.conflict("too_deep", mover)
+    }
+}
+
+fn name_key(parent: Option<str>, name: str) -> str { "${parent ?? "-"}/${name}" }
+
+fn MergeResult.fix_names(mut m: MergeResult) {
+    let by_change: Vec<str> = []
+    for n in m.nodes.values_view() {
+        if n.kind != "root" && n.deleted_at is .None { by_change.push(n.id.clone()) }
+    }
+    let changed: Map<str, i64> = Map.new()
+    for n in m.nodes.values_view() { changed.insert(n.id.clone(), n.changed_at) }
+    by_change.sort_by { x, y =>
+        let o = compare_keys(changed.lookup(x) ?? 0, x, changed.lookup(y) ?? 0, y)
+        if o < 0 { std.Ordering.Less } else if o > 0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    // the live names of each folder
+    let named: Map<str, Vec<str>> = Map.new()
+    for n in m.nodes.values_view() {
+        if n.deleted_at is .None {
+            let k = name_key(n.parent, n.name)
+            let s = named.take_or(k, [])
+            s.push(n.id.clone())
+            named.insert(k, s)
+        }
+    }
+    // per folder and name, the first suffix that may be free: a name that is
+    // taken stays taken, so the search goes on where it stopped
+    let next_suffix: Map<str, i64> = Map.new()
+    let size = m.nodes.len().to_i64()
+    for id in by_change {
+        let n = m.node(id)
+        let key = name_key(n.parent, n.name)
+        let clash = false
+        let here = named.lookup(key) ?? []
+        for i in here {
+            if i != n.id && later(n.changed_at, n.id, changed.lookup(i) ?? 0, i) {
+                clash = true
+                break
+            }
+        }
+        if !clash { continue }
+        let k = next_suffix.lookup(key) ?? 2
+        while k < size + 4 {
+            let others = named.lookup(name_key(n.parent, suffixed(n.name, k))) ?? []
+            let taken = false
+            for i in others {
+                if i != n.id { taken = true }
+            }
+            if !taken { break }
+            k = k + 1
+        }
+        next_suffix.insert(key.clone(), k)
+        let rest: Vec<str> = []
+        for i in here {
+            if i != n.id { rest.push(i.clone()) }
+        }
+        named.insert(key.clone(), rest)
+        n.change_count = plus_one(n.change_count)
+        n.name = suffixed(n.name, k)
+        let nk = name_key(n.parent, n.name)
+        let s = named.take_or(nk, [])
+        s.push(n.id.clone())
+        named.insert(nk, s)
+        m.nodes.insert(id.clone(), n)
+        m.conflict("renamed", id)
+    }
+}
+
+/// The payload a version signature covers, as the merged version gives it.
+fn MergeResult.payload(m: MergeResult, v: MVersion) -> Vec<u8> fails { Error } {
+    let p = Version {
+        id: Id.parse(v.id)?,
+        file: Id.parse(v.node)?,
+        parent: .None,
+        label: v.version.clone(),
+        hash: v.hash.clone(),
+        size: v.size,
+        media_type: v.media_type.clone(),
+        comment: v.comment.clone(),
+        created_by: v.created_by.clone(),
+        created_at: v.created_at,
+        deleted_at: v.deleted_at,
+        sealed: v.sealed,
+    }
+    version_payload_with(m.key, p)?
+}
+
+fn MergeResult.covered(m: MergeResult, v: MVersion) -> bool fails { Error } {
+    let .Some(list) = m.signatures_of.get_view(v.id) else { return false }
+    let payload = m.payload(v)?
+    for g in list {
+        if same_bytes(g.payload, payload) { return true }
+    }
+    false
+}
+
+fn MergeResult.pick_version(m: MergeResult, x: MVersion, y: MVersion) -> MVersion fails { Error } {
+    let content = x.clone()
+    if x.hash != y.hash {
+        let sealed_row = if x.sealed { x.clone() } else { y.clone() }
+        let plain_row = if x.sealed { y.clone() } else { x.clone() }
+        content = if m.covered(plain_row)? && !m.covered(sealed_row)? { plain_row } else { sealed_row }
+    }
+    content.deleted_at = if cmp_opt_int(x.deleted_at, y.deleted_at) < 0 { y.deleted_at } else { x.deleted_at }
+    content.version = later_string(x.version, y.version)
+    content
+}
+
+fn MergeResult.matches(m: MergeResult, g: MSignature, merged: Map<str, MVersion>) -> bool fails { Error } {
+    let .Some(vid) = g.version else { return false }
+    let .Some(v) = merged.lookup(vid) else { return false }
+    same_bytes(g.payload, m.payload(v)?)
+}
+
+fn MergeResult.pick_signature(m: MergeResult, x: MSignature, y: MSignature, merged: Map<str, MVersion>) -> MSignature fails { Error } {
+    let mx = m.matches(x, merged)?
+    let my = m.matches(y, merged)?
+    if mx != my { return if mx { x.clone() } else { y.clone() } }
+    let r = cmp_bytes(x.payload, y.payload)
+    if r == 0 { r = cmp_bytes(x.signature, y.signature) }
+    if r == 0 { r = cmp_opt_bytes(x.public_key, y.public_key) }
+    if r == 0 { r = cmp_opt_bytes(x.signer, y.signer) }
+    if r == 0 { r = cmp_int(x.created_at, y.created_at) }
+    if r < 0 { y.clone() } else { x.clone() }
+}
+
+fn MergeResult.merge_versions(mut m: MergeResult) fails { Error } {
+    // every row counts, also both of a signature in both copies: which one stays depends on the merged version
+    let signature_ids = sorted_union(m.a.signatures, m.b.signatures)
+    for id in signature_ids {
+        for g in [m.a.signatures.get_view(id), m.b.signatures.get_view(id)] {
+            let .Some(s) = g else { continue }
+            let .Some(v) = s.version else { continue }
+            let list = m.signatures_of.take_or(v, [])
+            list.push(s.to_owned())
+            m.signatures_of.insert(v.clone(), list)
+        }
+    }
+    let rows: Vec<MVersion> = []
+    for id in sorted_union(m.a.versions, m.b.versions) {
+        let x = m.a.versions.get_view(id)
+        let y = m.b.versions.get_view(id)
+        let v = match x {
+            .None => match y {
+                .Some(vy) => vy.to_owned(),
+                .None => { continue },
+            },
+            .Some(vx) => match y {
+                .None => vx.to_owned(),
+                .Some(vy) => m.pick_version(vx, vy)?,
+            },
+        }
+        if !m.dead_versions.contains(id) { rows.push(v) }
+    }
+    let merged: Map<str, MVersion> = Map.new()
+    for v in rows { merged.insert(v.id.clone(), v.clone()) }
+    for id in signature_ids {
+        let x = m.a.signatures.get_view(id)
+        let y = m.b.signatures.get_view(id)
+        let g = match x {
+            .None => match y {
+                .Some(gy) => gy.to_owned(),
+                .None => { continue },
+            },
+            .Some(gx) => match y {
+                .None => gx.to_owned(),
+                .Some(gy) => m.pick_signature(gx, gy, merged)?,
+            },
+        }
+        m.all_signatures.insert(id.clone(), g)
+    }
+    // the kept versions with their creation times
+    let live: Map<str, i64> = Map.new()
+    let kept: Vec<MVersion> = []
+    for v in rows {
+        if !m.nodes.contains(v.node) { continue }
+        kept.push(v.clone())
+        live.insert(v.id.clone(), v.created_at)
+    }
+    let memo: Map<str, Option<str>> = Map.new()
+    let fuel = (m.a.versions.len() + m.b.versions.len() + 1).to_i64()
+    for v in kept {
+        let best: Option<str> = .None
+        for r in [m.a.versions.get_view(v.id), m.b.versions.get_view(v.id)] {
+            let .Some(row) = r else { continue }
+            let p = m.resolve(mut memo, live, row.parent, fuel)
+            let .Some(pid) = p else { continue }
+            let better = match best {
+                .None => true,
+                .Some(b) => later(live.lookup(pid) ?? 0, pid, live.lookup(b) ?? 0, b),
+            }
+            if better { best = .Some(pid.clone()) }
+        }
+        let w = v.clone()
+        w.parent = best
+        m.versions.insert(w.id.clone(), w)
+    }
+    let dead = m.dead_versions.keys()
+    dead.sort()
+    for id in dead {
+        let t = m.dead_versions.lookup(id) ?? MTombstone { id: id.clone(), node: .None, version: .None }
+        m.bury(t)
+    }
+    for v in rows {
+        if !m.nodes.contains(v.node) { m.bury(MTombstone { id: v.id.clone(), node: .Some(v.node.clone()), version: .Some(v.version.clone()) }) }
+    }
+}
+
+fn MergeResult.created_of(m: MergeResult, i: str) -> i64 {
+    match m.a.versions.get_view(i) {
+        .Some(v) => v.created_at,
+        .None => match m.b.versions.get_view(i) {
+            .Some(v) => v.created_at,
+            .None => 0,
+        },
+    }
+}
+
+fn MergeResult.better(m: MergeResult, q: Option<str>, best: Option<str>) -> Option<str> {
+    let .Some(x) = q else { return best.clone() }
+    match best {
+        .None => q.clone(),
+        .Some(b) => if later(m.created_of(x), x, m.created_of(b), b) { q.clone() } else { best.clone() },
+    }
+}
+
+struct RFrame {
+    p: str
+    fuel: i64
+    parents: Vec<Option<str>>
+    i: u64
+    best: Option<str>
+}
+
+fn MergeResult.frame(m: MergeResult, p: str, fuel: i64) -> RFrame {
+    let parents: Vec<Option<str>> = []
+    if m.a.versions.get_view(p) is .Some(v) { parents.push(v.parent.clone()) }
+    if m.b.versions.get_view(p) is .Some(v) { parents.push(v.parent.clone()) }
+    RFrame { p: p.clone(), fuel, parents, i: 0, best: .None }
+}
+
+/// What a resolution gives without walking further: (whether it is known, the result).
+fn quick(memo: Map<str, Option<str>>, live: Map<str, i64>, p: Option<str>, f: i64) -> (bool, Option<str>) {
+    if f == 0 { return (true, Option<str>.None) }
+    let .Some(x) = p else { return (true, Option<str>.None) }
+    if live.contains(x) { return (true, Option<str>.Some(x.clone())) }
+    match memo.lookup(x) {
+        .Some(r) => (true, r),
+        .None => (false, Option<str>.None),
+    }
+}
+
+/// The nearest kept version at or above p, through both copies' links, in at most fuel steps.
+fn MergeResult.resolve(m: MergeResult, mut memo: Map<str, Option<str>>, live: Map<str, i64>, p0: Option<str>, fuel: i64) -> Option<str> {
+    let (known, r0) = quick(memo, live, p0, fuel)
+    if known { return r0 }
+    let stack: Vec<RFrame> = [m.frame(p0 ?? "", fuel)]
+    let result: Option<str> = .None
+    let returning = false
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let f = stack[top].clone()
+        if returning {
+            f.best = m.better(result, f.best)
+            returning = false
+        }
+        if f.i < f.parents.len() {
+            let q = f.parents[f.i].clone()
+            f.i = f.i + 1
+            let (k, r) = quick(memo, live, q, f.fuel - 1)
+            if !k {
+                let next_fuel = f.fuel - 1
+                stack[top] = f
+                stack.push(m.frame(q ?? "", next_fuel))
+                continue
+            }
+            f.best = m.better(r, f.best)
+            stack[top] = f
+            continue
+        }
+        memo.insert(f.p.clone(), f.best.clone())
+        result = f.best.clone()
+        returning = true
+        let _ = stack.pop() ?? f
+    }
+    result
+}
+
+fn MergeResult.version_ancestors(m: MergeResult, p0: Option<str>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    let p = p0.clone()
+    let fuel = m.versions.len()
+    while fuel > 0 {
+        let .Some(x) = p else { break }
+        out.insert(x.clone(), true)
+        let .Some(v) = m.versions.get_view(x) else { break }
+        p = v.parent.clone()
+        fuel = fuel - 1
+    }
+    out
+}
+
+fn MergeResult.version_depths(m: MergeResult) -> Map<str, i64> {
+    let limit = m.versions.len().to_i64()
+    let depth: Map<str, i64> = Map.new()
+    for start in m.versions.keys_view() {
+        if depth.contains(start) { continue }
+        // the chain up to a known depth, the top, a parent that is gone or a cycle
+        let chain: Vec<str> = []
+        let on_chain: Map<str, bool> = Map.new()
+        let x = start.clone()
+        let base = 0i64
+        loop {
+            if depth.lookup(x) is .Some(known) {
+                base = known
+                break
+            }
+            if on_chain.contains(x) {
+                // a cycle: every walk from here runs out of fuel
+                base = limit
+                for id in chain { depth.insert(id.clone(), limit) }
+                chain = []
+                break
+            }
+            on_chain.insert(x.clone(), true)
+            chain.push(x.clone())
+            let p = parent_of(m.versions, x)
+            let .Some(pid) = p else {
+                base = -1
+                break
+            }
+            if !m.versions.contains(pid) {
+                base = 0
+                break
+            }
+            x = pid.clone()
+        }
+        let d = base
+        let i = chain.len()
+        while i > 0 {
+            i = i - 1
+            d = if d + 1 < limit { d + 1 } else { limit }
+            depth.insert(chain[i].clone(), d)
+        }
+    }
+    depth
+}
+
+fn MergeResult.fix_version_strings(mut m: MergeResult) {
+    for v in m.versions.values_view() {
+        let own = m.by_file.take_or(v.node, [])
+        own.push(v.id.clone())
+        m.by_file.insert(v.node.clone(), own)
+    }
+    // parents before their children (device clocks may disagree), then the earliest
+    let depth = m.version_depths()
+    let order = m.versions.keys()
+    order.sort_by { x, y =>
+        let o = cmp_int(depth.lookup(x) ?? 0, depth.lookup(y) ?? 0)
+        if o == 0 { o = version_before(m.versions, x, y) }
+        if o < 0 { std.Ordering.Less } else if o > 0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    // the strings of each file, and the children of each version within its file
+    let f = VStrings {}
+    let children: Map<str, i64> = Map.new()
+    for node in m.by_file.keys_view() {
+        let own = m.by_file.lookup(node) ?? []
+        for id in own {
+            let .Some(v) = m.versions.lookup(id) else { continue }
+            f.hold(node, v.version, id, m.versions)
+            if v.parent is .Some(p) {
+                let ck = "${node}${p}"
+                children.insert(ck.clone(), (children.lookup(ck) ?? 0) + 1)
+            }
+        }
+        for s in m.buried_of.lookup(node) ?? [] { f.bury(node, s) }
+    }
+    f.sort_holders(m.versions)
+    for id in order {
+        let .Some(v) = m.versions.lookup(id) else { continue }
+        // an earlier version holds the string, or a tombstone does
+        let taken = f.is_buried(v.node, v.version) || f.earliest(v.node, v.version, m.versions) != .Some(v.id.clone())
+        let parent_string = match v.parent {
+            .Some(p) => match m.versions.get_view(p) {
+                .Some(pv) => Option<str>.Some(pv.version.clone()),
+                .None => Option<str>.None,
+            },
+            .None => Option<str>.None,
+        }
+        if !taken && descends_from(parent_string, v.version) { continue }
+        let (parent, renumbered, long) = m.renumber(v, mut f, children)
+        f.release(v.node, v.version)
+        let w = v.clone()
+        w.version = renumbered.clone()
+        if parent != v.parent {
+            if v.parent is .Some(p) {
+                let ck = "${v.node}${p}"
+                children.insert(ck.clone(), (children.lookup(ck) ?? 0) - 1)
+            }
+            if parent is .Some(p) {
+                let ck = "${v.node}${p}"
+                children.insert(ck.clone(), (children.lookup(ck) ?? 0) + 1)
+            }
+            w.parent = parent
+        }
+        m.versions.insert(w.id.clone(), w)
+        f.hold(v.node, renumbered, v.id, m.versions)
+        m.conflict(if long { "too_long" } else { "renumbered" }, v.id)
+    }
+}
+
+/// The first free top-level number.
+fn top_number(f: VStrings, node: str, own: str) -> str {
+    let n = 1i64
+    loop {
+        if !f.is_used(node, "${n}", own) { return "${n}" }
+        n = n + 1
+    }
+}
+
+fn MergeResult.renumber(m: MergeResult, v: MVersion, mut f: VStrings, children: Map<str, i64>) -> (Option<str>, str, bool) {
+    let p = match v.parent {
+        .None => Option<MVersion>.None,
+        .Some(pid) => if pid == v.id { Option<MVersion>.None } else { m.versions.lookup(pid) },
+    }
+    let .Some(pv) = p else { return (Option<str>.None, top_number(f, v.node, v.version), false) }
+    let has_child = (children.lookup("${v.node}${pv.id}") ?? 0) >= 2
+    let w = branch_string(pv, f, has_child, v.version, v.node)
+    if w.len() <= MAX_VERSION_BYTES { return (Option<str>.Some(pv.id.clone()), w, false) }
+    let seen: Map<str, bool> = Map.new()
+    let q: Option<MVersion> = .Some(pv.clone())
+    loop {
+        let .Some(qv) = q else { break }
+        if qv.id == v.id || seen.contains(qv.id) { break }
+        seen.insert(qv.id.clone(), true)
+        // the first free string after q's at its level; later ones are never shorter
+        let x = increment_label(qv.version)
+        while f.is_used(v.node, x, v.version) { x = increment_label(x) }
+        if x.len() <= MAX_VERSION_BYTES { return (Option<str>.Some(qv.id.clone()), x, true) }
+        q = match qv.parent {
+            .Some(pp) => m.versions.lookup(pp),
+            .None => Option<MVersion>.None,
+        }
+    }
+    (Option<str>.None, top_number(f, v.node, v.version), true)
+}
+
+fn branch_string(p: MVersion, f: VStrings, has_child: bool, own: str, node: str) -> str {
+    let inc = increment_label(p.version)
+    if !has_child && !f.is_used(node, inc, own) { return inc }
+    let b = 1i64
+    while f.has_branch(node, p.version, "${b}", own) { b = b + 1 }
+    "${p.version}.${b}.1"
+}
+
+fn MergeResult.choose_heads(mut m: MergeResult) {
+    for n in m.nodes.values() {
+        if n.kind != "file" { continue }
+        let own = m.by_file.lookup(n.id) ?? []
+        let mine: Map<str, bool> = Map.new()
+        for id in own { mine.insert(id.clone(), true) }
+        let heads: Vec<(i64, i64, str)> = []
+        for r in [m.a.nodes.lookup(n.id), m.b.nodes.lookup(n.id)] {
+            let .Some(row) = r else { continue }
+            let .Some(h) = row.head else { continue }
+            if !mine.contains(h) { continue }
+            let created = match m.versions.get_view(h) {
+                .Some(v) => v.created_at,
+                .None => 0,
+            }
+            heads.push((row.updated_at, created, h.clone()))
+        }
+        heads.sort_by { x, y =>
+            let o = if x.0 != y.0 { cmp_int(y.0, x.0) } else { compare_keys(y.1, y.2, x.1, x.2) }
+            if o < 0 { std.Ordering.Less } else if o > 0 { std.Ordering.Greater } else { std.Ordering.Equal }
+        }
+        let ranked: Vec<str> = []
+        for h in heads { ranked.push(h.2.clone()) }
+        let choice: Option<str> = .None
+        for h in ranked {
+            if m.alive(mine, h) {
+                choice = .Some(h.clone())
+                break
+            }
+        }
+        if choice is .None { choice = m.latest_of(own, true) }
+        if choice is .None && ranked.len() > 0 { choice = .Some(ranked[0].clone()) }
+        if choice is .None { choice = m.latest_of(own, false) }
+        let distinct: Vec<str> = []
+        for h in ranked {
+            let dup = false
+            for d in distinct {
+                if d == h { dup = true }
+            }
+            if !dup { distinct.push(h.clone()) }
+        }
+        if distinct.len() == 2 {
+            let x = distinct[0]
+            let y = distinct[1]
+            let px = parent_of(m.versions, x)
+            let py = parent_of(m.versions, y)
+            if !m.version_ancestors(px).contains(y) && !m.version_ancestors(py).contains(x) { m.conflict("branch", n.id) }
+        }
+        let w = n.clone()
+        w.head = choice.clone()
+        m.nodes.insert(n.id.clone(), w)
+        if choice is .Some(c) {
+            if !m.alive(mine, c) {
+                if m.versions.lookup(c) is .Some(v) {
+                    let u = v.clone()
+                    u.deleted_at = .None
+                    m.versions.insert(c.clone(), u)
+                }
+                m.conflict("restored", c)
+            }
+        }
+    }
+}
+
+fn MergeResult.alive(m: MergeResult, mine: Map<str, bool>, id: str) -> bool {
+    if !mine.contains(id) { return false }
+    match m.versions.get_view(id) {
+        .Some(v) => v.deleted_at is .None,
+        .None => false,
+    }
+}
+
+/// The version created last of a list, only of the live ones if asked.
+fn MergeResult.latest_of(m: MergeResult, ids: [str], live_only: bool) -> Option<str> {
+    let best: Option<str> = .None
+    let best_at = 0i64
+    for id in ids {
+        let .Some(v) = m.versions.get_view(id) else { continue }
+        if live_only && v.deleted_at is .Some(_) { continue }
+        let take = match best {
+            .None => true,
+            .Some(b) => !later(best_at, b, v.created_at, id),
+        }
+        if take {
+            best = .Some(id.clone())
+            best_at = v.created_at
+        }
+    }
+    best
+}
+
+fn MergeResult.prune(mut m: MergeResult) {
+    let signed: Map<str, bool> = Map.new()
+    for id in m.all_signatures.keys_view() {
+        let .Some(g) = m.all_signatures.lookup(id) else { continue }
+        if g.version is .Some(v) { signed.insert(v.clone(), true) }
+        m.signatures.insert(id.clone(), g)
+    }
+    for n in m.nodes.values_view() {
+        if n.kind == "file" && n.writable {
+            let gone = m.pruned(n, signed)
+            m.remove_versions(n.id, gone, signed)
+        }
+    }
+}
+
+fn MergeResult.pruned(m: MergeResult, n: MNode, signed: Map<str, bool>) -> Vec<str> {
+    let .Some(keep) = n.keep else { return [] }
+    let size = m.versions.len().to_i64()
+    // no walk is longer than the versions there are, whatever keep says
+    let k = if keep <= 0 { 0i64 } else if keep >= size { size } else { keep }
+    let live: Vec<str> = []
+    for id in m.by_file.lookup(n.id) ?? [] {
+        if m.versions.get_view(id) is .Some(v) {
+            if v.deleted_at is .None { live.push(id.clone()) }
+        }
+    }
+    let skip = VSkip { fuel: size }
+    let up: Map<str, Option<str>> = Map.new()
+    // the next live version above each live one (a parent may be in another file)
+    let pending: Vec<str> = live.clone()
+    while pending.len() > 0 {
+        let x = pending.pop() ?? ""
+        if up.contains(x) { continue }
+        // a missing version, or a cycle in the trash, ends the walk
+        let above = skip.end(m.versions, parent_of(m.versions, x))
+        let result = match above {
+            .Some(a) => match m.versions.get_view(a) {
+                .Some(v) => if v.deleted_at is .None { Option<str>.Some(a.clone()) } else { Option<str>.None },
+                .None => Option<str>.None,
+            },
+            .None => Option<str>.None,
+        }
+        up.insert(x.clone(), result.clone())
+        if result is .Some(r) {
+            if !up.contains(r) { pending.push(r.clone()) }
+        }
+    }
+    // every live version above a live one of the file
+    let below: Map<str, bool> = Map.new()
+    for w in live {
+        let x = up.lookup(w) ?? .None
+        loop {
+            let .Some(cur) = x else { break }
+            if below.contains(cur) { break }
+            below.insert(cur.clone(), true)
+            x = up.lookup(cur) ?? .None
+        }
+    }
+    let kept: Map<str, bool> = Map.new()
+    let left: Map<str, i64> = Map.new()
+    for anchor in live {
+        if below.contains(anchor) && n.head != .Some(anchor.clone()) { continue }
+        kept.insert(anchor.clone(), true)
+        let x = up.lookup(anchor) ?? .None
+        let steps = k
+        loop {
+            let .Some(cur) = x else { break }
+            if steps <= 0 { break }
+            if (left.lookup(cur) ?? 0) >= steps { break }
+            left.insert(cur.clone(), steps)
+            kept.insert(cur.clone(), true)
+            steps = steps - 1
+            x = up.lookup(cur) ?? .None
+        }
+    }
+    let out: Vec<str> = []
+    for id in live {
+        if !kept.contains(id) && !signed.contains(id) { out.push(id.clone()) }
+    }
+    out
+}
+
+fn MergeResult.remove_versions(mut m: MergeResult, file: str, gone: [str], signed: Map<str, bool>) {
+    if gone.len() == 0 { return }
+    let own = m.by_file.lookup(file) ?? []
+    let out: Map<str, bool> = Map.new()
+    for id in gone { out.insert(id.clone(), true) }
+    let before: Map<str, Option<str>> = Map.new()
+    for id in own { before.insert(id.clone(), parent_of(m.versions, id)) }
+    let surviving = SkipWalk.new(before, out, before.len().to_i64())
+    let remaining: Vec<str> = []
+    for id in own {
+        if !out.contains(id) { remaining.push(id.clone()) }
+    }
+    let parents: Vec<Option<str>> = []
+    for id in remaining { parents.push(surviving.end(before.lookup(id) ?? .None)) }
+    for id in gone {
+        let .Some(v) = m.versions.remove(id) else { continue }
+        m.bury(MTombstone { id: id.clone(), node: .Some(v.node.clone()), version: .Some(v.version.clone()) })
+    }
+    for i in 0..remaining.len() {
+        if m.versions.lookup(remaining[i]) is .Some(v) {
+            let w = v.clone()
+            w.parent = parents[i].clone()
+            m.versions.insert(remaining[i].clone(), w)
+        }
+    }
+    m.by_file.insert(file.clone(), remaining)
+    let any_signed = false
+    for id in gone {
+        if signed.contains(id) { any_signed = true }
+    }
+    if any_signed {
+        for id in m.signatures.keys() {
+            let .Some(g) = m.signatures.lookup(id) else { continue }
+            if g.version is .Some(v) {
+                if out.contains(v) { let _ = m.signatures.remove(id) }
+            }
+        }
+    }
+}
+
+fn MergeResult.merge_previews(mut m: MergeResult) {
+    let keys: Map<str, (str, i64)> = Map.new()
+    for p in m.a.previews.values_view() { keys.insert(preview_key(p.node, p.max_px), (p.node.clone(), p.max_px)) }
+    for p in m.b.previews.values_view() { keys.insert(preview_key(p.node, p.max_px), (p.node.clone(), p.max_px)) }
+    let sorted = keys.keys()
+    sorted.sort_by { x, y =>
+        let kx = keys.lookup(x) ?? ("", 0i64)
+        let ky = keys.lookup(y) ?? ("", 0i64)
+        let o = cmp_str(kx.0, ky.0)
+        if o == 0 { o = cmp_int(kx.1, ky.1) }
+        if o < 0 { std.Ordering.Less } else if o > 0 { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    let sealed_nodes: Map<str, bool> = Map.new()
+    for v in m.versions.values_view() {
+        if v.sealed { sealed_nodes.insert(v.node.clone(), true) }
+    }
+    for key in sorted {
+        let x = m.a.previews.lookup(key)
+        let y = m.b.previews.lookup(key)
+        let p = match x {
+            .None => match y {
+                .Some(py) => py.clone(),
+                .None => { continue },
+            },
+            .Some(px) => match y {
+                .None => px.clone(),
+                .Some(py) => pick_preview(px, py),
+            },
+        }
+        if !m.nodes.contains(p.node) { continue }
+        if sealed_nodes.contains(p.node) && !p.sealed { p.sealed = true }
+        m.previews.push(p)
+    }
+}
+
+fn MergeResult.merge_signatures(mut m: MergeResult) fails { Error } {
+    for id in m.signatures.keys() {
+        let .Some(g) = m.signatures.lookup(id) else { continue }
+        let .Some(vid) = g.version else { continue }
+        match m.versions.lookup(vid) {
+            .None => { let _ = m.signatures.remove(id) }
+            .Some(v) => {
+                if !same_bytes(m.payload(v)?, g.payload) {
+                    let _ = m.signatures.remove(id)
+                    // only what this merge changed in a (is_new)
+                    if m.a.signatures.contains(id) { m.conflict("unsigned", id) }
+                }
+            }
+        }
+    }
+}
+
+fn prefix32(k: str) -> str { std.text.from_utf8_lossy(utf8(k)[0..32]) }
+
+fn MergeResult.merge_properties(mut m: MergeResult) {
+    for k in m.a.properties.keys_view() { m.properties.insert(k.clone(), m.a.properties.lookup(k) ?? "") }
+    for k in m.b.properties.keys_view() {
+        let y = m.b.properties.lookup(k) ?? ""
+        let take = match m.properties.lookup(k) {
+            .None => true,
+            .Some(x) => cmp_str(x, y) < 0,
+        }
+        if take { m.properties.insert(k.clone(), y) }
+    }
+    for k in m.a.node_properties.keys_view() {
+        if m.nodes.contains(prefix32(k)) { m.node_properties.insert(k.clone(), m.a.node_properties.lookup(k) ?? Val.Null) }
+    }
+    for k in m.b.node_properties.keys_view() {
+        if !m.nodes.contains(prefix32(k)) { continue }
+        let y = m.b.node_properties.lookup(k) ?? Val.Null
+        let take = match m.node_properties.lookup(k) {
+            .None => true,
+            .Some(x) => cmp_val(x, y) < 0,
+        }
+        if take { m.node_properties.insert(k.clone(), y) }
+    }
+    // the register: per name, the later entry; a removal is not merged
+    for name in m.a.extensions.keys_view() {
+        if m.a.extensions.lookup(name) is .Some(x) { m.extensions.insert(name.clone(), x) }
+    }
+    for name in m.b.extensions.keys_view() {
+        let .Some(y) = m.b.extensions.lookup(name) else { continue }
+        let take = match m.extensions.lookup(name) {
+            .None => true,
+            .Some(x) => later_extension(y, x),
+        }
+        if take { m.extensions.insert(name.clone(), y) }
+    }
+}
+
+fn MergeResult.drop_unused_content(mut m: MergeResult) {
+    let used: Map<str, bool> = Map.new()
+    for v in m.versions.values_view() { used.insert(v.hash.clone(), true) }
+    for h in m.a.blobs.keys_view() {
+        if !used.contains(h) { m.dropped_blobs.insert(h.clone(), true) }
+    }
+    for h in m.b.blobs.keys_view() {
+        if !used.contains(h) { m.dropped_blobs.insert(h.clone(), true) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The depth fix: the nodes deeper than MAX_DEPTH move to the root, the one
+// changed last on each path that is too deep first, in near-linear time.
+
+struct DIndex {
+    depth: Vec<i64>
+    enter: Vec<i64>
+    leave: Vec<i64>
+    rank: Vec<i64>
+    up: Vec<Vec<i64>> = []
+    best: Vec<Vec<i64>> = []
+    moved: Vec<i64> = []
+    size: i64 = 1
+}
+
+fn DIndex.later(t: DIndex, x: i64, y: i64) -> i64 {
+    if t.rank[y.to_u64()] > t.rank[x.to_u64()] { y } else { x }
+}
+
+fn DIndex.path_best(t: DIndex, x0: i64, count0: i64) -> i64 {
+    let x = x0
+    let count = count0
+    let result = x
+    let k = 0u64
+    while count > 0 {
+        if (count & 1) == 1 {
+            result = t.later(result, t.best[k][x.to_u64()])
+            x = t.up[k][x.to_u64()]
+        }
+        k = k + 1
+        count = count >> 1
+    }
+    result
+}
+
+fn DIndex.deeper(mut t: DIndex, slot: i64, y: i64) {
+    let c = t.moved[slot.to_u64()]
+    if c < 0 || t.depth[y.to_u64()] > t.depth[c.to_u64()] { t.moved[slot.to_u64()] = y }
+}
+
+fn DIndex.mark_moved(mut t: DIndex, y: i64) {
+    let l = t.enter[y.to_u64()] + t.size
+    let r = t.leave[y.to_u64()] + t.size
+    while l < r {
+        if (l & 1) == 1 {
+            t.deeper(l, y)
+            l = l + 1
+        }
+        if (r & 1) == 1 {
+            r = r - 1
+            t.deeper(r, y)
+        }
+        l = l >> 1
+        r = r >> 1
+    }
+}
+
+fn DIndex.nearest_moved(t: DIndex, x: i64) -> i64 {
+    let result = -1i64
+    let slot = t.enter[x.to_u64()] + t.size
+    while slot > 0 {
+        let c = t.moved[slot.to_u64()]
+        if c >= 0 && (result < 0 || t.depth[c.to_u64()] > t.depth[result.to_u64()]) { result = c }
+        slot = slot >> 1
+    }
+    result
+}
+
+/// The nodes to move, by index, in the order they move.
+fn depth_moves(parent: [i64], base: [i64], rank: [i64]) -> Vec<i64> {
+    let n = parent.len()
+    // depth-first order, from every node without a parent
+    let depth: Vec<i64> = base.to_vec()
+    let enter: Vec<i64> = Vec.filled(n, 0i64)
+    let leave: Vec<i64> = Vec.filled(n, 0i64)
+    let first: Vec<i64> = Vec.filled(n, -1i64)
+    let next: Vec<i64> = Vec.filled(n, -1i64)
+    let i = n
+    while i > 0 {
+        i = i - 1
+        let p = parent[i]
+        if p >= 0 {
+            next[i] = first[p.to_u64()]
+            first[p.to_u64()] = i.to_i64()
+        }
+    }
+    let deepest = 0i64
+    let pos = 0i64
+    let stack: Vec<i64> = Vec.filled(n, 0i64)
+    for r in 0..n {
+        if parent[r] >= 0 { continue }
+        if depth[r] > deepest { deepest = depth[r] }
+        enter[r] = pos
+        pos = pos + 1
+        let top = 0u64
+        stack[top] = r.to_i64()
+        top = top + 1
+        while top > 0 {
+            let x = stack[top - 1].to_u64()
+            let c = first[x]
+            if c < 0 {
+                leave[x] = pos
+                top = top - 1
+                continue
+            }
+            let cu = c.to_u64()
+            first[x] = next[cu]
+            depth[cu] = depth[x] + 1
+            if depth[cu] > deepest { deepest = depth[cu] }
+            enter[cu] = pos
+            pos = pos + 1
+            stack[top] = c
+            top = top + 1
+        }
+    }
+    if deepest <= MAX_DEPTH { return [] }
+    let t = DIndex { depth: depth.clone(), enter: enter.clone(), leave: leave.clone(), rank: rank.to_vec() }
+    t.up.push(parent.to_vec())
+    let ident: Vec<i64> = []
+    for k in 0..n { ident.push(k.to_i64()) }
+    t.best.push(ident)
+    let k = 1u64
+    while (1i64 << k.to_i64()) <= deepest {
+        let pu = t.up[k - 1].clone()
+        let pb = t.best[k - 1].clone()
+        let u: Vec<i64> = Vec.filled(n, -1i64)
+        let b: Vec<i64> = pb.clone()
+        for j in 0..n {
+            let mid = pu[j]
+            if mid >= 0 {
+                u[j] = pu[mid.to_u64()]
+                b[j] = t.later(pb[j], pb[mid.to_u64()])
+            }
+        }
+        t.up.push(u)
+        t.best.push(b)
+        k = k + 1
+    }
+    while t.size < n.to_i64() { t.size = t.size * 2 }
+    t.moved = Vec.filled((2 * t.size).to_u64(), -1i64)
+    let moves: Vec<i64> = []
+    for x in 0..n {
+        let d = depth[x]
+        // the path of x: x and the nodes above it at depth `top` or deeper
+        let c = t.nearest_moved(x.to_i64())
+        let now = if c >= 0 { d - depth[c.to_u64()] + 1 } else { d }
+        let top = if c >= 0 { depth[c.to_u64()] + 1 } else { 2i64 }
+        while now > MAX_DEPTH {
+            let y = t.path_best(x.to_i64(), d + 1 - top)
+            moves.push(y)
+            t.mark_moved(y)
+            now = d - depth[y.to_u64()] + 1
+            top = depth[y.to_u64()] + 1
+        }
+    }
+    moves
+}

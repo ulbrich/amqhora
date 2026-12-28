@@ -1,0 +1,114 @@
+namespace amqhora
+
+// The runner of conformance/open.json: opening damaged and foreign files
+// (rules R8 to R10 and R12).
+
+/// Does to the closed file what the case's damage says: its SQL statements
+/// in order on one plain connection, as another program would (no foreign
+/// keys, no defensive mode), then the file's new content or its new length.
+fn damage_file(path: str, items: [std.json.Value]) needs { Native, std.sys.Host } fails { Error, std.sys.IoError } {
+    let db: Option<Db> = .None
+    for d in items {
+        if jstr_opt(d, "sql") is .Some(sql) {
+            if db is .None {
+                let x = Db.open(path, OPEN_READWRITE)?
+                // this build of SQLite turns foreign keys on by default
+                x.exec("PRAGMA foreign_keys = OFF")?
+                db = .Some(x)
+            }
+            let .Some(x) = std.mem.replace(mut db, Option<Db>.None) else { continue }
+            let y = x
+            y.exec(sql) catch { e => {
+                y.close()
+                fail e
+            } }
+            db = .Some(y)
+            continue
+        }
+        match std.mem.replace(mut db, Option<Db>.None) {
+            .Some(x) => {
+                let y = x
+                y.close()
+            }
+            .None => {}
+        }
+        if jstr_opt(d, "file") is .Some(h) {
+            std.sys.Fs.write(path, unhex(h)?)?
+        } else if jint_opt(d, "truncate") is .Some(n) {
+            let all = std.sys.Fs.read(path)?
+            std.sys.Fs.write(path, all[0..n.to_u64()].to_vec())?
+        } else {
+            fail invalid_argument("a damage item with nothing to do")
+        }
+    }
+    match db {
+        .Some(x) => {
+            let y = x
+            y.close()
+        }
+        .None => {}
+    }
+}
+
+/// Runs a case of open.json; the problems, empty if it passes.
+pub fn run_open_case(tc: std.json.Value) -> Vec<str> needs { Native, std.sys.Host } {
+    let path = case_path()
+    defer remove_files(.Some(path.clone()))
+    let s = Sources {}
+    s.fixed_now = .Some(jint(tc, "created_at") ?? 0)
+    s.scripted_ids = true
+    s.id_queue.push(Id.parse("ffffffffffffffffffffffffffffffff") ?? Id.root())
+    s.scripted_random = true
+    s.argon2_memory_kib = 8
+    s.argon2_passes = 1
+    let o = CreateOptions { chunk_size: jint(tc, "chunk_size") ?? DEFAULT_CHUNK_SIZE }
+    let c = create_container_with(path, o, s) catch { e => { return ["create: ${e.text()}"] } }
+    c.sources.id_queue = []
+    let setup = jlist(tc, "setup")
+    let x = Exchange {}
+    let p = run_steps(mut c, setup, 1, "setup step", mut x)
+    let sources = c.sources.clone()
+    c.close()
+    if p.len() > 0 { return p }
+    damage_file(path, jlist(tc, "damage")) catch {
+        Error { kind, message } => { return ["damage: ${Error { kind, message }.text()}"] }
+        std.sys.IoError { .. } => { return ["damage: an I/O error"] }
+    }
+    let expect = jstr(tc, "expect") ?? "ok"
+    let opened = open_container_with(path, OpenOptions {}, sources) catch { e => {
+        let code = code_text(e)
+        return if code == expect { [] } else { ["open: ${code}, expected ${expect}"] }
+    } }
+    let d = opened
+    defer d.close()
+    if expect != "ok" { return ["open: ok, expected ${expect}"] }
+    let found = d.check(true) catch { e => { return ["check: ${e.text()}"] } }
+    let kinds: Vec<str> = []
+    for f in found { kinds.push(f.kind.clone()) }
+    sort_strs(mut kinds)
+    let want: Vec<str> = []
+    for k in jlist(tc, "check") { want.push(k.as_str() ?? "") }
+    if kinds != want { return ["check: ${json_array(quoted(kinds))}, expected ${json_array(quoted(want))}"] }
+    let q = run_steps(mut d, jlist(tc, "after"), setup.len() + 1, "step after opening", mut x)
+    if q.len() > 0 { return q }
+    if jstr_opt(tc, "dump") is .Some(code) {
+        // text that is not UTF-8 where the dump reads it strictly makes it fail
+        let got = dump_code(mut d)
+        return if got == code { [] } else { ["dump: ${got}, expected ${code}"] }
+    }
+    let got = d.dump() catch { e => { return ["dump: ${e.text()}"] } }
+    let want_dump = canonical_json(jfield(tc, "final") ?? std.json.Value.Null)
+    if got != want_dump { return ["final state differs: ${where_differs(got, want_dump)}"] }
+    []
+}
+
+fn quoted(v: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in v { out.push(json_str(x)) }
+    out
+}
+
+fn dump_code(mut c: Container) -> str needs { Native } {
+    let _ = c.dump() catch { e => { return code_text(e) } }
+    "ok"
+}

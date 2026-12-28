@@ -1,0 +1,175 @@
+namespace amqhora
+
+// Previews (SPECIFICATION 2.9): images of nodes, and of the container as
+// the root's. The library stores them raw and never decodes them; a file
+// with sealed content has sealed previews.
+
+pub const MIN_PREVIEW_PX: i64 = 16
+pub const MAX_PREVIEW_PX: i64 = 4096
+
+/// One preview of a node.
+pub struct Preview {
+    pub node: Id
+    pub max_px: i64
+    pub media_type: str
+    /// The image; as stored (sealed) in the rows the library reads.
+    pub image: Vec<u8>
+    pub created_at: i64
+    pub sealed: bool
+}
+
+/// The media type of a PNG, JPEG or WebP image; `.None` for anything else.
+pub fn preview_media_type(image: [u8]) -> Option<str> {
+    if starts_with_bytes(image, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) { return .Some("image/png") }
+    if starts_with_bytes(image, [0xff, 0xd8, 0xff]) { return .Some("image/jpeg") }
+    if image.len() >= 12 && starts_with_bytes(image, [0x52, 0x49, 0x46, 0x46]) && image[8..12].to_vec() == utf8("WEBP") { return .Some("image/webp") }
+    .None
+}
+
+pub fn starts_with_bytes(b: [u8], p: [u8]) -> bool {
+    if b.len() < p.len() { return false }
+    for i in 0..p.len() {
+        if b[i] != p[i] { return false }
+    }
+    true
+}
+
+/// Big-endian 4 bytes.
+pub fn be32_bytes(n: i64) -> Vec<u8> {
+    let v = n.to_u64()
+    [(v >> 24).to_u8(), (v >> 16).to_u8(), (v >> 8).to_u8(), v.to_u8()]
+}
+
+fn preview_context(node: Id, max_px: i64) -> Vec<u8> {
+    let row = node.bytes()
+    for b in be32_bytes(max_px) { row.push(b) }
+    seal_context("previews.data", row)
+}
+
+pub fn Container.preview_rows(mut c: Container, node: Id) -> Vec<Preview> needs { Native } fails { Error } {
+    let out: Vec<Preview> = []
+    for r in c.db.rows("SELECT max_px, CAST(media_type AS BLOB) AS media_type, encryption, encryption IS NOT NULL AS sealed, data, created_at FROM previews WHERE node_id = ? ORDER BY max_px", [idv(node)])? {
+        check_preview(r[0], r[1], r[2])?
+        out.push(Preview { node, max_px: r[0].int()?, media_type: stored_text(r[1])?, image: r[4].bytes()?, created_at: r[5].int()?, sealed: r[3].truthy() })
+    }
+    out
+}
+
+/// The image of a preview row, opened if it is sealed.
+pub fn Container.preview_image_of(c: Container, p: Preview) -> Vec<u8> fails { Error } {
+    if !p.sealed { return p.image.clone() }
+    c.unseal(preview_context(p.node, p.max_px), p.image)?
+}
+
+pub fn Container.insert_preview(mut c: Container, node: Id, max_px: i64, media_type: str, image: [u8], sealed: bool, now: i64) needs { Native } fails { Error } {
+    let data = if sealed { c.seal(preview_context(node, max_px), image)? } else { image.to_vec() }
+    let enc = if sealed { txt(SEALING_NAME) } else { Val.Null }
+    let _ = c.db.run("INSERT OR REPLACE INTO previews (node_id, max_px, media_type, encryption, data, created_at) VALUES (?, ?, ?, ?, ?, ?)", [idv(node), .Int(max_px), txt(media_type), enc, .Blob(data), .Int(now)])?
+}
+
+pub const SEALING_NAME: str = "xchacha20poly1305"
+
+/// Seals the plain previews of a node; whether there were any.
+pub fn Container.seal_previews(mut c: Container, node: Id) -> bool needs { Native } fails { Error } {
+    let any = false
+    for p in c.preview_rows(node)? {
+        if p.sealed { continue }
+        let data = c.seal(preview_context(node, p.max_px), p.image)?
+        let _ = c.db.run("UPDATE previews SET data = ?, encryption = 'xchacha20poly1305' WHERE node_id = ? AND max_px = ?", [.Blob(data), idv(node), .Int(p.max_px)])?
+        any = true
+    }
+    any
+}
+
+fn Container.has_sealed_content(mut c: Container, node: Id) -> bool needs { Native } fails { Error } {
+    c.db.flag("SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash WHERE v.node_id = ? AND b.encryption IS NOT NULL)", [idv(node)])?
+}
+
+pub fn Container.set_preview(mut c: Container, node: Id, image: [u8], max_px: i64) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let _ = c.existing(node)? // NOT_FOUND
+    if max_px < MIN_PREVIEW_PX || max_px > MAX_PREVIEW_PX { fail err(.InvalidPreview, "a preview has ${MIN_PREVIEW_PX} to ${MAX_PREVIEW_PX} pixels, not ${max_px}") }
+    let .Some(media_type) = preview_media_type(image) else { fail err(.InvalidPreview, "a preview is a PNG, JPEG or WebP image") }
+    let sealed = c.has_sealed_content(node)?
+    if sealed { c.require_key()? } // NOT_ENCRYPTED, LOCKED
+    let same = false
+    for q in c.preview_rows(node)? {
+        if q.max_px == max_px && q.sealed == sealed { same = c.preview_image_of(q)? == image.to_vec() } // CORRUPT
+    }
+    if !same { c.insert_preview(node, max_px, media_type, image, sealed, now)? }
+    c.finish(began)?
+}
+
+/// Makes a node's previews the container's.
+pub fn Container.use_as_container_preview(mut c: Container, node: Id) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let n = c.existing(node)? // NOT_FOUND
+    if n.kind == .Root { fail err(.IsRoot, "the root's previews are the container's already") }
+    let theirs = c.preview_rows(node)?
+    let any_sealed = false
+    for p in theirs { if p.sealed { any_sealed = true } }
+    if any_sealed { c.require_key()? } // NOT_ENCRYPTED, LOCKED
+    let ours = c.preview_rows(Id.root())?
+    let same = theirs.len() == ours.len()
+    if same {
+        for i in 0..theirs.len() {
+            if theirs[i].max_px != ours[i].max_px || theirs[i].sealed != ours[i].sealed || c.preview_image_of(theirs[i])? != c.preview_image_of(ours[i])? {
+                same = false
+                break
+            }
+        }
+    }
+    if !same {
+        let images: Vec<Vec<u8>> = []
+        for p in theirs { images.push(c.preview_image_of(p)?) } // CORRUPT
+        let _ = c.db.run("DELETE FROM previews WHERE node_id = ?", [idv(Id.root())])?
+        for i in 0..theirs.len() { c.insert_preview(Id.root(), theirs[i].max_px, theirs[i].media_type, images[i], theirs[i].sealed, now)? }
+    }
+    c.finish(began)?
+}
+
+pub fn Container.remove_previews(mut c: Container, node: Id) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let _ = c.existing(node)? // NOT_FOUND
+    let _ = c.db.run("DELETE FROM previews WHERE node_id = ?", [idv(node)])?
+    c.finish(began)?
+}
+
+/// A node's previews with their images, smallest first.
+pub fn Container.previews(mut c: Container, node: Id) -> Vec<Preview> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let _ = c.existing(node)?
+    let out: Vec<Preview> = []
+    for p in c.preview_rows(node)? {
+        let image = c.preview_image_of(p)?
+        out.push(Preview { node: p.node, max_px: p.max_px, media_type: p.media_type.clone(), image, created_at: p.created_at, sealed: p.sealed })
+    }
+    c.finish(began)?
+    out
+}
+
+pub fn Container.dump_previews(mut c: Container) -> Vec<str> needs { Native } fails { Error } {
+    let out: Vec<str> = []
+    for r in c.db.rows("SELECT node_id, max_px, CAST(media_type AS BLOB) AS media_type, encryption, encryption IS NOT NULL AS sealed, data, created_at FROM previews ORDER BY node_id, max_px", [])? {
+        check_preview(r[1], r[2], r[3])?
+        let p = Preview { node: r[0].id()?, max_px: r[1].int()?, media_type: stored_text(r[2])?, image: r[5].bytes()?, created_at: r[6].int()?, sealed: r[4].truthy() }
+        let readable = !p.sealed || c.unlocked()
+        let hash = if readable { json_str(hex(sha256(c.preview_image_of(p)?))) } else { "null" }
+        out.push(json_object([
+            member("created_at", "${p.created_at}"),
+            member("hash", hash),
+            member("max_px", "${p.max_px}"),
+            member("media_type", json_str(p.media_type)),
+            member("node", json_str(p.node.hex())),
+            member("sealed", json_bool(p.sealed)),
+            member("size", "${p.image.len() - (if p.sealed { SEALED_OVERHEAD } else { 0u64 })}"),
+        ]))
+    }
+    out
+}

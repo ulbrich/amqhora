@@ -1,0 +1,94 @@
+namespace amqhora
+
+// Reading JSON documents: the conformance files and the tests' arguments.
+
+/// Parses a JSON document.
+pub fn json_parse(text: [u8]) -> std.json.Value fails { Error } {
+    std.json.decode_value_bytes(text, 128) catch { e => { fail invalid_argument("bad JSON: ${e.format()}") } }
+}
+
+/// The member `key` of an object, `.None` if it is missing.
+pub fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// The member `key`, which must be there.
+pub fn jfield(v: std.json.Value, key: str) -> std.json.Value fails { Error } {
+    let .Some(x) = jget(v, key) else { fail invalid_argument("no member ${key}") }
+    x
+}
+
+/// Whether the member is missing or null.
+pub fn jnull(v: std.json.Value, key: str) -> bool {
+    match jget(v, key) {
+        .None => true,
+        .Some(x) => x is .Null,
+    }
+}
+
+pub fn jstr(v: std.json.Value, key: str) -> str fails { Error } {
+    let x = jfield(v, key)?
+    let .Some(s) = x.as_str() else { fail invalid_argument("member ${key} is not a string") }
+    s
+}
+
+/// A string member, or `.None` if it is missing or null.
+pub fn jstr_opt(v: std.json.Value, key: str) -> Option<str> {
+    match jget(v, key) {
+        .Some(x) => x.as_str(),
+        .None => .None,
+    }
+}
+
+pub fn jint(v: std.json.Value, key: str) -> i64 fails { Error } {
+    let x = jfield(v, key)?
+    let .Some(n) = x.as_i64() else { fail invalid_argument("member ${key} is not an integer") }
+    n
+}
+
+pub fn jint_opt(v: std.json.Value, key: str) -> Option<i64> {
+    match jget(v, key) {
+        .Some(x) => x.as_i64(),
+        .None => .None,
+    }
+}
+
+pub fn jbool(v: std.json.Value, key: str) -> bool {
+    match jget(v, key) {
+        .Some(x) => x.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+/// The elements of an array member (empty if missing or not an array).
+pub fn jlist(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match jget(v, key) {
+        .Some(x) => jitems(x),
+        .None => [],
+    }
+}
+
+/// The elements of an array value.
+pub fn jitems(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            out
+        }
+        _ => [],
+    }
+}
+
+/// The hex bytes of a string member.
+pub fn jhex(v: std.json.Value, key: str) -> Vec<u8> fails { Error } {
+    unhex(jstr(v, key)?)?
+}

@@ -1,0 +1,67 @@
+namespace amqhora
+
+test "conformance tree.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("tree.json")?
+    }
+}
+
+test "conformance content.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("content.json")?
+    }
+}
+
+test "conformance history.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("history.json")?
+    }
+}
+
+test "conformance encryption.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("encryption.json")?
+    }
+}
+
+test "conformance copy.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("copy.json")?
+    }
+}
+
+test "conformance metadata.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("metadata.json")?
+    }
+}
+
+test "conformance previews.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("previews.json")?
+    }
+}
+
+test "conformance signatures.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("signatures.json")?
+    }
+}
+
+test "conformance open.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("open.json")?
+    }
+}
+
+test "conformance exchange.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("exchange.json")?
+    }
+}
+
+test "conformance merge.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("merge.json")?
+    }
+}

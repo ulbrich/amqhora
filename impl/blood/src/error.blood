@@ -1,0 +1,149 @@
+namespace amqhora
+
+/// Why an operation failed, as the format defines it (SPECIFICATION 3.2).
+/// [Code.text] gives the strings every implementation uses.
+@derive(Copy, Eq, Show)
+pub enum Code {
+    NotFound
+    IdTaken
+    HardDeleted
+    InvalidName
+    NotAFolder
+    IsRoot
+    NameTaken
+    Cycle
+    InTrash
+    NotInTrash
+    NotDeletable
+    NotAFile
+    NestedTooDeep
+    NotWritable
+    IsHead
+    InvalidPreview
+    InvalidMediaType
+    InvalidText
+    VersionTooLong
+    InvalidProperty
+    NotAContainer
+    NotEncrypted
+    Locked
+    WrongKey
+    LastKey
+    InvalidKey
+    OtherContainer
+    Signed
+    Corrupt
+    UnsupportedVersion
+    InvalidTable
+    InvalidQuery
+}
+
+/// The code as the format writes it, e.g. `"NAME_TAKEN"`.
+pub fn Code.text(c: Code) -> str {
+    match c {
+        .NotFound => "NOT_FOUND",
+        .IdTaken => "ID_TAKEN",
+        .HardDeleted => "HARD_DELETED",
+        .InvalidName => "INVALID_NAME",
+        .NotAFolder => "NOT_A_FOLDER",
+        .IsRoot => "IS_ROOT",
+        .NameTaken => "NAME_TAKEN",
+        .Cycle => "CYCLE",
+        .InTrash => "IN_TRASH",
+        .NotInTrash => "NOT_IN_TRASH",
+        .NotDeletable => "NOT_DELETABLE",
+        .NotAFile => "NOT_A_FILE",
+        .NestedTooDeep => "NESTED_TOO_DEEP",
+        .NotWritable => "NOT_WRITABLE",
+        .IsHead => "IS_HEAD",
+        .InvalidPreview => "INVALID_PREVIEW",
+        .InvalidMediaType => "INVALID_MEDIA_TYPE",
+        .InvalidText => "INVALID_TEXT",
+        .VersionTooLong => "VERSION_TOO_LONG",
+        .InvalidProperty => "INVALID_PROPERTY",
+        .NotAContainer => "NOT_A_CONTAINER",
+        .NotEncrypted => "NOT_ENCRYPTED",
+        .Locked => "LOCKED",
+        .WrongKey => "WRONG_KEY",
+        .LastKey => "LAST_KEY",
+        .InvalidKey => "INVALID_KEY",
+        .OtherContainer => "OTHER_CONTAINER",
+        .Signed => "SIGNED",
+        .Corrupt => "CORRUPT",
+        .UnsupportedVersion => "UNSUPPORTED_VERSION",
+        .InvalidTable => "INVALID_TABLE",
+        .InvalidQuery => "INVALID_QUERY",
+    }
+}
+
+/// What kind of failure an [Error] is. Only `Format` carries a code of the
+/// format; the others are the errors SPECIFICATION 3.2 leaves without one.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// A rule of the format; the container is unchanged.
+    Format(Code)
+    /// An argument no container could accept, such as a range outside the content.
+    InvalidArgument
+    /// An archive to import is damaged or not supported (DAMAGED_ARCHIVE in the tests).
+    DamagedArchive
+    /// A folder export found a name that is not portable (UNPORTABLE_NAME in the tests).
+    UnportableName
+    /// A ZIP export would need ZIP64 (TOO_LARGE_FOR_ZIP in the tests).
+    TooLargeForZip
+    /// A content reader's content went while it read.
+    ContentChanged
+    /// The container changed between the two transactions of signing; sign again.
+    SignedChanged
+    /// The container is closed.
+    Closed
+    /// A file could not be read or written.
+    Io
+    /// SQLite failed for a reason the format does not name, such as a full disk.
+    Sqlite(i32)
+}
+
+/// Every failure of this library: what kind it is and a message for people.
+pub struct Error {
+    pub kind: Kind
+    pub message: str
+}
+
+/// An error with a code of the format.
+pub fn err(code: Code, message: str) -> Error {
+    Error { kind: .Format(code), message: message.clone() }
+}
+
+/// An invalid argument: one no container could accept.
+pub fn invalid_argument(message: str) -> Error {
+    Error { kind: .InvalidArgument, message: message.clone() }
+}
+
+/// The code of a format error, or `.None` for the other kinds.
+pub fn Error.code(e: Error) -> Option<Code> {
+    match e.kind {
+        .Format(c) => .Some(c),
+        _ => .None,
+    }
+}
+
+/// The error as the conformance tests name it: a code of the format, or
+/// `DAMAGED_ARCHIVE`, `UNPORTABLE_NAME`, `TOO_LARGE_FOR_ZIP` and the like.
+pub fn Error.name(e: Error) -> str {
+    match e.kind {
+        .Format(c) => c.text(),
+        .InvalidArgument => "INVALID_ARGUMENT",
+        .DamagedArchive => "DAMAGED_ARCHIVE",
+        .UnportableName => "UNPORTABLE_NAME",
+        .TooLargeForZip => "TOO_LARGE_FOR_ZIP",
+        .ContentChanged => "CONTENT_CHANGED",
+        .SignedChanged => "SIGNED_CHANGED",
+        .Closed => "CLOSED",
+        .Io => "IO",
+        .Sqlite(_) => "SQLITE",
+    }
+}
+
+/// The error as one line for people.
+pub fn Error.text(e: Error) -> str {
+    "${e.name()}: ${e.message}"
+}

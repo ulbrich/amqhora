@@ -1,0 +1,111 @@
+namespace amqhora
+
+// Every statement of an operation failing in turn (Go's
+// faults_internal_test.go, Elixir's faults_test.exs): the operation fails,
+// nothing changes, no transaction stays open, and the same operation
+// succeeds afterwards. Db.fault_in lets the n-th statement from now fail.
+
+struct FaultFixture {
+    c: Container
+    docs: Id
+    a: Id
+    b: Id
+    gone: Id
+    v1: Id
+}
+
+fn fault_fixture() -> FaultFixture needs { Native } fails { Error } {
+    let s = Sources.system()
+    s.argon2_memory_kib = 8
+    s.argon2_passes = 1
+    let c = create_container_with(MEMORY, CreateOptions { chunk_size: 4 }, s)?
+    let _ = c.add_password("pw", "main")?
+    let docs = c.create_folder(Id.root(), "Docs")?
+    let a = c.create_file(docs, "a.txt")?
+    let v1 = c.write(a, utf8("first version"), VersionOptions { media_type: .Some("text/plain") })?
+    let _ = c.write(a, utf8("second version, longer"), VersionOptions { comment: "c", author: "me" })?
+    let b = c.create_file_with_content(Id.root(), "b.txt", false, utf8("bee"), VersionOptions {})?
+    let _ = c.create_file_with_content(docs, "secret.txt", true, utf8("sealed content"), VersionOptions { sealing: Sealing.Sealed })?
+    let gone = c.create_file_with_content(Id.root(), "gone.txt", false, utf8("gone"), VersionOptions {})?
+    c.soft_delete(gone)?
+    c.set_node_property(b, "color", "blue")?
+    c.set_property("title", "faults")?
+    c.db.exec("CREATE TABLE x_t (v TEXT)")?
+    FaultFixture { c, docs, a, b, gone, v1 }
+}
+
+const FAULT_OPS: [str; 22] = [
+    "create_folder", "create_file", "create_file_with_content sealed name", "create_file_from", "write",
+    "write_with", "create_file_with", "rename", "move_to", "soft_delete", "restore", "purge", "empty_trash",
+    "delete_version", "set_keep_copies", "set_property", "set_node_property", "copy_to", "set_writable",
+    "add_password", "sign_container", "repair",
+]
+
+fn FaultFixture.run(mut f: FaultFixture, op: str) needs { Native } fails { Error } {
+    let o = VersionOptions {}
+    if op == "create_folder" { let _ = f.c.create_folder(f.docs, "new")? }
+    else if op == "create_file" { let _ = f.c.create_file(f.docs, "new")? }
+    else if op == "create_file_with_content sealed name" { let _ = f.c.create_file_with_content(f.docs, "new", true, utf8("new content"), o)? }
+    else if op == "create_file_from" { let _ = f.c.create_file_from(f.docs, "new", false, [utf8("new "), utf8("content")], o)? }
+    else if op == "write" { let _ = f.c.write(f.a, utf8("third version"), o)? }
+    else if op == "write_with" {
+        let a = f.a
+        let _ = f.c.write_with(a, utf8("third version"), o) { tx =>
+            let _ = tx.execute("INSERT INTO x_t VALUES (?)", [txt("x")])?
+            tx.set_keep_copies(a, .Some(1))?
+        }?
+    }
+    else if op == "create_file_with" {
+        let _ = f.c.create_file_with(f.docs, "new", false, utf8("n"), o) { tx => let _ = tx.execute("INSERT INTO x_t VALUES ('y')", [])? }?
+    }
+    else if op == "rename" { f.c.rename(f.b, "c.txt")? }
+    else if op == "move_to" { f.c.move_to(f.b, f.docs)? }
+    else if op == "soft_delete" { f.c.soft_delete(f.docs)? }
+    else if op == "restore" { f.c.restore(f.gone, .None)? }
+    else if op == "purge" { f.c.purge(f.gone)? }
+    else if op == "empty_trash" { f.c.empty_trash()? }
+    else if op == "delete_version" { f.c.delete_version(f.a, f.v1)? }
+    else if op == "set_keep_copies" { f.c.set_keep_copies(f.a, .Some(0))? }
+    else if op == "set_property" { f.c.set_property("title", "changed")? }
+    else if op == "set_node_property" { f.c.set_node_property(f.b, "color", "red")? }
+    else if op == "copy_to" { let _ = f.c.copy_to(f.docs, Id.root(), .Some("Docs 2"))? }
+    else if op == "set_writable" { f.c.set_writable(f.a, false)? }
+    else if op == "add_password" { let _ = f.c.add_password("second", "other")? }
+    else if op == "sign_container" {
+        let key = ed25519_signer([7u8; 32])?
+        let _ = f.c.sign_container(key, "me")?
+    }
+    else if op == "repair" { let _ = f.c.repair(true)? }
+    else { fail invalid_argument("no operation ${op}") }
+}
+
+test "every failing statement of an operation changes nothing, and it succeeds afterwards" {
+    provide { Native, std.sys.Host } {
+        for op in FAULT_OPS {
+            let f = fault_fixture()?
+            let before = f.c.dump()?
+            let n = 0i64
+            loop {
+                f.c.db.fault_in = n
+                let failed = try {
+                    f.run(op)?
+                    false
+                } catch { e => {
+                    if !e.message.contains("injected fault") { dbg("${op}, statement ${n}: ${e.name()} ${e.message}") }
+                    assert e.message.contains("injected fault")
+                    true
+                } }
+                f.c.db.fault_in = -1
+                if !failed { break }
+                assert !f.c.db.in_transaction()
+                let after = f.c.dump()?
+                if after != before { dbg("${op}: statement ${n} failing changed the container") }
+                assert after == before
+                n = n + 1
+                assert n < 10000
+            }
+            // the last round ran every statement: the operation succeeded
+            assert n > 0
+        }
+    }
+}

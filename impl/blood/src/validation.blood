@@ -1,0 +1,87 @@
+namespace amqhora
+
+// Limits and valid values of the format (SPECIFICATION 2.2, 2.3, R13).
+// Lengths are in bytes of UTF-8.
+
+pub const MAX_NAME_BYTES: u64 = 255
+pub const MAX_MEDIA_TYPE_BYTES: u64 = 255
+pub const MAX_COMMENT_BYTES: u64 = 65536
+pub const MAX_CREATED_BY_BYTES: u64 = 1024
+pub const MAX_PROPERTY_KEY_BYTES: u64 = 255
+pub const MAX_PROPERTY_VALUE_BYTES: u64 = 65536
+pub const MAX_VERSION_BYTES: u64 = 255
+pub const MAX_DEPTH: i64 = 255
+
+/// Whether a name is valid: 1 to 255 bytes, not "." or "..", no "/", no
+/// control characters (below 0x20 and 0x7f).
+pub fn is_valid_name(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    if b.len() == 0 || b.len() > MAX_NAME_BYTES { return false }
+    if name == "." || name == ".." { return false }
+    for c in b {
+        if c == 0x2f || c < 0x20 || c == 0x7f { return false }
+    }
+    true
+}
+
+fn is_alnum(c: u8) -> bool {
+    (c >= 0x61 && c <= 0x7a) || (c >= 0x41 && c <= 0x5a) || (c >= 0x30 && c <= 0x39)
+}
+
+fn media_type_name(s: [u8]) -> bool {
+    if s.len() == 0 || !is_alnum(s[0]) { return false }
+    for c in s {
+        if !is_alnum(c) && c != 0x21 && c != 0x23 && c != 0x24 && c != 0x26 && c != 0x5e && c != 0x5f && c != 0x2e && c != 0x2b && c != 0x2d {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a media type is valid: type "/" subtype, each a restricted name
+/// (RFC 6838, 4.2), then optional parameters after ";" of printable ASCII.
+pub fn is_valid_media_type(t: str) -> bool {
+    let s = std.bytes.of_str(t)
+    if s.len() > MAX_MEDIA_TYPE_BYTES { return false }
+    let semi = s.len()
+    for i in 0..s.len() {
+        if s[i] == 0x3b { semi = i
+            break }
+    }
+    let main = s[0..semi].to_vec()
+    let slash = main.len()
+    for i in 0..main.len() {
+        if main[i] == 0x2f { slash = i
+            break }
+    }
+    if slash == main.len() { return false }
+    if !media_type_name(main[0..slash]) || !media_type_name(main[slash + 1..]) { return false }
+    if semi < s.len() {
+        for c in s[semi + 1..] {
+            if c < 0x20 || c > 0x7e { return false }
+        }
+    }
+    true
+}
+
+/// Byte order of two texts' UTF-8.
+pub fn compare_utf8(a: str, b: str) -> std.Ordering {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    compare_bytes(x, y)
+}
+
+pub fn compare_bytes(x: [u8], y: [u8]) -> std.Ordering {
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        if x[i] < y[i] { return .Less }
+        if x[i] > y[i] { return .Greater }
+    }
+    if x.len() < y.len() { return .Less }
+    if x.len() > y.len() { return .Greater }
+    .Equal
+}
+
+pub fn utf8_len(s: str) -> u64 {
+    std.bytes.of_str(s).len()
+}

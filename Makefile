@@ -1,4 +1,4 @@
-.PHONY: help setup doctor check test schema-sync schema-check schema-lock spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall amqhorad-lint amqhorad-test amqhorad-build amqhorad-install amqhorad-uninstall amqhorad-litmus kotlin-lint kotlin-test example-get example-analyze example-test example-container bench-build bench coverage clean
+.PHONY: help setup doctor check test schema-sync schema-check schema-lock spec spec-axioms conformance conformance-check conformance-cross dart-get dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test cli-build cli-install cli-uninstall amqhorad-lint amqhorad-test amqhorad-build amqhorad-install amqhorad-uninstall amqhorad-litmus kotlin-lint kotlin-test blood-get blood-lint blood-test example-get example-analyze example-test example-container bench-build bench coverage clean
 
 default: help
 
@@ -6,7 +6,7 @@ help:
 	@echo "Amqhora"
 	@perl -nle'print $& if m{^[a-zA-Z0-9_-]+:.*?## .*$$}' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-30s\033[0m %s\n", $$1, $$2}'
 
-setup: ## Install the pinned toolchains: Dart, Go, Flutter, Erlang, Elixir and Node.js via asdf (.tool-versions), Lean via elan (spec/lean-toolchain); Rust via rustup (rust-toolchain.toml) with LLVM's tools and cargo-llvm-cov (make coverage); checks for a JDK 21 (Kotlin) and libsodium
+setup: ## Install the pinned toolchains: Dart, Go, Flutter, Erlang, Elixir and Node.js via asdf (.tool-versions), Lean via elan (spec/lean-toolchain); Rust via rustup (rust-toolchain.toml) with LLVM's tools and cargo-llvm-cov (make coverage); Blood's compiler (impl/blood/workspace.blood) with Clang 16 and SQLite's source; checks for a JDK 21 (Kotlin) and libsodium
 	@command -v asdf >/dev/null 2>&1 || { echo "asdf is missing: https://asdf-vm.com/guide/getting-started.html"; exit 1; }
 	asdf plugin add dart >/dev/null 2>&1 || true
 	asdf install dart
@@ -46,6 +46,32 @@ setup: ## Install the pinned toolchains: Dart, Go, Flutter, Erlang, Elixir and N
 	else \
 	  echo "\nlibsodium is missing (needed by the Dart tests for encryption). Install it with your package manager,\ne.g. 'apt install libsodium-dev', or from https://doc.libsodium.org/installation"; \
 	fi
+	@# Blood: its installer puts the pinned compiler into ~/.blood and changes no shell profile
+	@if [ -x "$(BLOOD)" ]; then \
+	  BLOOD_TOOLCHAIN_AUTO=1 "$(BLOOD)" toolchain install $(BLOOD_PIN); \
+	elif command -v curl >/dev/null 2>&1; then \
+	  echo "Installing Blood $(BLOOD_PIN) into ~/.blood (https://blood-lang.org/install.sh)"; \
+	  curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version $(BLOOD_PIN) \
+	    || echo "\nInstalling Blood failed; it needs macOS 15 or later on arm64, Linux x86-64-v3 or Linux arm64."; \
+	else \
+	  echo "\nBlood is missing, needed for impl/blood, and curl to install it. Install Blood with\n  curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version $(BLOOD_PIN)"; \
+	fi
+	@cc="$${BLOOD_CC:-clang}"; \
+	v=`$$cc --version 2>/dev/null | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -1`; \
+	if [ -n "$$v" ] && [ "$$v" -ge 16 ]; then \
+	  echo "Clang $$v found (Blood compiles through it)"; \
+	elif command -v brew >/dev/null 2>&1; then \
+	  echo "Installing Clang with Homebrew (llvm), for Blood"; \
+	  brew install llvm; \
+	  echo "\nLet Blood use it: export BLOOD_CC=`brew --prefix llvm`/bin/clang"; \
+	else \
+	  echo "\nClang 16 or later is missing, needed by Blood for impl/blood. Install it with your package manager,\ne.g. 'apt install clang', and set BLOOD_CC when it is not the clang on the PATH."; \
+	fi
+	@if command -v curl >/dev/null 2>&1 && command -v unzip >/dev/null 2>&1; then \
+	  impl/blood/fetch-sqlite.sh; \
+	else \
+	  echo "\ncurl and unzip are missing, needed to fetch SQLite for impl/blood (impl/blood/fetch-sqlite.sh)."; \
+	fi
 	@echo "\nSetup done. Check the versions with:\n\n> make doctor\n"
 
 doctor: ## Show the versions of all tools this repository uses
@@ -60,6 +86,8 @@ doctor: ## Show the versions of all tools this repository uses
 	@printf "%-10s %s\n" llvm-cov "`cargo llvm-cov --version 2>/dev/null || echo 'missing (make coverage): cargo install cargo-llvm-cov'`"
 	@printf "%-10s %s\n" llvm-tools "`rustup component list --installed 2>/dev/null | grep '^llvm-tools' || echo 'missing (make coverage): rustup component add llvm-tools-preview'`"
 	@printf "%-10s %s\n" java "`command -v java >/dev/null 2>&1 && java -version 2>&1 | grep -v JAVA_TOOL_OPTIONS | head -1 || echo missing` (impl/kotlin needs 21)"
+	@printf "%-10s %s\n" blood "`\"$(BLOOD)\" --version 2>/dev/null | head -1 || echo missing`"
+	@printf "%-10s %s\n" clang "`$${BLOOD_CC:-clang} --version 2>/dev/null | head -1 || echo missing` (impl/blood needs 16 or later)"
 	@printf "%-10s %s\n" elan "`elan --version 2>/dev/null || echo missing`"
 	@printf "%-10s %s\n" lean "`cd spec && lean --version 2>/dev/null || echo missing`"
 	@printf "%-10s %s\n" libsodium "`pkg-config --modversion libsodium 2>/dev/null || echo 'not found by pkg-config'`"
@@ -70,9 +98,17 @@ doctor: ## Show the versions of all tools this repository uses
 	@printf "%-10s %s (pinned: %s)\n" "node pin" "`sed -n 's/^nodejs //p' .tool-versions`" ".tool-versions"
 	@printf "%-10s %s (pinned: %s)\n" "erlang pin" "`sed -n 's/^erlang //p' .tool-versions`" ".tool-versions"
 	@printf "%-10s %s (pinned: %s)\n" "elixir pin" "`sed -n 's/^elixir //p' .tool-versions`" ".tool-versions"
+	@printf "%-10s %s (pinned: %s)\n" "blood pin" "$(BLOOD_PIN)" "impl/blood/workspace.blood"
+	@# Blood is pre-alpha and releases often; a newer release only matters once the pin moves to it
+	@latest=`curl -fsSLI --connect-timeout 5 --max-time 10 -o /dev/null -w '%{url_effective}' \
+	  https://github.com/anomalyco/blood/releases/latest 2>/dev/null | sed -n 's|.*/releases/tag/v\{0,1\}||p'`; \
+	if [ -z "$$latest" ]; then s="unknown: github.com not reachable"; \
+	elif [ "$$latest" = "$(BLOOD_PIN)" ]; then s="$$latest, the pinned version"; \
+	else s="$$latest released, $(BLOOD_PIN) pinned: to update, run 'blood toolchain use $$latest' in impl/blood, then make blood-lint blood-test conformance-cross"; fi; \
+	printf "%-10s %s\n" "blood new" "$$s"
 	@printf "%-10s %s (pinned: %s)\n" "rust pin" "`sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml`" "rust-toolchain.toml"
 
-check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test amqhorad-lint amqhorad-test kotlin-lint kotlin-test elixir-lint elixir-test typescript-lint typescript-test conformance-cross example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin, Elixir, TypeScript, the command line, the server and the example app
+check: schema-check spec spec-axioms conformance-check dart-analyze dart-test go-vet go-test rust-lint rust-test cli-lint cli-test amqhorad-lint amqhorad-test kotlin-lint kotlin-test elixir-lint elixir-test typescript-lint typescript-test blood-lint blood-test conformance-cross example-analyze example-test ## Everything CI checks: schema copies, proofs, generated tests, Dart, Go, Rust, Kotlin, Elixir, TypeScript, Blood, the command line, the server and the example app
 
 test: check
 
@@ -103,8 +139,8 @@ conformance-check: spec ## Fail if conformance/ is not what the specification ge
 	  cmp -s $$tmp/SPECIFICATION.md SPECIFICATION.md || { echo "the check order in SPECIFICATION.md is outdated (run 'make conformance')"; rm -rf $$tmp; exit 1; }; \
 	  rm -rf $$tmp; echo "conformance/ and the check order in SPECIFICATION.md match the specification"
 
-conformance-cross: dart-get ## Run every implementation's conformance tests and compare the bytes they store (salts, nonces, ciphertexts) across the four
-	sh scripts/conformance-cross.sh
+conformance-cross: dart-get blood-get ## Run every implementation's conformance tests and compare the bytes they store (salts, nonces, ciphertexts) across all seven
+	BLOOD="$(BLOOD)" sh scripts/conformance-cross.sh
 
 dart-get: ## Fetch the Dart package's dependencies (flutter pub get, else dart pub get without the example app)
 	cd impl/dart && { command -v flutter >/dev/null 2>&1 && flutter pub get; } || dart pub get --no-example
@@ -216,6 +252,23 @@ typescript-lint: typescript-get ## Type-check the TypeScript package (tsc, stric
 typescript-test: typescript-get ## Run the TypeScript tests, including all conformance tests
 	cd impl/typescript && npm test --silent
 
+.PHONY: blood-get blood-lint blood-test
+
+# Blood's installer puts the compiler in ~/.blood/bin, which may not be on PATH.
+BLOOD ?= $(shell command -v blood 2>/dev/null || echo $(HOME)/.blood/bin/blood)
+# The Blood version impl/blood/workspace.blood pins
+BLOOD_PIN := $(shell sed -n 's/.*toolchain: "\(.*\)".*/\1/p' impl/blood/workspace.blood)
+
+blood-get: ## Fetch the SQLite amalgamation the Blood library compiles in (impl/blood/fetch-sqlite.sh, fixed SHA-256)
+	impl/blood/fetch-sqlite.sh
+
+blood-lint: blood-get ## Type-check the Blood library and its benchmark program, and run Blood's lints
+	cd impl/blood && "$(BLOOD)" check
+	cd impl/blood && "$(BLOOD)" lint
+
+blood-test: blood-get ## Run the Blood tests, including all conformance tests
+	cd impl/blood && "$(BLOOD)" test
+
 example-get: ## Fetch the example app's dependencies (needs Flutter)
 	cd impl/dart/example && flutter pub get
 
@@ -228,7 +281,7 @@ example-test: example-get ## Run the example app's tests, including the check th
 example-container: example-get ## Rewrite the example app's bundled container after changing lib/src/example_content.dart
 	cd impl/dart/example && dart run tool/build_example_container.dart
 
-bench-build: ## Build the benchmark programs in bench/: Dart ahead of time, Go, Rust with --release, Kotlin for the JVM, Elixir in the prod environment; TypeScript runs from its sources
+bench-build: ## Build the benchmark programs in bench/: Dart ahead of time, Go, Rust and Blood with --release, Kotlin for the JVM, Elixir in the prod environment; TypeScript runs from its sources
 	bench/run.sh --build-only
 
 bench: ## Run the benchmark on every implementation and write bench/results.md (BENCH_SCALE, BENCH_RUNS, ...: bench/README.md); not part of check
@@ -243,7 +296,7 @@ clean: ## Remove build outputs and caches: Lean's .lake, Dart's .dart_tool, Rust
 	rm -rf impl/rust/target cli/target amqhorad/target
 	rm -rf impl/kotlin/build impl/kotlin/.gradle impl/kotlin/.kotlin
 	rm -rf bench/dart/out bench/dart/.dart_tool bench/go/out bench/rust/out bench/rust/target bench/kotlin/out bench/kotlin/build bench/kotlin/.gradle bench/kotlin/.kotlin
-	rm -rf bench/elixir/out bench/elixir/_build bench/elixir/deps bench/typescript/out
+	rm -rf bench/elixir/out bench/elixir/_build bench/elixir/deps bench/typescript/out bench/blood/out
 	rm -rf coverage
 	rm -rf impl/dart/example/.dart_tool impl/dart/example/build impl/dart/example/.flutter-plugins-dependencies
 	rm -rf impl/dart/example/macos/Flutter/ephemeral impl/dart/example/ios/Flutter/ephemeral \

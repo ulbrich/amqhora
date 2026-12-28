@@ -1,0 +1,506 @@
+namespace amqhora
+
+// A small ZIP reader and writer for export and import: stored and deflated
+// entries, UTF-8 names, no ZIP64 and no encryption (SPECIFICATION 2.13). The
+// reader accepts one layout only, so that every reader sees the same entries.
+
+const LOCAL_HEADER: u64 = 0x04034b50
+const CENTRAL_HEADER: u64 = 0x02014b50
+const END_RECORD: u64 = 0x06054b50
+const DESCRIPTOR: u64 = 0x08074b50
+const UTF8_FLAG: u64 = 0x800
+const SAME_FLAGS: u64 = 0x809
+const STORED: u64 = 0
+const DEFLATED: u64 = 8
+pub const ZIP_MAX_SIZE: i64 = 0xffffffff
+pub const ZIP_MAX_ENTRIES: i64 = 0xffff
+pub const ZIP_MAX_NAME: i64 = 0xffff
+/// Content up to this size is deflated in memory; larger content is stored
+/// as it is read, so that memory stays bounded (Blood's std deflates whole
+/// buffers only).
+pub const DEFLATE_LIMIT: i64 = 16777216
+
+/// Reads little-endian numbers; reading past the end is damage.
+struct Cursor {
+    data: Vec<u8>
+    at: i64 = 0
+}
+
+fn cursor(data: [u8], at: i64) -> Cursor { Cursor { data: data.to_vec(), at } }
+
+fn Cursor.remaining(r: Cursor) -> i64 { r.data.len().to_i64() - r.at }
+
+fn Cursor.need(r: Cursor, n: i64) fails { Error } {
+    if r.at < 0 || r.at + n > r.data.len().to_i64() { fail archive_damage("damaged ZIP file") }
+}
+
+fn Cursor.u16(mut r: Cursor) -> u64 fails { Error } {
+    r.need(2)?
+    let a = r.at.to_u64()
+    let v = r.data[a].to_u64() | (r.data[a + 1].to_u64() << 8)
+    r.at = r.at + 2
+    v
+}
+
+fn Cursor.u32(mut r: Cursor) -> u64 fails { Error } {
+    r.need(4)?
+    let a = r.at.to_u64()
+    let v = r.data[a].to_u64() | (r.data[a + 1].to_u64() << 8) | (r.data[a + 2].to_u64() << 16) | (r.data[a + 3].to_u64() << 24)
+    r.at = r.at + 4
+    v
+}
+
+fn Cursor.skip(mut r: Cursor, n: i64) { r.at = r.at + n }
+
+fn Cursor.bytes(mut r: Cursor, n: i64) -> Vec<u8> fails { Error } {
+    r.need(n)?
+    let a = r.at.to_u64()
+    let b = r.data[a..(a + n.to_u64())].to_vec()
+    r.at = r.at + n
+    b
+}
+
+fn u32_at(d: [u8], at: i64) -> u64 fails { Error } {
+    let c = cursor(d, at)
+    c.u32()?
+}
+
+fn put16(mut b: Vec<u8>, v: u64) {
+    b.push((v & 0xff).to_u8())
+    b.push(((v >> 8) & 0xff).to_u8())
+}
+
+fn put32(mut b: Vec<u8>, v: u64) {
+    b.push((v & 0xff).to_u8())
+    b.push(((v >> 8) & 0xff).to_u8())
+    b.push(((v >> 16) & 0xff).to_u8())
+    b.push(((v >> 24) & 0xff).to_u8())
+}
+
+/// Whether an extra field holds a ZIP64 record.
+pub fn has_zip64(extra: [u8]) -> bool {
+    let i = 0u64
+    while i + 4 <= extra.len() {
+        let id = extra[i].to_u64() | (extra[i + 1].to_u64() << 8)
+        let size = extra[i + 2].to_u64() | (extra[i + 3].to_u64() << 8)
+        if id == 1 { return true }
+        i = i + 4 + size
+    }
+    false
+}
+
+/// The name as Latin-1, for a name that is not UTF-8 and lacks the flag.
+fn latin1(raw: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in raw {
+        if b < 0x80 {
+            out.push(b)
+        } else {
+            out.push(0xc0 | (b >> 6))
+            out.push(0x80 | (b & 0x3f))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub struct ZipEntry {
+    pub name: str
+    pub is_folder: bool
+    pub size: i64
+    pub method: u64
+    pub crc: u64
+    pub compressed: i64
+    pub offset: i64
+    pub flags: u64
+    pub raw_name: Vec<u8>
+}
+
+pub struct ZipReader {
+    pub fd: i64
+    pub directory: i64
+    pub entries: Vec<ZipEntry>
+}
+
+pub fn open_zip(path: [u8]) -> ZipReader needs { Native } fails { Error } {
+    let fd = open_file(path, 0)?
+    let entries = read_directory(fd) catch { e => {
+        close_file(fd)
+        fail e
+    } }
+    ZipReader { fd, directory: entries.0, entries: entries.1 }
+}
+
+pub fn ZipReader.close(z: ZipReader) needs { Native } { close_file(z.fd) }
+
+fn read_directory(fd: i64) -> (i64, Vec<ZipEntry>) needs { Native } fails { Error } {
+    let length = fd_stat(fd)?.size
+    // the end record is in the last 22 bytes plus a comment of up to 64 KiB
+    let tail_length = if length < 22 + 0xffff { length } else { 22 + 0xffff }
+    let tail = read_at(fd, length - tail_length, tail_length.to_u64())?
+    let end = -1i64
+    let i = tail.len().to_i64() - 22
+    while i >= 0 {
+        if u32_at(tail, i)? == END_RECORD {
+            end = i
+            break
+        }
+        i = i - 1
+    }
+    if end < 0 { fail archive_damage("not a ZIP file") }
+    let e = cursor(tail, end + 10)
+    let count = e.u16()?.to_i64()
+    let size = e.u32()?.to_i64()
+    let start = e.u32()?.to_i64()
+    let comment_length = e.u16()?.to_i64()
+    // one layout only: the end record's comment reaches the end of the file,
+    // the directory ends where the end record starts, and the first entry
+    // starts the file
+    if end + 22 + comment_length != tail.len().to_i64() { fail archive_damage("damaged ZIP end record") }
+    if start + size != length - tail_length + end { fail archive_damage("the ZIP directory is out of range") }
+    let central = cursor(read_at(fd, start, size.to_u64())?, 0)
+    let entries: Vec<ZipEntry> = []
+    let first = start
+    for _ in 0..count {
+        if central.u32()? != CENTRAL_HEADER { fail archive_damage("damaged ZIP directory") }
+        central.skip(4)
+        let flags = central.u16()?
+        let method = central.u16()?
+        central.skip(4) // time, date: imports do not keep times
+        let crc = central.u32()?
+        let compressed = central.u32()?.to_i64()
+        let uncompressed = central.u32()?.to_i64()
+        let name_length = central.u16()?.to_i64()
+        let extra_length = central.u16()?.to_i64()
+        let entry_comment = central.u16()?.to_i64()
+        central.skip(8)
+        let offset = central.u32()?.to_i64()
+        if offset < first { first = offset }
+        let raw_name = central.bytes(name_length)?
+        let extra = central.bytes(extra_length)?
+        central.skip(entry_comment)
+        if central.remaining() < 0 { fail archive_damage("damaged ZIP directory") }
+        if (flags & 1) != 0 { fail archive_damage("encrypted ZIP entries are not supported") }
+        if compressed == ZIP_MAX_SIZE || uncompressed == ZIP_MAX_SIZE || offset == ZIP_MAX_SIZE || has_zip64(extra) {
+            fail archive_damage("ZIP64 is not supported")
+        }
+        // without the flag: UTF-8 if it is valid (many tools omit the flag), else Latin-1
+        let name = if is_utf8(raw_name) {
+            std.text.from_utf8_lossy(raw_name)
+        } else {
+            if (flags & UTF8_FLAG) != 0 { fail archive_damage("a ZIP entry name is not valid UTF-8 despite its flag") }
+            latin1(raw_name)
+        }
+        let nb = std.bytes.of_str(name)
+        if nb.len() > 0 && nb[nb.len() - 1] == 0x2f {
+            // a folder holds no data, and no reader may see a method it lacks
+            if (method != STORED && method != DEFLATED) || compressed != 0 || uncompressed != 0 {
+                fail archive_damage("a ZIP folder entry has data")
+            }
+            entries.push(ZipEntry { name: std.text.from_utf8_lossy(nb[0..(nb.len() - 1)]), is_folder: true, size: 0, method, crc, compressed: 0, offset, flags, raw_name })
+            continue
+        }
+        // what the entry declares is checked before anything is read; its sizes by check()
+        if method != STORED && method != DEFLATED { fail archive_damage("ZIP compression method ${method} is not supported") }
+        entries.push(ZipEntry { name, is_folder: false, size: uncompressed, method, crc, compressed, offset, flags, raw_name })
+    }
+    // the directory holds exactly the entries the end record counts
+    if central.remaining() != 0 { fail archive_damage("the ZIP directory holds more than its entries") }
+    // nothing in front of the first entry: no prepended data whose offsets other readers would shift
+    if first != 0 && count > 0 { fail archive_damage("the ZIP file has data before its first entry") }
+    (start, entries)
+}
+
+/// The damage the archive declares, before anything is imported: sizes, ranges, overlaps.
+pub fn ZipReader.check(z: ZipReader) needs { Native } fails { Error } {
+    for e in z.entries {
+        if e.is_folder { continue }
+        if e.method == STORED && e.compressed != e.size { fail archive_damage("the ZIP entry \"${e.name}\" is damaged") }
+        if e.offset + 30 + e.compressed > z.directory { fail archive_damage("the ZIP entry \"${e.name}\" is out of range") }
+        if e.crc == 0 && e.size > 0 { fail archive_damage("the ZIP entry \"${e.name}\" has no CRC-32") }
+    }
+    // by offset, stable
+    let order: Vec<u64> = []
+    for i in 0..z.entries.len() { order.push(i) }
+    for i in 1..order.len() {
+        let k = i
+        while k > 0 && z.entries[order[k - 1]].offset > z.entries[order[k]].offset {
+            order.swap(k - 1, k)
+            k = k - 1
+        }
+    }
+    for k in 0..order.len() {
+        let e = z.entries[order[k]].clone()
+        let next = if k + 1 < order.len() { z.entries[order[k + 1]].offset } else { z.directory }
+        if z.local_end(e, next)? > next { fail archive_damage("the ZIP entry \"${e.name}\" overlaps another") }
+    }
+}
+
+fn differs(e: ZipEntry) -> Error { archive_damage("the local header of the ZIP entry \"${e.name}\" differs") }
+
+fn ZipReader.local_end(z: ZipReader, entry: ZipEntry, limit: i64) -> i64 needs { Native } fails { Error } {
+    let h = cursor(read_at(z.fd, entry.offset, 30)?, 0)
+    if h.u32()? != LOCAL_HEADER { fail archive_damage("damaged ZIP entry") }
+    h.skip(2)
+    let flags = h.u16()?
+    let method = h.u16()?
+    h.skip(4)
+    let crc = h.u32()?
+    let compressed = h.u32()?.to_i64()
+    let uncompressed = h.u32()?.to_i64()
+    let name_length = h.u16()?.to_i64()
+    let extra_length = h.u16()?.to_i64()
+    if (flags & SAME_FLAGS) != (entry.flags & SAME_FLAGS) || method != entry.method { fail differs(entry) }
+    if name_length != entry.raw_name.len().to_i64() { fail differs(entry) }
+    let local = read_at(z.fd, entry.offset + 30, name_length.to_u64())?
+    if local != entry.raw_name { fail differs(entry) }
+    let end = entry.offset + 30 + name_length + extra_length + entry.compressed
+    let declared = if entry.is_folder { 0 } else { entry.size }
+    if (flags & 8) == 0 {
+        if crc != entry.crc || compressed != entry.compressed || uncompressed != declared { fail differs(entry) }
+        return end
+    }
+    // the descriptor, with or without its signature, repeats the directory
+    if end >= limit { fail differs(entry) }
+    let n = if limit - end < 16 { limit - end } else { 16 }
+    let d = read_at(z.fd, end, n.to_u64())?
+    if d.len() >= 16 && u32_at(d, 0)? == DESCRIPTOR && repeats(d, 4, entry, declared)? { return end + 16 }
+    if repeats(d, 0, entry, declared)? { return end + 12 }
+    fail differs(entry)
+}
+
+fn repeats(d: [u8], at: i64, e: ZipEntry, declared: i64) -> bool fails { Error } {
+    d.len().to_i64() >= at + 12 && u32_at(d, at)? == e.crc && u32_at(d, at + 4)?.to_i64() == e.compressed && u32_at(d, at + 8)?.to_i64() == declared
+}
+
+/// The content of a ZIP entry, piece by piece, checked against its size and CRC-32 at the end.
+pub struct ZipEntryReader {
+    priv stored: Option<RawReader>
+    priv inflated: Option<SizedInflater>
+    priv crc: u32 = 0
+    priv total: i64 = 0
+    priv size: i64
+    priv want_crc: u64
+    priv name: str
+    priv ended: bool = false
+}
+
+pub fn ZipReader.read(z: ZipReader, entry: ZipEntry) -> ZipEntryReader needs { Native } fails { Error } {
+    let h = cursor(read_at(z.fd, entry.offset, 30)?, 0)
+    if h.u32()? != LOCAL_HEADER { fail archive_damage("damaged ZIP entry") }
+    h.skip(22)
+    let name_length = h.u16()?.to_i64()
+    let extra_length = h.u16()?.to_i64()
+    let extra_at = entry.offset + 30 + name_length
+    let start = extra_at + extra_length
+    if has_zip64(read_at(z.fd, extra_at, extra_length.to_u64())?) { fail archive_damage("ZIP64 is not supported") }
+    // the shortest deflate stream, of empty content, takes 2 bytes
+    if entry.method == DEFLATED && entry.compressed < 2 { fail archive_damage("the ZIP entry \"${entry.name}\" is damaged") }
+    if start + entry.compressed > z.directory { fail archive_damage("the ZIP entry \"${entry.name}\" is out of range") }
+    let raw = raw_reader(RawInput.File { fd: z.fd, at: start, left: entry.compressed }, entry.name)
+    if entry.method == DEFLATED {
+        return ZipEntryReader { stored: .None, inflated: .Some(sized_inflater(raw, true, entry.size.to_u64())), size: entry.size, want_crc: entry.crc, name: entry.name.clone() }
+    }
+    ZipEntryReader { stored: .Some(raw), inflated: .None, size: entry.size, want_crc: entry.crc, name: entry.name.clone() }
+}
+
+pub fn ZipEntryReader.next(mut r: ZipEntryReader) -> Option<Vec<u8>> needs { Native } fails { Error } {
+    if r.ended { return Option<Vec<u8>>.None }
+    let piece = Option<Vec<u8>>.None
+    let st = std.mem.replace(mut r.stored, Option<RawReader>.None)
+    match move st {
+        .Some(s) => {
+            let s2 = s
+            piece = s2.next()?
+            r.stored = Option<RawReader>.Some(s2)
+        }
+        .None => {
+            let inf = std.mem.replace(mut r.inflated, Option<SizedInflater>.None)
+            match move inf {
+                .Some(f) => {
+                    let f2 = f
+                    piece = f2.next()?
+                    r.inflated = Option<SizedInflater>.Some(f2)
+                }
+                .None => {}
+            }
+        }
+    }
+    match piece {
+        .Some(p) => {
+            r.crc = std.hash.crc32_from(r.crc, p)
+            r.total = r.total + p.len().to_i64()
+            if r.total > r.size { fail archive_damage("the ZIP entry \"${r.name}\" is longer than it declares") }
+            Option<Vec<u8>>.Some(p)
+        }
+        .None => {
+            r.ended = true
+            if r.total != r.size || r.crc.to_u64() != r.want_crc { fail archive_damage("the ZIP entry \"${r.name}\" is damaged") }
+            Option<Vec<u8>>.None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Times
+
+pub fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day)
+}
+
+/// The MS-DOS time and date of ms after 1970, clamped to 1980 to 2107.
+pub fn dos_time(ms: i64) -> (u64, u64) {
+    let secs = floor_div(ms, 1000)
+    let (year, month, day) = civil_from_days(floor_div(secs, 86400))
+    if year < 1980 { return (0, (1 << 5) | 1) }
+    if year > 2107 { return ((23 << 11) | (59 << 5) | 29, (127 << 9) | (12 << 5) | 31) }
+    let s = secs - floor_div(secs, 86400) * 86400
+    (((s / 3600) << 11 | ((s / 60) % 60) << 5 | ((s % 60) / 2)).to_u64(), (((year - 1980) << 9) | (month << 5) | day).to_u64())
+}
+
+fn unix_seconds32(ms: i64) -> u64 {
+    let s = floor_div(ms, 1000)
+    let m = 4294967296i64
+    (((s % m) + m) % m).to_u64()
+}
+
+fn timestamp_extra(ms: i64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    put16(mut b, 0x5455)
+    put16(mut b, 5)
+    b.push(1)
+    put32(mut b, unix_seconds32(ms))
+    b
+}
+
+/// The size of an entry's record in the directory.
+pub fn central_record_size(name_bytes: i64) -> i64 { 46 + name_bytes + 9 }
+
+fn is_ascii(b: [u8]) -> bool {
+    for x in b { if x >= 0x80 { return false } }
+    true
+}
+
+fn too_large(what: str) -> Error {
+    Error { kind: .TooLargeForZip, message: "the export is too large for a ZIP file without ZIP64: ${what}" }
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+
+pub struct ZipWriter {
+    pub fd: i64
+    priv position: i64 = 0
+    priv central: Vec<u8> = []
+    priv count: i64 = 0
+    priv closed: bool = false
+    /// The entry being written.
+    priv name: Vec<u8> = []
+    priv folder: bool = false
+    priv size: i64 = 0
+    priv offset: i64 = 0
+    priv modified: i64 = 0
+}
+
+/// A new ZIP file at path; fails if something is there.
+pub fn zip_writer(path: [u8]) -> ZipWriter needs { Native } fails { Error } {
+    ZipWriter { fd: open_file(path, 2)? }
+}
+
+fn ZipWriter.write(mut w: ZipWriter, b: [u8]) needs { Native } fails { Error } {
+    write_at(w.fd, w.position, b)?
+    w.position = w.position + b.len().to_i64()
+}
+
+fn ZipWriter.header(w: ZipWriter, signature: u64, central: bool, method: u64, crc: u64, data: i64) -> Vec<u8> {
+    let (time, date) = dos_time(w.modified)
+    let extra = timestamp_extra(w.modified)
+    let flags = if is_ascii(w.name) { 0u64 } else { UTF8_FLAG }
+    let b: Vec<u8> = []
+    put32(mut b, signature)
+    put16(mut b, if central { 0x031e } else { 20 }) // made by: Unix, ZIP 3.0
+    if central { put16(mut b, 20) } // needed to extract
+    put16(mut b, flags)
+    put16(mut b, method)
+    put16(mut b, time)
+    put16(mut b, date)
+    put32(mut b, crc)
+    put32(mut b, data.to_u64())
+    put32(mut b, w.size.to_u64())
+    put16(mut b, w.name.len())
+    put16(mut b, extra.len())
+    if central {
+        put16(mut b, 0) // comment
+        put16(mut b, 0) // disk
+        put16(mut b, 0) // internal attributes
+        // Unix mode drwxr-xr-x (and the MS-DOS directory bit) or -rw-r--r--
+        put32(mut b, if w.folder { (0x41ed << 16) | 0x10 } else { 0x81a4 << 16 })
+        put32(mut b, w.offset.to_u64())
+    }
+    b.push_bytes(w.name)
+    b.push_bytes(extra)
+    b
+}
+
+/// Starts an entry: its local header, with the sizes filled in by end_entry.
+pub fn ZipWriter.begin_entry(mut w: ZipWriter, name: str, folder: bool, modified: i64, size: i64) needs { Native } fails { Error } {
+    let nb = std.bytes.of_str(name)
+    if folder { nb.push(0x2f) }
+    if nb.len().to_i64() > ZIP_MAX_NAME { fail too_large("a name is longer than 65,535 bytes") }
+    w.count = w.count + 1
+    if size >= ZIP_MAX_SIZE || w.count >= ZIP_MAX_ENTRIES { fail too_large("${w.count} entries") }
+    if w.position >= ZIP_MAX_SIZE { fail too_large("the file is too large") }
+    w.name = nb
+    w.folder = folder
+    w.size = size
+    w.offset = w.position
+    w.modified = modified
+    // a placeholder of the same length, filled in by end_entry
+    let local = w.header(LOCAL_HEADER, false, STORED, 0, 0)
+    w.write(local)?
+}
+
+/// Writes data of the entry.
+pub fn ZipWriter.data(mut w: ZipWriter, b: [u8]) needs { Native } fails { Error } { w.write(b)? }
+
+/// Ends the entry: its local header again with the real values, and its record in the directory.
+pub fn ZipWriter.end_entry(mut w: ZipWriter, deflated: bool, crc: u32, written: i64) needs { Native } fails { Error } {
+    let method = if deflated { DEFLATED } else { STORED }
+    let local = w.header(LOCAL_HEADER, false, method, crc.to_u64(), written)
+    write_at(w.fd, w.offset, local)?
+    let record = w.header(CENTRAL_HEADER, true, method, crc.to_u64(), written)
+    w.central.push_bytes(record)
+}
+
+/// Writes the directory and the end record, syncs and closes the file.
+pub fn ZipWriter.finish(mut w: ZipWriter) needs { Native } fails { Error } {
+    let start = w.position
+    if start >= ZIP_MAX_SIZE || w.central.len().to_i64() >= ZIP_MAX_SIZE { fail too_large("the directory starts too far in") }
+    let central = w.central.clone()
+    w.write(central)?
+    let e: Vec<u8> = []
+    put32(mut e, END_RECORD)
+    put16(mut e, 0)
+    put16(mut e, 0)
+    put16(mut e, w.count.to_u64())
+    put16(mut e, w.count.to_u64())
+    put32(mut e, w.central.len())
+    put32(mut e, start.to_u64())
+    put16(mut e, 0)
+    w.write(e)?
+    sync_file(w.fd)?
+    w.abort()
+}
+
+pub fn ZipWriter.abort(mut w: ZipWriter) needs { Native } {
+    if w.closed { return }
+    w.closed = true
+    close_file(w.fd)
+}

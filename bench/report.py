@@ -33,10 +33,10 @@ WORKLOADS = [
     ("open", "11"),
     ("check", "12"),
 ]
-LANGS = ["dart", "go", "rust", "kotlin", "kotlin-warm", "elixir", "typescript"]
+LANGS = ["dart", "go", "rust", "kotlin", "kotlin-warm", "elixir", "typescript", "blood"]
 # Column titles; kotlin-warm is Kotlin's figure after warm-up in one JVM (run.sh, BENCH_WARM).
 TITLES = {"dart": "Dart", "go": "Go", "rust": "Rust", "kotlin": "Kotlin", "kotlin-warm": "Kotlin warm",
-          "elixir": "Elixir", "typescript": "TypeScript"}
+          "elixir": "Elixir", "typescript": "TypeScript", "blood": "Blood"}
 # Phases reported with throughput.
 THROUGHPUT = {"large"}
 

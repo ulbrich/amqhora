@@ -1,0 +1,79 @@
+namespace amqhora
+
+// The app's own connection to a container's file, for its own tables
+// (`x_<vendor>_<name>`, rule R12), as every library offers it.
+
+/// A second connection on a container's file, for the app's own tables:
+/// foreign keys on, `trusted_schema` off, a busy wait of 5 s; read-only if
+/// the container is. A file operation and the app's SQL are two
+/// transactions and cannot commit together: rows that must commit with a
+/// version go through the callback of a write (WriteTx).
+pub struct AppConnection {
+    priv db: Db
+}
+
+/// Opens the app's connection; `wal` puts the file in WAL mode until the
+/// last connection closes. A container in memory has no file to connect to,
+/// and a read-only one cannot change the journal mode.
+pub fn Container.open_app_connection(c: Container, wal: bool) -> AppConnection needs { Native } fails { Error } {
+    c.enter()?
+    let .Some(path) = c.path else { fail invalid_argument("a container in memory has no file to connect to") }
+    if c.read_only && wal { fail invalid_argument("a read-only container cannot put its file in WAL mode") }
+    let flags = if c.read_only { OPEN_READONLY } else { OPEN_READWRITE }
+    let db = Db.open(path, flags | OPEN_NOMUTEX)?
+    errdefer db.close()
+    db.install(5000)?
+    db.exec("PRAGMA foreign_keys = ON; PRAGMA trusted_schema = OFF;")?
+    if c.read_only { db.exec("PRAGMA query_only = ON")? }
+    if c.full_sync { db.exec("PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;")? }
+    if wal {
+        // the switch, then a read: only a read opens the WAL and takes the
+        // lock that tells a closing connection this one is here
+        let mode = db.value("PRAGMA journal_mode = WAL", [])?.text()?
+        if mode.lower() != "wal" { fail invalid_argument("the file stays in journal mode ${mode}") }
+        let _ = db.int("SELECT count(*) FROM meta", [])?
+    }
+    AppConnection { db }
+}
+
+/// Runs SQL text of any number of statements, without values.
+pub fn AppConnection.exec(mut a: AppConnection, sql: str) needs { Native } fails { Error } {
+    a.db.exec(sql)?
+}
+
+/// Runs one statement with its values, to its end; the number of rows it
+/// changed (0 for a query). Statements are compiled for each call, never
+/// cached, so SQL the app builds as it goes leaves nothing behind.
+pub fn AppConnection.run(mut a: AppConnection, sql: str, values: [Val]) -> i64 needs { Native } fails { Error } {
+    let (changed, _) = a.statement(sql, values, false)?
+    changed
+}
+
+/// The rows of one statement with its values.
+pub fn AppConnection.rows(mut a: AppConnection, sql: str, values: [Val]) -> Vec<Vec<Val>> needs { Native } fails { Error } {
+    let (_, rows) = a.statement(sql, values, true)?
+    rows
+}
+
+/// The first column of the first row of one statement, NULL without a row.
+pub fn AppConnection.value(mut a: AppConnection, sql: str, values: [Val]) -> Val needs { Native } fails { Error } {
+    let rows = a.rows(sql, values)?
+    if rows.len() == 0 || rows[0].len() == 0 { return Val.Null }
+    rows[0][0].clone_val()
+}
+
+fn AppConnection.statement(mut a: AppConnection, sql: str, values: [Val], keep: bool) -> (i64, Vec<Vec<Val>>) needs { Native } fails { Error } {
+    let st = a.db.prepare(sql)?
+    defer { let _ = Native.finalize(st) }
+    a.db.bind(st, values)?
+    let rows: Vec<Vec<Val>> = []
+    loop {
+        let .Some(row) = a.db.step(st)? else { break }
+        if keep { rows.push(row) }
+    }
+    let changed = if Native.stmt_readonly(st) != 0 { 0i64 } else { Native.changes(a.db.handle()) }
+    (changed, rows)
+}
+
+/// Closes the connection; closing it again does nothing.
+pub fn AppConnection.close(mut a: AppConnection) needs { Native } { a.db.close() }

@@ -1,0 +1,293 @@
+namespace amqhora
+
+// The callback of a write (write_with, create_file_with and the streamed
+// forms): SQL on the app's own tables in the transaction that makes the
+// version, held to the line every library draws (SPECIFICATION 5, "Rows that
+// belong to a new version"). SQLite's authorizer, in csrc/amqhora_native.c,
+// enforces most of it while a statement of the callback is compiled; the rest
+// is checked here before anything is compiled.
+
+/// The transaction of a new version, which the callback of a write gets:
+/// what it writes commits with the version, or nothing does. The first call
+/// that fails, refused or failed in SQLite, fails the whole write, even if
+/// the callback catches its error: every later call is refused, and the
+/// write fails with that first error, or with the callback's own failure if
+/// it fails. The callback cannot call its container, which the write holds
+/// while it runs.
+pub struct WriteTx {
+    /// The file the version belongs to; for create_file_with, the new file.
+    pub file: Id
+    /// The new version, made in this transaction.
+    pub version: Id
+    priv now: i64
+    /// The container, lent to the transaction while the callback runs.
+    priv c: Container
+    /// The ordinary tables of main, length-prefixed, once a statement has read them.
+    priv tables: Option<Vec<u8>> = .None
+    /// The error of the first call that failed, with which the write fails.
+    priv failed: Option<Error> = .None
+}
+
+fn copy_error(e: Error) -> Error { Error { kind: e.kind, message: e.message.clone() } }
+
+fn WriteTx.fail_with(mut tx: WriteTx, e: Error) -> Error {
+    if tx.failed is .None { tx.failed = .Some(copy_error(e)) }
+    copy_error(e)
+}
+
+fn WriteTx.check_open(mut tx: WriteTx, what: str) needs { Native } fails { Error } {
+    if tx.failed is .Some(_) { fail invalid_argument("${what}: an earlier call of the callback failed, so the write fails") }
+    // SQLite rolled back the whole transaction (INSERT OR ROLLBACK): a statement now would commit on its own
+    if !tx.c.db.in_transaction() { fail tx.fail_with(invalid_argument("${what}: SQLite rolled back the transaction of the write")) }
+}
+
+/// Runs one SQL statement in the transaction and returns the number of rows
+/// it changed (0 for a query). It may read any ordinary table of the main
+/// database except the search index (`cache_search` and its tables
+/// `cache_search_…`), and write only the app's own tables, `x_…` and
+/// `cache_…` other than those (rule R12). It must not read a view or a
+/// table of temp, use a virtual table (FTS5, a table-valued function such as
+/// `pragma_table_info`), `WITH RECURSIVE`, PRAGMA, ATTACH, DETACH, EXPLAIN,
+/// VACUUM, a change of the schema, a transaction or savepoint statement, and
+/// must be exactly one statement: no NUL character, no empty statement
+/// before it, only white space and comments after it; positional parameters
+/// only (`?`, `?NNN`), and exactly as many values as it takes, text as valid
+/// UTF-8. Anything else, and a statement that does not compile, is an
+/// invalid argument before any of it runs. An error of SQLite (a broken
+/// constraint, RAISE(ABORT) in a trigger) comes through as it is. Either way
+/// the whole write fails with it, even if the callback catches it, and every
+/// later call is refused. Write a statement whose failure you expect so that
+/// it does not fail: `INSERT … ON CONFLICT DO NOTHING`.
+pub fn WriteTx.execute(mut tx: WriteTx, sql: str, values: [Val]) -> i64 needs { Native } fails { Error } {
+    tx.check_open("execute")?
+    tx.run(sql, values) catch { e => { fail tx.fail_with(e) } }
+}
+
+fn WriteTx.run(mut tx: WriteTx, sql: str, values: [Val]) -> i64 needs { Native } fails { Error } {
+    let text = std.bytes.of_str(sql)
+    // SQLite would end the text at a NUL and run what comes before it
+    for b in text {
+        if b == 0 { fail invalid_argument("${sql}: a NUL character") }
+    }
+    // SQLite would skip an empty statement and run the next one
+    let start = skip_leading_gaps(text)
+    if start < text.len() && text[start] == 0x3b { fail invalid_argument("${sql}: an empty statement first") }
+    if start == text.len() { fail invalid_argument("${sql}: no statement") }
+    // found by SQLite's rules for tokens, so that the rest is never compiled
+    let end = first_statement_end(text, start)
+    if skip_gaps(text, end) != text.len() { fail invalid_argument("${sql}: more than one statement") }
+    // EXPLAIN lists a program instead of running it, and VACUUM, which the
+    // authorizer is not asked about, cannot run in a transaction
+    if is_vacuum(text, start) { fail invalid_argument("${sql}: EXPLAIN and VACUUM are not allowed") }
+    for k in 0..values.len() {
+        if values[k] is .Text(b) {
+            let ok = std.text.from_utf8_slice(b) catch { _ => { fail invalid_argument("${sql}: value ${k + 1} is text that is not UTF-8") } }
+            let _ = ok
+        }
+    }
+    if tx.tables is .None { tx.tables = .Some(ordinary_tables(mut tx.c)?) }
+    let tables = tx.tables.clone() ?? []
+    let db = tx.c.db.handle()
+    let conn = tx.c.db.conn()
+    // checked when it is compiled, so not a cached statement; the guard stays
+    // on while it runs, in case SQLite compiles it again
+    if Native.guard_on(conn, tables) != SQLITE_OK { fail Error { kind: .Sqlite(SQLITE_NOMEM), message: "out of memory" } }
+    defer Native.guard_off(conn)
+    let out: Vec<u64> = [0, 0]
+    let rc = Native.prepare(db, text[0..end], 0, 0, mut out)
+    if rc != SQLITE_OK {
+        if out[0] != 0 { let _ = Native.finalize(out[0]) }
+        fail invalid_argument("${sql}: ${tx.c.db.error(rc).message}")
+    }
+    let st = out[0]
+    if st == 0 { fail invalid_argument("${sql}: no statement") }
+    defer { let _ = Native.finalize(st) }
+    if Native.stmt_isexplain(st) != 0 { fail invalid_argument("${sql}: EXPLAIN and VACUUM are not allowed") }
+    // SQLite names ?NNN parameters "?NNN" and leaves ? unnamed
+    let count = Native.bind_count(st)
+    for k in 1..(count + 1) {
+        let n = Native.param_name_len(st, k)
+        if n < 0 { continue }
+        let name: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+        Native.param_name(st, k, mut name)
+        if name.len() == 0 || name[0] != 0x3f {
+            fail invalid_argument("${sql}: the named parameter ${std.text.from_utf8_lossy(name)}; only ? and ?NNN are allowed")
+        }
+    }
+    if values.len() != count.to_u64() { fail invalid_argument("${sql}: ${values.len()} values for ${count} parameters") }
+    tx.c.db.bind(st, values) catch { e => { fail invalid_argument("${sql}: ${e.message}") } }
+    // stepped to its end, so that a SELECT or RETURNING runs too
+    loop {
+        let row = tx.c.db.step(st)?
+        if row is .None { break }
+    }
+    if Native.stmt_readonly(st) != 0 { 0 } else { Native.changes(db) }
+}
+
+/// set_keep_copies with its checks, in this transaction and at the version's
+/// time. Like a statement of execute, it is refused after a call that
+/// failed, and its own error, a failed check included, fails the whole write.
+pub fn WriteTx.set_keep_copies(mut tx: WriteTx, file: Id, copies: Option<i64>) needs { Native } fails { Error } {
+    tx.check_open("set_keep_copies")?
+    if copies is .Some(k) && k < 0 { fail tx.fail_with(invalid_argument("keep copies ${k} is not a number of copies")) }
+    tx.c.keep_copies_in(file, copies, tx.now) catch { e => { fail tx.fail_with(e) } }
+}
+
+/// A container that stands in for the one a write lends its callback.
+fn Container.lent() -> Container {
+    Container { db: Db.closed(), sources: Sources.system(), path: .None, read_only: false, full_sync: false, info: Info.empty(), closed: true }
+}
+
+/// Runs a write's callback in its transaction, after the version is made.
+/// A call of the transaction that failed fails the write with the first
+/// such error when the callback returns normally, and the callback's own
+/// failure fails it with that failure.
+pub fn Container.run_then(mut c: Container, file: Id, version: Id, now: i64, then: (mut WriteTx) -> () fails E) needs { Native } fails { Error, E } {
+    let tx = WriteTx { file, version, now, c: std.mem.replace(mut c, Container.lent()) }
+    errdefer give_back(mut c, mut tx)
+    // a failure of the callback fails the write with its error, which is the
+    // error of the failed call when the callback passes it on with ?
+    then(mut tx)?
+    give_back(mut c, mut tx)
+    // SQLite undid only the failed statement: what the callback did after it
+    // would commit the version with part of its rows
+    if tx.failed is .Some(f) { fail copy_error(f) }
+}
+
+/// Gives the container back from the transaction to the write.
+fn give_back(mut c: Container, mut tx: WriteTx) {
+    if tx.c.closed && !c.closed { return }
+    c = std.mem.replace(mut tx.c, Container.lent())
+}
+
+/// The names of the tables of the main database that are not virtual, each
+/// a 4-byte little-endian length and the name, for the guard.
+fn ordinary_tables(mut c: Container) -> Vec<u8> needs { Native } fails { Error } {
+    let out: Vec<u8> = []
+    for r in c.db.rows("SELECT CAST(name AS BLOB) FROM main.sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'", [])? {
+        let name = r[0].bytes()?
+        let n = name.len()
+        for j in 0..4u64 { out.push(((n >> (8 * j)) & 0xff).to_u8()) }
+        out.push_bytes(name)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// One statement, read as SQLite's tokenizer reads it
+
+/// White space between SQLite's tokens: space, tab, line feed, form feed and carriage return; not a vertical tab.
+fn is_space(c: u8) -> bool { c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0c || c == 0x0d }
+
+/// Whether c may be part of an identifier or keyword: an ASCII letter or digit, _, $ or a byte beyond ASCII.
+fn is_id_char(c: u8) -> bool {
+    (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c == 0x5f || c == 0x24 || c >= 0x80
+}
+
+/// The position after the white space and comments from at on; a block comment without its end runs to the end.
+fn skip_gaps(sql: [u8], from: u64) -> u64 {
+    let at = from
+    loop {
+        if at >= sql.len() { return at }
+        let c = sql[at]
+        if is_space(c) {
+            at = at + 1
+        } else if c == 0x2d && at + 1 < sql.len() && sql[at + 1] == 0x2d {
+            at = at + 2
+            while at < sql.len() && sql[at] != 0x0a { at = at + 1 }
+            if at < sql.len() { at = at + 1 }
+        } else if c == 0x2f && at + 1 < sql.len() && sql[at + 1] == 0x2a {
+            let i = at + 2
+            let end = sql.len()
+            while i + 1 < sql.len() {
+                if sql[i] == 0x2a && sql[i + 1] == 0x2f {
+                    end = i + 2
+                    break
+                }
+                i = i + 1
+            }
+            at = end
+        } else {
+            return at
+        }
+    }
+}
+
+/// The position after the white space and comments the text starts with: a
+/// run of white space starts with a character of is_space and may go on
+/// with a vertical tab too.
+fn skip_leading_gaps(sql: [u8]) -> u64 {
+    let at = 0u64
+    loop {
+        at = skip_gaps(sql, at)
+        if at == 0 || !is_space(sql[at - 1]) || at >= sql.len() || sql[at] != 0x0b { return at }
+        while at < sql.len() && (is_space(sql[at]) || sql[at] == 0x0b) { at = at + 1 }
+    }
+}
+
+/// The length of the variable at at ($, @, : or # and a name), as SQLite's
+/// tokenizer reads it: the name may hold ::, and end in a part in
+/// parentheses that runs to the next ) or white space.
+fn variable_length(sql: [u8], at: u64) -> u64 {
+    let i = at + 1
+    let name = 0u64
+    while i < sql.len() {
+        let c = sql[i]
+        if is_id_char(c) {
+            name = name + 1
+        } else if c == 0x28 && name > 0 {
+            i = i + 1
+            while i < sql.len() && !is_space(sql[i]) && sql[i] != 0x0b && sql[i] != 0x29 { i = i + 1 }
+            return (if i < sql.len() && sql[i] == 0x29 { i + 1 } else { i }) - at
+        } else if c == 0x3a && i + 1 < sql.len() && sql[i + 1] == 0x3a {
+            i = i + 1
+        } else {
+            break
+        }
+        i = i + 1
+    }
+    i - at
+}
+
+/// Just after the ; that ends the statement starting at at, or the end of
+/// the text. It reads the tokens where a ; may hide: strings, quoted names,
+/// comments and variables such as $a(…). A ; inside a CREATE TRIGGER ends
+/// the statement here, which only refuses what the authorizer refuses anyway.
+fn first_statement_end(sql: [u8], from: u64) -> u64 {
+    let at = from
+    while at < sql.len() {
+        let c = sql[at]
+        if c == 0x3b { return at + 1 }
+        if (c == 0x2d && at + 1 < sql.len() && sql[at + 1] == 0x2d) || (c == 0x2f && at + 1 < sql.len() && sql[at + 1] == 0x2a) {
+            at = skip_gaps(sql, at)
+        } else if c == 0x27 || c == 0x22 || c == 0x60 || c == 0x5b {
+            // a doubled quote inside reads as two quoted parts in a row; an open quote runs to the end
+            let close = if c == 0x5b { 0x5du8 } else { c }
+            let i = at + 1
+            while i < sql.len() && sql[i] != close { i = i + 1 }
+            at = if i < sql.len() { i + 1 } else { sql.len() }
+        } else if c == 0x24 || c == 0x40 || c == 0x3a || c == 0x23 {
+            at = at + variable_length(sql, at)
+        } else if is_id_char(c) {
+            while at < sql.len() && is_id_char(sql[at]) { at = at + 1 }
+        } else {
+            at = at + 1
+        }
+    }
+    sql.len()
+}
+
+/// Whether the statement from at on is VACUUM, which SQLite's authorizer is not asked about.
+fn is_vacuum(sql: [u8], at: u64) -> bool {
+    let end = at
+    while end < sql.len() && is_id_char(sql[end]) { end = end + 1 }
+    if end - at != 6 { return false }
+    let word = "vacuum"
+    let w = std.bytes.of_str(word)
+    for i in 0..6u64 {
+        let b = sql[at + i]
+        let lower = if b >= 0x41 && b <= 0x5a { b + 0x20 } else { b }
+        if lower != w[i] { return false }
+    }
+    true
+}

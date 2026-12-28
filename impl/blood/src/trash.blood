@@ -1,0 +1,199 @@
+namespace amqhora
+
+// The trash of versions, pruning, emptying the trash and unused content.
+
+pub fn Container.delete_version(mut c: Container, file: Id, version: Id) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let n = c.file(file)? // NOT_FOUND, NOT_A_FILE
+    let v = c.version_of(n, version)? // NOT_FOUND
+    if v.deleted_at is .Some(_) { fail err(.InTrash, "version ${version.hex()} is in the trash already") }
+    c.check_writable(n)? // IN_TRASH, NOT_WRITABLE
+    if n.head == .Some(version) { fail err(.IsHead, "version ${version.hex()} is the current one") }
+    let _ = c.db.run("UPDATE versions SET deleted_at = ? WHERE id = ?", [.Int(now), idv(version)])?
+    c.finish(began)?
+}
+
+pub fn Container.restore_version(mut c: Container, file: Id, version: Id) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let n = c.file(file)? // NOT_FOUND, NOT_A_FILE
+    let v = c.version_of(n, version)? // NOT_FOUND
+    if v.deleted_at is .None { fail err(.NotInTrash, "version ${version.hex()} is not in the trash") }
+    c.check_writable(n)? // IN_TRASH, NOT_WRITABLE
+    let _ = c.db.run("UPDATE versions SET deleted_at = NULL WHERE id = ?", [idv(version)])?
+    c.finish(began)?
+}
+
+/// How many previous versions per branch pruning keeps; `.None` keeps all.
+pub fn Container.set_keep_copies(mut c: Container, file: Id, copies: Option<i64>) needs { Native } fails { Error } {
+    if copies is .Some(k) && k < 0 { fail invalid_argument("keep copies ${k} is not a number of copies") }
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    c.keep_copies_in(file, copies, now)?
+    c.finish(began)?
+}
+
+pub fn Container.keep_copies_in(mut c: Container, file: Id, copies: Option<i64>, now: i64) needs { Native } fails { Error } {
+    let n = c.existing(file)? // NOT_FOUND
+    if n.kind == .Root { fail err(.IsRoot, "the root has no versions") }
+    if n.kind != .File { fail err(.NotAFile, "node ${file.hex()} is not a file") }
+    c.check_writable(n)? // IN_TRASH, NOT_WRITABLE
+    if n.keep_copies == copies { return }
+    let v = match copies {
+        .Some(k) => Val.Int(k),
+        .None => Val.Null,
+    }
+    c.modify(file, "keep_copies = ?, changed_at = ?", [v, .Int(now)])?
+    c.prune(file)?
+}
+
+pub fn Container.empty_trash(mut c: Container) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    for id in c.select_ids("SELECT id FROM nodes WHERE deleted_at IS NOT NULL", [])? {
+        if c.subtree_has_non_deletable(id)? { continue }
+        // ON DELETE CASCADE removes the subtree; a node inside that was deleted already is gone
+        let _ = c.db.run("DELETE FROM nodes WHERE id = ?", [idv(id)])?
+    }
+    let files = c.select_ids("SELECT DISTINCT v.node_id FROM versions v JOIN nodes n ON n.id = v.node_id WHERE v.deleted_at IS NOT NULL AND n.is_writable = 1", [])?
+    for file in files {
+        if c.in_trash(file)? { continue }
+        let gone: Vec<str> = []
+        for r in c.db.rows("SELECT id FROM versions WHERE node_id = ? AND deleted_at IS NOT NULL", [idv(file)])? { gone.push(hex(r[0].bytes()?)) }
+        c.remove_versions(file, gone)?
+    }
+    c.finish(began)?
+}
+
+/// Removes content no version uses any more.
+pub fn Container.collect_garbage(mut c: Container) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let _ = c.db.run("DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = blobs.hash)", [])?
+    c.finish(began)?
+}
+
+/// The versions of a file: their IDs in hex, parents and whether in the trash.
+pub struct Links {
+    pub ids: Vec<str>
+    pub parent: Map<str, Option<str>>
+    pub deleted: Map<str, bool>
+}
+
+pub fn Container.links(mut c: Container, file: Id) -> Links needs { Native } fails { Error } {
+    let l = Links { ids: [], parent: Map.new(), deleted: Map.new() }
+    for r in c.db.rows("SELECT id, parent_id, deleted_at IS NOT NULL AS deleted FROM versions WHERE node_id = ? ORDER BY id", [idv(file)])? {
+        let id = hex(r[0].bytes()?)
+        let p = if r[1] is .Null { Option<str>.None } else { Option<str>.Some(hex(r[1].bytes()?)) }
+        l.ids.push(id.clone())
+        l.parent.insert(id.clone(), p)
+        l.deleted.insert(id, r[2].truthy())
+    }
+    l
+}
+
+fn is_deleted(l: Links, id: str) -> bool {
+    match l.deleted.lookup(id) {
+        .Some(d) => d,
+        .None => false,
+    }
+}
+
+/// The versions pruning keeps: every tip and the head, and up to `keep`
+/// live versions above each.
+pub fn kept_versions(all: Links, keep: i64, head: Option<str>) -> Map<str, bool> {
+    let skip_deleted = SkipWalk.new(all.parent, all.deleted, all.ids.len().to_i64())
+    let up: Map<str, Option<str>> = Map.new()
+    // a version is a tip unless it is the next live version above another live one
+    let not_tip: Map<str, bool> = Map.new()
+    for id in all.ids {
+        if is_deleted(all, id) { continue }
+        let p = match all.parent.lookup(id) {
+            .Some(x) => x.clone(),
+            .None => Option<str>.None,
+        }
+        // a missing version, or a cycle in the trash, ends the walk
+        let end = skip_deleted.end(p)
+        let above = match end {
+            .Some(e) => if all.deleted.contains(e) && !is_deleted(all, e) { Option<str>.Some(e.clone()) } else { Option<str>.None },
+            .None => Option<str>.None,
+        }
+        if above is .Some(a) { not_tip.insert(a.clone(), true) }
+        up.insert(id.clone(), above)
+    }
+    let kept: Map<str, bool> = Map.new()
+    let left: Map<str, i64> = Map.new()
+    // no walk is longer than the versions there are, whatever keep says
+    let steps0 = if keep < all.ids.len().to_i64() { keep } else { all.ids.len().to_i64() }
+    for id in all.ids {
+        if is_deleted(all, id) { continue }
+        if not_tip.contains(id) && head != .Some(id.clone()) { continue }
+        kept.insert(id.clone(), true)
+        let x = match up.lookup(id) {
+            .Some(a) => a.clone(),
+            .None => Option<str>.None,
+        }
+        let steps = steps0
+        loop {
+            let .Some(cur) = x else { break }
+            if steps <= 0 { break }
+            if (left.lookup(cur) ?? 0) >= steps { break }
+            left.insert(cur.clone(), steps)
+            kept.insert(cur.clone(), true)
+            steps = steps - 1
+            x = match up.lookup(cur) {
+                .Some(a) => a.clone(),
+                .None => Option<str>.None,
+            }
+        }
+    }
+    kept
+}
+
+/// Removes the versions beyond keep_copies of each branch.
+pub fn Container.prune(mut c: Container, file: Id) needs { Native } fails { Error } {
+    let .Some(row) = c.db.row("SELECT keep_copies, head_version_id FROM nodes WHERE id = ?", [idv(file)])? else { return }
+    if row[0] is .Null { return }
+    let head = if row[1] is .Null { Option<str>.None } else { Option<str>.Some(hex(row[1].bytes()?)) }
+    let all = c.links(file)?
+    let keep = row[0].int()?
+    let n = all.ids.len().to_i64()
+    let k = if keep > 0 { if keep > n { n } else { keep } } else { 0 }
+    let kept = kept_versions(all, k, head)
+    for r in c.db.rows("SELECT DISTINCT s.version_id FROM signatures s JOIN versions v ON v.id = s.version_id WHERE v.node_id = ?", [idv(file)])? {
+        kept.insert(hex(r[0].bytes()?), true)
+    }
+    let gone: Vec<str> = []
+    for id in all.ids {
+        if !is_deleted(all, id) && !kept.contains(id) { gone.push(id.clone()) }
+    }
+    c.remove_versions(file, gone)?
+}
+
+pub fn Container.remove_versions(mut c: Container, file: Id, gone: [str]) needs { Native } fails { Error } {
+    if gone.len() == 0 { return }
+    let all = c.links(file)?
+    let removed: Map<str, bool> = Map.new()
+    for g in gone { removed.insert(g.clone(), true) }
+    let surviving = SkipWalk.new(all.parent, removed, all.ids.len().to_i64())
+    for id in all.ids {
+        if removed.contains(id) { continue }
+        let .Some(p) = (match all.parent.lookup(id) {
+            .Some(x) => x.clone(),
+            .None => Option<str>.None,
+        }) else { continue }
+        if !removed.contains(p) { continue }
+        let np = surviving.end(.Some(p.clone()))
+        let v = match np {
+            .Some(h) => Val.Blob(unhex(h)?),
+            .None => Val.Null,
+        }
+        let _ = c.db.run("UPDATE versions SET parent_id = ? WHERE id = ?", [v, .Blob(unhex(id)?)])?
+    }
+    // detach first: a removed version may be the parent of another
+    for id in gone { let _ = c.db.run("UPDATE versions SET parent_id = NULL WHERE id = ?", [.Blob(unhex(id)?)])? }
+    for id in gone { let _ = c.db.run("DELETE FROM versions WHERE id = ?", [.Blob(unhex(id)?)])? }
+}

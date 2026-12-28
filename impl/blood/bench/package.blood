@@ -1,0 +1,9 @@
+/// The Amqhora benchmark program on the Blood implementation (protocol: ../../../bench/README.md),
+/// built by ../../../bench/blood/build.sh. It lives here because a path dependency must be a member of
+/// the same workspace, and Blood takes no member outside the workspace's folder.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    src: "src"
+    deps: [Dep { name: "amqhora", source: .Path { path: ".." }, allow_ffi: true }]
+}

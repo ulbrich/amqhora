@@ -1,0 +1,154 @@
+namespace amqhora
+
+/// The ID of a node, version, signature or key wrapping: 16 bytes, a
+/// UUIDv7 (RFC 9562) unless it is the root's, the nil UUID. IDs compare in
+/// byte order, the order of the dump and of the format's rules.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Id {
+    priv hi: u64
+    priv lo: u64
+}
+
+/// The root's ID, the nil UUID.
+pub fn Id.root() -> Id { Id { hi: 0, lo: 0 } }
+
+/// The ID of 16 bytes, big-endian; INVALID_ARGUMENT for another length.
+pub fn Id.from_bytes(b: [u8]) -> Id fails { Error } {
+    if b.len() != 16 { fail invalid_argument("an ID has 16 bytes, not ${b.len()}") }
+    Id { hi: be64(b, 0), lo: be64(b, 8) }
+}
+
+/// The ID of the 16 bytes a stored column holds; CORRUPT for another length.
+pub fn Id.stored(b: [u8]) -> Id fails { Error } {
+    if b.len() != 16 { fail err(.Corrupt, "an ID is not 16 bytes") }
+    Id { hi: be64(b, 0), lo: be64(b, 8) }
+}
+
+/// Parses 32 hex digits, or a UUID with its dashes (8-4-4-4-12), in either case.
+pub fn Id.parse(text: str) -> Id fails { Error } {
+    let digits = Vec.with_capacity<u8>(32)
+    let n = text.len()
+    let dashed = n == 36 && text.byte(8) == '-' && text.byte(13) == '-' && text.byte(18) == '-' && text.byte(23) == '-'
+    for i in 0..n {
+        let c = text.byte(i)
+        if dashed && (i == 8 || i == 13 || i == 18 || i == 23) { continue }
+        digits.push(c)
+    }
+    if digits.len() != 32 { fail invalid_argument("not an ID: ${text}") }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..32 {
+        let v = hex_value(digits[i])
+        if v > 15 { fail invalid_argument("not an ID: ${text}") }
+        if i < 16 { hi = (hi << 4) | v.to_u64() } else { lo = (lo << 4) | v.to_u64() }
+    }
+    Id { hi, lo }
+}
+
+/// The 16 bytes, big-endian.
+pub fn Id.bytes(id: Id) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(16)
+    put_be64(mut out, id.hi)
+    put_be64(mut out, id.lo)
+    out
+}
+
+/// 32 lowercase hex digits.
+pub fn Id.hex(id: Id) -> str {
+    let s = ""
+    push_hex64(mut s, id.hi)
+    push_hex64(mut s, id.lo)
+    s
+}
+
+/// The UUID form: 8-4-4-4-12 lowercase hex digits.
+pub fn Id.uuid(id: Id) -> str {
+    let h = id.hex()
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+pub fn Id.is_root(id: Id) -> bool { id.hi == 0 && id.lo == 0 }
+
+/// The UUIDv7 after this one: one more in the random bits, carrying into the
+/// time; version and variant stay.
+pub fn Id.next(id: Id) -> Id {
+    let b = id.bytes()
+    let i: u64 = 16
+    while i > 0 {
+        i -= 1
+        let free: u8 = if i == 6 { 0x0f } else if i == 8 { 0x3f } else { 0xff }
+        if (b[i] & free) != free {
+            b[i] = (b[i] & ~free) | ((b[i] & free) + 1)
+            return Id { hi: be64(b, 0), lo: be64(b, 8) }
+        }
+        b[i] = b[i] & ~free
+    }
+    Id { hi: be64(b, 0), lo: be64(b, 8) }
+}
+
+/// A new UUIDv7 for the time `ms` with these random bytes (at least 10).
+pub fn uuidv7(ms: i64, random: [u8]) -> Id {
+    let b: Vec<u8> = Vec.filled(16, 0)
+    let t = ms.to_u64() & 0xffff_ffff_ffff
+    for i in 0..6 { b[i] = (t >> ((5 - i) * 8)).to_u8() }
+    for i in 6..16 { b[i] = random[i - 6] }
+    b[6] = 0x70 | (b[6] & 0x0f)
+    b[8] = 0x80 | (b[8] & 0x3f)
+    Id { hi: be64(b, 0), lo: be64(b, 8) }
+}
+
+// ---------------------------------------------------------------------------
+// Bytes and hex
+
+/// The big-endian u64 at b[at..at + 8].
+pub fn be64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 { v = (v << 8) | b[at + i].to_u64() }
+    v
+}
+
+pub fn put_be64(mut out: Vec<u8>, v: u64) {
+    for i in 0..8 { out.push((v >> ((7 - i) * 8)).to_u8()) }
+}
+
+/// The value of a hex digit, or 16 for another byte.
+pub fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    16
+}
+
+const HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+fn push_hex64(mut s: str, v: u64) {
+    let b = Vec.with_capacity<u8>(16)
+    for i in 0..16 { b.push(HEX_DIGITS[((v >> ((15 - i) * 4)) & 0xf)]) }
+    s.push(std.text.from_utf8(b) ?? "")
+}
+
+/// Lowercase hex of the bytes.
+pub fn hex(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2)
+    for x in b {
+        out.push_byte(HEX_DIGITS[(x >> 4).to_u64()])
+        out.push_byte(HEX_DIGITS[(x & 0xf).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+/// The bytes of a hex string; INVALID_ARGUMENT if it is not hex.
+pub fn unhex(s: str) -> Vec<u8> fails { Error } {
+    let n = s.len()
+    if n % 2 != 0 { fail invalid_argument("odd number of hex digits") }
+    let out = Vec.with_capacity<u8>(n / 2)
+    let i: u64 = 0
+    while i < n {
+        let a = hex_value(s.byte(i))
+        let b = hex_value(s.byte(i + 1))
+        if a > 15 || b > 15 { fail invalid_argument("not hex: ${s}") }
+        out.push((a << 4) | b)
+        i += 2
+    }
+    out
+}

@@ -1,0 +1,475 @@
+namespace bench
+
+// Runs one workload of the Amqhora benchmark on the Blood implementation and
+// prints the result as one line of JSON. The protocol and the workloads are
+// described in bench/README.md; this is a line-by-line port of go/main.go.
+
+// ---------------------------------------------------------------------------
+// Deterministic sources, identical in every language
+
+const SEED: u64 = 0x416d71686f7261 // "Amqhora"
+
+/// The fixed time of the clock, in Unix milliseconds.
+const T0: i64 = 1700000000000
+
+const MEDIA_TYPE: str = "application/octet-stream"
+
+/// size bytes of the stream SEED ^ tag << 48 ^ i: SplitMix64 outputs, little-endian.
+@overflow(wrap)
+fn content(tag: u64, i: u64, size: u64) -> Vec<u8> {
+    let state = SEED ^ (tag << 48) ^ i
+    let b: Vec<u8> = Vec.with_capacity<u8>(size)
+    while b.len() < size {
+        state = state + 0x9E3779B97F4A7C15
+        let v = amqhora.splitmix_mix(state)
+        let j = 0u64
+        while j < 8 && b.len() < size {
+            b.push(((v >> (8 * j)) & 0xff).to_u8())
+            j = j + 1
+        }
+    }
+    b
+}
+
+/// The sources a container is created and opened with: a fixed clock, IDs stream‖n, one SplitMix64 stream.
+fn sources(stream: u64, ms: i64) -> amqhora.Sources {
+    let s = amqhora.Sources.system()
+    s.fixed_now = .Some(ms)
+    s.counter_ids = .Some(stream)
+    s.splitmix = .Some(SEED ^ (0xFFFFu64 << 48))
+    s
+}
+
+fn create(path: str, s: amqhora.Sources) -> amqhora.Container needs { amqhora.Native } fails { amqhora.Error } {
+    amqhora.create_container_with(path, amqhora.CreateOptions {}, s)?
+}
+
+fn open(path: str, s: amqhora.Sources) -> amqhora.Container needs { amqhora.Native } fails { amqhora.Error } {
+    amqhora.open_container_with(path, amqhora.OpenOptions {}, s)?
+}
+
+fn pad(n: u64, width: u64) -> str {
+    let t = "${n}"
+    while t.len() < width { t = "0${t}" }
+    t
+}
+
+fn folder_name(i: u64) -> str { "folder-${pad(i, 3)}" }
+fn file_name(i: u64) -> str { "file-${pad(i, 4)}.bin" }
+
+fn opts() -> amqhora.VersionOptions { amqhora.VersionOptions { media_type: .Some(MEDIA_TYPE) } }
+
+// ---------------------------------------------------------------------------
+// The result
+
+struct Run {
+    dir: str
+    scale: f64
+    phases: Vec<str> = []
+    sizes: Vec<str> = []
+    checks: Vec<str> = []
+    /// Name and dump of every container the workload ends with; only with -dump.
+    dumps: Vec<str> = []
+    dumping: bool = false
+}
+
+/// n times the scale factor, rounded, at least min.
+fn Run.scaled(r: Run, n: u64, min: u64) -> u64 {
+    let v = (n.to_f64() * r.scale + 0.5).floor().to_i64()
+    if v < min.to_i64() { min } else { v.to_u64() }
+}
+
+fn Run.phase(mut r: Run, name: str, start: u64, ops: u64, bytes: u64) {
+    let seconds = (std.perf.now_ns() - start).to_f64() / 1000000000.0
+    let b = if bytes > 0 { ",\"bytes\":${bytes}" } else { "" }
+    r.phases.push("{\"name\":${amqhora.json_str(name)},\"seconds\":${seconds},\"ops\":${ops}${b}}")
+}
+
+fn Run.check(mut r: Run, s: str) { r.checks.push(amqhora.json_str(s)) }
+
+fn Run.size(mut r: Run, name: str, path: str) needs { amqhora.Native } fails { amqhora.Error } {
+    let .Some(st) = amqhora.path_stat(amqhora.utf8(path), true)? else { fail amqhora.invalid_argument("${path} is missing") }
+    r.sizes.push("${amqhora.json_str(name)}:${st.size}")
+}
+
+fn Run.dump(mut r: Run, name: str, mut c: amqhora.Container) needs { amqhora.Native } fails { amqhora.Error } {
+    if !r.dumping { return }
+    r.dumps.push("${amqhora.json_str(name)}:${c.dump()?}")
+}
+
+fn hash_all(parts: [Vec<u8>]) -> str {
+    let all: Vec<u8> = []
+    for p in parts {
+        for b in p { all.push(b) }
+    }
+    amqhora.hex(amqhora.sha256(all))
+}
+
+fn path_in(r: Run, name: str) -> str { "${r.dir}/${name}" }
+
+// ---------------------------------------------------------------------------
+// Workloads
+
+/// n files of 4 KiB with one version each: in the root, or in folders of 100 if folders is set.
+fn fill_files(mut c: amqhora.Container, n: u64, folders: bool) -> (Vec<amqhora.Id>, Vec<amqhora.Id>) needs { amqhora.Native } fails { amqhora.Error } {
+    let files: Vec<amqhora.Id> = []
+    let versions: Vec<amqhora.Id> = []
+    let parent = amqhora.Id.root()
+    for i in 0..n {
+        if folders && i % 100 == 0 { parent = c.create_folder(amqhora.Id.root(), folder_name(i / 100))? }
+        let f = c.create_file(parent, file_name(i))?
+        files.push(f)
+        versions.push(c.write(f, content(1, i, 4096), opts())?)
+    }
+    (files, versions)
+}
+
+fn workload_tree(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "tree.amqhora")
+    let c = create(path, sources(1, T0))?
+    let folders = r.scaled(100, 1)
+    let start = std.perf.now_ns()
+    for f in 0..folders {
+        let id = c.create_folder(amqhora.Id.root(), folder_name(f))?
+        for j in 0..99u64 { let _ = c.create_file(id, file_name(j))? }
+    }
+    r.phase("create", start, folders * 100, 0)
+    r.dump("tree", mut c)?
+    c.close()
+    r.size("container", path)?
+}
+
+fn workload_small_writes(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "small.amqhora")
+    let c = create(path, sources(1, T0))?
+    let n = r.scaled(1000, 1)
+    let files: Vec<amqhora.Id> = []
+    let data: Vec<Vec<u8>> = []
+    for i in 0..n {
+        files.push(c.create_file(amqhora.Id.root(), file_name(i))?)
+        data.push(content(1, i, 4096))
+    }
+    let start = std.perf.now_ns()
+    for i in 0..n { let _ = c.write(files[i], data[i], opts())? }
+    r.phase("write", start, n, n * 4096)
+    r.dump("small", mut c)?
+    c.close()
+    r.size("container", path)?
+}
+
+fn workload_history(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "history.amqhora")
+    let c = create(path, sources(1, T0))?
+    let f = c.create_file(amqhora.Id.root(), "history.bin")?
+    c.set_keep_copies(f, .Some(10))?
+    let n = r.scaled(500, 12)
+    let data: Vec<Vec<u8>> = []
+    for i in 0..n { data.push(content(3, i, 16384)) }
+    let start = std.perf.now_ns()
+    for i in 0..n { let _ = c.write(f, data[i], opts())? }
+    r.phase("write", start, n, n * 16384)
+    r.check("versions=${c.versions_of(f)?.len()}")
+    r.dump("history", mut c)?
+    c.close()
+    r.size("container", path)?
+}
+
+fn workload_large(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "large.amqhora")
+    let c = create(path, sources(1, T0))?
+    let mib = r.scaled(256, 1)
+    let block = content(4, 0, 1 << 20)
+    let total = mib << 20
+    let f = c.create_file(amqhora.Id.root(), "large.bin")?
+    let start = std.perf.now_ns()
+    let w = c.begin_write(f, opts())?
+    for _ in 0..mib {
+        let off = 0u64
+        while off < block.len() {
+            w.add(mut c, block[off..off + 65536])?
+            off = off + 65536
+        }
+    }
+    let _ = w.finish(mut c)?
+    r.phase("write", start, 1, total)
+    let read = 0u64
+    let start2 = std.perf.now_ns()
+    let reader = c.open_reader(f, .None, 0, .None)?
+    loop {
+        let .Some(chunk) = reader.next_chunk(mut c)? else { break }
+        read = read + chunk.len()
+    }
+    r.phase("read", start2, 1, total)
+    r.check("read_bytes=${read}")
+    r.dump("large", mut c)?
+    c.close()
+    r.size("container", path)?
+}
+
+fn workload_reads(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "reads.amqhora")
+    let c = create(path, sources(1, T0))?
+    let n = r.scaled(1000, 1)
+    let (files, _) = fill_files(mut c, n, false)?
+    let got: Vec<Vec<u8>> = []
+    let start = std.perf.now_ns()
+    for _ in 0..3u64 {
+        for f in files { got.push(c.read(f, .None)? ?? []) }
+    }
+    r.phase("read", start, 3 * n, 3 * n * 4096)
+    r.check("read=${hash_all(got)}")
+    r.dump("reads", mut c)?
+    c.close()
+}
+
+fn raw_key() -> Vec<u8> { content(5, 0, 32) }
+
+const PASSWORD: str = "correct horse battery staple"
+
+fn workload_encryption(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "encryption.amqhora")
+    let c = create(path, sources(1, T0))?
+    let _ = c.add_key(raw_key(), "bench")?
+    let n = r.scaled(1000, 1)
+    let data: Vec<Vec<u8>> = []
+    for i in 0..n { data.push(content(1, i, 4096)) }
+    let files: Vec<amqhora.Id> = []
+    let sealed = amqhora.VersionOptions { media_type: .Some(MEDIA_TYPE), sealing: amqhora.Sealing.Sealed }
+    let start = std.perf.now_ns()
+    for i in 0..n {
+        let f = c.create_sealed_file(amqhora.Id.root(), file_name(i))?
+        files.push(f)
+        let _ = c.write(f, data[i], sealed)?
+    }
+    r.phase("write", start, n, n * 4096)
+    let got: Vec<Vec<u8>> = []
+    let start2 = std.perf.now_ns()
+    for f in files { got.push(c.read(f, .None)? ?? []) }
+    r.phase("read", start2, n, n * 4096)
+    r.check("read=${hash_all(got)}")
+    r.dump("encryption", mut c)?
+    c.close()
+    r.size("container", path)?
+}
+
+fn workload_unlock(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "unlock.amqhora")
+    let s = sources(1, T0)
+    let c = create(path, s)?
+    let _ = c.add_password(PASSWORD, "bench")?
+    let after = c.sources.clone()
+    c.close()
+    let d = open(path, after)?
+    let start = std.perf.now_ns()
+    d.unlock(PASSWORD)?
+    r.phase("unlock", start, 1, 0)
+    r.check("unlocked=${d.is_unlocked()}")
+    r.dump("unlock", mut d)?
+    d.close()
+}
+
+fn workload_seal(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "seal.amqhora")
+    let c = create(path, sources(1, T0))?
+    let n = r.scaled(1000, 1)
+    let _ = fill_files(mut c, n, false)?
+    let _ = c.add_key(raw_key(), "bench")?
+    let start = std.perf.now_ns()
+    c.seal_node(amqhora.Id.root())?
+    r.phase("seal", start, 1, n * 4096)
+    r.dump("seal", mut c)?
+    c.close()
+    r.size("container", path)?
+}
+
+fn signing_seed() -> Vec<u8> {
+    let seed: Vec<u8> = []
+    for i in 0..32u64 { seed.push(i.to_u8()) }
+    seed
+}
+
+fn workload_signatures(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "signatures.amqhora")
+    let c = create(path, sources(1, T0))?
+    let n = r.scaled(1000, 1)
+    let (files, versions) = fill_files(mut c, n, false)?
+    let key = amqhora.ed25519_signer(signing_seed())?
+    let sigs: Vec<amqhora.Id> = []
+    let start = std.perf.now_ns()
+    for i in 0..n { sigs.push(c.sign_version(files[i], versions[i], key, "Bench Signer")?) }
+    r.phase("sign", start, n, 0)
+    let valid = 0u64
+    let start2 = std.perf.now_ns()
+    for g in sigs {
+        if c.verify(g)? == amqhora.SignatureStatus.Valid { valid = valid + 1 }
+    }
+    r.phase("verify", start2, n, 0)
+    r.check("valid=${valid}")
+    r.dump("signatures", mut c)?
+    c.close()
+    r.size("container", path)?
+}
+
+fn workload_exchange(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "source.amqhora")
+    let c = create(path, sources(1, T0))?
+    let n = r.scaled(1000, 1)
+    let _ = fill_files(mut c, n, true)?
+    let names = ["zip", "sqlar", "folder"]
+    let files = ["export.zip", "export.sqlar", "export"]
+    let formats = [amqhora.ArchiveFormat.Zip, amqhora.ArchiveFormat.Sqlar, amqhora.ArchiveFormat.Folder]
+    for k in 0..3u64 {
+        let out = path_in(r, files[k])
+        let start = std.perf.now_ns()
+        let exported = c.export_to(out, formats[k], amqhora.Id.root())?
+        r.phase("export-${names[k]}", start, n, n * 4096)
+        if k < 2 { r.size(names[k], out)? }
+        let into = path_in(r, "import-${names[k]}.amqhora")
+        let d = create(into, sources(10 + k, T0))?
+        let start2 = std.perf.now_ns()
+        let imported = d.import_from(out, formats[k], amqhora.ImportOptions {})?
+        r.phase("import-${names[k]}", start2, n, n * 4096)
+        r.check("${names[k]}=${exported}/${imported}")
+        r.dump("import-${names[k]}", mut d)?
+        d.close()
+    }
+    c.close()
+}
+
+fn edit(path: str, stream: u64, ms: i64, from: u64, suffix: str, files: [amqhora.Id], changed: u64, renamed: u64) -> amqhora.Container needs { amqhora.Native } fails { amqhora.Error } {
+    let c = open(path, sources(stream, ms))?
+    for i in from..from + changed { let _ = c.write(files[i], content(2, i, 4096), opts())? }
+    let start = 2 * changed + (from / changed) * renamed
+    for i in start..start + renamed { c.rename(files[i], "file-${pad(i, 4)}-${suffix}.bin")? }
+    c
+}
+
+fn workload_merge(mut r: Run) needs { amqhora.Native, std.sys.Host } fails { amqhora.Error } {
+    let base = path_in(r, "base.amqhora")
+    let c = create(base, sources(1, T0))?
+    let n = r.scaled(2000, 4)
+    let changed = r.scaled(500, 1)
+    let renamed = r.scaled(100, 1)
+    let (files, _) = fill_files(mut c, n, true)?
+    c.close()
+    let path_a = path_in(r, "a.amqhora")
+    let path_b = path_in(r, "b.amqhora")
+    let bytes = std.sys.Fs.read(base) catch { _ => { fail amqhora.invalid_argument("cannot read ${base}") } }
+    std.sys.Fs.write(path_a, bytes) catch { _ => { fail amqhora.invalid_argument("cannot write ${path_a}") } }
+    std.sys.Fs.write(path_b, bytes) catch { _ => { fail amqhora.invalid_argument("cannot write ${path_b}") } }
+    let a = edit(path_a, 2, T0 + 1000, 0, "a", files, changed, renamed)?
+    let b = edit(path_b, 3, T0 + 2000, changed, "b", files, changed, renamed)?
+    let start = std.perf.now_ns()
+    let conflicts = a.merge(mut b)?
+    r.phase("merge", start, 1, 0)
+    r.check("conflicts=${conflicts.len()}")
+    r.dump("merged", mut a)?
+    a.close()
+    b.close()
+    r.size("container", path_a)?
+}
+
+fn workload_open(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "open.amqhora")
+    let s = sources(1, T0)
+    let c = create(path, s)?
+    let folders = r.scaled(100, 1)
+    let versions = r.scaled(1000, 1)
+    let written = 0u64
+    for f in 0..folders {
+        let id = c.create_folder(amqhora.Id.root(), folder_name(f))?
+        for j in 0..99u64 {
+            let file = c.create_file(id, file_name(j))?
+            if written < versions {
+                let _ = c.write(file, content(1, written, 4096), opts())?
+                written = written + 1
+            }
+        }
+    }
+    let after = c.sources.clone()
+    c.close()
+    let times = 20u64
+    let start = std.perf.now_ns()
+    for _ in 0..times {
+        let d = open(path, after)?
+        d.close()
+    }
+    r.phase("open", start, times, 0)
+    let d = open(path, after)?
+    r.dump("open", mut d)?
+    d.close()
+    r.size("container", path)?
+}
+
+fn workload_check(mut r: Run) needs { amqhora.Native } fails { amqhora.Error } {
+    let path = path_in(r, "check.amqhora")
+    let c = create(path, sources(1, T0))?
+    let n = r.scaled(1000, 1)
+    let _ = fill_files(mut c, n, false)?
+    let start = std.perf.now_ns()
+    let problems = c.check(true)?
+    r.phase("check", start, 1, n * 4096)
+    r.check("problems=${problems.len()}")
+    r.dump("check", mut c)?
+    c.close()
+}
+
+fn run_workload(name: str, mut r: Run) -> bool needs { amqhora.Native, std.sys.Host } fails { amqhora.Error } {
+    if name == "tree" { workload_tree(mut r)? } else if name == "small-writes" { workload_small_writes(mut r)? } else if name == "history" { workload_history(mut r)? } else if name == "large" { workload_large(mut r)? } else if name == "reads" { workload_reads(mut r)? } else if name == "encryption" { workload_encryption(mut r)? } else if name == "unlock" { workload_unlock(mut r)? } else if name == "seal" { workload_seal(mut r)? } else if name == "signatures" { workload_signatures(mut r)? } else if name == "exchange" { workload_exchange(mut r)? } else if name == "merge" { workload_merge(mut r)? } else if name == "open" { workload_open(mut r)? } else if name == "check" { workload_check(mut r)? } else { return false }
+    true
+}
+
+fn usage() needs { std.sys.Host } {
+    std.sys.Stdio.eprintln("usage: bench [-scale f] [-dump file] <workload> <empty folder>")
+}
+
+pub fn main() fails { std.sys.IoError, amqhora.Error } {
+    provide { std.sys.Host, amqhora.Native } {
+        let args = std.os.args()
+        let scale = 1.0
+        let dump: Option<str> = .None
+        let rest: Vec<str> = []
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-scale" && i + 1 < args.len() {
+                scale = std.num.parse_f64(args[i + 1]) ?? 1.0
+                i = i + 2
+            } else if a == "-dump" && i + 1 < args.len() {
+                dump = .Some(args[i + 1].clone())
+                i = i + 2
+            } else {
+                rest.push(a.clone())
+                i = i + 1
+            }
+        }
+        if rest.len() != 2 {
+            usage()
+            fail amqhora.invalid_argument("expected a workload and an empty folder")
+        }
+        let r = Run { dir: rest[1].clone(), scale, dumping: dump is .Some(_) }
+        if !run_workload(rest[0], mut r)? {
+            fail amqhora.invalid_argument("unknown workload \"${rest[0]}\"")
+        }
+        if dump is .Some(file) {
+            let out = "{"
+            for k in 0..r.dumps.len() {
+                if k > 0 { out.push(",") }
+                out.push(r.dumps[k])
+            }
+            out.push("}")
+            std.sys.Fs.write(file, amqhora.utf8(out))?
+        }
+        let line = "{\"lang\":\"blood\",\"workload\":${amqhora.json_str(rest[0])},\"scale\":${scale},\"phases\":[${join(r.phases)}],\"sizes\":{${join(r.sizes)}},\"check\":[${join(r.checks)}]}\n"
+        std.sys.Stdio.write_out(amqhora.utf8(line))?
+    }
+}
+
+fn join(items: [str]) -> str {
+    let out = ""
+    for k in 0..items.len() {
+        if k > 0 { out.push(",") }
+        out.push(items[k])
+    }
+    out
+}

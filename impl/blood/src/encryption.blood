@@ -1,0 +1,657 @@
+namespace amqhora
+
+// Field encryption (SPECIFICATION 2.11): one random data key per container,
+// stored only wrapped, once per password or app key that unlocks it;
+// sealing what is stored already, and replacing the data key.
+//
+// add_password and rekey derive a password's key without holding a lock of
+// the file: the checks and the draws up to the salt in a read transaction,
+// then Argon2id, then the checks again and the writes in one write
+// transaction. unlock derives in a read transaction.
+
+pub const MAX_PASSWORD_BYTES: u64 = 1024
+const MAX_ARGON2_MEMORY_KIB: i64 = 1048576
+const MAX_ARGON2_PASSES: i64 = 16
+
+/// One password or key that unlocks the container.
+pub struct KeyInfo {
+    pub id: Id
+    pub key_id: Id
+    /// "argon2id" for a password, "raw" for a key.
+    pub kdf: str
+    pub label: str
+    pub created_at: i64
+}
+
+/// A password (as its bytes) or a raw key; neither if it is invalid.
+pub struct Secret {
+    pub password: Option<Vec<u8>>
+    pub raw: Option<Vec<u8>>
+}
+
+pub fn password_secret(password: str) -> Secret {
+    let b = utf8(password)
+    let ok = b.len() > 0 && b.len() <= MAX_PASSWORD_BYTES
+    Secret { password: if ok { Option<Vec<u8>>.Some(b) } else { Option<Vec<u8>>.None }, raw: .None }
+}
+
+pub fn raw_secret(key: [u8]) -> Secret {
+    Secret { password: .None, raw: if key.len() == DATA_KEY_SIZE { Option<Vec<u8>>.Some(key.to_vec()) } else { Option<Vec<u8>>.None } }
+}
+
+fn check_secret(s: Secret, label: str) fails { Error } {
+    if s.password is .None && s.raw is .None { fail err(.InvalidKey, "a password has 1 to ${MAX_PASSWORD_BYTES} bytes, a key ${DATA_KEY_SIZE}") }
+    if utf8_len(label) > MAX_CREATED_BY_BYTES { fail err(.InvalidText, "the label is longer than ${MAX_CREATED_BY_BYTES} bytes") }
+}
+
+fn Container.new_data_key(mut c: Container) -> DataKey needs { Native } fails { Error } {
+    let key = c.sources.random_bytes(DATA_KEY_SIZE)?
+    let id = c.sources.random_bytes(KEY_ID_SIZE)?
+    DataKey.new(id, key)
+}
+
+fn wrapping_context(wid: [u8]) -> Vec<u8> { seal_context("encryption_keys.wrapped_key", wid) }
+
+/// A password's salt and the key Argon2id derives from it.
+struct Derived {
+    salt: Vec<u8>
+    kek: Vec<u8>
+}
+
+fn Container.derive(mut c: Container, password: [u8]) -> Derived needs { Native } fails { Error } {
+    let salt = c.sources.random_bytes(SALT_SIZE)?
+    let kek = argon2id(password, salt, c.sources.argon2_memory_kib, c.sources.argon2_passes)?
+    Derived { salt, kek }
+}
+
+fn Container.store_wrapping(mut c: Container, wid: Id, key: DataKey, s: Secret, derived: Option<Derived>, label: str, now: i64) needs { Native } fails { Error } {
+    let (kdf, params, kek) = match derived {
+        .None => ("raw", Val.Null, s.raw.clone() ?? []),
+        .Some(d) => ("argon2id", txt("{\"salt\":\"${hex(d.salt)}\",\"memory_kib\":${c.sources.argon2_memory_kib},\"passes\":${c.sources.argon2_passes},\"lanes\":1}"), d.kek.clone()),
+    }
+    let nonce = c.sources.random_bytes(NONCE_SIZE)?
+    let wrapped = seal_with(nonce, kek, key.id, wrapping_context(wid.bytes()), key.key)
+    let lv = if label == "" { Val.Null } else { txt(label) }
+    let _ = c.db.run("INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", [idv(wid), blob(key.id), txt(kdf), params, .Blob(wrapped), lv, .Int(now)])?
+}
+
+/// The checks of add_password and add_key; whether the container has no key yet.
+fn Container.check_add_key(mut c: Container, wid: Id, s: Secret, label: str) -> bool needs { Native } fails { Error } {
+    c.check_new_id(wid)? // ID_TAKEN, HARD_DELETED
+    check_secret(s, label)? // INVALID_KEY, INVALID_TEXT
+    if c.unlocked() { return false }
+    if c.encrypted()? { fail err(.Locked, "the container is locked") }
+    true
+}
+
+pub fn Container.add_password(mut c: Container, password: str, label: str) -> Id needs { Native } fails { Error } {
+    c.add_key_secret(password_secret(password), label)?
+}
+
+pub fn Container.add_key(mut c: Container, key: [u8], label: str) -> Id needs { Native } fails { Error } {
+    c.add_key_secret(raw_secret(key), label)?
+}
+
+fn Container.add_key_secret(mut c: Container, s: Secret, label: str) -> Id needs { Native } fails { Error } {
+    c.enter()?
+    if c.reading > 0 { fail invalid_argument("a read transaction cannot write") }
+    let wid = c.sources.next_id()?
+    let now = c.now()
+    let created: Option<DataKey> = .None
+    let derived: Option<Derived> = .None
+    if s.password is .Some(pw) {
+        let began = c.begin(false)?
+        let fresh = c.check_add_key(wid, s, label) catch { e => {
+            c.abort(began)
+            fail e
+        } }
+        if fresh {
+            created = .Some(c.new_data_key() catch { e => {
+                c.abort(began)
+                fail e
+            } })
+        }
+        c.finish(began)?
+        derived = .Some(c.derive(pw)?)
+    }
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let install = false
+    let key = c.key.clone()
+    if c.check_add_key(wid, s, label)? {
+        if created is .None { created = .Some(c.new_data_key()?) }
+        key = created.clone()
+        install = true
+    }
+    let .Some(k) = key else { fail err(.Locked, "the container is locked") }
+    c.store_wrapping(wid, k, s, derived, label, now)?
+    c.finish(began)?
+    if install { c.key = created }
+    wid
+}
+
+fn jget_last(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let found: Option<std.json.Value> = .None
+            for i in 0..keys.len() {
+                if keys[i] == key { found = .Some(values[i].clone()) }
+            }
+            found
+        }
+        _ => .None,
+    }
+}
+
+/// An integer written as one: digits without a fraction or exponent.
+fn strict_int(v: Option<std.json.Value>) -> Option<i64> {
+    let .Some(x) = v else { return .None }
+    match x {
+        .Number { value } => {
+            let b = utf8(value.text)
+            let start = if b.len() > 0 && b[0] == 0x2d { 1u64 } else { 0u64 }
+            if b.len() == start { return .None }
+            if b[start] == 0x30 && b.len() > start + 1 { return .None }
+            for ch in b[start..] { if ch < 0x30 || ch > 0x39 { return .None } }
+            let n = std.num.parse_i64(value.text) catch { _ => { return Option<i64>.None } }
+            Option<i64>.Some(n)
+        }
+        _ => Option<i64>.None,
+    }
+}
+
+/// salt, memory in KiB and passes of a stored kdf_params; CORRUPT if invalid.
+fn parse_argon2_params(stored: Val) -> (Vec<u8>, i64, i64) fails { Error } {
+    let corrupt = err(.Corrupt, "invalid kdf_params")
+    let text = match stored {
+        .Text(b) => b.clone(),
+        .Blob(b) => b.clone(),
+        _ => { fail corrupt },
+    }
+    let v = std.json.decode_value_bytes(text, 128) catch { _ => { fail corrupt } }
+    if !(v is .Object { .. }) { fail corrupt }
+    let .Some(sv) = jget_last(v, "salt") else { fail corrupt }
+    let .Some(salt_hex) = sv.as_str() else { fail corrupt }
+    let .Some(memory) = strict_int(jget_last(v, "memory_kib")) else { fail corrupt }
+    let .Some(passes) = strict_int(jget_last(v, "passes")) else { fail corrupt }
+    let .Some(lanes) = strict_int(jget_last(v, "lanes")) else { fail corrupt }
+    let salt = unhex(salt_hex) catch { _ => { fail corrupt } }
+    if salt.len() != SALT_SIZE || lanes != 1 || memory < 8 || memory > MAX_ARGON2_MEMORY_KIB || passes < 1 || passes > MAX_ARGON2_PASSES { fail corrupt }
+    (salt, memory, passes)
+}
+
+/// The wrappings, checked: id, key_id, kdf, kdf_params, wrapped_key, label.
+fn Container.wrappings(mut c: Container) -> Vec<Vec<Val>> needs { Native } fails { Error } {
+    let all = c.db.rows("SELECT id, key_id, CAST(kdf AS BLOB) AS kdf, CAST(kdf_params AS BLOB) AS kdf_params, wrapped_key, CAST(label AS BLOB) AS label FROM encryption_keys ORDER BY id", [])?
+    if all.len() == 0 { fail err(.NotEncrypted, "the container has no key") }
+    for w in all { check_wrapping(w[0], w[1], w[2], w[3], w[5])? }
+    all
+}
+
+fn unwrap_key(rows: [Vec<Val>], secret: [u8], kdf: str) -> (DataKey, u64) fails { Error } {
+    for i in 0..rows.len() {
+        let w = rows[i]
+        let key_id = match w[1] {
+            .Blob(b) => b.clone(),
+            _ => { continue },
+        }
+        if key_id.len() != KEY_ID_SIZE || std.text.from_utf8_lossy(w[2].bytes() ?? []) != kdf { continue }
+        let kek = secret.to_vec()
+        if kdf == "argon2id" {
+            let (salt, memory, passes) = parse_argon2_params(w[3])?
+            if secret.len() == 0 || secret.len() > MAX_PASSWORD_BYTES { continue }
+            kek = argon2id(secret, salt, memory.to_u32(), passes.to_u32())?
+        } else if secret.len() != DATA_KEY_SIZE {
+            continue
+        }
+        let opened = unseal_with(kek, key_id, wrapping_context(w[0].bytes()?), w[4].bytes()?)
+        for j in 0..kek.len() { kek[j] = 0 }
+        let .Some(key) = opened else { continue }
+        if key.len() != DATA_KEY_SIZE { fail err(.Corrupt, "the data key has ${key.len()} bytes") }
+        return (DataKey.new(key_id, key), i)
+    }
+    fail err(.WrongKey, "the password or key unlocks nothing")
+}
+
+fn Container.install_key(mut c: Container, key: DataKey) {
+    c.lock_key()
+    c.key = .Some(key.clone())
+}
+
+pub fn Container.unlock(mut c: Container, password: str) needs { Native } fails { Error } {
+    c.enter()?
+    c.unlock_secret(utf8(password), "argon2id")?
+}
+
+pub fn Container.unlock_with_key(mut c: Container, key: [u8]) needs { Native } fails { Error } {
+    c.enter()?
+    c.unlock_secret(key, "raw")?
+}
+
+fn Container.read_wrappings(mut c: Container) -> Vec<Vec<Val>> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let w = c.wrappings()?
+    c.finish(began)?
+    w
+}
+
+fn Container.unlock_secret(mut c: Container, secret: [u8], kdf: str) needs { Native } fails { Error } {
+    for _ in 0..2 {
+        let rows = c.read_wrappings()?
+        let (found, i) = unwrap_key(rows, secret, kdf)?
+        let w = rows[i]
+        let began = c.begin(false)?
+        let unchanged = c.db.flag("SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = ? AND key_id = ? AND wrapped_key = ?)", [w[0].clone_val(), w[1].clone_val(), w[4].clone_val()]) catch { e => {
+            c.abort(began)
+            fail e
+        } }
+        c.finish(began)?
+        if unchanged {
+            c.install_key(found)
+            return
+        }
+        let f = found
+        f.wipe()
+    }
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let (found, _) = unwrap_key(c.wrappings()?, secret, kdf)?
+    c.finish(began)?
+    c.install_key(found)
+}
+
+/// Forgets the data key.
+pub fn Container.lock(mut c: Container) {
+    if c.closed { return }
+    c.lock_key()
+}
+
+pub fn Container.is_unlocked(mut c: Container) -> bool needs { Native } {
+    if c.closed { return false }
+    let began = c.begin(false) ?? false
+    // the file cannot be read: report the key held
+    c.drop_stale_key() catch { _ => {} }
+    c.finish(began) catch { _ => {} }
+    c.unlocked()
+}
+
+pub fn Container.remove_key(mut c: Container, id: Id) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let count = c.db.int("SELECT count(*) FROM encryption_keys", [])?
+    if !c.db.flag("SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?)", [idv(id)])? { fail err(.NotFound, "no key ${id.hex()}") }
+    if !c.unlocked() { fail err(.Locked, "the container is locked") }
+    if count <= 1 { fail err(.LastKey, "the last password or key cannot be removed") }
+    let _ = c.db.run("DELETE FROM encryption_keys WHERE id = ?", [idv(id)])?
+    c.finish(began)?
+}
+
+pub fn Container.keys(mut c: Container) -> Vec<KeyInfo> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let out: Vec<KeyInfo> = []
+    for r in c.db.rows("SELECT id, key_id, CAST(kdf AS BLOB) AS kdf, CAST(kdf_params AS BLOB) AS kdf_params, CAST(label AS BLOB) AS label, created_at FROM encryption_keys ORDER BY id", [])? {
+        check_wrapping(r[0], r[1], r[2], r[3], r[4])?
+        out.push(KeyInfo { id: r[0].id()?, key_id: r[1].id()?, kdf: stored_text(r[2])?, label: stored_text(r[4])?, created_at: r[5].int()? })
+    }
+    c.finish(began)?
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Checking content before it is sealed (again)
+
+/// Content checked against its hash, ready to be sealed with another key.
+struct CheckedBlob {
+    hash: Vec<u8>
+    size: i64
+    from: Option<DataKey>
+    seqs: Vec<i64>
+    sizes: Vec<i64>
+    new_hash: Vec<u8>
+}
+
+fn blob_damaged(hash: [u8]) -> Error { err(.Corrupt, "the content ${hex(hash)} does not match its hash") }
+
+fn Container.checked_chunk(mut c: Container, b: CheckedBlob, i: u64) -> Vec<u8> needs { Native } fails { Error } {
+    let .Some(row) = c.db.row("SELECT data FROM blob_chunks WHERE blob_hash = ? AND seq = ?", [blob(b.hash), .Int(b.seqs[i])])? else { fail blob_damaged(b.hash) }
+    let data = row[0].bytes()?
+    if b.from is .Some(f) {
+        let .Some(opened) = unseal_with(f.seal, f.id, chunk_context(b.hash, b.seqs[i]), data) else { fail err(.Corrupt, "a sealed value does not open") }
+        data = opened
+    }
+    if data.len().to_i64() != b.sizes[i] { fail blob_damaged(b.hash) }
+    data
+}
+
+fn Container.check_blob_with(mut c: Container, hash: [u8], from: Option<DataKey>, to: Option<DataKey>) -> CheckedBlob needs { Native } fails { Error } {
+    let .Some(row) = c.db.row("SELECT size, compression IS NOT NULL AS compressed FROM blobs WHERE hash = ?", [blob(hash)])? else { fail err(.Corrupt, "the content ${hex(hash)} is missing") }
+    if row[1].truthy() { fail err(.UnsupportedVersion, "compressed content needs a newer version of this library") }
+    let b = CheckedBlob { hash: hash.to_vec(), size: row[0].int()?, from: from.clone(), seqs: [], sizes: [], new_hash: [] }
+    for r in c.db.rows("SELECT seq, size FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", [blob(hash)])? {
+        b.seqs.push(r[0].int()?)
+        b.sizes.push(r[1].int()?)
+    }
+    let old = match from {
+        .Some(f) => Hasher { sealed: true, sha: std.crypto.Sha256.new(), mac: std.crypto.HmacSha256.new(f.content) },
+        .None => Hasher { sealed: false, sha: std.crypto.Sha256.new(), mac: std.crypto.HmacSha256.new([]) },
+    }
+    let hashing: Option<Hasher> = match to {
+        .Some(t) => .Some(Hasher { sealed: true, sha: std.crypto.Sha256.new(), mac: std.crypto.HmacSha256.new(t.content) }),
+        .None => .None,
+    }
+    let total = 0i64
+    for i in 0..b.seqs.len() {
+        if b.seqs[i] != i.to_i64() { fail blob_damaged(hash) }
+        let data = c.checked_chunk(b, i)?
+        total = total + b.sizes[i]
+        old.update(data)
+        if hashing is .Some(_) {
+            let h = std.mem.replace(mut hashing, Option<Hasher>.None)
+            match h {
+                .Some(x) => {
+                    let y = x
+                    y.update(data)
+                    hashing = .Some(y)
+                }
+                .None => {}
+            }
+        }
+    }
+    if total != b.size || old.digest() != hash.to_vec() { fail blob_damaged(hash) }
+    match hashing {
+        .Some(x) => {
+            let y = x
+            b.new_hash = y.digest()
+        }
+        .None => {}
+    }
+    b
+}
+
+fn Container.store_resealed(mut c: Container, b: CheckedBlob) needs { Native } fails { Error } {
+    if c.db.flag("SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)", [blob(b.new_hash)])? { return }
+    let _ = c.db.run("INSERT INTO blobs (hash, size, encryption) VALUES (?, ?, 'xchacha20poly1305')", [blob(b.new_hash), .Int(b.size)])?
+    for i in 0..b.seqs.len() {
+        let data = c.checked_chunk(b, i)?
+        let sealed = c.seal(chunk_context(b.new_hash, b.seqs[i]), data)?
+        let _ = c.db.run("INSERT INTO blob_chunks (blob_hash, seq, size, data) VALUES (?, ?, ?, ?)", [blob(b.new_hash), .Int(b.seqs[i]), .Int(data.len().to_i64()), .Blob(sealed)])?
+    }
+}
+
+/// A node and everything below it, by ID.
+fn Container.subtree_ids(mut c: Container, id: Id) -> Vec<Id> needs { Native } fails { Error } {
+    let ids = c.select_ids("WITH RECURSIVE down(id) AS (SELECT ? UNION SELECT n.id FROM nodes n JOIN down ON n.parent_id = down.id) SELECT id FROM down ORDER BY id", [idv(id)])?
+    ids
+}
+
+/// A version's comment or author: plain text stays text, sealed text is checked to open.
+fn Container.check_column(c: Container, column: str, version: [u8], value: Val, kind: Val) -> Val fails { Error } {
+    if value is .Null { return .Null }
+    if text_is(kind, "text") { return txt(stored_text(value)?) }
+    let _ = c.unseal_text(seal_context("versions.${column}", version), value.bytes()?)?
+    value.clone_val()
+}
+
+/// Seals a node and everything below it: names, content, comments, authors, previews.
+pub fn Container.seal_node(mut c: Container, id: Id) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let _ = c.existing(id)? // NOT_FOUND
+    c.require_key()? // NOT_ENCRYPTED, LOCKED
+    let sub = c.subtree_ids(id)?
+    let vids: Vec<Vec<u8>> = []
+    let vnodes: Vec<Id> = []
+    let vhashes: Vec<Vec<u8>> = []
+    let rows: Vec<(Vec<u8>, Vec<u8>, Id)> = []
+    for n in sub {
+        for r in c.db.rows("SELECT v.id, v.blob_hash FROM versions v JOIN blobs b ON b.hash = v.blob_hash WHERE v.node_id = ? AND b.encryption IS NULL", [idv(n)])? {
+            rows.push((r[0].bytes()?, r[1].bytes()?, n))
+        }
+    }
+    // by version ID
+    rows.sort_by { x, y => compare_bytes(x.0, y.0) }
+    for r in rows {
+        vids.push(r.0.clone())
+        vhashes.push(r.1.clone())
+        vnodes.push(r.2)
+    }
+    for v in vids {
+        if c.db.flag("SELECT EXISTS (SELECT 1 FROM signatures WHERE version_id = ?)", [blob(v)])? { fail err(.Signed, "version ${hex(v)} is signed") }
+    }
+    // the content, then the comments and authors, then the names: CORRUPT before anything is written
+    let blob_keys: Vec<str> = []
+    let blobs: Map<str, CheckedBlob> = Map.new()
+    for h in vhashes {
+        let k = hex(h)
+        if !blobs.contains(k) {
+            blobs.insert(k.clone(), c.check_blob_with(h, .None, c.key.clone())?) // CORRUPT, UNSUPPORTED_VERSION
+            blob_keys.push(k)
+        }
+    }
+    let comments: Vec<Val> = []
+    let authors: Vec<Val> = []
+    for v in vids {
+        let .Some(r) = c.db.row("SELECT CAST(comment AS BLOB) AS comment, typeof(comment) AS ct, CAST(created_by AS BLOB) AS created_by, typeof(created_by) AS bt FROM versions WHERE id = ?", [blob(v)])? else { fail err(.Corrupt, "a version is missing") }
+        comments.push(c.check_column("comment", v, r[0], r[1])?)
+        authors.push(c.check_column("created_by", v, r[2], r[3])?)
+    }
+    let nodes: Vec<Node> = []
+    for n in sub { nodes.push(c.existing(n)?) } // CORRUPT for a damaged sealed name
+    let with_plain_previews: Vec<Id> = []
+    for n in sub {
+        let any = false
+        for p in c.preview_rows(n)? { if !p.sealed { any = true } }
+        if any { with_plain_previews.push(n) }
+    }
+    // the writes, in the order of the random draws
+    let new_comments: Vec<Val> = []
+    let new_authors: Vec<Val> = []
+    for k in 0..vids.len() {
+        new_comments.push(c.seal_column("comment", vids[k], comments[k])?)
+        new_authors.push(c.seal_column("created_by", vids[k], authors[k])?)
+    }
+    let changed: Vec<Id> = []
+    let seen: Map<Id, bool> = Map.new()
+    for n in nodes {
+        if n.kind == .Root || n.name_sealed { continue }
+        let (value, mac) = c.stored_name(n.id, n.name, true)?
+        let _ = c.db.run("UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?", [value, mac, idv(n.id)])?
+        add_unique(mut changed, mut seen, n.id)
+    }
+    // by hash
+    let order = blob_keys.clone()
+    order.sort_by { x, y => compare_utf8(x, y) }
+    for k in order {
+        let .Some(b) = blobs.get_view(k) else { continue }
+        c.store_resealed(b)?
+    }
+    for k in 0..vids.len() {
+        let .Some(b) = blobs.get_view(hex(vhashes[k])) else { continue }
+        let _ = c.db.run("UPDATE versions SET blob_hash = ?, comment = ?, created_by = ? WHERE id = ?", [blob(b.new_hash), new_comments[k].clone_val(), new_authors[k].clone_val(), blob(vids[k])])?
+        add_unique(mut changed, mut seen, vnodes[k])
+    }
+    for k in order {
+        let .Some(b) = blobs.get_view(k) else { continue }
+        let _ = c.db.run("DELETE FROM blobs WHERE hash = ?1 AND NOT EXISTS (SELECT 1 FROM versions WHERE blob_hash = ?1)", [blob(b.hash)])?
+    }
+    for n in with_plain_previews {
+        let _ = c.seal_previews(n)?
+        add_unique(mut changed, mut seen, n)
+    }
+    for n in changed { let _ = c.db.run("UPDATE nodes SET ${COUNT_CHANGE} WHERE id = ?", [idv(n)])? }
+    c.finish(began)?
+}
+
+/// Adds id to v unless seen holds it: changed nodes in the order they changed, without a quadratic search.
+fn add_unique(mut v: Vec<Id>, mut seen: Map<Id, bool>, id: Id) {
+    if seen.contains(id) { return }
+    seen.insert(id, true)
+    v.push(id)
+}
+
+fn Container.seal_column(mut c: Container, column: str, vid: [u8], value: Val) -> Val needs { Native } fails { Error } {
+    match value {
+        .Text(b) => Val.Blob(c.seal(seal_context("versions.${column}", vid), b)?),
+        _ => value.clone_val(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replacing the data key
+
+/// A sealed value opened with the old key: where it is, and its plain bytes.
+struct Opened {
+    row: Vec<u8>
+    column: str
+    max_px: i64
+    place: Vec<u8>
+    plain: Vec<u8>
+}
+
+fn open_sealed(from: DataKey, place: [u8], value: [u8], text: bool) -> Vec<u8> fails { Error } {
+    let .Some(plain) = unseal_with(from.seal, from.id, place, value) else { fail err(.Corrupt, "a sealed value does not open") }
+    if text { let _ = std.text.from_utf8_slice(plain) catch { _ => { fail err(.Corrupt, "sealed text is not valid UTF-8") } } }
+    plain
+}
+
+struct RekeyPlan {
+    blobs: Vec<CheckedBlob>
+    names: Vec<Opened>
+    texts: Vec<Opened>
+    previews: Vec<Opened>
+}
+
+fn Container.check_rekey(mut c: Container, wid: Id, s: Secret, label: str) -> RekeyPlan needs { Native } fails { Error } {
+    c.check_new_id(wid)? // ID_TAKEN, HARD_DELETED
+    check_secret(s, label)? // INVALID_KEY, INVALID_TEXT
+    c.require_key()? // NOT_ENCRYPTED, LOCKED
+    if c.db.flag("SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash JOIN signatures g ON g.version_id = v.id WHERE b.encryption IS NOT NULL)", [])? {
+        fail err(.Signed, "a sealed version is signed")
+    }
+    let .Some(old) = c.key.clone() else { fail err(.Locked, "the container is locked") }
+    let blobs: Vec<CheckedBlob> = []
+    for r in c.db.rows("SELECT hash FROM blobs WHERE encryption IS NOT NULL ORDER BY hash", [])? {
+        blobs.push(c.check_blob_with(r[0].bytes()?, .Some(old.clone()), .None)?) // CORRUPT, UNSUPPORTED_VERSION
+    }
+    let names: Vec<Opened> = []
+    for r in c.db.rows("SELECT id, name FROM nodes WHERE typeof(name) = 'blob' ORDER BY id", [])? {
+        let place = seal_context("nodes.name", r[0].bytes()?)
+        let plain = unseal_with(old.seal, old.id, place, r[1].bytes()?)
+        let ok = match plain {
+            .Some(p) => is_valid_name(std.text.from_utf8_slice(p) ?? "\u{0}"),
+            .None => false,
+        }
+        if !ok { fail err(.Corrupt, "a sealed name does not open or is not a valid name") }
+        names.push(Opened { row: r[0].bytes()?, column: "name", max_px: 0, place, plain: plain ?? [] })
+    }
+    let texts: Vec<Opened> = []
+    for r in c.db.rows("SELECT id, comment, created_by FROM versions WHERE typeof(comment) = 'blob' OR typeof(created_by) = 'blob' ORDER BY id", [])? {
+        if r[1] is .Blob(_) {
+            let place = seal_context("versions.comment", r[0].bytes()?)
+            texts.push(Opened { row: r[0].bytes()?, column: "comment", max_px: 0, place: place.clone(), plain: open_sealed(old, place, r[1].bytes()?, true)? })
+        }
+        if r[2] is .Blob(_) {
+            let place = seal_context("versions.created_by", r[0].bytes()?)
+            texts.push(Opened { row: r[0].bytes()?, column: "created_by", max_px: 0, place: place.clone(), plain: open_sealed(old, place, r[2].bytes()?, true)? })
+        }
+    }
+    let previews: Vec<Opened> = []
+    for r in c.db.rows("SELECT node_id, max_px, data FROM previews WHERE encryption IS NOT NULL ORDER BY node_id, max_px", [])? {
+        let row = r[0].bytes()?
+        for b in be32_bytes(r[1].int()?) { row.push(b) }
+        let place = seal_context("previews.data", row)
+        previews.push(Opened { row: r[0].bytes()?, column: "data", max_px: r[1].int()?, place: place.clone(), plain: open_sealed(old, place, r[2].bytes()?, false)? })
+    }
+    RekeyPlan { blobs, names, texts, previews }
+}
+
+fn Container.apply_rekey(mut c: Container, p: RekeyPlan, old: DataKey, key: DataKey, wid: Id, s: Secret, derived: Option<Derived>, label: str, now: i64) needs { Native } fails { Error } {
+    let (kdf, params, kek) = match derived {
+        .None => ("raw", Val.Null, s.raw.clone() ?? []),
+        .Some(d) => ("argon2id", txt("{\"salt\":\"${hex(d.salt)}\",\"memory_kib\":${c.sources.argon2_memory_kib},\"passes\":${c.sources.argon2_passes},\"lanes\":1}"), d.kek.clone()),
+    }
+    let nonce = c.sources.random_bytes(NONCE_SIZE)?
+    let wrapped = seal_with(nonce, kek, key.id, wrapping_context(wid.bytes()), key.key)
+    c.key = .Some(key.clone())
+    c.rekey_writes(p, old, key, wid, kdf, params, wrapped, label, now) catch { e => {
+        c.key = .Some(old.clone())
+        fail e
+    } }
+    c.key = .Some(old.clone())
+}
+
+fn Container.rekey_writes(mut c: Container, p: RekeyPlan, old: DataKey, key: DataKey, wid: Id, kdf: str, params: Val, wrapped: [u8], label: str, now: i64) needs { Native } fails { Error } {
+    for n in p.names {
+        // checked to be UTF-8; a leading U+FEFF is part of the name
+        let name = std.text.from_utf8_lossy(n.plain)
+        let mac = match c.name_mac(name) {
+            .Some(m) => Val.Blob(m),
+            .None => Val.Null,
+        }
+        let sealed = c.seal(n.place, n.plain)?
+        let _ = c.db.run("UPDATE nodes SET name = ?, name_mac = ? WHERE id = ?", [.Blob(sealed), mac, blob(n.row)])?
+    }
+    for t in p.texts {
+        let sealed = c.seal(t.place, t.plain)?
+        let _ = c.db.run("UPDATE versions SET ${t.column} = ? WHERE id = ?", [.Blob(sealed), blob(t.row)])?
+    }
+    for b in p.blobs {
+        let nb = c.check_blob_with(b.hash, .Some(old.clone()), .Some(key.clone()))?
+        // the same key again
+        if nb.new_hash == b.hash { continue }
+        c.store_resealed(nb)?
+        let _ = c.db.run("UPDATE versions SET blob_hash = ? WHERE blob_hash = ?", [blob(nb.new_hash), blob(b.hash)])?
+        let _ = c.db.run("DELETE FROM blobs WHERE hash = ?", [blob(b.hash)])?
+    }
+    for v in p.previews {
+        let sealed = c.seal(v.place, v.plain)?
+        let _ = c.db.run("UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?", [.Blob(sealed), blob(v.row), .Int(v.max_px)])?
+    }
+    let _ = c.db.run("DELETE FROM encryption_keys", [])?
+    let lv = if label == "" { Val.Null } else { txt(label) }
+    let _ = c.db.run("INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", [idv(wid), blob(key.id), txt(kdf), params.clone_val(), blob(wrapped), lv, .Int(now)])?
+}
+
+pub fn Container.rekey_with_password(mut c: Container, password: str, label: str) -> Id needs { Native } fails { Error } {
+    c.rekey(password_secret(password), label)?
+}
+
+pub fn Container.rekey_with_key(mut c: Container, key: [u8], label: str) -> Id needs { Native } fails { Error } {
+    c.rekey(raw_secret(key), label)?
+}
+
+/// Replaces the data key: everything sealed is sealed again with a new one.
+fn Container.rekey(mut c: Container, s: Secret, label: str) -> Id needs { Native } fails { Error } {
+    c.enter()?
+    if c.reading > 0 { fail invalid_argument("a read transaction cannot write") }
+    let wid = c.sources.next_id()?
+    let now = c.now()
+    let fresh: Option<DataKey> = .None
+    let derived: Option<Derived> = .None
+    if s.password is .Some(pw) {
+        let began = c.begin(false)?
+        let _ = c.check_rekey(wid, s, label) catch { e => {
+            c.abort(began)
+            fail e
+        } }
+        fresh = .Some(c.new_data_key() catch { e => {
+            c.abort(began)
+            fail e
+        } })
+        c.finish(began)?
+        derived = .Some(c.derive(pw)?)
+    }
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    // after the transaction dropped a stale one
+    let plan = c.check_rekey(wid, s, label)? // LOCKED among them
+    let .Some(old) = c.key.clone() else { fail err(.Locked, "the container is locked") }
+    if fresh is .None { fresh = .Some(c.new_data_key()?) }
+    let .Some(k) = fresh.clone() else { fail err(.Locked, "no key") }
+    c.apply_rekey(plan, old, k, wid, s, derived, label, now)?
+    c.finish(began)?
+    c.key = fresh
+    wid
+}

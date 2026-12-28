@@ -1,0 +1,17 @@
+namespace amqhora
+
+test "IDs parse, print and order as bytes" {
+    let a = Id.parse("0123456789abcdef0123456789ABCDEF")?
+    assert a.hex() == "0123456789abcdef0123456789abcdef"
+    assert a.uuid() == "01234567-89ab-cdef-0123-456789abcdef"
+    let b = Id.parse("01234567-89ab-cdef-0123-456789abcdf0")?
+    assert a < b
+    assert Id.root().is_root()
+    assert Id.from_bytes(a.bytes())? == a
+    assert hex(unhex("00ff10")?) == "00ff10"
+    let v = Id.parse("018f0000000070008000000000000000")?
+    assert v.next().hex() == "018f0000000070008000000000000001"
+    let w = Id.parse("018f0000000070ff8fffffffffffffff")?
+    assert w.next().hex() == "018f0000000070ff9000000000000000"
+    assert Id.parse("018f0000000070ffbfffffffffffffff")?.next().hex() == "018f0000000071008000000000000000"
+}

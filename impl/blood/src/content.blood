@@ -1,0 +1,583 @@
+namespace amqhora
+
+// Content and versions: write, create_file_with_content, set_head, revert,
+// reading whole versions and byte ranges. Each operation runs its checks in
+// the order of SPECIFICATION 3.3 before its first write.
+
+pub const OCTET_STREAM: str = "application/octet-stream"
+
+/// Whether a new version is sealed.
+@derive(Copy, Eq, Show)
+pub enum Sealing {
+    /// Sealed if the current version is (a new file: not sealed).
+    LikeCurrent
+    Sealed
+    Plain
+}
+
+/// What a new version records besides its content.
+pub struct VersionOptions {
+    /// `.None` keeps the current version's (a new file: application/octet-stream).
+    pub media_type: Option<str> = .None
+    pub comment: str = ""
+    pub author: str = ""
+    pub sealing: Sealing = .LikeCurrent
+}
+
+fn resolve_sealing(s: Sealing, current: bool) -> bool {
+    match s {
+        .Sealed => true,
+        .Plain => false,
+        .LikeCurrent => current,
+    }
+}
+
+fn check_note(o: VersionOptions) fails { Error } {
+    if utf8_len(o.comment) > MAX_COMMENT_BYTES || utf8_len(o.author) > MAX_CREATED_BY_BYTES {
+        fail err(.InvalidText, "comment or author too long")
+    }
+}
+
+/// Hashes content: SHA-256, or for sealed content HMAC-SHA-256 with the content key.
+pub struct Hasher {
+    priv sealed: bool
+    priv sha: std.crypto.Sha256
+    priv mac: std.crypto.HmacSha256
+}
+
+pub fn Container.hasher(c: Container, sealed: bool) -> Hasher fails { Error } {
+    if !sealed { return Hasher { sealed: false, sha: std.crypto.Sha256.new(), mac: std.crypto.HmacSha256.new([]) } }
+    let .Some(k) = c.key else { fail err(.Locked, "the container is locked") }
+    Hasher { sealed: true, sha: std.crypto.Sha256.new(), mac: std.crypto.HmacSha256.new(k.content) }
+}
+
+pub fn Hasher.update(mut h: Hasher, data: [u8]) {
+    if h.sealed { h.mac.update(data) } else { h.sha.update(data) }
+}
+
+pub fn Hasher.digest(mut h: Hasher) -> Vec<u8> {
+    let d = if h.sealed { h.mac.finish() } else { h.sha.finish() }
+    let out = Vec.with_capacity<u8>(32)
+    out.push_bytes(d)
+    out
+}
+
+/// The hash of content as a version stores it.
+pub fn Container.content_hash(c: Container, data: [u8], sealed: bool) -> Vec<u8> fails { Error } {
+    let h = c.hasher(sealed)?
+    h.update(data)
+    h.digest()
+}
+
+/// A checked write.
+pub struct WritePlan {
+    pub vid: Id
+    pub file: Node
+    pub label: str
+    pub hash: Vec<u8>
+    /// Text, or the head's media type as stored.
+    pub media_type: Val
+    pub sealed: bool
+    pub comment: str
+    pub author: str
+    pub now: i64
+    pub is_new: bool
+}
+
+/// The checks of write; `new_file` is the file create_file_with_content makes.
+pub fn Container.check_write(mut c: Container, vid: Id, file: Id, new_file: Option<Node>, o: VersionOptions, src: Source, now: i64) -> WritePlan needs { Native } fails { Error } {
+    c.check_new_id(vid)? // ID_TAKEN, HARD_DELETED
+    if new_file is .Some(nf) && vid == nf.id { fail err(.IdTaken, "ID ${vid.hex()} is in use") }
+    if o.media_type is .Some(t) && !is_valid_media_type(t) { fail err(.InvalidMediaType, "invalid media type ${t}") }
+    check_note(o)? // INVALID_TEXT
+    // a new file has no current version
+    let current = false
+    let n = match new_file {
+        .Some(nf) => nf.clone(),
+        .None => {
+            let x = c.file(file)? // NOT_FOUND, NOT_A_FILE
+            c.check_writable(x)? // IN_TRASH, NOT_WRITABLE
+            current = c.head_sealed(x)?
+            x
+        }
+    }
+    let media_type = match o.media_type {
+        .Some(t) => txt(t),
+        .None => c.head_media_type(n)?,
+    }
+    let sealed = resolve_sealing(o.sealing, current)
+    if sealed { c.require_key()? } // NOT_ENCRYPTED, LOCKED
+    let hash = c.source_hash(src, sealed)?
+    let label = c.next_label(n)? // VERSION_TOO_LONG
+    WritePlan { vid, file: n, label, hash, media_type, sealed, comment: o.comment.clone(), author: o.author.clone(), now, is_new: new_file is .Some(_) }
+}
+
+fn Container.head_sealed(mut c: Container, n: Node) -> bool needs { Native } fails { Error } {
+    let .Some(h) = n.head else { return false }
+    c.db.flag("SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash WHERE v.id = ? AND b.encryption IS NOT NULL)", [idv(h)])?
+}
+
+fn Container.head_media_type(mut c: Container, n: Node) -> Val needs { Native } fails { Error } {
+    let .Some(h) = n.head else { return txt(OCTET_STREAM) }
+    match c.db.row("SELECT CAST(media_type AS BLOB) AS t FROM versions WHERE id = ?", [idv(h)])? {
+        .Some(r) => r[0].clone_val(),
+        .None => txt(OCTET_STREAM),
+    }
+}
+
+pub fn Container.apply_write(mut c: Container, p: WritePlan, src: Source) needs { Native } fails { Error } {
+    c.store_blob(p.hash, src, p.sealed)?
+    c.add_version(p.file, p.vid, p.label, p.hash, p.media_type, p.sealed, p.comment, p.author, p.now, p.is_new)?
+    c.prune(p.file.id)?
+}
+
+fn chunk_context(hash: [u8], seq: i64) -> Vec<u8> {
+    let row = hash.to_vec()
+    put_be64(mut row, seq.to_u64())
+    seal_context("blob_chunks.data", row)
+}
+
+/// Stores content in chunks, unless content of that hash is there already.
+pub fn Container.store_blob(mut c: Container, hash: [u8], src: Source, sealed: bool) needs { Native } fails { Error } {
+    if c.db.flag("SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)", [blob(hash)])? { return }
+    let enc = if sealed { txt(SEALING_NAME) } else { Val.Null }
+    let _ = c.db.run("INSERT INTO blobs (hash, size, encryption) VALUES (?, ?, ?)", [blob(hash), .Int(src.size()), enc])?
+    match src {
+        .Bytes(data) => {
+            let size = c.info.chunk_size.to_u64()
+            let seq = 0i64
+            let off = 0u64
+            while off < data.len() {
+                let end = if off + size < data.len() { off + size } else { data.len() }
+                c.store_chunk(hash, seq, data[off..end], sealed)?
+                seq = seq + 1
+                off = end
+            }
+        }
+        .Staged(st) => {
+            // one chunk in memory at a time
+            for i in 0..st.count {
+                let .Some(row) = c.db.row("SELECT data FROM temp.amqhora_stage WHERE stage = ? AND seq = ?", [.Int(st.stage), .Int(i)])? else { fail invalid_argument("internal error: staged chunk ${i} is missing") }
+                let data = row[0].bytes()?
+                if st.sealed {
+                    let .Some(opened) = xchacha20poly1305_open(st.throw_away, staging_nonce(i), data, []) else { fail invalid_argument("internal error: a staged chunk does not open") }
+                    data = opened
+                }
+                c.store_chunk(hash, i, data, sealed)?
+            }
+        }
+        .Item(item) => c.store_item_chunks(hash, item, sealed)?,
+        .Nothing => { fail invalid_argument("internal error: no content to store") }
+    }
+}
+
+fn Container.store_chunk(mut c: Container, hash: [u8], seq: i64, chunk: [u8], sealed: bool) needs { Native } fails { Error } {
+    let stored = if sealed { c.seal(chunk_context(hash, seq), chunk)? } else { chunk.to_vec() }
+    let _ = c.db.run("INSERT INTO blob_chunks (blob_hash, seq, size, data) VALUES (?, ?, ?, ?)", [blob(hash), .Int(seq), .Int(chunk.len().to_i64()), .Blob(stored)])?
+}
+
+fn Container.add_version(mut c: Container, file: Node, vid: Id, label: str, hash: [u8], media_type: Val, sealed: bool, comment: str, author: str, now: i64, is_new: bool) needs { Native } fails { Error } {
+    // the draws: the comment, then the author, then the file's plain previews
+    let cm = c.seal_text(sealed, seal_context("versions.comment", vid.bytes()), comment)?
+    let by = c.seal_text(sealed, seal_context("versions.created_by", vid.bytes()), author)?
+    let _ = c.db.run("INSERT INTO versions (id, node_id, parent_id, version, blob_hash, media_type, comment, created_by, created_at) VALUES (?, ?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?)", [idv(vid), idv(file.id), idv_opt(file.head), txt(label), blob(hash), media_type.clone_val(), cm, by, .Int(now)])?
+    if sealed && !is_new { let _ = c.seal_previews(file.id)? }
+    c.modify(file.id, "head_version_id = ?, updated_at = ?", [idv(vid), .Int(now)])?
+}
+
+/// The next label at the same level: "1.9" gives "1.10".
+pub fn increment_label(label: str) -> str {
+    let b = utf8(label)
+    let dot = b.len()
+    let i = b.len()
+    while i > 0 {
+        i = i - 1
+        if b[i] == 0x2e {
+            dot = i
+            break
+        }
+    }
+    let start = if dot == b.len() { 0u64 } else { dot + 1 }
+    let digits = b[start..].to_vec()
+    let j = digits.len()
+    let carried = true
+    while j > 0 {
+        j = j - 1
+        if digits[j] == 0x39 {
+            digits[j] = 0x30
+        } else {
+            digits[j] = digits[j] + 1
+            carried = false
+            break
+        }
+    }
+    let out = b[0..start].to_vec()
+    if carried { out.push(0x31) }
+    for d in digits { out.push(d) }
+    std.text.from_utf8_lossy(out)
+}
+
+fn Container.next_label(mut c: Container, file: Node) -> str needs { Native } fails { Error } {
+    let label = c.next_label_of(file)?
+    if label.len() > MAX_VERSION_BYTES { fail err(.VersionTooLong, "version string longer than ${MAX_VERSION_BYTES} bytes") }
+    label
+}
+
+fn Container.next_label_of(mut c: Container, file: Node) -> str needs { Native } fails { Error } {
+    let .Some(head) = file.head else { return "1" }
+    let parent = match c.db.row("SELECT CAST(version AS BLOB) AS v FROM versions WHERE id = ? AND node_id = ?", [idv(head), idv(file.id)])? {
+        // the schema allows only digits and dots: ASCII
+        .Some(r) => std.text.from_utf8_lossy(r[0].bytes()?),
+        .None => "",
+    }
+    let has_child = c.db.flag("SELECT EXISTS (SELECT 1 FROM versions WHERE parent_id = ? AND node_id = ?)", [idv(head), idv(file.id)])?
+    let next = increment_label(parent)
+    if !has_child && !c.db.flag("SELECT EXISTS (SELECT 1 FROM versions WHERE node_id = ?1 AND version = ?2) OR EXISTS (SELECT 1 FROM tombstones WHERE node_id = ?1 AND version = ?2)", [idv(file.id), txt(next)])? {
+        return next
+    }
+    let b = 1i64
+    loop {
+        // the strings that start with prefix sort from it to the same with '/', the byte after '.', in its place
+        let prefix = "${parent}.${b}."
+        let to = "${parent}.${b}/"
+        if !c.db.flag("SELECT EXISTS (SELECT 1 FROM versions WHERE node_id = ?1 AND version >= ?2 AND version < ?3) OR EXISTS (SELECT 1 FROM tombstones WHERE node_id = ?1 AND version >= ?2 AND version < ?3)", [idv(file.id), txt(prefix), txt(to)])? {
+            return "${prefix}1"
+        }
+        b = b + 1
+    }
+}
+
+/// Writes a new version of a file; its ID.
+pub fn Container.write(mut c: Container, file: Id, data: [u8], o: VersionOptions) -> Id needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let vid = c.sources.next_id()?
+    let src = Source.Bytes(data.to_vec())
+    let p = c.check_write(vid, file, .None, o, src, now)?
+    c.apply_write(p, src)?
+    c.finish(began)?
+    vid
+}
+
+/// A new file with its first version, in one transaction; the file's ID.
+pub fn Container.create_file_with_content(mut c: Container, parent: Id, name: str, sealed_name: bool, data: [u8], o: VersionOptions) -> Id needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let id = c.sources.next_id()?
+    let vid = c.sources.next_id()?
+    c.check_create(id, parent, name, sealed_name)?
+    // the new file: outside the trash (as its parent), writable, no versions
+    let file = new_file_node(id, parent, name, sealed_name, now)
+    let src = Source.Bytes(data.to_vec())
+    let p = c.check_write(vid, id, .Some(file), o, src, now)?
+    c.apply_create(id, .File, parent, name, sealed_name, now)?
+    c.apply_write(p, src)?
+    c.finish(began)?
+    id
+}
+
+/// write, and then the callback in the same transaction (WriteTx): what it
+/// writes commits with the version, or nothing does.
+pub fn Container.write_with(mut c: Container, file: Id, data: [u8], o: VersionOptions, then: (mut WriteTx) -> () fails E) -> Id needs { Native } fails { Error, E } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let vid = c.sources.next_id()?
+    let src = Source.Bytes(data.to_vec())
+    let p = c.check_write(vid, file, .None, o, src, now)?
+    c.apply_write(p, src)?
+    c.run_then(file, vid, now, then)?
+    c.finish(began)?
+    vid
+}
+
+/// create_file_with_content, and then the callback in the same transaction (WriteTx).
+pub fn Container.create_file_with(mut c: Container, parent: Id, name: str, sealed_name: bool, data: [u8], o: VersionOptions, then: (mut WriteTx) -> () fails E) -> Id needs { Native } fails { Error, E } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let id = c.sources.next_id()?
+    let vid = c.sources.next_id()?
+    c.check_create(id, parent, name, sealed_name)?
+    let file = new_file_node(id, parent, name, sealed_name, now)
+    let src = Source.Bytes(data.to_vec())
+    let p = c.check_write(vid, id, .Some(file), o, src, now)?
+    c.apply_create(id, .File, parent, name, sealed_name, now)?
+    c.apply_write(p, src)?
+    c.run_then(id, vid, now, then)?
+    c.finish(began)?
+    id
+}
+
+/// A new file without content.
+pub fn Container.create_file(mut c: Container, parent: Id, name: str) -> Id needs { Native } fails { Error } {
+    c.create_node(.File, parent, name, false)?
+}
+
+/// A new file without content whose name is sealed: the container must be unlocked.
+pub fn Container.create_sealed_file(mut c: Container, parent: Id, name: str) -> Id needs { Native } fails { Error } {
+    c.create_node(.File, parent, name, true)?
+}
+
+pub fn Container.set_head(mut c: Container, file: Id, to: Id) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let n = c.file(file)? // NOT_FOUND, NOT_A_FILE
+    let v = c.version_of(n, to)? // NOT_FOUND
+    c.check_writable(n)? // IN_TRASH, NOT_WRITABLE
+    if v.deleted_at is .Some(_) { fail err(.InTrash, "version ${to.hex()} is in the trash") }
+    if n.head != .Some(to) { c.modify(file, "head_version_id = ?, updated_at = ?", [idv(to), .Int(now)])? }
+    c.finish(began)?
+}
+
+/// A new version with the content of an old one; its ID.
+pub fn Container.revert(mut c: Container, file: Id, to: Id, o: VersionOptions) -> Id needs { Native } fails { Error } {
+    if o.media_type is .Some(_) { fail invalid_argument("revert copies the old version's media type") }
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    let vid = c.sources.next_id()?
+    c.check_new_id(vid)? // ID_TAKEN, HARD_DELETED
+    check_note(o)? // INVALID_TEXT
+    let n = c.file(file)? // NOT_FOUND, NOT_A_FILE
+    let old = c.version_of(n, to)? // NOT_FOUND
+    c.check_writable(n)? // IN_TRASH, NOT_WRITABLE
+    let sealed = resolve_sealing(o.sealing, c.head_sealed(n)? || old.sealed)
+    if old.sealed || sealed { c.require_key()? } // NOT_ENCRYPTED, LOCKED
+    let label = c.next_label(n)? // VERSION_TOO_LONG
+    let hash = if sealed == old.sealed { unhex(old.hash)? } else {
+        // the content in the other form: stored again, as write stores it
+        let data = c.read_blob(old)?
+        let h = c.content_hash(data, sealed)?
+        c.store_blob(h, Source.Bytes(data), sealed)?
+        h
+    }
+    c.add_version(n, vid, label, hash, txt(old.media_type), sealed, o.comment, o.author, now, false)?
+    c.prune(n.id)?
+    c.finish(began)?
+    vid
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+/// The content of a version, or of the current one; `.None` for a file without content.
+pub fn Container.read(mut c: Container, file: Id, version: Option<Id>) -> Option<Vec<u8>> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let n = c.file(file)?
+    let out = match (match version {
+        .Some(v) => Option<Id>.Some(v),
+        .None => n.head,
+    }) {
+        .Some(id) => Option<Vec<u8>>.Some(c.read_blob(c.version_of(n, id)?)?),
+        .None => .None,
+    }
+    c.finish(began)?
+    out
+}
+
+pub fn Container.version_by_id(mut c: Container, id: Id) -> Version needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let v = c.version(id)?
+    c.finish(began)?
+    v
+}
+
+/// The versions of a file, oldest first.
+pub fn Container.versions_of(mut c: Container, file: Id) -> Vec<Version> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let _ = c.file(file)?
+    let out = c.versions("${VERSION_SELECT} WHERE v.node_id = ? ORDER BY v.created_at, v.id", [idv(file)])?
+    c.finish(began)?
+    out
+}
+
+/// The hash of a version's content as stored, and whether it is sealed.
+fn Container.blob_of(mut c: Container, v: Version) -> (Vec<u8>, bool) needs { Native } fails { Error } {
+    if v.size < 0 { fail err(.Corrupt, "content ${v.hash} has a negative size") }
+    let hash = unhex(v.hash)?
+    let .Some(row) = c.db.row("SELECT hash, size, compression, encryption FROM blobs WHERE hash = ?", [blob(hash)])? else { fail err(.Corrupt, "the content of version ${v.id.hex()} is missing") }
+    check_blob(row[0], row[1], row[2], row[3])?
+    if !(row[2] is .Null) { fail err(.UnsupportedVersion, "compressed content needs a newer version of this library") }
+    let sealed = !(row[3] is .Null)
+    if sealed && !c.unlocked() { fail err(.Locked, "the content is sealed and the container locked") }
+    (hash, sealed)
+}
+
+pub fn Container.open_chunk(c: Container, hash: [u8], seq: i64, data: [u8], sealed: bool) -> Vec<u8> fails { Error } {
+    if !sealed { return data.to_vec() }
+    c.unseal(chunk_context(hash, seq), data)?
+}
+
+/// The whole content of a version, checked against its hash.
+pub fn Container.read_blob(mut c: Container, v: Version) -> Vec<u8> needs { Native } fails { Error } {
+    let (hash, sealed) = c.blob_of(v)?
+    let h = c.hasher(sealed)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(if v.size > 0 { v.size.to_u64() } else { 0 })
+    let i = 0i64
+    for row in c.db.rows("SELECT seq, size, data FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", [blob(hash)])? {
+        let seq = row[0].int()?
+        let size = row[1].int()?
+        if sealed {
+            let data = c.open_chunk(hash, seq, row[2].bytes()?, true)?
+            if seq != i || data.len().to_i64() != size { fail err(.Corrupt, "chunk ${i} of ${v.hash} is damaged") }
+            h.update(data)
+            out.push_bytes(data)
+        } else {
+            // plain: hashed and appended from the row, without a copy
+            match row[2] {
+                .Blob(b) => {
+                    if seq != i || b.len().to_i64() != size { fail err(.Corrupt, "chunk ${i} of ${v.hash} is damaged") }
+                    h.update(b)
+                    out.push_bytes(b)
+                },
+                .Text(b) => {
+                    if seq != i || b.len().to_i64() != size { fail err(.Corrupt, "chunk ${i} of ${v.hash} is damaged") }
+                    h.update(b)
+                    out.push_bytes(b)
+                },
+                .Null => { if seq != i || size != 0 { fail err(.Corrupt, "chunk ${i} of ${v.hash} is damaged") } },
+                _ => { fail err(.Corrupt, "a value is not text or a BLOB") },
+            }
+        }
+        i = i + 1
+    }
+    if out.len().to_i64() != v.size || hex(h.digest()) != v.hash { fail err(.Corrupt, "content ${v.hash} does not match its hash") }
+    out
+}
+
+/// Reads a version's content chunk by chunk, each in a read transaction of
+/// its own; a whole read checks the content against its hash at the end.
+pub struct ContentReader {
+    priv hash: Vec<u8>
+    priv sealed: bool
+    priv sizes: Vec<i64>
+    priv start: i64
+    priv stop: i64
+    priv size: i64
+    priv expected: str
+    priv hashing: Option<Hasher>
+    priv seq: u64 = 0
+    priv offset: i64 = 0
+    priv read: i64 = 0
+    priv done: bool = false
+}
+
+/// A reader of a version (the current one by default) from start to end.
+pub fn Container.open_reader(mut c: Container, file: Id, version: Option<Id>, start: i64, end: Option<i64>) -> ContentReader needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let n = c.file(file)?
+    let id = match version {
+        .Some(v) => Option<Id>.Some(v),
+        .None => n.head,
+    }
+    let .Some(vid) = id else {
+        c.finish(began)?
+        // no content reads like empty content
+        if start != 0 { fail invalid_argument("start ${start} is not 0 for a file without content") }
+        if end is .Some(e) && e != 0 { fail invalid_argument("end ${e} is not 0 for a file without content") }
+        return ContentReader { hash: [], sealed: false, sizes: [], start: 0, stop: 0, size: 0, expected: "", hashing: .None, done: true }
+    }
+    let v = c.version_of(n, vid)?
+    let (hash, sealed) = c.blob_of(v)?
+    let sizes: Vec<i64> = []
+    for r in c.db.rows("SELECT size FROM blob_chunks WHERE blob_hash = ? ORDER BY seq", [blob(hash)])? { sizes.push(r[0].int()?) }
+    c.finish(began)?
+    let stop = end ?? v.size
+    if start < 0 || start > v.size { fail invalid_argument("start ${start} is not between 0 and ${v.size}") }
+    if stop < start || stop > v.size { fail invalid_argument("end ${stop} is not between ${start} and ${v.size}") }
+    // a whole read of empty content checks it too (stray chunks are damage),
+    // and an empty range still reads the chunk it lies in
+    let hashing = if start == 0 && stop == v.size { Option<Hasher>.Some(c.hasher(sealed)?) } else { Option<Hasher>.None }
+    ContentReader { hash, sealed, sizes, start, stop, size: v.size, expected: v.hash.clone(), hashing }
+}
+
+pub fn ContentReader.len(r: ContentReader) -> i64 { r.stop - r.start }
+
+/// The next piece of the range; `.None` at its end.
+pub fn ContentReader.next_chunk(mut r: ContentReader, mut c: Container) -> Option<Vec<u8>> needs { Native } fails { Error } {
+    while !r.done {
+        if r.seq >= r.sizes.len() || (r.hashing is .None && r.offset >= r.stop) {
+            r.finish()?
+            return .None
+        }
+        let seq = r.seq
+        let size = r.sizes[seq]
+        let from = r.offset
+        let end = from + size
+        let part: Option<Vec<u8>> = .None
+        if end > r.start && from < r.stop {
+            let data = r.chunk(mut c, seq.to_i64(), size)?
+            if r.hashing is .Some(_) {
+                let h = std.mem.replace(mut r.hashing, Option<Hasher>.None)
+                match h {
+                    .Some(x) => {
+                        let y = x
+                        y.update(data)
+                        r.hashing = .Some(y)
+                    }
+                    .None => {}
+                }
+            }
+            let a = if r.start > from { (r.start - from).to_u64() } else { 0u64 }
+            let b = if r.stop - from < size { (r.stop - from).to_u64() } else { size.to_u64() }
+            part = .Some(data[a..b].to_vec())
+        }
+        r.offset = end
+        r.read = r.read + size
+        r.seq = r.seq + 1
+        if part is .Some(_) { return part }
+    }
+    .None
+}
+
+fn ContentReader.chunk(r: ContentReader, mut c: Container, seq: i64, size: i64) -> Vec<u8> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let .Some(row) = c.db.row("SELECT data FROM blob_chunks WHERE blob_hash = ? AND seq = ?", [blob(r.hash), .Int(seq)])? else {
+        if !c.db.flag("SELECT EXISTS (SELECT 1 FROM blobs WHERE hash = ?)", [blob(r.hash)])? {
+            fail Error { kind: .ContentChanged, message: "the content changed while it was read" }
+        }
+        fail err(.Corrupt, "chunk ${seq} of ${r.expected} is missing")
+    }
+    if r.sealed && !c.unlocked() { fail err(.Locked, "the container is locked") }
+    let data = c.open_chunk(r.hash, seq, row[0].bytes()?, r.sealed)?
+    c.finish(began)?
+    if data.len().to_i64() != size { fail err(.Corrupt, "chunk ${seq} of ${r.expected} is damaged") }
+    data
+}
+
+fn ContentReader.finish(mut r: ContentReader) fails { Error } {
+    let h = std.mem.replace(mut r.hashing, Option<Hasher>.None)
+    r.done = true
+    match h {
+        .Some(x) => {
+            let y = x
+            if r.read != r.size || hex(y.digest()) != r.expected { fail err(.Corrupt, "content ${r.expected} does not match its hash") }
+        }
+        .None => {}
+    }
+}
+
+/// The rest of the range.
+pub fn ContentReader.read_all(mut r: ContentReader, mut c: Container) -> Vec<u8> needs { Native } fails { Error } {
+    let out: Vec<u8> = []
+    loop {
+        let .Some(p) = r.next_chunk(mut c)? else { break }
+        out.push_bytes(p)
+    }
+    out
+}
+
+/// The file create_file_with_content makes, before it exists: outside the
+/// trash (as its parent), writable, without versions.
+pub fn new_file_node(id: Id, parent: Id, name: str, sealed_name: bool, now: i64) -> Node {
+    Node { id, parent: .Some(parent), kind: .File, name: name.clone(), name_sealed: sealed_name, head: .None, is_writable: true, is_deletable: true, keep_copies: .Some(DEFAULT_KEEP_COPIES), change_count: 0, created_at: now, updated_at: now, changed_at: now, deleted_at: .None, name_mac: .None }
+}

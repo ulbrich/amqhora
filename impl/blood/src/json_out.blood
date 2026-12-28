@@ -1,0 +1,106 @@
+namespace amqhora
+
+// Writing JSON text: the canonical dump of the tests, and the canonical
+// form of an expected state (members sorted by key) to compare it with.
+
+/// A JSON string literal.
+pub fn json_str(s: str) -> str {
+    let out = "\""
+    let b = utf8(s)
+    let start = 0u64
+    for i in 0..b.len() {
+        let ch = b[i]
+        if ch == 0x22 || ch == 0x5c || ch < 0x20 {
+            out.push(std.text.from_utf8_lossy(b[start..i]))
+            if ch == 0x22 { out.push("\\\"") }
+            else if ch == 0x5c { out.push("\\\\") }
+            else if ch == 0x0a { out.push("\\n") }
+            else if ch == 0x09 { out.push("\\t") }
+            else if ch == 0x0d { out.push("\\r") }
+            else if ch == 0x08 { out.push("\\b") }
+            else if ch == 0x0c { out.push("\\f") }
+            else { out.push("\\u00${std.text.fmt_hex_u64(ch.to_u64(), 2)}") }
+            start = i + 1
+        }
+    }
+    out.push(std.text.from_utf8_lossy(b[start..]))
+    out.push("\"")
+    out
+}
+
+pub fn json_opt_str(s: Option<str>) -> str {
+    match s {
+        .Some(x) => json_str(x),
+        .None => "null",
+    }
+}
+
+pub fn json_opt_int(n: Option<i64>) -> str {
+    match n {
+        .Some(x) => "${x}",
+        .None => "null",
+    }
+}
+
+pub fn json_bool(b: bool) -> str { if b { "true" } else { "false" } }
+
+/// An object from members already in key order: `"key":value` each.
+pub fn json_object(members: [str]) -> str {
+    let out = "{"
+    for i in 0..members.len() {
+        if i > 0 { out.push(",") }
+        out.push(members[i])
+    }
+    out.push("}")
+    out
+}
+
+pub fn member(key: str, value: str) -> str { "${json_str(key)}:${value}" }
+
+pub fn json_array(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 { out.push(",") }
+        out.push(items[i])
+    }
+    out.push("]")
+    out
+}
+
+/// A JSON value as text with every object's members sorted by key, so that
+/// two equal values give the same text.
+pub fn canonical_json(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value } => json_bool(value),
+        .Number { value } => canonical_number(value.text),
+        .Str { value } => json_str(value),
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(canonical_json(items[i])) }
+            json_array(parts)
+        }
+        .Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() { order.push(i) }
+            let i = 1u64
+            while i < order.len() {
+                let j = i
+                while j > 0 && compare_utf8(keys[order[j]], keys[order[j - 1]]) is .Less {
+                    order.swap(j, j - 1)
+                    j = j - 1
+                }
+                i = i + 1
+            }
+            let parts: Vec<str> = []
+            for k in order { parts.push(member(keys[k], canonical_json(values[k]))) }
+            json_object(parts)
+        }
+    }
+}
+
+/// An integer as its plain decimal digits; other numbers as written.
+fn canonical_number(t: str) -> str {
+    let n = std.num.parse_i64(t) catch { _ => { return t.clone() } }
+    "${n}"
+}

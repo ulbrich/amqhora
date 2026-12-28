@@ -1,0 +1,231 @@
+namespace amqhora
+
+// Signatures (SPECIFICATION 2.10): Ed25519 signatures of one version or of
+// the whole container, over a payload in RFC 8785 canonical JSON.
+
+/// What verify says of a signature.
+@derive(Copy, Eq, Show)
+pub enum SignatureStatus {
+    Valid
+    /// A container signature whose files changed since.
+    Changed
+    /// A wrong signature, or a version payload that no longer matches.
+    Invalid
+}
+
+pub fn SignatureStatus.text(s: SignatureStatus) -> str {
+    match s {
+        .Valid => "valid",
+        .Changed => "changed",
+        .Invalid => "invalid",
+    }
+}
+
+/// An Ed25519 key that signs.
+pub struct Signer {
+    pub public_key: Vec<u8>
+    priv seed: Vec<u8>
+}
+
+/// A signer from a 32-byte private key (the seed of RFC 8032).
+pub fn ed25519_signer(private_key: [u8]) -> Signer fails { Error } {
+    if private_key.len() != 32 { fail invalid_argument("an Ed25519 private key has 32 bytes") }
+    Signer { public_key: ed25519_public_key(private_key), seed: private_key.to_vec() }
+}
+
+pub fn Signer.sign(s: Signer, message: [u8]) -> Vec<u8> { ed25519_sign(s.seed, message) }
+
+pub struct Signature {
+    pub id: Id
+    /// `.None` for a container signature.
+    pub version: Option<Id>
+    pub scheme: str
+    pub signer: str
+    pub public_key: Option<Vec<u8>>
+    pub payload: Vec<u8>
+    pub signature: Vec<u8>
+    pub created_at: i64
+}
+
+fn check_signer(signer: str) fails { Error } {
+    if utf8_len(signer) > MAX_CREATED_BY_BYTES { fail err(.InvalidText, "the signer's name is longer than ${MAX_CREATED_BY_BYTES} bytes") }
+}
+
+fn Container.has_text(mut c: Container, v: Version) -> bool needs { Native } fails { Error } {
+    c.db.flag("SELECT comment IS NOT NULL OR created_by IS NOT NULL FROM versions WHERE id = ?", [idv(v.id)])?
+}
+
+/// The payload of a version signature: its members sorted by name (RFC 8785).
+pub fn Container.version_payload(c: Container, v: Version) -> Vec<u8> fails { Error } {
+    version_payload_with(c.key, v)?
+}
+
+/// The payload of a version signature with the data key, if there is one.
+pub fn version_payload_with(data_key: Option<DataKey>, v: Version) -> Vec<u8> fails { Error } {
+    let m: Vec<str> = []
+    m.push(member("blob_hash", json_str(v.hash)))
+    for (key, text) in [("comment", v.comment.clone()), ("created_by", v.created_by.clone())] {
+        let .Some(t) = text else { continue }
+        if t == "" { continue }
+        if v.sealed {
+            let .Some(k) = data_key else { fail err(.Locked, "the container is locked") }
+            m.push(member("${key}_mac", json_str(hex(hmac_sha256(k.content, utf8(t))))))
+        } else {
+            m.push(member(key, json_str(t)))
+        }
+    }
+    m.push(member("created_at", "${v.created_at}"))
+    m.push(member("media_type", json_str(v.media_type)))
+    m.push(member("node_id", json_str(v.file.uuid())))
+    m.push(member("scope", json_str("version")))
+    m.push(member("size", "${v.size}"))
+    m.push(member("version_id", json_str(v.id.uuid())))
+    utf8(jcs_object(m))
+}
+
+/// Members already in the order of their names: "comment" < "comment_mac" < "created_at" < "created_by" …
+fn jcs_object(members: [str]) -> str {
+    let sorted = members.to_vec()
+    let i = 1u64
+    while i < sorted.len() {
+        let j = i
+        while j > 0 && compare_utf8(sorted[j], sorted[j - 1]) is .Less {
+            sorted.swap(j, j - 1)
+            j = j - 1
+        }
+        i = i + 1
+    }
+    let out = "{"
+    for k in 0..sorted.len() {
+        if k > 0 { out.push(",") }
+        out.push(sorted[k])
+    }
+    out.push("}")
+    out
+}
+
+fn Container.container_payload(mut c: Container, now: i64) -> Vec<u8> needs { Native } fails { Error } {
+    let files: Vec<str> = []
+    for r in c.db.rows("SELECT n.id, n.head_version_id, v.blob_hash FROM nodes n JOIN versions v ON v.id = n.head_version_id WHERE n.type = 'file' ORDER BY n.id", [])? {
+        let node = r[0].id()?
+        let head = r[1].id()?
+        if c.in_trash(node)? { continue }
+        files.push(jcs_object([member("blob_hash", json_str(hex(r[2].bytes()?))), member("node_id", json_str(node.uuid())), member("version_id", json_str(head.uuid()))]))
+    }
+    utf8(jcs_object([member("container_id", json_str(c.info.container_id.uuid())), member("files", json_array(files)), member("scope", json_str("container")), member("signed_at", "${now}")]))
+}
+
+fn Container.check_sign_version(mut c: Container, file: Id, version: Id, signer: str) -> Vec<u8> needs { Native } fails { Error } {
+    check_signer(signer)? // INVALID_TEXT
+    let n = c.file(file)? // NOT_FOUND, NOT_A_FILE
+    let v = c.version_of(n, version)? // NOT_FOUND
+    if v.deleted_at is .Some(_) { fail err(.InTrash, "version ${version.hex()} is in the trash") }
+    if v.sealed && c.has_text(v)? { c.require_key()? } // NOT_ENCRYPTED, LOCKED
+    c.version_payload(v)?
+}
+
+fn Container.sign_checks(mut c: Container, sid: Id, version: Option<Id>, file: Id, signer: str, now: i64) -> Vec<u8> needs { Native } fails { Error } {
+    c.check_new_id(sid)? // ID_TAKEN, HARD_DELETED
+    match version {
+        .Some(v) => c.check_sign_version(file, v, signer)?,
+        .None => {
+            check_signer(signer)? // INVALID_TEXT
+            c.container_payload(now)?
+        }
+    }
+}
+
+/// Signs in two transactions: the payload in a read one, the signature
+/// stored in a write one after the same checks gave the same payload.
+fn Container.sign_twice(mut c: Container, file: Id, version: Option<Id>, key: Signer, signer: str) -> Id needs { Native } fails { Error } {
+    c.enter()?
+    if key.public_key.len() != 32 { fail invalid_argument("the signing key is not an Ed25519 key") }
+    let began = c.begin(false)?
+    let sid = c.sources.next_id() catch { e => {
+        c.abort(began)
+        fail e
+    } }
+    let now = c.now()
+    let payload = c.sign_checks(sid, version, file, signer, now) catch { e => {
+        c.abort(began)
+        fail e
+    } }
+    c.finish(began)?
+    let sig = key.sign(payload)
+    if !ed25519_verify(key.public_key, payload, sig) { fail invalid_argument("the signer's signature does not verify with its public key") }
+    let began2 = c.begin(true)?
+    errdefer c.abort(began2)
+    let again = c.sign_checks(sid, version, file, signer, now)?
+    if again != payload { fail Error { kind: .SignedChanged, message: "the container changed while signing; sign again" } }
+    let scope = if version is .Some(_) { "version" } else { "container" }
+    let sv = if signer == "" { Val.Null } else { txt(signer) }
+    let _ = c.db.run("INSERT INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, created_at) VALUES (?, ?, ?, 'ed25519', ?, ?, ?, ?, ?)", [idv(sid), txt(scope), idv_opt(version), sv, blob(key.public_key), .Blob(payload), .Blob(sig), .Int(now)])?
+    c.finish(began2)?
+    sid
+}
+
+pub fn Container.sign_version(mut c: Container, file: Id, version: Id, key: Signer, signer: str) -> Id needs { Native } fails { Error } {
+    c.sign_twice(file, .Some(version), key, signer)?
+}
+
+pub fn Container.sign_container(mut c: Container, key: Signer, signer: str) -> Id needs { Native } fails { Error } {
+    c.sign_twice(Id.root(), .None, key, signer)?
+}
+
+fn Container.signature_rows(mut c: Container, where_sql: str, params: [Val]) -> Vec<Signature> needs { Native } fails { Error } {
+    let out: Vec<Signature> = []
+    for r in c.db.rows("SELECT id, CAST(scope AS BLOB) AS scope, version_id, CAST(scheme AS BLOB) AS scheme, CAST(signer AS BLOB) AS signer, public_key, payload, signature, created_at FROM signatures ${where_sql}", params)? {
+        check_signature(r[0], r[1], r[2], r[3], r[4], r[5], r[7])?
+        out.push(Signature {
+            id: r[0].id()?,
+            version: r[2].id_opt()?,
+            scheme: stored_text(r[3])?,
+            signer: if r[4] is .Null { "" } else { stored_text(r[4])? },
+            public_key: if r[5] is .Null { Option<Vec<u8>>.None } else { Option<Vec<u8>>.Some(r[5].bytes()?) },
+            payload: r[6].bytes()?,
+            signature: r[7].bytes()?,
+            created_at: r[8].int()?,
+        })
+    }
+    out
+}
+
+pub fn Container.verify(mut c: Container, id: Id) -> SignatureStatus needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let found = c.signature_rows("WHERE id = ?", [idv(id)])?
+    if found.len() == 0 { fail err(.NotFound, "no signature ${id.hex()}") }
+    let g = found[0]
+    let v: Option<Version> = .None
+    if g.version is .Some(vid) {
+        let x = c.version(vid)?
+        if x.sealed && c.has_text(x)? { c.require_key()? } // NOT_ENCRYPTED, LOCKED
+        v = .Some(x)
+    }
+    if g.scheme != "ed25519" { fail err(.UnsupportedVersion, "${g.scheme} signatures need a newer version of this library") }
+    let status = if !ed25519_verify(g.public_key ?? [], g.payload, g.signature) { SignatureStatus.Invalid } else {
+        match v {
+            .None => if c.container_payload(g.created_at)? == g.payload { SignatureStatus.Valid } else { SignatureStatus.Changed },
+            .Some(x) => if c.version_payload(x)? == g.payload { SignatureStatus.Valid } else { SignatureStatus.Invalid },
+        }
+    }
+    c.finish(began)?
+    status
+}
+
+pub fn Container.signatures(mut c: Container) -> Vec<Signature> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let out = c.signature_rows("ORDER BY created_at, id", [])?
+    c.finish(began)?
+    out
+}
+
+pub fn Container.signatures_of(mut c: Container, version: Id) -> Vec<Signature> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let _ = c.version(version)?
+    let out = c.signature_rows("WHERE version_id = ? ORDER BY created_at, id", [idv(version)])?
+    c.finish(began)?
+    out
+}

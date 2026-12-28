@@ -1,0 +1,462 @@
+namespace amqhora
+
+// An open container: the connection, its sources, the unlocked key, and
+// the helpers every operation shares (reading rows, the checks of IDs,
+// names, the trash and depth). Opening and creating are in open.blood; the
+// operations in tree.blood, content.blood and the files of their subject.
+
+/// What a node is.
+@derive(Copy, Eq, Show)
+pub enum NodeKind { Root, Folder, File }
+
+pub fn NodeKind.text(k: NodeKind) -> str {
+    match k {
+        .Root => "root",
+        .Folder => "folder",
+        .File => "file",
+    }
+}
+
+/// One entry of the tree: the root, a folder or a file.
+pub struct Node {
+    pub id: Id
+    /// `.None` only for the root.
+    pub parent: Option<Id>
+    pub kind: NodeKind
+    /// Empty for the root, and for a sealed name while the container is locked.
+    pub name: str
+    pub name_sealed: bool
+    /// Files only: the current version; `.None` while the file has no content.
+    pub head: Option<Id>
+    pub is_writable: bool
+    pub is_deletable: bool
+    /// Files only: previous versions kept per branch; `.None` keeps every version.
+    pub keep_copies: Option<i64>
+    /// Counts every change to this node; wraps from 2^63 - 1 to -2^63.
+    pub change_count: i64
+    /// Unix milliseconds, UTC.
+    pub created_at: i64
+    pub updated_at: i64
+    pub changed_at: i64
+    pub deleted_at: Option<i64>
+    /// The MAC of a sealed name, as stored.
+    pub name_mac: Option<Vec<u8>>
+}
+
+/// One version of a file. Once written, only `deleted_at` can change.
+pub struct Version {
+    pub id: Id
+    pub file: Id
+    pub parent: Option<Id>
+    /// Generated, like RCS: "1", "2", "2.1.1", …
+    pub label: str
+    /// SHA-256 of the content in hex; for sealed content an HMAC.
+    pub hash: str
+    pub size: i64
+    pub media_type: str
+    /// `.None` if none, and for a sealed comment while locked.
+    pub comment: Option<str>
+    pub created_by: Option<str>
+    pub created_at: i64
+    pub deleted_at: Option<i64>
+    /// Content, comment and author are encrypted.
+    pub sealed: bool
+}
+
+/// What the format records about a container (the table meta).
+pub struct Info {
+    pub container_id: Id
+    pub format_version: str
+    pub min_reader_version: str
+    pub created_at: i64
+    pub created_by: str
+    pub document_type: Option<str>
+    pub chunk_size: i64
+}
+
+pub fn Info.empty() -> Info {
+    Info { container_id: Id.root(), format_version: "", min_reader_version: "", created_at: 0, created_by: "", document_type: .None, chunk_size: 0 }
+}
+
+/// An open Amqhora container. Every operation runs in a transaction of its
+/// own; a failed one changes nothing. Close it when done.
+pub struct Container {
+    pub db: Db
+    /// The clock, IDs and random bytes; tests replace them.
+    pub sources: Sources
+    /// The file; `.None` in memory.
+    pub path: Option<str>
+    pub read_only: bool
+    pub full_sync: bool
+    pub info: Info
+    pub key: Option<DataKey> = .None
+    pub closed: bool = false
+    /// Set while the body of a read transaction runs.
+    pub reading: i64 = 0
+    /// On a read-only container, the search index in a temporary database.
+    pub search_index: Option<Db> = .None
+    /// The data_version the search index was current at, after this connection's last search.
+    pub search_trust: Option<i64> = .None
+    /// The number of the last stage of a streamed write.
+    pub stages: i64 = 0
+}
+
+/// The SQL assignment that counts one change of a node, wrapping instead of overflowing.
+pub const COUNT_CHANGE: str = "change_count = CASE change_count WHEN 9223372036854775807 THEN -9223372036854775807 - 1 ELSE change_count + 1 END"
+
+pub const NODE_SELECT: str = "SELECT id, parent_id, type, CAST(name AS BLOB) AS name, typeof(name) AS name_type, typeof(name) = 'blob' AS sealed, head_version_id, is_writable, is_deletable, keep_copies, change_count, created_at, updated_at, changed_at, deleted_at, name_mac FROM nodes"
+
+/// Joins blobs with LEFT JOIN, so that a missing blob shows as CORRUPT instead of a missing version.
+pub const VERSION_SELECT: str = "SELECT v.id, v.node_id, v.parent_id, CAST(v.version AS BLOB) AS version, v.blob_hash, b.size, CAST(v.media_type AS BLOB) AS media_type, CAST(v.comment AS BLOB) AS comment, typeof(v.comment) = 'blob' AS comment_sealed, CAST(v.created_by AS BLOB) AS created_by, typeof(v.created_by) = 'blob' AS created_by_sealed, v.created_at, v.deleted_at, b.encryption IS NOT NULL AS sealed, typeof(v.comment) AS comment_type, typeof(v.created_by) AS created_by_type, b.hash, b.compression, b.encryption FROM versions v LEFT JOIN blobs b ON b.hash = v.blob_hash"
+
+/// Text read as a BLOB that must be valid UTF-8 (R10): CORRUPT otherwise.
+pub fn stored_text(v: Val) -> str fails { Error } {
+    match v {
+        .Text(b) => utf8_or_corrupt(b)?,
+        .Blob(b) => utf8_or_corrupt(b)?,
+        .Null => "",
+        _ => { fail err(.Corrupt, "a value is not text") },
+    }
+}
+
+fn utf8_or_corrupt(b: [u8]) -> str fails { Error } {
+    std.text.from_utf8_slice(b) catch { _ => { fail err(.Corrupt, "stored text is not valid UTF-8") } }
+}
+
+/// The bytes of a text.
+pub fn utf8(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+// ---------------------------------------------------------------------------
+// Transactions
+
+/// Refused after close.
+pub fn Container.enter(c: Container) fails { Error } {
+    if c.closed { fail Error { kind: .Closed, message: "the container is closed" } }
+}
+
+/// Starts a transaction, BEGIN IMMEDIATE for a write; inside a read
+/// transaction a read joins it and a write is refused. Returns whether it
+/// started one, for `finish` and `abort`.
+pub fn Container.begin(mut c: Container, write: bool) -> bool needs { Native } fails { Error } {
+    c.enter()?
+    if c.reading > 0 {
+        if write { fail invalid_argument("a read transaction cannot write") }
+        return false
+    }
+    // cached statements: sqlite3_exec would compile them on every call
+    let _ = c.db.run(if write { "BEGIN IMMEDIATE" } else { "BEGIN DEFERRED" }, [])?
+    c.drop_stale_key() catch { e => {
+        c.abort(true)
+        fail e
+    } }
+    true
+}
+
+/// Commits what `begin` started.
+pub fn Container.finish(mut c: Container, began: bool) needs { Native } fails { Error } {
+    if !began { return }
+    let _ = c.db.run("COMMIT", []) catch { e => {
+        c.abort(true)
+        fail e
+    } }
+}
+
+/// Rolls back what `begin` started, if it is still open.
+pub fn Container.abort(mut c: Container, began: bool) needs { Native } {
+    if began && c.db.in_transaction() { let _ = c.db.run("ROLLBACK", []) catch { _ => 0i64 } }
+}
+
+/// Unix milliseconds of the clock.
+pub fn Container.now(mut c: Container) -> i64 needs { Native } {
+    c.sources.now()
+}
+
+/// Forgets the data key if no wrapping holds it any more: another connection rekeyed.
+pub fn Container.drop_stale_key(mut c: Container) needs { Native } fails { Error } {
+    let .Some(k) = c.key else { return }
+    if !c.db.flag("SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE key_id = ?)", [blob(k.id)])? {
+        c.lock_key()
+    }
+}
+
+/// Wipes and forgets the data key.
+pub fn Container.lock_key(mut c: Container) {
+    let old = std.mem.replace(mut c.key, Option<DataKey>.None)
+    match old {
+        .Some(k) => {
+            let w = k
+            w.wipe()
+        }
+        .None => {}
+    }
+}
+
+pub fn Container.unlocked(c: Container) -> bool { c.key is .Some(_) }
+
+// ---------------------------------------------------------------------------
+// Rows
+
+/// The nodes a query on NODE_SELECT gives.
+pub fn Container.nodes(mut c: Container, sql: str, params: [Val]) -> Vec<Node> needs { Native } fails { Error } {
+    let rows = c.db.rows(sql, params)?
+    let out: Vec<Node> = Vec.with_capacity<Node>(rows.len())
+    for r in rows { out.push(c.node_row(r)?) }
+    out
+}
+
+pub fn Container.node_row(c: Container, r: [Val]) -> Node fails { Error } {
+    check_node(r[0], r[1], r[2], r[3], r[4], r[15], r[6], r[7], r[8], r[9], r[14])?
+    let sealed = r[5].truthy()
+    let id = r[0].id()?
+    let name = if sealed { c.open_name(id, r[3].bytes()?)? } else { stored_text(r[3])? }
+    let kt = stored_text(r[2])?
+    let kind = if kt == "root" { NodeKind.Root } else if kt == "folder" { NodeKind.Folder } else { NodeKind.File }
+    let mac = match r[15] {
+        .Blob(b) => Option<Vec<u8>>.Some(b.clone()),
+        _ => Option<Vec<u8>>.None,
+    }
+    Node {
+        id,
+        parent: r[1].id_opt()?,
+        kind,
+        name,
+        name_sealed: sealed,
+        head: r[6].id_opt()?,
+        is_writable: r[7].int()? != 0,
+        is_deletable: r[8].int()? != 0,
+        keep_copies: r[9].int_opt()?,
+        change_count: r[10].int()?,
+        created_at: r[11].int()?,
+        updated_at: r[12].int()?,
+        changed_at: r[13].int()?,
+        deleted_at: r[14].int_opt()?,
+        name_mac: mac,
+    }
+}
+
+/// A sealed name: empty while locked; opened and checked as a name while unlocked.
+pub fn Container.open_name(c: Container, id: Id, stored: [u8]) -> str fails { Error } {
+    if !c.unlocked() { return "" }
+    let name = c.unseal_text(seal_context("nodes.name", id.bytes()), stored)?
+    if !is_valid_name(name) { fail err(.Corrupt, "a sealed name is not a valid name") }
+    name
+}
+
+/// Seals a value with the data key and a nonce from the random source.
+pub fn Container.seal(mut c: Container, context: [u8], plain: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    let .Some(k) = c.key else { fail err(.Locked, "the container is locked") }
+    let nonce = c.sources.random_bytes(NONCE_SIZE)?
+    seal_with(nonce, k.seal, k.id, context, plain)
+}
+
+/// Opens a value sealed with the data key: LOCKED without it, CORRUPT if it does not open.
+pub fn Container.unseal(c: Container, context: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    let .Some(k) = c.key else { fail err(.Locked, "the container is locked") }
+    let .Some(plain) = unseal_with(k.seal, k.id, context, sealed) else { fail err(.Corrupt, "a sealed value does not open") }
+    plain
+}
+
+/// Opens sealed text: CORRUPT unless it opens to valid UTF-8.
+pub fn Container.unseal_text(c: Container, context: [u8], sealed: [u8]) -> str fails { Error } {
+    let b = c.unseal(context, sealed)?
+    std.text.from_utf8(b) catch { _ => { fail err(.Corrupt, "sealed text is not valid UTF-8") } }
+}
+
+/// Text for a column of a row: NULL if empty, sealed, or as it is.
+pub fn Container.seal_text(mut c: Container, sealed: bool, context: [u8], text: str) -> Val needs { Native } fails { Error } {
+    if text == "" { return .Null }
+    if !sealed { return txt(text) }
+    .Blob(c.seal(context, utf8(text))?)
+}
+
+/// The versions a query on VERSION_SELECT gives.
+pub fn Container.versions(mut c: Container, sql: str, params: [Val]) -> Vec<Version> needs { Native } fails { Error } {
+    let rows = c.db.rows(sql, params)?
+    let out: Vec<Version> = Vec.with_capacity<Version>(rows.len())
+    for r in rows { out.push(c.version_row(r)?) }
+    out
+}
+
+pub fn Container.version_row(c: Container, r: [Val]) -> Version fails { Error } {
+    let id = r[0].id()?
+    if r[5] is .Null { fail err(.Corrupt, "the content of version ${id.hex()} is missing") }
+    check_version(r[0], r[1], r[2], r[3], r[4], r[6], r[7], r[14], r[9], r[15])?
+    check_blob(r[16], r[5], r[17], r[18])?
+    let comment = c.version_text(r[7], r[8].truthy(), "versions.comment", id)?
+    let created_by = c.version_text(r[9], r[10].truthy(), "versions.created_by", id)?
+    Version {
+        id,
+        file: r[1].id()?,
+        parent: r[2].id_opt()?,
+        label: stored_text(r[3])?,
+        hash: hex(r[4].bytes()?),
+        size: r[5].int()?,
+        media_type: stored_text(r[6])?,
+        comment,
+        created_by,
+        created_at: r[11].int()?,
+        deleted_at: r[12].int_opt()?,
+        sealed: r[13].truthy(),
+    }
+}
+
+fn Container.version_text(c: Container, v: Val, sealed: bool, column: str, id: Id) -> Option<str> fails { Error } {
+    if v is .Null { return .None }
+    if sealed {
+        if !c.unlocked() { return .None }
+        return .Some(c.unseal_text(seal_context(column, id.bytes()), v.bytes()?)?)
+    }
+    .Some(stored_text(v)?)
+}
+
+/// The node with this ID, also in the trash; NOT_FOUND otherwise.
+pub fn Container.existing(mut c: Container, id: Id) -> Node needs { Native } fails { Error } {
+    let found = c.nodes("${NODE_SELECT} WHERE id = ?", [idv(id)])?
+    if found.len() == 0 { fail err(.NotFound, "no node ${id.hex()}") }
+    found[0].clone()
+}
+
+/// The first checks of every content operation: the node exists and is a file.
+pub fn Container.file(mut c: Container, id: Id) -> Node needs { Native } fails { Error } {
+    let n = c.existing(id)?
+    if n.kind != .File { fail err(.NotAFile, "node ${id.hex()} is not a file") }
+    n
+}
+
+pub fn Container.version(mut c: Container, id: Id) -> Version needs { Native } fails { Error } {
+    let found = c.versions("${VERSION_SELECT} WHERE v.id = ?", [idv(id)])?
+    if found.len() == 0 { fail err(.NotFound, "no version ${id.hex()}") }
+    found[0].clone()
+}
+
+/// The version `id` of the file n; NOT_FOUND for another file's.
+pub fn Container.version_of(mut c: Container, n: Node, id: Id) -> Version needs { Native } fails { Error } {
+    let v = c.version(id)?
+    if v.file != n.id { fail err(.NotFound, "no version ${id.hex()} of ${n.id.hex()}") }
+    v
+}
+
+/// The last checks of every content change: outside the trash and writable.
+pub fn Container.check_writable(mut c: Container, n: Node) needs { Native } fails { Error } {
+    if c.in_trash(n.id)? { fail err(.InTrash, "the file is in the trash") }
+    if !n.is_writable { fail err(.NotWritable, "file ${n.id.hex()} is read-only") }
+}
+
+/// ID_TAKEN, then HARD_DELETED.
+pub fn Container.check_new_id(mut c: Container, id: Id) needs { Native } fails { Error } {
+    if c.db.flag("SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1) OR EXISTS (SELECT 1 FROM versions WHERE id = ?1) OR EXISTS (SELECT 1 FROM signatures WHERE id = ?1) OR EXISTS (SELECT 1 FROM encryption_keys WHERE id = ?1)", [idv(id)])? {
+        fail err(.IdTaken, "ID ${id.hex()} is in use")
+    }
+    if c.db.flag("SELECT EXISTS (SELECT 1 FROM tombstones WHERE id = ?)", [idv(id)])? {
+        fail err(.HardDeleted, "ID ${id.hex()} was hard-deleted")
+    }
+}
+
+/// Whether the node is soft-deleted itself or inside a soft-deleted folder.
+pub fn Container.in_trash(mut c: Container, id: Id) -> bool needs { Native } fails { Error } {
+    c.db.flag("WITH RECURSIVE up(id) AS (SELECT ? UNION SELECT n.parent_id FROM nodes n JOIN up ON n.id = up.id WHERE n.parent_id IS NOT NULL) SELECT EXISTS (SELECT 1 FROM up JOIN nodes n ON n.id = up.id WHERE n.deleted_at IS NOT NULL)", [idv(id)])?
+}
+
+/// Whether the node or anything below it, also in the trash, is protected.
+pub fn Container.subtree_has_non_deletable(mut c: Container, id: Id) -> bool needs { Native } fails { Error } {
+    c.db.flag("WITH RECURSIVE down(id) AS (SELECT ? UNION SELECT n.id FROM nodes n JOIN down ON n.parent_id = down.id) SELECT EXISTS (SELECT 1 FROM down JOIN nodes n ON n.id = down.id WHERE n.is_deletable = 0)", [idv(id)])?
+}
+
+/// Whether `id` is `target` or one of its ancestors.
+pub fn Container.is_ancestor_or_self(mut c: Container, id: Id, target: Id) -> bool needs { Native } fails { Error } {
+    c.db.flag("WITH RECURSIVE up(id) AS (SELECT ?1 UNION SELECT n.parent_id FROM nodes n JOIN up ON n.id = up.id WHERE n.parent_id IS NOT NULL) SELECT EXISTS (SELECT 1 FROM up WHERE id = ?2)", [idv(target), idv(id)])?
+}
+
+/// How many ancestors `id` has; counting stops past MAX_DEPTH.
+pub fn Container.depth(mut c: Container, id: Id) -> i64 needs { Native } fails { Error } {
+    c.db.int("WITH RECURSIVE up(id, depth) AS (SELECT ?, 0 UNION ALL SELECT n.parent_id, up.depth + 1 FROM nodes n JOIN up ON n.id = up.id WHERE n.parent_id IS NOT NULL AND up.depth <= ?) SELECT max(depth) FROM up", [idv(id), .Int(MAX_DEPTH)])?
+}
+
+/// How many levels the subtree of `id` reaches below it; counting stops past MAX_DEPTH.
+pub fn Container.height(mut c: Container, id: Id) -> i64 needs { Native } fails { Error } {
+    c.db.int("WITH RECURSIVE down(id, depth) AS (SELECT ?, 0 UNION ALL SELECT n.id, down.depth + 1 FROM nodes n JOIN down ON n.parent_id = down.id WHERE down.depth <= ?) SELECT max(depth) FROM down", [idv(id), .Int(MAX_DEPTH)])?
+}
+
+/// NESTED_TOO_DEEP: the node moved (`.None` for a new one), with everything below it, fits inside `into`.
+pub fn Container.check_depth(mut c: Container, into: Id, moved: Option<Id>) needs { Native } fails { Error } {
+    let d = c.depth(into)?
+    let h = match moved {
+        .Some(m) => c.height(m)?,
+        .None => 0,
+    }
+    if d + 1 + h > MAX_DEPTH { fail err(.NestedTooDeep, "more than ${MAX_DEPTH} levels deep") }
+}
+
+/// Whether a node in `parent` that is not soft-deleted, other than
+/// `except`, has the plain name or, sealed, the MAC.
+pub fn Container.name_taken(mut c: Container, parent: Id, plain: Option<str>, mac: Option<Vec<u8>>, except: Id) -> bool needs { Native } fails { Error } {
+    let m = match mac {
+        .Some(b) => blob(b),
+        .None => Val.Null,
+    }
+    c.db.flag("SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND id <> ? AND ((typeof(name) = 'text' AND name = ?) OR name_mac = ?))", [idv(parent), idv(except), txt_opt(plain), m])?
+}
+
+/// What name_taken compares for a node's own name.
+pub fn Container.own_name(c: Container, n: Node) -> (Option<str>, Option<Vec<u8>>) {
+    if !n.name_sealed { return (.Some(n.name.clone()), c.name_mac(n.name)) }
+    if !c.unlocked() { return (.None, n.name_mac.clone()) }
+    (.Some(n.name.clone()), n.name_mac.clone())
+}
+
+/// Requires the key to seal a name (`seal`), or to compare a name that is
+/// sealed (or not, `sealed`) with the names in `parent`, when one there,
+/// other than `except` and not soft-deleted, is of the other kind.
+pub fn Container.key_for_name(mut c: Container, seal: bool, parent: Id, sealed: bool, except: Id) needs { Native } fails { Error } {
+    if !seal {
+        let mixed = c.db.flag("SELECT EXISTS (SELECT 1 FROM nodes WHERE parent_id = ? AND deleted_at IS NULL AND id <> ? AND (typeof(name) = 'blob') <> ?)", [idv(parent), idv(except), flag(sealed)])?
+        if !mixed { return }
+    }
+    c.require_key()?
+}
+
+/// NOT_ENCRYPTED without any key, then LOCKED without the data key.
+pub fn Container.require_key(mut c: Container) needs { Native } fails { Error } {
+    if c.unlocked() { return }
+    if !c.encrypted()? { fail err(.NotEncrypted, "the container has no key") }
+    fail err(.Locked, "the container is locked")
+}
+
+/// The MAC of a name with the name MAC key; `.None` while locked.
+pub fn Container.name_mac(c: Container, name: str) -> Option<Vec<u8>> {
+    match c.key {
+        .Some(k) => .Some(hmac_sha256(k.name, utf8(name))),
+        .None => .None,
+    }
+}
+
+/// The name and name_mac columns of a node's name; sealing draws a nonce.
+pub fn Container.stored_name(mut c: Container, id: Id, name: str, sealed: bool) -> (Val, Val) needs { Native } fails { Error } {
+    if !sealed { return (txt(name), .Null) }
+    let v = c.seal(seal_context("nodes.name", id.bytes()), utf8(name))?
+    let mac = match c.name_mac(name) {
+        .Some(m) => Val.Blob(m),
+        .None => Val.Null,
+    }
+    (.Blob(v), mac)
+}
+
+/// Whether the container has a password or key.
+pub fn Container.encrypted(mut c: Container) -> bool needs { Native } fails { Error } {
+    c.db.flag("SELECT EXISTS (SELECT 1 FROM encryption_keys)", [])?
+}
+
+/// Changes columns of one node and counts the change; params end before the ID.
+pub fn Container.modify(mut c: Container, id: Id, assignments: str, params: [Val]) needs { Native } fails { Error } {
+    let all: Vec<Val> = []
+    for p in params { all.push(p.clone_val()) }
+    all.push(idv(id))
+    let _ = c.db.run("UPDATE nodes SET ${assignments}, ${COUNT_CHANGE} WHERE id = ?", all)?
+}
+
+/// The IDs in the first column of a query's rows.
+pub fn Container.select_ids(mut c: Container, sql: str, params: [Val]) -> Vec<Id> needs { Native } fails { Error } {
+    let out: Vec<Id> = []
+    for r in c.db.rows(sql, params)? { out.push(r[0].id()?) }
+    out
+}

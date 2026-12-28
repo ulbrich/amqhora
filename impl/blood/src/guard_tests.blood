@@ -1,0 +1,427 @@
+namespace amqhora
+
+// The callback of a write and the app's own connection: the line every
+// library draws around the statements of the callback (the cases of Rust's
+// tests/streaming.rs and TypeScript's test/guard.test.ts).
+
+struct GuardFixture {
+    c: Container
+    app: AppConnection
+    file: Id
+    path: str
+}
+
+fn guard_fixture(setup: str) -> GuardFixture needs { Native, std.sys.Host } fails { Error } {
+    let path = temp_path("guard.amqhora")
+    let c = Container.create(path, CreateOptions {})?
+    let app = c.open_app_connection(false)?
+    if setup.len() > 0 { app.exec(setup)? }
+    let file = c.create_file(Id.root(), "a")?
+    GuardFixture { c, app, file, path }
+}
+
+fn GuardFixture.done(mut g: GuardFixture) needs { Native } {
+    g.app.close()
+    g.c.close()
+    let _ = Native.remove(utf8(g.path))
+}
+
+fn plain_text() -> VersionOptions { VersionOptions { media_type: .Some("text/plain") } }
+
+/// The first column of the first row, as text ("" for NULL).
+fn GuardFixture.one(mut g: GuardFixture, sql: str) -> str needs { Native } fails { Error } {
+    match g.app.value(sql, [])? {
+        .Null => "",
+        .Int(n) => "${n}",
+        .Text(b) => std.text.from_utf8_lossy(b),
+        _ => "?",
+    }
+}
+
+fn GuardFixture.state(mut g: GuardFixture) -> str needs { Native } fails { Error } {
+    let rows = g.one("SELECT group_concat(v, ',') FROM (SELECT v FROM x_t ORDER BY k)")?
+    "${rows}, ${g.one("SELECT count(*) FROM versions")?} versions, ${g.one("SELECT count(*) FROM nodes")?} nodes"
+}
+
+/// Writes with a callback that runs one statement, failing on its error or
+/// (ignore) carrying on; the write's outcome: "ok" or the error's name.
+fn GuardFixture.attempt(mut g: GuardFixture, sql: str, values: [Val], ignore: bool) -> str needs { Native } {
+    let file = g.file
+    try {
+        let _ = g.c.write_with(file, utf8("x"), plain_text()) { tx =>
+            if ignore {
+                let _ = tx.execute(sql, values) catch { _ => 0i64 }
+            } else {
+                let _ = tx.execute(sql, values)?
+            }
+        }?
+        "ok"
+    } catch { e => e.name() }
+}
+
+test "the statements of a write's callback are guarded" {
+    provide { Native, std.sys.Host } {
+        let g = guard_fixture("CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT UNIQUE); CREATE VIRTUAL TABLE x_f USING fts5(a);")?
+        g.c.set_keep_copies(g.file, .Some(0))?
+        let _ = g.c.search("a", 10)?
+        let accepted = [
+            "INSERT INTO x_t(v) VALUES ('p')",
+            "UPDATE x_t SET v='q' WHERE v='p'",
+            "DELETE FROM x_t WHERE v='q'",
+            "INSERT INTO x_t(v) SELECT name FROM nodes WHERE name IS NOT NULL LIMIT 1",
+            "SELECT count(*) FROM versions",
+            " \u{0b}SELECT count(*) FROM versions",
+            "WITH a(n) AS (SELECT 'w') INSERT INTO x_t(v) SELECT n FROM a",
+            "INSERT INTO x_t(v) VALUES ('r') RETURNING k",
+        ]
+        for sql in accepted { assert g.attempt(sql, [], false) == "ok" }
+        assert g.state()? == ",w,r, 1 versions, 2 nodes"
+        let before = g.state()?
+        let refused = [
+            "DELETE FROM nodes",
+            "WITH a(n) AS (SELECT 1) DELETE FROM nodes",
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) INSERT INTO x_t(v) SELECT n FROM c",
+            "WITH c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<3) INSERT INTO x_t(v) SELECT n FROM c",
+            "SELECT * FROM cache_search_data",
+            "DELETE FROM cache_search_docsize",
+            "SELECT rowid FROM cache_search WHERE cache_search MATCH 'a'",
+            "INSERT INTO x_f(x_f) VALUES ('rebuild')",
+            "INSERT INTO x_f VALUES ('a')",
+            "SELECT * FROM x_f",
+            "SELECT * FROM pragma_table_info('nodes')",
+            "PRAGMA user_version",
+            "INSERT INTO x_t(v) VALUES ('a'); INSERT INTO x_t(v) VALUES ('b')",
+            "ATTACH ':memory:' AS m",
+            "BEGIN",
+            "SAVEPOINT s",
+            "CREATE TABLE x_new(a)",
+            "EXPLAIN INSERT INTO x_t(v) VALUES ('e')",
+            "EXPLAIN SELECT * FROM x_t",
+            "explain query plan SELECT * FROM x_t",
+            "VACUUM",
+            " -- a comment\n/* another */ ;vacuum main",
+            " \u{0b}VACUUM",
+            "\t\u{0b} vacuum main",
+            " \u{0b}EXPLAIN SELECT * FROM x_t",
+            "\n\u{0b}EXPLAIN QUERY PLAN SELECT * FROM x_t",
+            "SELECT * FROM temp.sqlite_schema",
+            "SELECT * FROM trash",
+            "SELECT * FROM live_nodes",
+            "UPDATE sqlite_sequence SET seq = 100",
+        ]
+        for sql in refused {
+            for ignore in [false, true] {
+                let got = g.attempt(sql, [], ignore)
+                if got != "INVALID_ARGUMENT" { dbg("${sql} (ignored: ${ignore}): ${got}") }
+                assert got == "INVALID_ARGUMENT"
+                assert g.state()? == before
+            }
+        }
+        let _ = g.c.write(g.file, utf8("after"), plain_text())?
+        g.done()
+    }
+}
+
+test "a write's callback runs exactly one statement" {
+    provide { Native, std.sys.Host } {
+        let g = guard_fixture("CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT)")?
+        g.c.set_keep_copies(g.file, .None)?
+        assert g.attempt("INSERT INTO x_t(v) VALUES ('a');", [], false) == "ok"
+        assert g.attempt("INSERT INTO x_t(v) VALUES ('b') ; -- done\n /* really; */ \t\u{0c}\r\n", [], false) == "ok"
+        assert g.attempt("INSERT INTO x_t(v) VALUES (';')", [], false) == "ok"
+        assert g.attempt("INSERT INTO \"x_t\"(v) VALUES ('c') -- a comment; with a semicolon", [], false) == "ok"
+        assert g.attempt("INSERT INTO [x_t](v) VALUES ('d'); /* a comment to the end", [], false) == "ok"
+        assert g.attempt("INSERT INTO x_t(v) VALUES (?)", [txt("e")], false) == "ok"
+        assert g.attempt("INSERT INTO x_t(v) VALUES (?2 || ?1)", [txt("g"), txt("f")], false) == "ok"
+        assert g.attempt("INSERT INTO x_t(v) VALUES (?1 || ?1)", [txt("h")], false) == "ok"
+        assert g.attempt("INSERT INTO x_t(v) VALUES (?3 || CAST(x'3b3b' AS TEXT) || ?) ;", [txt("x"), txt("y"), txt("i"), txt("z")], false) == "ok"
+        assert g.attempt(" \u{0b}\t\u{0b}INSERT INTO x_t(v) VALUES ('j')", [], false) == "ok"
+        assert g.attempt(" -- comment\n\u{0b} INSERT INTO x_t(v) VALUES ('k')", [], false) == "ok"
+        assert g.state()? == "a,b,;,c,d,e,fg,hh,i;;z,j,k, 11 versions, 2 nodes"
+        let before = g.state()?
+        let refused = [
+            ";INSERT INTO x_t(v) VALUES ('semi')",
+            "  ; SELECT 1",
+            "/* first */ -- then\n;INSERT INTO x_t(v) VALUES ('semi')",
+            ";",
+            "",
+            " -- nothing\n",
+            "INSERT INTO x_t(v) VALUES ('nul')\u{0}",
+            "INSERT INTO x_t(v) VALUES ('nul');\u{0}",
+            "INSERT INTO x_t(v) VALUES ('nul')\u{0}; DELETE FROM x_t",
+            "INSERT INTO x_t(v) VALUES ('nul\u{0}')",
+            "INSERT INTO x_t(v) VALUES ('one'); INSERT INTO x_t(v) VALUES ('two')",
+            "INSERT INTO x_t(v) VALUES ('one');;",
+            "INSERT INTO x_t(v) VALUES ('one'); x",
+            "INSERT INTO x_t(v) VALUES ('one');\u{0b}",
+            "INSERT INTO x_t(v) VALUES ('one'); \u{0b}",
+            "\u{0b}INSERT INTO x_t(v) VALUES ('one')",
+            "/* a */\u{0b}INSERT INTO x_t(v) VALUES ('one')",
+            " \u{0b}; INSERT INTO x_t(v) VALUES ('one')",
+            "INSERT INTO x_t(v) VALUES ('one'); SELECT * FROM x_missing",
+            "INSERT INTO x_t(v) VALUES ('one'); PRAGMA foreign_keys = OFF",
+            "INSERT INTO x_t(v) VALUES ('one'); (",
+        ]
+        for sql in refused {
+            for ignore in [false, true] {
+                let got = g.attempt(sql, [], ignore)
+                if got != "INVALID_ARGUMENT" { dbg("${sql} (ignored: ${ignore}): ${got}") }
+                assert got == "INVALID_ARGUMENT"
+                assert g.state()? == before
+            }
+        }
+        g.done()
+    }
+}
+
+test "a write's callback takes positional values only, exactly as many as asked for" {
+    provide { Native, std.sys.Host } {
+        let g = guard_fixture("CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT)")?
+        g.c.set_keep_copies(g.file, .None)?
+        let one = "INSERT INTO x_t(v) VALUES (?)"
+        let two = "INSERT INTO x_t(v) VALUES (?1 || ?2)"
+        assert g.attempt(one, [txt("a")], false) == "ok"
+        assert g.attempt(two, [txt("b"), .Int(1)], false) == "ok"
+        assert g.attempt(two, [txt("d"), blob(utf8("e"))], false) == "ok"
+        assert g.attempt(two, [txt("f"), .Null], false) == "ok"
+        assert g.attempt("INSERT INTO x_t(v) VALUES ('g')", [], false) == "ok"
+        assert g.state()? == "a,b1,de,g, 5 versions, 2 nodes"
+        let before = g.state()?
+        let refused: Vec<(str, Vec<Val>)> = [
+            ("INSERT INTO x_t(v) VALUES (:a)", [txt("one")]),
+            ("INSERT INTO x_t(v) VALUES (@a)", [txt("one")]),
+            ("INSERT INTO x_t(v) VALUES ($$a)", [txt("one")]),
+            ("INSERT INTO x_t(v) VALUES (#a)", [txt("one")]),
+            ("INSERT INTO x_t(v) VALUES ($$a::b)", [txt("one")]),
+            ("INSERT INTO x_t(v) VALUES ($$a(x))", [txt("one")]),
+            ("INSERT INTO x_t(v) VALUES ($$a(;) || ';')", [txt("one")]),
+            ("INSERT INTO x_t(v) VALUES (?1 || :a)", [txt("one"), txt("two")]),
+            (two.clone(), [txt("one")]),
+            (one.clone(), [txt("one"), txt("two")]),
+            (one.clone(), []),
+            ("INSERT INTO x_t(v) VALUES (?2)", [txt("one")]),
+            (one, [Val.Text([0x61, 0xff])]),
+        ]
+        for r in refused {
+            let (sql, values) = r
+            for ignore in [false, true] {
+                let got = g.attempt(sql, values, ignore)
+                if got != "INVALID_ARGUMENT" { dbg("${sql} (ignored: ${ignore}): ${got}") }
+                assert got == "INVALID_ARGUMENT"
+                assert g.state()? == before
+            }
+        }
+        g.done()
+    }
+}
+
+test "a statement of the callback that fails fails the whole write with its error" {
+    provide { Native, std.sys.Host } {
+        let g = guard_fixture("CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT UNIQUE); INSERT INTO x_t VALUES (1, 'a'); CREATE TRIGGER x_t_boom BEFORE INSERT ON x_t WHEN NEW.v = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END")?
+        let file = g.file
+        let failing: Vec<(str, i32)> = [("INSERT INTO x_t(v) VALUES ('a')", 2067), ("INSERT INTO x_t VALUES (1, 'z')", 1555), ("INSERT INTO x_t(v) VALUES ('boom')", 1811)]
+        for f in failing {
+            let (sql, code) = f
+            let before = g.c.dump()?
+            for kind in 0..4u64 {
+                // 0: passed on with ?; 1: caught, then a later statement; 2: caught, then a later
+                // set_keep_copies; 3: a streamed write, passed on
+                let r = try {
+                    if kind == 3 {
+                        let _ = g.c.write_from_with(file, [utf8("x")], plain_text()) { tx =>
+                            let _ = tx.execute("INSERT INTO x_t(v) VALUES ('b')", [])?
+                            let _ = tx.execute(sql, [])?
+                        }?
+                    } else {
+                        let _ = g.c.write_with(file, utf8("x"), plain_text()) { tx =>
+                            let _ = tx.execute("INSERT INTO x_t(v) VALUES ('b')", [])?
+                            if kind == 0 {
+                                let _ = tx.execute(sql, [])?
+                            } else {
+                                let _ = tx.execute(sql, []) catch { _ => 0i64 }
+                                // refused after the failed statement, and not passed on
+                                if kind == 1 { let _ = tx.execute("INSERT INTO x_t(v) VALUES ('c')", []) catch { e => { assert e.kind is .InvalidArgument
+                                    0i64 } } }
+                                if kind == 2 { tx.set_keep_copies(file, .Some(7)) catch { e => { assert e.kind is .InvalidArgument } } }
+                            }
+                        }?
+                    }
+                    Kind.InvalidArgument
+                } catch { e => e.kind }
+                if r != Kind.Sqlite(code) { dbg("${sql}, way ${kind}: ${r}") }
+                assert r == Kind.Sqlite(code)
+                assert g.c.dump()? == before
+                assert g.one("SELECT group_concat(v, ',') FROM (SELECT v FROM x_t ORDER BY k)")? == "a"
+            }
+        }
+        // a failing statement that ON CONFLICT DO NOTHING keeps from failing
+        let changed = -1i64
+        let _ = g.c.write_with(file, utf8("y"), plain_text()) { tx =>
+            changed = tx.execute("INSERT INTO x_t(v) VALUES ('a') ON CONFLICT DO NOTHING", [])?
+            let _ = tx.execute("INSERT INTO x_t(v) VALUES ('ok')", [])?
+        }?
+        assert changed == 0
+        assert g.one("SELECT group_concat(v, ',') FROM (SELECT v FROM x_t ORDER BY k)")? == "a,ok"
+        g.done()
+    }
+}
+
+test "after SQLite rolled back, the callback can do nothing more" {
+    provide { Native, std.sys.Host } {
+        let g = guard_fixture("CREATE TABLE x_t (v TEXT UNIQUE); INSERT INTO x_t VALUES ('a')")?
+        let file = g.file
+        let keep = g.c.node(file)?.keep_copies
+        let r = try {
+            let _ = g.c.write_with(file, utf8("x"), plain_text()) { tx =>
+                let _ = tx.execute("INSERT OR ROLLBACK INTO x_t VALUES ('a')", []) catch { _ => 0i64 }
+                tx.set_keep_copies(file, .Some(3)) catch { e => { assert e.kind is .InvalidArgument } }
+                let _ = tx.execute("INSERT INTO x_t VALUES ('after')", []) catch { e => { assert e.kind is .InvalidArgument
+                    0i64 } }
+            }?
+            Kind.InvalidArgument
+        } catch { e => e.kind }
+        assert r == Kind.Sqlite(2067)
+        assert g.one("SELECT count(*) FROM versions")? == "0"
+        assert g.one("SELECT count(*) FROM x_t")? == "1"
+        assert g.c.node(file)?.keep_copies == keep
+        g.done()
+    }
+}
+
+test "the callback's rows and keep copies commit with the version, and nothing when it fails" {
+    provide { Native, std.sys.Host } {
+        let g = guard_fixture("CREATE TABLE x_t (v TEXT); CREATE TABLE x_log (file BLOB, version BLOB)")?
+        let file = g.file
+        let seen: Vec<Id> = []
+        let v = g.c.write_with(file, utf8("one"), plain_text()) { tx =>
+            seen.push(tx.file)
+            seen.push(tx.version)
+            assert tx.execute("INSERT INTO x_t VALUES (?)", [txt(tx.version.hex())])? == 1
+            tx.set_keep_copies(file, .Some(5))?
+        }?
+        assert seen[0] == file && seen[1] == v
+        assert g.one("SELECT v FROM x_t")? == v.hex()
+        assert g.c.node(file)?.keep_copies == .Some(5)
+        let r = try {
+            let _ = g.c.write_with(file, utf8("two"), plain_text()) { tx =>
+                let _ = tx.execute("INSERT INTO x_t VALUES ('two')", [])?
+                fail err(.NotFound, "the app's own failure")
+            }?
+            "ok"
+        } catch { e => e.message }
+        assert r == "the app's own failure"
+        assert g.one("SELECT count(*) FROM x_t")? == "1"
+        assert std.text.from_utf8_lossy(g.c.read(file, .None)? ?? []) == "one"
+        // set_keep_copies with its checks: a folder is no file, and nothing commits
+        let folder = g.c.create_folder(Id.root(), "folder")?
+        let code = try {
+            let _ = g.c.write_with(file, utf8("x"), plain_text()) { tx =>
+                let _ = tx.execute("INSERT INTO x_t VALUES ('x')", [])?
+                tx.set_keep_copies(folder, .Some(0))?
+            }?
+            "ok"
+        } catch { e => e.name() }
+        assert code == "NOT_A_FILE"
+        let negative = try {
+            let _ = g.c.write_with(file, utf8("x"), plain_text()) { tx => tx.set_keep_copies(file, .Some(-1))? }?
+            "ok"
+        } catch { e => e.name() }
+        assert negative == "INVALID_ARGUMENT"
+        assert g.one("SELECT count(*) FROM x_t")? == "1"
+        // a new file sees itself and its version, streamed or not; an error leaves no file
+        let made = g.c.create_file_from_with(Id.root(), "g", false, [utf8("ab"), utf8("cd")], plain_text()) { tx =>
+            tx.set_keep_copies(tx.file, .None)?
+            let _ = tx.execute("INSERT INTO x_log VALUES (?, ?)", [idv(tx.file), idv(tx.version)])?
+        }?
+        assert g.c.node(made)?.keep_copies is .None
+        assert g.one("SELECT count(*) FROM x_log")? == "1"
+        let _ = g.c.create_file_with(Id.root(), "h", false, utf8("h"), plain_text()) { tx =>
+            let _ = tx.execute("INSERT INTO x_log VALUES (?, ?)", [idv(tx.file), idv(tx.version)])?
+        }?
+        let missing = try {
+            let _ = g.c.create_file_with(Id.root(), "i", false, utf8("x"), plain_text()) { _ => fail invalid_argument("no") }?
+            "ok"
+        } catch { e => e.name() }
+        assert missing == "INVALID_ARGUMENT"
+        let gone = try { let _ = g.c.node_at("i")?
+            "ok" } catch { e => e.name() }
+        assert gone == "NOT_FOUND"
+        assert g.one("SELECT count(*) FROM x_log")? == "2"
+        g.done()
+    }
+}
+
+test "SQLite's sequences can be read, not written" {
+    provide { Native, std.sys.Host } {
+        let g = guard_fixture("CREATE TABLE x_a (k INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")?
+        assert g.attempt("INSERT INTO x_a(v) VALUES ('a')", [], false) == "ok"
+        assert g.attempt("SELECT seq FROM sqlite_sequence", [], false) == "ok"
+        assert g.attempt("DELETE FROM sqlite_sequence", [], false) == "INVALID_ARGUMENT"
+        assert g.one("SELECT seq FROM sqlite_sequence WHERE name = 'x_a'")? == "1"
+        g.done()
+    }
+}
+
+test "the app's connection shares the file, read-only for a read-only container" {
+    provide { Native, std.sys.Host } {
+        let path = temp_path("app.amqhora")
+        let c = Container.create(path, CreateOptions {})?
+        let app = c.open_app_connection(false)?
+        app.exec("CREATE TABLE x_app (node BLOB REFERENCES nodes(id))")?
+        let f = c.create_file(Id.root(), "a")?
+        assert app.run("INSERT INTO x_app VALUES (?)", [idv(f)])? == 1
+        let fk = try { let _ = app.run("INSERT INTO x_app VALUES (?)", [blob([0xffu8; 16])])?
+            "ok" } catch { e => e.message }
+        assert fk.contains("FOREIGN KEY")
+        assert app.value("PRAGMA trusted_schema", [])?.int()? == 0
+        app.close()
+        c.close()
+        let r = Container.open(path, OpenOptions { read_only: true })?
+        let ro = r.open_app_connection(false)?
+        assert ro.value("SELECT count(*) FROM x_app", [])?.int()? == 1
+        let refused = try { ro.exec("DELETE FROM x_app")?
+            "ok" } catch { e => e.name() }
+        assert refused != "ok"
+        ro.close()
+        let wal = try { let _ = r.open_app_connection(true)?
+            "ok" } catch { e => e.name() }
+        assert wal == "INVALID_ARGUMENT"
+        r.close()
+        let closed = try { let _ = r.open_app_connection(false)?
+            "ok" } catch { e => e.name() }
+        assert closed == "CLOSED"
+        let m = Container.create(MEMORY, CreateOptions {})?
+        let in_memory = try { let _ = m.open_app_connection(false)?
+            "ok" } catch { e => e.name() }
+        assert in_memory == "INVALID_ARGUMENT"
+        m.close()
+        let _ = Native.remove(utf8(path))
+    }
+}
+
+test "WAL mode lasts until the last connection closes" {
+    provide { Native, std.sys.Host } {
+        let path = temp_path("wal.amqhora")
+        let c = Container.create(path, CreateOptions {})?
+        let app = c.open_app_connection(true)?
+        assert app.value("PRAGMA journal_mode", [])?.text()? == "wal"
+        let _ = c.create_file_with_content(Id.root(), "a", false, utf8("x"), VersionOptions {})?
+        c.close()
+        assert app.value("PRAGMA journal_mode", [])?.text()? == "wal"
+        app.close()
+        let again = Container.open(path, OpenOptions {})?
+        again.close()
+        let check = Db.open(path, OPEN_READONLY)?
+        assert check.value("PRAGMA journal_mode", [])?.text()? == "delete"
+        check.close()
+        let _ = Native.remove(utf8(path))
+    }
+}
+
+test "any number of containers can be open at once" {
+    provide { Native, std.sys.Host } {
+        let open: Vec<Container> = []
+        for _ in 0..300u64 { open.push(Container.create(MEMORY, CreateOptions {})?) }
+        for i in 0..open.len() { open[i].close() }
+    }
+}

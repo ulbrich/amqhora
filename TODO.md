@@ -53,6 +53,18 @@ are in `amqhorad/`. Next:
   `repair`, which removes it by writing `sqlite_schema` directly) and add a
   test in all six implementations.
 
+## Blood (experimental)
+
+- It has run on Linux only; CI runs it on macOS too, so the first push
+  shows whether it builds there. Make it a full member on `main` once Blood
+  leaves pre-alpha: today it lives on the `feature/blood-lang` branch.
+- Hide the internals: Blood's package visibility cannot keep a function
+  public to the conformance runner but not to apps, so `Container.begin`,
+  `apply_write`, `Db` and the like are public.
+- Merge is about 1.3 times slower than Rust's: computing the result and
+  loading both copies cost more than in Rust, the SQL does not. The other
+  workloads are on par or faster.
+
 ## Other
 
 - **Statements recompiled on every call in Go and Kotlin:** SQLite

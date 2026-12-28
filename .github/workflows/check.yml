@@ -1,6 +1,7 @@
 # Runs `make check` (everything CLAUDE.md asks for before a change is done) on Linux and macOS.
 # Toolchain versions come from the repository's pins: .tool-versions (Go, Flutter with its Dart, Node.js, Erlang, Elixir),
-# rust-toolchain.toml (rustup reads it), spec/lean-toolchain (elan) and JDK 21 for Kotlin.
+# rust-toolchain.toml (rustup reads it), spec/lean-toolchain (elan), impl/blood/workspace.blood (Blood, which compiles with the
+# runner's Clang) and JDK 21 for Kotlin.
 name: check
 
 on:
@@ -96,6 +97,12 @@ jobs:
             spec/.lake
           key: lean-${{ matrix.os }}-${{ steps.pins.outputs.lean }}-${{ hashFiles('spec/**/*.lean', 'spec/lakefile.toml', 'spec/lake-manifest.json') }}
           restore-keys: lean-${{ matrix.os }}-${{ steps.pins.outputs.lean }}-
+
+      - name: Blood (impl/blood/workspace.blood)
+        shell: bash
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' impl/blood/workspace.blood)"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: libsodium and zlib (Dart tests)
         shell: bash

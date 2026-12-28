@@ -1,0 +1,6 @@
+/// The Blood packages of Amqhora: the library and its benchmark program
+/// (bench/, built by ../../bench/blood/build.sh).
+Workspace {
+    members: [".", "bench"]
+    toolchain: "0.0.25"
+}

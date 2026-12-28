@@ -1,0 +1,376 @@
+namespace amqhora
+
+// The merge operation: checks, then the merged state written to this copy
+// in one transaction. Ported from merge.ts.
+
+struct MergePlan {
+    m: MergeResult
+    guards: Vec<str>
+}
+
+/// Merges another copy of the container into this one; the other copy does
+/// not change. Returns what the merge found and settled.
+pub fn Container.merge(mut c: Container, mut other: Container) -> Vec<Conflict> needs { Native } fails { Error } {
+    c.enter()?
+    other.enter()?
+    let began = c.begin(true)?
+    // once the transaction has dropped a stale key: a key taken from the other copy is put back on failure
+    let had_key = c.unlocked()
+    let found = c.merge_in(mut other) catch { e => {
+        c.abort(began)
+        if !had_key { c.lock_key() }
+        fail e
+    } }
+    c.finish(began) catch { e => {
+        if !had_key { c.lock_key() }
+        fail e
+    } }
+    let out: Vec<Conflict> = []
+    for x in found { out.push(Conflict { kind: x.kind.clone(), id: Id.parse(x.id)? }) }
+    out
+}
+
+fn Container.merge_in(mut c: Container, mut other: Container) -> Vec<Found> needs { Native } fails { Error } {
+    // one snapshot of other for the checks and the writes; it ends before c commits
+    let ob = other.begin(false)?
+    let plan = check_merge(mut c, mut other) catch { e => {
+        other.abort(ob)
+        fail e
+    } }
+    apply_merge(mut c, plan, mut other) catch { e => {
+        other.abort(ob)
+        // c passed its CHECK constraints when it was opened to write, so a
+        // value that breaks one came from other, opened read-only (R10)
+        if is_check_failure(e) { fail err(.Corrupt, "the other copy holds a value outside the schema's domain") }
+        fail e
+    } }
+    other.finish(ob)?
+    plan.m.conflicts
+}
+
+fn key_id_of(mut x: Container) -> Option<Vec<u8>> needs { Native } fails { Error } {
+    match x.db.value("SELECT key_id FROM encryption_keys LIMIT 1", [])? {
+        .Blob(b) => .Some(b.clone()),
+        _ => .None,
+    }
+}
+
+fn check_merge(mut c: Container, mut other: Container) -> MergePlan needs { Native } fails { Error } {
+    if c.info.container_id != other.info.container_id { fail err(.OtherContainer, "the copies belong to different containers") }
+    // the node with the root's ID: there, no tombstone, of type root, no parent (State.rootSound)
+    let root_sql = "SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1 AND type = 'root' AND parent_id IS NULL) AND NOT EXISTS (SELECT 1 FROM tombstones WHERE id = ?1 AND kind = 'node')"
+    if !c.db.flag(root_sql, [idv(Id.root())])? { fail err(.Corrupt, "the root of a copy is damaged") }
+    if !other.db.flag(root_sql, [idv(Id.root())])? { fail err(.Corrupt, "the root of a copy is damaged") }
+    let mine = key_id_of(mut c)?
+    let theirs = key_id_of(mut other)?
+    if mine is .Some(x) {
+        if theirs is .Some(y) {
+            if !same_bytes(x, y) { fail err(.WrongKey, "the copies have different data keys") }
+        }
+    }
+    let key = match c.key {
+        .Some(k) => Option<DataKey>.Some(k.clone()),
+        .None => other.key.clone(),
+    }
+    if !(mine is .None && theirs is .None) && key is .None { fail err(.Locked, "both copies are locked") }
+    if c.key is .None {
+        if key is .Some(k) { c.key = .Some(DataKey.new(k.id, k.key)) }
+    }
+    // c's key opens what is sealed in either copy
+    let a = load_copy(mut c, c.key.clone(), true)?
+    let b = load_copy(mut other, c.key, false)?
+    let m = MergeResult { a, b, key: c.key.clone() }
+    m.run()?
+    check_chunks(m, m.b, mut other)?
+    let names = mg_guards()
+    let saved: Vec<str> = []
+    for g in names {
+        match c.db.value("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?", [txt(g)])? {
+            .Text(b) => saved.push(std.text.from_utf8_lossy(b)),
+            _ => {}
+        }
+    }
+    if saved.len() != names.len() { fail err(.Corrupt, "${names.len() - saved.len()} of the ${names.len()} triggers a merge suspends are missing") }
+    MergePlan { m, guards: saved }
+}
+
+fn check_chunks(m: MergeResult, b: MergeCopy, mut other: Container) needs { Native } fails { Error } {
+    let hashes = b.blobs.keys()
+    hashes.sort()
+    for hash in hashes {
+        let .Some(bl) = b.blobs.lookup(hash) else { continue }
+        if m.a.blobs.contains(hash) || m.dropped_blobs.contains(hash) { continue }
+        // -1: the length of compressed data says nothing
+        let overhead = if bl.compression is .Some(_) { -1i64 } else if bl.sealed { SEALED_OVERHEAD.to_i64() } else { 0i64 }
+        let .Some(r) = other.db.row("SELECT count(*), coalesce(sum(size), 0), coalesce(max(seq), -1), coalesce(sum(?1 >= 0 AND length(data) != size + ?1), 0) FROM blob_chunks WHERE blob_hash = ?2", [.Int(overhead), blob(unhex(hash)?)])? else { fail err(.Corrupt, "the chunks of ${hash} are missing") }
+        let n = r[0].int()?
+        if r[1].int()? != bl.size || r[2].int()? != n - 1 || r[3].int()? != 0 { fail err(.Corrupt, "the chunks of ${hash} are incomplete or damaged in the other copy") }
+    }
+}
+
+fn opt_id_val(h: Option<str>) -> Val fails { Error } {
+    match h {
+        .Some(x) => blob(unhex(x)?),
+        .None => .Null,
+    }
+}
+
+fn opt_int_val(n: Option<i64>) -> Val {
+    match n {
+        .Some(x) => .Int(x),
+        .None => .Null,
+    }
+}
+
+fn opt_blob_val(b: Option<Vec<u8>>) -> Val {
+    match b {
+        .Some(x) => .Blob(x.clone()),
+        .None => .Null,
+    }
+}
+
+fn opt_text_val(s: Option<str>) -> Val {
+    match s {
+        .Some(x) => txt(x),
+        .None => .Null,
+    }
+}
+
+fn bool_val(b: bool) -> Val { .Int(if b { 1 } else { 0 }) }
+
+fn apply_merge(mut c: Container, p: MergePlan, mut other: Container) needs { Native } fails { Error } {
+    let m = p.m
+    let a = m.a
+    let b = m.b
+    for g in mg_guards() { c.db.exec("DROP TRIGGER IF EXISTS ${g}")? }
+    // first: versions refer to it
+    write_content(mut c, m, a, b, mut other)?
+    write_nodes(mut c, m, a)?
+    write_node_properties(mut c, m, a)?
+    write_versions(mut c, m, a)?
+    let dropped = m.dropped_blobs.keys()
+    dropped.sort()
+    for hash in dropped {
+        if a.blobs.contains(hash) { let _ = c.db.run("DELETE FROM blobs WHERE hash = ?", [blob(unhex(hash)?)])? }
+    }
+    write_previews(mut c, m, a)?
+    write_signatures(mut c, m, a)?
+    for k in m.properties.keys_view() {
+        let v = m.properties.lookup(k) ?? ""
+        if a.properties.lookup(k) == .Some(v.clone()) { continue }
+        let _ = c.db.run("INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)", [txt(k), txt(v)])?
+    }
+    for name in m.extensions.keys_view() {
+        let .Some(e) = m.extensions.lookup(name) else { continue }
+        if a.extensions.lookup(name) is .Some(x) {
+            if same_extension(x, e) { continue }
+        }
+        let _ = c.db.run("INSERT OR REPLACE INTO extension_tables (name, purpose, owner, changed_at) VALUES (?, ?, ?, ?)", [txt(name), txt(e.purpose), opt_text_val(e.owner), .Int(e.changed_at)])?
+    }
+    let key_ids = b.keys.keys()
+    key_ids.sort()
+    for id in key_ids {
+        let .Some(k) = b.keys.lookup(id) else { continue }
+        if a.keys.lookup(id) is .Some(mine) {
+            // the same wrapping: the larger label by bytes wins (no label first), the same in both directions
+            if cmp_opt_bytes(k.label, mine.label) > 0 {
+                let _ = c.db.run("UPDATE encryption_keys SET label = CAST(? AS TEXT) WHERE id = ?", [opt_blob_val(k.label), .Blob(k.id.clone())])?
+            }
+            continue
+        }
+        let _ = c.db.run("INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) VALUES (?, ?, ?, CAST(? AS TEXT), ?, CAST(? AS TEXT), ?)", [.Blob(k.id.clone()), .Blob(k.key_id.clone()), txt(k.kdf), opt_blob_val(k.kdf_params), .Blob(k.wrapped.clone()), opt_blob_val(k.label), .Int(k.created_at)])?
+    }
+    write_tombstones(mut c, m, a)?
+    for sql in p.guards { c.db.exec(sql)? }
+}
+
+fn write_content(mut c: Container, m: MergeResult, a: MergeCopy, b: MergeCopy, mut other: Container) needs { Native } fails { Error } {
+    let hashes = b.blobs.keys()
+    hashes.sort()
+    for hash in hashes {
+        let .Some(bl) = b.blobs.lookup(hash) else { continue }
+        if a.blobs.contains(hash) || m.dropped_blobs.contains(hash) { continue }
+        let h = unhex(hash)?
+        let _ = c.db.run("INSERT INTO blobs (hash, size, compression, encryption) VALUES (?, ?, ?, ?)", [blob(h), .Int(bl.size), opt_text_val(bl.compression), if bl.sealed { txt("xchacha20poly1305") } else { Val.Null }])?
+        let st = other.db.cached("SELECT seq, size, data FROM blob_chunks WHERE blob_hash = ? ORDER BY seq")?
+        defer reset_unbind(st)
+        other.db.bind(st, [blob(h)])?
+        loop {
+            let .Some(r) = other.db.step(st)? else { break }
+            let _ = c.db.run("INSERT INTO blob_chunks (blob_hash, seq, size, data) VALUES (?, ?, ?, ?)", [blob(h), r[0].clone_val(), r[1].clone_val(), r[2].clone_val()])?
+        }
+    }
+}
+
+fn write_nodes(mut c: Container, m: MergeResult, a: MergeCopy) needs { Native } fails { Error } {
+    for n in a.nodes.values_view() {
+        if n.kind == "root" { continue }
+        let moved = match m.nodes.get_view(n.id) {
+            .None => true,
+            .Some(f) => f.parent != n.parent || f.name != n.name || f.deleted_at != n.deleted_at || f.sealed != n.sealed,
+        }
+        // out of the unique names until its final row is written
+        if moved { let _ = c.db.run("UPDATE nodes SET deleted_at = -1 WHERE id = ?", [blob(unhex(n.id)?)])? }
+    }
+    // the merged tree is acyclic: depths from the top down, parents before children
+    let depth: Map<str, i64> = Map.new()
+    let added: Vec<MNode> = []
+    for n in m.nodes.values_view() {
+        if a.nodes.contains(n.id) { continue }
+        let chain: Vec<str> = []
+        let x: Option<str> = .Some(n.id.clone())
+        let d = -1i64
+        loop {
+            let .Some(cur) = x else { break }
+            if depth.lookup(cur) is .Some(known) {
+                d = known
+                break
+            }
+            chain.push(cur.clone())
+            x = match m.nodes.get_view(cur) {
+                .Some(p) => p.parent.clone(),
+                .None => Option<str>.None,
+            }
+        }
+        let i = chain.len()
+        while i > 0 {
+            i = i - 1
+            d = d + 1
+            depth.insert(chain[i].clone(), d)
+        }
+        added.push(n.clone())
+    }
+    added.sort_by { x, y => (depth.lookup(x.id) ?? 0).cmp(depth.lookup(y.id) ?? 0) }
+    for n in added {
+        let _ = c.db.run("INSERT INTO nodes (id, parent_id, type, name, role, created_at, updated_at, changed_at, deleted_at) VALUES (?, ?, ?, 'merge', CAST(? AS TEXT), ?, ?, ?, -1)", [blob(unhex(n.id)?), opt_id_val(n.parent)?, txt(n.kind), opt_blob_val(n.role), .Int(n.created_at), .Int(n.updated_at), .Int(n.changed_at)])?
+    }
+    for n in m.nodes.values_view() {
+        if a.nodes.lookup(n.id) is .Some(x) {
+            if same_node_row(n, x) { continue }
+        }
+        // the stored row's own name if it did not change, else sealed anew (a nonce) or plain
+        let stored_sealed = n.stored_name is .Blob(_)
+        let same = n.name == n.loaded_name && n.sealed == stored_sealed
+        let name = Val.Null
+        let mac = Val.Null
+        if same {
+            name = n.stored_name.clone_val()
+            mac = opt_blob_val(n.stored_mac)
+        } else {
+            let (nv, mv) = c.stored_name(Id.parse(n.id)?, n.name, n.sealed)?
+            name = nv
+            mac = mv
+        }
+        let _ = c.db.run("UPDATE nodes SET parent_id = ?, name = ?, name_mac = ?, role = CAST(? AS TEXT), keep_copies = ?, is_writable = ?, is_deletable = ?, change_count = ?, created_at = ?, updated_at = ?, changed_at = ?, deleted_at = ? WHERE id = ?", [opt_id_val(n.parent)?, name, mac, opt_blob_val(n.role), opt_int_val(n.keep), bool_val(n.writable), bool_val(n.deletable), .Int(n.change_count), .Int(n.created_at), .Int(n.updated_at), .Int(n.changed_at), opt_int_val(n.deleted_at), blob(unhex(n.id)?)])?
+    }
+    for id in a.nodes.keys_view() {
+        if !m.nodes.contains(id) { let _ = c.db.run("DELETE FROM nodes WHERE id = ?", [blob(unhex(id)?)])? }
+    }
+}
+
+fn write_node_properties(mut c: Container, m: MergeResult, a: MergeCopy) needs { Native } fails { Error } {
+    for k in m.node_properties.keys_view() {
+        let value = m.node_properties.lookup(k) ?? Val.Null
+        if a.node_properties.lookup(k) is .Some(x) {
+            if cmp_val(x, value) == 0 { continue }
+        }
+        let node = blob(unhex(prefix32(k))?)
+        let key = std.text.from_utf8_lossy(utf8(k)[32..])
+        // text as its bytes, as it was stored
+        match value {
+            .Text(bytes) => { let _ = c.db.run("INSERT OR REPLACE INTO node_properties (node_id, key, value) VALUES (?, ?, CAST(? AS TEXT))", [node, txt(key), .Blob(bytes.clone())])? }
+            _ => { let _ = c.db.run("INSERT OR REPLACE INTO node_properties (node_id, key, value) VALUES (?, ?, ?)", [node, txt(key), value.clone_val()])? }
+        }
+    }
+}
+
+fn write_versions(mut c: Container, m: MergeResult, a: MergeCopy) needs { Native } fails { Error } {
+    // two-part strings are never generated, but a damaged copy may hold some
+    let stored: Map<str, bool> = Map.new()
+    for v in a.versions.values_view() { stored.insert(v.version.clone(), true) }
+    for v in m.versions.values_view() { stored.insert(v.version.clone(), true) }
+    let temporary = 0i64
+    for v in a.versions.values_view() {
+        let same = match m.versions.get_view(v.id) {
+            .Some(w) => w.version == v.version,
+            .None => false,
+        }
+        if same { continue }
+        temporary = temporary + 1
+        while stored.contains("1.${temporary}") { temporary = temporary + 1 }
+        let _ = c.db.run("UPDATE versions SET version = ? WHERE id = ?", [txt("1.${temporary}"), blob(unhex(v.id)?)])?
+    }
+    // inserted without parents, which are set below, so in any order
+    for v in m.versions.values_view() {
+        if a.versions.contains(v.id) { continue }
+        let _ = c.db.run("INSERT INTO versions (id, node_id, parent_id, version, blob_hash, media_type, comment, created_by, created_at, deleted_at) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)", [blob(unhex(v.id)?), blob(unhex(v.node)?), txt(v.version), blob(unhex(v.hash)?), txt(v.media_type), v.raw_comment.clone_val(), v.raw_created_by.clone_val(), .Int(v.created_at), opt_int_val(v.deleted_at)])?
+    }
+    for v in m.versions.values_view() {
+        if a.versions.lookup(v.id) is .Some(x) {
+            if same_version_row(v, x) { continue }
+        }
+        let _ = c.db.run("UPDATE versions SET parent_id = ?, version = ?, blob_hash = ?, comment = ?, created_by = ?, deleted_at = ? WHERE id = ?", [opt_id_val(v.parent)?, txt(v.version), blob(unhex(v.hash)?), v.raw_comment.clone_val(), v.raw_created_by.clone_val(), opt_int_val(v.deleted_at), blob(unhex(v.id)?)])?
+    }
+    for n in m.nodes.values_view() {
+        if n.kind != "file" { continue }
+        let old = match a.nodes.get_view(n.id) {
+            .Some(x) => x.head.clone(),
+            .None => Option<str>.None,
+        }
+        if n.head != old { let _ = c.db.run("UPDATE nodes SET head_version_id = ? WHERE id = ?", [opt_id_val(n.head)?, blob(unhex(n.id)?)])? }
+    }
+    let gone: Vec<str> = []
+    for id in a.versions.keys_view() {
+        if !m.versions.contains(id) { gone.push(id.clone()) }
+    }
+    for id in gone { let _ = c.db.run("UPDATE versions SET parent_id = NULL WHERE id = ?", [blob(unhex(id)?)])? }
+    for id in gone { let _ = c.db.run("DELETE FROM versions WHERE id = ?", [blob(unhex(id)?)])? }
+}
+
+fn write_previews(mut c: Container, m: MergeResult, a: MergeCopy) needs { Native } fails { Error } {
+    let keep: Map<str, bool> = Map.new()
+    for p in m.previews {
+        let key = preview_key(p.node, p.max_px)
+        keep.insert(key.clone(), true)
+        if a.previews.contains(key) && p.from_a && p.sealed == p.raw_sealed { continue }
+        let data = p.raw_data.clone()
+        if p.sealed && !p.raw_sealed {
+            let ctx = seal_context("previews.data", unhex(p.node)?)
+            for x in be32_bytes(p.max_px) { ctx.push(x) }
+            data = c.seal(ctx, p.image)?
+        }
+        let _ = c.db.run("INSERT OR REPLACE INTO previews (node_id, max_px, media_type, encryption, data, created_at) VALUES (?, ?, ?, ?, ?, ?)", [blob(unhex(p.node)?), .Int(p.max_px), txt(p.media_type), if p.sealed { txt("xchacha20poly1305") } else { Val.Null }, .Blob(data), .Int(p.created_at)])?
+    }
+    for key in a.previews.keys_view() {
+        if keep.contains(key) { continue }
+        let .Some(x) = a.previews.lookup(key) else { continue }
+        let _ = c.db.run("DELETE FROM previews WHERE node_id = ? AND max_px = ?", [blob(unhex(x.node)?), .Int(x.max_px)])?
+    }
+}
+
+fn write_signatures(mut c: Container, m: MergeResult, a: MergeCopy) needs { Native } fails { Error } {
+    for id in a.signatures.keys_view() {
+        if !m.signatures.contains(id) { let _ = c.db.run("DELETE FROM signatures WHERE id = ?", [blob(unhex(id)?)])? }
+    }
+    for g in m.signatures.values_view() {
+        if a.signatures.contains(g.id) && g.from_a { continue }
+        let _ = c.db.run("INSERT OR REPLACE INTO signatures (id, scope, version_id, scheme, signer, public_key, payload, signature, created_at) VALUES (?, ?, ?, ?, CAST(? AS TEXT), ?, ?, ?, ?)", [blob(unhex(g.id)?), txt(g.scope), opt_id_val(g.version)?, txt(g.scheme), opt_blob_val(g.signer), opt_blob_val(g.public_key), .Blob(g.payload.clone()), .Blob(g.signature.clone()), .Int(g.created_at)])?
+    }
+}
+
+fn write_tombstones(mut c: Container, m: MergeResult, a: MergeCopy) needs { Native } fails { Error } {
+    for t in m.tombstones {
+        match t.node {
+            .None => {
+                if a.node_tombstones.contains(t.id) { continue }
+            }
+            .Some(node) => {
+                if a.version_tombstones.lookup(t.id) is .Some(x) {
+                    if x.node == .Some(node.clone()) && x.version == t.version { continue }
+                }
+            }
+        }
+        let kind = if t.node is .None { "node" } else { "version" }
+        let _ = c.db.run("INSERT OR REPLACE INTO tombstones (id, kind, node_id, version) VALUES (?, ?, ?, ?)", [blob(unhex(t.id)?), txt(kind), opt_id_val(t.node)?, opt_text_val(t.version)])?
+    }
+}

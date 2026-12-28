@@ -1,0 +1,134 @@
+namespace amqhora
+
+// The clock, the ID source and the random source of a container. Apps get
+// the system's; tests fix them (testing.blood), so that the same steps give
+// the same bytes in every implementation. No other code reads the time or
+// draws random bytes.
+
+/// Where times, IDs and random bytes come from.
+pub struct Sources {
+    /// `.Some(ms)`: every reading of the clock gives ms.
+    pub fixed_now: Option<i64> = .None
+    /// The IDs to hand out, in order; used when `scripted_ids` is set.
+    pub id_queue: Vec<Id> = []
+    pub scripted_ids: bool = false
+    /// With scripted IDs, an empty queue gives the root's ID (as for copies).
+    pub root_when_empty: bool = false
+    priv last_id: Id = Id.root()
+    /// Bytes handed out before the stream of the step; each must be asked for at its length.
+    pub random_queue: Vec<Vec<u8>> = []
+    /// Random bytes from the stream of the step (conformance/README.md, "Random bytes").
+    pub scripted_random: bool = false
+    priv step: u64 = 0
+    priv block: u64 = 0
+    priv stream: Vec<u8> = []
+    /// `.Some(stream)`: the IDs are stream‖n, 8 bytes each, big-endian, n from 1 (the benchmark's).
+    pub counter_ids: Option<u64> = .None
+    priv id_counter: u64 = 0
+    /// `.Some(state)`: random bytes from one SplitMix64 stream, little-endian (the benchmark's).
+    pub splitmix: Option<u64> = .None
+    priv splitmix_buf: Vec<u8> = []
+    /// The cost of new passwords.
+    pub argon2_memory_kib: u32 = 65536
+    pub argon2_passes: u32 = 3
+}
+
+/// The system's clock, UUIDv7 IDs and the operating system's random bytes.
+pub fn Sources.system() -> Sources {
+    Sources {}
+}
+
+/// Unix milliseconds, UTC.
+pub fn Sources.now(mut s: Sources) -> i64 needs { Native } {
+    match s.fixed_now {
+        .Some(ms) => ms,
+        .None => Native.now_ms(),
+    }
+}
+
+/// The next new ID: UUIDv7 from the clock, always above the last one; or
+/// the next scripted one.
+pub fn Sources.next_id(mut s: Sources) -> Id needs { Native } fails { Error } {
+    if s.counter_ids is .Some(stream) {
+        s.id_counter = s.id_counter + 1
+        let b: Vec<u8> = []
+        put_be64(mut b, stream)
+        put_be64(mut b, s.id_counter)
+        return Id.stored(b)?
+    }
+    if s.scripted_ids {
+        if s.id_queue.len() > 0 { return s.id_queue.remove(0) ?? Id.root() }
+        if s.root_when_empty { return Id.root() }
+        fail invalid_argument("the test did not provide an ID")
+    }
+    let r: Vec<u8> = [0u8; 10].to_vec()
+    random_fill(mut r)?
+    let id = uuidv7(Sources.now(mut s), r)
+    if id <= s.last_id { id = s.last_id.next() }
+    s.last_id = id
+    id
+}
+
+/// Starts the random stream of step n.
+pub fn Sources.start_step(mut s: Sources, n: u64) {
+    s.step = n
+    s.block = 0
+    s.stream = []
+}
+
+/// n random bytes.
+pub fn Sources.random_bytes(mut s: Sources, n: u64) -> Vec<u8> needs { Native } fails { Error } {
+    if s.random_queue.len() > 0 {
+        let q = s.random_queue.remove(0) ?? []
+        if q.len() != n { fail invalid_argument("the test queued ${q.len()} random bytes, ${n} were asked for") }
+        return q
+    }
+    if s.splitmix is .Some(_) {
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        while out.len() < n {
+            if s.splitmix_buf.len() == 0 {
+                let state = (s.splitmix ?? 0).wrapping_add(0x9E3779B97F4A7C15)
+                s.splitmix = .Some(state)
+                let v = splitmix_mix(state)
+                for j in 0..8u64 { s.splitmix_buf.push(((v >> (8 * j)) & 0xff).to_u8()) }
+            }
+            out.push(s.splitmix_buf[0])
+            s.splitmix_buf = s.splitmix_buf[1..].to_vec()
+        }
+        return out
+    }
+    if !s.scripted_random {
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        for _ in 0..n { out.push(0) }
+        random_fill(mut out)?
+        return out
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    while out.len() < n {
+        if s.stream.len() == 0 {
+            let seed: Vec<u8> = []
+            put_be64(mut seed, s.step)
+            put_be64(mut seed, s.block)
+            s.stream = sha256(seed)
+            s.block = s.block + 1
+        }
+        let m = if n - out.len() < s.stream.len() { n - out.len() } else { s.stream.len() }
+        for i in 0..m { out.push(s.stream[i]) }
+        s.stream = s.stream[m..].to_vec()
+    }
+    out
+}
+
+fn random_fill(mut b: Vec<u8>) needs { Native } fails { Error } {
+    if b.len() == 0 { return }
+    if Native.random(mut b) != 0 { fail Error { kind: .Io, message: "the system gave no random bytes" } }
+}
+
+/// The output function of SplitMix64.
+@overflow(wrap)
+pub fn splitmix_mix(state: u64) -> u64 {
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}

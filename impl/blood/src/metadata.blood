@@ -1,0 +1,161 @@
+namespace amqhora
+
+// Properties of the container and of nodes, and the registry of extension
+// tables (SPECIFICATION 2.7, 2.8, R12).
+
+/// A property of the container; `.None` if it is not set.
+pub fn Container.property(mut c: Container, key: str) -> Option<str> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let r = c.db.row("SELECT key, CAST(value AS BLOB) AS value FROM container_properties WHERE key = ?", [txt(key)])?
+    let out = match r {
+        .Some(row) => {
+            check_property(row[0], row[1], true)?
+            Option<str>.Some(stored_text(row[1])?)
+        }
+        .None => .None,
+    }
+    c.finish(began)?
+    out
+}
+
+/// Every property of the container, sorted by key.
+pub fn Container.properties(mut c: Container) -> Vec<(str, str)> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let out: Vec<(str, str)> = []
+    for r in c.db.rows("SELECT CAST(key AS BLOB) AS key, CAST(value AS BLOB) AS value FROM container_properties ORDER BY key", [])? {
+        check_property(r[0], r[1], true)?
+        out.push((stored_text(r[0])?, stored_text(r[1])?))
+    }
+    c.finish(began)?
+    out
+}
+
+pub fn Container.set_property(mut c: Container, key: str, value: str) needs { Native } fails { Error } {
+    c.enter()?
+    if key == "" || utf8_len(key) > MAX_PROPERTY_KEY_BYTES { fail err(.InvalidProperty, "invalid property key") }
+    if utf8_len(value) > MAX_PROPERTY_VALUE_BYTES { fail err(.InvalidProperty, "invalid value for property ${key}") }
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let _ = c.db.run("INSERT OR REPLACE INTO container_properties (key, value) VALUES (?, ?)", [txt(key), txt(value)])?
+    c.finish(began)?
+}
+
+pub fn Container.remove_property(mut c: Container, key: str) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let _ = c.db.run("DELETE FROM container_properties WHERE key = ?", [txt(key)])?
+    c.finish(began)?
+}
+
+// ---------------------------------------------------------------------------
+// Node properties (SPECIFICATION 2.8)
+
+/// The text properties of a node, sorted by key.
+pub fn Container.node_properties(mut c: Container, node: Id) -> Vec<(str, str)> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let _ = c.existing(node)? // NOT_FOUND
+    let out: Vec<(str, str)> = []
+    for r in c.db.rows("SELECT CAST(key AS BLOB) AS key, CAST(value AS BLOB) AS value FROM node_properties WHERE node_id = ? AND typeof(value) = 'text' ORDER BY key", [idv(node)])? {
+        check_property(r[0], r[1], true)?
+        out.push((stored_text(r[0])?, stored_text(r[1])?))
+    }
+    c.finish(began)?
+    out
+}
+
+pub fn Container.node_property(mut c: Container, node: Id, key: str) -> Option<str> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let _ = c.existing(node)? // NOT_FOUND
+    let out = match c.db.row("SELECT key, CAST(value AS BLOB) AS value FROM node_properties WHERE node_id = ? AND key = ? AND typeof(value) = 'text'", [idv(node), txt(key)])? {
+        .Some(r) => {
+            check_property(r[0], r[1], true)?
+            Option<str>.Some(stored_text(r[1])?)
+        }
+        .None => Option<str>.None,
+    }
+    c.finish(began)?
+    out
+}
+
+pub fn Container.set_node_property(mut c: Container, node: Id, key: str, value: str) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let _ = c.existing(node)? // NOT_FOUND
+    if key == "" || utf8_len(key) > MAX_PROPERTY_KEY_BYTES { fail err(.InvalidProperty, "invalid property key") }
+    if utf8_len(value) > MAX_PROPERTY_VALUE_BYTES { fail err(.InvalidProperty, "invalid value for property ${key}") }
+    if !c.db.flag("SELECT EXISTS (SELECT 1 FROM node_properties WHERE node_id = ? AND key = ? AND typeof(value) = 'text' AND value = ?)", [idv(node), txt(key), txt(value)])? {
+        let _ = c.db.run("INSERT OR REPLACE INTO node_properties (node_id, key, value) VALUES (?, ?, ?)", [idv(node), txt(key), txt(value)])?
+    }
+    c.finish(began)?
+}
+
+pub fn Container.remove_node_property(mut c: Container, node: Id, key: str) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let _ = c.existing(node)? // NOT_FOUND
+    let _ = c.db.run("DELETE FROM node_properties WHERE node_id = ? AND key = ?", [idv(node), txt(key)])?
+    c.finish(began)?
+}
+
+// ---------------------------------------------------------------------------
+// The register of extension tables (SPECIFICATION 2.14)
+
+pub struct Extension {
+    pub name: str
+    pub purpose: str
+    pub owner: str
+    pub changed_at: i64
+}
+
+const MAX_EXTENSION_NAME_BYTES: u64 = 255
+const MAX_EXTENSION_PURPOSE_BYTES: u64 = 65536
+const MAX_EXTENSION_OWNER_BYTES: u64 = 1024
+
+pub fn is_valid_extension_name(name: str) -> bool {
+    let b = utf8(name)
+    b.len() <= MAX_EXTENSION_NAME_BYTES && is_extension_name(b)
+}
+
+pub fn Container.register_extension(mut c: Container, name: str, purpose: str, owner: str) needs { Native } fails { Error } {
+    c.enter()?
+    if !is_valid_extension_name(name) { fail err(.InvalidTable, "${name} is not x_… or cache_… with a-z, 0-9 and _") }
+    if purpose == "" || utf8_len(purpose) > MAX_EXTENSION_PURPOSE_BYTES { fail err(.InvalidProperty, "the purpose of ${name} must have 1 to ${MAX_EXTENSION_PURPOSE_BYTES} bytes") }
+    if utf8_len(owner) > MAX_EXTENSION_OWNER_BYTES { fail err(.InvalidProperty, "the owner of ${name} must have at most ${MAX_EXTENSION_OWNER_BYTES} bytes") }
+    let ov = if owner == "" { Val.Null } else { txt(owner) }
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let now = c.now()
+    if !c.db.flag("SELECT EXISTS (SELECT 1 FROM extension_tables WHERE name = ? AND purpose = ? AND owner IS ?)", [txt(name), txt(purpose), ov.clone_val()])? {
+        let _ = c.db.run("INSERT OR REPLACE INTO extension_tables (name, purpose, owner, changed_at) VALUES (?, ?, ?, ?)", [txt(name), txt(purpose), ov, .Int(now)])?
+    }
+    c.finish(began)?
+}
+
+pub fn Container.remove_extension(mut c: Container, name: str) needs { Native } fails { Error } {
+    let began = c.begin(true)?
+    errdefer c.abort(began)
+    let _ = c.db.run("DELETE FROM extension_tables WHERE name = ?", [txt(name)])?
+    c.finish(began)?
+}
+
+/// The registered tables, by name; with a name, that one only.
+pub fn Container.extensions(mut c: Container, name: Option<str>) -> Vec<Extension> needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let sql = "SELECT CAST(name AS BLOB) AS name, CAST(purpose AS BLOB) AS purpose, CAST(owner AS BLOB) AS owner, changed_at FROM extension_tables"
+    let rows = match name {
+        .Some(n) => c.db.rows("${sql} WHERE name = ?", [txt(n)])?,
+        .None => c.db.rows("${sql} ORDER BY name", [])?,
+    }
+    let out: Vec<Extension> = []
+    for r in rows {
+        check_extension(r[0], r[1], r[2])?
+        out.push(Extension { name: stored_text(r[0])?, purpose: stored_text(r[1])?, owner: if r[2] is .Null { "" } else { stored_text(r[2])? }, changed_at: r[3].int()? })
+    }
+    c.finish(began)?
+    out
+}

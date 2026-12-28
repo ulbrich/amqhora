@@ -1,0 +1,673 @@
+namespace amqhora
+
+// Merging two copies of a container (SPECIFICATION section 6,
+// spec/Amqhora/Merge.lean), ported from the TypeScript library's merge.ts.
+// Both copies are read into memory, merged there step by step as the model
+// does, and only what differs is written to this copy, in one transaction.
+// IDs are kept as hex strings: their order is the byte order of the IDs.
+//
+// This file: one copy as a merge sees it, and the orders of the merge.
+
+/// What a merge found and settled.
+pub struct Conflict {
+    /// "branch", "renamed", "cycle", "too_deep", "orphaned", "renumbered", "too_long", "restored" or "unsigned".
+    pub kind: str
+    pub id: Id
+}
+
+pub const ROOT_HEX: str = "00000000000000000000000000000000"
+
+/// The triggers a merge suspends while it writes.
+fn mg_guards() -> Vec<str> {
+    ["nodes_parent_insert", "nodes_parent_update", "versions_insert_check", "versions_immutable", "versions_soft_delete", "nodes_head_check", "nodes_soft_delete", "nodes_hard_delete"]
+}
+
+pub struct MNode {
+    pub id: str
+    pub parent: Option<str>
+    pub kind: str
+    pub name: str
+    pub sealed: bool
+    pub head: Option<str>
+    pub writable: bool
+    pub deletable: bool
+    pub keep: Option<i64>
+    pub change_count: i64
+    pub created_at: i64
+    pub updated_at: i64
+    pub changed_at: i64
+    pub deleted_at: Option<i64>
+    pub role: Option<Vec<u8>>
+    pub loaded_name: str
+    /// The stored name: text, or the sealed BLOB.
+    pub stored_name: Val
+    pub stored_mac: Option<Vec<u8>>
+}
+
+pub struct MVersion {
+    pub id: str
+    pub node: str
+    pub parent: Option<str>
+    pub version: str
+    pub hash: str
+    pub size: i64
+    pub media_type: str
+    pub comment: Option<str>
+    pub created_by: Option<str>
+    /// As stored: NULL, text (its bytes) or a sealed BLOB.
+    pub raw_comment: Val
+    pub raw_created_by: Val
+    pub created_at: i64
+    pub deleted_at: Option<i64>
+    pub sealed: bool
+}
+
+pub struct MTombstone {
+    pub id: str
+    /// `.None` for a node's tombstone.
+    pub node: Option<str>
+    pub version: Option<str>
+}
+
+pub struct MPreview {
+    pub node: str
+    pub max_px: i64
+    pub media_type: str
+    pub image: Vec<u8>
+    pub created_at: i64
+    pub sealed: bool
+    /// The row is the one this copy holds (the TypeScript `src` identity).
+    pub from_a: bool
+    pub raw_data: Vec<u8>
+    pub raw_sealed: bool
+}
+
+pub struct MSignature {
+    pub id: str
+    pub version: Option<str>
+    pub payload: Vec<u8>
+    pub scope: str
+    pub scheme: str
+    pub signer: Option<Vec<u8>>
+    pub public_key: Option<Vec<u8>>
+    pub signature: Vec<u8>
+    pub created_at: i64
+    /// The row is the one this copy holds.
+    pub from_a: bool
+}
+
+pub struct MKey {
+    pub id: Vec<u8>
+    pub key_id: Vec<u8>
+    pub kdf: str
+    pub kdf_params: Option<Vec<u8>>
+    pub wrapped: Vec<u8>
+    pub label: Option<Vec<u8>>
+    pub created_at: i64
+}
+
+pub struct MBlob {
+    pub size: i64
+    pub compression: Option<str>
+    pub sealed: bool
+}
+
+pub struct MExtension {
+    pub purpose: str
+    pub owner: Option<str>
+    pub changed_at: i64
+}
+
+pub struct MergeCopy {
+    pub nodes: Map<str, MNode> = Map.new()
+    pub versions: Map<str, MVersion> = Map.new()
+    pub node_tombstones: Map<str, bool> = Map.new()
+    pub version_tombstones: Map<str, MTombstone> = Map.new()
+    pub blobs: Map<str, MBlob> = Map.new()
+    pub previews: Map<str, MPreview> = Map.new()
+    pub signatures: Map<str, MSignature> = Map.new()
+    pub properties: Map<str, str> = Map.new()
+    /// Node ID in hex, then the key.
+    pub node_properties: Map<str, Val> = Map.new()
+    pub extensions: Map<str, MExtension> = Map.new()
+    pub keys: Map<str, MKey> = Map.new()
+}
+
+fn mg_hex(v: Val) -> str fails { Error } {
+    match v {
+        .Blob(b) => {
+            if b.len() != 16 { fail err(.Corrupt, "an ID is not 16 bytes") }
+            hex(b)
+        }
+        _ => { fail err(.Corrupt, "an ID is not 16 bytes") },
+    }
+}
+
+fn mg_hex_opt(v: Val) -> Option<str> fails { Error } {
+    if v is .Null { return .None }
+    .Some(mg_hex(v)?)
+}
+
+fn mg_int(v: Val) -> i64 fails { Error } {
+    match v {
+        .Int(n) => n,
+        _ => { fail err(.Corrupt, "a value is not an integer") },
+    }
+}
+
+fn mg_int_opt(v: Val) -> Option<i64> fails { Error } {
+    if v is .Null { return .None }
+    .Some(mg_int(v)?)
+}
+
+fn mg_blob(v: Val) -> Vec<u8> fails { Error } {
+    match v {
+        .Blob(b) => b.clone(),
+        _ => { fail err(.Corrupt, "a value is not a BLOB") },
+    }
+}
+
+fn mg_blob_opt(v: Val) -> Option<Vec<u8>> fails { Error } {
+    if v is .Null { return .None }
+    .Some(mg_blob(v)?)
+}
+
+/// Bytes of a value read with CAST(… AS BLOB): text or BLOB alike.
+fn mg_bytes_opt(v: Val) -> Option<Vec<u8>> fails { Error } {
+    match v {
+        .Null => .None,
+        .Blob(b) => .Some(b.clone()),
+        .Text(b) => .Some(b.clone()),
+        _ => { fail err(.Corrupt, "a value is not text or a BLOB") },
+    }
+}
+
+pub fn preview_key(node: str, max_px: i64) -> str { "${node}${max_px}" }
+
+fn mg_open(key: Option<DataKey>, context: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    let .Some(k) = key else { fail err(.Locked, "the container is locked") }
+    let .Some(plain) = unseal_with(k.seal, k.id, context, sealed) else { fail err(.Corrupt, "a sealed value does not open") }
+    plain
+}
+
+fn mg_open_text(key: Option<DataKey>, context: [u8], sealed: [u8]) -> Option<str> fails { Error } {
+    if key is .None { return .None }
+    let b = mg_open(key, context, sealed)?
+    let s = std.text.from_utf8(b) catch { _ => { fail err(.Corrupt, "sealed text is not valid UTF-8") } }
+    .Some(s)
+}
+
+/// A column read as CAST(… AS BLOB) with its typeof: NULL, text (its bytes) or a BLOB.
+fn mg_raw_column(value: Val, kind: Val) -> Val fails { Error } {
+    let t = stored_text(kind)?
+    if t == "null" { return .Null }
+    if t == "text" { return .Text(utf8(stored_text(value)?)) }
+    .Blob(mg_blob(value)?)
+}
+
+/// The raw column and its plain text: sealed text opens with the key, if there is one.
+fn mg_note(key: Option<DataKey>, column: str, id: str, value: Val) -> (Val, Option<str>) fails { Error } {
+    match value {
+        .Null => (Val.Null, Option<str>.None),
+        .Text(b) => (Val.Text(b.clone()), Option<str>.Some(std.text.from_utf8_lossy(b))),
+        .Blob(b) => {
+            let plain = mg_open_text(key, seal_context(column, unhex(id)?), b)?
+            (Val.Blob(b.clone()), plain)
+        }
+        _ => (Val.Null, Option<str>.None),
+    }
+}
+
+/// Reads one copy, checking every row as reading it does elsewhere (R10).
+pub fn load_copy(mut c: Container, key: Option<DataKey>, is_a: bool) -> MergeCopy needs { Native } fails { Error } {
+    let m = MergeCopy {}
+    for r in c.db.rows("SELECT id, parent_id, CAST(type AS BLOB), CAST(name AS BLOB), typeof(name), typeof(name) = 'blob', name_mac, CAST(role AS BLOB), head_version_id, is_writable, is_deletable, keep_copies, change_count, created_at, updated_at, changed_at, deleted_at FROM nodes", [])? {
+        check_node(r[0], r[1], r[2], r[3], r[4], r[6], r[8], r[9], r[10], r[11], r[16])?
+        let id = mg_hex(r[0])?
+        let sealed = r[5].truthy()
+        let name = ""
+        let stored = Val.Null
+        if sealed {
+            let b = mg_blob(r[3])?
+            name = mg_open_text(key, seal_context("nodes.name", unhex(id)?), b)? ?? ""
+            if key is .Some(_) && !is_valid_name(name) { fail err(.Corrupt, "a sealed name is not a valid name") }
+            stored = Val.Blob(b)
+        } else {
+            name = stored_text(r[3])?
+            stored = txt(name)
+        }
+        m.nodes.insert(id.clone(), MNode {
+            id: id.clone(),
+            parent: mg_hex_opt(r[1])?,
+            kind: stored_text(r[2])?,
+            name: name.clone(),
+            sealed,
+            head: mg_hex_opt(r[8])?,
+            writable: !(r[9] is .Int(0)),
+            deletable: !(r[10] is .Int(0)),
+            keep: mg_int_opt(r[11])?,
+            change_count: mg_int(r[12])?,
+            created_at: mg_int(r[13])?,
+            updated_at: mg_int(r[14])?,
+            changed_at: mg_int(r[15])?,
+            deleted_at: mg_int_opt(r[16])?,
+            role: mg_bytes_opt(r[7])?,
+            loaded_name: name,
+            stored_name: stored,
+            stored_mac: mg_blob_opt(r[6])?,
+        })
+    }
+    for r in c.db.rows("SELECT v.id, v.node_id, v.parent_id, CAST(v.version AS BLOB), v.blob_hash, CAST(v.media_type AS BLOB), CAST(v.comment AS BLOB), typeof(v.comment), CAST(v.created_by AS BLOB), typeof(v.created_by), v.created_at, v.deleted_at, b.size, b.encryption IS NOT NULL FROM versions v JOIN blobs b ON b.hash = v.blob_hash", [])? {
+        check_version(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9])?
+        let id = mg_hex(r[0])?
+        let (raw_comment, comment) = mg_note(key, "versions.comment", id, mg_raw_column(r[6], r[7])?)?
+        let (raw_created_by, created_by) = mg_note(key, "versions.created_by", id, mg_raw_column(r[8], r[9])?)?
+        m.versions.insert(id.clone(), MVersion {
+            id: id.clone(),
+            node: mg_hex(r[1])?,
+            parent: mg_hex_opt(r[2])?,
+            version: stored_text(r[3])?,
+            hash: hex(mg_blob(r[4])?),
+            size: mg_int(r[12])?,
+            media_type: stored_text(r[5])?,
+            comment,
+            created_by,
+            raw_comment,
+            raw_created_by,
+            created_at: mg_int(r[10])?,
+            deleted_at: mg_int_opt(r[11])?,
+            sealed: r[13].truthy(),
+        })
+    }
+    for r in c.db.rows("SELECT id, CAST(kind AS BLOB), node_id, CAST(version AS BLOB) FROM tombstones", [])? {
+        check_tombstone(r[0], r[1], r[2], r[3])?
+        let id = mg_hex(r[0])?
+        if stored_text(r[1])? == "node" {
+            m.node_tombstones.insert(id, true)
+        } else {
+            m.version_tombstones.insert(id.clone(), MTombstone { id, node: Option<str>.Some(mg_hex(r[2])?), version: Option<str>.Some(stored_text(r[3])?) })
+        }
+    }
+    for r in c.db.rows("SELECT hash, size, compression, encryption, encryption IS NOT NULL FROM blobs", [])? {
+        check_blob(r[0], r[1], r[2], r[3])?
+        let compression = if r[2] is .Null { Option<str>.None } else { Option<str>.Some(stored_text(r[2])?) }
+        m.blobs.insert(hex(mg_blob(r[0])?), MBlob { size: mg_int(r[1])?, compression, sealed: r[4].truthy() })
+    }
+    for r in c.db.rows("SELECT node_id, max_px, CAST(media_type AS BLOB), encryption, encryption IS NOT NULL, data, created_at FROM previews", [])? {
+        check_preview(r[1], r[2], r[3])?
+        let node = mg_hex(r[0])?
+        let max_px = mg_int(r[1])?
+        let sealed = r[4].truthy()
+        let data = mg_blob(r[5])?
+        let image = if sealed {
+            let ctx = seal_context("previews.data", unhex(node)?)
+            for b in be32_bytes(max_px) { ctx.push(b) }
+            mg_open(key, ctx, data)?
+        } else {
+            data.clone()
+        }
+        m.previews.insert(preview_key(node, max_px), MPreview { node: node.clone(), max_px, media_type: stored_text(r[2])?, image, created_at: mg_int(r[6])?, sealed, from_a: is_a, raw_data: data, raw_sealed: sealed })
+    }
+    // the signer as bytes: compared and copied as stored
+    for r in c.db.rows("SELECT id, CAST(scope AS BLOB), version_id, CAST(scheme AS BLOB), CAST(signer AS BLOB), public_key, payload, signature, created_at FROM signatures", [])? {
+        check_signature(r[0], r[1], r[2], r[3], r[4], r[5], r[7])?
+        let id = mg_hex(r[0])?
+        m.signatures.insert(id.clone(), MSignature {
+            id,
+            version: mg_hex_opt(r[2])?,
+            payload: mg_blob(r[6])?,
+            scope: stored_text(r[1])?,
+            scheme: stored_text(r[3])?,
+            signer: mg_bytes_opt(r[4])?,
+            public_key: mg_blob_opt(r[5])?,
+            signature: mg_blob(r[7])?,
+            created_at: mg_int(r[8])?,
+            from_a: is_a,
+        })
+    }
+    for r in c.db.rows("SELECT CAST(key AS BLOB), CAST(value AS BLOB) FROM container_properties", [])? {
+        check_property(r[0], r[1], true)?
+        m.properties.insert(stored_text(r[0])?, stored_text(r[1])?)
+    }
+    // a text value as its bytes: compared and copied as stored
+    for r in c.db.rows("SELECT node_id, CAST(key AS BLOB), CASE typeof(value) WHEN 'text' THEN CAST(value AS BLOB) ELSE value END, typeof(value) = 'text' FROM node_properties", [])? {
+        let is_text = r[3].truthy()
+        check_property(r[1], r[2], is_text)?
+        let value = if is_text {
+            Val.Text(mg_bytes_opt(r[2])? ?? [])
+        } else {
+            match r[2] {
+                .Text(b) => Val.Text(b.clone()),
+                _ => r[2].clone_val(),
+            }
+        }
+        m.node_properties.insert("${mg_hex(r[0])?}${stored_text(r[1])?}", value)
+    }
+    for r in c.db.rows("SELECT CAST(name AS BLOB), CAST(purpose AS BLOB), CAST(owner AS BLOB), changed_at FROM extension_tables", [])? {
+        check_extension(r[0], r[1], r[2])?
+        let owner = if r[2] is .Null { Option<str>.None } else { Option<str>.Some(stored_text(r[2])?) }
+        m.extensions.insert(stored_text(r[0])?, MExtension { purpose: stored_text(r[1])?, owner, changed_at: mg_int(r[3])? })
+    }
+    // label and kdf_params as bytes: copied as stored
+    for r in c.db.rows("SELECT id, key_id, CAST(kdf AS BLOB), CAST(kdf_params AS BLOB), wrapped_key, CAST(label AS BLOB), created_at FROM encryption_keys", [])? {
+        check_wrapping(r[0], r[1], r[2], r[3], r[5])?
+        let id = mg_hex(r[0])?
+        m.keys.insert(id, MKey {
+            id: mg_blob(r[0])?,
+            key_id: mg_blob(r[1])?,
+            kdf: stored_text(r[2])?,
+            kdf_params: mg_bytes_opt(r[3])?,
+            wrapped: mg_blob(r[4])?,
+            label: mg_bytes_opt(r[5])?,
+            created_at: mg_int(r[6])?,
+        })
+    }
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Orders: each gives a negative number, zero or a positive one.
+
+fn ord_i(o: std.Ordering) -> i64 {
+    match o {
+        .Less => -1,
+        .Equal => 0,
+        .Greater => 1,
+    }
+}
+
+pub fn cmp_int(x: i64, y: i64) -> i64 { if x < y { -1 } else if x > y { 1 } else { 0 } }
+
+fn cmp_opt_int(x: Option<i64>, y: Option<i64>) -> i64 {
+    match x {
+        .None => if y is .None { 0 } else { -1 },
+        .Some(a) => match y {
+            .None => 1,
+            .Some(b) => cmp_int(a, b),
+        },
+    }
+}
+
+/// Byte order, which is code point order for UTF-8, and the order of IDs for hex.
+pub fn cmp_str(x: str, y: str) -> i64 { ord_i(std.text.cmp(x, y)) }
+
+fn cmp_opt_str(x: Option<str>, y: Option<str>) -> i64 {
+    match x {
+        .None => if y is .None { 0 } else { -1 },
+        .Some(a) => match y {
+            .None => 1,
+            .Some(b) => cmp_str(a, b),
+        },
+    }
+}
+
+fn cmp_bool(x: bool, y: bool) -> i64 { (if x { 1i64 } else { 0i64 }) - (if y { 1i64 } else { 0i64 }) }
+
+fn cmp_bytes(x: [u8], y: [u8]) -> i64 { ord_i(compare_bytes(x, y)) }
+
+fn cmp_opt_bytes(x: Option<Vec<u8>>, y: Option<Vec<u8>>) -> i64 {
+    match x {
+        .None => if y is .None { 0 } else { -1 },
+        .Some(a) => match y {
+            .None => 1,
+            .Some(b) => cmp_bytes(a, b),
+        },
+    }
+}
+
+fn same_bytes(x: [u8], y: [u8]) -> bool { cmp_bytes(x, y) == 0 }
+
+/// Whether (t1, id1) comes after (t2, id2): later, or at the same time the larger ID.
+pub fn later(t1: i64, id1: str, t2: i64, id2: str) -> bool {
+    t1 > t2 || (t1 == t2 && cmp_str(id1, id2) > 0)
+}
+
+fn compare_keys(t1: i64, id1: str, t2: i64, id2: str) -> i64 {
+    if t1 != t2 { cmp_int(t1, t2) } else { cmp_str(id1, id2) }
+}
+
+/// Numbers of a version string: shorter is smaller, then digit by digit.
+fn compare_numbers(a: str, b: str) -> i64 {
+    if a.len() != b.len() { return cmp_int(a.len().to_i64(), b.len().to_i64()) }
+    cmp_str(a, b)
+}
+
+/// One more change, wrapping instead of overflowing.
+fn plus_one(n: i64) -> i64 { if n == 9223372036854775807 { -9223372036854775807 - 1 } else { n + 1 } }
+
+/// An integer against a real, as SQLite orders them.
+fn cmp_int_real(i: i64, f: f64) -> i64 {
+    if f != f { return 1 }
+    if f >= 9223372036854775808.0 { return -1 }
+    if f < -9223372036854775808.0 { return 1 }
+    let t = f.to_i64()
+    let whole = cmp_int(i, t)
+    if whole != 0 { return whole }
+    let fraction = f - t.to_f64()
+    if fraction > 0.0 { -1 } else if fraction < 0.0 { 1 } else { 0 }
+}
+
+fn val_rank(v: Val) -> i64 {
+    match v {
+        .Null => 0,
+        .Int(_) => 1,
+        .Real(_) => 1,
+        .Text(_) => 2,
+        .Blob(_) => 3,
+    }
+}
+
+/// SQLite's order of values: NULL, numbers, text by its bytes, BLOBs.
+pub fn cmp_val(x: Val, y: Val) -> i64 {
+    let rx = val_rank(x)
+    let ry = val_rank(y)
+    if rx != ry { return rx - ry }
+    match x {
+        .Text(a) => match y {
+            .Text(b) => cmp_bytes(a, b),
+            _ => 0,
+        },
+        .Blob(a) => match y {
+            .Blob(b) => cmp_bytes(a, b),
+            _ => 0,
+        },
+        .Int(a) => match y {
+            .Int(b) => cmp_int(a, b),
+            .Real(g) => {
+                let o = cmp_int_real(a, g)
+                if o != 0 { o } else { -1 }
+            }
+            _ => 0,
+        },
+        .Real(f) => match y {
+            .Real(g) => if f < g { -1 } else if f > g { 1 } else { 0 },
+            .Int(b) => {
+                let o = -cmp_int_real(b, f)
+                if o != 0 { o } else { 1 }
+            }
+            _ => 0,
+        },
+        .Null => 0,
+    }
+}
+
+fn node_order(x: MNode, y: MNode) -> i64 {
+    let o = cmp_int(x.changed_at, y.changed_at)
+    if o != 0 { return o }
+    o = cmp_int(x.change_count, y.change_count)
+    if o != 0 { return o }
+    o = cmp_str(x.name, y.name)
+    if o != 0 { return o }
+    o = cmp_opt_int(x.deleted_at, y.deleted_at)
+    if o != 0 { return o }
+    o = cmp_opt_str(x.parent, y.parent)
+    if o != 0 { return o }
+    o = cmp_bool(x.deletable, y.deletable)
+    if o != 0 { return o }
+    o = cmp_bool(x.writable, y.writable)
+    if o != 0 { return o }
+    o = cmp_opt_int(x.keep, y.keep)
+    if o != 0 { return o }
+    o = cmp_bool(x.sealed, y.sealed)
+    if o != 0 { return o }
+    // outside the model
+    cmp_opt_bytes(x.role, y.role)
+}
+
+fn pick_node(x: MNode, y: MNode) -> MNode {
+    let w = if node_order(x, y) < 0 { y.clone() } else { x.clone() }
+    w.change_count = if x.change_count > y.change_count { x.change_count } else { y.change_count }
+    w.updated_at = if x.updated_at > y.updated_at { x.updated_at } else { y.updated_at }
+    w.created_at = if x.created_at < y.created_at { x.created_at } else { y.created_at }
+    // a sealed name stays sealed, as sealed content does
+    w.sealed = x.sealed || y.sealed
+    w
+}
+
+fn same_node_row(n: MNode, x: MNode) -> bool {
+    x.parent == n.parent && x.name == n.name && x.sealed == n.sealed && cmp_opt_bytes(x.role, n.role) == 0 && x.keep == n.keep && x.writable == n.writable && x.deletable == n.deletable && x.change_count == n.change_count && x.created_at == n.created_at && x.updated_at == n.updated_at && x.changed_at == n.changed_at && x.deleted_at == n.deleted_at
+}
+
+fn same_version_row(v: MVersion, x: MVersion) -> bool {
+    x.parent == v.parent && x.version == v.version && x.hash == v.hash && x.deleted_at == v.deleted_at && cmp_val(x.raw_comment, v.raw_comment) == 0 && cmp_val(x.raw_created_by, v.raw_created_by) == 0
+}
+
+/// The longer string by bytes; of two as long, the larger.
+fn later_string(x: str, y: str) -> str {
+    if x.len() != y.len() { return if x.len() > y.len() { x.clone() } else { y.clone() } }
+    if cmp_str(x, y) < 0 { y.clone() } else { x.clone() }
+}
+
+fn pick_preview(x: MPreview, y: MPreview) -> MPreview {
+    let o = cmp_int(x.created_at, y.created_at)
+    if o == 0 { o = cmp_bool(x.sealed, y.sealed) }
+    if o == 0 { o = cmp_bytes(x.image, y.image) }
+    if o < 0 { y.clone() } else { x.clone() }
+}
+
+fn later_extension(x: MExtension, y: MExtension) -> bool {
+    if x.changed_at != y.changed_at { return x.changed_at > y.changed_at }
+    let p = cmp_str(x.purpose, y.purpose)
+    if p != 0 { return p > 0 }
+    if (x.owner is .None) != (y.owner is .None) { return y.owner is .None }
+    match x.owner {
+        .Some(a) => match y.owner {
+            .Some(b) => cmp_str(a, b) > 0,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+fn same_extension(x: MExtension, y: MExtension) -> bool { !later_extension(x, y) && !later_extension(y, x) }
+
+/// Splits a version string at its dots.
+fn mg_parts(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = []
+    for b in std.bytes.of_str(s) {
+        if b == 0x2e {
+            out.push(std.text.from_utf8_lossy(cur))
+            cur = []
+        } else {
+            cur.push(b)
+        }
+    }
+    out.push(std.text.from_utf8_lossy(cur))
+    out
+}
+
+/// Whether version string v may follow its parent's string.
+fn descends_from(parent: Option<str>, v: str) -> bool {
+    let .Some(pt) = parent else { return true }
+    let ps = mg_parts(pt)
+    let vs = mg_parts(v)
+    let k = ps.len() - 1
+    for i in 0..k {
+        if i >= vs.len() || ps[i] != vs[i] { return false }
+    }
+    if ps.len() > vs.len() { return false }
+    let order = compare_numbers(ps[k], vs[k])
+    if ps.len() == vs.len() { order < 0 } else { order <= 0 }
+}
+
+/// The characters (code points as their UTF-8 bytes) of a text.
+fn mg_chars(s: str) -> Vec<str> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < b.len() {
+        let n = if b[i] < 0x80 { 1u64 } else if b[i] < 0xe0 { 2u64 } else if b[i] < 0xf0 { 3u64 } else { 4u64 }
+        let end = if i + n > b.len() { b.len() } else { i + n }
+        out.push(std.text.from_utf8_lossy(b[i..end]))
+        i = end
+    }
+    out
+}
+
+fn mg_join(cs: [str]) -> str {
+    let out = ""
+    for c in cs { out.push(c) }
+    out
+}
+
+fn mg_size(cs: [str]) -> u64 {
+    let n = 0u64
+    for c in cs { n = n + c.len() }
+    n
+}
+
+/// The first characters of b that fit with tail into a name.
+fn mg_fit(b: [str], tail: [str]) -> Vec<str> {
+    let total = mg_size(b) + mg_size(tail)
+    let j = b.len()
+    loop {
+        if total <= MAX_NAME_BYTES { return b[0..j].to_vec() }
+        if j == 0 { return [] }
+        total = total - b[j - 1].len()
+        j = j - 1
+    }
+}
+
+/// The name with " (k)" before its extension, shortened to fit.
+pub fn suffixed(name: str, k: i64) -> str {
+    let cs = mg_chars(name)
+    let dot: Option<u64> = .None
+    for i in 0..cs.len() {
+        if cs[i] == "." { dot = .Some(i) }
+    }
+    let base: Vec<str> = cs.clone()
+    let ext: Vec<str> = []
+    if dot is .Some(d) {
+        if d > 0 {
+            base = cs[0..d].to_vec()
+            ext = cs[d..].to_vec()
+        }
+    }
+    let tag = mg_chars(" (${k})")
+    let tag_ext = tag.clone()
+    for e in ext { tag_ext.push(e.clone()) }
+    if mg_size(tag_ext) <= MAX_NAME_BYTES {
+        let out = mg_fit(base, tag_ext)
+        for t in tag_ext { out.push(t.clone()) }
+        return mg_join(out)
+    }
+    let out = mg_fit(cs, tag)
+    for t in tag { out.push(t.clone()) }
+    mg_join(out)
+}
+
+/// The keys of both maps, sorted.
+fn sorted_union<V, W>(x: Map<str, V>, y: Map<str, W>) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for k in x.keys_view() {
+        seen.insert(k.clone(), true)
+        out.push(k.clone())
+    }
+    for k in y.keys_view() {
+        if !seen.contains(k) { out.push(k.clone()) }
+    }
+    out.sort()
+    out
+}
