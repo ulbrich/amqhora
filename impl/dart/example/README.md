@@ -8,6 +8,8 @@ container.
   without content. The trash is hidden at start; the tree's menu shows it,
   struck through. The browser never unlocks a container, so a sealed name
   shows as *Sealed name* and sealed content as `LOCKED`.
+- **Details** of a node: its path, its flags and its node properties
+  (`title`, `purpose`, …).
 - **Version tree** of every file: the line of versions, branches indented
   below the version they leave, the head marked.
 - **Preview** of any version: pictures, text (Markdown, CSV, JSON, SVG source,
@@ -26,14 +28,21 @@ flutter run                 # from this folder: macOS, Windows, Linux, iOS or An
 ```
 
 The web is not supported: the library needs `dart:io`, a native SQLite and
-libsodium.
+libsodium. The app builds with the Flutter pinned in `.tool-versions` at the
+repository root (`make setup` installs it).
 
 ## How it is built
 
+The app uses [Riverpod](https://riverpod.dev) 3 for its state (`Notifier`,
+`Provider`, `FutureProvider`; no code generation), widgets from
+`package:material_ui` (Flutter 3.50 deprecates
+`package:flutter/material.dart`) and `file_picker` for the system file
+picker. It depends on the library by path (`path: ..`).
+
 | File | Content |
 |---|---|
-| `lib/main.dart` | The app: `ProviderScope` and the theme |
-| `lib/src/providers.dart` | All state, with [Riverpod](https://riverpod.dev); the diagram at its top shows how the providers depend on each other |
+| `lib/main.dart` | The app: `ProviderScope` and the light and dark themes |
+| `lib/src/providers.dart` | All state; the diagram at its top shows how the providers depend on each other |
 | `lib/src/container_source.dart` | Where a container comes from (bundled asset, file, picked content, URL) and how it is opened |
 | `lib/src/ui/` | The screen: `browser_page.dart`, `tree_pane.dart`, `details_pane.dart`, `preview_view.dart`, and `format.dart` for sizes, times, icons and read errors |
 | `lib/src/example_content.dart` | What the bundled container holds (pure Dart) |
@@ -54,7 +63,8 @@ trash is shown.
 The container runs on an `AmqhoraIsolate`, so the file, hashing and
 decompression never block the UI. Each derived provider is a
 `FutureProvider` that makes one call to that isolate, which reads everything
-it needs in one read transaction. A read that fails (a damaged, locked or
+it needs in one read transaction; the preview reads the version, then
+streams its content with `openRead`. A read that fails (a damaged, locked or
 closed container, any `AmqhoraFailure`) is shown where its result would
 be, and is not retried. A read-only open does not check the schema's CHECK
 constraints, so a file with a damaged value opens, and every read that
@@ -92,11 +102,15 @@ make example-container      # from the repository root
 
 ```sh
 make example-test           # from the repository root
+make example-analyze        # flutter analyze --fatal-infos
 ```
 
-The widget tests run the app on the example container in memory: overview,
-version tree, previews, showing and hiding the trash, the narrow layout, the
-URL dialog, the error screen for a file that is not a container, a read
-that fails, sealed names and content of a locked container, and opening the
-same source again, also after a failed open or read. `test/providers_test.dart` covers the providers with a container
-on its own isolate, and an open given up because the source changed.
+The widget tests (`test/browser_test.dart`) run the app on the example
+container in memory: overview, version tree, a folder's node properties,
+previews, showing and hiding the trash, the narrow layout, the URL dialog,
+the error screen for a file that is not a container, a read that fails (also
+under "expand all"), sealed names and content of a locked container, and
+opening the same source again, also after a failed open or read.
+`test/providers_test.dart` covers the providers with a container on its own
+isolate, an open given up because the source changed, and the temporary copy
+deleted also when closing fails.

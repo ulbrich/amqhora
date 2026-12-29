@@ -1,7 +1,7 @@
-//! The data folder: one container file per bucket, `<bucket>.amqhora`, kept
-//! open once used.
+//! The data folder: one container file per bucket, `<bucket>.amqhora` in
+//! whatever case, kept open once used.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -50,6 +50,10 @@ impl From<io::Error> for StoreError {
 // while another connection has the file open.
 pub struct Bucket {
     pub name: String,
+    /// The container's file.
+    pub(crate) path: PathBuf,
+    /// The state `/sync` compares copies with.
+    pub(crate) sync: crate::sync::Watch,
     /// Idle SQL connections, for requests without a stream.
     pub(crate) sql_pool: Mutex<Vec<crate::sql::Guarded>>,
     /// The queue for SQL writes.
@@ -284,6 +288,8 @@ pub struct Store {
     /// How many blocking tasks SQL may run on a bucket at once.
     sql_tasks: usize,
     open: Mutex<HashMap<String, Arc<Bucket>>>,
+    /// Held while a container file becomes a bucket.
+    adopting: Mutex<()>,
     /// The buckets being deleted: they no longer open.
     deleting: Mutex<HashSet<String>>,
 }
@@ -304,6 +310,7 @@ impl Store {
             passwords: HashMap::new(),
             sql_tasks: 8,
             open: Mutex::new(HashMap::new()),
+            adopting: Mutex::new(()),
             deleting: Mutex::new(HashSet::new()),
         })
     }
@@ -364,29 +371,44 @@ impl Store {
         OpenOptions::new().full_sync(self.full_sync)
     }
 
+    /// The file a new bucket `name` gets.
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(format!("{name}.{EXTENSION}"))
     }
 
-    /// The buckets, sorted by name: every `<name>.amqhora` with a valid
-    /// bucket name that opens as a container.
+    /// The container files by bucket name. The name is the file's in lower
+    /// case, so that `Reports.amqhora` is the bucket `reports`. Of several
+    /// files with one bucket name, the one spelled like the bucket comes
+    /// first, then the others in the order of their names.
+    fn files(&self) -> BTreeMap<String, Vec<PathBuf>> {
+        let mut files: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != EXTENSION) || !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|n| n.to_str()).map(str::to_ascii_lowercase) else { continue };
+            if valid_bucket_name(&name) {
+                files.entry(name).or_default().push(path);
+            }
+        }
+        for (name, paths) in &mut files {
+            let exact = self.path(name);
+            paths.sort_by_cached_key(|p| (*p != exact, p.clone()));
+        }
+        files
+    }
+
+    /// Whether a file has the bucket name `name`, in whatever case, or
+    /// something else is in the place of a new one.
+    fn taken(&self, name: &str) -> bool {
+        self.path(name).exists() || self.files().contains_key(name)
+    }
+
+    /// The buckets, sorted by name: every `<name>.amqhora` whose name in
+    /// lower case is a valid bucket name, and that opens as a container.
     pub fn list(&self) -> Vec<Arc<Bucket>> {
-        let mut names: Vec<String> = match std::fs::read_dir(&self.dir) {
-            Ok(entries) => entries
-                .filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let path = e.path();
-                    if path.extension()? != EXTENSION {
-                        return None;
-                    }
-                    let name = path.file_stem()?.to_str()?.to_string();
-                    valid_bucket_name(&name).then_some(name)
-                })
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        names.sort();
-        names.into_iter().filter_map(|n| self.get(&n).ok()).collect()
+        self.files().into_keys().filter_map(|n| self.get(&n).ok()).collect()
     }
 
     /// The bucket `name` if it is open; never waits for a file.
@@ -403,9 +425,14 @@ impl Store {
         if let Some(b) = open.get(name) {
             return Ok(b.clone());
         }
-        let path = self.path(name);
-        if !path.is_file() || self.deleting.lock().unwrap_or_else(PoisonError::into_inner).contains(name) {
+        if self.deleting.lock().unwrap_or_else(PoisonError::into_inner).contains(name) {
             return Err(StoreError::NoSuchBucket);
+        }
+        let mut paths = self.files().remove(name).unwrap_or_default().into_iter();
+        let path = paths.next().ok_or(StoreError::NoSuchBucket)?;
+        for other in paths {
+            let (file, other) = (path.display(), other.display());
+            tracing::warn!(bucket = name, %file, %other, "two files have the same bucket name; the other is not served");
         }
         let container = Container::open(&path, self.options()).map_err(|_| StoreError::NoSuchBucket)?;
         let sealed = self.unlock(name, &container)?;
@@ -422,7 +449,7 @@ impl Store {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         let path = self.path(name);
         let deleting = self.deleting.lock().unwrap_or_else(PoisonError::into_inner).contains(name);
-        if open.contains_key(name) || path.exists() || deleting {
+        if open.contains_key(name) || self.taken(name) || deleting {
             return Err(StoreError::Exists);
         }
         let container = Container::create(&path, CreateOptions::from(self.options()).created_by(creator()))?;
@@ -437,6 +464,47 @@ impl Store {
         let bucket = Arc::new(prepare(name, container, &path, self, sealed)?);
         open.insert(name.to_string(), bucket.clone());
         Ok(bucket)
+    }
+
+    /// Makes the container file `from`, which nothing has open, the bucket
+    /// `name`; `Exists` too if another bucket has the container ID `id`,
+    /// since copies of one container find their bucket by it.
+    pub fn adopt(&self, name: &str, from: &Path, id: amqhora::Id) -> Result<Arc<Bucket>, StoreError> {
+        if !valid_bucket_name(name) {
+            return Err(StoreError::InvalidName);
+        }
+        let _adopting = self.adopting.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.list().iter().any(|b| b.container.info().container_id == id) {
+            return Err(StoreError::Exists);
+        }
+        let path = self.path(name);
+        {
+            let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            let deleting = self.deleting.lock().unwrap_or_else(PoisonError::into_inner).contains(name);
+            if open.contains_key(name) || self.taken(name) || deleting {
+                return Err(StoreError::Exists);
+            }
+            // on the disk before it gets its name: the pack was written
+            // without waiting for that
+            std::fs::File::options().write(true).open(from)?.sync_all()?;
+            std::fs::rename(from, &path)?;
+        }
+        self.get(name).inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })
+    }
+
+    /// Closes every open bucket when the server stops, waiting up to `wait`
+    /// for each one's requests to end; the last connection to close takes the
+    /// file out of WAL mode (R6).
+    pub fn close_all(&self, wait: Duration) {
+        let open: Vec<(String, Arc<Bucket>)> =
+            self.open.lock().unwrap_or_else(PoisonError::into_inner).drain().collect();
+        for (name, bucket) in open {
+            if !close(bucket, wait) {
+                tracing::warn!(bucket = name, "a request still had the bucket open when the server stopped");
+            }
+        }
     }
 
     /// Deletes the bucket `name` and its file, the trash with it; only if
@@ -454,8 +522,8 @@ impl Store {
             open.remove(name);
             self.deleting.lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_string());
         }
+        let path = bucket.path.clone();
         let closed = close(bucket, Duration::from_secs(5));
-        let path = self.path(name);
         let removed = std::fs::remove_file(&path);
         for suffix in ["-wal", "-shm", "-journal"] {
             let mut side = path.clone().into_os_string();
@@ -523,6 +591,8 @@ fn prepare(name: &str, container: Container, path: &Path, store: &Store, sealed:
     }
     Ok(Bucket {
         name: name.to_string(),
+        path: path.to_path_buf(),
+        sync: crate::sync::Watch::default(),
         container,
         db: Mutex::new(db),
         readers,
@@ -541,8 +611,8 @@ fn prepare(name: &str, container: Container, path: &Path, store: &Store, sealed:
 
 /// S3's rules: 3 to 63 characters of lowercase letters, digits, dots and
 /// hyphens, beginning and ending with a letter or digit, no two dots in a
-/// row, and not an IP address. `dav`, `sql` and `artefacts` are prefixes of
-/// WebDAV, SQL and the artefacts endpoint, so no names.
+/// row, and not an IP address. `dav`, `sql`, `sync` and `artefacts` are
+/// prefixes of WebDAV, SQL, sync and the artefacts endpoint, so no names.
 pub fn valid_bucket_name(name: &str) -> bool {
     let b = name.as_bytes();
     let allowed = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'.' || *c == b'-';
@@ -556,6 +626,7 @@ pub fn valid_bucket_name(name: &str) -> bool {
         && name != "dav"
         && name != "sql"
         && name != "artefacts"
+        && name != "sync"
 }
 
 #[cfg(test)]
@@ -583,6 +654,7 @@ mod tests {
             "dav",
             "sql",
             "artefacts",
+            "sync",
         ] {
             assert!(!valid_bucket_name(bad), "{bad}");
         }
@@ -602,6 +674,48 @@ mod tests {
         drop(b);
         s.delete("box").unwrap();
         assert!(s.list().is_empty());
+    }
+
+    // The case of a file's name does not matter: it is the bucket of that
+    // name in lower case, for every operation, and keeps its own name.
+    #[test]
+    fn files_in_any_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("My-Reports.amqhora");
+        drop(Container::create(&file, CreateOptions::new()).unwrap());
+        drop(Container::create(dir.path().join("No Bucket.amqhora"), CreateOptions::new()).unwrap());
+        let s = Store::new(dir.path(), true).unwrap().readers(1);
+        let names = |s: &Store| s.list().iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["my-reports"]);
+        assert_eq!(s.get("my-reports").unwrap().path, file);
+        assert!(matches!(s.get("My-Reports"), Err(StoreError::NoSuchBucket)));
+        assert!(matches!(s.create("my-reports"), Err(StoreError::Exists)));
+        // also before anything opened it
+        let fresh = Store::new(dir.path(), true).unwrap();
+        assert!(matches!(fresh.create("my-reports"), Err(StoreError::Exists)));
+        drop(fresh);
+        s.delete("my-reports").unwrap();
+        assert!(!file.exists());
+        assert!(names(&s).is_empty());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["No Bucket.amqhora"]);
+    }
+
+    // Of two files with one bucket name, the one spelled like the bucket is
+    // served, whichever came first. Only where names differ by case.
+    #[test]
+    fn the_exact_name_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |n: &str| Container::create(dir.path().join(n), CreateOptions::new()).map(|c| c.info().container_id);
+        make("BOX.amqhora").unwrap();
+        if dir.path().join("box.amqhora").exists() {
+            return;
+        }
+        make("Box.amqhora").unwrap();
+        let exact = make("box.amqhora").unwrap();
+        let s = Store::new(dir.path(), false).unwrap();
+        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.get("box").unwrap().container.info().container_id, exact);
     }
 
     fn opened(b: &Bucket) -> usize {

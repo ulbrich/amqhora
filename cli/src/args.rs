@@ -28,6 +28,7 @@ Environment:
                    --password-file is not given
   AMQHORA_UNLOCK_KEY_FILE
                    The file of the unlock key, if --unlock-key-file is not given
+  AMQHORA_SSH      The program run in place of ssh for ssh: locations
 
 Sealed data: a command that needs the key asks for the password on the
 terminal unless --password-file or --unlock-key-file gives the secret; without

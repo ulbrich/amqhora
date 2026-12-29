@@ -136,6 +136,43 @@ String conformanceFile(String name) {
   return p.normalize(p.join(p.dirname(library.toFilePath()), '..', '..', '..', 'conformance', name));
 }
 
+/// Runs every read of a case on its final state (conformance/README.md, "Reads").
+void _checkReads(AmqhoraContainer c, List<Map<String, Object?>> reads) {
+  List<String> ids(Iterable<NodeId> list) => [for (final i in list) i.hex];
+  for (final r in reads) {
+    NodeId id() => NodeId.parse(r['id'] as String);
+    Object? got;
+    var key = 'ids';
+    String code;
+    try {
+      switch (r['read']) {
+        case 'children':
+          got = ids(c.children(id()).map((n) => n.id));
+        case 'is_in_trash':
+          (got, key) = (c.trash.contains(id()), 'value');
+        case 'path_of':
+          (got, key) = (c.pathOf(id()), 'path');
+        case 'node_at':
+          (got, key) = (c.nodeAt(r['path'] as String).id.hex, 'id');
+        case 'versions':
+          got = ids(c.versions(id()).map((v) => v.id));
+        case 'get_preview':
+          (got, key) = (c.previews.get(id(), minPx: r['min_px'] as int)?.maxPx, 'max_px');
+        case 'signatures':
+          got = ids(c.signatures.all.map((g) => g.id));
+        default:
+          fail('unknown read ${r['read']}');
+      }
+      code = 'ok';
+    } on AmqhoraException catch (e) {
+      code = e.code.value;
+    }
+    final what = '${r['read']} ${r['id'] ?? ''}${r['path'] ?? ''}';
+    expect(code, r['expect'], reason: what);
+    if (code == 'ok') expect(got, r[key], reason: what);
+  }
+}
+
 void main() {
   test('Ed25519 test vectors', () {
     final doc = jsonDecode(File(conformanceFile('crypto.json')).readAsStringSync()) as Map<String, dynamic>;
@@ -400,6 +437,7 @@ void main() {
           }
           final dump = dumpForTesting(container);
           expect(dump, c['final']);
+          _checkReads(container, (c['reads'] as List? ?? const []).cast<Map<String, Object?>>());
           for (final g in (dump['signatures'] as List).cast<Map<String, Object?>>()) {
             // a row of the reserved scheme `cms` is UNSUPPORTED_VERSION, after LOCKED
             final cms = g['scheme'] == 'cms';

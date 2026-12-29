@@ -510,6 +510,8 @@ async fn no_locks_on_the_root_or_outside_usable_buckets() {
             secret_key: "team-secret".into(),
             buckets: vec!["team-*".into()],
             read_only: false,
+            author: None,
+            may_purge: false,
         }];
     })
     .await;
@@ -760,6 +762,8 @@ async fn proppatch_respects_locks_and_accounts() {
             secret_key: "viewer-secret".into(),
             buckets: vec!["box".into()],
             read_only: true,
+            author: None,
+            may_purge: false,
         }];
     })
     .await;

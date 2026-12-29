@@ -31,8 +31,8 @@ final class AmqhoraTrash {
   void empty() => _c._emptyTrash();
 
   /// Whether a node is in the trash: soft-deleted itself, or inside a
-  /// soft-deleted folder.
-  bool contains(NodeId id) => _c._isInTrash(id);
+  /// soft-deleted folder. Throws `NOT_FOUND` for an unknown ID.
+  bool contains(NodeId id) => _c._trashContains(id);
 
   /// Moves one version of [file] to the trash. Throws `IN_TRASH` if it is
   /// there already or the file is in the trash, `NOT_WRITABLE` for a

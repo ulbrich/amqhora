@@ -29,25 +29,31 @@ namespace Amqhora
 
 /-! ### RFC 8785 canonical JSON, for strings and integers -/
 
-/-- A JSON string as RFC 8785 writes it: `"` and `\` escaped, the control
-characters as `\b`, `\t`, `\n`, `\f`, `\r` or `\u00xx` (lowercase hex), every
-other character as it is. -/
-def jcsString (s : String) : String :=
-  let esc (c : Char) : String :=
-    match c with
-    | '"' => "\\\""
-    | '\\' => "\\\\"
-    | '\x08' => "\\b"
-    | '\t' => "\\t"
-    | '\n' => "\\n"
-    | '\x0C' => "\\f"
-    | '\r' => "\\r"
-    | c =>
-      if c.toNat < 0x20 then
-        let h := String.ofList (Nat.toDigits 16 c.toNat)
-        "\\u00" ++ (if h.length == 1 then "0" ++ h else h)
-      else String.singleton c
-  "\"" ++ String.join (s.toList.map esc) ++ "\""
+/-- The escape of a control character, U+0000 to U+001F: RFC 8785's short
+form where it has one, else `\u00xx` in lowercase hex. -/
+def jcsControl (n : Nat) : List Char :=
+  match n with
+  | 0x08 => ['\\', 'b']
+  | 0x09 => ['\\', 't']
+  | 0x0A => ['\\', 'n']
+  | 0x0C => ['\\', 'f']
+  | 0x0D => ['\\', 'r']
+  | n => ['\\', 'u', '0', '0', (n / 16).digitChar, (n % 16).digitChar]
+
+/-- One character of a JSON string as RFC 8785 writes it: `"` and `\`
+escaped, the control characters as `jcsControl`, every other character as
+it is. -/
+def jcsChar (c : Char) : List Char :=
+  if c.toNat < 0x20 then jcsControl c.toNat
+  else if c = '"' then ['\\', '"']
+  else if c = '\\' then ['\\', '\\']
+  else [c]
+
+/-- A JSON string as RFC 8785 writes it, in quotes. -/
+def jcsChars (s : String) : List Char :=
+  '"' :: s.toList.flatMap jcsChar ++ ['"']
+
+def jcsString (s : String) : String := String.ofList (jcsChars s)
 
 /-- A JSON value of a payload: strings, natural numbers, arrays, objects. -/
 inductive JValue where
@@ -55,21 +61,63 @@ inductive JValue where
   | num (n : Nat)
   | arr (items : List JValue)
   | obj (fields : List (String × JValue))
+  deriving Inhabited
 
 /-- Insert into a list sorted by key. -/
 def insertByKey (f : String × JValue) : List (String × JValue) → List (String × JValue)
   | [] => [f]
   | g :: rest => if f.1 < g.1 then f :: g :: rest else g :: insertByKey f rest
 
-/-- RFC 8785 text: no white space, object keys sorted. Payload keys are ASCII,
-so their order by UTF-16 code units is the order of `<` on strings. -/
-partial def JValue.render : JValue → String
-  | .str s => jcsString s
-  | .num n => toString n
-  | .arr items => "[" ++ ",".intercalate (items.map JValue.render) ++ "]"
-  | .obj fields =>
-    let sorted := fields.foldr insertByKey []
-    "{" ++ ",".intercalate (sorted.map fun (k, v) => jcsString k ++ ":" ++ v.render) ++ "}"
+mutual
+/-- The value with the fields of every object sorted by key, as RFC 8785
+writes them. Payload keys are ASCII, so their order by UTF-16 code units is
+the order of `<` on strings. -/
+def JValue.normal : JValue → JValue
+  | .str s => .str s
+  | .num n => .num n
+  | .arr items => .arr (JValue.normalAll items)
+  | .obj fields => .obj ((JValue.normalFields fields).foldr insertByKey [])
+
+def JValue.normalAll : List JValue → List JValue
+  | [] => []
+  | v :: vs => v.normal :: JValue.normalAll vs
+
+def JValue.normalFields : List (String × JValue) → List (String × JValue)
+  | [] => []
+  | (k, v) :: fs => (k, v.normal) :: JValue.normalFields fs
+end
+
+mutual
+/-- The text of a value without white space, fields in the order given. -/
+def JValue.emit : JValue → List Char
+  | .str s => jcsChars s
+  | .num n => Nat.toDigits 10 n
+  | .arr items => '[' :: JValue.emitItems items ++ [']']
+  | .obj fields => '{' :: JValue.emitFields fields ++ ['}']
+
+/-- Items, separated by commas. -/
+def JValue.emitItems : List JValue → List Char
+  | [] => []
+  | v :: vs => v.emit ++ JValue.emitMore vs
+
+/-- Items after the first, each after a comma. -/
+def JValue.emitMore : List JValue → List Char
+  | [] => []
+  | v :: vs => ',' :: v.emit ++ JValue.emitMore vs
+
+/-- Fields, `"key":value`, separated by commas. -/
+def JValue.emitFields : List (String × JValue) → List Char
+  | [] => []
+  | (k, v) :: fs => jcsChars k ++ ':' :: v.emit ++ JValue.emitMoreFields fs
+
+/-- Fields after the first, each after a comma. -/
+def JValue.emitMoreFields : List (String × JValue) → List Char
+  | [] => []
+  | (k, v) :: fs => ',' :: jcsChars k ++ ':' :: v.emit ++ JValue.emitMoreFields fs
+end
+
+/-- RFC 8785 text: no white space, object keys sorted. -/
+def JValue.render (v : JValue) : String := String.ofList v.normal.emit
 
 /-- An ID as a UUID in its usual text form, lowercase:
 `00000000-0000-0000-0000-000000000001`. -/

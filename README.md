@@ -52,15 +52,17 @@ usual answer is a ZIP file with a manifest. It is easy to read with standard
 tools, but every save rewrites the archive, a crash during a save can break
 it, the manifest must be kept in sync by hand, and the history is gone.
 
-D. Richard Hipp made the case for
-[SQLite as an application file format](https://sqlite.org/appfileformat.html):
+SQLite's primary author Dwayne Richard Hipp made the case for
+[SQLite as an application file format](https://sqlite.org/appfileformat.html)
+already years ago:
 one file, changed a few pages at a time, in transactions that roll back on a
 crash, with metadata in tables that have constraints, and queries such as "all
-Markdown files changed this week" in one `SELECT`. Amqhora builds on that idea
-and adds what documents need: a folder tree with stable IDs, a version tree
-per file with branches, a trash, content stored once per hash, previews,
-optional encryption and signatures, and merging of two copies of one
-container.
+Markdown files changed this week" in one `SELECT`.
+
+Amqhora builds on that idea with a fresh start and adds what documents need:
+a folder tree with stable IDs, a version tree per file with branches, a trash,
+content stored once per hash, previews, optional encryption and signatures, and
+merging of two copies of one container.
 
 What it is good for:
 
@@ -103,7 +105,7 @@ this repository.
 
 | Language | Add it | Needs |
 |---|---|---|
-| Blood | a path dependency on `…/impl/blood` in `package.blood` (📐 experimental) | Blood 0.0.25 and Clang 16; `impl/blood/fetch-sqlite.sh` fetches SQLite |
+| Blood | a path dependency on `…/impl/blood` in `package.blood`, with your package and the library in one Blood workspace (📐 experimental) | Blood 0.0.25 and Clang 16; `impl/blood/fetch-sqlite.sh` fetches SQLite |
 | Dart | `amqhora: {git: {url: https://github.com/ulbrich/amqhora, path: impl/dart}}` in `pubspec.yaml` | Dart 3.10; libsodium for signatures and encryption |
 | Elixir | `{:amqhora, path: "…/impl/elixir"}` in `mix.exs` | Elixir 1.20, Erlang/OTP 29; a C compiler for the Argon2id NIF and a SQLite extension |
 | Go | `go get github.com/ulbrich/amqhora/impl/go` | Go 1.26; pure Go, no C compiler |
@@ -257,7 +259,7 @@ invalid, an archive to import is damaged. The libraries give them their own
 types (`ErrClosed`, `ErrInvalidArgument` and so on in Go, variants of `Error`
 in Rust, `ContainerClosedException` and its siblings in Kotlin and Dart,
 `ClosedError` and its siblings in TypeScript, `Amqhora.ClosedError` and
-`ArgumentError` in Elixir);
+`ArgumentError` in Elixir, kinds of `amqhora.Error` such as `.Closed` in Blood);
 each README lists them. Errors from below (a busy or full disk, I/O, a
 cancelled context) keep their cause. The full list of codes and the check
 order of each operation are in
@@ -541,7 +543,8 @@ has the details and the test counts.
 `rekey`, `seal`, `check`, `repair`, `compact`, `clean-copy` and `backup`,
 with `--json` output and the library's error codes; `mcp` serves a container
 to an LLM agent over the Model Context Protocol. `cp` addresses
-the local file system as in `scp`, with `host:PATH`; copying to an existing
+the local file system as in `scp`, with `host:PATH`, and another machine
+with `ssh:[USER@]HOST:PATH`, through `ssh`; copying to an existing
 file writes a new version, both from `host:` and within the container. `rm`
 moves to the trash. `sign` and `verify` use Ed25519 keys, also OpenSSH ones.
 `keys`, `seal`, `rekey` and `cp --seal` manage field encryption; a password or
@@ -550,7 +553,7 @@ when a command meets something sealed. Error messages name nodes by path. `amqho
 writes a shell completion script.
 
 ```sh
-make cli-install   # or: cargo install --path cli
+make cli-install   # into ~/bin, or PREFIX/bin with PREFIX=…
 export AMQHORA_FILE=notes.amqhora
 amqhora init && amqhora cp -p host:draft.md /Docs/readme.md && amqhora ls -l /Docs
 amqhora cp -r /Docs host:docs-copy
@@ -564,7 +567,7 @@ exit codes, and step-by-step examples of
 [signing a file and checking it](cli/README.md#example-sign-a-file-and-check-it)
 and of [sealing a folder and reading it back](cli/README.md#example-seal-a-folder-and-read-it-back).
 
-## Serving containers over S3, WebDAV and SQL
+## Serving containers over S3, WebDAV, SQL and sync
 
 Amqhora is a file format, not a server. Still, `amqhorad` is a small server
 to use as it is or as a starting point for your own. It serves the
@@ -575,10 +578,12 @@ housekeeping files (`._NAME`, `.DS_Store`) never reach a container by
 default, and the empty version that Finder and Explorer write before the
 content goes to the version trash once the content follows. With `--sql`, libSQL clients
 use the app's own tables in each container over Hrana, the protocol of the
-Turso server, so one file holds an app's documents and its database. The
+Turso server, so one file holds an app's documents and its database. With `--sync`, apps
+keep copies of a container on several computers, work on them offline and
+exchange only what changed ([Sync](amqhorad/README.md#sync)). The
 buckets listed in its configuration file can also be served as static pages
 under `/artefacts/`, read-only and without keys, for build output and
-documentation. Each of S3, WebDAV, SQL and the artefacts can be turned off
+documentation. Each of S3, WebDAV, SQL, sync and the artefacts can be off
 (`--s3 false`, `--dav false`); with none left, the server does not start.
 
 ```sh
@@ -596,7 +601,8 @@ supported.
 ## Working on this repository
 
 ```sh
-make setup    # Dart, Go, Flutter, Erlang, Elixir and Node.js (asdf), Rust (rustup), Blood, a JDK 21, Lean (elan)
+make setup    # Dart, Go, Flutter, Erlang, Elixir, Node.js (asdf), Rust (rustup), Lean (elan), Blood and Clang; checks for a JDK 21 and libsodium
+make doctor   # what is installed, and whether Blood has a newer release
 make check    # everything CI checks: schema copies, proofs, conformance, all implementations, the tools, the example app
 make coverage # line coverage of the tests, and the files below 90%
 make help     # all commands
@@ -618,9 +624,9 @@ and the checklist for a change.
 | [`conformance/`](conformance/README.md) | Generated tests every implementation must pass (`make conformance`) |
 | `impl/` | The implementations |
 | [`cli/`](cli/README.md) | The `amqhora` command line, on the Rust library |
-| [`amqhorad/`](amqhorad/README.md) | A server for the containers of a folder over S3, WebDAV and SQL (Hrana), and as static pages (artefacts), on the Rust library |
+| [`amqhorad/`](amqhorad/README.md) | A server for the containers of a folder over S3, WebDAV and SQL (Hrana), for synced copies on other computers, and as static pages (artefacts), on the Rust library |
 | [`bench/`](bench/README.md) | The same workloads timed on all seven libraries (`make bench`) |
-| `scripts/` | The schema copy and the cross-language byte comparison that `make` runs |
+| `scripts/` | What `make` runs: the schema copies and lock, the cross-language byte comparison, coverage |
 | [`TODO.md`](TODO.md) | Agreed work that is not done |
 | [`SECURITY.md`](SECURITY.md) | How to report a vulnerability, and what counts as one |
 | [`CLAUDE.md`](CLAUDE.md) | How to work on this repository: first steps, reasons, a map of the code, the checklist for a change; for people and coding agents |

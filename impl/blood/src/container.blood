@@ -352,7 +352,19 @@ pub fn Container.check_new_id(mut c: Container, id: Id) needs { Native } fails {
     }
 }
 
-/// Whether the node is soft-deleted itself or inside a soft-deleted folder.
+/// Whether a node is in the trash: soft-deleted itself, or inside a
+/// soft-deleted folder. `NOT_FOUND` for an unknown ID.
+pub fn Container.is_in_trash(mut c: Container, id: Id) -> bool needs { Native } fails { Error } {
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    let _ = c.existing(id)?
+    let found = c.in_trash(id)?
+    c.finish(began)?
+    found
+}
+
+/// Whether the node is soft-deleted itself or inside a soft-deleted folder;
+/// false for an unknown ID. Inside a transaction; apps use `is_in_trash`.
 pub fn Container.in_trash(mut c: Container, id: Id) -> bool needs { Native } fails { Error } {
     c.db.flag("WITH RECURSIVE up(id) AS (SELECT ? UNION SELECT n.parent_id FROM nodes n JOIN up ON n.id = up.id WHERE n.parent_id IS NOT NULL) SELECT EXISTS (SELECT 1 FROM up JOIN nodes n ON n.id = up.id WHERE n.deleted_at IS NOT NULL)", [idv(id)])?
 }

@@ -188,7 +188,7 @@ export class Core {
   /** Set when the callback of a write called its container: the write fails, also if the callback caught it. */
   calledFromCallback = false;
   /** The guard of the statements of a write's callback (guard.ts). */
-  readonly guard: GuardState = { on: false, tables: new Set(), writes: false };
+  readonly guard: GuardState = { on: false, tables: new Set(), views: new Set(), writes: false };
   /**
    * On a container opened read-only, the temporary database that holds the search index in place of the file's
    * cache_search; opened by the first search (search.ts), closed with the container.

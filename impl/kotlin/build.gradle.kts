@@ -74,6 +74,9 @@ tasks.withType<JavaCompile>().configureEach {
 tasks.test {
     useJUnitPlatform()
     maxHeapSize = "2g"
+    // the conformance tests read ../../conformance; without it as an input, Gradle
+    // would skip the tests as up to date after `make conformance`
+    inputs.dir("../../conformance").withPathSensitivity(PathSensitivity.RELATIVE)
     testLogging {
         events("failed", "skipped")
         showStandardStreams = true

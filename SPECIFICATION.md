@@ -1156,6 +1156,26 @@ normative.
 Every implementation also has a canonical **dump** of a container's state as
 JSON, which the conformance tests compare.
 
+The reads return what the Lean model's `Amqhora/Reads.lean` computes, and the
+conformance tests check them on every final state:
+
+- `children` lists a folder's children outside the trash by name, in byte
+  order (a sealed name counts as empty while the container is locked), then
+  by ID; a file has none.
+- `is_in_trash` is true for a node that is soft-deleted or inside a
+  soft-deleted folder.
+- `node_at(path)` skips empty parts of the path and finds only nodes outside
+  the trash; `NOT_FOUND`, or `LOCKED` while the container is locked and a
+  sibling has a sealed name. `path_of` works for nodes in the trash too, and
+  is `LOCKED` while a name on the path is sealed and the container locked.
+- `versions` lists a file's versions oldest first (by `created_at`, then
+  ID), those in the trash included; `NOT_A_FILE` for a folder.
+- `get_preview` is `LOCKED` while the container is locked and any of the
+  node's previews is sealed.
+- `list_signatures` lists them by `created_at`, then ID.
+
+Each read on an ID that names no node is `NOT_FOUND`.
+
 ### 3.2 Error codes
 
 A failed operation changes nothing and reports one of these codes, identical in
@@ -1693,8 +1713,10 @@ line, the same in all seven:
   value the binding takes: a value that cannot be bound (a kind the
   language's binding does not know, text it cannot pass to SQLite, a name
   it cannot find) is refused too;
-- reads only of ordinary tables of the `main` database (no view, no
-  temporary table, no attached database), and of these any except the
+- reads only of ordinary tables of the `main` database (no view, also
+  not one that a statement reads without naming its columns, as
+  `SELECT count(*) FROM v`; no temporary table, no attached database),
+  and of these any except the
   search index: `cache_search` and every table whose name starts with
   `cache_search_`. The library's own connection does not change `PRAGMA
   data_version`, so a forged index would look like one the library wrote
@@ -2003,12 +2025,18 @@ flowchart LR
 - **Proofs:** for every operation and every reachable container, node IDs stay
   unique, tombstones only grow, purged IDs never return, non-deletable nodes
   survive, versions are never lost without a tombstone, and read-only files
-  keep their content. `spec/README.md` lists what is proven and what is still
-  only checked.
-- **Checks:** every other invariant (single root, valid parents, no cycles,
-  unique and valid names, depth, version strings, heads, blobs, properties) is
-  a computable `State.wellFormed`, which the generator runs after every
-  generated step.
+  keep their content. The tree (single root, valid parents, no cycles, unique
+  and valid names, depth), version strings, heads, blobs and chunks,
+  previews, signatures, keys and app properties stay valid in every
+  container that operations can reach. The reads find what the state holds
+  (a node at its own path, children and versions each once, in order), two
+  payloads with the same canonical text are the same value, and merge's
+  checks and its joining of rows do not depend on the order of the copies.
+- **Checks:** what is not proven (unique blob hashes, a signature matching
+  its version after `rekey`, a version sealed exactly when its blob is, node
+  properties of existing nodes) is part of a computable `State.wellFormed`,
+  which the generator runs after every generated step. `spec/README.md`
+  lists each invariant with its theorem or why it is only checked.
 - **Test generation:** hand-written scenarios plus pseudo-random operation
   sequences, each step with its expected result, and the final state.
 
@@ -2044,13 +2072,14 @@ MUST pass the suite.
 
 | Part | Status |
 |---|---|
-| Operation sequences: steps, expected codes, final dump, content read-back | ✅ `tree.json`, `content.json`, `history.json`, `previews.json`, `signatures.json`, `encryption.json`, `copy.json`, `metadata.json` |
+| Operation sequences: steps, expected codes, final dump, content read-back, the reads on the final state | ✅ `tree.json`, `content.json`, `history.json`, `previews.json`, `signatures.json`, `encryption.json`, `copy.json`, `metadata.json` |
 | Damaged and foreign files every implementation MUST accept or reject (R8–R10, R12): a container damaged with SQL or in its bytes, reopened; expected codes, `check` findings, steps after opening | ✅ `open.json` (expectations from the rules, not from the model) |
 | Import of ZIP files and SQLite Archives (damaged ones too) and export to ZIP, SQLite Archive and a folder: expected codes, entries, round trips | ✅ `exchange.json` |
 | Merge cases, with up to three copies and merges between them, checked in both directions and merged twice | ✅ `merge.json` |
+| The statements of the write callback (5.6, "Rows that belong to a new version"): each one runs or is refused, a refused one also when the callback ignores the error, and the app's rows afterwards | ✅ `write_guard.json` (expectations from the rules, not from the model) |
 | Crypto vectors: Ed25519 (RFC 8032) | ✅ `crypto.json` |
 | Crypto vectors: HMAC-SHA-256 (RFC 4231), HKDF (RFC 5869), XChaCha20-Poly1305, Argon2id, Amqhora's derived keys, MACs and sealed values | ✅ `crypto.json` |
-| The bytes stored, salts, nonces and ciphertexts included, with the same random source: compared across the implementations, as the model has no XChaCha20 or Argon2id (`make conformance-cross`) | ✅ raw dumps of `tree.json` to `copy.json` |
+| The bytes stored, salts, nonces and ciphertexts included, with the same random source: compared across the implementations, as the model has no XChaCha20 or Argon2id (`make conformance-cross`) | ✅ raw dumps of the cases of `tree.json`, `content.json`, `history.json`, `previews.json`, `signatures.json`, `encryption.json`, `copy.json`, `exchange.json`, `metadata.json` and `merge.json` |
 
 ### 8.5 How the specification changes
 
@@ -2068,7 +2097,7 @@ appendix D lists the drafts.
 
 | Language | Notes |
 |---|---|
-| Dart | For Flutter on mobile and desktop and for the command line, not the web. Synchronous like `package:sqlite3`. Signatures and encryption use libsodium (Ed25519, XChaCha20-Poly1305, Argon2id) through `dart:ffi`, loaded on first use. SHA-256, HMAC and HKDF use libsodium too when it loads, else `package:crypto`, so plain content needs no libsodium |
+| Dart | For Flutter on mobile and desktop and for the command line, not the web. Synchronous like `package:sqlite3`. Signatures and encryption use libsodium (Ed25519, XChaCha20-Poly1305, Argon2id) through `dart:ffi`, loaded on first use. SHA-256, HMAC and HKDF use the system's library where there is one (CommonCrypto, OpenSSL's `libcrypto`, CNG's `bcrypt`), else libsodium, else `package:crypto`, so plain content needs no libsodium. Imports inflate with the system's zlib, else with an inflater in Dart |
 | Go | The second independent implementation, which shows where the specification is vague. Uses `modernc.org/sqlite` (pure Go, no C compiler), the standard library's `crypto/ed25519`, `crypto/hkdf` and `crypto/hmac`, and `golang.org/x/crypto` for XChaCha20-Poly1305 and Argon2id |
 | Rust | Uses `rusqlite` with SQLite bundled (compiled into the crate), the RustCrypto crates for Ed25519, XChaCha20-Poly1305, Argon2id, HKDF and HMAC, and `flate2` for ZIP files. Synchronous |
 | Kotlin | A library for the JVM (built with JDK 21, runs on Java 17, so Android can use it). Uses `org.xerial:sqlite-jdbc` through plain JDBC with the SQLite it bundles, Bouncy Castle for Argon2id, Ed25519 signing, ChaCha20-Poly1305, HMAC and HKDF, plus hand-written HChaCha20 (for XChaCha20-Poly1305) and Ed25519 verification. Synchronous. Sets the `sqlite3_limit()` values of R10 and, in place of `SQLITE_DBCONFIG_DEFENSIVE`, which sqlite-jdbc cannot set, `cell_size_check` and `mmap_size = 0` (below) |
@@ -2104,7 +2133,7 @@ implementation before the next.
 | Version trash, pruning, emptying the trash | ✅ | Partly | 216 cases, 8,270 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 162 cases, 8,493 steps (6 of them on metadata) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 118 cases, 4,572 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Field encryption, sealing what is stored, a new data key | ✅ | Partly | 119 cases, 4,580 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Copies | ✅ | Partly | 107 cases, 4,595 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Signatures (Ed25519) | ✅ | Partly | 108 cases, 4,119 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Metadata: node properties, extension tables, search (2.8, 2.14) | ✅ | Partly | 115 cases, 4,270 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |

@@ -113,6 +113,7 @@ export interface TestCase {
   chunk_size: number;
   steps: Step[];
   final: unknown;
+  reads?: Step[];
 }
 
 const id = (hex: string): Id => Id.parse(hex);
@@ -154,6 +155,45 @@ export function codeOf(run: () => void): string {
     if (e instanceof DamagedArchiveError || e instanceof UnportableNameError || e instanceof TooLargeForZipError)
       return e.code;
     return `unexpected error: ${e instanceof Error ? e.stack : String(e)}`;
+  }
+}
+
+/** Runs every read of a case on its final state (conformance/README.md, "Reads"). */
+export function checkReads(c: Container, reads: Step[]): void {
+  const ids = (list: { id: Id }[]): string[] => list.map((x) => x.id.hex);
+  for (const r of reads) {
+    let got: unknown;
+    let key = "ids";
+    const code = codeOf(() => {
+      switch (r.read) {
+        case "children":
+          got = ids(c.children(id(r.id)));
+          break;
+        case "is_in_trash":
+          [got, key] = [c.trash.contains(id(r.id)), "value"];
+          break;
+        case "path_of":
+          [got, key] = [c.pathOf(id(r.id)), "path"];
+          break;
+        case "node_at":
+          [got, key] = [c.nodeAt(r.path).id.hex, "id"];
+          break;
+        case "versions":
+          got = ids(c.versions(id(r.id)));
+          break;
+        case "get_preview":
+          [got, key] = [c.previews.get(id(r.id), r.min_px)?.maxPx ?? null, "max_px"];
+          break;
+        case "signatures":
+          got = ids(c.signatures.all());
+          break;
+        default:
+          throw new Error(`unknown read ${r.read}`);
+      }
+    });
+    const what = `${r.read} ${r.id ?? ""}${r.path ?? ""}`;
+    assert.equal(code, r.expect, what);
+    if (code === "ok") assert.deepEqual(got, r[key], what);
   }
 }
 
@@ -581,6 +621,7 @@ export function runCase(tc: TestCase, rawPath: string | null): void {
     runSteps(c, clock, ids, random, tc.steps, 1, "step");
     const dump = dumpForTesting(c);
     assert.deepEqual(plain(dump), plain(tc.final), "final state");
+    checkReads(c, tc.reads ?? []);
     for (const g of dump.signatures) {
       let status = "";
       const code = codeOf(() => {

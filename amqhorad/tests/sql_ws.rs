@@ -375,6 +375,8 @@ async fn a_later_hello_keeps_the_account() {
             secret_key: "viewer-secret".into(),
             buckets: vec!["*".into()],
             read_only: true,
+            author: None,
+            may_purge: false,
         }];
     })
     .await;
@@ -436,6 +438,8 @@ async fn a_hello_for_another_bucket_is_refused() {
             secret_key: "other-secret".into(),
             buckets: vec!["other".into()],
             read_only: false,
+            author: None,
+            may_purge: false,
         }];
     })
     .await;

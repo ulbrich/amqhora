@@ -1,7 +1,7 @@
 //! `amqhorad`: serves Amqhora containers over S3, WebDAV and SQL (Hrana
 //! over HTTP and WebSocket), one bucket per container file in a data folder,
-//! and the buckets listed for it as static pages without keys
-//! (`/artefacts/`).
+//! copies of them on other computers (`/sync/`), and the buckets listed for
+//! it as static pages without keys (`/artefacts/`).
 //! See `amqhorad/README.md`.
 
 mod access;
@@ -22,6 +22,7 @@ mod sealed_spool;
 mod sql;
 mod store;
 mod streams;
+pub mod sync;
 mod versions;
 
 use std::path::PathBuf;
@@ -34,6 +35,7 @@ pub use access::Account;
 pub use finder::MacosMetadata;
 pub use sql::SqlLimits;
 pub use store::valid_bucket_name;
+pub use sync::SyncLimits;
 
 use access::Accounts;
 
@@ -58,6 +60,11 @@ pub struct Config {
     pub dav: bool,
     /// Whether to serve SQL (Hrana) at `/sql/<bucket>`.
     pub sql: bool,
+    /// Whether to serve `/sync/<bucket>`, for copies of the containers on
+    /// other computers.
+    pub sync: bool,
+    /// The limits of `/sync`.
+    pub sync_limits: SyncLimits,
     /// Whether containers are in WAL mode while they are open.
     pub wal: bool,
     /// How many more connections each bucket opens for reads.
@@ -89,8 +96,8 @@ pub struct Config {
 }
 
 impl Config {
-    /// Serves `data` over S3 and WebDAV, without keys and without SQL or
-    /// artefacts, in WAL mode, with four
+    /// Serves `data` over S3 and WebDAV, without keys and without SQL,
+    /// sync or artefacts, in WAL mode, with four
     /// read connections per bucket, with full syncs on macOS, never
     /// writing plain over sealed content, discarding macOS's housekeeping
     /// files, and replacing the empty version of a file a WebDAV PUT made
@@ -104,6 +111,8 @@ impl Config {
             s3: true,
             dav: true,
             sql: false,
+            sync: false,
+            sync_limits: SyncLimits::default(),
             wal: true,
             readers: 4,
             sql_limits: SqlLimits::default(),
@@ -115,25 +124,49 @@ impl Config {
         }
     }
 
-    /// Whether it serves anything: S3, WebDAV, SQL, or at least one
+    /// Whether it serves anything: S3, WebDAV, SQL, sync, or at least one
     /// bucket as artefacts. [`app`] refuses a configuration that does not.
     pub fn serves_something(&self) -> bool {
-        self.s3 || self.dav || self.sql || !self.artefacts.is_empty()
+        self.s3 || self.dav || self.sql || self.sync || !self.artefacts.is_empty()
     }
 
-    /// Whether it serves anything that needs keys: S3, WebDAV or SQL. The
+    /// Whether it serves anything that needs keys: S3, WebDAV, SQL or sync. The
     /// artefacts endpoint never does.
     pub fn needs_keys(&self) -> bool {
-        self.s3 || self.dav || self.sql
+        self.s3 || self.dav || self.sql || self.sync
+    }
+
+    /// The access key of an account that shares its access key or its secret
+    /// key with an earlier one (the keys in `credentials` first, then
+    /// `accounts`), if any. [`app`] refuses such a configuration: a request
+    /// signed with a shared key could not tell the accounts apart.
+    pub fn shared_key(&self) -> Option<&str> {
+        let accounts: Vec<(&str, &str)> = (self.credentials.iter().map(|(a, s)| (a.as_str(), s.as_str())))
+            .chain(self.accounts.iter().map(|a| (a.access_key.as_str(), a.secret_key.as_str())))
+            .collect();
+        accounts
+            .iter()
+            .enumerate()
+            .find(|(i, (a, s))| accounts[..*i].iter().any(|(b, t)| b == a || t == s))
+            .map(|(_, (a, _))| *a)
     }
 }
 
+/// Why [`app`] refuses a configuration in which two accounts share a key
+/// ([`Config::shared_key`]).
+pub fn shared_key_message(access_key: &str) -> String {
+    format!("two accounts share the access key or the secret key of {access_key}")
+}
+
 /// Why [`app`] refuses a configuration that serves nothing.
-pub const NOTHING_TO_SERVE: &str = "nothing to serve: S3 and WebDAV are off (--s3 false, --dav false), SQL is off \
-     (--sql), and no bucket is served as artefacts ([artefacts] buckets)";
+pub const NOTHING_TO_SERVE: &str = "nothing to serve: S3 and WebDAV are off (--s3 false, --dav false), SQL and sync are \
+     off (--sql, --sync), and no bucket is served as artefacts ([artefacts] buckets)";
 
 /// The prefix of the SQL personality; no bucket may have its name.
 pub const SQL_PREFIX: &str = "/sql";
+
+/// The prefix of the sync endpoint; no bucket may have its name.
+pub const SYNC_PREFIX: &str = "/sync";
 
 /// The prefix of the WebDAV personality; no bucket may have its name.
 pub const DAV_PREFIX: &str = "/dav";
@@ -153,13 +186,38 @@ pub async fn serve(
     let listener = listener.tap_io(|tcp| {
         let _ = tcp.set_nodelay(true);
     });
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let app = app.layer(axum::Extension(sync::Stopping(stopping)));
+    let shutdown = async move {
+        shutdown.await;
+        let _ = stop.send(true);
+    };
     axum::serve(listener, app).with_graceful_shutdown(shutdown).await
 }
 
-/// The HTTP application: WebDAV under `/dav`, SQL under `/sql`, the
-/// artefacts endpoint under `/artefacts`, S3 everywhere else; each of them
+/// The HTTP application: WebDAV under `/dav`, SQL under `/sql`,
+/// copies of containers under `/sync`, the artefacts endpoint under `/artefacts`, S3 everywhere else; each of them
 /// only if `config` turns it on, and 404 where it is off.
 pub fn app(config: Config) -> std::io::Result<axum::Router> {
+    app_with_closer(config).map(|(router, _)| router)
+}
+
+/// Closes the buckets of an [`app`] once the server has stopped
+/// ([`app_with_closer`]).
+pub struct Closer(Arc<store::Store>);
+
+impl Closer {
+    /// Closes every open bucket, waiting up to `wait` for each one's
+    /// requests to end, so that each container goes back to the rollback
+    /// journal (R6) and leaves no `-wal` or `-shm` file. Blocks: call it
+    /// after [`serve`] has returned, outside the runtime's threads.
+    pub fn close(self, wait: std::time::Duration) {
+        self.0.close_all(wait);
+    }
+}
+
+/// [`app`], and what closes its buckets when the server stops.
+pub fn app_with_closer(config: Config) -> std::io::Result<(axum::Router, Closer)> {
     if !config.serves_something() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, NOTHING_TO_SERVE));
     }
@@ -171,16 +229,11 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
             .sql_tasks(config.sql_limits.bucket_tasks)
             .passwords(config.passwords.clone()),
     );
+    if let Some(a) = config.shared_key() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, shared_key_message(a)));
+    }
     let mut accounts: Vec<Account> = config.credentials.iter().map(|(a, s)| Account::full(a, s)).collect();
     accounts.extend(config.accounts.iter().cloned());
-    if let Some(a) = accounts.iter().enumerate().find_map(|(i, a)| {
-        accounts[..i].iter().any(|b| b.access_key == a.access_key || b.secret_key == a.secret_key).then_some(a)
-    }) {
-        return Err(std::io::Error::other(format!(
-            "two accounts share the access key or the secret key of {}",
-            a.access_key
-        )));
-    }
     let accounts = Accounts::new(accounts);
     let locks = locks::Locks::open(&config.data, DAV_PREFIX)?;
     let service = if !config.s3 {
@@ -206,6 +259,13 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
             .read_buf_size(256 << 10)
             .build_handler(),
     );
+    let sync = if config.sync {
+        let (passwords, limits) = (config.passwords.clone(), config.sync_limits.clone());
+        let (store, accounts) = (store.clone(), accounts.clone());
+        Some(Arc::new(sync::Sync::new(&config.data, store, accounts, locks.clone(), passwords, limits)?))
+    } else {
+        None
+    };
     let (dav_store, dav_accounts) = (store.clone(), accounts.clone());
     let scratch = (!config.macos_metadata.keep).then(|| Arc::new(finder::Scratch::new(config.macos_metadata.clone())));
     let placeholders = Arc::new(placeholders::Placeholders::new(config.placeholder_window));
@@ -293,10 +353,23 @@ pub fn app(config: Config) -> std::io::Result<axum::Router> {
             .route(&format!("{DAV_PREFIX}/"), axum::routing::any(not_found))
             .route(&format!("{DAV_PREFIX}/{{*path}}"), axum::routing::any(not_found))
     };
-    Ok(match service {
-        Some(service) => router.fallback_service(axum::Router::new().fallback_service(service).layer(guard)),
-        None => router.fallback(not_found),
-    })
+    let sync = match sync {
+        Some(sync) => axum::routing::any(move |req: axum::extract::Request| sync.clone().handle(req, SYNC_PREFIX))
+            .layer(guard.clone()),
+        None => axum::routing::any(not_found),
+    };
+    let router = router
+        .route(SYNC_PREFIX, sync.clone())
+        .route(&format!("{SYNC_PREFIX}/"), sync.clone())
+        .route(&format!("{SYNC_PREFIX}/{{*path}}"), sync);
+    let closer = Closer(store);
+    Ok((
+        match service {
+            Some(service) => router.fallback_service(axum::Router::new().fallback_service(service).layer(guard)),
+            None => router.fallback(not_found),
+        },
+        closer,
+    ))
 }
 
 /// The answer of an endpoint that is off.

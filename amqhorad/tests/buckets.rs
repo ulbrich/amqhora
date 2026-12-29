@@ -39,11 +39,12 @@ async fn bucket_names_follow_s3_rules() {
     assert!(names(&c).await.is_empty());
 }
 
-// Containers already in the data folder are buckets; other files are not.
+// Containers already in the data folder are buckets, under their name in
+// lower case; other files are not.
 #[tokio::test]
 async fn existing_containers_are_buckets() {
     let dir = tempfile::tempdir().unwrap();
-    for name in ["notes", "Not-A-Bucket"] {
+    for name in ["notes", "Experiments", "Not a bucket"] {
         let path = dir.path().join(format!("{name}.amqhora"));
         amqhora::Container::create(&path, amqhora::CreateOptions::new()).unwrap().close().unwrap();
     }
@@ -51,8 +52,9 @@ async fn existing_containers_are_buckets() {
     std::fs::write(dir.path().join("broken.amqhora"), "not a container either").unwrap();
     let s = Server::start_in(dir).await;
     let c = s.client();
-    assert_eq!(names(&c).await, ["notes"]);
+    assert_eq!(names(&c).await, ["experiments", "notes"]);
     c.head_bucket().bucket("notes").send().await.unwrap();
+    c.head_bucket().bucket("experiments").send().await.unwrap();
     assert_eq!(code(c.head_bucket().bucket("broken").send().await), "NotFound");
 }
 

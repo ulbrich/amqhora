@@ -29,7 +29,7 @@ are in `amqhorad/`. Next:
   reach half of MinIO's rate. The likely shape: an option of the library
   that it calls when its group transaction begins (`BEGIN IMMEDIATE`) and
   after it commits, which amqhorad points at the queue. It is new library
-  API, so all six libraries; decide after a run of the mixed load on a
+  API, so all seven libraries; decide after a run of the mixed load on a
   machine that stays awake shows the split.
 - **Cursors that read slowly:** SQL has limits (`amqhorad/README.md`,
   "Limits"), but a cursor whose client fetches at least every 30 s keeps
@@ -51,13 +51,13 @@ are in `amqhorad/`. Next:
   module, or a damaged `_config` shadow table). Search then fails every time.
   Decide what search does then (for example `CORRUPT` with a hint to run
   `repair`, which removes it by writing `sqlite_schema` directly) and add a
-  test in all six implementations.
+  test in all seven implementations.
 
 ## Blood (experimental)
 
-- It has run on Linux only; CI runs it on macOS too, so the first push
-  shows whether it builds there. Make it a full member on `main` once Blood
-  leaves pre-alpha: today it lives on the `feature/blood-lang` branch.
+- Its tests have run on Linux only, and CI's macOS runs are off (see
+  "Other"), so a Mac build is untested until someone runs `make check` on
+  a Mac. Drop "experimental" once Blood leaves pre-alpha.
 - Hide the internals: Blood's package visibility cannot keep a function
   public to the conformance runner but not to apps, so `Container.begin`,
   `apply_write`, `Db` and the like are public.
@@ -67,6 +67,10 @@ are in `amqhorad/`. Next:
 
 ## Other
 
+- **macOS in CI:** the macOS runs of `.github/workflows/check.yml` are off,
+  because they failed for lack of runner capacity. Add `macos-latest` to
+  the matrix again once GitHub's macOS runners are reliable; until then,
+  run `make check` on a Mac before a release.
 - **Statements recompiled on every call in Go and Kotlin:** SQLite
   recompiles cached statements for every new value bound once they were
   recompiled for any reason, under its global memory mutex, so reads get

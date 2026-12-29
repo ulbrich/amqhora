@@ -2,7 +2,6 @@
 //! has to fit in memory.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -221,7 +220,7 @@ pub struct WriteTx<'a> {
     file: Id,
     version: Id,
     /// The ordinary tables, once `execute` has read them.
-    tables: RefCell<Option<Arc<HashSet<String>>>>,
+    tables: RefCell<Option<Arc<crate::container::SchemaNames>>>,
     /// The error of the first call that failed: a statement refused or
     /// failed in SQLite, or `set_keep_copies`. It fails the write, and every
     /// later call is refused.
@@ -646,17 +645,26 @@ fn is_vacuum(sql: &[u8]) -> bool {
     sql[..word].eq_ignore_ascii_case(b"vacuum")
 }
 
-/// The names of the tables of the main database that are not virtual, for
+/// The tables of the main database that are not virtual, and its views, for
 /// the guard of [`WriteTx::execute`].
-fn ordinary_tables(i: &Inner) -> Result<HashSet<String>> {
+fn ordinary_tables(i: &Inner) -> Result<crate::container::SchemaNames> {
     let mut stmt = i
         .conn
         .prepare_cached(
-            "SELECT name FROM main.sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'",
+            "SELECT name, type = 'view' FROM main.sqlite_schema \
+             WHERE type = 'view' OR (type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%')",
         )
         .db()?;
-    let names = stmt.query_map([], |r| r.get::<_, String>(0)).db()?;
-    names.map(|n| n.db()).collect()
+    let mut names = crate::container::SchemaNames::default();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))).db()? {
+        let (name, view) = row.db()?;
+        if view {
+            names.views.insert(name)
+        } else {
+            names.tables.insert(name)
+        };
+    }
+    Ok(names)
 }
 
 /// The ID and content key of the data key that staged content is hashed

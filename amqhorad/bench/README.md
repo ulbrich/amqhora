@@ -15,8 +15,8 @@ cd amqhorad/bench                         # from the repository root, not the to
 
 The script builds amqhorad and the generator first. On a host other than
 Linux it also builds both for Linux in a Rust container, into
-`target/linux/`, since the servers run in containers; the first build takes
-a few minutes.
+`target/linux/`, since the servers run in containers (`native` needs no
+such build); the first build takes a few minutes.
 
 Run it on a machine that stays awake and on mains power: a laptop that
 sleeps with its lid closed runs a few seconds at a time, and its numbers
@@ -24,10 +24,16 @@ mean nothing.
 
 It needs Docker. Every server runs in a container with 4 CPUs and 4 GB,
 behind the same port forwarding; the generator runs on the host. Each case
-runs 10 s (mixed: 5 s); a PUT case stops early after 1.5 GB, because
-amqhorad keeps every version and the disk is finite. Both benchmarks start
-by timing one disk sync in a container, because that bounds how fast a
-commit can be.
+runs 10 s (`SECS`; mixed: 5 s, `MIXED_SECS`); a PUT case stops early after
+1.5 GB, because amqhorad keeps every version and the disk is finite. Every
+run starts by timing one disk sync, in a container (`native`: on the host),
+because that bounds how fast a commit can be.
+
+The images are `SQLD_IMAGE` (default
+`ghcr.io/tursodatabase/libsql-server:latest`), `MINIO_IMAGE`
+(`cgr.dev/chainguard/minio:latest`) and `BASE_IMAGE`, which runs amqhorad
+(`debian:trixie-slim`). The defaults follow the latest releases, so pin
+them to compare with the versions of an earlier run.
 
 | Benchmark | SQL client |
 |---|---|
@@ -37,11 +43,12 @@ commit can be.
 
 ## Read the numbers with care
 
-The results below come from a build before the download path without
-copies, group commit, and the ETag in the version's transaction; numbers
-for the current build are 📐 (a run on a real disk with `native` included).
-They come from a Linux VM (arm64, 14 cores) on 13 December
-2026, with sqld 0.24.33 and MinIO RELEASE.2026-12-10. Two conditions favour
+The results below come from a build without items 7 to 9 of "Why the
+server works this way" (the ETag in the version's transaction, group
+commit, downloads without copies); numbers for the current build are 📐 (a
+run on a real disk with `native` included). They come from a Linux VM
+(arm64, 14 cores) on 13 December 2026, with sqld 0.24.33 and MinIO
+RELEASE.2026-12-10. Two conditions favour
 amqhorad, so quote ratios, not absolute rates, until a run on a real disk
 exists:
 
@@ -113,9 +120,11 @@ GETs read 100 objects (16 of 32 MiB); LIST lists 100 keys.
 | LIST | | 16 | 1,974 · 6.02 · 30.8 | 1,408 · 10.2 · 25.4 | 71 % |
 
 Uploads of every size run at MinIO's rate or close to it, and small reads
-and listings close to it too. The gap is **downloads of 1 MiB and more**: the
-content comes out of SQLite in 256 KiB pieces, is copied twice, and passes
-through a channel to the HTTP body ("What is left").
+and listings close to it too. The gap is **downloads of 1 MiB and more**. The
+build measured copied the content twice on its way from SQLite to the HTTP
+body; the current one sends the chunks as they come (item 9 of "Why the
+server works this way"), and how much of the gap remains is 📐 until the
+next run.
 
 ## Mixed: SQL inserts during 1 MiB uploads
 

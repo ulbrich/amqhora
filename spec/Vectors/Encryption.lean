@@ -81,6 +81,11 @@ def encryptionScenarios : List (String × List (Time → Op)) := [
     .signVersion 2 104 202 none (pk 0), verifyAt 202, unlockPw "pw", .signVersion 1 101 203 none (pk 0),
     lockAt, verifyAt 203, verifyAt 201, .useAsContainerPreview 1, .useAsContainerPreview 2,
     unlockPw "pw", .useAsContainerPreview 1, .useAsContainerPreview 1, verifyAt 203]),
+  -- ends locked with sealed and plain previews, so that the reads of the
+  -- final state include `get_preview` failing with LOCKED
+  ("sealed previews while locked", [
+    pw 10 "pw", .createFile 1 0 "a.txt", ws 1 101 "secret", .setPreview 1 (png 1) 64,
+    .setPreview 1 (png 2) 256, .createFile 2 0 "b.txt", .setPreview 2 (png 3) 64, lockAt]),
   ("sealing is sticky", [
     pw 10 "pw", .createFile 1 0 "a.txt", keepAll 1, ws 1 101 "secret" (some "c") (some "a"),
     -- by default a write is sealed like the current version, so it needs the key

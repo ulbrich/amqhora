@@ -1,0 +1,42 @@
+namespace amqhora
+
+// The runner of conformance/write_guard.json: each statement in the callback
+// of a write, which either runs and commits with the new version or is
+// refused, and then changes nothing, also when the callback ignores the
+// error (conformance/README.md, "write_guard.json").
+
+/// Runs write_guard.json; what differs from it, if anything.
+pub fn run_write_guard() -> Vec<str> needs { Native, std.sys.Host } fails { Error, std.sys.IoError } {
+    let d = json_parse(std.sys.Fs.read("../../conformance/write_guard.json")?)?
+    let g = guard_fixture("")?
+    defer g.done()
+    for s in jlist(d, "setup") {
+        g.app.exec(s.as_str() ?? "")?
+    }
+    g.c.set_keep_copies(g.file, .None)?
+    let _ = g.c.search("a", 10)?
+    let problems: Vec<str> = []
+    for tc in jlist(d, "cases") {
+        let sql = jstr(tc, "sql")?
+        let values: Vec<Val> = []
+        for v in jlist(tc, "values") { values.push(txt(v.as_str() ?? "")) }
+        let what = "${jstr(tc, "name")?}: ${json_str(sql)}"
+        if jstr(tc, "expect")? == "ok" {
+            let got = g.attempt(sql, values, false)
+            if got != "ok" { problems.push("${what}: ${got}") }
+            continue
+        }
+        let before = g.c.dump()?
+        for ignore in [false, true] {
+            let got = g.attempt(sql, values, ignore)
+            if got != "INVALID_ARGUMENT" { problems.push("${what} (ignored: ${ignore}): ${got}") }
+            if g.c.dump()? != before { problems.push("${what} (ignored: ${ignore}) changed the container") }
+        }
+    }
+    for q in jlist(d, "final") {
+        let got = g.one(jstr(q, "sql")?)?
+        let want = jstr(q, "value")?
+        if got != want { problems.push("${jstr(q, "sql")?}: ${got}, want ${want}") }
+    }
+    problems
+}

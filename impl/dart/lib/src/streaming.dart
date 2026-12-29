@@ -514,8 +514,10 @@ extension _Streaming on AmqhoraContainer {
     var i = start;
     while (i < sql.length) {
       if (sql.startsWith('--', i)) {
+        // as in SQLite, the comment ends before its line feed, which starts
+        // a run of white space that may go on with vertical tabs
         final eol = sql.indexOf('\n', i);
-        i = eol < 0 ? sql.length : eol + 1;
+        i = eol < 0 ? sql.length : eol;
       } else if (sql.startsWith('/*', i)) {
         final close = sql.indexOf('*/', i + 2);
         i = close < 0 ? sql.length : close + 2;

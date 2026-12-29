@@ -76,7 +76,8 @@ first version is its head), `write` and `writeFrom` the new version's.
 
 The tree and the content are methods of `AmqhoraContainer`: `createFolder`,
 `createFile`, `createFileFrom`, `rename`, `move`, `copy`, `node`, `role`
-(the app's role of a node, if any), `root`, `children`, `nodeAt`, `pathOf`,
+(the app's role of a node, if any), `root`, `children` (with
+`includeDeleted: true` also what is in the trash), `nodeAt`, `pathOf`,
 `setWritable`, `setDeletable`, `write`, `writeFrom`,
 `read`, `openRead` (a byte range as a `Stream`), `openReader` (the same,
 pulled chunk by chunk), `version`,
@@ -161,7 +162,7 @@ final version = await c.writeFrom(
 );
 ```
 
-`execute` runs one statement, on the same line in all six libraries. It may
+`execute` runs one statement, on the same line in all seven libraries. It may
 read any ordinary table of the `main` database except `cache_search` and its
 shadow tables `cache_search_…`, and write only `x_…` tables and `cache_…`
 tables other than those (rule R12); `sqlite_sequence` changes only for the
@@ -236,8 +237,12 @@ every version it writes; `mediaTypeOf` gives each file's media type.
 
 `createContainer` and `openContainer` work on files by path;
 `AmqhoraContainer.create` and `.open` take any database of `package:sqlite3`,
-for example one in memory. IDs are `NodeId` and `VersionId` (UUIDv7);
-times are UTC.
+for example one in memory. Creating takes `createdBy` (the app's name, by
+default `amqhora-dart` and its version), `documentType` (which kind of app
+document this is, such as `application/vnd.example.project`) and
+`chunkSize` (1 byte to 64 MiB); `info` shows them. IDs are `NodeId` and
+`VersionId` (UUIDv7; `NodeId.parse` reads the UUID form, `bytes` gives the
+16 bytes); times are Unix milliseconds, UTC.
 
 Tests and benchmarks import `package:amqhora/testing.dart`, which apps do not
 need. Its `createContainerForTesting`, `openContainerForTesting`,
@@ -338,8 +343,11 @@ may observe.
   one `run((c) => c.readTransaction(() => …))`; the function must be
   sendable (a top-level function, or a closure that captures only data).
   `openRead`, `writeFrom` and `createFileFrom` stream one piece at a
-  time between the isolates. A `sodium:` given to `open` or `create` also
-  hashes on the new isolate.
+  time between the isolates. `openReader` and `readTransaction` have no
+  `Future` form: use `openRead`, or `run`. `merge` takes a function that
+  opens the other copy, since two containers on two isolates cannot merge:
+  it runs on the container's isolate, and the copy is closed afterwards. A
+  `sodium:` given to `open` or `create` also hashes on the new isolate.
 - Calls start in the order they are made. A synchronous call finishes
   before the next starts; an asynchronous one (`openRead`, `writeFrom`,
   `createFileFrom`, an `async` action of `run`) lets later calls run while
@@ -359,9 +367,10 @@ may observe.
   and results could be sent to another isolate, so code tested inline also
   works on one; that check copies a result once, except bytes, text,
   numbers and `null`.
-- Writes on one container are not grouped into one commit, as the Rust
-  library does for writes of several threads: there, writes that wait for
-  the container's lock at the same time share one sync of the disk. Here a
+- Writes on one container are not grouped into one commit, as the Go, Rust
+  and Kotlin libraries do for writes of several goroutines or threads:
+  there, writes that wait for the container's lock at the same time share
+  one sync of the disk. Here a
   container is used from one isolate and its calls are synchronous, so two
   writes are never waiting for it at once; a streamed write reads its
   content between events but makes its version in one synchronous step.
@@ -453,10 +462,16 @@ connection"](../../SPECIFICATION.md#56-extensions).
 - **libsodium** provides Ed25519, XChaCha20-Poly1305 and Argon2id through
   `dart:ffi`, loaded the first time they are needed. Install it with the
   system's package manager (`brew install libsodium`, `apt install
-  libsodium23`) or bundle it with the app and load it with `Sodium.open`.
+  libsodium23`), or bundle it with the app, load it with
+  `Sodium.open(path)` and pass it as `sodium:` when creating or opening.
 - **Hashing** uses the system's library where there is one (CommonCrypto on
   macOS and iOS, OpenSSL's `libcrypto` on Linux and Android, CNG's `bcrypt`
   on Windows), else libsodium, else `package:crypto`. The choice is made once, on first use.
+- **zlib.** Importing a ZIP file or an SQLite Archive inflates with the
+  system's zlib through `dart:ffi` where there is one, else with an
+  inflater in Dart; both report data that is cut off or goes on after its
+  end, which `dart:io`'s `ZLibDecoder` lets through. Exporting deflates with
+  `dart:io`.
 - **SQLite.** Use the library `package:sqlite3` downloads, the one this
   package is built and tested with: SQLite 3.54 with `sqlite3` 3.9. Another
   release, or the system's library (`source: system` in the app's hook
@@ -478,11 +493,15 @@ connection"](../../SPECIFICATION.md#56-extensions).
 
 ```sh
 make dart-test       # from the repository root
-make dart-analyze    # dart format and dart analyze --fatal-infos
+make dart-analyze    # dart format --set-exit-if-changed (page width 120, analysis_options.yaml), dart analyze --fatal-infos
+dart format .        # in this folder: formats what dart-analyze would refuse
 ```
 
-`test/conformance_test.dart` runs every case in
-[`../../conformance/`](../../conformance/README.md). Tests fix the clock and
+The tests need libsodium; `dart test -x slow` in this folder skips the
+timing tests. `test/conformance_test.dart` runs every case in
+[`../../conformance/`](../../conformance/README.md) but those of
+`open.json` (damaged and foreign files), which
+`test/conformance_open_test.dart` runs. Tests fix the clock and
 the sources through `package:amqhora/testing.dart`, and reach the library's
 internal hooks through `package:amqhora/src/testing.dart`; the public
 library exports neither; `test/merge_reference.dart` holds the
@@ -499,13 +518,13 @@ never unlocks one, so it shows sealed names and content as sealed.
 
 ## Working on this library
 
-This library is one of six that must behave identically. What an
+This library is one of seven that must behave identically. What an
 operation does, which checks it runs and in which order, and which error it
 reports are defined by the Lean model in [`../../spec/`](../../spec/README.md)
-and fixed by the conformance tests; change the model first, then all six
+and fixed by the conformance tests; change the model first, then all seven
 libraries ([CLAUDE.md](../../CLAUDE.md), "Changing behaviour: spec first").
 Speed, internals and platform details are this library's own.
 [CLAUDE.md](../../CLAUDE.md), "Where things live", maps each subject to its
-file here and in the other five.
+file here and in the other six.
 
 Licence: MIT or Apache-2.0, at your option.

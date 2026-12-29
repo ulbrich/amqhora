@@ -1,7 +1,7 @@
 //! Who may do what: accounts, each a key pair with the buckets it may use
 //! and whether it may only read. S3 checks a request's signature with the
 //! account's secret key (`S3Auth`), then its bucket and operation
-//! (`S3Access`); WebDAV and SQL take the keys from the `Authorization`
+//! (`S3Access`); WebDAV, SQL and sync take the keys from the `Authorization`
 //! header.
 
 use std::sync::Arc;
@@ -18,6 +18,10 @@ pub struct Account {
     pub buckets: Vec<String>,
     /// Whether it may only read.
     pub read_only: bool,
+    /// The one author its versions may have over `/sync`; `None` for any.
+    pub author: Option<String>,
+    /// Whether it may delete for good over `/sync`.
+    pub may_purge: bool,
 }
 
 impl Account {
@@ -28,6 +32,8 @@ impl Account {
             secret_key: secret_key.into(),
             buckets: vec!["*".into()],
             read_only: false,
+            author: None,
+            may_purge: true,
         }
     }
 
@@ -70,6 +76,22 @@ impl Who {
         }
     }
 
+    /// [`Account::author`].
+    pub fn author(&self) -> Option<&str> {
+        match self {
+            Who::Anyone => None,
+            Who::Account(a) => a.author.as_deref(),
+        }
+    }
+
+    /// [`Account::may_purge`].
+    pub fn may_purge(&self) -> bool {
+        match self {
+            Who::Anyone => true,
+            Who::Account(a) => a.may_purge,
+        }
+    }
+
     pub fn read_only(&self) -> bool {
         matches!(self, Who::Account(a) if a.read_only)
     }
@@ -96,7 +118,7 @@ impl Accounts {
         self.by_access_key(access_key?).cloned().map(Who::Account)
     }
 
-    /// Who a WebDAV or SQL request is: Basic authentication with an access
+    /// Who a WebDAV, SQL or sync request is: Basic authentication with an access
     /// key as user and its secret key as password, or a secret key as a
     /// bearer token. `None` if the keys are missing or wrong.
     pub fn who(&self, header: Option<&str>) -> Option<Who> {
@@ -195,6 +217,8 @@ mod tests {
             secret_key: "s".into(),
             buckets: vec!["docs".into(), "team-*".into()],
             read_only: false,
+            author: None,
+            may_purge: false,
         };
         assert!(a.may_use("docs") && a.may_use("team-x") && a.may_use("team-"));
         assert!(!a.may_use("docs2") && !a.may_use("tea"));

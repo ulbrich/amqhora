@@ -271,10 +271,57 @@ def Run.step (r : Run) (caseName : String) (op : Op) : Except String Run := do
 
 def created : Time := 1700000000000
 
+/-! ### Reads of the final state
+
+What the reading calls return on the final state of a case (`Reads.lean`):
+for every node and every purged ID, its children, whether it is in the
+trash, its path, the node at that path, its versions and its previews at
+each size that tells them apart; and the signatures in their order. -/
+
+/-- One read: its fields, then `expect` and, when it succeeds, its result
+under `key`. -/
+def readJson (fields : List (String × Json)) (key : String) (result : Except Error Json) : Json :=
+  match result with
+  | .ok v => Json.mkObj (fields ++ [("expect", toJson "ok"), (key, v)])
+  | .error e => Json.mkObj (fields ++ [("expect", toJson e.code)])
+
+def idsJson (ids : List Id) : Json := Json.arr (ids.toArray.map fun i => toJson (uuid i))
+
+/-- The sizes to ask `get_preview` for: 1, each stored size and one above
+the largest, so that each preview is the answer once. -/
+def previewAsks (s : State) (id : Id) : List Nat :=
+  let sizes := ((s.previewsOf id).map (·.maxPx)).mergeSort (· ≤ ·)
+  1 :: sizes ++ (match sizes.getLast? with | some m => [m + 1] | none => [])
+
+def nodeAtJson (s : State) (path : String) : Json :=
+  readJson [("read", toJson "node_at"), ("path", toJson path)] "id" ((nodeAt path s).map (toJson ∘ uuid))
+
+def readsOf (s : State) (id : Id) : List Json :=
+  let idField := [("id", toJson (uuid id))]
+  let path := pathOf id s
+  [readJson (("read", toJson "children") :: idField) "ids" ((children id s).map idsJson),
+   readJson (("read", toJson "is_in_trash") :: idField) "value" ((isInTrash id s).map toJson),
+   readJson (("read", toJson "path_of") :: idField) "path" (path.map toJson)] ++
+  (match path with | .ok p => if id == rootId then [] else [nodeAtJson s p] | .error _ => []) ++
+  [readJson (("read", toJson "versions") :: idField) "ids" ((versionList id s).map idsJson)] ++
+  (previewAsks s id).map fun px =>
+    readJson (("read", toJson "get_preview") :: idField ++ [("min_px", toJson px)]) "max_px"
+      ((getPreview id px s).map fun | some m => toJson m | none => Json.null)
+
+def readsJson (s : State) : Json :=
+  let ids := ((s.nodes.map (·.id)) ++ s.tombstones).mergeSort (· ≤ ·)
+  -- a path with empty parts, and a name no node has
+  let deepest := (s.nodes.filter fun n => (pathOf n.id s).toOption.any (·.contains '/')).getLast?
+  let odd := match deepest.map (pathOf ·.id s) with
+    | some (.ok p) => [nodeAtJson s ("/" ++ "//".intercalate (p.splitOn "/") ++ "/")]
+    | _ => []
+  Json.arr ((ids.flatMap (readsOf s) ++ odd ++ [nodeAtJson s "no such name",
+    Json.mkObj [("read", toJson "signatures"), ("expect", toJson "ok"), ("ids", idsJson (signatureList s))]]).toArray)
+
 def caseJson (name : String) (chunkSize : Nat) (r : Run) : Json :=
   Json.mkObj [("name", toJson name), ("created_at", toJson created),
               ("chunk_size", toJson chunkSize),
-              ("steps", Json.arr r.steps), ("final", stateJson r.state)]
+              ("steps", Json.arr r.steps), ("final", stateJson r.state), ("reads", readsJson r.state)]
 
 def runCase (name : String) (ops : List (Time → Op)) (chunkSize := defaultChunkSize) :
     Except String CaseResult := do

@@ -5,7 +5,8 @@
 // add_password and rekey derive a password's key without holding a lock of
 // the file: the checks and the draws up to the salt in a read transaction,
 // then Argon2id, then the checks again and the writes in one write
-// transaction. unlock derives in a read transaction.
+// transaction. unlock derives with no lock held, and in one read
+// transaction only when the wrappings changed twice under it (see unlock).
 
 import { createHash, createHmac } from "node:crypto";
 import { type Core, countChange, hex, idOf, type NodeRow, storedText, time } from "./core.ts";

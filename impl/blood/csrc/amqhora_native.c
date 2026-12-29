@@ -169,28 +169,33 @@ int32_t amq_libversion_number(void) { return sqlite3_libversion_number(); }
 
 typedef struct {
     int on;             // 1 while a statement of a write's callback is compiled and runs
-    uint8_t *tables;    // the ordinary tables of main: each a 4-byte little-endian length, then the name
+    uint8_t *tables;    // the ordinary tables and views of main: each a 4-byte little-endian length,
+                        // a kind (0 a table, 1 a view), then the name
     size_t tables_len;
     int64_t limit_ns;   // how long the busy handler waits in all
     int64_t since;
 } amq_conn;
 
-// Whether t is one of the ordinary tables the guard was given. Names are
-// length-prefixed, so no byte inside a name can split it into two.
-static int conn_has_table(const amq_conn *g, const char *t) {
+// Whether t is one of the names of the given kind (0 an ordinary table, 1 a
+// view) the guard was given. Names are length-prefixed, so no byte inside a
+// name can split it into two.
+static int conn_has_name(const amq_conn *g, const char *t, uint8_t kind) {
     if (g->tables == NULL || t == NULL) return 0;
     size_t n = strlen(t);
     size_t at = 0;
-    while (at + 4 <= g->tables_len) {
+    while (at + 5 <= g->tables_len) {
         size_t len = (size_t)g->tables[at] | (size_t)g->tables[at + 1] << 8 | (size_t)g->tables[at + 2] << 16 |
                      (size_t)g->tables[at + 3] << 24;
-        at += 4;
+        uint8_t k = g->tables[at + 4];
+        at += 5;
         if (len > g->tables_len - at) return 0;
-        if (len == n && memcmp(g->tables + at, t, n) == 0) return 1;
+        if (k == kind && len == n && memcmp(g->tables + at, t, n) == 0) return 1;
         at += len;
     }
     return 0;
 }
+
+static int conn_has_table(const amq_conn *g, const char *t) { return conn_has_name(g, t, 0); }
 
 // The search index, which a callback may neither read nor write (R12: the
 // library trusts cache_search only if it wrote it).
@@ -217,9 +222,8 @@ static int writable(const amq_conn *g, const char *db, const char *t) {
 // ATTACH, transaction, savepoint or change to the schema. Every library draws
 // this line. SQLite asks it when it compiles a statement; off, it allows all.
 static int app_authorizer(void *arg, int action, const char *a, const char *b, const char *db,
-                          const char *trigger) {
+                          const char *inner) {
     (void)b;
-    (void)trigger;
     amq_conn *g = (amq_conn *)arg;
     if (!g->on) return SQLITE_OK;
     int allowed;
@@ -229,7 +233,10 @@ static int app_authorizer(void *arg, int action, const char *a, const char *b, c
         allowed = 1;
         break;
     case SQLITE_READ:
-        allowed = readable(g, db, a);
+        // inner names the inner-most trigger or view the read comes from: a
+        // statement that reads a view but none of its columns, as SELECT
+        // count(*) FROM v, shows SQLite's authorizer only the tables below it
+        allowed = readable(g, db, a) && !conn_has_name(g, inner, 1);
         break;
     case SQLITE_INSERT:
     case SQLITE_UPDATE:
@@ -286,8 +293,8 @@ void amq_conn_release(uint64_t db, uint64_t conn) {
     free(CONN(conn));
 }
 
-// Switches the guard on with the ordinary tables of main (length-prefixed
-// names); SQLITE_NOMEM, guard off, when out of memory.
+// Switches the guard on with the ordinary tables and views of main
+// (length-prefixed names with their kind, as amq_conn.tables); SQLITE_NOMEM, guard off, when out of memory.
 int32_t amq_guard_on(uint64_t conn, const uint8_t *tables, size_t len) {
     amq_conn *g = CONN(conn);
     uint8_t *copy = malloc(len > 0 ? len : 1);

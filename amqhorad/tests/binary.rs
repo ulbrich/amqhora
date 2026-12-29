@@ -5,9 +5,15 @@ use std::process::{Command, Stdio};
 
 fn amqhorad() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_amqhorad"));
-    for name in
-        ["AMQHORAD_ACCESS_KEY", "AMQHORAD_SECRET_KEY", "AMQHORAD_CONFIG", "AMQHORAD_SQL", "AMQHORAD_S3", "AMQHORAD_DAV"]
-    {
+    for name in [
+        "AMQHORAD_ACCESS_KEY",
+        "AMQHORAD_SECRET_KEY",
+        "AMQHORAD_CONFIG",
+        "AMQHORAD_SQL",
+        "AMQHORAD_SYNC",
+        "AMQHORAD_S3",
+        "AMQHORAD_DAV",
+    ] {
         c.env_remove(name);
     }
     c
@@ -30,6 +36,44 @@ fn serves_and_says_where() {
     let status = reqwest::blocking_get(&format!("http://{addr}/"));
     assert!(interrupt(child), "Ctrl-C stops the server cleanly");
     assert_eq!(status, 403, "unsigned requests are refused");
+}
+
+#[test]
+fn the_access_key_is_user_unless_given() {
+    let dir = tempfile::tempdir().unwrap();
+    for access_key in [None, Some("")] {
+        let mut command = amqhorad();
+        if let Some(key) = access_key {
+            command.env("AMQHORAD_ACCESS_KEY", key);
+        }
+        let mut child = command
+            .args(["--data", dir.path().to_str().unwrap(), "--listen", "127.0.0.1:0"])
+            .env("AMQHORAD_SECRET_KEY", "SK")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let addr = line.trim().strip_prefix("amqhorad listening on http://").expect(&line).to_string();
+        let login = |name: &str| {
+            use base64::Engine as _;
+            use std::io::{Read as _, Write as _};
+            let basic = base64::engine::general_purpose::STANDARD.encode(format!("{name}:SK"));
+            let mut stream = std::net::TcpStream::connect(&addr).unwrap();
+            let request = format!(
+                "PROPFIND /dav/ HTTP/1.1\r\nHost: {addr}\r\nDepth: 0\r\nAuthorization: Basic {basic}\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            answer.split(' ').nth(1).unwrap().to_string()
+        };
+        let statuses = (login("user"), login("AK"));
+        assert!(interrupt(child));
+        assert_eq!(statuses, ("207".to_string(), "401".to_string()));
+    }
 }
 
 /// A configuration file in `dir` with `text`; its path.
@@ -141,7 +185,13 @@ fn nothing_to_serve_stops_the_start() {
     for out in [by_options.unwrap(), by_variables.unwrap()] {
         assert_eq!(out.status.code(), Some(2));
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("nothing to serve") && err.contains("--sql") && err.contains("[artefacts]"), "{err}");
+        assert!(
+            err.contains("nothing to serve")
+                && err.contains("--sql")
+                && err.contains("--sync")
+                && err.contains("[artefacts]"),
+            "{err}"
+        );
     }
     // nothing to serve is said before missing keys
     let out = amqhorad().args(["--data", data.to_str().unwrap(), "--s3", "false", "--dav=false"]).output().unwrap();
@@ -215,10 +265,53 @@ fn a_data_folder_that_cannot_be_made() {
 }
 
 /// Stops the server as Ctrl-C does; whether it ended with success.
-fn interrupt(mut child: std::process::Child) -> bool {
+fn interrupt(child: std::process::Child) -> bool {
+    stop(child, "-INT")
+}
+
+/// Sends `signal` (as `kill` writes it) to the server; whether it ended with
+/// success.
+fn stop(mut child: std::process::Child, signal: &str) -> bool {
     let pid = child.id().to_string();
-    Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    Command::new("kill").args([signal, &pid]).status().unwrap();
     child.wait().unwrap().success()
+}
+
+#[test]
+fn sigterm_stops_cleanly_and_leaves_no_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    amqhora::Container::create(data.join("docs.amqhora"), amqhora::CreateOptions::new()).unwrap().close().unwrap();
+    let anonymous = config(&dir, "anonymous = true");
+    let mut child = amqhorad()
+        .args(["--data", data.to_str().unwrap(), "--listen", "127.0.0.1:0", "--config", &anonymous])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let addr = line.trim().strip_prefix("amqhorad listening on http://").expect(&line).to_string();
+    assert_eq!(reqwest::get_path(&addr, "/docs?list-type=2"), 200, "the bucket is open");
+    assert!(data.join("docs.amqhora-wal").exists(), "open in WAL mode");
+    assert!(stop(child, "-TERM"), "SIGTERM stops the server cleanly");
+    assert!(!data.join("docs.amqhora-wal").exists(), "back to the rollback journal");
+    assert!(!data.join("docs.amqhora-shm").exists());
+}
+
+#[test]
+fn two_accounts_with_one_key_stop_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = config(&dir, "[[accounts]]\naccess_key = \"AK\"\nsecret_key = \"SK2\"\n");
+    let out = amqhorad()
+        .args(["--data", dir.path().to_str().unwrap(), "--config", &file])
+        .env("AMQHORAD_ACCESS_KEY", "AK")
+        .env("AMQHORAD_SECRET_KEY", "SK")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("two accounts share the access key or the secret key of AK"));
 }
 
 #[test]
@@ -239,10 +332,14 @@ mod reqwest {
     /// The status of a GET, with a plain TCP request: the test needs no
     /// runtime.
     pub fn blocking_get(url: &str) -> u16 {
+        get_path(url.strip_prefix("http://").unwrap().trim_end_matches('/'), "/")
+    }
+
+    /// The status of a GET of `path` at `addr`.
+    pub fn get_path(addr: &str, path: &str) -> u16 {
         use std::io::{Read, Write};
-        let addr = url.strip_prefix("http://").unwrap().trim_end_matches('/');
         let mut s = std::net::TcpStream::connect(addr).unwrap();
-        write!(s, "GET / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
         out.split(' ').nth(1).unwrap().parse().unwrap()

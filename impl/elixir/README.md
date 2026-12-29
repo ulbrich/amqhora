@@ -16,7 +16,9 @@ def deps do
 end
 ```
 
-Elixir 1.20 and Erlang/OTP 29. SQLite is
+The package is not on Hex yet, so an app depends on a checkout of this
+repository. It needs Elixir 1.20 and Erlang/OTP 29 (`.tool-versions` pins
+the exact versions, which `make setup` installs with asdf). SQLite is
 [exqlite](https://hex.pm/packages/exqlite) 0.44.0 with its bundled SQLite
 3.55.0, the driver under `ecto_sqlite3`, so that an app can reach the
 container's file through Ecto with the same copy of SQLite (which the format
@@ -106,8 +108,13 @@ Every function takes a container and returns `{:ok, value}`, `:ok` or
 exception (`Amqhora.CallbackError` for a write whose `:transaction` callback
 returned `{:error, reason}`). Unknown options raise `ArgumentError`. IDs are 16-byte binaries (`Amqhora.ID`, which also
 parses and prints the text form); names are UTF-8 binaries, compared as
-bytes. The tree, content and versions are in `Amqhora`; the groups of the
-API are modules of their own:
+bytes. The tree, content and versions are in `Amqhora`: `create`, `open`,
+`close`, `info`, `node`, `root`, `children`, `all_children`, `node_at`,
+`path_of`, `role`, `create_folder`, `create_file`, `rename`, `move`,
+`move_as`, `copy`, `set_writable`, `set_deletable`, `write`, `read`,
+`read_version`, `read_range`, `stream`, `version`, `versions`, `set_head`,
+`revert`, `set_keep_copies`, `read_transaction`, `merge` and
+`open_app_connection`. The groups of the API are modules of their own:
 
 | Module | What it does |
 |---|---|
@@ -157,9 +164,11 @@ about the format are `Amqhora.SQLiteError` (a busy or full database),
 `File.Error`, `Amqhora.ClosedError`, and for exchange
 `Amqhora.DamagedArchiveError`, `Amqhora.UnportableNameError` and
 `Amqhora.TooLargeForZipError`; a reader whose content went raises
-`Amqhora.ContentChangedError`. A misuse of the API (a value of the wrong
-type, a refused statement in a write's callback) raises `ArgumentError`, the
-form INVALID_ARGUMENT takes in Elixir.
+`Amqhora.ContentChangedError`, and a signature whose container changed
+while it was made is `Amqhora.SignedChangedError` (sign again). A misuse
+of the API (a value of the wrong type, a refused statement in a write's
+callback) raises `ArgumentError`, the form INVALID_ARGUMENT takes in
+Elixir.
 
 `Amqhora.open(path, read_only: true)` opens a file for reading only:
 SQLite's read-only mode and `query_only`, so every write fails with
@@ -279,9 +288,10 @@ would break a container:
 
 Foreign keys are on (R3), `trusted_schema` off (R4) whatever
 `custom_pragmas` say, and the busy timeout 5 s unless `busy_timeout:` sets
-another. Another value for `foreign_keys`, `journal_mode`, `auto_vacuum` or
-`mode` is an `ArgumentError`, and so are a container in memory and a
-`migration_source` that is not a name for an extension table.
+another. Another value for `foreign_keys` or `auto_vacuum`, and any
+`journal_mode` or `mode` (use `wal:` and `read_only:`), is an
+`ArgumentError`, and so are a container in memory and a `migration_source`
+that is not a name for an extension table.
 
 `ecto_sqlite3` binds `:binary_id` and `Ecto.UUID` values as TEXT even with
 `binary_id_type: :binary`, so a key that is compared with a container's
@@ -373,10 +383,14 @@ chunks), `stream_write.ex` and `staging.ex` (writing from a source),
 `previews.ex`, `exchange.ex` with `zip.ex`, `merge.ex`, `maintenance.ex`,
 `write_tx.ex` (the write callback), `app_connection.ex`, `ecto.ex`,
 `db.ex` (the layer over exqlite, which loads the SQLite extension),
-`error.ex` and `exchange_errors.ex`, `validation.ex`, `domain.ex` (the
-schema's CHECK constraints, applied to the rows a read decodes), `id.ex`
-and `testing.ex` (the canonical dump). Formatting is `mix format`; the
-code compiles without warnings.
+`error.ex` and `exchange_errors.ex`, `validation.ex`, `rows.ex` (nodes and
+versions from their rows), `domain.ex` (the schema's CHECK constraints,
+applied to the rows a read decodes), `id.ex` and `testing.ex` (the
+canonical dump); `node.ex`, `version.ex`, `info.ex`, `key_info.ex` and
+`problem.ex` hold the structs the API returns. `schema.sql` is a copy of
+`schema/amqhora-1.sql` that `make schema-sync` writes: change the
+canonical schema, never the copy. Formatting is `mix format`; the code
+compiles without warnings.
 
 ## Why this library has C code
 
@@ -399,7 +413,7 @@ of the library loads before it reads the file: the container's own, the
 read-only ones, the app's connection, an Ecto repo's and those of
 archives. It turns on defensive mode and the limits of R10, and lets
 SQLite read a double-quoted word that names no column as a string, as the
-SQLite of the other five libraries does. exqlite has no call for
+SQLite of the other libraries does. exqlite has no call for
 `sqlite3_db_config` or `sqlite3_limit`, and SQLite has no PRAGMA for any
 of the three. The other ways were worse:
 
@@ -419,4 +433,4 @@ The extension can go once exqlite offers `sqlite3_db_config` and
 larger than a C compiler, and Zigler would compile the same C. What
 removes the compiler for users is shipping precompiled binaries, as
 exqlite does with `cc_precompiler`, which works for C as it does for
-Rust. That is planned for the first release on Hex.
+Rust. 📐 That is planned for the first release on Hex.

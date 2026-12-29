@@ -1,5 +1,5 @@
-//! Turning the endpoints off: S3 and WebDAV are on unless turned off, SQL
-//! and artefacts off unless turned on, and a server with none of them is
+//! Turning the endpoints off: S3 and WebDAV are on unless turned off, SQL,
+//! sync and artefacts off unless turned on, and a server with none of them is
 //! refused.
 
 mod common;
@@ -88,6 +88,9 @@ fn nothing_to_serve_is_refused() {
     config.artefacts = vec!["site".into()];
     assert!(config.serves_something() && !config.needs_keys());
     config.artefacts.clear();
+    config.sync = true;
+    assert!(config.serves_something() && config.needs_keys());
+    config.sync = false;
     config.sql = true;
     assert!(config.serves_something() && config.needs_keys());
 }

@@ -669,7 +669,8 @@ private fun skipSpace(sql: String, from: Int): Int {
                     while (j < sql.length && sql[j] in SQL_SPACE) j++
                     j
                 }
-                sql.startsWith("--", i) -> sql.indexOf('\n', i).let { if (it < 0) sql.length else it + 1 }
+                // as in SQLite, the comment ends before its line feed, which starts a run of white space
+                sql.startsWith("--", i) -> sql.indexOf('\n', i).let { if (it < 0) sql.length else it }
                 sql.startsWith("/*", i) -> sql.indexOf("*/", i + 2).let { if (it < 0) sql.length else it + 2 }
                 else -> return i
             }

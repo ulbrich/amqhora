@@ -17,12 +17,15 @@ generator and `weighted`), `Crypto` (vectors of the primitives), and one file
 of scenarios per slice, each importing the one before.
 `ExchangeVectors.lean` and `OpenVectors.lean` write `exchange.json` and
 `open.json` (opening damaged files, whose expected results come from
-SPECIFICATION 5, not from the model).
+SPECIFICATION 5, not from the model); `WriteGuardVectors.lean` writes
+`write_guard.json` (the statements of a write's callback, from SPECIFICATION
+5.6).
 -/
 import Vectors.Merge
 import Vectors.Crypto
 import ExchangeVectors
 import OpenVectors
+import WriteGuardVectors
 
 open Lean (Json ToJson toJson)
 open Amqhora
@@ -102,5 +105,6 @@ def main (args : List String) : IO UInt32 := do
     unless ← spliceSection path coverage.table do return 1
   unless ← ExchangeVectors.generate dir do return 1
   unless ← OpenVectors.generate dir do return 1
+  unless ← WriteGuardVectors.generate dir do return 1
   writeCrypto dir
   return 0

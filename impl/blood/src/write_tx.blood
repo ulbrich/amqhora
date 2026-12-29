@@ -160,14 +160,16 @@ fn give_back(mut c: Container, mut tx: WriteTx) {
     c = std.mem.replace(mut tx.c, Container.lent())
 }
 
-/// The names of the tables of the main database that are not virtual, each
-/// a 4-byte little-endian length and the name, for the guard.
+/// The names of the tables of the main database that are not virtual and of
+/// its views, each a 4-byte little-endian length, its kind (0 a table, 1 a
+/// view) and the name, for the guard, which refuses every read of a view.
 fn ordinary_tables(mut c: Container) -> Vec<u8> needs { Native } fails { Error } {
     let out: Vec<u8> = []
-    for r in c.db.rows("SELECT CAST(name AS BLOB) FROM main.sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'", [])? {
+    for r in c.db.rows("SELECT CAST(name AS BLOB), type = 'view' FROM main.sqlite_schema WHERE type = 'view' OR (type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%')", [])? {
         let name = r[0].bytes()?
         let n = name.len()
         for j in 0..4u64 { out.push(((n >> (8 * j)) & 0xff).to_u8()) }
+        out.push(if r[1].int()? == 1 { 1u8 } else { 0u8 })
         out.push_bytes(name)
     }
     out

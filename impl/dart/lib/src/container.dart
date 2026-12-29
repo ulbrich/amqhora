@@ -806,6 +806,12 @@ final class AmqhoraContainer {
     return [for (final f in found) f.node];
   });
 
+  /// [AmqhoraTrash.contains]: `NOT_FOUND` for an unknown ID.
+  bool _trashContains(NodeId id) => _transaction(write: false, () {
+    _existing(id);
+    return _isInTrash(id);
+  });
+
   bool _isInTrash(NodeId id) => _transaction(
     write: false,
     () => _flag(

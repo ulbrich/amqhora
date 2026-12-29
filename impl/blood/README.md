@@ -21,11 +21,19 @@ curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.25
 impl/blood/fetch-sqlite.sh   # SQLite 3.54.1, checked against its SHA-256
 ```
 
-`make setup` does both, at the version `workspace.blood` pins, and installs
-Clang with Homebrew when it is missing or older than 16. `make doctor` shows
-what it finds, and whether Blood has a release newer than the pin: Blood is
-pre-alpha and releases often. Blood looks for `clang` on the `PATH`, or the
-compiler `BLOOD_CC` names.
+The installer puts the compiler in `~/.blood/bin` and changes no shell
+profile; it runs on macOS 15 or later on arm64, Linux x86-64-v3 and Linux
+arm64. Blood looks for `clang` on the `PATH`, or the compiler `BLOOD_CC`
+names. `fetch-sqlite.sh` needs curl and unzip, and does nothing when
+`vendor/sqlite` already holds the right files.
+
+`make setup` does all of this at the version `workspace.blood` pins. Where
+Clang 16 or later is missing, it installs LLVM with Homebrew if there is
+one (set `BLOOD_CC` as it then says) and otherwise tells you what to
+install. `make doctor` shows what it finds, and whether Blood has a release
+newer than the pin: Blood is pre-alpha and releases often. `make
+blood-get` runs `fetch-sqlite.sh` alone; `make blood-test` and `make
+blood-lint` run it first.
 
 The package is not published. Use it as a path dependency of a package in
 the same Blood workspace, as the benchmark program in [`bench/`](bench) does.
@@ -42,14 +50,15 @@ Package {
 
 `allow_ffi` is needed because the package links SQLite and a small C file
 of its own. SQLite is the amalgamation that `fetch-sqlite.sh` puts in
-`vendor/sqlite` (not checked in), built with FTS5 and foreign keys on, the
-same SQLite the Rust library bundles. The cryptography is Blood's standard
+`vendor/sqlite` (not checked in), built with FTS5 and foreign keys on: SQLite
+3.54.1, the version the Rust library bundles. The cryptography is Blood's standard
 library (SHA-256, HMAC, HKDF, XChaCha20-Poly1305, Argon2id, Ed25519).
 
 The API is synchronous: every call runs to its end before it returns, a
 change in one write transaction. Calls that touch the file need the
-`amqhora.Native` service (`needs { amqhora.Native }`); a `main` gets it
-wired by default, a test with `provide { amqhora.Native, std.sys.Host }`.
+`amqhora.Native` service (`needs { amqhora.Native }`). A program provides
+it, with the host, around its calls: `provide { std.sys.Host,
+amqhora.Native } { … }`, as the benchmark's `main` and the tests do.
 
 ## Quick start
 
@@ -86,10 +95,14 @@ fn notes() needs { amqhora.Native } fails { amqhora.Error } {
 }
 ```
 
-Content is a byte slice in memory, or pieces (`write_from`,
-`create_file_from`, or `begin_write` / `begin_create` with `add` and
-`finish` on the `ContentWriter`), staged so that it never has to fit in
-memory. Without `media_type`, a version gets the media type of the file's
+Content is a byte slice in memory, or comes in pieces. `begin_write` and
+`begin_create` run the first checks and return a `ContentWriter`: `add`
+takes one piece at a time, `finish` stores the version and `abort` gives
+it up. The pieces are staged chunk by chunk in a temporary table (sealed
+content sealed with a throw-away key), so the content never has to fit in
+memory; `finish` runs the checks again and stores the version in one
+transaction. `write_from` and `create_file_from` do the same for a list of
+pieces. Without `media_type`, a version gets the media type of the file's
 current one (`application/octet-stream` for the first).
 
 `sealing` chooses whether a new version is sealed: `.LikeCurrent`, the
@@ -102,29 +115,32 @@ media type.
 
 ## API
 
-All operations are methods of `Container`:
+The operations are methods of `Container`:
 
 | Subject | Methods |
 |---|---|
 | Open and close | `Container.open(path, OpenOptions { read_only, full_sync })`, `Container.create(path, CreateOptions { chunk_size, created_by, document_type, full_sync })`, `close`, the fields `info`, `read_only`, `closed`; `amqhora.MEMORY` as the path for a container in memory |
 | Tree | `create_folder`, `create_sealed_folder`, `create_file`, `create_sealed_file`, `rename`, `move_to`, `move_as`, `copy_to`, `node`, `node_at`, `path_of`, `children`, `role`, `set_writable`, `set_deletable` |
-| Content | `write`, `write_from`, `create_file_with_content`, `create_file_from`, `begin_write`, `begin_create`, `read`, `open_reader` (a `ContentReader`: `next_chunk`, `read_all`), `version`, `versions_of`, `set_head`, `revert`, `set_keep_copies` |
-| Trash | `soft_delete`, `restore`, `purge`, `in_trash`, `delete_version`, `restore_version`, `empty_trash` |
+| Content | `write`, `write_from`, `create_file_with_content`, `create_file_from`, `begin_write`, `begin_create` (a `ContentWriter`: `add`, `finish`, `abort`), `read`, `open_reader` (a `ContentReader`: `len`, `next_chunk`, `read_all`), `version_by_id`, `versions_of`, `set_head`, `revert`, `set_keep_copies` |
+| Trash | `soft_delete`, `restore`, `purge`, `is_in_trash`, `delete_version`, `restore_version`, `empty_trash` |
 | Properties and extensions | `property`, `properties`, `set_property`, `remove_property`, `node_property`, `node_properties`, `set_node_property`, `remove_node_property`, `register_extension`, `extensions`, `remove_extension` |
 | Search | `search`, `refresh_search`, `drop_search` |
 | Encryption | `add_password`, `add_key`, `unlock`, `unlock_with_key`, `lock`, `is_unlocked`, `seal_node`, `rekey_with_password`, `rekey_with_key`, `remove_key`, `keys` |
-| Previews | `set_preview`, `previews`, `preview_image_of`, `use_as_container_preview`, `remove_previews` |
+| Previews | `set_preview`, `preview`, `previews`, `preview_image_of`, `use_as_container_preview`, `remove_previews` |
 | Signatures | `sign_version`, `sign_container` (with an `ed25519_signer(seed)`), `signatures`, `signatures_of`, `verify` |
 | Exchange | `export_to(path, ArchiveFormat.Zip / .Sqlar / .Folder, from)`, `import_from(path, format, ImportOptions { … })`, `clean_copy` |
 | Merge | `merge(other)`: a list of `Conflict`s |
 | Maintenance | `check`, `repair`, `collect_garbage`, `compact` |
-| Your own tables | `write_with`, `create_file_with`, `write_from_with`, `create_file_from_with`, `ContentWriter.finish_with`, `open_app_connection` |
+| Your own tables | `write_with`, `create_file_with`, `write_from_with`, `create_file_from_with`, `ContentWriter.finish_with`, `open_app_connection` (an `AppConnection`: `exec`, `run`, `rows`, `value`, `close`) |
+| Tests | `amqhora.create_container_with(path, options, sources)` and `open_container_with`, with a `Sources` whose fields fix the clock (`fixed_now`), the IDs and random bytes, and the Argon2id cost; `dump` and `raw_dump` |
 
-IDs are `Id` values (UUIDs); `Id.root()` is the root folder. Times are
-milliseconds since the epoch. Functions that are public but not listed here
-(`begin`, `apply_write`, `check_*`, `Db`, …) are internals that Blood's
-package visibility cannot hide from the conformance runner; do not rely on
-them.
+IDs are `Id` values (UUIDs; `Id.parse`, `uuid`, `hex`); `Id.root()` is
+the root folder. Times are milliseconds since the epoch. Values bound to
+SQL are `amqhora.Val`, built with `txt`, `blob`, `idv`, `flag` and the
+`_opt` forms for `Option`s. Functions that are public but not listed here
+(`begin`, `apply_write`, `check_*`, `version`, `Db`, …) are internals that
+Blood's package visibility cannot hide from the conformance runner; do not
+rely on them.
 
 `read_only` opens the file in SQLite's read-only mode with `PRAGMA
 query_only` on: every change fails with SQLite's read-only error before its
@@ -163,10 +179,16 @@ SQLite's authorizer holds it to the line every library draws: it may read
 the ordinary tables of the main database, except the search index, and write
 only the app's own `x_…` and `cache_…` tables; no PRAGMA, ATTACH,
 transaction, schema change, virtual table or recursive query, and no
-EXPLAIN or VACUUM. The first call that fails, refused or failed in SQLite,
+EXPLAIN or VACUUM. The rest is checked around the compilation: exactly one
+statement (no NUL, nothing but white space and comments after it),
+positional parameters only, exactly as many values as it takes, text as
+valid UTF-8. A refused statement, and one that does not compile, is an
+`.InvalidArgument`. The first call that fails, refused or failed in SQLite,
 fails the whole write with its error, even if the callback catches it, and
-every later call is refused. If the callback itself fails, the write fails
-with that failure and nothing is stored.
+every later call is refused; write a statement whose failure you expect so
+that it does not fail (`INSERT … ON CONFLICT DO NOTHING`). If the callback
+itself fails, the write fails with that failure and nothing is stored. The
+callback cannot call its container, which the write holds while it runs.
 
 `c.open_app_connection(wal)` opens a second connection on the file, with
 foreign keys on, `trusted_schema` off and a busy wait of 5 s, for the app's
@@ -210,19 +232,23 @@ when the write gave up.
   keep their state in one allocation per connection, so any number of
   containers can be open at once.
 - **Inflate and ZIP of its own.** `src/inflate.blood` is a streaming
-  DEFLATE decoder; `src/zip.blood` writes entries of up to 16 MiB deflated
-  in memory and stores larger ones, as the Rust library does, and never
-  needs ZIP64.
-- **Ed25519 strictness.** Blood's `std.crypto` verifies cofactorless and
-  requires a key of prime order. Verification first applies libsodium's
-  checks (S below L, A canonical and not of small order, R not of small
-  order) and then uses `std.crypto`; a key of mixed order, which libsodium
-  accepts, falls back to a verifier of its own (`src/ed25519.blood`).
+  DEFLATE decoder. Blood's standard library deflates whole buffers only, so
+  a ZIP export deflates content of up to 16 MiB in memory (and stores it
+  when that is not smaller) and stores larger content as it reads it, so
+  that memory stays bounded. It never writes ZIP64.
+- **Ed25519 strictness.** Verification follows libsodium. It first applies
+  libsodium's checks (S below L, A canonical and not of small order, R not
+  of small order, which `std.crypto` accepts), then asks `std.crypto`,
+  whose yes is final.
+  `std.crypto` refuses a key of mixed order, which libsodium accepts, so a
+  no is decided by a verifier of its own (`src/ed25519.blood`).
 - **Folder import** walks the folder with `lstat` and refuses a link, as
   every library does; each file is read in pieces of at most 1 MiB.
 - **Merge** keys its maps by IDs and hashes written in hex. They come from
   the two containers, and Blood's `Map` takes no random seed, so a hostile
   container could make a merge's lookups slow; it cannot make one wrong.
-- **Speed.** `make bench` runs the same workloads on all seven libraries;
-  `bench/results.md` holds the last full run. Built with `--release`, the
-  library is about as fast as the Rust one.
+- **Speed.** `make bench` runs the same workloads on all seven libraries
+  ([`bench/README.md`](../../bench/README.md)); the program is
+  [`bench/src/main.blood`](bench/src/main.blood), built with `--release`
+  by the repository's `bench/blood/build.sh`. The last full run in `bench/results.md` has
+  no Blood column yet.

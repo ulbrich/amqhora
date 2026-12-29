@@ -7,7 +7,7 @@ builds with JDK 21 and runs on Java 17 or later, so Android can use it too.
 
 ## Install
 
-The library is not published to a public repository yet. Its coordinates are
+The library is not published to a public repository. Its coordinates are
 `org.amqhora:amqhora`. `./gradlew publishToMavenLocal` in this folder
 puts the jar, a sources jar, a javadoc jar (made by Dokka from the KDoc
 comments) and the POM into `~/.m2`. Or use it from another Gradle build as an
@@ -25,8 +25,7 @@ The version is set once, in `build.gradle.kts`; the build generates
 `PACKAGE_VERSION` from it. Publications are signed only when a key is given:
 the Gradle properties `signingKey` (ASCII-armoured) and `signingPassword`, for
 example as `ORG_GRADLE_PROJECT_signingKey` and
-`ORG_GRADLE_PROJECT_signingPassword`. The POM's list of developers is a
-placeholder until the first release. The jar's manifest names the module
+`ORG_GRADLE_PROJECT_signingPassword`. The jar's manifest names the module
 `org.amqhora` (`Automatic-Module-Name`) for the module path.
 
 ## Quick start
@@ -93,16 +92,21 @@ whole read to the caller, to run on another thread), `version`, `versions`,
 | `nodeProperties` | `get`, `all`, `set`, `remove`: metadata per node; keys `PROPERTY_TITLE`, `PROPERTY_PURPOSE`, … |
 | `previews` | `set`, `get`, `all`, `remove`, `setContainer`, `container`, `useAsContainer` |
 | `encryption` | `addPassword`, `addKey`, `unlock`, `unlockWithKey`, `lock`, `isUnlocked`, `keys`, `removeKey`, `seal`, `rekeyWithPassword`, `rekeyWithKey` |
-| `signatures` | `signVersion`, `signContainer` (any `Ed25519Signer`, such as `SigningKey`), `verify`, `all`, `ofVersion` |
+| `signatures` | `signVersion`, `signContainer` (any `Ed25519Signer`, such as `SigningKey.generate()` or `SigningKey.fromSeed(seed)`), `verify`, `all`, `ofVersion` |
 | `extensions` | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables |
 | `search` | `query`, `refresh`, `drop` |
 | `maintenance` | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage` |
 
 Options are classes with defaults, passed as the last argument:
 `createFile(parent, name)` uses the defaults, `createFile(parent, name,
-FileOptions(sealedName = true))` does not. `CreateOptions(open = …)` takes the
-`OpenOptions` (`fullSync`, which makes every commit reach the disk on macOS
-and iOS; app connections get it too) of a new container. `Container.createInMemory` makes a container in memory.
+FileOptions(sealedName = true))` does not. `CreateOptions` holds `createdBy`
+(the app's name, by default `amqhora-kotlin` and its version),
+`documentType` (which kind of app document this is, such as
+`application/vnd.example.project`), `chunkSize` (1 byte to 64 MiB) and
+`open`, the `OpenOptions` of the new container: `fullSync` makes every
+commit reach the disk itself on macOS and iOS, not only the drive's cache
+(app connections get it too). `info` shows what the container records.
+`Container.createInMemory` makes a container in memory.
 `Container.open(path, OpenOptions(readOnly = true))` opens the file read-only
 (and sets `PRAGMA query_only`), as `isReadOnly` tells: every change fails with
 a `DatabaseException` holding SQLite's error (`SQLITE_READONLY`) before its
@@ -133,8 +137,12 @@ decides when its checks first run, before it reads its input. Java gets
 an overload of each options constructor for every number of leading
 arguments.
 
-`import` adds a folder, ZIP file or SQLite Archive to a folder of the
-container in one transaction: all of it or nothing. Its `ImportOptions`:
+`export(path, Archive.ZIP, from)` writes the current content of `from`
+(the root by default) to a folder (`Archive.FOLDER`), a ZIP file or an
+SQLite Archive (`Archive.SQLAR`) and returns the number of files written.
+`import(path, format, into, options)` adds a folder, ZIP file or SQLite
+Archive to a folder of the container in one transaction: all of it or
+nothing. Its `ImportOptions`:
 `updateExisting = true` gives a file whose name an entry takes a new version,
 exactly as `write` would (its checks, its pruning), instead of failing with
 `NAME_TAKEN`; `sealed = true` seals the names of what it makes and all
@@ -163,18 +171,32 @@ Argon2id cost of new passwords, so that the same steps give the same bytes;
 lower the cost only in tests. `container.maintenance.dumpJson()` gives the
 canonical dump that the conformance tests compare.
 
-An `Id` is a UUID: `Id.of(uuid)` and `id.toUuid()` convert between the two.
+An `Id` is a UUID: `Id.of(uuid)` and `id.toUuid()` convert between the two,
+`Id.parse(text)` reads the UUID form, `Id.of(bytes)` and `id.toBytes()`
+convert from and to the 16 bytes stored in the file. Times are Unix
+milliseconds, UTC.
 
 ## Errors
 
+- Every failure is an `AmqhoraException`, a sealed class: `catch (e:
+  AmqhoraException)` catches them all, and a `when` over one covers every
+  case. It extends `RuntimeException`, so Java callers catch it without
+  `throws` clauses.
 - A broken rule of the format is a `FormatException`; its `code` (such as
-  `"NAME_TAKEN"`) is the same in every implementation. `AmqhoraException`
-  extends `RuntimeException`, so Java callers catch it without `throws`
-  clauses.
-- Other failures are other subclasses of `AmqhoraException`: SQLite
-  (`DatabaseException`), the file system (`StorageException`), a wrong
-  argument (`InvalidArgumentException`), a damaged archive on import
-  (`DamagedArchiveException`), and a few more for exchange and streaming.
+  `"NAME_TAKEN"`) is the same in every implementation, `formatCode` is the
+  `Code` constant, and `hasCode(Code.NAME_TAKEN)` tests for one. Only a
+  `FormatException` has a code; for the others `code` is `null`.
+- Failures the format does not cover have classes of their own: SQLite
+  (`DatabaseException`, with SQLite's `sqliteCode`), the file system
+  (`StorageException`), a wrong argument (`InvalidArgumentException`),
+  content that went while a reader read it (`ContentChangedException`), a
+  container that changed while a key signed (`ChangedWhileSigningException`:
+  sign again), an archive to import that is damaged or not supported
+  (`DamagedArchiveException`), a folder export with a name not every file
+  system holds (`UnportableNameException`), a ZIP export that would need
+  ZIP64 (`TooLargeForZipException`), an interrupted thread
+  (`InterruptedOperationException`, below) and a bug of this library
+  (`InternalException`).
 - A call on a closed container throws `ContainerClosedException`, also one
   that was running and needs the lock again after a pass without it (a
   streamed write, an import, an unlock, signing), and `merge` when either
@@ -359,7 +381,7 @@ A container in memory has no file to connect to
   (the new one for `createFile`); the callback returns nothing, so a value
   leaves it through the closure.
 
-  `WriteTx.execute` runs one statement, on the same line in all six
+  `WriteTx.execute` runs one statement, on the same line in all seven
   libraries. It may read any ordinary table of `main` except `cache_search`
   and its shadow tables `cache_search_…`, and write only `x_…` tables and
   `cache_…` tables other than those (`sqlite_sequence` only as SQLite's own
@@ -477,23 +499,24 @@ connection"](../../SPECIFICATION.md#56-extensions).
 
 ```sh
 make kotlin-test    # from the repository root
-make kotlin-lint    # ktlint; ./gradlew ktlintFormat in this folder fixes formatting
+make kotlin-lint    # ktlint and apiCheck; ./gradlew ktlintFormat in this folder fixes formatting
 ```
 
 `ConformanceTest` runs every case in
-[`../../conformance/`](../../conformance/README.md), merges included;
-`CryptoTest` checks `conformance/crypto.json`. `JavaCallerTest` (in
-`src/test/java`) uses the library as Java code does.
+[`../../conformance/`](../../conformance/README.md), merges included, but
+those of `open.json` (damaged and foreign files), which
+`ConformanceOpenTest` runs; `CryptoTest` checks `conformance/crypto.json`.
+`JavaCallerTest` (in `src/test/java`) uses the library as Java code does.
 
 ## Working on this library
 
-This library is one of six that must behave identically. What an
+This library is one of seven that must behave identically. What an
 operation does, which checks it runs and in which order, and which error it
 reports are defined by the Lean model in [`../../spec/`](../../spec/README.md)
-and fixed by the conformance tests; change the model first, then all six
+and fixed by the conformance tests; change the model first, then all seven
 libraries ([CLAUDE.md](../../CLAUDE.md), "Changing behaviour: spec first").
 Speed, internals and platform details are this library's own.
 [CLAUDE.md](../../CLAUDE.md), "Where things live", maps each subject to its
-file here and in the other five.
+file here and in the other six.
 
 Licence: MIT or Apache-2.0, at your option.

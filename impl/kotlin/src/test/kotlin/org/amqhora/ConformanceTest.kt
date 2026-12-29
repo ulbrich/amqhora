@@ -474,6 +474,46 @@ class ConformanceTest {
         return doc
     }
 
+    /** Runs every read of a case on its final state (conformance/README.md, "Reads"); what differs, if anything. */
+    private fun checkReads(c: Container, case: JsonObject): String? {
+        val reads = (case["reads"] as? JsonArray) ?: return null
+
+        fun ids(list: List<Id>): JsonElement = JsonArray(list.map { JsonPrimitive(it.hex()) })
+        for (element in reads) {
+            val r = element.jsonObject
+            val id = { Id.parse(r.str("id")) }
+            var key = "ids"
+            var got: JsonElement = JsonNull
+            val code =
+                try {
+                    got =
+                        when (r.str("read")) {
+                            "children" -> ids(c.children(id()).map { it.id })
+                            "is_in_trash" -> JsonPrimitive(c.trash.contains(id())).also { key = "value" }
+                            "path_of" -> JsonPrimitive(c.pathOf(id())).also { key = "path" }
+                            "node_at" -> JsonPrimitive(c.nodeAt(r.str("path")).id.hex()).also { key = "id" }
+                            "versions" -> ids(c.versions(id()).map { it.id })
+                            "get_preview" -> {
+                                key = "max_px"
+                                c.previews.get(id(), r.getValue("min_px").jsonPrimitive.int)?.let {
+                                    JsonPrimitive(it.maxPx)
+                                }
+                                    ?: JsonNull
+                            }
+                            "signatures" -> ids(c.signatures.all().map { it.id })
+                            else -> error("unknown read ${r.str("read")}")
+                        }
+                    "ok"
+                } catch (e: FormatException) {
+                    e.code
+                }
+            val what = "${r.str("read")} ${r["id"]}${r["path"]}"
+            if (code != r.str("expect")) return "$what: got $code, want ${r.str("expect")}"
+            if (code == "ok" && got != r.getValue(key)) return "$what: got $got, want ${r[key]}"
+        }
+        return null
+    }
+
     /**
      * Runs one case; returns the first difference, or `null`. With [raw], the container lives in a file, and its
      * canonical raw dump goes to [raw].
@@ -567,6 +607,7 @@ class ConformanceTest {
             if (got != case.getValue("final")) {
                 return "final state differs\ngot:  $got\nwant: ${case.getValue("final")}"
             }
+            checkReads(c, case)?.let { return it }
             // Ed25519 is deterministic, but the dump leaves the signature bytes out: every signature must verify
             for (g in dump.signatures) {
                 if (g.scheme == "cms") continue // reserved: verifying is UNSUPPORTED_VERSION, which the steps check

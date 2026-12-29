@@ -705,7 +705,8 @@ export class Maintenance {
  * Field encryption (SPECIFICATION 2.11): passwords and raw 256-bit keys that
  * unlock the container's data key. Whether a connection is unlocked is not
  * stored: opening leaves a container locked. A password's key is derived
- * with Argon2id inside the operation's transaction.
+ * with Argon2id while no lock of the file is held (see `unlock` and
+ * `addKey` in encryption.ts).
  */
 export class Encryption {
   readonly #core: Core;

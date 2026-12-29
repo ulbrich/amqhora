@@ -512,10 +512,12 @@ defmodule Amqhora.WriteTx do
 
   # --- compiling and running under the guard ---
 
-  # what the program check needs: root page => {type, name, table}, and the
-  # ordinary tables and the views by lower-case name
+  # what the program check needs: root page => {type, name, table}, the
+  # ordinary tables, the views by lower-case name, and the text of each
+  # trigger by name
   defp schema(conn) do
     rows = DB.all!(conn, "SELECT type, name, tbl_name, rootpage, sql FROM main.sqlite_schema")
+    temp = DB.all!(conn, "SELECT type, name, tbl_name, rootpage, sql FROM temp.sqlite_schema")
 
     %{
       roots:
@@ -532,14 +534,9 @@ defmodule Amqhora.WriteTx do
           into: MapSet.new(),
           do: name
         ),
-      views:
-        for(
-          [type, name, _, _, _] <-
-            rows ++ DB.all!(conn, "SELECT type, name, tbl_name, rootpage, sql FROM temp.sqlite_schema"),
-          type == "view",
-          into: MapSet.new(),
-          do: lower(name)
-        )
+      views: for([type, name, _, _, _] <- rows ++ temp, type == "view", into: MapSet.new(), do: lower(name)),
+      triggers:
+        for([type, name, _, _, sql] <- temp ++ rows, type == "trigger" and is_binary(sql), into: %{}, do: {name, sql})
     }
   end
 
@@ -564,17 +561,16 @@ defmodule Amqhora.WriteTx do
   # tables of its program: a b-tree it opens for reading must be an
   # ordinary table of main (or one of its indexes) other than the search
   # index, or sqlite_schema; one it opens for writing or clears must be an
-  # app table x_… or cache_… other than the search index, or
-  # sqlite_sequence along with such a table (AUTOINCREMENT); no virtual
-  # table, no view among its names. The operands of OpenRead, OpenWrite,
-  # ReopenIdx and Clear have meant the same since SQLite 3.8.
+  # app table x_… or cache_… other than the search index, or, in the main
+  # program, sqlite_sequence along with such a table (SQLite keeps the
+  # AUTOINCREMENT keys of the statement and its triggers there; a trigger's
+  # own write of sqlite_sequence is in its subprogram); no virtual table, no
+  # view among the names of the statement or of a trigger it runs (named in
+  # the Init of the trigger's subprogram): a view leaves no trace in the
+  # program. The operands of OpenRead, OpenWrite, ReopenIdx and Clear have
+  # meant the same since SQLite 3.8.
   defp check_program!(conn, text, schema) do
-    names = scan_statement(text, skip_leading_gaps(text)).names
-
-    case Enum.find(names, &MapSet.member?(schema.views, &1)) do
-      nil -> :ok
-      view -> refuse!("#{inspect(text)}: the view #{view}")
-    end
+    no_view!(text, scan_statement(text, skip_leading_gaps(text)).names, schema)
 
     program =
       case Sqlite3.prepare(conn, "EXPLAIN " <> text) do
@@ -592,37 +588,71 @@ defmodule Amqhora.WriteTx do
           refuse!("#{inspect(text)}: #{reason}")
       end
 
-    writes =
-      Enum.reduce(program, MapSet.new(), fn [_addr, op, p1, p2, p3, _p4, p5 | _], writes ->
-        cond do
-          op in @refused_ops ->
-            refuse!("#{inspect(text)}: a virtual table or a change SQLite does not allow here (#{op})")
+    {_part, main_writes, sub_writes, triggers} =
+      Enum.reduce(program, {-1, MapSet.new(), MapSet.new(), []}, fn [addr, op, p1, p2, p3, p4, p5 | _],
+                                                                    {part, main_writes, sub_writes, triggers} ->
+        # the subprograms of triggers follow the main program, each from address 0
+        part = if addr == 0, do: part + 1, else: part
+        writes = if part == 0, do: main_writes, else: sub_writes
 
-          op in @open_ops ->
-            if p3 != 0, do: refuse!("#{inspect(text)}: a table outside the main database")
-            if Bitwise.band(p5 || 0, @p2_is_reg) != 0, do: refuse!("#{inspect(text)}: a table it cannot name")
-            table = table_of!(text, schema, p2)
-            if op != "OpenWrite", do: readable!(text, schema, table)
-            if op == "OpenWrite", do: MapSet.put(writes, table), else: writes
+        writes =
+          cond do
+            op in @refused_ops ->
+              refuse!("#{inspect(text)}: a virtual table or a change SQLite does not allow here (#{op})")
 
-          op == "Clear" ->
-            if p2 != 0, do: refuse!("#{inspect(text)}: a table outside the main database")
-            MapSet.put(writes, table_of!(text, schema, p1))
+            op in @open_ops ->
+              if p3 != 0, do: refuse!("#{inspect(text)}: a table outside the main database")
+              if Bitwise.band(p5 || 0, @p2_is_reg) != 0, do: refuse!("#{inspect(text)}: a table it cannot name")
+              table = table_of!(text, schema, p2)
+              if op != "OpenWrite", do: readable!(text, schema, table)
+              if op == "OpenWrite", do: MapSet.put(writes, table), else: writes
 
-          true ->
-            writes
-        end
+            op == "Clear" ->
+              if p2 != 0, do: refuse!("#{inspect(text)}: a table outside the main database")
+              MapSet.put(writes, table_of!(text, schema, p1))
+
+            true ->
+              writes
+          end
+
+        triggers =
+          if op == "Init" and is_binary(p4) and String.starts_with?(p4, "-- TRIGGER "),
+            do: [binary_part(p4, 11, byte_size(p4) - 11) | triggers],
+            else: triggers
+
+        if part == 0, do: {part, writes, sub_writes, triggers}, else: {part, main_writes, writes, triggers}
       end)
 
-    app_writes = Enum.filter(writes, &writable?(schema, &1))
+    for trigger <- triggers, sql = Map.get(schema.triggers, trigger), do: no_view!(text, all_names(sql, 0, []), schema)
 
-    Enum.each(writes, fn table ->
+    app_writes = Enum.filter(main_writes, &writable?(schema, &1))
+
+    Enum.each(main_writes, fn table ->
       cond do
         table in app_writes -> :ok
         table == "sqlite_sequence" and app_writes != [] -> :ok
         true -> refuse!("#{inspect(text)}: writes #{table}; only the app's tables x_… and cache_… may be written")
       end
     end)
+
+    Enum.each(sub_writes, fn table ->
+      if not writable?(schema, table),
+        do: refuse!("#{inspect(text)}: a trigger writes #{table}; only the app's tables x_… and cache_… may be written")
+    end)
+  end
+
+  defp no_view!(text, names, schema) do
+    case Enum.find(names, &MapSet.member?(schema.views, &1)) do
+      nil -> :ok
+      view -> refuse!("#{inspect(text)}: the view #{view}")
+    end
+  end
+
+  # the names of every statement of sql (a trigger's text holds several)
+  defp all_names(sql, at, names) do
+    scan = scan_statement(sql, at)
+    names = scan.names ++ names
+    if scan.end < byte_size(sql), do: all_names(sql, scan.end, names), else: names
   end
 
   defp table_of!(text, schema, root) do

@@ -125,9 +125,8 @@ schema-lock: ## Record the format version and the hash of the normalised schema 
 spec: ## Build the Lean specification and check all proofs
 	cd spec && lake build
 
-spec-axioms: spec ## Show the axioms the main theorems rely on (fails on 'sorry')
-	@cd spec && printf 'import Amqhora\n#print axioms Amqhora.tombstones_grow\n#print axioms Amqhora.hard_deleted_never_return\n#print axioms Amqhora.ids_stay_unique\n#print axioms Amqhora.non_deletable_survives\n#print axioms Amqhora.softDelete_needs_deletable_subtree\n#print axioms Amqhora.versions_kept\n#print axioms Amqhora.content_frozen\n#print axioms Amqhora.reachable_nodeIdsUnique\n#print axioms Amqhora.reachable_noTombstonedNodes\n#print axioms Amqhora.reachable_non_deletable_survives\n#print axioms Amqhora.op_treeInv\n#print axioms Amqhora.reachable_tree_wellFormed\n#print axioms Amqhora.op_versionInv\n#print axioms Amqhora.reachable_versions_wellFormed\n#print axioms Amqhora.sealNode_keeps_plain\n#print axioms Amqhora.rekey_keeps_plain\n#print axioms Amqhora.reachable_validChunkSize\n#print axioms Amqhora.op_shapeInv\n#print axioms Amqhora.op_flagsInv\n#print axioms Amqhora.reachable_parents_wellFormed\n#print axioms Amqhora.op_blobInv\n#print axioms Amqhora.reachable_blobs_wellFormed\n#print axioms Amqhora.op_depthInv\n#print axioms Amqhora.reachable_depthValid\n#print axioms Amqhora.op_previewInv\n#print axioms Amqhora.reachable_previewsValid\n#print axioms Amqhora.op_sigInv\n#print axioms Amqhora.reachable_signatures\n#print axioms Amqhora.op_encInv\n#print axioms Amqhora.reachable_encryption\n#print axioms Amqhora.op_dataKeyInv\n#print axioms Amqhora.reachable_dataKey\n#print axioms Amqhora.nextVersion_fresh\n#print axioms Amqhora.op_vstrInv\n#print axioms Amqhora.reachable_versionStrings_unique\n#print axioms Amqhora.op_vformInv\n#print axioms Amqhora.reachable_versionStrings_wellFormed\n#print axioms Amqhora.runChecks_error_iff\n#print axioms Amqhora.Op.apply_error_iff\n#print axioms Amqhora.Op.frame\n#print axioms Amqhora.reachable_allInv\n#print axioms Amqhora.Frame.eq\n#print axioms Amqhora.version_content_passes\n#print axioms Amqhora.container_encrypted_passes\n#print axioms Amqhora.create_nameFree_depth_passes\n#print axioms Amqhora.op_buriedInv\n#print axioms Amqhora.idUsed_not_buried\n#print axioms Amqhora.newId_unused_buried_passes\n#print axioms Amqhora.nodeChecks_exists_passes\n#print axioms Amqhora.folderChecks_exists_passes\n#print axioms Amqhora.fileCheck_exists_passes\n#print axioms Amqhora.softDelete_root_passes\n#print axioms Amqhora.createFileWithContent_newId_passes\n#print axioms Amqhora.createFileWithContent_write_passes\n#print axioms Amqhora.PairKind.never_both\n#print axioms Amqhora.Op.pairs_infix\n#print axioms Amqhora.readContent.pairs_infix\n#print axioms Amqhora.Op.mem_names\n#print axioms Amqhora.Op.names_nodup\n' > .lake/Axioms.lean && \
-	  out=`lake env lean .lake/Axioms.lean` && echo "$$out" && ! echo "$$out" | grep -q sorryAx
+spec-axioms: spec ## Fail if a definition or theorem of the specification rests on an axiom beyond propext, Classical.choice and Quot.sound (sorry, native_decide)
+	cd spec && lake env lean CheckAxioms.lean
 
 conformance: spec ## Regenerate the conformance tests in conformance/ and the check-order table of SPECIFICATION.md from the specification
 	cd spec && lake exe vectors ../conformance --spec ../SPECIFICATION.md
@@ -145,7 +144,8 @@ conformance-cross: dart-get blood-get ## Run every implementation's conformance 
 dart-get: ## Fetch the Dart package's dependencies (flutter pub get, else dart pub get without the example app)
 	cd impl/dart && { command -v flutter >/dev/null 2>&1 && flutter pub get; } || dart pub get --no-example
 
-dart-analyze: dart-get ## Analyze the Dart package
+dart-analyze: dart-get ## Check the Dart package's formatting (the example app's too) and analyze it
+	cd impl/dart && dart format --output=none --set-exit-if-changed .
 	cd impl/dart && dart analyze --fatal-infos
 
 dart-test: dart-get ## Run the Dart tests, including all conformance tests
@@ -197,7 +197,7 @@ amqhorad-lint: ## Check the amqhorad server's formatting and run clippy
 	cd amqhorad && cargo fmt --check
 	cd amqhorad && cargo clippy --all-targets -- -D warnings
 
-amqhorad-test: ## Run the amqhorad server's tests: S3 through the AWS SDK, WebDAV over HTTP, the binary
+amqhorad-test: ## Run the amqhorad server's tests: S3 through the AWS SDK; WebDAV, SQL, sync and artefacts over HTTP; the binary
 	cd amqhorad && cargo test
 
 amqhorad-build: ## Build the amqhorad server (release) into amqhorad/target/release/amqhorad

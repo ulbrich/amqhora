@@ -20,7 +20,7 @@ format needs (3.38) is always met.
 import amqhora "github.com/ulbrich/amqhora/impl/go"
 
 ctx := context.Background()
-c, err := amqhora.Create(ctx, "notes.amqhora") // Open for an existing file, Memory for one in memory
+c, err := amqhora.Create(ctx, "notes.amqhora") // Open for an existing file; amqhora.Memory as the path for one in memory
 if err != nil {
 	return err
 }
@@ -84,8 +84,11 @@ another goroutine), `Version`, `Versions`, `SetHead`,
 `Revert`, `SetKeepCopies`, `Export`, `Import`, `Merge` and `Info`.
 `WithTransaction` writes your own rows in a new version's transaction (see
 "Your own tables and SQL"). `PortableName` and `PortableNameKey` tell whether a name can be
-exported to a folder (the same rule in every library). The rest is
-grouped:
+exported to a folder (the same rule in every library). `ValidName`,
+`ValidMediaType` and `ValidExtensionName` tell whether a value meets the
+format's rules before a call does, `PreviewMediaType` names the media type of
+a preview image from its first bytes, and `ParseID` reads an ID in its text
+form. The rest is grouped:
 
 | Group | Methods |
 |---|---|
@@ -381,7 +384,8 @@ connection"](../../SPECIFICATION.md#56-extensions).
   every connection, and has FTS5 for search.
 - Cryptography comes from the standard library (`crypto/ed25519`,
   `crypto/hkdf`, `crypto/hmac`) and `golang.org/x/crypto` (XChaCha20-Poly1305,
-  Argon2id).
+  Argon2id); `filippo.io/edwards25519` adds the point checks of strict
+  Ed25519 verification (libsodium's rule, SPECIFICATION 2.10).
 - Folder exports keep file times to the millisecond where the file system
   can.
 
@@ -396,7 +400,9 @@ unit tests cover what the conformance tests cannot reach, such as damaged
 files and rollback. `faults_internal_test.go` runs every operation once per
 SQL statement it runs, with that statement failing, and checks that the
 operation reports the error, changes nothing and succeeds when run again;
-`Create` and `Open` likewise.
+`Create` and `Open` likewise. With `AMQHORA_RAW_DUMP_DIR` set, the
+conformance tests write each case's raw dump there, which `make
+conformance-cross` compares with the other libraries'.
 
 Package `amqhoratest` holds what tests and benchmarks need beyond the API:
 `WithClock`, `WithIDSource`, `WithRandom` and `WithArgon2` fix the clock,
@@ -411,13 +417,13 @@ c, err := amqhora.Create(ctx, path, amqhoratest.WithClock(clock), amqhoratest.Wi
 
 ## Working on this library
 
-This library is one of six that must behave identically. What an
+This library is one of seven that must behave identically. What an
 operation does, which checks it runs and in which order, and which error it
 reports are defined by the Lean model in [`../../spec/`](../../spec/README.md)
-and fixed by the conformance tests; change the model first, then all six
+and fixed by the conformance tests; change the model first, then all seven
 libraries ([CLAUDE.md](../../CLAUDE.md), "Changing behaviour: spec first").
 Speed, internals and platform details are this library's own.
 [CLAUDE.md](../../CLAUDE.md), "Where things live", maps each subject to its
-file here and in the other five.
+file here and in the other six.
 
 Licence: MIT or Apache-2.0, at your option.

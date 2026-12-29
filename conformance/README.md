@@ -8,7 +8,8 @@ date. License: CC0 1.0, except 12 cases of `ed25519_verify` in `crypto.json`
 Apache-2.0.
 
 Every implementation runs all cases and must produce exactly the expected
-results.
+results. `make conformance` prints the cases, steps and error codes of each
+file; SPECIFICATION 8.6 lists the counts.
 
 | File | Slice |
 |---|---|
@@ -22,10 +23,30 @@ results.
 | `metadata.json` | Node properties, the register of extension tables and full-text search (with content and tree operations in between) |
 | `exchange.json` | Import of ZIP files and SQLite Archives, export to ZIP, SQLite Archive and a folder (below) |
 | `open.json` | Opening damaged and foreign files: rules R8–R10 and R12 (below) |
-| `merge.json` | Merging two copies of a container (below) |
+| `merge.json` | Merging copies of a container, up to three, in both directions (below) |
+| `write_guard.json` | The statements a write's callback may run and those it may not (below) |
 | `crypto.json` | Test vectors of the cryptography (below) |
 
-All files but `open.json`, `merge.json` and `crypto.json` have the same format.
+All files but `open.json`, `merge.json`, `write_guard.json` and `crypto.json` have the same format.
+
+## Runners
+
+Each library runs every file with its own runner, as part of its tests:
+
+| Library | Runner | Run with |
+|---|---|---|
+| Dart | `impl/dart/test/conformance_test.dart`, `conformance_open_test.dart`, `write_guard_conformance_test.dart` | `make dart-test` |
+| Go | `impl/go/conformance_test.go`, `conformance_exchange_test.go`, `conformance_open_test.go`, `write_guard_test.go` | `make go-test` |
+| Rust | `impl/rust/tests/conformance.rs`, `tests/conformance/open.rs` | `make rust-test` |
+| Kotlin | `impl/kotlin/src/test/kotlin/org/amqhora/ConformanceTest.kt`, `ConformanceOpenTest.kt`, `WriteGuardConformanceTest.kt` (`crypto.json`: `CryptoTest.kt`) | `make kotlin-test` |
+| Elixir | `impl/elixir/test/support/conformance.ex`, run by `test/conformance_test.exs`; `test/write_guard_conformance_test.exs` | `make elixir-test` |
+| TypeScript | `impl/typescript/test/harness.ts` and `merge-runner.ts`, run by `test/conformance/*.test.ts` | `make typescript-test` |
+| Blood | `impl/blood/src/harness.blood`, `open_harness.blood`, `merge_harness.blood`, `write_guard_harness.blood`, run by `conformance_tests.blood` (`crypto.json`: `crypto_tests.blood`) | `make blood-test` |
+
+`make conformance-cross` runs them all again and compares the bytes they
+store ([Raw dump](#raw-dump)). When a runner disagrees with a file, the
+runner's library is wrong, or the model is, never the file: change the
+model and regenerate.
 
 ## Format
 
@@ -33,6 +54,8 @@ All files but `open.json`, `merge.json` and `crypto.json` have the same format.
 {
   "format": "amqhora-conformance/1",
   "slice": "tree",
+  "license": "CC0-1.0",
+  "generated_by": "spec/Vectors.lean, Lean 4.36.0",
   "cases": [
     {
       "name": "create folders and files",
@@ -42,7 +65,10 @@ All files but `open.json`, `merge.json` and `crypto.json` have the same format.
         { "op": "create_folder", "id": "…01", "parent": "…00", "name": "Docs",
           "now": 1700000001000, "expect": "ok" }
       ],
-      "final": { "nodes": [ … ], "versions": [ … ], "blobs": [ … ], "tombstones": [ … ], "properties": [ … ] }
+      "final": { "nodes": [ … ], "versions": [ … ], "blobs": [ … ], "tombstones": [ … ], "properties": [ … ] },
+      "reads": [
+        { "read": "children", "id": "…00", "expect": "ok", "ids": [ "…01" ] }
+      ]
     }
   ]
 }
@@ -79,15 +105,18 @@ To run a case:
    `NOT_DELETABLE`, `NOT_A_FILE`, `NESTED_TOO_DEEP`, `INVALID_PROPERTY`,
    `NOT_WRITABLE`, `INVALID_MEDIA_TYPE`, `INVALID_TEXT`, `VERSION_TOO_LONG`,
    `IS_HEAD`, `INVALID_PREVIEW`, `NOT_ENCRYPTED`, `LOCKED`, `WRONG_KEY`,
-   `LAST_KEY`, `INVALID_KEY`, `UNSUPPORTED_VERSION`, `INVALID_TABLE`,
-   `INVALID_QUERY`). A failed
-   step must not change anything, and neither does a step that succeeds
-   without anything to change (renaming to the same name, for example): no
-   timestamp and no `change_count` moves.
+   `LAST_KEY`, `INVALID_KEY`, `SIGNED`, `UNSUPPORTED_VERSION`, `INVALID_TABLE`,
+   `INVALID_QUERY`; `CORRUPT` only in `open.json`), `INVALID_RANGE`
+   (below), or in `exchange.json` one of three names of its own (below). A
+   failed step must not change anything, and neither does a step that
+   succeeds without anything to change (renaming to the same name, for
+   example): no timestamp and no `change_count` moves.
 4. After the last step, compare the canonical dump with `final`, and read every
    version's content back: its SHA-256 must be the version's `blob` (for a
    sealed version, its HMAC with the content key, which reading checks; while
    the container is locked, sealed versions are skipped).
+5. Run every read of `reads` on the final state, in order
+   ([Reads](#reads)).
 
 | Operation | Fields |
 |---|---|
@@ -144,6 +173,30 @@ content.
 
 IDs are 32 lowercase hex digits (a UUID without dashes). Times are Unix
 milliseconds.
+
+### Reads
+
+The cases of the eight slices of operation sequences (`tree.json` to
+`metadata.json`) end with `reads`: reading calls on the final state and what
+they return, computed by the model's `spec/Amqhora/Reads.lean`. A read
+changes nothing. Each has `read`, its arguments and `expect`, which is
+`"ok"` or an error code; with `"ok"` it also has its result, under the key
+the table names.
+
+| `read` | Arguments | Result | The library's call |
+|---|---|---|---|
+| `children` | `id` | `ids`: the children outside the trash, by name in byte order, then by ID | `children` |
+| `is_in_trash` | `id` | `value`: `true` or `false` | `is_in_trash` (`trash.contains` in most libraries) |
+| `path_of` | `id` | `path`: the names from the root, joined by `/`; empty for the root | `path_of` |
+| `node_at` | `path` | `id` | `node_at` |
+| `versions` | `id` | `ids`: oldest first, those in the trash included | `versions` |
+| `get_preview` | `id`, `min_px` | `max_px` of the preview shown at that size, or `null` without previews | `get_preview` |
+| `signatures` | none | `ids`: every signature, by `created_at`, then ID | `list_signatures` |
+
+The reads cover every node of the final state, every ID that was purged
+(`NOT_FOUND`), the path of every node outside the trash, a path with empty
+parts, a name no node has, and for previews the sizes 1, each preview's
+`max_px` and one more than the largest.
 
 ### Canonical dump
 
@@ -393,9 +446,45 @@ check. A damaged virtual table (an app's FTS5 table `x_…`, or `cache_search`)
 is not an error either: `open` checks such files table by table, skipping
 virtual tables (R10), and search rebuilds its index.
 
+## `write_guard.json`
+
+The statements of a write's callback (SPECIFICATION 5.6, "Rows that belong
+to a new version"), which every library holds to the same line. Like
+`open.json`, its expectations come from the rules, not from the model, which
+has no SQL: they are written by hand in `spec/WriteGuardVectors.lean`.
+
+```json
+{ "format": "amqhora-conformance/1", "slice": "write_guard",
+  "setup": [ "CREATE TABLE x_t (k INTEGER PRIMARY KEY, v TEXT)", … ],
+  "cases": [ { "name": "an insert with a value", "sql": "INSERT INTO x_t(v) VALUES (?)",
+               "values": ["p"], "expect": "ok" }, … ],
+  "final": [ { "sql": "SELECT group_concat(v, ',') FROM (SELECT v FROM x_t ORDER BY k)", "value": "…" }, … ] }
+```
+
+To run the file:
+
+1. Create a container in a new file. Open the app's connection
+   (`open_app_connection`) and run each statement of `setup` there: the
+   app's tables, an FTS5 table, two views, and tables with triggers that
+   write or read what a callback may or may not.
+2. Create the file `a` in the root, let it keep every version
+   (`set_keep_copies` with none), and run a search, so that `cache_search`
+   exists.
+3. For each case in order, write a version of `a` with a callback that runs
+   `sql` with `values`, all text, in order, and fails with its error.
+   - `"ok"`: the write succeeds.
+   - `"INVALID_ARGUMENT"`: the write fails with the language's
+     invalid-argument error and the container's dump is unchanged. Run it a
+     second time with a callback that ignores the statement's error: the
+     write still fails the same way and changes nothing.
+4. Run each query of `final` on the app's connection: its first column, as
+   text, is `value`. These show what the statements that ran wrote, and
+   that no refused one wrote anything, including through a trigger.
+
 ## `merge.json`
 
-A merge case has no `steps` and no `final`; instead:
+SPECIFICATION 6 defines merging. A merge case has no `steps` and no
+`final`; instead:
 
 1. Create container A as above and run the steps of `base`.
 2. Make copy B: a copy of A's file, opened anew, so locked (`VACUUM INTO`
@@ -408,10 +497,11 @@ A merge case has no `steps` and no `final`; instead:
    "conflicts": […], "merged": {…}}` merges copy `from` into copy `copy` and
    is checked like the merge of step 5.
 4. Run the steps of `a` on A and those of `b` on B, as above.
-5. Merge B into A and compare with `expect`. If it is `"ok"`, A's dump must
-   be `merged` and the conflicts, in order, `conflicts` (each `kind` and
-   `id`); merging B into A again, or merging a copy of A into A, must change
-   nothing and report no conflict. Otherwise A must not have changed. B never
+5. Merge B into A and compare with `expect`: `"ok"`, or `OTHER_CONTAINER`,
+   `LOCKED` or `WRONG_KEY`. If it is `"ok"`, A's dump must be `merged` and
+   the conflicts, in order, `conflicts` (each `kind`, one of the kinds of
+   SPECIFICATION 6, and `id`); merging B into A again, or merging a copy of
+   A into A, must change nothing and report no conflict. Otherwise A must not have changed. B never
    changes.
 6. Do it all again the other way: merge A into B; B's dump must be `merged`
    and the conflicts `conflicts_b`. The merged copy is the same either way;
@@ -428,7 +518,9 @@ draw on without a new stream.
 ## `crypto.json`
 
 Test vectors for the cryptography the format uses; every implementation checks
-them with the libraries it uses:
+them with the libraries it uses. The file's `format` is `amqhora-crypto/1`,
+and it has no `cases`: each key below holds a list of vectors (`amqhora`
+one object).
 
 | Key | What |
 |---|---|

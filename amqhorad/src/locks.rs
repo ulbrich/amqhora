@@ -281,6 +281,14 @@ impl Locks {
         self.held().iter().any(|l| live(l, now) && covers(l, path.as_bytes(), false))
     }
 
+    /// [`Locks::locked`], or a lock on something below `key`: for changes
+    /// that move or delete a folder with all it holds.
+    pub fn locked_with_below(&self, bucket: &str, key: &str) -> bool {
+        let path = format!("/{bucket}/{key}");
+        let now = SystemTime::now();
+        self.held().iter().any(|l| live(l, now) && covers(l, path.as_bytes(), true))
+    }
+
     /// The locks still live; the others are dropped.
     fn held(&self) -> MutexGuard<'_, Vec<DavLock>> {
         let mut locks = self.inner.locks.lock().unwrap_or_else(|e| e.into_inner());

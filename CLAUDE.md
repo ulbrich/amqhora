@@ -30,9 +30,11 @@ flowchart LR
 | `README.md` | User guide: background, install, quick start, API tour, plain SQL | Yes |
 | `SPECIFICATION.md` | The format in detail: concepts, operations, errors, rules R1–R13, merging | Yes, except the check-order table of 3.3 and the schema appendix |
 | `schema/amqhora-1.sql` | The canonical schema | Yes, the only place to change the schema |
+| `schema/format.lock` | The format version and the hash of the normalised schema, which `make schema-check` compares | **No**: `make schema-lock` |
 | `spec/Amqhora/*.lean` | Executable Lean 4 model of every operation, invariants, proofs | Yes |
 | `spec/Vectors.lean`, `spec/Vectors/*.lean` | Generator of the conformance tests: JSON, harness, random steps, one file of scenarios per slice | Yes |
 | `spec/ExchangeVectors.lean` | Generator of `conformance/exchange.json`: archives built byte by byte, imports as model operations | Yes |
+| `spec/WriteGuardVectors.lean` | Generator of `conformance/write_guard.json`: the statements a write's callback may and may not run, written by hand from SPECIFICATION 5.6 | Yes |
 | `conformance/*.json` | Generated tests | **No**: `make conformance` |
 | `SPECIFICATION.md` appendix, `impl/dart/lib/src/schema.dart`, `impl/go/schema.sql`, `impl/rust/schema.sql`, `impl/kotlin/src/main/resources/org/amqhora/schema.sql`, `impl/elixir/lib/amqhora/schema.sql`, `impl/typescript/src/schema.ts`, `impl/blood/src/schema.blood` | Copies of the schema | **No**: `make schema-sync` |
 | `impl/dart/` | Dart package (synchronous API on `package:sqlite3`) | Yes |
@@ -46,10 +48,11 @@ flowchart LR
 | `impl/blood/` | Blood library, 📐 experimental (the SQLite amalgamation through a C layer of its own, `csrc/`; synchronous API). Its `workspace.blood` pins the toolchain and holds it and the benchmark program in `bench/` (built by `bench/blood/build.sh`: a path dependency must be in the same workspace); `blood-lint.json` beside it configures `blood lint`; `fetch-sqlite.sh` fetches SQLite into the ignored `vendor/` | Yes |
 | `cli/` | The `amqhora` command line (Rust, `clap`), on `impl/rust`; integration tests run the binary. `cli/tests/fixtures/keys/`: fixed test keys, never real ones | Yes |
 | `media-types/` | Rust crate `amqhora-media-types`: the media type that `cli/` and `amqhorad/` guess for a new file from its name, one function for both; tested and linted by `make cli-test` and `make cli-lint`, built into `cli/target` | Yes |
-| `amqhorad/` | Server for the containers of a folder over S3 (`s3s`), WebDAV (`dav-server`), SQL (Hrana, guarded by SQLite's authorizer) and as static pages (`/artefacts/`), each of which can be off, on `impl/rust`; tests use the AWS SDK and plain HTTP. `amqhorad/proxy/`: Caddy and Traefik configurations for HTTPS in front of it. `amqhorad/bench/`: load test against sqld and MinIO, outside `make check` | Yes |
-| `bench/` | The same workloads timed on all seven libraries (`make bench`), outside `make check`; `results.md` is the last full run | Yes, except `results.*` (`make bench`) |
-| `scripts/` | `schema-sync.sh`, `conformance-cross.sh`, `coverage.sh` and its summariser `coverage-summary/`, called by `make` | Yes |
-| `.github/workflows/check.yml` | CI: `make doctor` and `make check` on Linux and macOS | Yes |
+| `amqhorad/` | Server for the containers of a folder over S3 (`s3s`), WebDAV (`dav-server`), SQL (Hrana, guarded by SQLite's authorizer), `/sync/` (copies elsewhere, joined by `merge`) and as static pages (`/artefacts/`), each of which can be off, on `impl/rust`; tests use the AWS SDK and plain HTTP. `amqhorad/proxy/`: Caddy and Traefik configurations for HTTPS in front of it. `amqhorad/bench/`: load test against sqld and MinIO, outside `make check`. `amqhorad/litmus/`: the WebDAV test suite litmus against it (`make amqhorad-litmus`) | Yes |
+| `bench/` | The same workloads timed on all seven libraries (`make bench`), outside `make check`; `results.md` is the last full run, and a library without a column there was not part of it | Yes, except `results.*` (`make bench`) |
+| `scripts/` | `schema-sync.sh`, `schema-lock.sh`, `conformance-cross.sh`, `coverage.sh` and its summariser `coverage-summary/`, called by `make` | Yes |
+| `artwork/` | Logos, `BRAND.md` (the brand's colours, type and voice) and its design tokens `amqhora.tokens.json` | Yes |
+| `.github/workflows/check.yml` | CI: `make doctor` and `make check` on Linux (macOS is off for now: its runners lacked capacity) | Yes |
 | `TODO.md` | Agreed work not done yet | Yes |
 | `SECURITY.md` | How to report a vulnerability, and what counts as one | Yes |
 
@@ -74,9 +77,10 @@ change together.
   Elixir for apps on the BEAM (Phoenix, and Ecto on the container's own
   file), TypeScript for Node.js tools and Electron-style desktop apps.
   Blood, a pre-alpha language, is experimental: it shows that the format
-  and its tests carry to a new language. The web is not a target: a browser cannot edit a user's file in place. They
-  share no code, so agreement comes only from the conformance tests and
-  `make conformance-cross`.
+  and its tests carry to a new language. The libraries share no code, so
+  agreement comes only from the conformance tests and
+  `make conformance-cross`. The web is not a target: a browser cannot edit
+  a user's file in place.
 - **A fixed check order.** When a call breaks several rules, every
   implementation reports the same code. Callers can then branch on codes,
   and the tests can compare results exactly.
@@ -122,19 +126,23 @@ Run from the repository root. `make help` lists every target.
 
 | Command | Use |
 |---|---|
+| `make setup`, `make doctor` | Install the pinned toolchains; show what is installed and whether Blood has a newer release |
 | `make check` | Everything CI checks. Run before you call any change done |
 | `make spec` | Build the Lean model and check all proofs (`cd spec && lake build`) |
-| `make spec-axioms` | Fails if a proof uses `sorry` |
+| `make spec-axioms` | Fails if any theorem or definition rests on `sorry`, `native_decide` or an axiom of its own (`spec/CheckAxioms.lean` walks all of them); `lake build` already fails on a `sorry`, since warnings are errors |
 | `make conformance` | Regenerate `conformance/` after changing the model or the generator; prints case and error-code counts |
 | `make conformance-cross` | Run the seven runners and compare the bytes they store (salts, nonces, ciphertexts), which the model cannot compute; part of `make check` |
 | `make schema-sync` | Copy the schema into the SPECIFICATION.md appendix and the implementations |
+| `make schema-check`, `make conformance-check` | Fail if a schema copy or `schema/format.lock` is out of date; fail if `conformance/` or the check-order table is not what the model generates. Both are part of `make check` |
 | `make schema-lock` | Record the format version and the hash of the normalised schema in `schema/format.lock`; refuses while the schema changed and the version did not |
 | `make dart-test`, `make go-test`, `make rust-test`, `make kotlin-test`, `make elixir-test`, `make typescript-test`, `make blood-test` | One implementation's tests, conformance included |
-| `make dart-analyze`, `make go-vet`, `make rust-lint`, `make kotlin-lint`, `make elixir-lint`, `make typescript-lint`, `make blood-lint` | Formatting and static checks (`blood-lint`: `blood check` and `blood lint`; `rust-lint`: `cargo fmt --check` and clippy; `kotlin-lint`: ktlint; `elixir-lint`: `mix format --check-formatted` and a compile with warnings as errors; `typescript-lint`: `tsc` and Prettier) |
+| `make dart-get`, `make elixir-get`, `make typescript-get`, `make example-get`, `make blood-get` | Fetch a part's pinned dependencies (the test and lint targets call them) |
+| `make dart-analyze`, `make go-vet`, `make rust-lint`, `make kotlin-lint`, `make elixir-lint`, `make typescript-lint`, `make blood-lint` | Formatting and static checks (`dart-analyze`: `dart format --set-exit-if-changed` and `dart analyze`; `blood-lint`: `blood check` and `blood lint`; `rust-lint`: `cargo fmt --check` and clippy; `kotlin-lint`: ktlint; `elixir-lint`: `mix format --check-formatted` and a compile with warnings as errors; `typescript-lint`: `tsc` and Prettier) |
 | `make cli-test`, `make cli-lint` | The command line's tests, and its `cargo fmt --check` and clippy |
 | `make cli-build`, `make cli-install`, `make cli-uninstall` | Build the command line (release), install it into `~/bin` (or `PREFIX/bin` with `PREFIX=…`), remove it again |
 | `make amqhorad-test`, `make amqhorad-lint`, `make amqhorad-build` | The server's tests, its `cargo fmt --check` and clippy, and a release build |
 | `make amqhorad-install`, `make amqhorad-uninstall` | Install the server into `~/bin` (or `PREFIX/bin` with `PREFIX=…`), as `cli-install` does, and remove it again |
+| `make amqhorad-litmus` | Run the WebDAV suite litmus against the server (needs litmus); outside `make check` |
 | `make example-analyze`, `make example-test` | The Flutter example app; the tests also check that its bundled container is current |
 | `make example-container` | Rewrite the bundled container after changing `example/lib/src/example_content.dart` |
 | `make bench-build`, `make bench` | Build the benchmark programs; run every workload on the seven libraries and rewrite `bench/results.md` |
@@ -163,7 +171,7 @@ each:
 | Limits and valid values | `validation.go` | `validation.rs` | `validation.dart` | `Validation.kt` | `validation.ex` | `validation.ts` | `validation.blood` |
 | Clock, IDs, random bytes | `sources.go` | `sources.rs` | `sources.dart` | `Sources.kt` | `state.ex`, `id.ex`, `testing.ex` | `sources.ts` | `sources.blood`, `id.blood` |
 | Canonical dump of the tests | `dump.go` | `dump.rs` | `container.dart` | `Dump.kt` | `testing.ex` | `dump.ts` | `dump.blood` |
-| Conformance runner | `conformance_test.go` | `tests/conformance.rs` | `test/conformance_test.dart` | `src/test/…/ConformanceTest.kt` | `test/conformance_test.exs`, `test/support/conformance.ex` | `test/harness.ts`, `test/conformance/*.test.ts` | `conformance_tests.blood`, `harness.blood`, `open_harness.blood`, `merge_harness.blood` |
+| Conformance runner | `conformance_test.go`, `write_guard_test.go` | `tests/conformance.rs` | `test/conformance_test.dart`, `test/write_guard_conformance_test.dart` | `src/test/…/ConformanceTest.kt`, `WriteGuardConformanceTest.kt` | `test/conformance_test.exs`, `test/support/conformance.ex`, `test/write_guard_conformance_test.exs` | `test/harness.ts`, `test/conformance/*.test.ts` | `conformance_tests.blood`, `harness.blood`, `open_harness.blood`, `merge_harness.blood`, `write_guard_harness.blood` |
 
 The groups of the API (`Trash()`, `Properties()`, …) are thin views:
 `groups.rs`, `groups.dart` and TypeScript's `container.ts` hold them, and
@@ -185,8 +193,9 @@ are in the model's order.
 | Change | Path |
 |---|---|
 | What an operation does, accepts or reports; a new operation, error code or limit | "Changing behaviour: spec first", below, all of it |
-| The schema | `schema/amqhora-1.sql`, then `make schema-sync`; if it changes what is valid, also the model's `wellFormed` and the libraries' checks. Anything beyond comments and white space makes older files unreadable (R9), so it needs a new format version in all six libraries, then `make schema-lock`; `make schema-check` fails until then |
+| The schema | `schema/amqhora-1.sql`, then `make schema-sync`; if it changes what is valid, also the model's `wellFormed` and the libraries' checks. Anything beyond comments and white space makes older files unreadable (R9), so it needs a new format version in all seven libraries, then `make schema-lock`; `make schema-check` fails until then |
 | A bug in one implementation | Add a conformance scenario that exposes it if the model can express it (then all seven run it), otherwise a unit test in that implementation; fix it; check whether the other six have the same bug |
+| The line drawn around a write callback's SQL (SPECIFICATION 5.6) | The statements and their outcomes in `spec/WriteGuardVectors.lean`, then `make conformance`; the seven libraries' guards (Go and Rust: `container.*`, `streaming.*`; Dart: `streaming.dart`; Kotlin: `WriteTx.kt`; Elixir: `write_tx.ex`; TypeScript: `guard.ts`; Blood: `write_tx.blood`, `csrc/amqhora_native.c`) until each runs `write_guard.json` |
 | Speed, internals, a platform detail | The implementation and its unit tests; `make check` shows that behaviour stayed the same. Before and after numbers from `make bench` for speed |
 | The command line or the server | `cli/` or `amqhorad/` and their tests, their README; nothing upstream unless they need a library change |
 | Docs only | The doc; keep the conventions below |
@@ -226,7 +235,9 @@ miss):
    files needs a case only if the operation touches its parts; the frame
    closes the rest. A new invariant is a field of `AllInv` (`ProofsAll.lean`).
 3. **Generator.** `Vectors/Json.lean`: `opJson` (the JSON name and fields),
-   `stateJson` if the dump changes. The slice's file in `Vectors/`:
+   `stateJson` if the dump changes. A new or changed read goes into
+   `Amqhora/Reads.lean` and `readsOf` in `Vectors/Harness.lean`, and into
+   every runner's check of `reads`. The slice's file in `Vectors/`:
    hand-written scenarios that hit every new error and every boundary (limit
    and limit + 1), a step failing each pair of neighbouring checks, and the
    slice's codes (`treeCodes`, `contentCodes`, …). The generator fails if a
@@ -239,7 +250,8 @@ miss):
    `neverFails`, if an operation's checks differ between steps, or if no step
    runs some `Op` constructor (`Op.names`). A new `neverFails` or
    `unreachable` claim needs a theorem under `AllInv` in `ProofsChecks.lean`
-   that names the checks and proves they exist, added to `make spec-axioms`;
+   that names the checks and proves they exist (`make spec-axioms` checks
+   every theorem, so it needs no listing);
    a pair is exempt only through a helper listed in `Op.pairs`, never by
    names alone. A claim without a theorem must say "checked only" in its
    comment, with the reason (as `merge`'s `roots.intact` does).

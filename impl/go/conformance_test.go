@@ -145,6 +145,7 @@ type testCase struct {
 	ChunkSize int             `json:"chunk_size"`
 	Steps     []step          `json:"steps"`
 	Final     json.RawMessage `json:"final"`
+	Reads     []read          `json:"reads"`
 }
 
 // TestConformanceEd25519Verify checks the strict verification rule (that of
@@ -284,6 +285,7 @@ func runCase(t *testing.T, tc testCase, rawPath string) {
 		w, _ := json.MarshalIndent(want, "", " ")
 		t.Fatalf("final state differs\ngot:  %s\nwant: %s", g, w)
 	}
+	checkReads(t, ctx, c, tc.Reads)
 	for _, g := range dump.Signatures {
 		status, err := c.Signatures().Verify(ctx, amqhora.MustParseID(g.ID))
 		if errors.Is(err, amqhora.ErrLocked) || (g.Scheme != "ed25519" && errors.Is(err, amqhora.ErrUnsupportedVersion)) {

@@ -26,7 +26,7 @@ checks repeated in the transaction that stores the result.
 ```ts
 import { AmqhoraError, Container, Id } from "amqhora";
 
-const c = Container.create("notes.amqhora"); // Container.open for an existing file, memory for one in memory
+const c = Container.create("notes.amqhora"); // Container.open for an existing file; memory as the path for one in memory
 try {
   const docs = c.createFolder(Id.root, "Docs");
   const readme = c.createFile(docs, "readme.md", {
@@ -95,12 +95,14 @@ Readable.from(c.openReader(readme)).pipe(process.stdout); // chunk by chunk
 ## API
 
 The tree and the content are methods of `Container`: `createFolder`,
-`createFile`, `rename`, `move`, `moveAs`, `copy`, `node`, `root`, `role`,
-`children` (with `{ includeDeleted: true }` also what is in the trash), `nodeAt`, `pathOf`, `setWritable`, `setDeletable`, `write`,
-`read`, `readVersion`, `openReader`, `writeFrom`, `createFileFrom`,
+`createFile`, `rename`, `move`, `moveAs`, `copy` (with a third argument, under
+a new name), `node`, `role`, `children` (with `{ includeDeleted: true }` also
+what is in the trash), `nodeAt`, `pathOf`, `setWritable`, `setDeletable`,
+`write`, `read`, `readVersion`, `openReader`, `writeFrom`, `createFileFrom`,
 `version`, `versions`, `setHead`, `revert`, `setKeepCopies`, `exportTo`,
-`importFrom`, `merge`, `openAppConnection`, `readTransaction`, `close`
-(also through `using`), `info`, `isReadOnly`, `isClosed`.
+`importFrom`, `merge`, `openAppConnection`, `readTransaction` and `close`
+(also through `using`). `root`, `info`, `isReadOnly` and `isClosed` are
+getters.
 
 `Container.open(path, { readOnly, fullSync })` and `Container.create(path,
 { chunkSize, createdBy, documentType, fullSync })` take the options of the
@@ -135,20 +137,28 @@ one to read what is there now.
 
 The rest is grouped, as in the other libraries:
 
-| Group              | What it does                                                                                                                               |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `c.trash`          | `delete`, `restore`, `purge`, `contains`, `deleteVersion`, `restoreVersion`, `empty`                                                       |
-| `c.properties`     | The container's own properties: `get`, `all`, `set`, `remove`                                                                              |
-| `c.nodeProperties` | Properties of a node (`purpose`, `title`, `tags`, …)                                                                                       |
-| `c.extensions`     | The app tables a container declares (`register`, `get`, `all`, `remove`)                                                                   |
-| `c.search`         | Full-text search over names, properties and textual content (`query`, `refresh`, `drop`)                                                   |
-| `c.encryption`     | `addPassword`, `addKey`, `unlock`, `unlockWithKey`, `lock`, `isUnlocked`, `seal`, `rekeyWithPassword`, `rekeyWithKey`, `removeKey`, `keys` |
-| `c.previews`       | Preview images of nodes and of the container                                                                                               |
-| `c.signatures`     | Ed25519 signatures of versions and of the container, and their verification                                                                |
-| `c.maintenance`    | `check`, `repair`, `collectGarbage`, `compact`, `cleanCopy`                                                                                |
+| Group              | Methods                                                                                                                                               |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `c.trash`          | `delete`, `restore` (with a second argument, under a new name), `purge`, `empty`, `contains`, `deleteVersion`, `restoreVersion`                       |
+| `c.properties`     | `get`, `all`, `set`, `remove`: the app's metadata of the container                                                                                    |
+| `c.nodeProperties` | `get`, `all`, `set`, `remove`: metadata per node; keys `propertyTitle`, `propertyPurpose`, …                                                          |
+| `c.previews`       | `set`, `get`, `all`, `remove`, `setContainer`, `container`, `useAsContainer`                                                                          |
+| `c.encryption`     | `addPassword`, `addKey`, `unlock`, `unlockWithKey`, `lock`, `isUnlocked` (a getter), `keys`, `removeKey`, `seal`, `rekeyWithPassword`, `rekeyWithKey` |
+| `c.signatures`     | `signVersion`, `signContainer` (any `Signer`, such as `ed25519Signer(seed)`), `verify`, `all`, `of` (the signatures of a version)                     |
+| `c.extensions`     | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables                                                                        |
+| `c.search`         | `query`, `refresh`, `drop`: full-text search over names, properties and textual content                                                               |
+| `c.maintenance`    | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage`                                                                                           |
 
-IDs are `Id` values (UUIDs); `Id.root` is the root folder. Times are
-milliseconds since the epoch. `change_count` is a `bigint`.
+IDs are `Id` values (UUIDs): `Id.root` is the root folder, `Id.parse` reads
+the text form, and `equals` compares two. Times are milliseconds since the
+epoch. `changeCount` is a `bigint`; `keepCopies` is `null` for a file that
+keeps every version.
+
+`portableName` and `portableNameKey` tell whether a name can be exported to
+a folder (the same rule in every library). `isValidName`, `isValidMediaType`
+and `isValidExtensionName` tell whether a value meets the format's rules
+before a call does, and `previewMediaType` names the media type of a preview
+image from its first bytes.
 
 ## Off the event loop: AsyncContainer
 
@@ -178,7 +188,9 @@ the calling thread while the worker waits for it, and must not call the
 container. For what needs the container on its own thread (several reads in
 one `readTransaction`, a write's `transaction` callback, `merge`),
 `c.run(moduleUrl, exportName, ...args)` imports a module of yours on the
-worker and calls the function with the container. `AsyncContainer.spawn(
+worker and calls the function with the container. `openReader` becomes
+`openRead`, an async generator; `root()` is a method there, while `info` and
+`isReadOnly` are properties read when the container was opened. `AsyncContainer.spawn(
 moduleUrl, exportName, ...args)` lets such a function open the container,
 for example with the fixed sources of `amqhora/testing`.
 `openAppConnection` opens on the calling thread. The worker keeps the
@@ -214,7 +226,9 @@ that file a new version, exactly as `write` would (its checks, its pruning).
 `sealing` chooses for the content alone, as for `write`; `comment` and
 `author` go on every version it writes; `mediaTypeOf(path)` gives each
 file's media type. `c.maintenance.cleanCopy(path, { history })` writes a
-copy without the trash, signatures and (without `history`) old versions.
+copy to share, with a new container ID: without the trash, container
+signatures and derived `cache_…` tables, and (without `history`) without
+every version but the current one of each file.
 
 ## Merging
 
@@ -283,9 +297,10 @@ in `openAppConnection` (node:sqlite turns that off unless asked).
 make typescript-test typescript-lint
 ```
 
-The tests run every case of `conformance/*.json` (test/harness.ts) and the
-unit tests in `test/`. A case the library cannot run yet is counted as
-pending, never skipped silently. `AMQHORA_RAW_DUMP_DIR` writes each case's
+The tests run every case of `conformance/*.json` (`test/harness.ts`, printing
+each file's counts) and the unit tests in `test/`; `test/robustness.test.ts`
+fails every statement of an operation in turn and checks that nothing
+changed. `AMQHORA_RAW_DUMP_DIR` writes each case's
 raw dump, which `scripts/conformance-cross.sh` compares with the other
 libraries'.
 `make coverage` (or `COVERAGE_PARTS=typescript scripts/coverage.sh`)
@@ -299,11 +314,24 @@ the canonical dump of the conformance tests.
 
 ## Working on this library
 
+This library is one of seven that must behave identically. What an
+operation does, which checks it runs and in which order, and which error it
+reports are defined by the Lean model in [`../../spec/`](../../spec/README.md)
+and fixed by the conformance tests; change the model first, then all seven
+libraries ([CLAUDE.md](../../CLAUDE.md), "Changing behaviour: spec first").
+Speed, internals and platform details are this library's own.
+
 Code is split by subject, as in the other libraries: `open.ts` and `core.ts`
 (open, create, R8–R10), `tree.ts`, `content.ts` and `chains.ts`,
 `trash.ts`, `copy.ts`, `encryption.ts` and `crypto.ts`, `signatures.ts`,
 `metadata.ts`, `search.ts`, `previews.ts`, `exchange.ts` with `zip.ts` and
 `inflate.ts`, `merge.ts`, `maintenance.ts`, `guard.ts` (the write callback), `errors.ts`,
 `validation.ts`, `sources.ts`, `dump.ts`, and `async.ts` with `worker.ts`
-and `wire.ts` (AsyncContainer). Formatting is Prettier;
-`tsc --noEmit` must be clean (strict, `erasableSyntaxOnly`).
+and `wire.ts` (AsyncContainer). `container.ts` is the public class and its
+groups; `db.ts` wraps `node:sqlite`, and `rows.ts` checks each value read
+from a row against the schema's constraints. Formatting is Prettier, this
+README included; `tsc --noEmit` must be clean (strict, `erasableSyntaxOnly`).
+[CLAUDE.md](../../CLAUDE.md), "Where things live", maps each subject to its
+file here and in the other six.
+
+Licence: MIT or Apache-2.0, at your option.

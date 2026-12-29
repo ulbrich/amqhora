@@ -112,7 +112,15 @@ pub(crate) struct Inner {
 #[derive(Default)]
 pub(crate) struct AppGuard {
     pub(crate) on: AtomicBool,
-    pub(crate) tables: Mutex<Arc<HashSet<String>>>,
+    pub(crate) tables: Mutex<Arc<SchemaNames>>,
+}
+
+/// The ordinary tables of main, which are not virtual, and its views.
+#[derive(Default)]
+pub(crate) struct SchemaNames {
+    pub(crate) tables: HashSet<String>,
+    /// A callback reads none of them.
+    pub(crate) views: HashSet<String>,
 }
 
 /// Whether `table` is the search index or one of its tables.
@@ -127,17 +135,17 @@ impl AppGuard {
     /// connection would not show in `PRAGMA data_version`), or the schema.
     /// SQLite names no database for a table whose columns a statement does
     /// not read, as in `SELECT count(*) FROM t`.
-    fn readable(&self, tables: &HashSet<String>, db: Option<&str>, table: &str) -> bool {
+    fn readable(&self, names: &SchemaNames, db: Option<&str>, table: &str) -> bool {
         matches!(db, None | Some("main"))
             && !search_table(table)
-            && (tables.contains(table) || table == "sqlite_master" || table == "sqlite_schema")
+            && (names.tables.contains(table) || table == "sqlite_master" || table == "sqlite_schema")
     }
 
     /// Whether a callback may write `table` of database `db`: a readable
     /// table of the app (`x_…` or `cache_…`, rule R12).
-    fn writable(&self, tables: &HashSet<String>, db: Option<&str>, table: &str) -> bool {
-        self.readable(tables, db, table)
-            && tables.contains(table)
+    fn writable(&self, names: &SchemaNames, db: Option<&str>, table: &str) -> bool {
+        self.readable(names, db, table)
+            && names.tables.contains(table)
             && (table.starts_with("x_") || table.starts_with("cache_"))
     }
 }
@@ -161,7 +169,13 @@ fn app_tables_only(
         let db = ctx.database_name;
         let allowed = match ctx.action {
             AuthAction::Select | AuthAction::Function { .. } => true,
-            AuthAction::Read { table_name, .. } => guard.readable(&tables, db, table_name),
+            // `accessor` names the inner-most trigger or view the read comes
+            // from: a statement that reads a view but none of its columns,
+            // as `SELECT count(*) FROM v`, shows SQLite's authorizer only the
+            // tables below the view
+            AuthAction::Read { table_name, .. } => {
+                guard.readable(&tables, db, table_name) && !ctx.accessor.is_some_and(|a| tables.views.contains(a))
+            }
             AuthAction::Insert { table_name }
             | AuthAction::Update { table_name, .. }
             | AuthAction::Delete { table_name } => guard.writable(&tables, db, table_name),

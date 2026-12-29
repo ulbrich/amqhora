@@ -5,9 +5,8 @@
 # configuration file".
 
 # Serve without keys: anyone who reaches the address may read and write
-# every bucket. Needed when neither AMQHORAD_ACCESS_KEY and
-# AMQHORAD_SECRET_KEY nor accounts are given, so that this is never an
-# accident; not together with them.
+# every bucket. Needed when neither AMQHORAD_SECRET_KEY nor accounts are
+# given, so that this is never an accident; not together with them.
 anonymous = false
 
 # More accounts beside the keys from the environment, each limited to some
@@ -18,6 +17,8 @@ anonymous = false
 # secret_key_file = "app.secret"   # or secret_key = "…"
 # buckets = ["docs", "team-*"]     # default: every bucket ("*")
 # read_only = false
+# author = "Jane Doe"              # over /sync, the only author it may write; default: any
+# may_purge = false                # over /sync, whether it may delete for good
 
 # The password of an encrypted bucket, by bucket name.
 #
@@ -66,6 +67,14 @@ placeholder_seconds = 60
 # README.
 [artefacts]
 buckets = []
+
+# The limits of sync (served with --sync).
+[sync]
+# The longest a request for the state waits for a change; 0 never waits.
+wait_seconds = 50
+# The largest pack or container a client may send, in MiB, also after
+# decompression; at least 1.
+max_pack_mb = 1024
 
 # The limits of SQL (served with --sql); each is at least 1.
 [sql]

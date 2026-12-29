@@ -2,7 +2,8 @@
 
 With `amqhorad` you can serve [Amqhora](../README.md) containers of a folder over S3
 and WebDAV (both on unless `--s3 false` or `--dav false` turns them off),
-and with `--sql` the app's own tables in them over SQL. Each
+and with `--sql` the app's own tables in them over SQL. With `--sync`, copies
+of the containers on other computers stay in step with them. Each
 container file `<bucket>.amqhora` is one bucket, under `/dav/` one
 top-level folder, and under `/sql/` one database. Buckets listed in
 `[artefacts]` are optionally served as static pages under `/artefacts/`, without
@@ -14,11 +15,12 @@ it runs.
 |---|---|
 | `/dav/…` | WebDAV ("WebDAV"), unless `--dav false` |
 | `/sql/BUCKET` | SQL over Hrana, with `--sql` or `--sql true` ("SQL") |
+| `/sync/BUCKET` | Copies of the container elsewhere, with `--sync` or `--sync true` ("Sync") |
 | `/artefacts/BUCKET/…` | Static pages, read-only and without keys, for the buckets listed in `[artefacts]` ("Artefacts over HTTP") |
 | Everything else | S3, path-style ("S3"), unless `--s3 false` |
 
-Each of the four can be off; a path whose endpoint is off gets 404, and the
-prefixes `/dav`, `/sql` and `/artefacts` never reach S3. With all four off
+Each of the five can be off; a path whose endpoint is off gets 404, and the
+prefixes `/dav`, `/sql`, `/sync` and `/artefacts` never reach S3. With all five off
 the server does not start.
 
 ## Install and run
@@ -47,12 +49,26 @@ amqhorad --data ./buckets --s3 false          # WebDAV only
 amqhorad --data ./buckets --s3 false --dav false --config site.toml   # only [artefacts], no keys needed
 ```
 
-On start it prints `amqhorad listening on http://ADDRESS`; Ctrl-C stops it
-after the requests in progress. `RUST_LOG=amqhorad=debug` logs more.
+On start it prints `amqhorad listening on http://ADDRESS` on standard
+output. Ctrl-C (SIGINT) or SIGTERM, which systemd and Docker send, stops it
+after the requests in progress; then it closes every container, waiting up
+to 10 seconds for each, and each goes back to the rollback journal (R6) and
+leaves no `-wal` or `-shm` file. A server that is killed (SIGKILL, a crash)
+loses nothing committed either, but its containers keep those files until a
+program opens and closes them again.
+
+The log goes to standard error. Without `RUST_LOG` it shows errors only;
+`RUST_LOG=warn` adds the warnings this guide mentions (two files with one
+bucket name, a version written plain), `RUST_LOG=amqhorad=debug` more.
+
+A wrong option or configuration file, missing keys, or two accounts that
+share an access key or a secret key stop it with exit status 2 and a
+message; a data folder it cannot use or an address it cannot listen on,
+with exit status 1.
 
 ### Options
 
-Seven things are given when the server starts; everything else is in an
+Eight things are given when the server starts; everything else is in an
 optional configuration file.
 
 | Option | Environment | Meaning |
@@ -62,10 +78,11 @@ optional configuration file.
 | `--s3 BOOL` | `AMQHORAD_S3` | Serve S3; default `true`, `--s3 false` turns it off |
 | `--dav BOOL` | `AMQHORAD_DAV` | Serve WebDAV at `/dav/`; default `true`, `--dav false` turns it off |
 | `--sql BOOL` | `AMQHORAD_SQL` | Serve SQL at `/sql/BUCKET`; default `false`, `--sql` or `--sql true` turns it on |
-| | `AMQHORAD_ACCESS_KEY`, `AMQHORAD_SECRET_KEY` | The keys of one account that may do everything. Only in the environment, so that the secret does not show in the list of processes |
+| `--sync BOOL` | `AMQHORAD_SYNC` | Serve `/sync/BUCKET`; default `false`, `--sync` or `--sync true` turns it on |
+| | `AMQHORAD_ACCESS_KEY`, `AMQHORAD_SECRET_KEY` | The keys of one account that may do everything. Only in the environment, so that the secret does not show in the list of processes. The access key is `user` unless given; without the secret key the server does not start, unless the configuration file has accounts or `anonymous = true`, or only artefacts are served. An access key without a secret key never starts. An empty one counts as not given |
 | `--config FILE` | `AMQHORAD_CONFIG` | The configuration file (below). Without it, every setting has its default |
 
-`--s3`, `--dav` and `--sql` take `true` or `false`, also written
+`--s3`, `--dav`, `--sql` and `--sync` take `true` or `false`, also written
 `--s3=false`; alone they mean `true`. Their variables take `true` or
 `false` too, and an option wins over its variable.
 
@@ -73,7 +90,7 @@ The server needs keys, accounts in the configuration file, or
 `anonymous = true` in it; without any of them it does not start, so that
 serving without keys is never an accident. Only a server that serves
 nothing but artefacts, which never take keys, starts without them. A server
-with S3 and WebDAV off, without `--sql` and without buckets in
+with S3 and WebDAV off, without `--sql` and `--sync`, and without buckets in
 `[artefacts]` serves nothing, and does not start (exit status 2).
 
 ### The configuration file
@@ -118,6 +135,13 @@ the client sees when it reaches one is under "Limits" in "SQL".
 | `streams_per_socket` | `16` | Streams per WebSocket |
 | `cursors_per_socket` | `4` | Open cursors per WebSocket |
 
+**`[sync]`**: the limits of sync ("Sync" below).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `wait_seconds` | `50` | The longest a request for the state waits for a change; `0` never waits |
+| `max_pack_mb` | `1024` | The largest pack or container a client may send, in MiB, also after decompression; at least 1 |
+
 **`[dav]`**: what WebDAV does with the files macOS writes for itself
 ("Finder's housekeeping files" in "WebDAV" below), and with the empty file
 a client makes before its content ("Empty files before the content").
@@ -148,6 +172,11 @@ matter:
   Uploads can be large, and a proxy that buffers them first doubles the disk
   use and the wait.
 - **Keep the server on `127.0.0.1`**, so that only the proxy reaches it.
+
+A request for the sync state may wait up to `wait_seconds` (50) before
+the server answers ("Sync"), so the proxy must wait longer for an
+answer: Caddy and Traefik have no such limit by default, nginx's
+`proxy_read_timeout` is 60 s.
 
 A proxy that puts another address in `Host` (`127.0.0.1:9000`, say) breaks
 S3's signatures, but WebDAV and SQL still work if it passes the public host
@@ -232,7 +261,7 @@ at all. A form's POST and a simple `fetch` (a GET or POST of `text/plain`,
 `application/x-www-form-urlencoded` or `multipart/form-data`) go out
 without asking the server first, and S3 would take an upload from a form
 (POST Object) and a list of keys to delete (DeleteObjects) in a POST of
-`text/plain`. So a request to S3 or WebDAV with any method but GET, HEAD
+`text/plain`. So a request to S3, WebDAV or sync with any method but GET, HEAD
 and OPTIONS gets 403, and changes nothing, when it carries:
 
 - `Sec-Fetch-Site: cross-site` or `same-site`, which browsers send for a
@@ -260,6 +289,8 @@ configuration file adds more, and gives buckets a password:
 access_key = "app"
 secret_key_file = "app.secret"   # or secret_key = "…"
 buckets = ["docs", "team-*"]     # default: every bucket ("*")
+author = "Jane Doe"              # default: any
+may_purge = false                # default
 
 [[accounts]]
 access_key = "reader"
@@ -279,7 +310,9 @@ account by the secret alone).
 | An account | May |
 |---|---|
 | `buckets` | Use the buckets named, and those that match a pattern ending in `*`. Others do not exist for it: ListBuckets and the WebDAV root leave them out, and S3 answers `AccessDenied` |
-| `read_only = true` | GET, HEAD and listings over S3; GET, HEAD, OPTIONS and PROPFIND over WebDAV; SQL that only reads (anything else fails as the guard's refusals do). No bucket creation |
+| `read_only = true` | GET, HEAD and listings over S3; GET, HEAD, OPTIONS and PROPFIND over WebDAV; SQL that only reads (anything else fails as the guard's refusals do); GET and `fetch` over sync. No bucket creation |
+| `author` | Over sync, add only versions with this author (1 to 1,024 bytes). S3, WebDAV and SQL do not look at it |
+| `may_purge = true` | Over sync, delete for good. Without it an account can only move things to the trash there. S3, WebDAV and SQL do not look at it. The account from the environment always may, and so may anyone on a server without keys |
 | Otherwise | Everything in its buckets, creating buckets that match its patterns included. CopyObject needs the right to use the source's bucket as well |
 
 A Hrana stream belongs to the account that began it: another account's
@@ -367,7 +400,7 @@ aws --endpoint-url http://127.0.0.1:9000 s3api list-object-versions --bucket doc
 
 | S3 | In the container |
 |---|---|
-| Bucket `docs` | The file `docs.amqhora` in the data folder. A container already there is a bucket if its name is a valid bucket name (`dav`, `sql` and `artefacts` are reserved: a container of such a name is no bucket for S3, WebDAV, SQL or the artefacts endpoint) |
+| Bucket `docs` | The file `docs.amqhora` in the data folder. A container already there is a bucket if its name in lower case is a valid bucket name: `Reports.amqhora` is the bucket `reports`, and keeps its file name. If several files differ only in case, the one in lower case is served (else the first in byte order), and the log warns about the others (with `RUST_LOG=warn`). `dav`, `sql`, `sync` and `artefacts` are reserved: a container of such a name is no bucket for any endpoint |
 | Key `a/b/c.txt` | The file `c.txt` in the folders `a` and `b`. Each part of a key must be a name the format allows: no empty part, no `.` or `..`, no control characters, at most 255 bytes |
 | Folders on the way | Made by the write and marked so (the node property `amqhorad.implicit`). An S3 delete that leaves one empty moves it to the trash, and so the empty ones above it, unless a WebDAV lock covers it or it is protected against deletion. One that stays empty otherwise (after a WebDAV DELETE or MOVE, which keep the folder they leave; under a lock) becomes an ordinary folder, which S3 lists as `a/b/` |
 | Key `a/b/` with no content | The folder `a/b` itself, which stays when it is empty. ListObjects and ListObjectVersions list it, the latter with one version whose ID is `null` |
@@ -492,8 +525,9 @@ timeout has run out no longer counts.
 
 A lock covers its path, and with `Depth: infinity` everything below it;
 PROPPATCH without its token answers 423 like any other write. S3 writes
-respect it (see the S3 table); SQL writes do not, since SQL sees rows, not
-paths.
+respect it (see the S3 table), and sync refuses a pack that changes a node
+a lock covers, or a folder with one below it (423 `LOCKED_BY_WEBDAV`); SQL
+writes do not, since SQL sees rows, not paths.
 
 Every lock, exclusive or shared, runs out after at most two hours, so
 that a client that forgets its lock, or crashes, keeps others from writing
@@ -677,7 +711,8 @@ the server. It writes what litmus prints to
 with the address replaced, so that a run with the same litmus gives the
 same bytes. A failing test does not fail the target: `git diff
 amqhorad/litmus/results.txt` shows what changed. litmus's trace of every
-request is in `target/litmus/debug.log`.
+request is in `amqhorad/target/litmus/debug.log` (with `CARGO_TARGET_DIR`
+set, in `litmus/` there).
 
 Run it after a change to `dav.rs`, `locks.rs` or the dav-server version,
 and commit the new `results.txt` with the change. The recorded file comes
@@ -846,6 +881,230 @@ As with `amqhorad.max_lock_seconds`, a value that is not a positive whole
 number, or one above the server's, is ignored. The server reads it when a
 stream begins; streams already open keep theirs.
 
+## Sync
+
+`/sync` keeps copies of a container on several computers in step with the
+bucket. Each side sends only what the other lacks, and the format's `merge`
+(SPECIFICATION.md, section 6) joins them. A copy is a full container: it
+works offline, with IDs, versions, properties, authors and trash. It suits
+apps whose users share documents and also work without a connection.
+
+It is off unless `--sync` turns it on; off, everything under `/sync` is a
+404. `sync` is a reserved bucket name either way, as `dav` and `sql` are.
+
+- **State:** a list with a fingerprint of every node, and the IDs of the
+  hard-deleted ones.
+- **Pack:** a container file with only some nodes, sent in either direction.
+
+| Request | Does | Right |
+|---|---|---|
+| `GET /sync/` | Lists the buckets the account may use | read |
+| `GET /sync/BUCKET` | The whole container, for the first sync | read |
+| `PUT /sync/BUCKET` | Makes a bucket from a whole container | write |
+| `GET /sync/BUCKET/state` | The state; can wait for a change | read |
+| `POST /sync/BUCKET/fetch` | A pack with the nodes asked for | read |
+| `POST /sync/BUCKET` | Merges a pack into the container | write |
+
+Keys are given as for WebDAV and SQL: Basic, or the secret key as a bearer
+token. A bucket the account may not use is a 404. Packs, whole containers,
+and JSON answers of more than 1 KiB to `GET` come compressed if
+`Accept-Encoding` has `gzip`. A body may be sent with `Content-Encoding:
+gzip`, and packs should be: an empty container has 156 KB, compressed 6 KB.
+Another coding gets 415 `ENCODING`.
+
+The server makes and receives packs in `<data>/.amqhorad/sync/`, one
+folder per request, removed when the request ends; what a killed server
+left there goes at the next start once it is a day old.
+
+A client in Rust takes the fingerprints and packs from this crate:
+`amqhorad::sync::Prints` (`Prints::of` a container, `etag`) and
+`amqhorad::sync::build` with a `Want`. `tests/sync.rs` has a complete
+client.
+
+### Requests
+
+**`GET /sync/`**
+
+```json
+{
+  "protocol": 1,
+  "time": 1798478901203,
+  "author": "Jane Doe",
+  "buckets": [
+    {"name": "docs", "container_id": "0198…", "write": true, "purge": false, "encrypted": true}
+  ]
+}
+```
+
+- `protocol`: a client that does not know the number stops.
+- `time`: the server's clock in Unix ms. The merge decides by the clocks of
+  the computers, so a client whose own is more than a minute off should say
+  so before anything is changed.
+- `author`: what the account must write as author; `null` if it may write any.
+- `purge`: whether the account may delete for good in that bucket; never
+  where it may only read.
+
+**`GET /sync/BUCKET`** answers with the container (`application/vnd.sqlite3`)
+and the `ETag` of its state. The apps' own tables (`x_…`, `cache_…`) stay
+behind, and with them the server's ETags and S3 headers, as does the node
+property `amqhorad.implicit`; WebDAV dead properties and container
+properties travel. Sealed content stays sealed: the client needs the
+container's password.
+
+A version that comes in over sync has no S3 headers, and its ETag is the
+first half of its SHA-256, as for any version another program wrote.
+
+**`PUT /sync/BUCKET`** takes a whole container, checks all its contents and
+stores it without the apps' tables: 201 with the state's `ETag`. 409 `EXISTS`
+if a bucket has that name or that container ID. An encrypted container needs
+the bucket's password in the configuration first, else 422 `LOCKED`.
+
+**`GET /sync/BUCKET/state`**
+
+```json
+{
+  "container_id": "0198…",
+  "container": "5b0e…",
+  "nodes": {"0198…": "9f2c…"},
+  "deleted": ["0198…"]
+}
+```
+
+`container` is the fingerprint of what belongs to no node. The `ETag` names
+the whole state, the same one after a restart.
+
+| Given | Then |
+|---|---|
+| `If-None-Match: ETAG` | 304 if the state is still that one |
+| with `?wait=SECONDS` as well | The server answers once the state changes, else 304 when the time is over (at most `wait_seconds`, and when the server stops) |
+| `?since=ETAG` (with or without its quotes) | Only what changed after that state, with `"since"` in the answer |
+
+The server remembers the last 4,096 states of a bucket while it runs. It
+answers `since` with the whole state, without `"since"`, if it does not know
+the one named. The whole state has about 35 bytes per node, compressed.
+
+**`POST /sync/BUCKET/fetch`**
+
+```json
+{"nodes": ["0198…"], "deleted": ["0198…"], "contents": ["e3b0…"]}
+```
+
+`nodes` and `deleted` are what the client lacks or has with another
+fingerprint, `contents` the hashes of the contents it has. The answer is a
+pack. IDs that are gone meanwhile are left out.
+
+**`POST /sync/BUCKET`** takes a pack, merges it in one transaction and answers
+once that is committed:
+
+```json
+{"state": "\"8d1f…\"", "conflicts": [{"kind": "branch", "id": "0198…"}]}
+```
+
+`conflicts` is the merge's report. It may name again what the client's own
+merge reported, since the merge does not know that the client has seen it.
+Sending a pack twice changes nothing, so a client that got no answer sends it
+again. A pack comes in whole or not at all.
+
+### Packs
+
+A pack is a valid container (rules R8–R10) with the original's container ID,
+and:
+
+- the root, the nodes sent, and all folders above them;
+- for each of these nodes all its version rows, version tombstones,
+  properties, signatures and previews;
+- the tombstones of the hard-deleted nodes sent, with those of their versions;
+- the container's properties, signatures and encryption keys, always;
+- a `blobs` row for every version, and `blob_chunks` only for the contents
+  the receiver lacks.
+
+A node that is not in a pack is unchanged, never deleted: only a tombstone
+deletes. The sender may guess which contents the server has. If the server
+lacks one, it answers 409 `MISSING_CONTENT` with the hashes, and the client
+sends the pack again with them.
+
+### Fingerprints
+
+The first 16 bytes, in hex, of the SHA-256 of a JSON array in the form of
+RFC 8785 (integers as plain digits). BLOBs, IDs among them, are lower case
+hex without dashes. A node's array has six entries:
+
+| Entry | Holds | Order |
+|---|---|---|
+| The node | `[id, parent_id, type, name, role, head_version_id, keep_copies, is_writable, is_deletable, change_count, created_at, updated_at, changed_at, deleted_at]`; a sealed name is `{"mac": name_mac}` | |
+| Versions | `[id, parent_id, version, blob_hash, deleted_at]` each | `id` |
+| Version tombstones | `[id, version]` each | `id` |
+| Properties, without `amqhorad.implicit` | `[key, value]` each; a value that is not text is `{"sql": …}` with what SQLite's `quote()` gives | `key` |
+| Signatures of its versions | `id` each | `id` |
+| Previews | `[max_px, media_type, encryption, length of data, created_at]` each | `max_px` |
+
+The container's array has three, each ordered by its first column: its
+properties (`[key, value]`), its signatures (`[id]` each, unlike a node's),
+and its encryption keys (`[id, key_id, label]`).
+
+Sealed bytes are never part of it: two copies may seal the same name or
+content with other random values, and would send it to each other forever.
+
+### One sync
+
+```mermaid
+sequenceDiagram
+  participant C as Client
+  participant S as Server
+  C->>S: GET state (since, wait)
+  S-->>C: what changed, or 304
+  C->>S: POST fetch: what differs
+  S-->>C: pack
+  Note over C: merges it into its copy
+  C->>S: POST pack: what still differs
+  S-->>C: state, conflicts
+```
+
+A sync may stop anywhere and start again. Clients whose changes cross are in
+step after the next round.
+
+### What a client may send
+
+| Rule | Otherwise |
+|---|---|
+| The account may write the bucket | 403 `READ_ONLY` |
+| With `author` set for the account: every version the server lacks has that author | 403 `AUTHOR` |
+| Without `may_purge`: no tombstone of a node the server has, none of a version of a file that keeps every version, and no lower `keep_copies` for such a file | 403 `PURGE` |
+| No encryption key the server lacks | 403 `KEYS` |
+| In a bucket with a password: names, contents, comments, authors and previews the server lacks are sealed | 403 `PLAIN` |
+| No WebDAV lock covers what the pack changes | 423 `LOCKED_BY_WEBDAV` |
+| The pack is a sound container of the same ID, and its contents match their hashes | 422 with the format's code (`CORRUPT`, `OTHER_CONTAINER`, `NOT_A_CONTAINER`, `WRONG_KEY`, …) |
+| At most `max_pack_mb`, decompressed too | 413 `TOO_LARGE` |
+
+A refusal is `{"code": "PURGE", "message": "…", "ids": ["0198…"]}`; `ids` are
+the nodes, versions, keys or contents it is about. 503 `BUSY` means that
+another write took too long: try again. Any request may also get 401
+`UNAUTHORIZED` (wrong or missing keys), 404 `NO_SUCH_BUCKET`, 400
+`BAD_REQUEST` or `INVALID_NAME`, 405 `METHOD`, or 413 `TOO_LARGE` (a body
+of `fetch` over 64 MiB). A write from a page of another website gets a
+plain 403 ("Browsers and other websites").
+
+A refused change stays in the client's copy and is refused again next time.
+So a client reads `write`, `purge` and `author` from `GET /sync/` and does not
+offer what is not allowed. The way out is a new copy.
+
+### Limits of sync
+
+- **Rights are per bucket**, not per folder. Who may write a bucket may move,
+  rename and trash everything in it.
+- **The server reads everything.** An encrypted bucket needs its password in
+  the configuration, else packs for it are refused with 422 `LOCKED`.
+- **Clocks decide** which of two concurrent changes of a name or folder wins.
+  Of a file's content both versions stay.
+- **Removed properties come back** from a copy that still has them, as in
+  every merge. Set them to an empty value instead.
+- **Changed passwords need new copies**: a removed one comes back from other
+  copies, a new one is refused.
+- **A changed file is sent whole**, not only the changed part.
+- **A merge reads the metadata of the whole container**, though not its
+  contents: a pack with one changed file took 16 ms in a bucket of 2,000
+  files and 155 ms in one of 20,000, each file with 1 KB (Linux, arm64).
+
 ## Artefacts over HTTP
 
 A CI job builds documentation, a test report or a coverage report; people
@@ -892,8 +1151,8 @@ state with the next request.
 Names are percent-decoded and compared as bytes, as in WebDAV: `caf%C3%A9`
 is `café` written in NFC, and the same name in NFD is another name. A
 bucket that is not listed answers exactly as one that does not exist, so
-the endpoint does not tell which buckets there are; `artefacts`, like `dav`
-and `sql`, is no bucket name.
+the endpoint does not tell which buckets there are; `artefacts`, like `dav`,
+`sql` and `sync`, is no bucket name.
 
 A site is served below `/artefacts/BUCKET/`, not at `/`: its links must be
 relative (`docs/guide.html`, `../style.css`), or built for that base path,
@@ -953,8 +1212,8 @@ to it is not safe.
 ## How it is built
 
 Three protocols ("personalities") sit on one layer that knows objects and
-buckets, and that layer on the Rust library; the artefacts endpoint reads
-the containers directly. The library's calls block;
+buckets, and that layer on the Rust library; sync and the artefacts endpoint
+read the containers directly. The library's calls block;
 the server is async (`tokio`), so content crosses between the two in
 pieces through `streams.rs`.
 
@@ -963,6 +1222,7 @@ flowchart TD
   s3["s3.rs (s3s)"] --> objects
   dav["dav.rs (dav-server)"] --> objects
   sql["sql.rs (Hrana, guard)"] --> store
+  sync["sync.rs (copies elsewhere)"] --> store
   art["artefacts.rs (static pages)"] --> store
   art -. "content" .-> streams
   objects["objects.rs, versions.rs, listing.rs,<br/>conditions.rs, multipart.rs"] --> store["store.rs<br/>one open container per bucket"]
@@ -974,7 +1234,7 @@ flowchart TD
 |---|---|
 | `main.rs` | Options and start-up of the binary |
 | `lib.rs` | The configuration and the HTTP router, as a library, so that the tests start a server in their own process; the refusal of writes and WebSockets from other websites |
-| `config.rs`, `access.rs` | The configuration file; accounts, and what each may do over S3, WebDAV and SQL |
+| `config.rs`, `access.rs` | The configuration file; accounts, and what each may do over S3, WebDAV, SQL and sync |
 | `store.rs` | The data folder: one container file per bucket, opened once and kept open, with its read connections and its write queue |
 | `objects.rs` | Objects independent of the protocol: a key is a path, an object a file, a write a new version; folders made and removed on the way |
 | `copies.rs` | Copies of files and folders within a bucket and between buckets, for CopyObject, COPY and MOVE |
@@ -990,6 +1250,7 @@ flowchart TD
 | `finder.rs` | Finder's housekeeping files (`._NAME`, `.DS_Store`, …), kept in memory per account for a short time |
 | `placeholders.rs` | The empty files WebDAV clients make before the content, noted in memory, whose empty version the next PUT moves to the version trash |
 | `sql.rs`, `sql/ws.rs` | Hrana over HTTP and over WebSocket, streams with their own connections, cursors, the guard, the limits |
+| `sync.rs`, `sync/state.rs`, `sync/pack.rs` | Sync over HTTP; fingerprints and what changed since; packs: building, checking, merging |
 | `streams.rs` | Bridges between the library's blocking reads and writes and async bodies |
 
 A change of behaviour that the format defines (what a write or a delete
@@ -1000,11 +1261,19 @@ Hrana map onto it.
 ## Tests
 
 ```sh
-make amqhorad-test   # S3 through the AWS SDK for Rust, WebDAV, SQL and the artefacts over HTTP, the binary
+make amqhorad-test   # S3 through the AWS SDK for Rust, WebDAV, SQL, sync and the artefacts over HTTP, the binary
 make amqhorad-lint   # cargo fmt --check and clippy
 ```
 
 Each test starts a server on a free port with a temporary data folder.
+
+`random_histories_converge` in `tests/sync.rs` changes three copies and the
+bucket at random, syncs, and compares all four. After a change to sync or to
+the library's merge, run more of them:
+
+```sh
+cd amqhorad && AMQHORAD_SYNC_SEED=1000 AMQHORAD_SYNC_RUNS=60 cargo test --test sync random
+```
 
 `make amqhorad-litmus` runs the WebDAV test suite litmus and records its
 result ("WebDAV conformance" above); like the load test, it is not part

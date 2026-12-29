@@ -418,6 +418,7 @@ fn run_case(case: &Value, raw: Option<PathBuf>) -> Result<(), String> {
             serde_json::to_string_pretty(&case["final"]).unwrap()
         ));
     }
+    check_reads(&c, case)?;
     // Ed25519 is deterministic, but the dump leaves the signature bytes out:
     // every signature must verify (rows of scheme cms, which other programs
     // store, are UNSUPPORTED_VERSION; the steps check it)
@@ -960,4 +961,96 @@ fn conformance_merge() {
     }
     println!("merge.json: {} cases, both directions", cases.len());
     assert!(failures.is_empty(), "{} runs fail:\n{}", failures.len(), failures.join("\n\n"));
+}
+
+/// Runs every read of a case on its final state (conformance/README.md,
+/// "Reads").
+fn check_reads(c: &Container, case: &Value) -> Result<(), String> {
+    let Some(reads) = case["reads"].as_array() else { return Ok(()) };
+    let ids = |list: Vec<Id>| Value::from(list.iter().map(Id::hex).collect::<Vec<_>>());
+    for r in reads {
+        let id = || Id::parse(r["id"].as_str().expect("id")).unwrap();
+        let (got, key): (amqhora::Result<Value>, &str) = match string(&r["read"]) {
+            "children" => (c.children(id()).map(|ns| ids(ns.iter().map(|n| n.id).collect())), "ids"),
+            "is_in_trash" => (c.trash().contains(id()).map(Value::from), "value"),
+            "path_of" => (c.path_of(id()).map(Value::from), "path"),
+            "node_at" => (c.node_at(r["path"].as_str().expect("path")).map(|n| Value::from(n.id.hex())), "id"),
+            "versions" => (c.versions(id()).map(|vs| ids(vs.iter().map(|v| v.id).collect())), "ids"),
+            "get_preview" => {
+                let min = u32::try_from(r["min_px"].as_u64().expect("min_px")).unwrap();
+                (c.previews().get(id(), min).map(|p| p.map_or(Value::Null, |p| Value::from(p.max_px))), "max_px")
+            }
+            "signatures" => (c.signatures().all().map(|gs| ids(gs.iter().map(|g| g.id).collect())), "ids"),
+            other => panic!("unknown read {other}"),
+        };
+        let what = format!("{} {}{}", r["read"], r["id"], r["path"]);
+        let code = match &got {
+            Ok(_) => "ok".to_owned(),
+            Err(e) => e.code().map(|c| c.as_str().to_owned()).ok_or_else(|| format!("{what}: {e}"))?,
+        };
+        if code != string(&r["expect"]) {
+            return Err(format!("{what}: got {code}, want {}", r["expect"]));
+        }
+        if let Ok(v) = got
+            && v != r[key]
+        {
+            return Err(format!("{what}: got {v}, want {}", r[key]));
+        }
+    }
+    Ok(())
+}
+
+/// conformance/write_guard.json: each statement in the callback of a write,
+/// which either runs and commits with the new version or is refused, and then
+/// changes nothing, also when the callback ignores the error.
+#[test]
+fn conformance_write_guard() {
+    let doc = conformance_file("write_guard.json");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let c = Container::create(dir.path().join("guard.amqhora"), CreateOptions::from(OpenOptions::new().argon2(8, 1)))
+        .expect("create");
+    let app = c.open_app_connection().expect("app connection");
+    for s in doc["setup"].as_array().expect("setup") {
+        app.execute_batch(string(s)).expect("setup");
+    }
+    let f = c.create_file(Id::ROOT, "a", FileOptions::new()).expect("file");
+    c.set_keep_copies(f, None).expect("keep copies");
+    c.search().query("a", 10).expect("search");
+    let mut problems = Vec::new();
+    for case in doc["cases"].as_array().expect("cases") {
+        let sql = string(&case["sql"]);
+        let values: Vec<&str> = case["values"].as_array().expect("values").iter().map(string).collect();
+        let what = format!("{}: {sql:?}", string(&case["name"]));
+        let run = |ignore: bool| {
+            let values = values.as_slice();
+            let options = VersionOptions::new().media_type("text/plain").transaction(move |tx| {
+                let r = tx.execute(sql, values);
+                if ignore { Ok(()) } else { r.map(drop) }
+            });
+            c.write(f, Content::stream(&b"x"[..]), options)
+        };
+        if string(&case["expect"]) == "ok" {
+            if let Err(e) = run(false) {
+                problems.push(format!("{what}: {e}"));
+            }
+            continue;
+        }
+        let before = c.maintenance().dump().expect("dump");
+        for ignore in [false, true] {
+            match run(ignore) {
+                Err(Error::InvalidArgument(_)) => {}
+                other => problems.push(format!("{what} (ignored: {ignore}): {other:?}")),
+            }
+            if c.maintenance().dump().expect("dump") != before {
+                problems.push(format!("{what} (ignored: {ignore}) changed the container"));
+            }
+        }
+    }
+    for q in doc["final"].as_array().expect("final") {
+        let got: Option<String> = app.query_row(string(&q["sql"]), [], |r| r.get(0)).expect("final query");
+        if got.as_deref() != Some(string(&q["value"])) {
+            problems.push(format!("{}: {got:?}, want {}", string(&q["sql"]), q["value"]));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

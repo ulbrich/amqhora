@@ -19,6 +19,8 @@ export interface GuardState {
   on: boolean;
   /** The ordinary tables of main: not virtual. */
   tables: Set<string>;
+  /** The views of main, which a callback may not read. */
+  views: Set<string>;
   /** Whether the statement writes a table. */
   writes: boolean;
 }
@@ -50,7 +52,7 @@ function writable(g: GuardState, db: string | null, table: string): boolean {
  * nothing per call; off, it allows everything.
  */
 export function installGuard(raw: DatabaseSync, g: GuardState): void {
-  raw.setAuthorizer((action, arg1, _arg2, db) => {
+  raw.setAuthorizer((action, arg1, _arg2, db, inner) => {
     if (!g.on) return constants.SQLITE_OK;
     let allowed: boolean;
     switch (action) {
@@ -59,7 +61,9 @@ export function installGuard(raw: DatabaseSync, g: GuardState): void {
         allowed = true;
         break;
       case constants.SQLITE_READ:
-        allowed = readable(g, db, arg1 ?? "");
+        // inner names the inner-most trigger or view the read comes from: a statement that reads a view but none
+        // of its columns, as SELECT count(*) FROM v, shows SQLite's authorizer only the tables below the view
+        allowed = readable(g, db, arg1 ?? "") && !(inner !== null && g.views.has(inner));
         break;
       case constants.SQLITE_INSERT:
       case constants.SQLITE_UPDATE:
@@ -243,6 +247,7 @@ export class WriteTransaction {
   /** The new version, made in this transaction. */
   readonly version: Id;
   #tables: Set<string> | null = null;
+  #views: Set<string> | null = null;
   /** The error of the first call that failed, refused or failed in SQLite, with which the write fails. */
   failed: unknown = null;
   open = true;
@@ -315,13 +320,17 @@ export class WriteTransaction {
       const why = unbindable(v);
       if (why !== null) this.#refuse(`${sql}: value ${k + 1} is ${why}`);
     });
-    this.#tables ??= new Set(
-      c.db
-        .all("SELECT name FROM main.sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'")
-        .map((r) => String(r.name)),
-    );
+    if (this.#tables === null || this.#views === null) {
+      const rows = c.db.all(
+        "SELECT name, type FROM main.sqlite_schema WHERE type = 'view' " +
+          "OR (type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%')",
+      );
+      this.#tables = new Set(rows.filter((r) => r.type === "table").map((r) => String(r.name)));
+      this.#views = new Set(rows.filter((r) => r.type === "view").map((r) => String(r.name)));
+    }
     const g = c.guard;
     g.tables = this.#tables;
+    g.views = this.#views;
     g.writes = false;
     // checked when it is compiled, so not a cached statement; the guard stays on while it runs, in case SQLite
     // compiles it again

@@ -307,6 +307,8 @@ pub fn run_case(tc: std.json.Value, raw: Option<str>) -> Vec<str> needs { Native
     let got = c.dump() catch { e => { return ["dump: ${e.text()}"] } }
     let want = canonical_json(jfield(tc, "final") ?? std.json.Value.Null)
     if got != want { return ["final state differs: ${where_differs(got, want)}"] }
+    let wrong = check_reads(mut c, jlist(tc, "reads"))
+    if wrong.len() > 0 { return wrong }
     let bad = check_signatures(mut c) catch { e => { return ["verifying: ${e.text()}"] } }
     if bad.len() > 0 { return bad }
     let p = check_versions_read_back(mut c) catch { e => { return ["reading back: ${e.text()}"] } }
@@ -337,6 +339,73 @@ pub fn raw_dump_path(slice: str, i: u64, suffix: str) -> Option<str> needs { Nat
     let n = "${i + 1}"
     while n.len() < 3 { n = "0${n}" }
     .Some("${dir}/${slice}-${n}${suffix}.txt")
+}
+
+/// A list of IDs as the reads write it.
+fn ids_json(ids: [Id]) -> str {
+    let out: Vec<str> = []
+    for i in ids { out.push(json_str(i.hex())) }
+    json_array(out)
+}
+
+/// One read on the final state: the JSON of its result, or its error.
+fn run_read(mut c: Container, r: std.json.Value) -> str needs { Native } fails { Error } {
+    let what = jstr(r, "read")?
+    if what == "node_at" { return json_str(c.node_at(jstr(r, "path")?)?.id.hex()) }
+    if what == "signatures" {
+        let ids: Vec<Id> = []
+        for g in c.signatures()? { ids.push(g.id) }
+        return ids_json(ids)
+    }
+    let id = Id.parse(jstr(r, "id")?) ?? Id.root()
+    if what == "children" {
+        let ids: Vec<Id> = []
+        for n in c.children(id, false)? { ids.push(n.id) }
+        return ids_json(ids)
+    }
+    if what == "is_in_trash" { return json_bool(c.is_in_trash(id)?) }
+    if what == "path_of" { return json_str(c.path_of(id)?) }
+    if what == "versions" {
+        let ids: Vec<Id> = []
+        for v in c.versions_of(id)? { ids.push(v.id) }
+        return ids_json(ids)
+    }
+    if what == "get_preview" {
+        return match c.preview(id, jint(r, "min_px")?)? {
+            .Some(p) => "${p.max_px}",
+            .None => "null",
+        }
+    }
+    fail invalid_argument("unknown read ${what}")
+}
+
+/// The key of a read's expected result.
+fn read_key(what: str) -> str {
+    if what == "is_in_trash" { return "value" }
+    if what == "path_of" { return "path" }
+    if what == "node_at" { return "id" }
+    if what == "get_preview" { return "max_px" }
+    "ids"
+}
+
+/// Runs every read of a case on its final state (conformance/README.md, "Reads").
+fn check_reads(mut c: Container, reads: [std.json.Value]) -> Vec<str> needs { Native } {
+    for r in reads {
+        let what = jstr_opt(r, "read") ?? ""
+        let label = "${what} ${jstr_opt(r, "id") ?? ""}${jstr_opt(r, "path") ?? ""}"
+        let expect = jstr_opt(r, "expect") ?? ""
+        let code = "ok"
+        let got = run_read(mut c, r) catch { e => {
+            code = code_text(e)
+            ""
+        } }
+        if code != expect { return ["${label}: got ${code}, want ${expect}"] }
+        if code == "ok" {
+            let want = canonical_json(jget(r, read_key(what)) ?? std.json.Value.Null)
+            if got != want { return ["${label}: got ${got}, want ${want}"] }
+        }
+    }
+    []
 }
 
 /// Every signature verifies, unless the key is missing or the scheme unknown.

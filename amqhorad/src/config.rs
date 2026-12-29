@@ -1,6 +1,6 @@
 //! The configuration file (`--config`), in TOML: whether to serve without
 //! keys, accounts, the passwords of encrypted buckets, how containers are
-//! kept open, the limits of SQL, WebDAV's handling of macOS's files, and
+//! kept open, the limits of SQL and sync, WebDAV's handling of macOS's files, and
 //! the buckets served as artefacts. `amqhorad.example.toml` lists every
 //! key with its default.
 //!
@@ -27,6 +27,9 @@
 //! macos_metadata = "discard"
 //! placeholder_seconds = 60
 //!
+//! [sync]
+//! wait_seconds = 50
+//!
 //! [artefacts]
 //! buckets = ["site", "ci-*"]       # default: none
 //! ```
@@ -43,7 +46,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::{Account, Config, MacosMetadata, SqlLimits};
+use crate::{Account, Config, MacosMetadata, SqlLimits, SyncLimits};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,6 +61,8 @@ struct File {
     containers: ContainersEntry,
     #[serde(default)]
     sql: SqlEntry,
+    #[serde(default)]
+    sync: SyncEntry,
     #[serde(default)]
     dav: DavEntry,
     #[serde(default)]
@@ -112,6 +117,14 @@ struct SqlEntry {
     cursors_per_socket: Option<NonZeroU64>,
 }
 
+/// `[sync]`: the limits of sync.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SyncEntry {
+    wait_seconds: Option<u64>,
+    max_pack_mb: Option<NonZeroU64>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccountEntry {
@@ -121,6 +134,9 @@ struct AccountEntry {
     buckets: Option<Vec<String>>,
     #[serde(default)]
     read_only: bool,
+    author: Option<String>,
+    #[serde(default)]
+    may_purge: bool,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +162,8 @@ pub struct Settings {
     pub allow_plain: bool,
     /// `[sql]`.
     pub sql_limits: SqlLimits,
+    /// `[sync]`.
+    pub sync_limits: SyncLimits,
     /// `[dav]`: as [`Config::macos_metadata`] and
     /// [`Config::placeholder_window`].
     pub macos_metadata: MacosMetadata,
@@ -167,6 +185,7 @@ impl Default for Settings {
             readers: c.readers,
             allow_plain: c.allow_plain,
             sql_limits: c.sql_limits,
+            sync_limits: c.sync_limits,
             macos_metadata: c.macos_metadata,
             placeholder_window: c.placeholder_window,
             artefacts: c.artefacts,
@@ -185,6 +204,7 @@ impl Settings {
         config.readers = self.readers;
         config.allow_plain = self.allow_plain;
         config.sql_limits = self.sql_limits;
+        config.sync_limits = self.sync_limits;
         config.macos_metadata = self.macos_metadata;
         config.placeholder_window = self.placeholder_window;
         config.artefacts = self.artefacts;
@@ -233,6 +253,9 @@ pub fn parse(text: &str, dir: &Path) -> Result<Settings, String> {
     l.socket_idle = secs(q.socket_idle_seconds, l.socket_idle);
     l.socket_streams = n(q.streams_per_socket, l.socket_streams);
     l.socket_cursors = n(q.cursors_per_socket, l.socket_cursors);
+    let l = &mut settings.sync_limits;
+    l.wait = file.sync.wait_seconds.map_or(l.wait, Duration::from_secs);
+    l.max_pack = file.sync.max_pack_mb.map_or(l.max_pack, |mb| mb.get().saturating_mul(1 << 20));
     let (d, m) = (file.dav, &mut settings.macos_metadata);
     if let Some(mode) = d.macos_metadata {
         m.keep = matches!(mode, MacosMode::Keep);
@@ -260,11 +283,17 @@ pub fn parse(text: &str, dir: &Path) -> Result<Settings, String> {
         if buckets.is_empty() {
             return Err(format!("{what}: no buckets"));
         }
+        // the format keeps an author of at most 1 KiB
+        if a.author.as_ref().is_some_and(|name| name.is_empty() || name.len() > 1024) {
+            return Err(format!("{what}: author has 1 to 1,024 bytes"));
+        }
         settings.accounts.push(Account {
             secret_key: secret(a.secret_key, a.secret_key_file, &what)?,
             access_key: a.access_key,
             buckets,
             read_only: a.read_only,
+            author: a.author,
+            may_purge: a.may_purge,
         });
     }
     for (name, b) in file.buckets {
@@ -312,6 +341,7 @@ mod tests {
         assert_eq!((s.anonymous, s.wal, s.readers, s.allow_plain), (d.anonymous, d.wal, d.readers, d.allow_plain));
         assert!(s.accounts.is_empty() && s.passwords.is_empty());
         assert_eq!(format!("{:?}", s.sql_limits), format!("{:?}", d.sql_limits));
+        assert_eq!(s.sync_limits, d.sync_limits);
         assert_eq!(s.macos_metadata, d.macos_metadata);
         assert_eq!(s.placeholder_window, d.placeholder_window);
         assert_eq!(s.artefacts, d.artefacts);
@@ -357,6 +387,21 @@ mod tests {
         let mut c = Config::new("d");
         parsed("[sql]\nidle_seconds = 3").apply(&mut c);
         assert_eq!(c.sql_limits.idle, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn sync() {
+        let s = parsed("[sync]\nwait_seconds = 0\nmax_pack_mb = 3");
+        assert_eq!(s.sync_limits, SyncLimits { wait: Duration::ZERO, max_pack: 3 << 20 });
+        assert_eq!(parsed("[sync]\nwait_seconds = 9").sync_limits.max_pack, SyncLimits::default().max_pack);
+        assert!(error("[sync]\nmax_pack_mb = 0").contains("max_pack_mb"));
+        let account = |more: &str| format!("[[accounts]]\naccess_key = \"a\"\nsecret_key = \"s\"\n{more}");
+        let s = parsed(&account("author = \"Jane\"\nmay_purge = true"));
+        assert_eq!((s.accounts[0].author.as_deref(), s.accounts[0].may_purge), (Some("Jane"), true));
+        assert!(error(&account("author = \"\"")).contains("author"));
+        let mut c = Config::new("d");
+        parsed("[sync]\nwait_seconds = 7").apply(&mut c);
+        assert_eq!(c.sync_limits.wait, Duration::from_secs(7));
     }
 
     #[test]
@@ -454,7 +499,7 @@ mod tests {
             dir.path(),
         )
         .unwrap();
-        assert_eq!(s.accounts[0], Account::full("app", "s1"));
+        assert_eq!(s.accounts[0], Account { may_purge: false, ..Account::full("app", "s1") });
         assert!(s.accounts[1].read_only && s.accounts[1].buckets == ["docs"]);
         assert_eq!(s.passwords["docs"], "pw for docs");
         for bad in [

@@ -65,6 +65,7 @@ the container is `AMQHORA_FILE`; with neither, it is a usage error.
 | `AMQHORA_KEY_PASSPHRASE_FILE` | The file of the key's passphrase for `sign`, if `--passphrase-file` is not given |
 | `AMQHORA_PASSWORD_FILE` | The file of the password that unlocks sealed data, if `--password-file` is not given ([Encryption](#encryption)) |
 | `AMQHORA_UNLOCK_KEY_FILE` | The file of the unlock key, if `--unlock-key-file` is not given |
+| `AMQHORA_SSH` | The program run in place of `ssh` for `ssh:` locations ([Copies over `ssh:`](#copies-over-ssh)) |
 
 ## Paths
 
@@ -96,16 +97,20 @@ trash are not found by path; `ls -a` shows them.
   `/host:notes` is the file `host:notes` in the root, and `/a:b` the file
   `a:b`.
 
-`mv` moves into or out of the container too: it copies (a folder with
-`-r`), and only once the copy is complete removes the source. A source in
+`mv` moves into or out of the container too: it copies as `cp` does (a
+folder as with `cp -r`; `mv` takes no `-r`), and only once the copy is
+complete removes the source. Between two places outside the container, and
+from stdin or to stdout, it is a usage error. A source in
 the container goes to the trash, as with `rm`; one on the host or over ssh
 is deleted, as `mv` does. Of a folder there only what was copied goes: the
 files the copy wrote, then the folders that are empty now. `cp` skips links
 and special files (FIFOs, sockets, devices), so they stay, and so do the
 folders that hold them; the report says so (`kept`). A failed copy leaves
-the source as it was. The
-other commands work on container paths only; a `host:` or `ssh:` path there
-is a usage error.
+the source as it was.
+
+`export`, `import` and `merge` take a `host:` path for the archive or the
+other copy (not `host:-`, not `ssh:`). The other commands work on container
+paths only; a `host:` or `ssh:` path there is a usage error.
 
 ## Commands
 
@@ -123,7 +128,7 @@ is a usage error.
 | `checkout PATH VERSION` | Makes VERSION the current one; the next write starts a branch from it. Nothing changes if it is current already |
 | `keep PATH [COPIES]` | How many earlier versions per branch a file keeps (`keep_copies`), or every file below a folder, at any depth (not what is in the trash). Without COPIES shows the value of each file (`all` for every version); with a number or `all` sets it, and reports how many files changed and how many versions it deleted. Lowering it deletes the earlier versions it no longer keeps for good, at once. A read-only file below the folder fails it (`NOT_WRITABLE`) before anything changes |
 | `cat PATH...` | The current content, streamed to stdout; a file without content prints nothing |
-| `cp SRC... DEST` | Copies within the container, in from `host:` or out to `host:` (below). Several SRCs need a folder or directory as DEST; folders and directories need `-r`. A DEST that ends with `/` is a folder or directory that must exist (`NOT_FOUND`; `NOT_A_FOLDER` if it is a file), in every direction; only `-p` from `host:` makes it |
+| `cp SRC... DEST` | Copies within the container, in from `host:` or `ssh:`, or out to them (below). Several SRCs need a folder or directory as DEST; folders and directories need `-r`. A DEST that ends with `/` is a folder or directory that must exist (`NOT_FOUND`; `NOT_A_FOLDER` if it is a file), in every direction; only `-p` from `host:` makes it |
 | `mv SRC DEST` | Renames or moves, with the same rule for DEST, a trailing `/` included. With `host:` or `ssh:` on one side, copies and then removes the source ([Locations](#locations)) |
 | `mkdir PATH...` | Creates folders; `-p` creates parents and accepts existing folders; `--seal` seals the names of the folders it creates |
 | `rmdir PATH...` | Moves empty folders to the trash (nodes already in the trash do not count) |
@@ -650,7 +655,9 @@ amqhora -f notes.amqhora clean-copy --history ~/Shared/notes.amqhora
 ## LLM agents (`mcp`)
 
 `amqhora -f FILE mcp` is a Model Context Protocol server: JSON-RPC 2.0 on
-stdin and stdout, one message per line. Point an MCP client at it:
+stdin and stdout, one message per line. It answers `initialize` (protocol
+versions 2025-06-18, 2025-03-26 and 2024-11-05; any other gets the newest),
+`ping`, `tools/list` and `tools/call`. Point an MCP client at it:
 
 ```json
 {"mcpServers": {"notes": {"command": "amqhora", "args": ["-f", "/path/notes.amqhora", "mcp"]}}}
@@ -658,22 +665,27 @@ stdin and stdout, one message per line. Point an MCP client at it:
 
 Its tools are the commands, called with named arguments instead of a
 command line: `info`, `ls`, `tree`, `stat`, `log`, `show`, `diff`,
-`prop`, `tables`, `trash` and `verify` read (`prop` also writes when given
-a `value` or `delete`); `search` reads, and updates its index in the file
-(with `--read-only`, an index outside the file);
-`mkdir`, `mv`, `rm`, `revert`, `keep` and `restore` (of `trash restore`)
-change.
+`prop`, `tables`, `trash` and `verify` (the signatures of one file, `path`)
+read (`prop` also writes when given a `value` or `delete`); `search` reads,
+and updates its index in the file (with `--read-only`, an index outside the
+file); `mkdir`, `mv`, `rm`, `revert`, `keep` and `restore` (of `trash
+restore`) change (`keep` without `copies` only reads, but is left out with
+`--read-only` all the same).
 Each runs the command itself, so it checks and reports exactly as the shell
 does, and its result is the command's `--json` report. Two tools exist only
-here, because `cat` and `cp` stream bytes: `read` gives the text of a
-version (UTF-8, at most 1 MiB, else `NOT_TEXT`), and `write` creates a file
-or adds a version from text. `read` returns `path`, `version` (the label),
+here, because `cat` and `cp` stream bytes: `read` (`path`, optional
+`version`) gives the text of a version (UTF-8, at most 1 MiB, else
+`NOT_TEXT`), and `write` (`path`, `text`, optional `media_type`, `message`
+and `allow_plain`) creates a file in a folder that exists or adds a version
+from text. `read` returns `path`, `version` (the label),
 `media_type`, `size` and `text`; `write` returns `path`, `created`,
 `version`, `size` and `sealed`. `write` and `revert` take `allow_plain`
 (see Sealing below), and `revert` takes `allow_empty` as the command's
 `--allow-empty`. A
 failed call is a result with `isError` and the text
-`CODE: message`, so the model sees the same codes as a script.
+`CODE: message`, so the model sees the same codes as a script; a call whose
+report ends in a failure (`verify` of a signature that does not hold) adds
+the report as JSON on the next line.
 
 `prop` is the command `prop` and `describe` in one tool. Without `path`
 it is about the container as a whole (`prop --container`), not the root
@@ -777,7 +789,7 @@ A value that is not set is `null`. These field names are stable:
 | `cp` within the container | `files`: `source`, `path`, `id`, `action` (`copied`; `updated` with `version`, `size`, `media_type`, `same_content`, `sealed` as for `cp host:`; or `unchanged`, a file without content onto another) |
 | `cp` from `host:` | `files`: `local` (`-` for stdin), `path`, `id`, `action` (`created`, `updated`), `version`, `size`, `media_type`, `same_content`, `sealed` (the new version is) |
 | `cp` to `host:` | `files`: `path`, `local`, `size` |
-| `mv` | `source`, `path`, `id`; into or out of the container `copied` (the report of `cp`), `removed` (the source as given) and `kept` (a source folder on the host or over ssh is still there, holding what `cp` does not copy) |
+| `mv` | Within the container `source`, `path`, `id`; into or out of it instead `copied` (the report of `cp`), `removed` (the source as given) and `kept` (a source folder on the host or over ssh is still there, holding what `cp` does not copy) |
 | `mkdir` | `created`: `path`, `id` (with `-p` also the parents it made) |
 | `rm`, `rmdir` | `trashed`: `path`, `id`; `rm` adds `missing`, the paths `-f` skipped |
 | `rm --version` | `path` (the file), `version` (the label), `id` (of the version) |
@@ -798,7 +810,7 @@ A value that is not set is `null`. These field names are stable:
 | `export` | `from` (the folder), `to` (the host path), `format` (`folder`, `zip`, `sqlar`), `files` (a count) |
 | `import` | `from` (the host path), `into` (the folder), `format`, `files` (a count) |
 | `merge` | `from` (the host path), `conflicts`: `kind`, `id`, `path` (`null` for a version or signature, or a node without one) |
-| `sign` | `signatures`: `id`, `scope` (`version`, `container`), `path`, `version_id`, `version` (the label), `current`, `scheme`, `signer`, `public_key` (hex), `ssh_public_key`, `created_at`; the first four after `scope`, and `current`, are `null` for the container |
+| `sign` | `signatures`: `id`, `scope` (`version`, `container`), `path`, `version_id`, `version` (the label), `current`, `scheme`, `signer`, `public_key` (hex), `ssh_public_key`, `created_at`; `path`, `version_id`, `version` and `current` are `null` for the container |
 | `keys`, `keys list` | `keys`: `id`, `key_id` (the data key it unlocks), `kdf` (`argon2id`, `raw`), `label`, `created_at` |
 | `keys add` | The new key, as one entry of `keys` |
 | `keys remove` | `removed`: the ID |
@@ -879,7 +891,7 @@ model ([CLAUDE.md](../CLAUDE.md)).
 | `main.rs` | Opens the container, runs the command, turns errors into codes and exit codes |
 | `args.rs` | Global options, commands and their arguments (`clap`) |
 | `paths.rs` | Paths inside the container, and `host:` locations |
-| `commands.rs` | `init`, `info`, `ls`, `tree`, `stat`, `cp` and `mv` within the container, `mkdir`, `rmdir`, `rm` |
+| `commands.rs` | `init`, `info`, `ls`, `tree`, `stat`, `mkdir`, `rmdir`, `rm`; `cp` within the container, and which way a `cp` goes (`ssh:` staged through a local copy); `mv`, also into or out of the container |
 | `content.rs` | `cat`, and `cp` from and to `host:`, streamed both ways; into the container one write or one import |
 | `history.rs` | `log`, `show`, `diff`, `revert`, `checkout`: the versions of a file, named by label or ID; `keep`, how many files keep |
 | `remote.rs` | `ssh:` paths: parsing, the listing there that a copy checks against, and files through `ssh HOST cat` and `tar` |
@@ -915,14 +927,14 @@ place of `ssh`.
 ## Tests
 
 ```sh
-make cli-test    # integration tests that run the built binary
-make cli-lint    # cargo fmt --check and clippy -D warnings
+make cli-test    # integration tests that run the built binary, and media-types' tests
+make cli-lint    # cargo fmt --check and clippy -D warnings, also on media-types/
 ```
 
 The tests in `tests/` run the binary as a user would, one file per group of
 commands; `tests/json.rs` checks `--json` across commands, since scripts
 rely on its fields; `tests/terminal.rs` runs it on a pseudo-terminal of its
 own, to type passwords at its prompts and answer its questions.
-`tests/fixtures/keys/` holds fixed test keys.
+`tests/fixtures/keys/` holds fixed test keys ([its README](tests/fixtures/keys/README.md)).
 
 Licence: MIT or Apache-2.0, at your option.

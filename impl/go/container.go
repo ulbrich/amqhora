@@ -375,6 +375,8 @@ func connect(ctx context.Context, path string, o openOptions) (*Container, error
 type appGuard struct {
 	on     atomic.Bool
 	tables map[string]bool
+	// views are the views of main: a callback reads none of them
+	views map[string]bool
 	// rollbacks counts the transactions SQLite rolled back on the
 	// connection, also on its own after an error: WriteTx tells by it that
 	// its transaction is gone
@@ -409,7 +411,7 @@ func (g *appGuard) writable(db, table string) bool {
 // draws this line. SQLite asks it when it compiles a statement, so a cached
 // statement costs nothing more.
 func appTablesOnly(g *appGuard) sqlite.AuthorizerFn {
-	return func(action sqlite.AuthorizerActionCode, table, _, db, _ string) sqlite.AuthorizerReturnCode {
+	return func(action sqlite.AuthorizerActionCode, table, _, db, inner string) sqlite.AuthorizerReturnCode {
 		if !g.on.Load() {
 			return sqlite.AuthorizerOK
 		}
@@ -417,7 +419,11 @@ func appTablesOnly(g *appGuard) sqlite.AuthorizerFn {
 		case sqlite.AuthSelect, sqlite.AuthFunction:
 			return sqlite.AuthorizerOK
 		case sqlite.AuthRead:
-			if g.readable(db, table) {
+			// inner names the inner-most trigger or view the read comes
+			// from: a statement that reads a view but none of its columns,
+			// as SELECT count(*) FROM v, shows SQLite's authorizer only the
+			// tables below the view
+			if g.readable(db, table) && !g.views[inner] {
 				return sqlite.AuthorizerOK
 			}
 		case sqlite.AuthInsert, sqlite.AuthUpdate, sqlite.AuthDelete:

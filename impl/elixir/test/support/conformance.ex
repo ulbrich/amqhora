@@ -102,6 +102,7 @@ defmodule Amqhora.Conformance do
       try do
         run_steps(container, sources, c["steps"], 1)
         check_final(container, c["final"])
+        check_reads(container, c["reads"] || [])
 
         if raw_path do
           {:ok, raw} = Testing.raw_dump(container)
@@ -287,6 +288,44 @@ defmodule Amqhora.Conformance do
         throw({:fail, "step #{i} (#{step["op"]}) failed but changed the state"})
       end
     end)
+  end
+
+  @doc "Runs every read of a case on its final state (conformance/README.md, \"Reads\")."
+  def check_reads(container, reads) do
+    ids = fn list -> Enum.map(list, &ID.hex(&1.id)) end
+
+    for r <- reads do
+      id = fn -> ID.parse!(r["id"]) end
+
+      {got, key} =
+        case r["read"] do
+          "children" -> {Amqhora.children(container, id.()), "ids"}
+          "is_in_trash" -> {Amqhora.Trash.contains?(container, id.()), "value"}
+          "path_of" -> {Amqhora.path_of(container, id.()), "path"}
+          "node_at" -> {Amqhora.node_at(container, r["path"]), "id"}
+          "versions" -> {Amqhora.versions(container, id.()), "ids"}
+          "get_preview" -> {Amqhora.Previews.get(container, id.(), r["min_px"]), "max_px"}
+          "signatures" -> {Amqhora.Signatures.all(container), "ids"}
+        end
+
+      value =
+        case {r["read"], got} do
+          {_, {:error, _}} -> nil
+          {"node_at", {:ok, node}} -> ID.hex(node.id)
+          {"get_preview", {:ok, nil}} -> nil
+          {"get_preview", {:ok, preview}} -> preview.max_px
+          {_, {:ok, list}} when is_list(list) -> ids.(list)
+          {_, {:ok, v}} -> v
+        end
+
+      what = "#{r["read"]} #{r["id"]}#{r["path"]}"
+      if code(got) != r["expect"], do: throw({:fail, "#{what}: got #{code(got)}, want #{r["expect"]}"})
+
+      if r["expect"] == "ok" and value != r[key],
+        do: throw({:fail, "#{what}: got #{inspect(value)}, want #{inspect(r[key])}"})
+    end
+
+    :ok
   end
 
   def check_final(container, final) do

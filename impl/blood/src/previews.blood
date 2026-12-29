@@ -154,6 +154,18 @@ pub fn Container.previews(mut c: Container, node: Id) -> Vec<Preview> needs { Na
     out
 }
 
+/// The smallest of a node's previews that is at least `min_px` pixels, else
+/// the largest; `.None` if it has none. Sealed previews need the container
+/// unlocked (`LOCKED`).
+pub fn Container.preview(mut c: Container, node: Id, min_px: i64) -> Option<Preview> needs { Native } fails { Error } {
+    let all = c.previews(node)?
+    for p in all {
+        if p.max_px >= min_px { return .Some(p.clone()) }
+    }
+    if all.len() == 0 { return .None }
+    .Some(all[all.len() - 1].clone())
+}
+
 pub fn Container.dump_previews(mut c: Container) -> Vec<str> needs { Native } fails { Error } {
     let out: Vec<str> = []
     for r in c.db.rows("SELECT node_id, max_px, CAST(media_type AS BLOB) AS media_type, encryption, encryption IS NOT NULL AS sealed, data, created_at FROM previews ORDER BY node_id, max_px", [])? {

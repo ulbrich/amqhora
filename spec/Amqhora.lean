@@ -12,6 +12,7 @@ import Amqhora.Encryption
 import Amqhora.Copy
 import Amqhora.Metadata
 import Amqhora.Merge
+import Amqhora.Reads
 import Amqhora.Ops
 import Amqhora.Invariants
 import Amqhora.Frame
@@ -30,3 +31,6 @@ import Amqhora.ProofsVersionForm
 import Amqhora.ProofsBuried
 import Amqhora.ProofsAll
 import Amqhora.ProofsChecks
+import Amqhora.ProofsReads
+import Amqhora.ProofsJson
+import Amqhora.ProofsMerge

@@ -14,6 +14,8 @@ fn account(access: &str, secret: &str, buckets: &[&str], read_only: bool) -> amq
         secret_key: secret.into(),
         buckets: buckets.iter().map(|b| b.to_string()).collect(),
         read_only,
+        author: None,
+        may_purge: false,
     }
 }
 

@@ -7,6 +7,10 @@ homepage = "https://amqhora.org"
 readmeFile = "README.md"
 defaultTargets = ["Amqhora", "vectors"]
 
+# A warning fails the build: a `sorry` among them, also in a theorem that
+# `make spec-axioms` would not reach otherwise.
+leanOptions = { warningAsError = true }
+
 # The model and its proofs. Depends on nothing but Lean's core library.
 [[lean_lib]]
 name = "Amqhora"
@@ -25,6 +29,10 @@ name = "ExchangeVectors"
 # The generator of conformance/open.json (SPECIFICATION 5, R8–R10, R12), which `vectors` calls.
 [[lean_lib]]
 name = "OpenVectors"
+
+# The generator of conformance/write_guard.json (SPECIFICATION 5.6), which `vectors` calls.
+[[lean_lib]]
+name = "WriteGuardVectors"
 
 # Generates the conformance tests from the model: `lake exe vectors <output directory>`.
 [[lean_exe]]

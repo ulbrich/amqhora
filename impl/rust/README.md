@@ -23,7 +23,7 @@ format needs (3.38) is always met; a C compiler is needed to build it.
 use amqhora::{Code, Container, CreateOptions, FileOptions, Id, PROPERTY_PURPOSE, VersionOptions};
 
 fn main() -> amqhora::Result<()> {
-    let c = Container::create("notes.amqhora", CreateOptions::new())?; // Container::open for an existing file
+    let c = Container::create("notes.amqhora", CreateOptions::new())?; // Container::open for an existing file, create_in_memory for one in memory
 
     let docs = c.create_folder(Id::ROOT, "Docs")?;
     let readme = c.create_file(docs, "readme.md", FileOptions::new())?;
@@ -158,6 +158,11 @@ conversions to and from SQL are crate-private). Result structs (`Node`,
 `#[non_exhaustive]`, so fields and variants can be added without a
 breaking change.
 
+`valid_name`, `valid_media_type` and `valid_extension_name` tell whether a
+value meets the format's rules before a call does, `preview_media_type` names
+the media type of a preview image from its first bytes, and `Id::parse`
+reads an ID in its text form.
+
 The `testing` feature holds what tests and benchmarks need and apps do not,
 outside the stable API. Its module `amqhora::testing` has the extension
 trait `OpenOptionsExt`, which fixes the clock, the ID source, the random
@@ -165,6 +170,11 @@ source and the Argon2id cost of `OpenOptions` and `CreateOptions`, so that
 the same steps give the same bytes in every language; and the types of
 `maintenance().dump()`, the canonical state the conformance tests compare
 (`Dump::to_json`).
+
+```toml
+[dev-dependencies]
+amqhora = { git = "https://github.com/ulbrich/amqhora", features = ["testing"] }
+```
 
 ```rust
 use amqhora::testing::OpenOptionsExt;
@@ -217,8 +227,8 @@ Nothing below needs a setting; it explains what you may observe.
 
 ### Details
 
-- The API is synchronous. A `Container` is `Send` and `Sync`; its operations
-  run one at a time on one SQLite connection.
+- The API is synchronous; a container's operations run one at a time on
+  one SQLite connection.
 - Every changing operation checks first and then applies: the checks read,
   the writes come after the last check, in one write transaction.
 - The clock and the ID and random sources are called while the container's
@@ -399,17 +409,23 @@ make rust-lint    # cargo fmt --check and clippy -D warnings
 
 `tests/conformance.rs` runs every case in
 [`../../conformance/`](../../conformance/README.md); the unit test
-`crypto_vectors` checks `conformance/crypto.json`.
+`crypto_vectors` checks `conformance/crypto.json`. The other files in
+`tests/` test one subject each through the public API, damaged files and
+rollback included; `src/tests.rs` holds the unit tests that need the
+crate's internals, such as an injected failure or an interrupted statement.
+With `AMQHORA_RAW_DUMP_DIR` set, the conformance tests write each case's raw
+dump there, which `make conformance-cross` compares with the other
+libraries'.
 
 ## Working on this library
 
-This library is one of six that must behave identically. What an
+This library is one of seven that must behave identically. What an
 operation does, which checks it runs and in which order, and which error it
 reports are defined by the Lean model in [`../../spec/`](../../spec/README.md)
-and fixed by the conformance tests; change the model first, then all six
+and fixed by the conformance tests; change the model first, then all seven
 libraries ([CLAUDE.md](../../CLAUDE.md), "Changing behaviour: spec first").
 Speed, internals and platform details are this library's own.
 [CLAUDE.md](../../CLAUDE.md), "Where things live", maps each subject to its
-file here and in the other five.
+file here and in the other six.
 
 Licence: MIT or Apache-2.0, at your option.

@@ -65,3 +65,11 @@ test "conformance merge.json" {
         assert check_file("merge.json")?
     }
 }
+
+test "conformance write_guard.json" {
+    provide { Native, std.sys.Host } {
+        let problems = run_write_guard()?
+        for p in problems { std.sys.Stdio.eprintln("  FAIL ${p}") }
+        assert problems.len() == 0
+    }
+}

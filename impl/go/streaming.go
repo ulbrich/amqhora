@@ -412,6 +412,7 @@ type WriteTx struct {
 	file, ver ID
 	goroutine uint64          // the goroutine the function runs on
 	tables    map[string]bool // the ordinary tables, once Exec has read them
+	views     map[string]bool // the views, read with the tables
 	refused   error           // of the first statement or call that failed; fails the write
 	rollbacks uint64          // appGuard.rollbacks when the function started
 }
@@ -668,11 +669,11 @@ func (tx *WriteTx) exec(ctx context.Context, query string, args []any) (int64, e
 		return 0, tx.refuse(invalidArgument("%q: %s is not allowed", query, kw))
 	}
 	if tx.tables == nil {
-		tables, err := ordinaryTables(ctx, c)
+		tables, views, err := ordinaryTables(ctx, c)
 		if err != nil {
 			return 0, err
 		}
-		tx.tables = tables
+		tx.tables, tx.views = tables, views
 	}
 	ctx = c.conn.uninterrupted(ctx)
 	// the driver reports sqlite3_changes(), which a statement that writes
@@ -697,7 +698,7 @@ func (tx *WriteTx) run(ctx context.Context, query string, args []any) (int64, er
 	c := tx.c
 	// checked when it is compiled, so not a cached statement; the guard stays
 	// on while it runs, in case SQLite compiles it again
-	c.guard.tables = tx.tables
+	c.guard.tables, c.guard.views = tx.tables, tx.views
 	c.guard.on.Store(true)
 	defer c.guard.on.Store(false)
 	params, named, err := parameters(c.conn.Conn, query)
@@ -832,24 +833,28 @@ func rowsChangedSoFar(ctx context.Context, c *Container) (int64, error) {
 	return n, err
 }
 
-// ordinaryTables returns the names of the tables of the main database that
-// are not virtual, for appGuard.
-func ordinaryTables(ctx context.Context, c *Container) (map[string]bool, error) {
-	rows, done, err := c.conn.query(ctx, "SELECT name FROM main.sqlite_schema WHERE type = 'table' "+
-		"AND sql NOT LIKE 'CREATE VIRTUAL TABLE%'")
+// ordinaryTables reads the ordinary tables of main, which are not virtual,
+// and its views, from sqlite_schema.
+func ordinaryTables(ctx context.Context, c *Container) (tables, views map[string]bool, err error) {
+	rows, done, err := c.conn.query(ctx, "SELECT name, type FROM main.sqlite_schema WHERE type = 'view' "+
+		"OR (type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%')")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer done()
-	tables := map[string]bool{}
+	tables, views = map[string]bool{}, map[string]bool{}
 	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return nil, err
+		var name, kind string
+		if err := rows.Scan(&name, &kind); err != nil {
+			return nil, nil, err
 		}
-		tables[name] = true
+		if kind == "view" {
+			views[name] = true
+		} else {
+			tables[name] = true
+		}
 	}
-	return tables, rows.Err()
+	return tables, views, rows.Err()
 }
 
 // SetKeepCopies is Container.SetKeepCopies, with its checks, in this
