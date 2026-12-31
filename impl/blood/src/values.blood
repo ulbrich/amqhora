@@ -1,0 +1,249 @@
+namespace amqhora
+
+// Sealed values in the app's own tables (SPECIFICATION 2.11, "Values in
+// extension tables"): the app stores what seal_value returns, and a rekey
+// finds it there and seals it again.
+
+/// The type of a column of a primary key.
+@derive(Copy, Eq, Show)
+enum KeyKind {
+    Integer
+    Text
+    Blob
+}
+
+struct KeyColumn {
+    position: i64
+    name: str
+    kind: KeyKind
+}
+
+/// A table of an app that can hold sealed values: STRICT, so that a key has
+/// one type, and with a primary key of integers, text and BLOBs.
+pub struct ValueTable {
+    name: str
+    /// The primary key, in its order.
+    key: Vec<KeyColumn>
+    /// The columns that can hold a sealed value, in the table's order.
+    columns: Vec<str>
+}
+
+/// Where a rekey found a sealed value that opens: not what it holds, since
+/// an app's table can be large.
+pub struct StoredValue {
+    table: str
+    column: str
+    row: Vec<Val>
+    read_sql: str
+    update_sql: str
+}
+
+/// A name as an identifier in SQL.
+fn sql_name(name: str) -> str { "\"${name.replace("\"", "\"\"")}\"" }
+
+/// The quoted columns of the key, each followed by suffix.
+fn ValueTable.key_sql(t: ValueTable, suffix: str, separator: str) -> str {
+    let out = ""
+    for i in 0..t.key.len() {
+        if i > 0 { out = "${out}${separator}" }
+        out = "${out}${sql_name(t.key[i].name)}${suffix}"
+    }
+    out
+}
+
+/// The keys of the rows whose column holds a value sealed under the header ?, in the key's order.
+fn ValueTable.find_sql(t: ValueTable, column: str) -> str {
+    let c = sql_name(column)
+    "SELECT ${t.key_sql("", ", ")} FROM ${sql_name(t.name)} WHERE typeof(${c}) = 'blob' AND length(${c}) >= ${SEALED_OVERHEAD} AND substr(${c}, 1, ${1 + KEY_ID_SIZE}) = ? ORDER BY ${t.key_sql(" COLLATE BINARY", ", ")}"
+}
+
+fn ValueTable.read_sql(t: ValueTable, column: str) -> str {
+    "SELECT ${sql_name(column)} FROM ${sql_name(t.name)} WHERE ${t.key_sql(" = ? COLLATE BINARY", " AND ")}"
+}
+
+fn ValueTable.update_sql(t: ValueTable, column: str) -> str {
+    "UPDATE ${sql_name(t.name)} SET ${sql_name(column)} = ? WHERE ${t.key_sql(" = ? COLLATE BINARY", " AND ")}"
+}
+
+/// The kind of a column declared as one of the types a key can have.
+fn kind_of_type(declared: str) -> Option<KeyKind> {
+    if declared == "INTEGER" || declared == "INT" { return .Some(KeyKind.Integer) }
+    if declared == "TEXT" { return .Some(KeyKind.Text) }
+    if declared == "BLOB" { return .Some(KeyKind.Blob) }
+    .None
+}
+
+/// The kind of a value in a key; `.None` for one a key cannot have.
+fn kind_of_value(v: Val) -> Option<KeyKind> {
+    match v {
+        .Int(_) => .Some(KeyKind.Integer),
+        .Text(_) => .Some(KeyKind.Text),
+        .Blob(_) => .Some(KeyKind.Blob),
+        _ => .None,
+    }
+}
+
+/// Binds a sealed value to its table, column and row. Each part of the key
+/// comes with SQLite's code of its type and its length, so that no two keys
+/// look the same.
+pub fn value_context(table: str, column: str, row: [Val]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let none: Vec<u8> = []
+    for part in row {
+        let (code, value) = match part {
+            .Int(n) => (1u8, be64_bytes(n)),
+            .Text(b) => (3u8, b.clone()),
+            .Blob(b) => (4u8, b.clone()),
+            _ => (0u8, none.clone()),
+        }
+        out.push(code)
+        out.push_bytes(be64_bytes(value.len().to_i64()))
+        out.push_bytes(value)
+    }
+    seal_context("${table}.${column}", out)
+}
+
+fn check_value_table(table: str) fails { Error } {
+    if !is_valid_extension_name(table) { fail err(.InvalidTable, "${table} is not x_… or cache_… with a-z, 0-9 and _") }
+}
+
+/// The row of an app's call: integers, valid UTF-8 and BLOBs.
+fn check_value_row(row: [Val]) fails { Error } {
+    for part in row {
+        match part {
+            .Int(_) => {}
+            .Blob(_) => {}
+            .Text(b) => { let _ = std.text.from_utf8_slice(b) catch { _ => { fail invalid_argument("the row's key is not valid UTF-8") } } }
+            _ => { fail invalid_argument("a row's key is made of integers, text and BLOBs") }
+        }
+    }
+}
+
+/// Seals plain for one place in the app's own table and returns what to
+/// store there. Neither the password nor the data key leaves the library.
+/// The value opens only for the same table, column and row (the row's
+/// primary key, in the key's order), so nobody can move it to another row
+/// unnoticed; after changing a key or renaming a table or column, seal the
+/// value again.
+///
+/// The table must exist, be STRICT and have a primary key of INTEGER, TEXT
+/// or BLOB columns; the column must be BLOB or ANY and outside the key
+/// (InvalidArgument). Then a rekey, by any program, finds the value and
+/// seals it again. Store it as it is: a rekey does not find one inside other
+/// data, such as JSON.
+///
+/// Seal and store inside one write transaction of the app's connection
+/// (BEGIN IMMEDIATE). Otherwise a rekey may come between the two, and nothing
+/// opens the value any more.
+///
+/// INVALID_TABLE for a name that is no extension table's, then NOT_ENCRYPTED
+/// or LOCKED.
+pub fn Container.seal_value(mut c: Container, table: str, column: str, row: [Val], plain: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    c.enter()?
+    check_value_table(table)?
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    c.require_key()? // NOT_ENCRYPTED, LOCKED
+    check_value_row(row)?
+    c.check_value_place(table, column, row)?
+    let sealed = c.seal(value_context(table, column, row), plain)?
+    c.finish(began)?
+    sealed
+}
+
+/// Opens a value that seal_value sealed for this place: INVALID_TABLE,
+/// NOT_ENCRYPTED, LOCKED, and CORRUPT if it is damaged, from another place or
+/// sealed with another data key.
+pub fn Container.open_value(mut c: Container, table: str, column: str, row: [Val], sealed: [u8]) -> Vec<u8> needs { Native } fails { Error } {
+    c.enter()?
+    check_value_table(table)?
+    let began = c.begin(false)?
+    errdefer c.abort(began)
+    c.require_key()? // NOT_ENCRYPTED, LOCKED
+    check_value_row(row)?
+    let plain = c.unseal(value_context(table, column, row), sealed)?
+    c.finish(began)?
+    plain
+}
+
+/// Whether a rekey would find a value sealed for this place: else InvalidArgument.
+fn Container.check_value_place(mut c: Container, table: str, column: str, row: [Val]) needs { Native } fails { Error } {
+    let .Some(t) = c.value_table(table)? else { fail invalid_argument("${table} is not a STRICT table with a primary key of INTEGER, TEXT or BLOB") }
+    if !t.columns.contains(column) { fail invalid_argument("${table} has no column ${column} of type BLOB or ANY outside its key") }
+    let matches = t.key.len() == row.len()
+    if matches {
+        for i in 0..row.len() {
+            if kind_of_value(row[i]) != Option<KeyKind>.Some(t.key[i].kind) { matches = false }
+        }
+    }
+    if !matches { fail invalid_argument("the row does not match the primary key of ${table}") }
+    // a collation or function only the app's connection has would make the
+    // rekey fail: better now
+    for sql in [t.find_sql(column), t.update_sql(column)] {
+        let st = c.db.prepare(sql)?
+        let _ = Native.finalize(st)
+    }
+}
+
+/// The table if it can hold sealed values.
+fn Container.value_table(mut c: Container, name: str) -> Option<ValueTable> needs { Native } fails { Error } {
+    if !c.db.flag("SELECT EXISTS (SELECT 1 FROM pragma_table_list(?) WHERE schema = 'main' AND type = 'table' AND strict)", [txt(name)])? { return .None }
+    let key: Vec<KeyColumn> = []
+    let columns: Vec<str> = []
+    for r in c.db.rows("SELECT name, upper(type), pk, hidden FROM pragma_table_xinfo(?) ORDER BY cid", [txt(name)])? {
+        let column = r[0].text()?
+        let declared = r[1].text()?
+        let position = r[2].int()?
+        if position > 0 {
+            let .Some(kind) = kind_of_type(declared) else { return .None }
+            key.push(KeyColumn { position, name: column, kind })
+        } else if r[3].int()? == 0 && (declared == "BLOB" || declared == "ANY") {
+            columns.push(column)
+        }
+    }
+    if key.len() == 0 { return .None }
+    key.sort_by { x, y => if x.position < y.position { std.Ordering.Less } else { std.Ordering.Greater } }
+    .Some(ValueTable { name: name.clone(), key, columns })
+}
+
+/// Every value sealed with the key from in the apps' tables: by table name,
+/// then the column's place, then the key. One that does not open is CORRUPT.
+fn Container.check_values(mut c: Container, from: DataKey) -> Vec<StoredValue> needs { Native } fails { Error } {
+    let header: Vec<u8> = [SEALED_VERSION]
+    header.push_bytes(from.id)
+    let found: Vec<StoredValue> = []
+    // a virtual table has no root page
+    for n in c.db.rows("SELECT name FROM sqlite_schema WHERE type = 'table' AND rootpage > 0 AND (substr(name, 1, 2) = 'x_' OR substr(name, 1, 6) = 'cache_') ORDER BY name", [])? {
+        let name = n[0].text()?
+        if !is_valid_extension_name(name) { continue }
+        let .Some(t) = c.value_table(name)? else { continue }
+        for column in t.columns {
+            for row in c.db.rows(t.find_sql(column), [blob(header)])? {
+                let key: Vec<Val> = []
+                for part in row { key.push(part.clone_val()) }
+                let v = StoredValue { table: name.clone(), column: column.clone(), row: key, read_sql: t.read_sql(column), update_sql: t.update_sql(column) }
+                let _ = c.open_stored(v, from)?
+                found.push(v)
+            }
+        }
+    }
+    found
+}
+
+fn Container.open_stored(mut c: Container, v: StoredValue, from: DataKey) -> Vec<u8> needs { Native } fails { Error } {
+    let sealed = c.db.value(v.read_sql, v.row)?.bytes()?
+    let .Some(plain) = unseal_with(from.seal, from.id, value_context(v.table, v.column, v.row), sealed) else {
+        fail err(.Corrupt, "a sealed value in ${v.table}.${v.column} does not open: it is damaged, or its row or name changed")
+    }
+    plain
+}
+
+/// Seals with the current key what check_values found, sealed with from now, in that order.
+fn Container.reseal_values(mut c: Container, values: [StoredValue], from: DataKey) needs { Native } fails { Error } {
+    for v in values {
+        let plain = c.open_stored(v, from)?
+        let params: Vec<Val> = [.Blob(c.seal(value_context(v.table, v.column, v.row), plain)?)]
+        for part in v.row { params.push(part.clone_val()) }
+        let _ = c.db.run(v.update_sql, params)?
+    }
+}

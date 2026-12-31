@@ -1,0 +1,125 @@
+namespace amqhora
+
+// Sealed values in the app's own tables, beyond what the conformance tests
+// reach: places a rekey could not search, damage, other connections.
+
+struct ValueFixture {
+    c: Container
+    app: AppConnection
+    path: str
+}
+
+fn cheap_sources() -> Sources needs { Native } {
+    let s = Sources.system()
+    s.argon2_memory_kib = 8
+    s.argon2_passes = 1
+    s
+}
+
+/// A container with the password "old" and an app's tables.
+fn value_fixture() -> ValueFixture needs { Native, std.sys.Host } fails { Error } {
+    let path = case_path()
+    let c = create_container_with(path, CreateOptions {}, cheap_sources())?
+    let app = c.open_app_connection(false)?
+    for t in [
+        "x_acme_notes (id BLOB PRIMARY KEY, title TEXT, body BLOB) STRICT",
+        "x_acme_log (day TEXT, seq INT, a ANY, \"odd \"\"name?\" BLOB, PRIMARY KEY (seq, day)) STRICT",
+        "x_acme_loose (id INTEGER PRIMARY KEY, body BLOB)",
+        "x_acme_real (id REAL PRIMARY KEY, body BLOB) STRICT",
+        "x_acme_keyless (id INTEGER, body BLOB) STRICT",
+    ] { app.exec("CREATE TABLE ${t}")? }
+    let _ = c.add_password("old", "")?
+    ValueFixture { c, app, path }
+}
+
+fn ValueFixture.close(mut f: ValueFixture) needs { Native, std.sys.Host } {
+    f.app.close()
+    f.c.close()
+    remove_files(.Some(f.path.clone()))
+}
+
+fn note_row() -> Vec<Val> { [blob(b"n1")] }
+
+/// The name of the error a call fails with, "ok" without one.
+fn name_of(r: Result<Vec<u8>, Error>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => e.name(),
+    }
+}
+
+/// Another program, which knows nothing of the tables, replaces the data key.
+fn rekey_elsewhere(path: str) needs { Native } fails { Error } {
+    let other = open_container_with(path, OpenOptions {}, cheap_sources())?
+    defer other.close()
+    other.unlock("old")?
+    let _ = other.rekey_with_password("new", "")?
+}
+
+test "a sealed value is bound to the bytes of the format" {
+    let row: Vec<Val> = [blob([7u8, 8]), .Int(-2), txt("é")]
+    let want = "${hex(utf8("x_acme_notes.body\u{0}"))}0400000000000000020708010000000000000008fffffffffffffffe030000000000000002c3a9"
+    assert hex(value_context("x_acme_notes", "body", row)) == want
+}
+
+test "a place that a rekey could not search is refused" {
+    provide { Native, std.sys.Host } {
+        let f = value_fixture()?
+        defer f.close()
+        let one: Vec<Val> = [.Int(1)]
+        for t in ["x_acme_none", "x_acme_loose", "x_acme_real", "x_acme_keyless", "x_acme_notes"] {
+            assert name_of(try { f.c.seal_value(t, "body", one, b"x")? }) == "INVALID_ARGUMENT"
+        }
+        for column in ["title", "id", "gone"] {
+            assert name_of(try { f.c.seal_value("x_acme_notes", column, note_row(), b"x")? }) == "INVALID_ARGUMENT"
+        }
+        assert name_of(try { f.c.seal_value("x_acme_notes", "body", [], b"x")? }) == "INVALID_ARGUMENT"
+        assert name_of(try { f.c.seal_value("x_acme_notes", "body", [.Null], b"x")? }) == "INVALID_ARGUMENT"
+        assert name_of(try { f.c.seal_value("x_acme_log", "a", [txt("mon"), .Int(1)], b"x")? }) == "INVALID_ARGUMENT"
+        assert name_of(try { f.c.seal_value("x_acme_log", "a", [.Int(1), .Text([0xffu8])], b"x")? }) == "INVALID_ARGUMENT"
+        // a table the app has just created is usable at once
+        f.app.exec("CREATE TABLE x_acme_late (id INTEGER PRIMARY KEY, body BLOB) STRICT")?
+        assert name_of(try { f.c.seal_value("x_acme_late", "body", one, b"x")? }) == "ok"
+    }
+}
+
+test "a rekey by another program seals the values again" {
+    provide { Native, std.sys.Host } {
+        let f = value_fixture()?
+        defer f.close()
+        let before = f.c.seal_value("x_acme_notes", "body", note_row(), b"one")?
+        let _ = f.app.run("INSERT INTO x_acme_notes VALUES (?, 't', ?)", [blob(b"n1"), blob(before)])?
+        // text with a byte order mark and a zero character
+        let odd: Vec<Val> = [.Int(-5), txt("\u{feff}a\u{0}b")]
+        let a = f.c.seal_value("x_acme_log", "a", odd, [])?
+        let named = f.c.seal_value("x_acme_log", "odd \"name?", odd, b"odd")?
+        let _ = f.app.run("INSERT INTO x_acme_log VALUES (?, ?, ?, ?)", [odd[1].clone_val(), odd[0].clone_val(), blob(a), blob(named)])?
+        rekey_elsewhere(f.path)?
+        assert name_of(try { f.c.open_value("x_acme_notes", "body", note_row(), before)? }) == "LOCKED"
+        f.c.unlock("new")?
+        assert name_of(try { f.c.open_value("x_acme_notes", "body", note_row(), before)? }) == "CORRUPT"
+        let now = f.app.value("SELECT body FROM x_acme_notes", [])?.bytes()?
+        assert f.c.open_value("x_acme_notes", "body", note_row(), now)? == b"one".to_vec()
+        let r = f.app.rows("SELECT a, \"odd \"\"name?\" FROM x_acme_log", [])?
+        assert f.c.open_value("x_acme_log", "a", odd, r[0][0].bytes()?)?.len() == 0
+        assert f.c.open_value("x_acme_log", "odd \"name?", odd, r[0][1].bytes()?)? == b"odd".to_vec()
+    }
+}
+
+test "a rekey changes nothing if a value does not open" {
+    provide { Native, std.sys.Host } {
+        let f = value_fixture()?
+        defer f.close()
+        let sealed = f.c.seal_value("x_acme_notes", "body", note_row(), b"one")?
+        for id in ["n1", "n2"] { let _ = f.app.run("INSERT INTO x_acme_notes VALUES (?, 't', ?)", [blob(utf8(id)), blob(sealed)])? }
+        let failed = try {
+            let _ = f.c.rekey_with_password("new", "")?
+            "ok"
+        } catch { e => e.name() }
+        assert failed == "CORRUPT"
+        assert f.app.value("SELECT body FROM x_acme_notes WHERE id = x'6e31'", [])?.bytes()? == sealed
+        f.c.lock()
+        f.c.unlock("old")?
+        assert f.c.open_value("x_acme_notes", "body", note_row(), sealed)? == b"one".to_vec()
+    }
+}
