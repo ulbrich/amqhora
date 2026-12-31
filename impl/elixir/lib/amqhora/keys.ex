@@ -16,6 +16,11 @@ defmodule Amqhora.Keys do
   @data_key_size 32
 
   def overhead, do: @overhead
+  def header_size, do: 1 + 16
+
+  @doc "The first bytes of every value sealed with a data key."
+  def header(%__MODULE__{key_id: <<_::128>> = key_id}), do: <<@version, key_id::binary>>
+
   def data_key_size, do: @data_key_size
 
   @doc "The data key with the keys HKDF derives from it."

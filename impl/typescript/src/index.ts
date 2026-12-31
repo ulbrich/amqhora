@@ -35,6 +35,7 @@ export { defaultSearchLimit, isTextualMediaType, maxSearchLimit } from "./search
 export type { SearchHit } from "./search.ts";
 export { dataKeySize, maxPasswordBytes } from "./encryption.ts";
 export type { KeyInfo } from "./encryption.ts";
+export type { KeyPart } from "./values.ts";
 export { maxPreviewPx, minPreviewPx, previewMediaType } from "./previews.ts";
 export type { Preview } from "./previews.ts";
 export { ed25519Signer, SignedChangedError, verifyEd25519 } from "./signatures.ts";

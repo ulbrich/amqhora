@@ -24,6 +24,7 @@ typedef _RekeyPlan = ({
   List<({Uint8List id, String column, Uint8List plain})> texts,
   List<Uint8List> blobs,
   List<({Uint8List node, int maxPx, Uint8List plain})> previews,
+  List<_StoredValue> values,
 });
 
 /// Sealing what is already stored, and replacing the data key.
@@ -172,7 +173,7 @@ extension _Sealing on AmqhoraContainer {
   /// would meet (`CORRUPT`), before anything is written: with [content], the
   /// sealed content first, as in the other libraries, so that a file with
   /// several faults fails with the same error everywhere; then sealed names,
-  /// comments and authors, and previews.
+  /// comments and authors, previews, and the values in the apps' tables.
   _RekeyPlan _checkRekey(NodeId wid, Uint8List? password, Uint8List? raw, String? label, {required bool content}) {
     _ensure(!_idUsed(wid), AmqhoraErrorCode.idTaken, 'ID $wid is in use');
     _ensure(!_idBuried(wid), AmqhoraErrorCode.hardDeleted, 'ID $wid was hard-deleted');
@@ -229,7 +230,7 @@ extension _Sealing on AmqhoraContainer {
           ),
         ),
     ];
-    return (names: names, texts: texts, blobs: blobs, previews: previews);
+    return (names: names, texts: texts, blobs: blobs, previews: previews, values: _checkValues());
   }
 
   /// Seals everything in [plan] again, sealed with [old] now, with [fresh].
@@ -261,6 +262,7 @@ extension _Sealing on AmqhoraContainer {
         maxPx,
       ]);
     }
+    _resealValues(plan.values, old, fresh);
   }
 
   /// The hash the content of the blob [hash] gets sealed with [to]: the

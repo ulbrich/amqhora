@@ -170,13 +170,21 @@ def encryptionValid (s : State) : Bool :=
   s.versions.all (fun v => (s.blobs.find? (·.hash == v.blob)).any (·.sealed == v.sealed)) &&
   s.previews.all (fun p => p.sealed || !s.versions.any (fun v => v.node == p.node && v.sealed))
 
+/-- Sealed values in extension tables: one per place, valid table names, all
+sealed with the data key the container has now, none without a key. -/
+def valuesValid (s : State) : Bool :=
+  let places := s.values.map (·.place)
+  places.eraseDups.length == places.length &&
+    s.values.all (fun v => validTableName v.table && v.keyId == s.keyId) &&
+    (s.values.isEmpty || !s.keys.isEmpty)
+
 /-- Every invariant of a valid container. -/
 def wellFormed (s : State) : Bool :=
   s.onlyRoot && s.idsUnique && s.parentsValid && s.acyclic && s.namesUnique &&
     s.namesValid && s.noTombstonedNodes && s.noTombstonedVersions && s.versionsValid &&
     s.headsValid && s.blobsValid && s.flagsValid && validChunkSize s.chunkSize &&
     s.depthValid && s.propertiesValid && s.previewsValid && s.signaturesValid && s.encryptionValid &&
-    s.nodePropsValid && s.extensionsValid
+    s.nodePropsValid && s.extensionsValid && s.valuesValid
 
 end State
 

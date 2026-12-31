@@ -86,7 +86,7 @@ def Op.keyOnlyForSealed : Op → Bool
   | .setKeepCopies .. | .emptyTrash .. | .gcBlobs .. | .removePreviews .. | .signContainer .. | .addKey ..
   | .unlock .. | .lock .. | .removeKey .. | .createSealed .. | .sealNode .. | .rekey ..
   | .createFileWithContent .. | .setNodeProperty .. | .removeNodeProperty .. | .registerExtension ..
-  | .removeExtension .. => false
+  | .removeExtension .. | .sealValue .. => false
 
 theorem copyPlan_mem {s : State} : ∀ (fuel : Nat) (id : Id), ∀ m ∈ s.copyPlan fuel id, m ∈ s.nodes
   | 0, _, m, hm => by simp [State.copyPlan] at hm
@@ -499,7 +499,8 @@ def Op.pairs : Op → List PairKind
   | .addKey wid .. | .rekey wid .. => [.newId "id" wid]
   | .setProperty .. | .removeProperty .. | .emptyTrash .. | .gcBlobs .. | .setPreview ..
   | .removePreviews .. | .verify .. | .unlock .. | .lock .. | .removeKey .. | .sealNode ..
-  | .setNodeProperty .. | .removeNodeProperty .. | .registerExtension .. | .removeExtension .. => []
+  | .setNodeProperty .. | .removeNodeProperty .. | .registerExtension .. | .removeExtension ..
+  | .sealValue .. => []
 
 /-- The proven helpers among the checks of reading (`readContent.checks`). -/
 def readContent.pairs (file : Id) : List PairKind := [.file file]

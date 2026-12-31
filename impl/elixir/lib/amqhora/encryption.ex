@@ -17,7 +17,7 @@ defmodule Amqhora.Encryption do
 
   use Amqhora.Bang, except: [:key_size, :max_password_bytes, :lock, :default_argon2_memory_kib, :default_argon2_passes]
 
-  alias Amqhora.{Container, Reseal, State, Wrappings}
+  alias Amqhora.{Container, Reseal, State, Values, Wrappings}
 
   @doc "The size of the data key and of raw keys: 32 bytes."
   def key_size, do: 32
@@ -111,7 +111,8 @@ defmodule Amqhora.Encryption do
 
   @doc """
   Replaces the data key with a new one, wrapped only with `password`, and
-  seals everything sealed again: every other password and key is removed.
+  seals everything sealed again, also the values of `seal_value/5` in the
+  tables of any app: every other password and key is removed.
   Returns the ID of the new wrapping. Needs the container unlocked; a
   signed sealed version blocks it (`:signed`).
   """
@@ -123,4 +124,39 @@ defmodule Amqhora.Encryption do
   @doc "`rekey_with_password/3` with a 32-byte key from the app."
   @spec rekey_with_key(Container.t(), binary(), String.t() | nil) :: Amqhora.result(Amqhora.ID.t())
   def rekey_with_key(c, key, label \\ nil), do: Reseal.rekey(c, nil, if(Wrappings.valid_raw?(key), do: key), label)
+
+  @typedoc "One column of a row's primary key: a 64-bit integer, text or `{:blob, binary}`."
+  @type key_part :: integer() | String.t() | {:blob, binary()}
+
+  @doc """
+  Seals `plain` for one place in the app's own table and returns what to
+  store there, as a BLOB. Neither the password nor the data key leaves the
+  library. The value opens only for the same `table`, `column` and `row`
+  (the row's primary key, in the key's order), so nobody can move it to
+  another row unnoticed; after changing a key or renaming a table or
+  column, seal the value again.
+
+  The table must exist, be `STRICT` and have a primary key of `INTEGER`,
+  `TEXT` or `BLOB` columns; the column must be `BLOB` or `ANY` and outside
+  the key (`ArgumentError`). Then a rekey, by any program, finds the value
+  and seals it again. Store it as it is: a rekey does not find one inside
+  other data, such as JSON.
+
+  Seal and store inside one write transaction of the app's connection
+  (`BEGIN IMMEDIATE`). Otherwise a rekey may come between the two, and
+  nothing opens the value any more.
+
+  `:invalid_table` for a name that is no extension table's, then
+  `:not_encrypted` or `:locked`.
+  """
+  @spec seal_value(Container.t(), String.t(), String.t(), [key_part()], binary()) :: Amqhora.result(binary())
+  def seal_value(c, table, column, row, plain), do: Values.seal(c, table, column, row, plain)
+
+  @doc """
+  Opens a value that `seal_value/5` sealed for this place: `:invalid_table`,
+  `:not_encrypted`, `:locked`, and `:corrupt` if it is damaged, from another
+  place or sealed with another data key.
+  """
+  @spec open_value(Container.t(), String.t(), String.t(), [key_part()], binary()) :: Amqhora.result(binary())
+  def open_value(c, table, column, row, sealed), do: Values.open(c, table, column, row, sealed)
 end

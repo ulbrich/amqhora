@@ -1,7 +1,7 @@
 /-
 The merge slice (`merge.json`): copies of one container, changed apart and merged.
 -/
-import Vectors.Metadata
+import Vectors.Values
 
 open Lean (Json ToJson toJson)
 open Amqhora
@@ -54,6 +54,7 @@ def Amqhora.Op.mapIds (f : Id → Id) (key : DataKey × Id → DataKey × Id := 
   | .removeNodeProperty id k => .removeNodeProperty (f id) k
   | .registerExtension n p o t => .registerExtension n p o t
   | .removeExtension n => .removeExtension n
+  | .sealValue p t => .sealValue p t
 
 /-- The other copy's ID offset in the tests. -/
 def copyOffset : Nat := 1000000

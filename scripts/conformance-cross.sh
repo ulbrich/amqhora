@@ -2,8 +2,8 @@
 # Runs the conformance tests of every implementation with
 # AMQHORA_RAW_DUMP_DIR set and compares their canonical raw dumps byte by
 # byte: every row of every table after each case of tree, content, history,
-# previews, signatures, encryption, copy, exchange and metadata, and of the
-# copy merged into after each case of merge, in both directions; salts,
+# previews, signatures, encryption, copy, exchange, metadata and values, and of
+# the copy merged into after each case of merge, in both directions; salts,
 # nonces, ciphertexts and wrapped keys included (conformance/README.md, "Raw
 # dump"). open is left out: opening and its later steps draw nothing.
 #

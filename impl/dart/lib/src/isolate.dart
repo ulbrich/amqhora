@@ -545,6 +545,14 @@ final class AmqhoraIsolateEncryption {
   /// [AmqhoraEncryption.rekeyWithKey].
   Future<NodeId> rekeyWithKey(Uint8List key, {String? label}) =>
       _i.run((c) => c.encryption.rekeyWithKey(key, label: label));
+
+  /// [AmqhoraEncryption.sealValue].
+  Future<Uint8List> sealValue(String table, String column, List<Object> row, Uint8List plain) =>
+      _i.run((c) => c.encryption.sealValue(table, column, row, plain));
+
+  /// [AmqhoraEncryption.openValue].
+  Future<Uint8List> openValue(String table, String column, List<Object> row, Uint8List sealed) =>
+      _i.run((c) => c.encryption.openValue(table, column, row, sealed));
 }
 
 bool _isUnlocked(AmqhoraContainer c) => c.encryption.isUnlocked;

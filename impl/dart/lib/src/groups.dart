@@ -265,7 +265,8 @@ final class AmqhoraEncryption {
 
   /// Replaces the data key with a new one, wrapped only with [password]:
   /// every other password and key is removed, since it wraps the old data
-  /// key. Everything sealed is sealed again, so whoever had the old data key
+  /// key. Everything sealed is sealed again, also the values of [sealValue]
+  /// in the tables of any app, so whoever had the old data key
   /// cannot read what is sealed from now on. Returns the ID of the new
   /// wrapping. Needs the container unlocked; a signed sealed version cannot
   /// be sealed again (`SIGNED`).
@@ -277,6 +278,34 @@ final class AmqhoraEncryption {
 
   /// [rekeyWithPassword] with a 256-bit key from the app.
   NodeId rekeyWithKey(Uint8List key, {String? label}) => _c._rekeyWithKey(key, label: label);
+
+  /// Seals [plain] for one place in the app's own table and returns what to
+  /// store there. Neither the password nor the data key leaves the library.
+  /// The value opens only for the same [table], [column] and [row] (the row's
+  /// primary key, in the key's order: [int], [String] or [Uint8List]), so
+  /// nobody can move it to another row unnoticed; after changing a key or
+  /// renaming a table or column, seal the value again.
+  ///
+  /// The table must exist, be `STRICT` and have a primary key of `INTEGER`,
+  /// `TEXT` or `BLOB` columns; the column must be `BLOB` or `ANY` and outside
+  /// the key ([ArgumentError]). Then a rekey, by any program, finds the value
+  /// and seals it again. Store it as it is: a rekey does not find one inside
+  /// other data, such as JSON.
+  ///
+  /// Seal and store inside one write transaction of the app's connection
+  /// (`BEGIN IMMEDIATE`). Otherwise a rekey may come between the two, and
+  /// nothing opens the value any more.
+  ///
+  /// `INVALID_TABLE` for a name that is no extension table's, then
+  /// `NOT_ENCRYPTED` or `LOCKED`.
+  Uint8List sealValue(String table, String column, List<Object> row, Uint8List plain) =>
+      _c._sealValue(table, column, row, plain);
+
+  /// Opens a value that [sealValue] sealed for this place: `INVALID_TABLE`,
+  /// `NOT_ENCRYPTED`, `LOCKED`, and `CORRUPT` if it is damaged, from another
+  /// place or sealed with another data key.
+  Uint8List openValue(String table, String column, List<Object> row, Uint8List sealed) =>
+      _c._openValue(table, column, row, sealed);
 }
 
 /// Signatures of versions and of the whole container

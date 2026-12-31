@@ -13,6 +13,7 @@ use crate::groups::Encryption;
 use crate::id::{ContentHash, Id};
 use crate::previews::preview_context;
 use crate::rows::{COUNT_CHANGE, RowExt, SqlValue, version_context};
+use crate::values::ValuePlan;
 
 /// A blob checked by [`Inner::check_blob`], ready for
 /// [`Inner::store_resealed`].
@@ -94,6 +95,8 @@ struct ResealPlan<'k> {
     texts: Vec<(Id, &'static str, Vec<u8>)>,
     /// A node, the size and the image.
     previews: Vec<(Id, u32, Vec<u8>)>,
+    /// Where the apps' tables hold sealed values.
+    values: ValuePlan,
 }
 
 impl Container {
@@ -118,7 +121,7 @@ impl Container {
             let (_, old) = i.check_rekey(wid, secret, label)?;
             let plan = i.check_reseal(old, &new)?;
             let w = i.wrap_with(wid, &new, &kek)?;
-            i.apply_reseal(&plan, &new)?;
+            i.apply_reseal(&plan, old, &new)?;
             i.conn.execute("DELETE FROM encryption_keys", []).db()?;
             i.insert_wrapping(&w, label, now)
         })?;
@@ -148,7 +151,8 @@ impl Encryption<'_> {
     /// Replaces the data key with a new one, wrapped only with `password`,
     /// and returns the ID of the new wrapping: every other password and key
     /// is removed, since it wraps the old data key. Everything sealed is
-    /// sealed again, so whoever had the old data key cannot read what is
+    /// sealed again, also the values of [`Encryption::seal_value`] in the
+    /// tables of any app, so whoever had the old data key cannot read what is
     /// sealed from now on. The checks are those of
     /// [`Encryption::add_password`]; then it needs the container unlocked
     /// (`NOT_ENCRYPTED`, `LOCKED`), and a signed sealed version cannot be
@@ -335,7 +339,7 @@ impl Inner {
     /// [`Inner::check_rekey`]: every sealed value opens with `from` (else
     /// `CORRUPT`), in this order: the content (checked against its hash),
     /// the names (each a valid name), the comments and authors (UTF-8), the
-    /// previews. Every sealed blob is checked first, as in the other
+    /// previews, the values in the apps' tables. Every sealed blob is checked first, as in the other
     /// implementations, so that a file with several faults fails with the
     /// same error everywhere. `to` is the new key, which gives the content
     /// its new hashes.
@@ -379,13 +383,14 @@ impl Inner {
             let plain = need!(plain, Code::Corrupt, @p.node, "a sealed value does not open");
             previews.push((p.node, p.max_px, plain));
         }
-        Ok(ResealPlan { blobs, names, texts, previews })
+        let values = self.check_values(from)?;
+        Ok(ResealPlan { blobs, names, texts, previews, values })
     }
 
     /// Seals everything again with `to`, as [`Inner::check_reseal`]
     /// planned, drawing nonces in this order: the names, the comments and
-    /// authors, the content, the previews.
-    fn apply_reseal(&self, plan: &ResealPlan<'_>, to: &DataKey) -> Result<()> {
+    /// authors, the content, the previews, the values in the apps' tables.
+    fn apply_reseal(&self, plan: &ResealPlan<'_>, from: &DataKey, to: &DataKey) -> Result<()> {
         for (id, name) in &plan.names {
             let sealed = self.seal_for(to, &name_context(*id), name.as_bytes())?;
             self.conn
@@ -422,7 +427,7 @@ impl Inner {
                 .execute(params![sealed, node, max_px])
                 .db()?;
         }
-        Ok(())
+        self.reseal_values(&plan.values, from, to)
     }
 
     // -----------------------------------------------------------------------

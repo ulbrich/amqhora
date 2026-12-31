@@ -768,7 +768,42 @@ What field encryption does **not** hide, and what an app can do about it:
 | Tree structure, `media_type` | How many secret files there are, of which kind | Accept |
 | Equal content and equal names | Same `blob_hash`, same `name_mac` | Accept |
 | Signer name, public key, certificate | Who signed (a CMS certificate has name and email) | Accept; payloads contain only MACs of sealed values |
-| `meta`, `container_properties`, extension and `cache_` tables | Whatever the app writes there | Do not store secrets there |
+| `meta`, `container_properties` | Whatever the app writes there | Do not store secrets there |
+| Extension and `cache_` tables | Whatever the app writes there | Seal single values ("Values in extension tables" below) |
+
+**Values in extension tables.** An app can seal single values of its own
+tables (R12) with the container's key, without ever seeing the password or
+the data key:
+
+- `seal_value(table, column, row, plain)` returns a sealed value, which the
+  app stores in that place through its own connection;
+  `open_value(table, column, row, sealed)` opens it. `row` is the row's
+  primary key, in the key's order.
+- The column's name in the associated data is `<table>.<column>`. The row
+  bytes are, for each column of the primary key: SQLite's code of its type (1
+  integer, 3 text, 4 BLOB) as 1 byte, its length in bytes as 8 bytes
+  big-endian, and its bytes (an integer as 8 bytes big-endian in two's
+  complement, text as UTF-8).
+- The table must be `STRICT`, its primary key only of `INTEGER` (`INT`),
+  `TEXT` and `BLOB` columns; the column `BLOB` or `ANY`, neither generated
+  nor in the key. The sealed value is the whole value of the column.
+  Otherwise a rekey could not find it, so `seal_value` refuses the place as
+  an invalid argument.
+- `rekey` looks in every such table, of any app, for values that begin with
+  `0x01` and the `key_id` of the old data key and are at least 57 bytes
+  long, and seals them again: tables by name, columns in the table's order,
+  rows by their key (compared as `BINARY`), after everything else. One that
+  does not open is `CORRUPT`, and nothing changes. Every library MUST do
+  this, also for tables it does not know: a rekey that leaves such a value
+  out makes it unreadable for good.
+- An app seals and stores inside one write transaction of its connection
+  (`BEGIN IMMEDIATE`): a rekey between the two would leave a value that no
+  key opens. After a change of the row's key, or of the name of the table or
+  column, it seals the value again.
+- `seal` leaves extension tables alone: only the app knows what in them is
+  secret. An app seals its own rows when the container gets its first key.
+- `seal_value`: `INVALID_TABLE`, `NOT_ENCRYPTED`, `LOCKED`. `open_value`: the
+  same, then `CORRUPT`.
 
 Further rules:
 
@@ -1146,6 +1181,7 @@ normative.
 | Previews | `set_preview`, `set_container_preview`, `use_as_container_preview`, `get_preview`, `list_previews`, `remove_previews` | ✅ |
 | Encryption | `add_password`, `add_key`, `unlock`, `lock`, `remove_key`, `list_keys`; sealed names, content and previews (2.11) | ✅ |
 | Encryption | `seal` (what is already stored), `rekey` (a new data key) (2.11) | ✅ |
+| Encryption | `seal_value`, `open_value`: values in extension tables, which `rekey` seals again (2.11) | ✅ |
 | Signatures | `sign_version`, `sign_container`, `verify`, `list_signatures` (Ed25519) | ✅ |
 | Signatures | CMS signatures (2.10) | 📐 |
 | Exchange | `export` and `import` (folder, ZIP, `sqlar`) (2.13) | ✅ |
@@ -1335,6 +1371,8 @@ the generator lists the pairs no state reaches, with the reason.
 | `set_node_property` | `NOT_FOUND` (id.exists), `INVALID_PROPERTY` (key.valid), `INVALID_PROPERTY` (value.valid) |
 | `register_extension` | `INVALID_TABLE` (name.valid), `INVALID_PROPERTY` (purpose.valid), `INVALID_PROPERTY` (owner.valid) |
 | `search` | `INVALID_QUERY` (query.valid), `INVALID_QUERY` (limit.valid) |
+| `seal_value` | `INVALID_TABLE` (table.valid), `NOT_ENCRYPTED` (container.encrypted), `LOCKED` (container.unlocked) |
+| `open_value` | `INVALID_TABLE` (table.valid), `NOT_ENCRYPTED` (container.encrypted), `LOCKED` (container.unlocked), `CORRUPT` (value.opens) |
 | `merge` | `OTHER_CONTAINER` (from.same_container), `CORRUPT` (roots.intact), `WRONG_KEY` (from.same_data_key), `LOCKED` (container.unlocked) |
 
 <!-- END check order -->
@@ -2072,14 +2110,14 @@ MUST pass the suite.
 
 | Part | Status |
 |---|---|
-| Operation sequences: steps, expected codes, final dump, content read-back, the reads on the final state | ✅ `tree.json`, `content.json`, `history.json`, `previews.json`, `signatures.json`, `encryption.json`, `copy.json`, `metadata.json` |
+| Operation sequences: steps, expected codes, final dump, content read-back, the reads on the final state | ✅ `tree.json`, `content.json`, `history.json`, `previews.json`, `signatures.json`, `encryption.json`, `copy.json`, `metadata.json`, `values.json` |
 | Damaged and foreign files every implementation MUST accept or reject (R8–R10, R12): a container damaged with SQL or in its bytes, reopened; expected codes, `check` findings, steps after opening | ✅ `open.json` (expectations from the rules, not from the model) |
 | Import of ZIP files and SQLite Archives (damaged ones too) and export to ZIP, SQLite Archive and a folder: expected codes, entries, round trips | ✅ `exchange.json` |
 | Merge cases, with up to three copies and merges between them, checked in both directions and merged twice | ✅ `merge.json` |
 | The statements of the write callback (5.6, "Rows that belong to a new version"): each one runs or is refused, a refused one also when the callback ignores the error, and the app's rows afterwards | ✅ `write_guard.json` (expectations from the rules, not from the model) |
 | Crypto vectors: Ed25519 (RFC 8032) | ✅ `crypto.json` |
 | Crypto vectors: HMAC-SHA-256 (RFC 4231), HKDF (RFC 5869), XChaCha20-Poly1305, Argon2id, Amqhora's derived keys, MACs and sealed values | ✅ `crypto.json` |
-| The bytes stored, salts, nonces and ciphertexts included, with the same random source: compared across the implementations, as the model has no XChaCha20 or Argon2id (`make conformance-cross`) | ✅ raw dumps of the cases of `tree.json`, `content.json`, `history.json`, `previews.json`, `signatures.json`, `encryption.json`, `copy.json`, `exchange.json`, `metadata.json` and `merge.json` |
+| The bytes stored, salts, nonces and ciphertexts included, with the same random source: compared across the implementations, as the model has no XChaCha20 or Argon2id (`make conformance-cross`) | ✅ raw dumps of the cases of `tree.json`, `content.json`, `history.json`, `previews.json`, `signatures.json`, `encryption.json`, `copy.json`, `exchange.json`, `metadata.json`, `values.json` and `merge.json` |
 
 ### 8.5 How the specification changes
 
@@ -2134,6 +2172,7 @@ implementation before the next.
 | Merging (section 6) | ✅ | Checked: symmetric, idempotent, invariants hold | 162 cases, 8,493 steps (6 of them on metadata) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Previews | ✅ | Partly | 105 cases, 4,068 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Field encryption, sealing what is stored, a new data key | ✅ | Partly | 119 cases, 4,580 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Sealed values in extension tables (2.11) | ✅ | Partly | 56 cases, 2,127 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Copies | ✅ | Partly | 107 cases, 4,595 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Signatures (Ed25519) | ✅ | Partly | 108 cases, 4,119 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Metadata: node properties, extension tables, search (2.8, 2.14) | ✅ | Partly | 115 cases, 4,270 steps | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |

@@ -96,7 +96,7 @@ form. The rest is grouped:
 | `Properties()` | `Get`, `All`, `Set`, `Remove`: the app's metadata of the container |
 | `NodeProperties()` | `Get`, `All`, `Set`, `Remove`: metadata per node; keys `PropertyTitle`, `PropertyPurpose`, … |
 | `Previews()` | `Set`, `Get`, `All`, `Remove`, `SetContainer`, `Container`, `UseAsContainer` |
-| `Encryption()` | `AddPassword`, `AddKey`, `Unlock`, `UnlockWithKey`, `Lock`, `IsUnlocked`, `Keys`, `RemoveKey`, `Seal`, `RekeyWithPassword`, `RekeyWithKey` |
+| `Encryption()` | `AddPassword`, `AddKey`, `Unlock`, `UnlockWithKey`, `Lock`, `IsUnlocked`, `Keys`, `RemoveKey`, `Seal`, `RekeyWithPassword`, `RekeyWithKey`, `SealValue`, `OpenValue` |
 | `Signatures()` | `SignVersion`, `SignContainer` (any `crypto.Signer` with an Ed25519 key), `Verify`, `All`, `OfVersion` |
 | `Extensions()` | `Register`, `Get`, `All`, `Remove`: the register of `x_…` and `cache_…` tables |
 | `Search()` | `Query`, `Refresh`, `Drop` |
@@ -284,6 +284,23 @@ set further ones in a DSN of your own, `file:…?_pragma=…`, as `OpenAppDB`
 does. A container in memory has no file to connect to
 (`ErrInvalidArgument`).
 
+- **Secrets in your tables.** Encryption covers files, not your rows. Seal
+  single values with `Encryption().SealValue` and read them with
+  `OpenValue`; the password and the data key stay in the library, and a
+  rekey by any program that uses an Amqhora library seals them again. The
+  table is `STRICT` with a primary key, the column a `BLOB`. Seal and store
+  in one write transaction, so that no rekey comes between them:
+
+  ```go
+  conn, err := db.Conn(ctx) // BEGIN and COMMIT on one connection of the pool
+  defer conn.Close()
+  _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE")
+  body, err := c.Encryption().SealValue(ctx, "x_acme_notes", "body", []any{id}, []byte("secret"))
+  _, err = conn.ExecContext(ctx, "INSERT INTO x_acme_notes (id, body) VALUES (?, ?)", id, body)
+  _, err = conn.ExecContext(ctx, "COMMIT")
+  ```
+
+  `id` is the row's primary key (an `int`, `int64`, `string` or `[]byte`).
 - **Two transactions, not one.** A file operation and your SQL run on two
   connections, so they cannot commit together. Create the file first, then
   the row that refers to it: if the process stops in between, a file without

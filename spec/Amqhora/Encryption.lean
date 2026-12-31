@@ -121,7 +121,8 @@ def sealNode (id : Id) (s : State) : Except Error State :=
 source), wrapped only with `secret`: every other password and key is removed,
 since it wraps the old data key. Everything sealed is sealed again, and
 sealed content is keyed by the new key's MAC, so whoever had the old data key
-cannot read what is sealed from now on. Needs the old key; a signed sealed
+cannot read what is sealed from now on. The sealed values in extension tables
+(`Values.lean`), of any app, are among it. Needs the old key; a signed sealed
 version cannot be sealed again (`SIGNED`). -/
 def rekey (wid : Id) (secret : Secret) (label : Option String) (dataKey : DataKey) (keyId : Id)
     (now : Time) (s : State) : Except Error State :=
@@ -133,6 +134,7 @@ def rekey (wid : Id) (secret : Secret) (label : Option String) (dataKey : DataKe
     { s with
       keys := [{ id := wid, secret, label := nonEmpty label, createdAt := now }], dataKey := dataKey.bytes, keyId,
       versions := s.versions.map fun v => { v with blob := resealed v.blob },
-      blobs := s.blobs.map fun b => if b.sealed then b.sealWith dataKey.bytes else b }
+      blobs := s.blobs.map fun b => if b.sealed then b.sealWith dataKey.bytes else b,
+      values := s.values.map fun v => if v.keyId == s.keyId then { v with keyId } else v }
 
 end Amqhora

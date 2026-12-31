@@ -12,7 +12,7 @@ namespace Amqhora
 container ID never change. -/
 inductive Part where
   | nodes | tombstones | versions | versionTombstones | blobs | properties | previews | signatures
-  | keys | dataKey | keyId | unlocked | nodeProps | extensions
+  | keys | dataKey | keyId | unlocked | nodeProps | extensions | values
   deriving DecidableEq, Repr
 
 /-- What `prune` and the other removals of versions change. -/
@@ -42,9 +42,10 @@ def Op.touches : Op → List Part
   | .removeKey .. => [.keys]
   | .copy .. => [.nodes, .versions, .previews, .nodeProps]
   | .sealNode .. => [.nodes, .versions, .blobs, .previews]
-  | .rekey .. => [.keys, .dataKey, .keyId, .versions, .blobs]
+  | .rekey .. => [.keys, .dataKey, .keyId, .versions, .blobs, .values]
   | .setNodeProperty .. | .removeNodeProperty .. => [.nodeProps]
   | .registerExtension .. | .removeExtension .. => [.extensions]
+  | .sealValue .. => [.values]
 
 /-- `s'` agrees with `s` on every part outside `ps`. -/
 structure Frame (ps : List Part) (s s' : State) : Prop where
@@ -62,6 +63,7 @@ structure Frame (ps : List Part) (s s' : State) : Prop where
   unlocked : .unlocked ∉ ps → s'.unlocked = s.unlocked
   nodeProps : .nodeProps ∉ ps → s'.nodeProps = s.nodeProps
   extensions : .extensions ∉ ps → s'.extensions = s.extensions
+  values : .values ∉ ps → s'.values = s.values
   chunkSize : s'.chunkSize = s.chunkSize
   containerId : s'.containerId = s.containerId
 
@@ -69,13 +71,13 @@ structure Frame (ps : List Part) (s s' : State) : Prop where
 so a new field breaks the build until it is a `Part` with a field of `Frame`
 (or, like the chunk size, a field that never changes). -/
 theorem Frame.eq {s s' : State} (h : Frame [] s s') : s' = s := by
-  obtain ⟨n, t, v, vt, b, c, pr, p, g, ci, k, dk, ki, u, np, e⟩ := s
-  obtain ⟨n', t', v', vt', b', c', pr', p', g', ci', k', dk', ki', u', np', e'⟩ := s'
+  obtain ⟨n, t, v, vt, b, c, pr, p, g, ci, k, dk, ki, u, np, e, va⟩ := s
+  obtain ⟨n', t', v', vt', b', c', pr', p', g', ci', k', dk', ki', u', np', e', va'⟩ := s'
   have nil : ∀ q : Part, q ∉ ([] : List Part) := fun _ => List.not_mem_nil
-  obtain ⟨hn, ht, hv, hvt, hb, hpr, hp, hg, hk, hdk, hki, hu, hnp, he, hc, hci⟩ := h
-  simp only at hn ht hv hvt hb hpr hp hg hk hdk hki hu hnp he hc hci
+  obtain ⟨hn, ht, hv, hvt, hb, hpr, hp, hg, hk, hdk, hki, hu, hnp, he, hva, hc, hci⟩ := h
+  simp only at hn ht hv hvt hb hpr hp hg hk hdk hki hu hnp he hva hc hci
   rw [hn (nil _), ht (nil _), hv (nil _), hvt (nil _), hb (nil _), hpr (nil _), hp (nil _), hg (nil _), hk (nil _),
-    hdk (nil _), hki (nil _), hu (nil _), hnp (nil _), he (nil _), hc, hci]
+    hdk (nil _), hki (nil _), hu (nil _), hnp (nil _), he (nil _), hva (nil _), hc, hci]
 
 /-- The frame lemma: an operation changes only the parts it touches. -/
 theorem Op.frame {op : Op} {s s' : State} (h : op.apply s = .ok s') : Frame op.touches s s' := by
@@ -90,7 +92,7 @@ theorem Op.frame {op : Op} {s s' : State} (h : op.apply s = .ok s') : Frame op.t
       Amqhora.signVersion, Amqhora.signContainer, Amqhora.verify, Amqhora.addKey, Amqhora.unlock,
       Amqhora.lock, Amqhora.removeKey, Amqhora.copy, Amqhora.sealNode, Amqhora.rekey,
       Amqhora.createFileWithContent, Amqhora.setNodeProperty, Amqhora.removeNodeProperty,
-      Amqhora.registerExtension, Amqhora.removeExtension, Part.pruning, Part.removal] at h ⊢
+      Amqhora.registerExtension, Amqhora.removeExtension, Amqhora.sealValue, Part.pruning, Part.removal] at h ⊢
   all_goals op_cases h
   all_goals (try subst h)
   all_goals constructor

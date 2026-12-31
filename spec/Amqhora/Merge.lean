@@ -437,7 +437,9 @@ def merge.effect (a b : State) : State × List Conflict := Id.run do
     nodes, tombstones, versionTombstones, blobs,
     chunkSize := max a.chunkSize b.chunkSize, containerId := a.containerId,
     keys := unionBy (·.id) pickKey a.keys b.keys, dataKey := keyed.dataKey, keyId := keyed.keyId,
-    unlocked := a.unlocked || b.unlocked }
+    unlocked := a.unlocked || b.unlocked,
+    -- the apps' tables are not merged: the file keeps its own
+    values := a.values }
   -- 4: the tree
   let (s, c1) := fixOrphans base
   let (s, c2) := fixCycles (s.nodes.length + 1) s []

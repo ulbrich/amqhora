@@ -45,7 +45,7 @@ func (c *Container) RawDump(ctx context.Context) (string, error) {
 		}
 		quoted := make([]string, len(columns))
 		for i, col := range columns {
-			quoted[i] = "quote(\"" + col + "\")"
+			quoted[i] = "quote(\"" + strings.ReplaceAll(col, "\"", "\"\"") + "\")"
 		}
 		where := "" // meta.created_by names the library that wrote the file
 		if table == "meta" {

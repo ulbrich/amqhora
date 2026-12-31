@@ -222,9 +222,9 @@ public class Encryption internal constructor(private val container: Container) {
 
     /**
      * Replaces the data key with a new one, wrapped only with [password], and returns the ID of the new wrapping:
-     * every other password and key is removed, since it wraps the old data key. Everything sealed is sealed again, so
-     * whoever had the old data key cannot read what is sealed from now on. The checks are those of [addPassword];
-     * then it needs the container unlocked (`NOT_ENCRYPTED`, `LOCKED`), and a signed sealed version cannot be sealed
+     * every other password and key is removed, since it wraps the old data key. Everything sealed is sealed again,
+     * also the values of [sealValue] in the tables of any app, so whoever had the old data key cannot read what is
+     * sealed from now on. The checks are those of [addPassword]; then it needs the container unlocked (`NOT_ENCRYPTED`, `LOCKED`), and a signed sealed version cannot be sealed
      * again (`SIGNED`). Damaged sealed content is `CORRUPT`.
      */
     @JvmOverloads
@@ -233,6 +233,44 @@ public class Encryption internal constructor(private val container: Container) {
     /** [rekeyWithPassword] with a 256-bit key from the app. */
     @JvmOverloads
     public fun rekeyWithKey(key: ByteArray, label: String = ""): Id = rekey(Secret.raw(key), label)
+
+    /**
+     * Seals [plain] for one place in the app's own table and returns what to store there. Neither the password nor the
+     * data key leaves the library. The value opens only for the same [table], [column] and [row] (the row's primary
+     * key, in the key's order: [Long], [Int], [String] or [ByteArray]), so nobody can move it to another row unnoticed;
+     * after changing a key or renaming a table or column, seal the value again.
+     *
+     * The table must exist, be `STRICT` and have a primary key of `INTEGER`, `TEXT` or `BLOB` columns; the column must
+     * be `BLOB` or `ANY` and outside the key ([InvalidArgumentException]). Then a rekey, by any program, finds the value
+     * and seals it again. Store it as it is: a rekey does not find one inside other data, such as JSON.
+     *
+     * Seal and store inside one write transaction of the app's connection (`BEGIN IMMEDIATE`). Otherwise a rekey may
+     * come between the two, and nothing opens the value any more.
+     *
+     * `INVALID_TABLE` for a name that is no extension table's, then `NOT_ENCRYPTED` or `LOCKED`.
+     */
+    public fun sealValue(table: String, column: String, row: List<Any>, plain: ByteArray): ByteArray {
+        checkValueTable(table)
+        return container.view { s ->
+            val key = s.requireKey()
+            val parts = keyParts(row)
+            s.checkValuePlace(table, column, parts)
+            s.sealFor(key, valueContext(table, column, parts), plain)
+        }
+    }
+
+    /**
+     * Opens a value that [sealValue] sealed for this place: `INVALID_TABLE`, `NOT_ENCRYPTED`, `LOCKED`, and `CORRUPT` if
+     * it is damaged, from another place or sealed with another data key.
+     */
+    public fun openValue(table: String, column: String, row: List<Any>, sealed: ByteArray): ByteArray {
+        checkValueTable(table)
+        return container.view { s ->
+            val key = s.requireKey()
+            openWith(key.seal, key.id, valueContext(table, column, keyParts(row)), sealed)
+                ?: throw fail(Code.CORRUPT, "a sealed value does not open")
+        }
+    }
 
     /**
      * As [addSecret], in two passes: the random source gives the data key, its ID, the salt and the wrapping's nonce,
@@ -249,7 +287,7 @@ public class Encryption internal constructor(private val container: Container) {
         apply = { t, reseal, wrap, fresh, now ->
             val new = fresh ?: throw InternalException("no new data key")
             val wrapped = wrap(new)
-            t.applyReseal(reseal, new)
+            t.applyReseal(reseal, t.requireKey(), new) // the old key is held until the commit
             t.execute("DELETE FROM encryption_keys")
             t.insertWrapping(wrapped, label, now)
             new

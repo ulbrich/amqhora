@@ -132,6 +132,7 @@ pub mod testing;
 mod trash;
 mod tree;
 mod validation;
+mod values;
 mod zip;
 
 #[cfg(test)]
@@ -168,6 +169,7 @@ pub use sources::{Clock, IdSource, OsRandom, RandomSource, SystemClock, UuidV7So
 pub use streaming::{ContentCheck, ContentReader, ReadOptions, Values, WriteTx};
 pub use trash::DEFAULT_KEEP_COPIES;
 pub use validation::{valid_media_type, valid_name};
+pub use values::KeyPart;
 
 /// The version of this library, written to `meta.created_by` by default.
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");

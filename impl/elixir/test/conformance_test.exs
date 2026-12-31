@@ -14,7 +14,7 @@ defmodule Amqhora.ConformanceTest do
 
   # files whose cases have steps and a final dump
   @step_files ~w(tree.json content.json history.json previews.json signatures.json encryption.json copy.json
-                 metadata.json exchange.json)
+                 metadata.json exchange.json values.json)
 
   for file <- @step_files ++ ["open.json", "crypto.json", "merge.json"] do
     test file do

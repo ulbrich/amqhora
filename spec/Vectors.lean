@@ -76,6 +76,10 @@ def main (args : List String) : IO UInt32 := do
     { name := "metadata", codes := metadataCodes, runs :=
         metadataScenarios.map (fun (name, steps) => (runSteps name steps, steps.length)) ++
         random 100 8000 (fun n seed => runRandomSteps n seed randomMetadataStep (chunk seed) randomSteps) },
+    { name := "values", codes := valueCodes, runs :=
+        valueScenarios.map (fun (name, chunk, steps) => (runSteps name steps chunk, steps.length)) ++
+        (List.range 50).map fun i =>
+          (runRandomValues s!"random {i + 1}" (9000 + i) (chunk i) randomSteps, randomSteps) },
     { name := "merge", codes := mergeCodes, runs :=
         (mergeScenarios ++ threeCopyScenarios).map (fun c => (runMergeCase c, c.length)) ++
         (List.range 100).map fun i =>

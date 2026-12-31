@@ -185,6 +185,8 @@ internal class ResealPlan(
     val texts: List<Triple<Id, String, ByteArray>>,
     /** Every sealed preview, with its image opened. */
     val previews: List<Pair<PreviewRow, ByteArray>>,
+    /** The sealed values in the apps' tables. */
+    val values: List<StoredValue>,
 ) {
     /** Overwrites the opened names, texts and images with zeros, once they are sealed again or not needed. */
     fun wipe() {
@@ -197,8 +199,8 @@ internal class ResealPlan(
 /**
  * The damage that sealing everything again with a new key would meet, checked before anything is written, as in the
  * other implementations, so that a file with several faults fails with the same error everywhere: every sealed blob
- * ([checkBlob], which also hashes it with [to]'s content key), then every sealed name, comment, author and preview
- * must open (`CORRUPT`).
+ * ([checkBlob], which also hashes it with [to]'s content key), then every sealed name, comment, author and preview,
+ * and every sealed value in the apps' tables, must open (`CORRUPT`).
  */
 internal fun Session.checkReseal(from: DataKey, to: DataKey): ResealPlan {
     val hashes = rows(listOf("hash"), "FROM blobs WHERE encryption IS NOT NULL ORDER BY hash") { it.hash(0) }
@@ -241,7 +243,7 @@ internal fun Session.checkReseal(from: DataKey, to: DataKey): ResealPlan {
                 checkInterrupted()
                 p to opened(from, previewContext(p.node, p.maxPx), p.image, false).also(held::add) // CORRUPT
             }
-        return ResealPlan(blobs, plainNames, plainTexts, previews)
+        return ResealPlan(blobs, plainNames, plainTexts, previews, checkValues(from))
     } catch (e: Throwable) {
         for (plain in held) plain.fill(0)
         throw e
@@ -249,10 +251,10 @@ internal fun Session.checkReseal(from: DataKey, to: DataKey): ResealPlan {
 }
 
 /**
- * Seals everything [checkReseal] found again with [to]: names, comments and authors, content, previews, in this
- * order of the random draws.
+ * Seals everything [checkReseal] found, sealed with [from] now, again with [to]: names, comments and authors,
+ * content, previews, the apps' values, in this order of the random draws.
  */
-internal fun Session.applyReseal(p: ResealPlan, to: DataKey) {
+internal fun Session.applyReseal(p: ResealPlan, from: DataKey, to: DataKey) {
     for ((id, plain) in p.names) {
         val place = nameContext(id)
         execute(
@@ -275,6 +277,7 @@ internal fun Session.applyReseal(p: ResealPlan, to: DataKey) {
         val sealed = sealFor(to, previewContext(q.node, q.maxPx), plain)
         execute("UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?", sealed, q.node, q.maxPx)
     }
+    resealValues(p.values, from, to)
 }
 
 /** A sealed value opened with [from]; `CORRUPT` if it does not open, or for [text] that is not UTF-8 (E5). */

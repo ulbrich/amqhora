@@ -181,6 +181,12 @@ fn apply_step(mut c: Container, s: std.json.Value, mut x: Exchange) -> str needs
         c.register_extension(jstr(s, "name")?, jstr(s, "purpose")?, jstr_opt(s, "owner") ?? "")?
     } else if op == "remove_extension" {
         c.remove_extension(jstr(s, "name")?)?
+    } else if op == "seal_value" {
+        let sealed = c.seal_value(jstr(s, "table")?, jstr(s, "column")?, step_row(s)?, utf8(jstr(s, "plain")?))?
+        let _ = on_file(c, jstr(s, "sql")?, [.Blob(sealed)])?
+    } else if op == "open_value" {
+        let plain = step_open_value(mut c, s)?
+        if plain != jstr(s, "plain")? { return "opened ${plain}" }
     } else if op == "sql" {
         // an app's own connection to the file
         let .Some(path) = c.path.clone() else { return "an sql step on a container in memory" }
@@ -194,6 +200,37 @@ fn apply_step(mut c: Container, s: std.json.Value, mut x: Exchange) -> str needs
         return "unsupported operation ${op}"
     }
     "ok"
+}
+
+/// The rows of a statement on a connection of its own to the case's file.
+fn on_file(c: Container, sql: str, params: [Val]) -> Vec<Vec<Val>> needs { Native } fails { Error } {
+    let .Some(path) = c.path.clone() else { fail invalid_argument("a container in memory") }
+    let db = Db.open(path, OPEN_READWRITE)?
+    defer db.close()
+    db.rows(sql, params)?
+}
+
+/// The row of a seal_value or open_value: the primary key, in its order.
+fn step_row(s: std.json.Value) -> Vec<Val> fails { Error } {
+    let out: Vec<Val> = []
+    for p in jlist(s, "row") {
+        if jstr_opt(p, "integer") is .Some(i) {
+            let n = std.num.parse_i64(i) catch { _ => { fail invalid_argument("not an integer: ${i}") } }
+            out.push(.Int(n))
+        } else if jstr_opt(p, "text") is .Some(t) {
+            out.push(txt(t))
+        } else {
+            out.push(.Blob(jhex(p, "blob")?))
+        }
+    }
+    out
+}
+
+/// Opens, for the step's place, the value the step's query gives.
+fn step_open_value(mut c: Container, s: std.json.Value) -> str needs { Native } fails { Error } {
+    let rows = on_file(c, jstr(s, "sql")?, [])?
+    let plain = c.open_value(jstr(s, "table")?, jstr(s, "column")?, step_row(s)?, rows[0][0].bytes()?)?
+    std.text.from_utf8_lossy(plain)
 }
 
 fn test_key(s: std.json.Value) -> Signer fails { Error } {
@@ -328,7 +365,7 @@ pub fn write_raw_dump(path: Option<str>, name: str, mut c: Container) -> Vec<str
 
 /// The slices whose raw dump `make conformance-cross` compares.
 fn raw_slice(name: str) -> bool {
-    name == "tree.json" || name == "content.json" || name == "history.json" || name == "previews.json" || name == "signatures.json" || name == "encryption.json" || name == "copy.json" || name == "exchange.json" || name == "metadata.json"
+    name == "tree.json" || name == "content.json" || name == "history.json" || name == "previews.json" || name == "signatures.json" || name == "encryption.json" || name == "copy.json" || name == "exchange.json" || name == "metadata.json" || name == "values.json"
 }
 
 /// Where the raw dump of case i (from 0) of a slice goes, with AMQHORA_RAW_DUMP_DIR set; suffix ends the name.
@@ -357,6 +394,7 @@ fn run_read(mut c: Container, r: std.json.Value) -> str needs { Native } fails {
         for g in c.signatures()? { ids.push(g.id) }
         return ids_json(ids)
     }
+    if what == "open_value" { return json_str(step_open_value(mut c, r)?) }
     let id = Id.parse(jstr(r, "id")?) ?? Id.root()
     if what == "children" {
         let ids: Vec<Id> = []
@@ -385,6 +423,7 @@ fn read_key(what: str) -> str {
     if what == "path_of" { return "path" }
     if what == "node_at" { return "id" }
     if what == "get_preview" { return "max_px" }
+    if what == "open_value" { return "plain" }
     "ids"
 }
 

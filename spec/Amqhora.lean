@@ -11,6 +11,7 @@ import Amqhora.Hmac
 import Amqhora.Encryption
 import Amqhora.Copy
 import Amqhora.Metadata
+import Amqhora.Values
 import Amqhora.Merge
 import Amqhora.Reads
 import Amqhora.Ops
@@ -29,6 +30,7 @@ import Amqhora.ProofsEncryption
 import Amqhora.ProofsVersionStrings
 import Amqhora.ProofsVersionForm
 import Amqhora.ProofsBuried
+import Amqhora.ProofsValues
 import Amqhora.ProofsAll
 import Amqhora.ProofsChecks
 import Amqhora.ProofsReads

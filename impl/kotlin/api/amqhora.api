@@ -327,6 +327,7 @@ public final class org/amqhora/Encryption {
 	public final fun isUnlocked ()Z
 	public final fun keys ()Ljava/util/List;
 	public final fun lock ()V
+	public final fun openValue (Ljava/lang/String;Ljava/lang/String;Ljava/util/List;[B)[B
 	public final fun rekeyWithKey ([B)Lorg/amqhora/Id;
 	public final fun rekeyWithKey ([BLjava/lang/String;)Lorg/amqhora/Id;
 	public static synthetic fun rekeyWithKey$default (Lorg/amqhora/Encryption;[BLjava/lang/String;ILjava/lang/Object;)Lorg/amqhora/Id;
@@ -335,6 +336,7 @@ public final class org/amqhora/Encryption {
 	public static synthetic fun rekeyWithPassword$default (Lorg/amqhora/Encryption;Ljava/lang/String;Ljava/lang/String;ILjava/lang/Object;)Lorg/amqhora/Id;
 	public final fun removeKey (Lorg/amqhora/Id;)V
 	public final fun seal (Lorg/amqhora/Id;)V
+	public final fun sealValue (Ljava/lang/String;Ljava/lang/String;Ljava/util/List;[B)[B
 	public final fun unlock (Ljava/lang/String;)V
 	public final fun unlockWithKey ([B)V
 }

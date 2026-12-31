@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 
 use amqhora::testing::OpenOptionsExt;
 use amqhora::{
-    Archive, Code, Container, Content, CreateOptions, Ed25519Signer, Error, FileOptions, Id, ImportOptions,
+    Archive, Code, Container, Content, CreateOptions, Ed25519Signer, Error, FileOptions, Id, ImportOptions, KeyPart,
     OpenOptions, ReadOptions, SignatureStatus, SigningKey, VersionOptions,
 };
 use common::{ScriptedClock, ScriptedIds, ScriptedRandom, hex, unhex};
@@ -154,6 +154,58 @@ fn search(c: &Container, step: &Value) -> String {
     "ok".into()
 }
 
+/// The row of a `seal_value` or `open_value`: the primary key, in its order.
+fn row_of(step: &Value) -> Vec<RowKey> {
+    let part = |v: &Value| {
+        if let Some(i) = v["integer"].as_str() {
+            RowKey::Integer(i.parse().expect("an integer"))
+        } else if let Some(t) = v["text"].as_str() {
+            RowKey::Text(t.to_owned())
+        } else {
+            RowKey::Blob(unhex(string(&v["blob"])))
+        }
+    };
+    step["row"].as_array().expect("a row").iter().map(part).collect()
+}
+
+/// The parts of a row's key as a step gives them.
+enum RowKey {
+    Integer(i64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl RowKey {
+    fn part(&self) -> KeyPart<'_> {
+        match self {
+            RowKey::Integer(i) => KeyPart::Integer(*i),
+            RowKey::Text(t) => KeyPart::Text(t),
+            RowKey::Blob(b) => KeyPart::Blob(b),
+        }
+    }
+}
+
+/// Seals the step's `plain` and stores it with the step's statement.
+fn seal_value(c: &Container, step: &Value, file: &Path) -> amqhora::Result<()> {
+    let row = row_of(step);
+    let row: Vec<KeyPart<'_>> = row.iter().map(RowKey::part).collect();
+    let plain = string(&step["plain"]).as_bytes();
+    let sealed = c.encryption().seal_value(string(&step["table"]), string(&step["column"]), &row, plain)?;
+    let db = rusqlite::Connection::open(file).unwrap();
+    assert_eq!(db.execute(string(&step["sql"]), [sealed]).unwrap(), 1);
+    Ok(())
+}
+
+/// Opens the value the step's query gives.
+fn open_value(c: &Container, step: &Value, file: &Path) -> amqhora::Result<String> {
+    let row = row_of(step);
+    let row: Vec<KeyPart<'_>> = row.iter().map(RowKey::part).collect();
+    let db = rusqlite::Connection::open(file).unwrap();
+    let sealed: Vec<u8> = db.query_row(string(&step["sql"]), [], |r| r.get(0)).unwrap();
+    let plain = c.encryption().open_value(string(&step["table"]), string(&step["column"]), &row, &sealed)?;
+    Ok(String::from_utf8(plain).expect("UTF-8"))
+}
+
 /// Runs one step and returns `ok` or the error code; `x` holds the archives of
 /// an exchange case and the container's file, which an `sql` step changes on a
 /// connection of its own.
@@ -164,6 +216,18 @@ fn run_step(c: &Container, s: &Scripted, step: &Value, x: Option<&Exchange>) -> 
         let db = rusqlite::Connection::open(file).unwrap();
         db.execute_batch(string(&step["sql"])).unwrap();
         return "ok".into();
+    }
+    if op == "seal_value" || op == "open_value" {
+        let file = x.and_then(|x| x.container.as_ref()).expect("a container in a file");
+        let result = if op == "seal_value" {
+            seal_value(c, step, file)
+        } else {
+            open_value(c, step, file).map(|plain| assert_eq!(plain, string(&step["plain"])))
+        };
+        return match result {
+            Ok(()) => "ok".into(),
+            Err(e) => e.code().map_or_else(|| format!("unexpected error: {e}"), |c| c.as_str().to_owned()),
+        };
     }
     if op == "import" || op == "export" {
         let x = x.expect("an exchange case");
@@ -418,7 +482,7 @@ fn run_case(case: &Value, raw: Option<PathBuf>) -> Result<(), String> {
             serde_json::to_string_pretty(&case["final"]).unwrap()
         ));
     }
-    check_reads(&c, case)?;
+    check_reads(&c, case, &file)?;
     // Ed25519 is deterministic, but the dump leaves the signature bytes out:
     // every signature must verify (rows of scheme cms, which other programs
     // store, are UNSUPPORTED_VERSION; the steps check it)
@@ -473,7 +537,7 @@ fn raw_dump(path: &Path) -> String {
     ) {
         let quoted: Vec<String> = strings("SELECT name FROM pragma_table_info(?) ORDER BY cid", &[&table])
             .iter()
-            .map(|c| format!("quote(\"{c}\")"))
+            .map(|c| format!("quote(\"{}\")", c.replace('"', "\"\"")))
             .collect();
         let filter = if table == "meta" { " WHERE key <> 'created_by'" } else { "" };
         out += &format!("{table}\n");
@@ -493,7 +557,7 @@ fn raw_dump(path: &Path) -> String {
 fn raw_dump_path(file: &str, i: usize) -> Option<PathBuf> {
     let dir = std::env::var("AMQHORA_RAW_DUMP_DIR").ok().filter(|d| !d.is_empty())?;
     let slice = file.strip_suffix(".json").unwrap_or(file);
-    ["tree", "content", "history", "previews", "signatures", "encryption", "copy", "exchange", "metadata"]
+    ["tree", "content", "history", "previews", "signatures", "encryption", "copy", "exchange", "metadata", "values"]
         .contains(&slice)
         .then(|| PathBuf::from(dir).join(format!("{slice}-{:03}.txt", i + 1)))
 }
@@ -550,6 +614,11 @@ fn conformance_copy() {
 #[test]
 fn conformance_exchange() {
     run_file("exchange.json");
+}
+
+#[test]
+fn conformance_values() {
+    run_file("values.json");
 }
 
 #[test]
@@ -965,7 +1034,7 @@ fn conformance_merge() {
 
 /// Runs every read of a case on its final state (conformance/README.md,
 /// "Reads").
-fn check_reads(c: &Container, case: &Value) -> Result<(), String> {
+fn check_reads(c: &Container, case: &Value, file: &Path) -> Result<(), String> {
     let Some(reads) = case["reads"].as_array() else { return Ok(()) };
     let ids = |list: Vec<Id>| Value::from(list.iter().map(Id::hex).collect::<Vec<_>>());
     for r in reads {
@@ -981,6 +1050,7 @@ fn check_reads(c: &Container, case: &Value) -> Result<(), String> {
                 (c.previews().get(id(), min).map(|p| p.map_or(Value::Null, |p| Value::from(p.max_px))), "max_px")
             }
             "signatures" => (c.signatures().all().map(|gs| ids(gs.iter().map(|g| g.id).collect())), "ids"),
+            "open_value" => (open_value(c, r, file).map(Value::from), "plain"),
             other => panic!("unknown read {other}"),
         };
         let what = format!("{} {}{}", r["read"], r["id"], r["path"]);

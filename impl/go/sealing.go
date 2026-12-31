@@ -201,8 +201,9 @@ func (c *Container) applySeal(ctx context.Context, p sealPlan) error {
 
 // RekeyWithPassword replaces the data key with a new one, wrapped only with
 // password: every other password and key is removed, since it wraps the old
-// data key. Everything sealed is sealed again, so whoever had the old data
-// key cannot read what is sealed from now on. It returns the ID of the new
+// data key. Everything sealed is sealed again, also the values of SealValue
+// in the tables of any app, so whoever had the old data key cannot read what
+// is sealed from now on. It returns the ID of the new
 // wrapping. The checks are those of AddPassword; then it needs the container
 // unlocked (ErrNotEncrypted, ErrLocked), and a signed sealed version cannot be
 // sealed again (ErrSigned). The password's key is derived as AddPassword
@@ -300,6 +301,7 @@ type rekeyPlan struct {
 	names    []openedValue
 	texts    []openedValue
 	previews []openedValue
+	values   []storedValue // in the apps' tables
 }
 
 // wipe clears the opened plaintexts once they are sealed again.
@@ -359,6 +361,9 @@ func (c *Container) checkRekey(ctx context.Context, wid ID, password, raw []byte
 	if p.previews, err = c.openPreviews(ctx, p.old); err != nil { // CORRUPT
 		return p, err
 	}
+	if p.values, err = c.checkValues(ctx, p.old); err != nil { // CORRUPT
+		return p, err
+	}
 	return p, nil
 }
 
@@ -392,6 +397,9 @@ func (c *Container) applyRekey(ctx context.Context, p rekeyPlan, fresh *dataKey,
 		if err := c.resealValue(ctx, "UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?", pv, pv.row, pv.maxPx); err != nil {
 			return err
 		}
+	}
+	if err := c.resealValues(ctx, p.values, p.old); err != nil {
+		return err
 	}
 	if _, err := c.conn.ExecContext(ctx, "DELETE FROM encryption_keys"); err != nil {
 		return err

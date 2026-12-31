@@ -126,8 +126,9 @@ inductive Error where
   | invalidKey
   | signed
   | otherContainer
-  /-- Damage found by an operation. Only `merge` reports it in the model: a
-  copy whose root is missing, tombstoned, not of type root or has a parent. -/
+  /-- Damage found by an operation. In the model, `merge` reports it for a
+  copy whose root is missing, tombstoned, not of type root or has a parent,
+  and `openValue` for a value that does not open. -/
   | corrupt
   /-- Needs a newer library: in the model, `verify` of a signature of scheme
   `cms`, which is reserved (SPECIFICATION 2.10). -/
@@ -375,6 +376,25 @@ structure Extension where
   changedAt : Time
   deriving DecidableEq, Repr, Inhabited
 
+/-- One column of a row's primary key in an app's table. -/
+inductive KeyPart where
+  | integer (i : Int)
+  | text (t : String)
+  | blob (bytes : List UInt8)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- A sealed value in an extension table: where it is stored, the `key_id` of
+the data key it is sealed with, and its plain text, which the file does not
+show. -/
+structure SealedValue where
+  table : String
+  column : String
+  /-- The row's primary key, in the key's order. -/
+  row : List KeyPart
+  keyId : Id
+  plain : String
+  deriving DecidableEq, Repr, Inhabited
+
 /-- A container: its nodes, versions and blobs, and the IDs of hard-deleted
 nodes and versions. -/
 structure State where
@@ -405,6 +425,9 @@ structure State where
   nodeProps : List NodeProp := []
   /-- The register of extension tables (`extension_tables`): each name once. -/
   extensions : List Extension := []
+  /-- The sealed values in the apps' own tables. Not part of the dump, which
+  leaves those tables out: the reads open them (`openValue`). -/
+  values : List SealedValue := []
   deriving Repr
 
 /-- A new container: just the root, created at `now`. -/

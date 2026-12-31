@@ -21,6 +21,7 @@ file; SPECIFICATION 8.6 lists the counts.
 | `encryption.json` | Field encryption: keys, sealed names, content and previews, sealing what is stored, a new data key (with content, tree, preview and signature operations in between) |
 | `copy.json` | Copies of files and folders (with content, tree and version operations in between) |
 | `metadata.json` | Node properties, the register of extension tables and full-text search (with content and tree operations in between) |
+| `values.json` | Sealed values in extension tables, and a new data key for them (with content, tree, key and signature operations in between) |
 | `exchange.json` | Import of ZIP files and SQLite Archives, export to ZIP, SQLite Archive and a folder (below) |
 | `open.json` | Opening damaged and foreign files: rules R8–R10 and R12 (below) |
 | `merge.json` | Merging copies of a container, up to three, in both directions (below) |
@@ -106,7 +107,7 @@ To run a case:
    `NOT_WRITABLE`, `INVALID_MEDIA_TYPE`, `INVALID_TEXT`, `VERSION_TOO_LONG`,
    `IS_HEAD`, `INVALID_PREVIEW`, `NOT_ENCRYPTED`, `LOCKED`, `WRONG_KEY`,
    `LAST_KEY`, `INVALID_KEY`, `SIGNED`, `UNSUPPORTED_VERSION`, `INVALID_TABLE`,
-   `INVALID_QUERY`; `CORRUPT` only in `open.json`), `INVALID_RANGE`
+   `INVALID_QUERY`; `CORRUPT` only in `open.json` and `values.json`), `INVALID_RANGE`
    (below), or in `exchange.json` one of three names of its own (below). A
    failed step must not change anything, and neither does a step that
    succeeds without anything to change (renaming to the same name, for
@@ -158,7 +159,9 @@ To run a case:
 | `register_extension` | `name`, `purpose`, `owner` (text or `null`; `""` is no owner), `now` (the entry's `changed_at`) |
 | `remove_extension` | `name`; never fails |
 | `search` | `query`, `limit`; a successful step also has `hits`, the set of hits sorted by `id`: `id` (the node), `version_id` (its current version or `null`), `path` (as the view `live_nodes` gives it). Compare the set: sort the hits by `id`; their order (rank) and snippets are SQLite's and not compared. The model never expects more hits than `limit` |
-| `sql` | `sql`, a statement that another program runs on the container between two operations of the library; in `signatures.json` and `encryption.json` it stores a signature of the reserved scheme `cms` (SPECIFICATION 2.10), whose `verify` gives `UNSUPPORTED_VERSION`; in `metadata.json` it damages or replaces the search index `cache_search` (SPECIFICATION 2.14), and the next `search` must rebuild it |
+| `sql` | `sql`, a statement that another program runs on the container between two operations of the library; in `signatures.json` and `encryption.json` it stores a signature of the reserved scheme `cms` (SPECIFICATION 2.10), whose `verify` gives `UNSUPPORTED_VERSION`; in `metadata.json` it damages or replaces the search index `cache_search` (SPECIFICATION 2.14), and the next `search` must rebuild it; in `values.json` it creates the tables of the sealed values, several statements in one `sql` |
+| `seal_value` | `table`, `column`, `row` (the primary key, in its order: a list of `{"integer": "<decimal>"}`, `{"text": "…"}` and `{"blob": "<hex>"}`), `plain` (text; the bytes are its UTF-8 encoding) and `sql`. If sealing succeeds, run `sql` on a connection of its own to the container's file, with the sealed value as its only parameter: it stores the value |
+| `open_value` | `table`, `column`, `row` as for `seal_value`, and `sql`, a query on a connection of its own whose only value is the one to open; a successful step also has `plain`. The query may read another place than the one named, and the value then does not open (`CORRUPT`) |
 
 `content` is text; the bytes are its UTF-8 encoding.
 
@@ -176,8 +179,8 @@ milliseconds.
 
 ### Reads
 
-The cases of the eight slices of operation sequences (`tree.json` to
-`metadata.json`) end with `reads`: reading calls on the final state and what
+The cases of the nine slices of operation sequences (`tree.json` to
+`values.json`) end with `reads`: reading calls on the final state and what
 they return, computed by the model's `spec/Amqhora/Reads.lean`. A read
 changes nothing. Each has `read`, its arguments and `expect`, which is
 `"ok"` or an error code; with `"ok"` it also has its result, under the key
@@ -192,10 +195,12 @@ the table names.
 | `versions` | `id` | `ids`: oldest first, those in the trash included | `versions` |
 | `get_preview` | `id`, `min_px` | `max_px` of the preview shown at that size, or `null` without previews | `get_preview` |
 | `signatures` | none | `ids`: every signature, by `created_at`, then ID | `list_signatures` |
+| `open_value` | `table`, `column`, `row`, `sql`, as for the step | `plain` | `open_value` |
 
 The reads cover every node of the final state, every ID that was purged
 (`NOT_FOUND`), the path of every node outside the trash, a path with empty
-parts, a name no node has, and for previews the sizes 1, each preview's
+parts, a name no node has, every sealed value in an extension table, and for
+previews the sizes 1, each preview's
 `max_px` and one more than the largest.
 
 ### Canonical dump
@@ -261,7 +266,8 @@ operation on plain values.
 | Operation | Draws, in this order |
 |---|---|
 | `add_password`, `add_key` | The first wrapping only: the data key, then its `key_id`. A password: the salt. The nonce of `wrapped_key` |
-| `rekey` | The data key, its `key_id`; a password: the salt; the nonce of `wrapped_key`. Then, sealed again: the names of `nodes` by ID; `comment`, then `created_by`, of `versions` by ID (only those sealed); the chunks of the sealed blobs by their stored hash, each by `seq` (none if the new hash is the old one); `previews` by node ID and `max_px` |
+| `rekey` | The data key, its `key_id`; a password: the salt; the nonce of `wrapped_key`. Then, sealed again: the names of `nodes` by ID; `comment`, then `created_by`, of `versions` by ID (only those sealed); the chunks of the sealed blobs by their stored hash, each by `seq` (none if the new hash is the old one); `previews` by node ID and `max_px`; the values in extension tables by table name, column (in the table's order) and key (its columns in the key's order, compared as `BINARY`) |
+| `seal_value` | The nonce |
 | `seal` | Of the node and everything below it, trash included: `comment`, then `created_by`, of the plain versions by ID (only those that are not null); the plain names by node ID (never the root's); the chunks of the plain blobs of those versions by their plain hash, each by `seq` (none if the sealed blob exists already); the plain previews by node ID and `max_px` |
 | `write`, sealed | The chunks by `seq` (none if the sealed blob exists already); `comment`; `created_by` (each only if not empty); then the file's plain previews by `max_px` |
 | `revert` to a sealed copy | As `write`, sealed: the chunks by `seq` only if the old version is plain (none if the sealed blob exists already); `comment`; `created_by` (each only if not empty); then the file's plain previews by `max_px` |
@@ -287,8 +293,8 @@ conformance-cross` runs every implementation's runner with the environment
 variable `AMQHORA_RAW_DUMP_DIR` set and compares what they write byte by
 byte; no implementation is the reference. For case *i* (from 1) of
 `tree.json`, `content.json`, `history.json`, `previews.json`,
-`signatures.json`, `encryption.json`, `copy.json`, `exchange.json` and
-`metadata.json`, a runner writes `<slice>-<i, three digits>.txt` to that
+`signatures.json`, `encryption.json`, `copy.json`, `exchange.json`,
+`metadata.json` and `values.json`, a runner writes `<slice>-<i, three digits>.txt` to that
 directory after the last step, the container closed. For case *i* of
 `merge.json` it writes the copy merged into, after the merges of step 5:
 `merge-<i, three digits>-a.txt` for A, `merge-<i, three digits>-b.txt` for

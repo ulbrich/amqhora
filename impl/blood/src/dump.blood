@@ -176,7 +176,7 @@ pub fn Container.raw_dump(mut c: Container) -> Vec<u8> needs { Native } fails { 
     for table in tables {
         let quoted: Vec<str> = []
         for r in c.db.rows("SELECT name FROM pragma_table_info(?) ORDER BY cid", [txt(table)])? {
-            quoted.push("quote(\"${r[0].text()?}\")")
+            quoted.push("quote(${sql_name(r[0].text()?)})")
         }
         let joined = ""
         let order = ""

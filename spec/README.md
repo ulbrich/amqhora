@@ -31,6 +31,7 @@ read the operations.
 | `Amqhora/Previews.lean` | Previews: `setPreview`, `useAsContainerPreview`, `removePreviews`, `previewFor` |
 | `Amqhora/Signatures.lean` | RFC 8785 canonical JSON (total functions, so proofs can reason about it), the signed payloads, `signVersion`, `signContainer`, `verify` (a row of the reserved scheme `cms`, which the tests store with SQL, gives `UNSUPPORTED_VERSION`) |
 | `Amqhora/Encryption.lean` | Field encryption: `addKey`, `unlock`, `lock`, `removeKey`, `createSealed`, `sealNode`, `rekey`; the key checks of the other operations are in their own files, and how `write` and `revert` seal a new version (`Sealing`, sticky by default) is in `Content.lean` |
+| `Amqhora/Values.lean` | Sealed values in extension tables: `sealValue` (which also stores the value at its place) and the read `openValue` |
 | `Amqhora/Copy.lean` | `copy`: a file or a folder with new IDs, version "1" of each file, its check order |
 | `Amqhora/Metadata.lean` | Node properties, the register of extension tables, and search as a read with a simple reference matcher (SPECIFICATION 2.8, 2.14) |
 | `Amqhora/Reads.lean` | The reads: `children`, `isInTrash`, `pathOf`, `nodeAt` (with `pathNames`, a path split at `/`), `versionList`, `getPreview`, `signatureList`; no `Op`, as a read changes nothing. The generator writes what they return for every final state (`readsJson` in `Vectors/Harness.lean`) |
@@ -49,6 +50,7 @@ read the operations.
 | `Amqhora/ProofsPreviews.lean` | `PreviewInv`: previews of existing nodes, one per node and size, valid sizes and media types (`op_previewInv`, `reachable_previewsValid`) |
 | `Amqhora/ProofsSignatures.lean` | `SigInv`: signature IDs, signers, public keys and signed versions (`op_sigInv`, `reachable_signatures`) |
 | `Amqhora/ProofsEncryption.lean` | `EncInv`: key records, nothing sealed or unlocked without a key, the root's name, sealed previews (`op_encInv`, `reachable_encryption`); `DataKeyInv`: a 32-byte data key once there is a key (`op_dataKeyInv`, `reachable_dataKey`) |
+| `Amqhora/ProofsValues.lean` | `ValueInv`: every operation keeps the sealed values valid (`op_valueInv`); a new data key keeps every value's place and plain text (`rekey_keeps_values`) |
 | `Amqhora/ProofsMetadata.lean` | `PropInv`, `ExtInv`: app properties and the register of extension tables, each key or name once and within its limits (`op_propInv`, `op_extInv`) |
 | `Amqhora/ProofsVersionStrings.lean` | `VStrInv`: version strings unique per file; a new version's string is never used (`nextVersion_fresh`, with the pigeonhole behind its `getD`), `op_vstrInv`, `reachable_versionStrings_unique` |
 | `Amqhora/ProofsVersionForm.lean` | `VFormInv`: version strings valid, at most 255 bytes, an odd number of parts, descending from their parent's (`op_vformInv`); `splitOn_dot` (the model's `String.splitOn "."`, which works on byte positions, is `List.splitOn` on the characters), `toNat!_toString`, `descL_trans` |
@@ -64,7 +66,7 @@ read the operations.
 | `Vectors/Harness.lean` | `Run.step`, cases, `Slice` and `Slice.run` (one slice, written only after the check order passes), `Step` (an operation or a read: byte range, search, raw SQL), and the coverage of the check order (`neverFails`, `unreachable`, `writeOnNewFile`, `noSliceCode`, `moveAsTwin`) |
 | `Vectors/Random.lean` | The pseudo-random generator, `weighted` (choose by weight out of 1000), random cases |
 | `Vectors/Crypto.lean` | Vectors of the primitives (`crypto.json`); checks `Hmac.lean` against RFC 4231 |
-| `Vectors/Tree.lean`, `Content`, `History`, `Previews`, `Signatures`, `Encryption`, `Copy`, `Metadata`, `Merge` | One slice each, written to the JSON file of the same name in lower case (`tree.json`, …): hand-written scenarios, random steps, the slice's error codes (`treeCodes`, …). Each file imports the one before |
+| `Vectors/Tree.lean`, `Content`, `History`, `Previews`, `Signatures`, `Encryption`, `Copy`, `Metadata`, `Values`, `Merge` | One slice each, written to the JSON file of the same name in lower case (`tree.json`, …): hand-written scenarios, random steps, the slice's error codes (`treeCodes`, …). Each file imports the one before |
 | `Vectors/Ranges.lean` | Byte ranges and writes in pieces (`read_range`, `pieces`), part of the content slice (`content.json`) |
 | `Vectors/Merge.lean` | Besides the merge slice: `mergeSelfCheck`, which checks the merge's answer on damaged copies that no case can hold (below) |
 | `ExchangeVectors.lean` | Writes `conformance/exchange.json` (called by `Vectors.lean`): ZIP files and SQLite Archives built byte by byte, with CRC-32, Adler-32 and hand-written deflate; imports run as `createFolder`, `createFile` and `write`, or, with `update_existing`, `write` alone of a file whose name is taken |
@@ -142,7 +144,7 @@ created (`writeOnNewFile`, `createFileWithContent_write_passes`), and
 - an operation's checks differ between two steps;
 - a slice lists a code that no step produces, or an `Error` case is in no
   slice's codes (`Error.all`, whose completeness `Error.mem_all` proves;
-  `noSliceCode` names the exception, `CORRUPT`);
+  `noSliceCode` would name an exception with its reason);
 - no step runs some `Op` constructor (`Op.names`, whose completeness
   `Op.mem_names` proves);
 - `wellFormed` fails after a step.
@@ -212,6 +214,7 @@ where to look one up.
 | F3 | `path_of` is `CORRUPT` after 255 names | The model's states are never deeper than 255 levels (`depthValid`); only a damaged file reaches it |
 | F4 | Merging a copy whose tree is a long chain of folders takes time that grows about with the square of the chain, not faster | Running time is not modelled; the libraries' unit tests merge chains of thousands of folders |
 | G1 (roles, `kdf_params`, node property values that are not text) | Copied byte for byte by merge | Not in the model's state (node properties are, as text); signers and key labels are, and compare by code point, which is byte order |
+| Places that `seal_value` refuses as an invalid argument, and what a rekey skips (SPECIFICATION 2.11, "Values in extension tables") | Which tables, columns and keys can hold a sealed value; the bytes of the row in the associated data | The model has no app tables: it stores a value at its place directly. Each library's unit tests cover the places and the bytes, `make conformance-cross` compares the ciphertexts |
 | Search ranking, snippets, FTS5 query syntax beyond plain words, content that is not UTF-8 or over 16 MiB | SQLite's FTS5 | The model's reference matcher covers plain ASCII words; Go's unit tests cover the rest |
 | G4 | A tombstone whose `node_id` is not 16 bytes | Bytes of a stored row |
 | G5, G6 | Archive paths in Dart, file times in Kotlin | Details of one implementation |

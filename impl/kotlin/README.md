@@ -91,7 +91,7 @@ whole read to the caller, to run on another thread), `version`, `versions`,
 | `properties` | `get`, `all`, `set`, `remove`: the app's metadata of the container |
 | `nodeProperties` | `get`, `all`, `set`, `remove`: metadata per node; keys `PROPERTY_TITLE`, `PROPERTY_PURPOSE`, … |
 | `previews` | `set`, `get`, `all`, `remove`, `setContainer`, `container`, `useAsContainer` |
-| `encryption` | `addPassword`, `addKey`, `unlock`, `unlockWithKey`, `lock`, `isUnlocked`, `keys`, `removeKey`, `seal`, `rekeyWithPassword`, `rekeyWithKey` |
+| `encryption` | `addPassword`, `addKey`, `unlock`, `unlockWithKey`, `lock`, `isUnlocked`, `keys`, `removeKey`, `seal`, `rekeyWithPassword`, `rekeyWithKey`, `sealValue`, `openValue` |
 | `signatures` | `signVersion`, `signContainer` (any `Ed25519Signer`, such as `SigningKey.generate()` or `SigningKey.fromSeed(seed)`), `verify`, `all`, `ofVersion` |
 | `extensions` | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables |
 | `search` | `query`, `refresh`, `drop` |
@@ -361,6 +361,19 @@ c.openAppConnection().use { db ->
 
 A container in memory has no file to connect to
 (`InvalidArgumentException`).
+
+- **Secrets in your tables.** Encryption covers files, not your rows. Seal
+  single values with `encryption.sealValue` and read them with
+  `encryption.openValue`; the password and the data key stay in the library, and a
+  rekey by any program that uses an Amqhora library seals them again. The
+  table is `STRICT` with a primary key, the column a `BLOB`. Seal and store
+  in one write transaction, so that no rekey comes between them
+  (`BEGIN IMMEDIATE`). The row is its primary key, a list of `Long`, `Int`,
+  `String` and `ByteArray`:
+
+  ```kotlin
+  val body = c.encryption.sealValue("x_acme_notes", "body", listOf(id), "secret".toByteArray())
+  ```
 
 - **Two transactions, not one.** A file operation and your SQL run on two
   connections, so they cannot commit together. Create the file first, then

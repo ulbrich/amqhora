@@ -521,6 +521,8 @@ struct RekeyPlan {
     names: Vec<Opened>
     texts: Vec<Opened>
     previews: Vec<Opened>
+    /// The sealed values in the apps' tables.
+    values: Vec<StoredValue>
 }
 
 fn Container.check_rekey(mut c: Container, wid: Id, s: Secret, label: str) -> RekeyPlan needs { Native } fails { Error } {
@@ -564,7 +566,8 @@ fn Container.check_rekey(mut c: Container, wid: Id, s: Secret, label: str) -> Re
         let place = seal_context("previews.data", row)
         previews.push(Opened { row: r[0].bytes()?, column: "data", max_px: r[1].int()?, place: place.clone(), plain: open_sealed(old, place, r[2].bytes()?, false)? })
     }
-    RekeyPlan { blobs, names, texts, previews }
+    let values = c.check_values(old)? // CORRUPT
+    RekeyPlan { blobs, names, texts, previews, values }
 }
 
 fn Container.apply_rekey(mut c: Container, p: RekeyPlan, old: DataKey, key: DataKey, wid: Id, s: Secret, derived: Option<Derived>, label: str, now: i64) needs { Native } fails { Error } {
@@ -609,6 +612,7 @@ fn Container.rekey_writes(mut c: Container, p: RekeyPlan, old: DataKey, key: Dat
         let sealed = c.seal(v.place, v.plain)?
         let _ = c.db.run("UPDATE previews SET data = ? WHERE node_id = ? AND max_px = ?", [.Blob(sealed), blob(v.row), .Int(v.max_px)])?
     }
+    c.reseal_values(p.values, old)?
     let _ = c.db.run("DELETE FROM encryption_keys", [])?
     let lv = if label == "" { Val.Null } else { txt(label) }
     let _ = c.db.run("INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", [idv(wid), blob(key.id), txt(kdf), params.clone_val(), blob(wrapped), lv, .Int(now)])?

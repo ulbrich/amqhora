@@ -96,7 +96,7 @@ grouped:
 | `properties()` | `get`, `all`, `set`, `remove`: the app's metadata of the container |
 | `node_properties()` | `get`, `all`, `set`, `remove`: metadata per node; keys `PROPERTY_TITLE`, `PROPERTY_PURPOSE`, … |
 | `previews()` | `set`, `get`, `all`, `remove`, `set_container`, `container`, `use_as_container` |
-| `encryption()` | `add_password`, `add_key`, `unlock`, `unlock_with_key`, `lock`, `is_unlocked`, `keys`, `remove_key`, `seal`, `rekey_with_password`, `rekey_with_key` |
+| `encryption()` | `add_password`, `add_key`, `unlock`, `unlock_with_key`, `lock`, `is_unlocked`, `keys`, `remove_key`, `seal`, `rekey_with_password`, `rekey_with_key`, `seal_value`, `open_value` |
 | `signatures()` | `sign_version`, `sign_container` (any `Ed25519Signer`, such as the crate's `SigningKey`), `verify`, `all`, `of_version` |
 | `extensions()` | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables |
 | `search()` | `query`, `refresh`, `drop` |
@@ -323,6 +323,21 @@ fn setup() -> Result<(), Box<dyn std::error::Error>> {
 give each thread its own connection (call `open_app_connection` again) or
 put one behind a mutex or a pool. A container in memory has no file to
 connect to (`Error::InvalidArgument`).
+
+- **Secrets in your tables.** Encryption covers files, not your rows. Seal
+  single values with `encryption().seal_value` and read them with
+  `open_value`; the password and the data key stay in the library, and a
+  rekey by any program that uses an Amqhora library seals them again. The
+  table is `STRICT` with a primary key, the column a `BLOB`. Seal and store
+  in one write transaction, so that no rekey comes between them:
+
+  ```rust,ignore
+  db.execute_batch("BEGIN IMMEDIATE")?;
+  let row = [KeyPart::Blob(&id)];
+  let body = c.encryption().seal_value("x_acme_notes", "body", &row, b"secret")?;
+  db.execute("INSERT INTO x_acme_notes (id, body) VALUES (?, ?)", (&id[..], body))?;
+  db.execute_batch("COMMIT")?;
+  ```
 
 - **Two transactions, not one.** A file operation and your SQL run on two
   connections, so they cannot commit together. Create the file first, then

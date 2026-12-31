@@ -37,6 +37,8 @@ class ConformanceTest {
 
         /** The container's file, for `sql` steps. */
         var file: Path? = null
+
+        fun container(): Path = file ?: error("the container is not in a file")
     }
 
     /** Where the archives of an exchange case go, and what its last export wrote. */
@@ -110,10 +112,25 @@ class ConformanceTest {
         }
     }
 
+    /** The row of a `seal_value` or `open_value`: the primary key, in its order. */
+    private fun rowOf(step: JsonObject): List<Any> = step.getValue("row").jsonArray.map { element ->
+        val part = element.jsonObject
+        part.strOrNull("integer")?.toLong() ?: part.strOrNull("text") ?: unhex(part.str("blob"))
+    }
+
+    /** Opens, for the step's place, the value the step's query gives. */
+    private fun openValue(c: Container, s: Scripted, step: JsonObject): String {
+        val sealed = rawDb(s.container()) { db ->
+            db.createStatement().use { st -> st.executeQuery(step.str("sql")).use { it.next() to it.getBytes(1) } }
+        }.second
+        return String(c.encryption.openValue(step.str("table"), step.str("column"), rowOf(step), sealed))
+    }
+
     /** An `sql` step: the statement, run on a connection of its own to the container's file. */
     private fun sql(s: Scripted, step: JsonObject) {
-        DriverManager.getConnection("jdbc:sqlite:${s.file ?: error("the container is not in a file")}").use { db ->
-            db.createStatement().use { it.execute(step.str("sql")) }
+        DriverManager.getConnection("jdbc:sqlite:${s.container()}").use { db ->
+            // not execute, which runs only the first of several statements
+            db.createStatement().use { it.executeUpdate(step.str("sql")) }
         }
     }
 
@@ -361,6 +378,20 @@ class ConformanceTest {
             "import" to { c, s, step -> import(c, s, step) },
             "export" to { c, s, step -> export(c, s, step) },
             "sql" to { _, s, step -> sql(s, step) },
+            "seal_value" to { c, s, step ->
+                val plain = step.str("plain").toByteArray()
+                val sealed = c.encryption.sealValue(step.str("table"), step.str("column"), rowOf(step), plain)
+                rawDb(s.container()) { db ->
+                    db.prepareStatement(step.str("sql")).use { st ->
+                        st.setBytes(1, sealed)
+                        assertEquals(1, st.executeUpdate())
+                    }
+                }
+            },
+            "open_value" to { c, s, step ->
+                val plain = openValue(c, s, step)
+                if (plain != step.str("plain")) throw WrongResult("opened $plain")
+            },
             "set_node_property" to { c, _, step ->
                 c.nodeProperties.set(step.id("id"), step.str("key"), step.str("value"))
             },
@@ -475,7 +506,7 @@ class ConformanceTest {
     }
 
     /** Runs every read of a case on its final state (conformance/README.md, "Reads"); what differs, if anything. */
-    private fun checkReads(c: Container, case: JsonObject): String? {
+    private fun checkReads(c: Container, s: Scripted, case: JsonObject): String? {
         val reads = (case["reads"] as? JsonArray) ?: return null
 
         fun ids(list: List<Id>): JsonElement = JsonArray(list.map { JsonPrimitive(it.hex()) })
@@ -501,6 +532,7 @@ class ConformanceTest {
                                     ?: JsonNull
                             }
                             "signatures" -> ids(c.signatures.all().map { it.id })
+                            "open_value" -> JsonPrimitive(openValue(c, s, r)).also { key = "plain" }
                             else -> error("unknown read ${r.str("read")}")
                         }
                     "ok"
@@ -561,7 +593,8 @@ class ConformanceTest {
                 )
             for (table in tables) {
                 val quoted =
-                    strings("SELECT name FROM pragma_table_info(?) ORDER BY cid", table).map { "quote(\"$it\")" }
+                    strings("SELECT name FROM pragma_table_info(?) ORDER BY cid", table)
+                        .map { "quote(\"${it.replace("\"", "\"\"")}\")" }
                 val where = if (table == "meta") " WHERE key <> 'created_by'" else ""
                 out.append(table).append('\n')
                 val sql =
@@ -580,11 +613,8 @@ class ConformanceTest {
     private fun rawDumpPath(file: String, i: Int): Path? {
         val dir = System.getenv("AMQHORA_RAW_DUMP_DIR")?.takeIf { it.isNotEmpty() } ?: return null
         val slice = file.removeSuffix(".json")
-        if (slice !in
-            listOf("tree", "content", "history", "previews", "signatures", "encryption", "copy", "exchange", "metadata")
-        ) {
-            return null
-        }
+        val compared = "tree content history previews signatures encryption copy exchange metadata values"
+        if (slice !in compared.split(' ')) return null
         return Paths.get(dir, "$slice-${(i + 1).toString().padStart(3, '0')}.txt")
     }
 
@@ -607,7 +637,7 @@ class ConformanceTest {
             if (got != case.getValue("final")) {
                 return "final state differs\ngot:  $got\nwant: ${case.getValue("final")}"
             }
-            checkReads(c, case)?.let { return it }
+            checkReads(c, s, case)?.let { return it }
             // Ed25519 is deterministic, but the dump leaves the signature bytes out: every signature must verify
             for (g in dump.signatures) {
                 if (g.scheme == "cms") continue // reserved: verifying is UNSUPPORTED_VERSION, which the steps check
@@ -690,6 +720,9 @@ class ConformanceTest {
 
     @Test
     fun metadata() = runFile("metadata.json")
+
+    @Test
+    fun values() = runFile("values.json")
 
     /** The steps of a merge case so far, the merges included. */
     private class StepCount {

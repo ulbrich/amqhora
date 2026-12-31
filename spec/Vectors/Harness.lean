@@ -114,11 +114,9 @@ def Error.all : List Error :=
 theorem Error.mem_all (e : Error) : e ∈ Error.all := by
   cases e <;> simp [Error.all]
 
-/-- Error codes that no slice's code list holds, and why. The generator fails
-if another code is missing from every list, or if one of these is in one. -/
-def noSliceCode : Error → Option String
-  | .corrupt => some "only damaged files give it (merge: `roots.intact`, which `neverFails` lists)"
-  | _ => none
+/-- Error codes that no slice's code list holds, and why: none now. The generator
+fails if another code is missing from every list, or if one of these is in one. -/
+def noSliceCode : Error → Option String := fun _ => none
 
 /-- Add the checks of operation `op`; fails if `op` already has other checks. -/
 def Coverage.addChecks (checks : List (String × List (String × String))) (op : String)
@@ -222,7 +220,7 @@ def moveAsTwin (s : State) : Op → Option Op
   | .gcBlobs .. | .setPreview .. | .useAsContainerPreview .. | .removePreviews .. | .signVersion ..
   | .signContainer .. | .verify .. | .addKey .. | .unlock .. | .lock .. | .removeKey .. | .createSealed ..
   | .copy .. | .sealNode .. | .rekey .. | .createFileWithContent .. | .setNodeProperty ..
-  | .removeNodeProperty .. | .registerExtension .. | .removeExtension .. => none
+  | .removeNodeProperty .. | .registerExtension .. | .removeExtension .. | .sealValue .. => none
 
 /-- What a successful step reports besides `expect`: a query its result. -/
 def resultJson (s : State) : Op → List (String × Json)
@@ -236,7 +234,7 @@ def resultJson (s : State) : Op → List (String × Json)
   | .gcBlobs .. | .setPreview .. | .useAsContainerPreview .. | .removePreviews .. | .signVersion ..
   | .signContainer .. | .addKey .. | .unlock .. | .lock .. | .removeKey .. | .createSealed ..
   | .copy .. | .sealNode .. | .rekey .. | .createFileWithContent .. | .setNodeProperty ..
-  | .removeNodeProperty .. | .registerExtension .. | .removeExtension .. => []
+  | .removeNodeProperty .. | .registerExtension .. | .removeExtension .. | .sealValue .. => []
 
 /-- Whether two operations fail with the same code or give the same state. -/
 def sameResult (s : State) (a b : Op) : Bool :=
@@ -276,7 +274,8 @@ def created : Time := 1700000000000
 What the reading calls return on the final state of a case (`Reads.lean`):
 for every node and every purged ID, its children, whether it is in the
 trash, its path, the node at that path, its versions and its previews at
-each size that tells them apart; and the signatures in their order. -/
+each size that tells them apart; every sealed value in an app's table; and the
+signatures in their order. -/
 
 /-- One read: its fields, then `expect` and, when it succeeds, its result
 under `key`. -/
@@ -315,7 +314,11 @@ def readsJson (s : State) : Json :=
   let odd := match deepest.map (pathOf ·.id s) with
     | some (.ok p) => [nodeAtJson s ("/" ++ "//".intercalate (p.splitOn "/") ++ "/")]
     | _ => []
-  Json.arr ((ids.flatMap (readsOf s) ++ odd ++ [nodeAtJson s "no such name",
+  -- every sealed value an app's table holds, at its place
+  let values := s.values.map fun v =>
+    readJson ([("read", toJson "open_value")] ++ placeJson v.place ++ [("sql", toJson (loadSql (some v.place)))])
+      "plain" ((openValue v.place (some v) s).map toJson)
+  Json.arr ((ids.flatMap (readsOf s) ++ odd ++ values ++ [nodeAtJson s "no such name",
     Json.mkObj [("read", toJson "signatures"), ("expect", toJson "ok"), ("ids", idsJson (signatureList s))]]).toArray)
 
 def caseJson (name : String) (chunkSize : Nat) (r : Run) : Json :=
@@ -352,8 +355,11 @@ inductive Step where
       (mediaType : String) (sealing : Sealing) (now : Time)
   /-- A full-text search (`search`): the hits as a set, by ID. -/
   | search (query : String) (limit : Nat)
+  /-- `openValue` for `place` with the value stored at `stored`; `none`: with
+  bytes that nothing sealed. -/
+  | openValue (place : Place) (stored : Option Place)
   /-- A statement another program runs on the container. Only statements that
-  change nothing the dump shows: the search index. -/
+  change nothing the dump shows: the search index, an app's tables. -/
   | sql (stmt : String)
 
 /-- A step that is an operation. -/
@@ -417,6 +423,20 @@ def Run.runStep (r : Run) (caseName : String) : Step → Except String Run
       return { r with steps := r.steps.push (Json.mkObj (fields ++ [("expect", toJson "ok"),
         ("hits", Json.arr (hits.toArray.map fun h => Json.mkObj [("id", toJson (uuid h.id)),
           ("version_id", optId h.version), ("path", toJson h.path)]))])) }
+    | .error e =>
+      return { r with steps := r.steps.push (Json.mkObj (fields ++ [("expect", toJson e.code)])),
+                      errors := e.code :: r.errors }
+  | .openValue p stored => do
+    let v ← match stored with
+      | none => pure none
+      | some q =>
+        let some v := r.state.valueAt? q | throw s!"nothing is stored at {repr q} in case '{caseName}'"
+        pure (some v)
+    let r := { r with coverage := ← r.coverage.noteIn caseName "open_value" (openValue.checks p v r.state) }
+    let fields := [("op", toJson "open_value")] ++ placeJson p ++ [("sql", toJson (loadSql stored))]
+    match openValue p v r.state with
+    | .ok plain =>
+      return { r with steps := r.steps.push (Json.mkObj (fields ++ [("expect", toJson "ok"), ("plain", toJson plain)])) }
     | .error e =>
       return { r with steps := r.steps.push (Json.mkObj (fields ++ [("expect", toJson e.code)])),
                       errors := e.code :: r.errors }

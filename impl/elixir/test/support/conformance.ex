@@ -306,6 +306,7 @@ defmodule Amqhora.Conformance do
           "versions" -> {Amqhora.versions(container, id.()), "ids"}
           "get_preview" -> {Amqhora.Previews.get(container, id.(), r["min_px"]), "max_px"}
           "signatures" -> {Amqhora.Signatures.all(container), "ids"}
+          "open_value" -> {open_value(container, r), "plain"}
         end
 
       value =
@@ -701,6 +702,17 @@ defmodule Amqhora.Conformance do
       "sql" ->
         sql_step(s["sql"])
 
+      "seal_value" ->
+        with {:ok, sealed} <- Amqhora.Encryption.seal_value(c, s["table"], s["column"], row(s), s["plain"]) do
+          value_sql(s["sql"], sealed)
+          :ok
+        end
+
+      "open_value" ->
+        with {:ok, plain} <- open_value(c, s) do
+          if plain == s["plain"], do: :ok, else: {:result, "opened #{inspect(plain)}"}
+        end
+
       "search" ->
         search(c, s)
 
@@ -958,6 +970,42 @@ defmodule Amqhora.Conformance do
     private = hex(s["private_key"])
     if Amqhora.Crypto.ed25519_public(private) != hex(s["public_key"]), do: raise("the test key does not match")
     private
+  end
+
+  # the row of a seal_value or open_value: the primary key, in its order
+  defp row(s) do
+    Enum.map(s["row"], fn
+      %{"integer" => i} -> String.to_integer(i)
+      %{"text" => t} -> t
+      %{"blob" => b} -> {:blob, hex(b)}
+    end)
+  end
+
+  # opens, for the step's place, the value the step's query gives
+  defp open_value(c, s) do
+    Amqhora.Encryption.open_value(c, s["table"], s["column"], row(s), value_sql(s["sql"], nil))
+  end
+
+  # runs a statement that stores the sealed value, or one that reads it, on
+  # a connection of its own; returns the first column
+  defp value_sql(statement, sealed) do
+    {:ok, conn} = Exqlite.Sqlite3.open(Process.get(:amqhora_case_path))
+
+    try do
+      {:ok, stmt} = Exqlite.Sqlite3.prepare(conn, statement)
+      if sealed, do: Exqlite.Sqlite3.bind_blob(stmt, 1, sealed)
+
+      result = Exqlite.Sqlite3.step(conn, stmt)
+      # a statement kept open would keep its lock on the file
+      Exqlite.Sqlite3.release(conn, stmt)
+
+      case result do
+        {:row, [value]} -> value
+        :done -> nil
+      end
+    after
+      Exqlite.Sqlite3.close(conn)
+    end
   end
 
   # SQL that another program runs on the container's file between two steps

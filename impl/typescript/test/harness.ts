@@ -25,7 +25,7 @@ import {
   TooLargeForZipError,
   UnportableNameError,
 } from "../src/index.ts";
-import type { Sealing, VersionOptions } from "../src/index.ts";
+import type { KeyPart, Sealing, VersionOptions } from "../src/index.ts";
 import { createForTesting, dumpForTesting, rawDumpForTesting } from "../src/testing.ts";
 
 export const conformanceDir = join(import.meta.dirname, "..", "..", "..", "conformance");
@@ -187,6 +187,9 @@ export function checkReads(c: Container, reads: Step[]): void {
         case "signatures":
           got = ids(c.signatures.all());
           break;
+        case "open_value":
+          [got, key] = [openValue(c, r), "plain"];
+          break;
         default:
           throw new Error(`unknown read ${r.read}`);
       }
@@ -247,6 +250,13 @@ export function runStep(c: Container, ids: ScriptedIds, random: ScriptedRandom, 
         }
         return code;
       }
+      case "open_value": {
+        let opened = "";
+        const code = codeOf(() => {
+          opened = openValue(c, s);
+        });
+        return code === "ok" && opened !== s.plain ? `opened ${opened}` : code;
+      }
       case "import":
         for (const i of s.new_ids as string[]) ids.queue.push(id(i));
         ids.rootWhenEmpty = true;
@@ -272,8 +282,38 @@ export function runStep(c: Container, ids: ScriptedIds, random: ScriptedRandom, 
   }
 }
 
+/** Runs `use` on a connection of its own to the case's file. */
+function onFile<T>(use: (db: DatabaseSync) => T): T {
+  if (containerPath === null) throw new Error("a container in memory");
+  const db = new DatabaseSync(containerPath);
+  try {
+    return use(db);
+  } finally {
+    db.close();
+  }
+}
+
+/** The row of a seal_value or open_value: the primary key, in its order. */
+function rowOf(s: Step): KeyPart[] {
+  return (s.row as Step[]).map((p) => {
+    if (p.integer !== undefined) return BigInt(p.integer);
+    return p.text !== undefined ? p.text : unhex(p.blob);
+  });
+}
+
+/** Opens, for the step's place, the value the step's query gives. */
+function openValue(c: Container, s: Step): string {
+  const sealed = onFile((db) => Object.values(db.prepare(s.sql).get()!)[0] as Uint8Array);
+  return Buffer.from(c.encryption.openValue(s.table, s.column, rowOf(s), sealed)).toString("utf8");
+}
+
 function applyStep(c: Container, ids: ScriptedIds, random: ScriptedRandom, s: Step): void {
   switch (s.op) {
+    case "seal_value": {
+      const sealed = c.encryption.sealValue(s.table, s.column, rowOf(s), Buffer.from(s.plain, "utf8"));
+      onFile((db) => db.prepare(s.sql).run(sealed));
+      break;
+    }
     case "create_folder":
       ids.queue.push(id(s.id));
       c.createFolder(id(s.parent), s.name, { sealedName: s.sealed === true });
@@ -667,6 +707,7 @@ const rawSlices = new Set([
   "copy",
   "exchange",
   "metadata",
+  "values",
 ]);
 
 function rawDumpPath(slice: string, i: number): string | null {

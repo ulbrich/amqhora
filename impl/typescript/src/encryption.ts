@@ -29,6 +29,7 @@ import { Id } from "./id.ts";
 import { previewRows, sealPreviews } from "./previews.ts";
 import { checkWrapping } from "./rows.ts";
 import { isValidName, maxCreatedByBytes, utf8, utf8Length } from "./validation.ts";
+import { checkValues, resealValues, type StoredValue } from "./values.ts";
 
 /** The longest password, in UTF-8 bytes. */
 export const maxPasswordBytes = 1024;
@@ -594,12 +595,14 @@ interface RekeyPlan {
   names: Opened[];
   texts: Opened[];
   previews: Opened[];
+  values: StoredValue[];
 }
 
 /**
  * The checks of rekey: SPECIFICATION 3.3, then the damage sealing again
  * would meet (CORRUPT, UNSUPPORTED_VERSION), before anything is written: the
- * content, the names, the comments and authors, the previews.
+ * content, the names, the comments and authors, the previews, the values in
+ * the apps' tables.
  */
 function checkRekey(c: Core, wid: Id, s: Secret, label: string): RekeyPlan {
   c.checkNewId(wid); // ID_TAKEN, HARD_DELETED
@@ -647,7 +650,7 @@ function checkRekey(c: Core, wid: Id, s: Secret, label: string): RekeyPlan {
         plain: openSealed(old, place, r.data as Uint8Array, false),
       };
     });
-  return { blobs, names, texts, previews };
+  return { blobs, names, texts, previews, values: checkValues(c, old) };
 }
 
 /** The writes of rekey with the new key: the wrapping (its nonce first), then everything sealed again. */
@@ -691,6 +694,7 @@ function applyRekey(
         v.maxPx,
       );
     }
+    resealValues(c, p.values, old);
     c.db.run("DELETE FROM encryption_keys");
     c.db.run(
       "INSERT INTO encryption_keys (id, key_id, kdf, kdf_params, wrapped_key, label, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",

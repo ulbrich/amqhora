@@ -12,6 +12,7 @@ import Amqhora.ProofsEncryption
 import Amqhora.ProofsDepth
 import Amqhora.ProofsMetadata
 import Amqhora.ProofsBuried
+import Amqhora.ProofsValues
 
 namespace Amqhora
 
@@ -33,6 +34,7 @@ structure AllInv (s : State) : Prop where
   vform : VFormInv s
   props : PropInv s
   ext : ExtInv s
+  value : ValueInv s
   buried : BuriedInv s
   chunk : validChunkSize s.chunkSize = true
 
@@ -56,6 +58,7 @@ theorem AllInv.empty (now : Time) (chunkSize : Nat) (hc : validChunkSize chunkSi
   vform := empty_vformInv now chunkSize
   props := empty_propInv now chunkSize
   ext := empty_extInv now chunkSize
+  value := empty_valueInv now chunkSize
   buried := empty_buriedInv now chunkSize
   chunk := hc
 
@@ -77,6 +80,7 @@ theorem AllInv.step {op : Op} {s s' : State} (i : AllInv s) (h : op.apply s = .o
   vform := op_vformInv i.version i.shape (op_versionInv i.tree i.version h) i.vform h
   props := op_propInv i.props h
   ext := op_extInv i.ext h
+  value := op_valueInv i.value i.enc h
   buried := op_buriedInv i.buried (IdsApart.of i.version i.sig i.enc) h
   chunk := (op_chunkSize h).symm ▸ i.chunk
 
@@ -312,5 +316,23 @@ theorem reachable_propertiesValid {s : State} (h : Reachable s) : s.propertiesVa
 /-- The register of extension tables is valid in every container (`extensionsValid`). -/
 theorem reachable_extensionsValid {s : State} (h : Reachable s) : s.extensionsValid = true :=
   (reachable_allInv h).ext.valid_bool
+
+/-- The sealed values in extension tables are valid in every container (`valuesValid`). -/
+theorem reachable_valuesValid {s : State} (h : Reachable s) : s.valuesValid = true :=
+  (reachable_allInv h).value.valid_bool
+
+/-- In every container a stored sealed value opens at its place, however often
+the data key changed since: `openValue` gives its plain text once unlocked. -/
+theorem reachable_values_open {s : State} (h : Reachable s) {v : SealedValue} (hv : v ∈ s.values)
+    (hu : s.unlocked = true) : openValue v.place (some v) s = .ok v.plain := by
+  have vi := (reachable_allInv h).value
+  have ht : validTableName v.place.table = true := vi.table v hv
+  have hk : s.keys.isEmpty = false := by
+    cases hk : s.keys with
+    | nil => rw [vi.keyless hk] at hv; simp at hv
+    | cons _ _ => rfl
+  simp only [openValue, runChecks_ok_iff]
+  refine ⟨?_, rfl⟩
+  simp [requireKey, ht, hk, hu, SealedValue.opensAt, vi.key v hv]
 
 end Amqhora

@@ -180,6 +180,55 @@ def sealingJson : Sealing → Json
   | .sealed => toJson "sealed"
   | .plain => toJson "plain"
 
+/-! ### Tables for sealed values -/
+
+/-- The extension tables that hold sealed values in the tests: their name, the
+columns of their primary key in its order, and what creates them. -/
+def valueTables : List (String × List String × String) := [
+  ("x_acme_notes", ["id"],
+    "CREATE TABLE x_acme_notes (id BLOB PRIMARY KEY, title TEXT, body BLOB, extra ANY) STRICT"),
+  ("x_acme_log", ["seq", "day"],
+    "CREATE TABLE x_acme_log (day TEXT, entry BLOB, seq INT, PRIMARY KEY (seq, day)) STRICT, WITHOUT ROWID"),
+  ("x_other", ["id"], "CREATE TABLE x_other (id INTEGER PRIMARY KEY, a BLOB, \"b \"\"c\"\"\" BLOB) STRICT"),
+  ("cache_acme", ["n"], "CREATE TABLE cache_acme (n INT PRIMARY KEY, v BLOB) STRICT")]
+
+def valueTablesSql : String := "; ".intercalate (valueTables.map (·.2.2))
+
+def Amqhora.KeyPart.toJson' : KeyPart → Json
+  | .integer i => Json.mkObj [("integer", toJson (toString i))]
+  | .text t => Json.mkObj [("text", toJson t)]
+  | .blob b => Json.mkObj [("blob", toJson (hexBytes b))]
+
+/-- A key's column as an SQL literal. -/
+def Amqhora.KeyPart.sql : KeyPart → String
+  | .integer i => toString i
+  | .text t => s!"CAST(x'{hexBytes t.toUTF8.toList}' AS TEXT)"
+  | .blob b => s!"x'{hexBytes b}'"
+
+def quotedName (name : String) : String := "\"" ++ name.replace "\"" "\"\"" ++ "\""
+
+def placeJson (p : Place) : List (String × Json) :=
+  [("table", toJson p.table), ("column", toJson p.column), ("row", Json.arr (p.row.map KeyPart.toJson').toArray)]
+
+/-- The statement that stores a sealed value, its only parameter, at a place;
+empty for a table the tests do not have, where sealing fails. -/
+def storeSql (p : Place) : String :=
+  match valueTables.find? (·.1 == p.table) with
+  | some (_, key, _) =>
+    let keys := ", ".intercalate key
+    let c := quotedName p.column
+    s!"INSERT INTO {p.table} ({keys}, {c}) VALUES ({", ".intercalate (p.row.map KeyPart.sql)}, ?) " ++
+      s!"ON CONFLICT ({keys}) DO UPDATE SET {c} = excluded.{c}"
+  | none => ""
+
+/-- The query that gives the value stored at a place; without one, bytes that nothing sealed. -/
+def loadSql : Option Place → String
+  | some p =>
+    let key := ((valueTables.find? (·.1 == p.table)).map (·.2.1)).getD []
+    s!"SELECT {quotedName p.column} FROM {p.table} WHERE " ++
+      " AND ".intercalate ((key.zip p.row).map fun (k, v) => s!"{k} = {v.sql}")
+  | none => "SELECT zeroblob(60)"
+
 /-- A step's fields, in state `s`. `data_key` and `key_id` only where the step
 would create the data key: the random source must then give exactly these
 bytes first. A signature of scheme `cms` is not a library operation: it
@@ -284,6 +333,8 @@ def opJson (s : State) : Op → List (String × Json)
     [("op", toJson "register_extension"), ("name", toJson name), ("purpose", toJson purpose),
      ("owner", optStr owner), ("now", toJson now)]
   | .removeExtension name => [("op", toJson "remove_extension"), ("name", toJson name)]
+  | .sealValue p plain =>
+    [("op", toJson "seal_value")] ++ placeJson p ++ [("plain", toJson plain), ("sql", toJson (storeSql p))]
   | .rekey wid secret label dataKey keyId now =>
     [("op", toJson "rekey")] ++ (secretJson "" secret).filter (·.1 != "op") ++
     [("id", toJson (uuid wid)), ("label", optStr label), ("data_key", toJson (hexBytes dataKey.bytes)),

@@ -5,6 +5,7 @@ conformance tests use.
 import Amqhora.Encryption
 import Amqhora.Copy
 import Amqhora.Metadata
+import Amqhora.Values
 
 namespace Amqhora
 
@@ -52,6 +53,7 @@ inductive Op where
   | removeNodeProperty (id : Id) (key : String)
   | registerExtension (name purpose : String) (owner : Option String) (now : Time)
   | removeExtension (name : String)
+  | sealValue (place : Place) (plain : String)
   deriving Repr
 
 def Op.apply : Op → State → Except Error State
@@ -99,6 +101,7 @@ def Op.apply : Op → State → Except Error State
   | .removeNodeProperty id key => Amqhora.removeNodeProperty id key
   | .registerExtension name purpose owner now => Amqhora.registerExtension name purpose owner now
   | .removeExtension name => Amqhora.removeExtension name
+  | .sealValue place plain => Amqhora.sealValue place plain
 
 /-- Every operation's checks in state `s`, in order: `apply` fails with the
 error of the first that fails (`Op.apply_runChecks`). No wildcard: a new
@@ -147,6 +150,7 @@ def Op.checks : Op → State → List Check
   | .removeNodeProperty id _, s => removeNodeProperty.checks id s
   | .registerExtension name purpose owner _, _ => registerExtension.checks name purpose owner
   | .removeExtension _, _ => []
+  | .sealValue place _, s => sealValue.checks place s
 
 /-- Every operation is its checks and an effect. -/
 theorem Op.apply_runChecks (op : Op) (s : State) :
@@ -217,6 +221,7 @@ def Op.name : Op → String
   | .removeNodeProperty .. => "removeNodeProperty"
   | .registerExtension .. => "registerExtension"
   | .removeExtension .. => "removeExtension"
+  | .sealValue .. => "sealValue"
 
 /-- Every operation's name, once. -/
 def Op.names : List String :=
@@ -225,7 +230,7 @@ def Op.names : List String :=
    "restoreVersion", "setKeepCopies", "emptyTrash", "gcBlobs", "setPreview", "useAsContainerPreview",
    "removePreviews", "signVersion", "signContainer", "verify", "addKey", "unlock", "lock", "removeKey",
    "createSealed", "copy", "sealNode", "rekey", "createFileWithContent", "setNodeProperty",
-   "removeNodeProperty", "registerExtension", "removeExtension"]
+   "removeNodeProperty", "registerExtension", "removeExtension", "sealValue"]
 
 /-- `Op.names` is complete: a new constructor breaks the build until it is listed. -/
 theorem Op.mem_names (op : Op) : op.name ∈ Op.names := by

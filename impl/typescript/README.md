@@ -137,17 +137,17 @@ one to read what is there now.
 
 The rest is grouped, as in the other libraries:
 
-| Group              | Methods                                                                                                                                               |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `c.trash`          | `delete`, `restore` (with a second argument, under a new name), `purge`, `empty`, `contains`, `deleteVersion`, `restoreVersion`                       |
-| `c.properties`     | `get`, `all`, `set`, `remove`: the app's metadata of the container                                                                                    |
-| `c.nodeProperties` | `get`, `all`, `set`, `remove`: metadata per node; keys `propertyTitle`, `propertyPurpose`, …                                                          |
-| `c.previews`       | `set`, `get`, `all`, `remove`, `setContainer`, `container`, `useAsContainer`                                                                          |
-| `c.encryption`     | `addPassword`, `addKey`, `unlock`, `unlockWithKey`, `lock`, `isUnlocked` (a getter), `keys`, `removeKey`, `seal`, `rekeyWithPassword`, `rekeyWithKey` |
-| `c.signatures`     | `signVersion`, `signContainer` (any `Signer`, such as `ed25519Signer(seed)`), `verify`, `all`, `of` (the signatures of a version)                     |
-| `c.extensions`     | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables                                                                        |
-| `c.search`         | `query`, `refresh`, `drop`: full-text search over names, properties and textual content                                                               |
-| `c.maintenance`    | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage`                                                                                           |
+| Group              | Methods                                                                                                                                                                         |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `c.trash`          | `delete`, `restore` (with a second argument, under a new name), `purge`, `empty`, `contains`, `deleteVersion`, `restoreVersion`                                                 |
+| `c.properties`     | `get`, `all`, `set`, `remove`: the app's metadata of the container                                                                                                              |
+| `c.nodeProperties` | `get`, `all`, `set`, `remove`: metadata per node; keys `propertyTitle`, `propertyPurpose`, …                                                                                    |
+| `c.previews`       | `set`, `get`, `all`, `remove`, `setContainer`, `container`, `useAsContainer`                                                                                                    |
+| `c.encryption`     | `addPassword`, `addKey`, `unlock`, `unlockWithKey`, `lock`, `isUnlocked` (a getter), `keys`, `removeKey`, `seal`, `rekeyWithPassword`, `rekeyWithKey`, `sealValue`, `openValue` |
+| `c.signatures`     | `signVersion`, `signContainer` (any `Signer`, such as `ed25519Signer(seed)`), `verify`, `all`, `of` (the signatures of a version)                                               |
+| `c.extensions`     | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables                                                                                                  |
+| `c.search`         | `query`, `refresh`, `drop`: full-text search over names, properties and textual content                                                                                         |
+| `c.maintenance`    | `check`, `repair`, `compact`, `cleanCopy`, `collectGarbage`                                                                                                                     |
 
 IDs are `Id` values (UUIDs): `Id.root` is the root folder, `Id.parse` reads
 the text form, and `equals` compares two. Times are milliseconds since the
@@ -247,6 +247,20 @@ with foreign keys on, `trusted_schema` off and a busy timeout of 5 s;
 read-only if the container is; `{ wal: true }` puts the file in WAL mode
 until the last connection closes. A file operation and the app's SQL are
 two transactions and cannot commit together.
+
+Encryption covers files, not the app's rows. `c.encryption.sealValue` seals
+a single value for its place in the app's table, and `openValue` opens it;
+the password and the data key stay in the library, and a rekey by any
+program that uses an Amqhora library seals the value again. The table is
+`STRICT` with a primary key, the column a `BLOB`. Seal and store in one
+write transaction, so that no rekey comes between them:
+
+```ts
+db.exec("BEGIN IMMEDIATE");
+const body = c.encryption.sealValue("x_acme_notes", "body", [id], new TextEncoder().encode("secret"));
+db.prepare("INSERT INTO x_acme_notes (id, body) VALUES (?, ?)").run(id, body);
+db.exec("COMMIT");
+```
 
 Rows that must commit with a new version go through the `transaction`
 option of `write` and `createFile`:

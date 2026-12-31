@@ -20,10 +20,13 @@ type read struct {
 	IDs    []string `json:"ids"`
 	Value  *bool    `json:"value"`
 	MaxPx  *int     `json:"max_px"`
+	SQL    string   `json:"sql"` // open_value: reads the sealed value
+	sealedPlace
 }
 
-// checkReads runs every read of a case on its final state.
-func checkReads(t *testing.T, ctx context.Context, c *amqhora.Container, reads []read) {
+// checkReads runs every read of a case on its final state; path is the
+// container's file.
+func checkReads(t *testing.T, ctx context.Context, c *amqhora.Container, path string, reads []read) {
 	t.Helper()
 	idsOf := func(n int, at func(int) amqhora.ID) []string {
 		out := make([]string, n)
@@ -76,6 +79,10 @@ func checkReads(t *testing.T, ctx context.Context, c *amqhora.Container, reads [
 			var gs []amqhora.Signature
 			gs, err = c.Signatures().All(ctx)
 			got, want = idsOf(len(gs), func(i int) amqhora.ID { return gs[i].ID }), r.IDs
+		case "open_value":
+			var plain string
+			plain, err = r.sealedPlace.open(t, ctx, c, path, r.SQL)
+			got, want = plain, r.Plain
 		default:
 			t.Fatalf("unknown read %q", r.Read)
 		}

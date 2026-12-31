@@ -81,7 +81,7 @@ String rawDump(Database db) {
   for (final t in tables) {
     final table = t['name'] as String;
     final columns = db.select('SELECT name FROM pragma_table_info(?) ORDER BY cid', [table]);
-    final quoted = [for (final c in columns) 'quote("${c['name']}")'];
+    final quoted = [for (final c in columns) 'quote("${(c['name'] as String).replaceAll('"', '""')}")'];
     final where = table == 'meta' ? " WHERE key <> 'created_by'" : '';
     out.writeln(table);
     for (final r in db.select(
@@ -108,6 +108,7 @@ String? rawDumpPath(String slice, int index) {
     'copy',
     'exchange',
     'metadata',
+    'values',
   };
   if (dir == null || dir.isEmpty || !compared.contains(slice)) return null;
   return p.join(dir, '$slice-${(index + 1).toString().padLeft(3, '0')}.txt');
@@ -137,7 +138,7 @@ String conformanceFile(String name) {
 }
 
 /// Runs every read of a case on its final state (conformance/README.md, "Reads").
-void _checkReads(AmqhoraContainer c, List<Map<String, Object?>> reads) {
+void _checkReads(AmqhoraContainer c, Database db, List<Map<String, Object?>> reads) {
   List<String> ids(Iterable<NodeId> list) => [for (final i in list) i.hex];
   for (final r in reads) {
     NodeId id() => NodeId.parse(r['id'] as String);
@@ -160,6 +161,8 @@ void _checkReads(AmqhoraContainer c, List<Map<String, Object?>> reads) {
           (got, key) = (c.previews.get(id(), minPx: r['min_px'] as int)?.maxPx, 'max_px');
         case 'signatures':
           got = ids(c.signatures.all.map((g) => g.id));
+        case 'open_value':
+          (got, key) = (_openStoredValue(c, db, r), 'plain');
         default:
           fail('unknown read ${r['read']}');
       }
@@ -383,6 +386,7 @@ void main() {
       'copy',
       'exchange',
       'metadata',
+      'values',
     ])
       (s, null),
     if (availableInflateBackends.first != InflateBackend.dart) ('exchange', InflateBackend.dart),
@@ -437,7 +441,7 @@ void main() {
           }
           final dump = dumpForTesting(container);
           expect(dump, c['final']);
-          _checkReads(container, (c['reads'] as List? ?? const []).cast<Map<String, Object?>>());
+          _checkReads(container, db, (c['reads'] as List? ?? const []).cast<Map<String, Object?>>());
           for (final g in (dump['signatures'] as List).cast<Map<String, Object?>>()) {
             // a row of the reserved scheme `cms` is UNSUPPORTED_VERSION, after LOCKED
             final cms = g['scheme'] == 'cms';
@@ -866,6 +870,12 @@ String _run(
         return _import(container, step, exchange);
       case 'export':
         return _export(container, step, exchange);
+      case 'seal_value':
+        final (table, column, row) = _place(step);
+        final sealed = container.encryption.sealValue(table, column, row, utf8.encode(step['plain'] as String));
+        db.execute(step['sql'] as String, [sealed]);
+      case 'open_value':
+        expect(_openStoredValue(container, db, step), step['plain']);
       case 'sql':
         // another program changes the file; here, on the container's own
         // connection
@@ -892,6 +902,28 @@ String _run(
       ..rootWhenEmpty = false;
     random.queue.clear();
   }
+}
+
+/// The place of a sealed value: the table, the column and the row's key.
+(String, String, List<Object>) _place(Map<String, dynamic> step) => (
+  step['table'] as String,
+  step['column'] as String,
+  [
+    for (final part in (step['row'] as List).cast<Map<String, dynamic>>())
+      switch (part) {
+        {'integer': final String i} => int.parse(i),
+        {'text': final String t} => t,
+        {'blob': final String b} => _unhex(b),
+        _ => fail('unknown key $part'),
+      },
+  ],
+);
+
+/// Opens, for the step's place, the value the step's query gives.
+String _openStoredValue(AmqhoraContainer container, Database db, Map<String, dynamic> step) {
+  final (table, column, row) = _place(step);
+  final sealed = db.select(step['sql'] as String).single.values.single as Uint8List;
+  return utf8.decode(container.encryption.openValue(table, column, row, sealed));
 }
 
 /// Runs a search step: `ok` if it finds exactly the expected nodes, compared

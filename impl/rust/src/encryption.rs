@@ -214,6 +214,14 @@ pub(crate) fn seal_with(
     Ok(out)
 }
 
+/// The first bytes of every value sealed with `key`: the version byte and
+/// the key's ID.
+pub(crate) fn sealed_header(key: &DataKey) -> [u8; HEADER_SIZE] {
+    let mut out = [SEALED_VERSION; HEADER_SIZE];
+    out[1..].copy_from_slice(&key.id);
+    out
+}
+
 /// Opens a sealed value; `None` if it is damaged, sealed with another key or
 /// for another place.
 pub(crate) fn open_with(key: &[u8; 32], key_id: &[u8; KEY_ID_SIZE], context: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {

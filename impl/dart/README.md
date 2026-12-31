@@ -218,7 +218,7 @@ expectation around to see the self-test fail.
 | `properties` | `get`, `all`, `set`, `remove`: the app's metadata of the container |
 | `nodeProperties` | `get`, `all`, `set`, `remove`: metadata per node; keys `propertyTitle`, `propertyPurpose`, … |
 | `previews` | `set`, `get`, `all`, `remove`, `setContainer`, `container`, `useAsContainer` |
-| `encryption` | `addPassword`, `addKey`, `unlock`, `unlockWithKey`, `lock`, `isUnlocked`, `keys`, `removeKey`, `seal`, `rekeyWithPassword`, `rekeyWithKey` |
+| `encryption` | `addPassword`, `addKey`, `unlock`, `unlockWithKey`, `lock`, `isUnlocked`, `keys`, `removeKey`, `seal`, `rekeyWithPassword`, `rekeyWithKey`, `sealValue`, `openValue` |
 | `signatures` | `signVersion`, `signContainer` (with an `AmqhoraSigningKey`), `verify`, `all`, `ofVersion` |
 | `extensions` | `register`, `get`, `all`, `remove`: the register of `x_…` and `cache_…` tables |
 | `search` | `query`, `refresh`, `drop` |
@@ -426,6 +426,21 @@ db.execute('INSERT INTO x_acme_uploads VALUES (?, ?)', [file.bytes, 'jane']);
 `Database` cannot move between isolates; any isolate may hold one. A
 container in memory has no file to connect to (`StateError`).
 
+- **Secrets in your tables.** Encryption covers files, not your rows. Seal
+  single values with `encryption.sealValue` and read them with
+  `encryption.openValue`; the password and the data key stay in the library, and a
+  rekey by any program that uses an Amqhora library seals them again. The
+  table is `STRICT` with a primary key, the column a `BLOB`. Seal and store
+  in one write transaction, so that no rekey comes between them:
+
+  ```dart
+  db.execute('BEGIN IMMEDIATE');
+  final body = c.encryption.sealValue('x_acme_notes', 'body', [id], utf8.encode('secret'));
+  db.execute('INSERT INTO x_acme_notes (id, body) VALUES (?, ?)', [id, body]);
+  db.execute('COMMIT');
+  ```
+
+  `id` is the row's primary key (an `int`, a `String` or a `Uint8List`).
 - **Two transactions, not one.** A file operation and your SQL run on two
   connections, so they cannot commit together. Create the file first, then
   the row that refers to it: if the process stops in between, a file without

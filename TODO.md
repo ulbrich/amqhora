@@ -45,6 +45,12 @@ are in `amqhorad/`. Next:
   it, so that many LOCKs share one fsync; temporary file, rename, fsync of
   the folder.
 
+## Sealed values in extension tables
+
+- Decide whether the transaction callback of a write needs `seal_value`, too
+  (SPECIFICATION 2.11): it must not call the container, so its rows can't be
+  sealed safely there.
+
 ## Search index
 
 - A file can hold a `cache_search` that SQLite cannot drop (an unknown

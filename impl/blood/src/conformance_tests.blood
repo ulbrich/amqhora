@@ -36,6 +36,12 @@ test "conformance metadata.json" {
     }
 }
 
+test "conformance values.json" {
+    provide { Native, std.sys.Host } {
+        assert check_file("values.json")?
+    }
+}
+
 test "conformance previews.json" {
     provide { Native, std.sys.Host } {
         assert check_file("previews.json")?

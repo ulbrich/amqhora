@@ -137,6 +137,9 @@ type step struct {
 	Query string          `json:"query"`
 	Limit int             `json:"limit"`
 	Hits  json.RawMessage `json:"hits"`
+	// seal_value and open_value: the place, what is sealed, and the statement
+	// that stores the sealed value or reads it
+	sealedPlace
 }
 
 type testCase struct {
@@ -188,6 +191,7 @@ func TestConformanceEncryption(t *testing.T) { runFile(t, "encryption.json") }
 func TestConformanceCopy(t *testing.T)       { runFile(t, "copy.json") }
 func TestConformanceExchange(t *testing.T)   { runFile(t, "exchange.json") }
 func TestConformanceMetadata(t *testing.T)   { runFile(t, "metadata.json") }
+func TestConformanceValues(t *testing.T)     { runFile(t, "values.json") }
 
 func runFile(t *testing.T, name string) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "conformance", name))
@@ -220,7 +224,8 @@ func rawDumpPath(file string, i int) string {
 	dir := os.Getenv("AMQHORA_RAW_DUMP_DIR")
 	slice := file[:len(file)-len(filepath.Ext(file))]
 	switch slice {
-	case "tree", "content", "history", "previews", "signatures", "encryption", "copy", "exchange", "metadata":
+	case "tree", "content", "history", "previews", "signatures", "encryption", "copy", "exchange", "metadata",
+		"values":
 	default:
 		return ""
 	}
@@ -285,7 +290,7 @@ func runCase(t *testing.T, tc testCase, rawPath string) {
 		w, _ := json.MarshalIndent(want, "", " ")
 		t.Fatalf("final state differs\ngot:  %s\nwant: %s", g, w)
 	}
-	checkReads(t, ctx, c, tc.Reads)
+	checkReads(t, ctx, c, path, tc.Reads)
 	for _, g := range dump.Signatures {
 		status, err := c.Signatures().Verify(ctx, amqhora.MustParseID(g.ID))
 		if errors.Is(err, amqhora.ErrLocked) || (g.Scheme != "ed25519" && errors.Is(err, amqhora.ErrUnsupportedVersion)) {
@@ -483,6 +488,13 @@ func run(ctx context.Context, c *amqhora.Container, ids *scriptedIDs, random *sc
 		err = x.importStep(ctx, c, s)
 	case "export":
 		err = x.exportStep(ctx, c, s)
+	case "seal_value":
+		err = s.sealedPlace.seal(x.t, ctx, c, x.container, s.SQL)
+	case "open_value":
+		var plain string
+		if plain, err = s.sealedPlace.open(x.t, ctx, c, x.container, s.SQL); err == nil && plain != s.Plain {
+			x.t.Fatalf("open_value gives %q, want %q", plain, s.Plain)
+		}
 	case "sql":
 		x.sqlStep(s)
 	case "rekey":

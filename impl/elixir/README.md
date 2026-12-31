@@ -121,7 +121,7 @@ bytes. The tree, content and versions are in `Amqhora`: `create`, `open`,
 | `Amqhora.Trash` | Soft delete, restore, purge and empty, of nodes and of single versions |
 | `Amqhora.Properties`, `Amqhora.NodeProperties` | Key-value text on the container and on single nodes |
 | `Amqhora.Extensions` | The register of the app's tables (`extension_tables`) |
-| `Amqhora.Encryption` | Passwords and keys, unlock and lock, sealing, rekeying |
+| `Amqhora.Encryption` | Passwords and keys, unlock and lock, sealing (also single values of the app's tables), rekeying |
 | `Amqhora.Signatures` | Ed25519 signatures of versions and of the container |
 | `Amqhora.Previews` | Preview images of nodes and of the container |
 | `Amqhora.Search` | The full-text index `cache_search` |
@@ -195,6 +195,18 @@ container in memory. `wal: true` puts the file in WAL mode until the last
 connection closes. Close it with `Exqlite.Sqlite3.close/1` before the
 container. A file operation and the app's SQL are two transactions and
 cannot commit together.
+
+Encryption covers files, not the app's rows. `Amqhora.Encryption.seal_value/5`
+seals a single value for its place in the app's table, and `open_value/5`
+opens it; the password and the data key stay in the library, and a rekey by
+any program that uses an Amqhora library seals the value again. The table is
+`STRICT` with a primary key, the column a `BLOB`. Seal and store in one write
+transaction of the app's connection (`BEGIN IMMEDIATE`), so that no rekey
+comes between them:
+
+```elixir
+{:ok, body} = Amqhora.Encryption.seal_value(c, "x_acme_notes", "body", [{:blob, id}], "secret")
+```
 
 Rows that must commit with a new version go through the `:transaction`
 option of `write` and `create_file`:

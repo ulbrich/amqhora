@@ -391,6 +391,10 @@ c.Extensions().Register(ctx, "x_acme_tasks",
 	"ACME Tasks 2.3")
 ```
 
+Encryption covers files, not the rows of your tables. `seal_value` seals a
+single value with the container's key before you store it, and `open_value`
+opens it; each library's README, under "Your own tables and SQL", shows how.
+
 Tips for a schema that an LLM can read:
 
 - SQLite keeps each `CREATE TABLE` statement, comments included, in

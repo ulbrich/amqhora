@@ -125,7 +125,7 @@ The operations are methods of `Container`:
 | Trash | `soft_delete`, `restore`, `purge`, `is_in_trash`, `delete_version`, `restore_version`, `empty_trash` |
 | Properties and extensions | `property`, `properties`, `set_property`, `remove_property`, `node_property`, `node_properties`, `set_node_property`, `remove_node_property`, `register_extension`, `extensions`, `remove_extension` |
 | Search | `search`, `refresh_search`, `drop_search` |
-| Encryption | `add_password`, `add_key`, `unlock`, `unlock_with_key`, `lock`, `is_unlocked`, `seal_node`, `rekey_with_password`, `rekey_with_key`, `remove_key`, `keys` |
+| Encryption | `add_password`, `add_key`, `unlock`, `unlock_with_key`, `lock`, `is_unlocked`, `seal_node`, `rekey_with_password`, `rekey_with_key`, `remove_key`, `keys`, `seal_value`, `open_value` |
 | Previews | `set_preview`, `preview`, `previews`, `preview_image_of`, `use_as_container_preview`, `remove_previews` |
 | Signatures | `sign_version`, `sign_container` (with an `ed25519_signer(seed)`), `signatures`, `signatures_of`, `verify` |
 | Exchange | `export_to(path, ArchiveFormat.Zip / .Sqlar / .Folder, from)`, `import_from(path, format, ImportOptions { … })`, `clean_copy` |
@@ -199,10 +199,18 @@ connection to open, and a read-only one refuses WAL. A file operation and
 the app's SQL are two transactions and cannot commit together: rows that
 must commit with a version go through the callback.
 
+Encryption covers files, not the app's rows. `seal_value` seals a single
+value for its place in the app's table, and `open_value` opens it; the
+password and the data key stay in the library, and a rekey by any program
+that uses an Amqhora library seals the value again. The table is `STRICT`
+with a primary key, the column a `BLOB`. Seal and store in one write
+transaction of the app's connection (`BEGIN IMMEDIATE`), so that no rekey
+comes between them.
+
 ## Tests
 
 ```sh
-make blood-test   # every unit test and the twelve conformance files
+make blood-test   # every unit test and the thirteen conformance files
 make blood-lint   # blood check of the library and the benchmark, and blood lint
 ```
 

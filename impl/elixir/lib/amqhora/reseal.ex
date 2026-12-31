@@ -7,7 +7,22 @@ defmodule Amqhora.Reseal do
 
   import Amqhora.State, only: [ensure!: 3, fail!: 2]
 
-  alias Amqhora.{Container, Crypto, DB, ID, KdfParams, Keys, Node, Rows, Sealing, State, Tree, Validation, Wrappings}
+  alias Amqhora.{
+    Container,
+    Crypto,
+    DB,
+    ID,
+    KdfParams,
+    Keys,
+    Node,
+    Rows,
+    Sealing,
+    State,
+    Tree,
+    Validation,
+    Values,
+    Wrappings
+  }
 
   @signed_sealed "SELECT EXISTS (SELECT 1 FROM versions v JOIN blobs b ON b.hash = v.blob_hash " <>
                    "JOIN signatures g ON g.version_id = v.id WHERE b.encryption IS NOT NULL)"
@@ -359,11 +374,11 @@ defmodule Amqhora.Reseal do
         %{row: node, max_px: max_px, place: place, plain: Keys.open!(place, data, old)}
       end
 
-    %{blobs: blobs, names: names, texts: texts, previews: previews}
+    %{blobs: blobs, names: names, texts: texts, previews: previews, values: Values.check!(st, old), old: old}
   end
 
   # the draws: the wrapping's nonce, then the names, the comments and
-  # authors, the chunks, the previews
+  # authors, the chunks, the previews, the apps' values
   defp apply_rekey!(st, p, wid, fresh, kek, label, now) do
     wrapping = Wrappings.wrap(st, wid, fresh, kek)
     State.put_key(fresh)
@@ -403,6 +418,8 @@ defmodule Amqhora.Reseal do
         pv.max_px
       ])
     end
+
+    Values.reseal!(st, p.values, p.old)
 
     DB.exec!(st.conn, "DELETE FROM encryption_keys")
     Wrappings.store!(st, wrapping, label, now)

@@ -38,13 +38,17 @@ def runRandomCase (name : String) (seed steps : Nat)
     r ← r.step name (op now)
   return (caseJson name chunkSize r, r.errors, r.coverage)
 
+/-- A random case of steps, after the steps of `first`, which count among `steps`. -/
 def runRandomSteps (name : String) (seed : Nat) (gen : State → Nat → (Time → Step) × Nat)
-    (chunkSize := defaultChunkSize) (steps : Nat := 40) :
+    (chunkSize := defaultChunkSize) (steps : Nat := 40) (first : List (Time → Step) := []) :
     Except String CaseResult := do
   let mut r : Run := { state := State.empty created chunkSize }
   let mut now := created
   let mut x := nextRand (seed + 1)
-  for _ in [0:steps] do
+  for step in first do
+    now := now + 1000
+    r ← r.runStep name (step now)
+  for _ in [first.length:steps] do
     now := now + 1000
     let (step, x') := gen r.state x
     x := x'

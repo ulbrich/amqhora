@@ -13,7 +13,7 @@ import org.bouncycastle.crypto.params.KeyParameter
 // The primitives of field encryption (SPECIFICATION 2.11): XChaCha20-Poly1305, HKDF-SHA-256 and Argon2id.
 
 /** The first byte of every sealed value. */
-private const val SEALED_VERSION: Byte = 0x01
+internal const val SEALED_VERSION: Byte = 0x01
 
 /** The size of a key ID. */
 internal const val KEY_ID_SIZE = 16
@@ -25,7 +25,7 @@ private const val NONCE_SIZE = 24
 private const val TAG_SIZE = 16
 
 /** Version byte and key ID. */
-private const val HEADER_SIZE = 1 + KEY_ID_SIZE
+internal const val HEADER_SIZE = 1 + KEY_ID_SIZE
 
 /** How much longer a sealed value is than the plain one: header, nonce and tag, 57 bytes. */
 internal const val SEAL_OVERHEAD = HEADER_SIZE + NONCE_SIZE + TAG_SIZE

@@ -201,7 +201,7 @@ export function rawDump(c: Core): Uint8Array {
     .map((r) => String(r.name));
   for (const table of tables) {
     const columns = c.db.all("SELECT name FROM pragma_table_info(?) ORDER BY cid", table).map((r) => String(r.name));
-    const quoted = columns.map((col) => `quote("${col}")`);
+    const quoted = columns.map((col) => `quote("${col.replaceAll('"', '""')}")`);
     const where = table === "meta" ? " WHERE key <> 'created_by'" : "";
     line(`${table}\n`);
     for (const r of c.db.all(

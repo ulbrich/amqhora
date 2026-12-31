@@ -44,7 +44,7 @@ structure EncInv (s : State) : Prop where
 theorem EncInv.of_eq {s s' : State} (ei : EncInv s) (hn : s'.nodes = s.nodes) (hv : s'.versions = s.versions)
     (hb : s'.blobs = s.blobs) (hp : s'.previews = s.previews) (hg : s'.signatures = s.signatures)
     (hk : s'.keys = s.keys) (hu : s'.unlocked = s.unlocked) : EncInv s' := by
-  obtain ⟨n', t', v', vt', b', c', pr', p', g', ci', k', dk', ki', u', np', e'⟩ := s'
+  obtain ⟨n', t', v', vt', b', c', pr', p', g', ci', k', dk', ki', u', np', e', va'⟩ := s'
   simp only at hn hv hb hp hg hk hu
   subst hn hv hb hp hg hk hu
   exact ⟨ei.1, ei.2, ei.3, ei.4, ei.5, fun he => let kl := ei.6 he; ⟨kl.1, kl.2, kl.3, kl.4, kl.5⟩, ei.7, ei.8⟩

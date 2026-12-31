@@ -38,6 +38,7 @@ part 'merge.dart';
 part 'groups.dart';
 part 'metadata.dart';
 part 'rows.dart';
+part 'values.dart';
 
 /// `PRAGMA application_id` of every container: `AMQ1`.
 const applicationId = 0x414D5131;

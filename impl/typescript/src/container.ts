@@ -35,6 +35,8 @@ import * as searching from "./search.ts";
 import type { SearchHit } from "./search.ts";
 import * as encryption from "./encryption.ts";
 import type { KeyInfo } from "./encryption.ts";
+import * as sealedValues from "./values.ts";
+import type { KeyPart } from "./values.ts";
 import * as previews from "./previews.ts";
 import type { Preview } from "./previews.ts";
 import * as signatures from "./signatures.ts";
@@ -779,8 +781,8 @@ export class Encryption {
 
   /**
    * Replaces the data key with a new one wrapped only with the password,
-   * removes every other password and key and seals everything sealed again.
-   * A signed sealed version blocks it (SIGNED). Returns the new wrapping's ID.
+   * removes every other password and key and seals everything sealed again,
+   * also the values of sealValue in the tables of any app. A signed sealed version blocks it (SIGNED). Returns the new wrapping's ID.
    */
   rekeyWithPassword(password: string, label = ""): Id {
     return encryption.rekey(this.#core, encryption.passwordSecret(password), label);
@@ -789,6 +791,40 @@ export class Encryption {
   /** rekeyWithPassword with a 256-bit key from the app. */
   rekeyWithKey(key: Uint8Array, label = ""): Id {
     return encryption.rekey(this.#core, encryption.rawSecret(key), label);
+  }
+
+  /**
+   * Seals `plain` for one place in the app's own table and returns what to
+   * store there. Neither the password nor the data key leaves the library.
+   * The value opens only for the same `table`, `column` and `row` (the row's
+   * primary key, in the key's order), so nobody can move it to another row
+   * unnoticed; after changing a key or renaming a table or column, seal the
+   * value again.
+   *
+   * The table must exist, be STRICT and have a primary key of INTEGER, TEXT
+   * or BLOB columns; the column must be BLOB or ANY and outside the key
+   * (InvalidArgumentError). Then a rekey, by any program, finds the value and
+   * seals it again. Store it as it is: a rekey does not find one inside other
+   * data, such as JSON.
+   *
+   * Seal and store inside one write transaction of the app's connection
+   * (BEGIN IMMEDIATE). Otherwise a rekey may come between the two, and
+   * nothing opens the value any more.
+   *
+   * INVALID_TABLE for a name that is no extension table's, then
+   * NOT_ENCRYPTED or LOCKED.
+   */
+  sealValue(table: string, column: string, row: readonly KeyPart[], plain: Uint8Array): Uint8Array {
+    return sealedValues.sealValue(this.#core, table, column, row, plain);
+  }
+
+  /**
+   * Opens a value that sealValue sealed for this place: INVALID_TABLE,
+   * NOT_ENCRYPTED, LOCKED, and CORRUPT if it is damaged, from another place
+   * or sealed with another data key.
+   */
+  openValue(table: string, column: string, row: readonly KeyPart[], sealed: Uint8Array): Uint8Array {
+    return sealedValues.openValue(this.#core, table, column, row, sealed);
   }
 }
 

@@ -241,7 +241,7 @@ defmodule Amqhora.Testing do
 
       Enum.map_join(tables, fn [table] ->
         columns = DB.all!(st.conn, "SELECT name FROM pragma_table_info(?) ORDER BY cid", [table])
-        quoted = Enum.map(columns, fn [col] -> "quote(\"" <> col <> "\")" end)
+        quoted = Enum.map(columns, fn [col] -> "quote(\"" <> String.replace(col, "\"", "\"\"") <> "\")" end)
         where = if table == "meta", do: " WHERE key <> 'created_by'", else: ""
 
         rows =
